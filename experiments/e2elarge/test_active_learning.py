@@ -5,8 +5,10 @@ a double is never live evidence."""
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
-from collections.abc import Sequence
+import json
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +19,8 @@ import yaml
 from hypothesis import given
 from hypothesis import strategies as st
 
+from curation.export import manifest_schema
+from curation.export import publish as export_publish
 from curation.ground_truth import load_scenario
 from curation.storage import StorageSettings
 from experiments.e2elarge import active_learning as al
@@ -346,6 +350,7 @@ def test_loop_runs_every_track_with_dev_only_growing_subsets(project: Path) -> N
         first["random"] == first["uncertainty"] == first["monitor_stratified"] and len(first["random"]) == 4
     )
     assert {r["labelled_dev"] for r in rows} == {4, 7, 10} and (cfg.output_dir / "report.md").is_file()
+    assert all(r["calibration_adopted"] for r in rows)  # the double's fit always writes a calibration sha
     assert "Wrong rejects above 0" in (cfg.output_dir / "report.md").read_text(encoding="utf-8")
 
 
@@ -495,6 +500,67 @@ def test_a_key_row_of_an_unknown_split_is_refused() -> None:
 
 
 # ---- live command construction with a recorded runner ----------------------------------------------------------------------
+def _manifest_row(label_row: dict[str, Any], uncertain: bool = False) -> dict[str, Any]:
+    return {
+        "relative_path": label_row["relative_path"],
+        "remove": False,
+        "tags": list(label_row["expected_tags"]),
+        "uncertain": uncertain,
+        "generated_tags": [],
+    }
+
+
+class S9World:
+    """TEST DOUBLE of what `decide` leaves behind: a REAL Storage holding a committed S9 shard that is published as in
+    production (`curation.export.run.publish`), so the real `exports/latest.json` layout is what gets read."""
+
+    STAGE_HASH = "sha256:test-export-block"
+
+    def __init__(self, built: dict[str, Any], monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+        self.root, self.settings = built["root"], settings_for(built["spec"], name)
+        monkeypatch.setattr(
+            al.CommandStages,
+            "_export_view",
+            lambda stages, profile, tag: (self.store(f"{tag}-s9"), self.STAGE_HASH),
+        )
+
+    def store(self, run_id: str) -> Any:
+        return open_store(self.settings, self.root, run_id)
+
+    @contextlib.contextmanager
+    def opened(self) -> Iterator[Any]:
+        store = self.store("check")
+        try:
+            yield store
+        finally:
+            store.close("check")
+
+    def publish(self, run_id: str, manifests: dict[str, list[dict[str, Any]]]) -> None:
+        store = self.store(f"{run_id}-w")
+        try:
+            with store.shard_writer(
+                al.S9_STAGE, al.S9_SHARD, self.STAGE_HASH, f"sha256:digest-{run_id}"
+            ) as w:
+                for sid, rows in manifests.items():
+                    table = pa.Table.from_pylist(rows, schema=manifest_schema())
+                    w.write_parquet(f"{sid}/manifest.parquet", table)
+                w.write_bytes(
+                    "report.json", json.dumps({"built_by_run": run_id, "format": "parquet"}).encode()
+                )
+            export_publish(store, store.read_state(al.S9_STAGE, al.S9_SHARD))
+        finally:
+            store.close(f"{run_id}-w")
+
+    def overwrite(self, store: Any, key: str, data: bytes) -> None:
+        writer = store.open_writer(key)
+        writer.write(data)
+        writer.commit()
+
+    def export_runs(self) -> set[str]:
+        folder = self.root / self.settings.data_root / "exports"
+        return {p.name for p in folder.iterdir() if p.is_dir()} if folder.is_dir() else set()
+
+
 class Recorder:
     """TEST DOUBLE of the subprocess runner: records argv and answers like the real commands' logs (never a model)."""
 
@@ -563,7 +629,7 @@ def test_generated_profiles_point_into_the_scratch_roots_with_budgets_at_used_pl
 
 
 def test_evaluate_runs_route_then_decide_reads_the_sent_line_and_scores_held_out_rows(
-    built: dict[str, Any], project: Path
+    built: dict[str, Any], project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     labels_path = built["spec"].output_root / "label_table.parquet"
     table = pq.read_table(labels_path).to_pylist()
@@ -576,18 +642,13 @@ def test_evaluate_runs_route_then_decide_reads_the_sent_line_and_scores_held_out
     overlay = rd / "overlay.yaml"
     overlay.write_text("extends: x\n", encoding="utf-8")
     rec = Recorder(project)
-    base_call = rec.__call__
+    s9 = S9World(built, monkeypatch, "s9a")
+    man = {"src": [_manifest_row(r) for r in held_rows]}
 
     def with_manifest(argv: Sequence[str], cwd: Path, env: Any, timeout: float) -> Any:
         if "decide" in argv:
-            out = cfg.held.scratch / "exports" / "tag-decide" / "src"
-            out.mkdir(parents=True)
-            man = [
-                {"relative_path": r["relative_path"], "remove": False, "tags": list(r["expected_tags"])}
-                for r in held_rows
-            ]
-            pq.write_table(pa.Table.from_pylist(man), out / "manifest.parquet")
-        return base_call(argv, cwd, env, timeout)
+            s9.publish("tag-decide", man)
+        return rec(argv, cwd, env, timeout)
 
     ev = al.CommandStages(cfg, project, run=with_manifest).evaluate(al.FitOutput(overlay, "x"), rd, "tag")
     assert (
@@ -599,6 +660,82 @@ def test_evaluate_runs_route_then_decide_reads_the_sent_line_and_scores_held_out
         al.CommandStages(cfg, project, run=Recorder(project, sent_line="no such line")).evaluate(
             al.FitOutput(overlay, "x"), rd, "tag"
         )
+
+
+def test_a_resumed_decide_publishes_nothing_new_and_the_published_manifests_are_still_read(
+    built: dict[str, Any], project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The live probe defect: round 1 adopted nothing, S8/S9 resumed, no `exports/<run>-decide/` folder was written."""
+    labels_path = built["spec"].output_root / "label_table.parquet"
+    held_rows = [r for r in pq.read_table(labels_path).to_pylist() if r["split"] == "held_out"]
+    cfg = dataclasses.replace(
+        cfg_of(project, metrics=["kept_correct_recall", "wrong_reject_rate"]), label_tables=(labels_path,)
+    )
+    s9 = S9World(built, monkeypatch, "s9b")
+    man = {"src": [_manifest_row(r) for r in held_rows]}
+    published: list[str] = []
+
+    def runner(argv: Sequence[str], cwd: Path, env: Any, timeout: float) -> Any:
+        if "decide" in argv and not published:  # the second decide is a resume: it writes nothing
+            run_id = argv[argv.index("--run-id") + 1]
+            s9.publish(run_id, man)
+            published.append(run_id)
+        return Recorder(project)(argv, cwd, env, timeout)
+
+    counts = []
+    for n in (0, 1):
+        rd = cfg.output_dir / f"r{n}"
+        rd.mkdir(parents=True)
+        (rd / "overlay.yaml").write_text("extends: x\n", encoding="utf-8")
+        ev = al.CommandStages(cfg, project, run=runner).evaluate(
+            al.FitOutput(rd / "overlay.yaml", al.NO_CALIBRATION), rd, f"al-r{n}"
+        )
+        counts.append(ev.counts)
+    assert published == ["al-r0-decide"] and counts[0] == counts[1]
+    assert s9.export_runs() == {"al-r0-decide"}  # nothing under the second run id, as live
+
+
+def test_published_rows_refuse_another_profile_an_altered_latest_and_altered_manifest_bytes(
+    built: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    s9 = S9World(built, monkeypatch, "s9c")
+    rows = {
+        "src": [
+            {
+                "relative_path": "a.jpg",
+                "remove": False,
+                "tags": ["t"],
+                "uncertain": True,
+                "generated_tags": [],
+            }
+        ]
+    }
+    store = s9.store("probe")
+    try:
+        with pytest.raises(al.AlError, match="no committed S9 shard"):
+            al.published_rows(store, S9World.STAGE_HASH)
+    finally:
+        store.close("probe")
+    s9.publish("run-a", rows)
+    with s9.opened() as store:
+        got = al.published_rows(store, S9World.STAGE_HASH)
+        assert [(r["relative_path"], r["remove"], r["uncertain"]) for r in got] == [("a.jpg", False, True)]
+        with pytest.raises(al.AlError, match="another export block"):
+            al.published_rows(store, "sha256:other-profile")
+        latest = json.loads(store.backend.read(al.LATEST_KEY))
+        s9.overwrite(store, al.LATEST_KEY, json.dumps({**latest, "run_id": "run-other"}).encode())
+        with pytest.raises(al.AlError, match="does not name the committed"):
+            al.published_rows(store, S9World.STAGE_HASH)
+        s9.overwrite(store, al.LATEST_KEY, json.dumps(latest).encode())
+        original = store.backend.read(latest["manifests"]["src"])
+        same_size = original[:-1] + bytes([original[-1] ^ 1])  # one flipped bit: only the sha256 can tell
+        assert len(same_size) == len(original)
+        s9.overwrite(store, latest["manifests"]["src"], same_size)
+        with pytest.raises(al.AlError, match="not the published one"):
+            al.published_rows(store, S9World.STAGE_HASH)
+        s9.overwrite(store, latest["manifests"]["src"], b"altered bytes")
+        with pytest.raises(al.AlError, match="not the published one"):
+            al.published_rows(store, S9World.STAGE_HASH)
 
 
 def test_cli_refuses_a_bad_config_with_exit_2(project: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -672,6 +809,7 @@ def test_smoke_two_rules_two_rounds_on_the_tiny_corpus_then_resume(
     pool, stats = al.build_pool(cfg.s7_exports, labels, cfg.side, cfg.fit_split, cfg.kinds)
     assert stats["pool"] == len(dev) == len(pool)
     seen: list[list[str]] = []
+    s9 = S9World(built, monkeypatch, "smoke9")
 
     def runner(argv: Sequence[str], cwd: Path, env: Any, timeout: float) -> Any:
         seen.append(list(argv))
@@ -682,12 +820,11 @@ def test_smoke_two_rules_two_rounds_on_the_tiny_corpus_then_resume(
         elif "route" in argv:
             out = "S7 vlm: done: 4 queued, 0 request(s) sent"
         elif "decide" in argv:
-            tag = argv[argv.index("--run-id") + 1]
-            d = cfg.held.scratch / "exports" / tag / "src"
-            d.mkdir(parents=True)
-            man = [{"relative_path": r["relative_path"], "remove": False, "tags": list(r["expected_tags"]),
-                    "uncertain": i % 3 == 0} for i, r in enumerate(held_rows)]  # fmt: skip
-            pq.write_table(pa.Table.from_pylist(man), d / "manifest.parquet")
+            if (
+                not s9.export_runs()
+            ):  # only the first decide builds an export: the next ones resume (same profile)
+                man = [_manifest_row(r, i % 3 == 0) for i, r in enumerate(held_rows)]
+                s9.publish(argv[argv.index("--run-id") + 1], {"src": man})
         return type("Done", (), {"returncode": 0, "stdout": out, "stderr": ""})()
 
     logs: list[str] = []
@@ -709,6 +846,10 @@ def test_smoke_two_rules_two_rounds_on_the_tiny_corpus_then_resume(
         r["wrong_rejects"] == 0 for r in rows
     )
     assert pq.read_table(cfg.output_dir / "spend.parquet").to_pylist()[-1]["spent_total"] == 0
+    # the smoke's fit writes no calibration artifact: every point is the uncalibrated one, recorded and not an error
+    assert not any(r["calibration_adopted"] for r in rows)
+    assert "adopted no calibration" in (cfg.output_dir / "report.md").read_text(encoding="utf-8")
+    assert len(s9.export_runs()) == 1  # six decides, one export folder: the later rounds resumed
     before = len(seen)
     logs.clear()
     again = al.run_simulation(cfg, al.CommandStages(cfg, root, run=runner), pool, labels, log=logs.append)
