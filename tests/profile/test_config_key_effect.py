@@ -201,7 +201,9 @@ def test_reference_block_moves_s6_and_fit_only(variant: Config) -> None:
     assert reads.readers("router.reference.candidate_p_min", variant.values) == {"S6", "FIT"}
 
 
-@pytest.mark.parametrize(("path", "value"), [("decision.user_reject_final", False), ("decision.reject_min_judges", 3)])
+@pytest.mark.parametrize(
+    ("path", "value"), [("decision.user_reject_final", False), ("decision.reject_min_judges", 3)]
+)
 def test_the_review_reject_rules_move_s8_only(variant: Config, path: str, value: Any) -> None:
     """Decisions 375 and 387: the keys that decide when a review reject removes an image rerun S8 and nothing else. The
     owner is pinned here because the generic owner test reads it from the same read table it checks."""
