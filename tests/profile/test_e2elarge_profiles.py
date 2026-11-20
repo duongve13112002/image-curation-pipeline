@@ -109,7 +109,8 @@ def test_the_haiku_backend_serves_both_scoring_roles_at_1024_pixels() -> None:
 
 def test_haiku_transport_values_follow_the_earlier_runs() -> None:
     full = _values(BASE)["vlm"]["backends"]["cloud_claude"]
-    assert (full["max_concurrency"], full["timeout_s"], full["structured_max_tokens"]) == (4, 120, 128)
+    # max_concurrency 8: decision 388
+    assert (full["max_concurrency"], full["timeout_s"], full["structured_max_tokens"]) == (8, 120, 128)
     assert full["retries"] == {
         **full["retries"],
         "max": 2,

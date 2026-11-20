@@ -81,8 +81,10 @@ def test_undo_refuses_an_interrupted_apply_until_execute_reconciles_it(
         return real(directory, records, schema)  # type: ignore[arg-type]
 
     monkeypatch.setattr(ex, "write_segment", crash)
+    # one chunk holds every operation: with several chunks, `pool.map` cancels the queued ones after the first crash,
+    # and whether a later chunk had already started is a race (CI run 44742394716, windows 3.12)
     with pytest.raises(OSError, match="simulated crash"):
-        run_apply(w.store, apply_settings(root), execute=True)
+        run_apply(w.store, apply_settings(root, **{"apply.chunk_ops": 100}), execute=True)
     monkeypatch.setattr(ex, "write_segment", real)
     quarantined = snapshot(root / "quar")
     assert len(quarantined) == 3  # the files were quarantined, no outcome says so

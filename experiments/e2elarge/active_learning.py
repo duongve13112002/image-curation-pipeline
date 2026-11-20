@@ -450,10 +450,10 @@ def select(
         )
         return [it.key for it in order[:k]]
     if rule == MONITOR:
-        run_id = f"al-{seed}-{round_no}"
+        # the production monitoring key (decision 394): data-fixed, no run or round in it
         cands = [
             Candidate(
-                key=item_key(seed, run_id, (it.key[0], it.key[1], it.content_id)),
+                key=item_key(seed, (it.key[0], it.key[1], it.content_id)),
                 item=(it.key[0], it.key[1], it.content_id),
                 strata=strata_of(it.kinds[0], [it.key[0]]),
             )
