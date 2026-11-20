@@ -8,6 +8,8 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
+pytest.importorskip("torch")  # embed_cli imports torch; absent from the CPU CI profile
+
 from experiments.aesthetic import embed_cli, head_binding, pipeline_vectors, profile
 
 SOURCE = {"kind": "pipeline_s2", "settings": {"model_id": "m", "thumb_long_side": 640, "normalisation": "l2"}}

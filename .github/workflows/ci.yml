@@ -161,7 +161,7 @@ jobs:
           - name: fit-vlm
             trees: tests/fit tests/vlm tools/ci/tests
           - name: data
-            trees: tests/ground_truth tests/gpu_pass tests/storage tests/decision
+            trees: tests/ground_truth tests/gpu_pass tests/storage tests/decision tests/aesthetic
           - name: pipeline
             trees: tests/concepts tests/review tests/dedup tests/flags tests/router tests/stages tests/export tests/cli experiments/aesthetic experiments/e2elarge
     env:
