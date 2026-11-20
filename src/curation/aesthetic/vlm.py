@@ -17,7 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -43,6 +43,8 @@ PROMPT_SECTIONS = ("id", "letters", "first_token", "structured")
 # protocol-bound: the reasons a score is null (the stage summary and `unscored_reasons` use the same words)
 NO_ANSWER, MODE_MISMATCH, UNUSABLE = "no_answer", "answer_mode_differs_from_fit", "answer_not_usable"
 _FENCE = "```"
+# artifact-bound: the record field of the fitted letter scores that holds `identity_digest(identity_of(...))`
+IDENTITY_FIELD = "identity_sha256"
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,12 +172,28 @@ def load_assets(project_root: Path, ref: VlmRef) -> VlmAssets:
         raise AestheticConfigError(
             f"the prompt file is {prompt.id!r}, vlm.roles.{ref.role}.prompt_id is {ref.identity['role']['prompt_id']!r}"
         )
+    role_mode = ref.identity["role"]["mode"]
+    if role_mode != scores.mode:  # known before any call: the role cannot produce the fitted answer mode
+        raise AestheticConfigError(
+            f"vlm.roles.{ref.role}.mode is {role_mode!r} but the fitted letter scores were fitted on answer mode "
+            f"{scores.mode!r}; set the role to that mode or refit"
+        )
     for key, value in expected.items():
         if rec.get(key) != value:
             raise AestheticConfigError(
                 f"the fitted letter scores were fitted on another {key} ({rec.get(key)!r}) than this profile "
                 f"uses ({value!r}); refit them"
             )
+    # everything else that changes what the model sees or how it answers (backend revision, logprobs, extra body,
+    # thinking-off wire, role sampling, image resample and pixel cap, ...) is in the identity the fit recorded as a digest
+    fitted_identity, wanted = rec.get(IDENTITY_FIELD), identity_digest(ref.identity)
+    if fitted_identity != wanted:
+        raise AestheticConfigError(
+            f"the fitted letter scores were fitted on another {IDENTITY_FIELD} ({fitted_identity!r}) than this "
+            f"profile's role, backend and image preparation give ({wanted!r}); a missing value means the artifact "
+            f"was fitted before the digest existed; refit it (`python -m experiments.aesthetic fit-vlm` with a new "
+            f"artifact path) and pin the new file"
+        )
     return VlmAssets(prompt, scores)
 
 
@@ -190,23 +208,37 @@ def ask_key(ref: VlmRef, content_id: str) -> str:
     return "sha256:" + hashlib.sha256(canonical_bytes(body)).hexdigest()
 
 
-def identity_of(config: Any, role: str) -> dict[str, Any]:
-    """The role, backend and image preparation of the profile, as plain JSON (what an answer means). Read from the profile
-    through the S7 client's own settings reader, so a refusal there is this key's refusal."""
+def identity_digest(identity: Mapping[str, Any]) -> str:
+    """The digest of a role identity the fitted letter scores record as `identity_sha256` (canonical JSON)."""
+    return hashlib.sha256(canonical_bytes(identity)).hexdigest()
+
+
+def identity_of(config: Any, role: str, project_root: Path) -> dict[str, Any]:
+    """The role, backend and image preparation of the profile, as plain JSON (what an answer means), for a role whose
+    mode the answer store can serve. Read through the S7 client's own settings reader, so a refusal there is this key's
+    refusal. `project_root` is the project the profile belongs to."""
+    body = role_identity(config, role, project_root)
+    if body["role"]["mode"] not in FORMS_OF_MODE:
+        raise AestheticConfigError(
+            f"vlm.roles.{role}.mode is {body['role']['mode']!r}; the aesthetic source needs "
+            f"{', '.join(FORMS_OF_MODE)}"
+        )
+    return body
+
+
+def role_identity(config: Any, role: str, project_root: Path) -> dict[str, Any]:
+    """`identity_of` without the mode check: what the experiment records when it fits letter scores (its role may use
+    another mode; the aesthetic source refuses that at load)."""
     from curation.vlm.errors import VlmConfigError
     from curation.vlm.settings import VlmSettings
     from curation.vlm.stage import _plain as plain
     from curation.vlm.stage import backend_identity
 
     try:
-        settings = VlmSettings.from_config(config, Path.cwd(), [role])
+        settings = VlmSettings.from_config(config, project_root, [role])
     except VlmConfigError as exc:
         raise AestheticConfigError(f"aesthetic.vlm.role {role!r}: {exc}") from exc
     r = settings.roles[role]
-    if r.mode not in FORMS_OF_MODE:
-        raise AestheticConfigError(
-            f"vlm.roles.{role}.mode is {r.mode!r}; the aesthetic source needs {', '.join(FORMS_OF_MODE)}"
-        )
     body = {
         "role": plain(r),
         "backend": backend_identity(settings.backends[r.backend]),

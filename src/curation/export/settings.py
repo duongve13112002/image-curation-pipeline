@@ -11,6 +11,7 @@ import hashlib
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from curation.aesthetic import (
@@ -121,7 +122,9 @@ class ExportSettings:
         )
 
     @classmethod
-    def from_config(cls, config: Any) -> ExportSettings:
+    def from_config(cls, config: Any, project_root: Path | None = None) -> ExportSettings:
+        """`project_root` is the project the profile belongs to; the `vlm` aesthetic source needs it (no ambient
+        working directory is read), every other profile ignores it."""
         from curation.profile import thaw
 
         values = thaw(config.values)
@@ -130,13 +133,17 @@ class ExportSettings:
         head = enabled and block.get("source") == "head"
         vlm = enabled and block.get("source") == "vlm" and isinstance(block.get("vlm"), Mapping)
         role = block["vlm"].get("role") if vlm else None
+        if isinstance(role, str) and role and project_root is None:
+            raise ExportConfigError("aesthetic.source 'vlm' needs the project root to read the VLM role")
         # the S2 vector values (head) or the role and backend identity (vlm) are read from the profile only when the
         # column is on with that source: the off path touches nothing new
         return cls.from_values(
             values,
             active_vector_settings(config) if head else None,
             model_ref_of(config) if head else None,
-            identity_of(config, role) if isinstance(role, str) and role else None,
+            identity_of(config, role, project_root)
+            if isinstance(role, str) and role and project_root
+            else None,
         )
 
 

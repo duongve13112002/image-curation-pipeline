@@ -73,6 +73,7 @@ def write_scores(path: Path, **override: Any) -> str:
         "prompt_id": "aesthetic_abcd_anchored_v1",
         "prompts_sha256": V.prompts_digest(prompt.first_token, prompt.structured),
         "pipeline_profile_sha256": "p" * 64,
+        "identity_sha256": V.identity_digest(IDENT),
         "image_max_side": 1024,
         "mode": "structured_answer",
         "form": "confidence",
@@ -121,6 +122,7 @@ class DoubleClient:
 
         class _D:
             stopped = False
+            in_flight = 0  # sequential: nothing is in flight between two outcomes
             peak: dict[str, int] = {}
 
             def __iter__(self) -> Iterator[tuple[int, Outcome]]:

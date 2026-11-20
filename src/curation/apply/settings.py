@@ -168,7 +168,7 @@ class ApplySettings:
         from curation.profile import thaw
 
         try:
-            export = ExportSettings.from_config(config)
+            export = ExportSettings.from_config(config, project_root)
         except ExportConfigError as exc:
             raise ApplyConfigError(str(exc)) from exc
         return cls.from_values(thaw(config.values), project_root=project_root, export_settings=export)

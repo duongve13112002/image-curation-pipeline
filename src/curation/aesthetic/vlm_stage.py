@@ -20,11 +20,12 @@ import pyarrow.compute as pc
 
 from curation.decision.tables import DECISIONS_FILE
 from curation.storage import ShardState, Storage
-from curation.vlm.stage import result_of
+from curation.vlm.stage import BACKEND_DOWN, _DownWatch, connection_failure, result_of
+from curation.vlm.stage_settings import COMMIT_ANSWERS_KEY, PREFETCH_REQUESTS_KEY
 from curation.vlm.types import MODE_STRUCTURED, VlmRequest
 
 from .settings import AestheticConfigError, VlmRef
-from .vlm import STAGE, VlmAssets, answer_states, ask_key, put_answers, read_answers
+from .vlm import NO_ANSWER, STAGE, VlmAssets, answer_states, ask_key, put_answers, read_answers
 
 # protocol-bound: the reasons the stage reports besides the client's own stop reasons
 IMAGE_UNREADABLE = "image_unreadable"
@@ -45,8 +46,14 @@ class StageSummary:
     n_sent: int = 0  # attempts that reached the transport (the ledger objects this run added)
     n_answered: int = 0  # final answers stored by this run
     n_unreadable: int = 0
+    n_unanswered: int = (
+        -1
+    )  # images without a stored answer after this run (set by the run; -1: not yet known)
     stop: str | None = None  # why the run ended before the last request: the stop's reason code
     reasons: dict[str, int] = field(default_factory=dict)  # null-score images by reason, after this run
+    retryable: dict[str, int] = field(
+        default_factory=dict
+    )  # this run's retryable no-answers by verdict reason
     peak_in_flight: dict[str, int] = field(default_factory=dict)
 
     @property
@@ -55,8 +62,9 @@ class StageSummary:
 
     @property
     def done(self) -> bool:
-        """True when every image has a stored final answer or the unanswered rest is final failures only."""
-        return self.stop is None and self.n_unreadable == 0
+        """True when the run was not stopped and every image has a stored final answer: a final failure is stored, so
+        what stays unanswered (a retryable no-answer, an unreadable image, an unasked rest) keeps the step not done."""
+        return self.stop is None and self.n_unanswered == 0
 
     def lines(self) -> tuple[str, ...]:
         out = [
@@ -65,6 +73,11 @@ class StageSummary:
         ]
         if self.stop:
             out.append(f"stopped: {self.stop}")
+        if self.retryable:
+            out.append(
+                "retryable no-answers (asked again by the next run): "
+                + ", ".join(f"{k} {v}" for k, v in sorted(self.retryable.items()))
+            )
         if self.reasons:
             out.append(
                 "null score by reason: " + ", ".join(f"{k} {v}" for k, v in sorted(self.reasons.items()))
@@ -128,8 +141,13 @@ def run_aesthetic_vlm(
 ) -> StageSummary:
     """Ask every item without a stored final answer, store each final answer, report. `client` is a `VlmClient` (or a
     labelled double with the same `dispatch` and `settings`); the caller owns and closes it. `prefetch` bounds the requests
-    read ahead of those in flight, `commit` the final answers per stored shard (`vlm.stage.prefetch_requests` and
-    `vlm.stage.commit_answers`: one pair of knobs for every VLM request stream of the profile)."""
+    read ahead of those in flight, `commit` the final answers per stored shard (the profile keys `PREFETCH_REQUESTS_KEY`
+    and `COMMIT_ANSWERS_KEY`: one pair of knobs for every VLM request stream of the profile).
+
+    Every outcome of the loop: a final answer is stored; a retryable one with a stop reason (spent budget or quota,
+    refused key, profile or capability error) stops the run; a window of connection failures stops it as `BACKEND_DOWN`
+    (the S7 watch); a retryable one without a stop (ledger contention, an over-large image) is counted by reason and left
+    unanswered; the step is `done` only when no image is left without a stored answer."""
     if prefetch < 1 or commit < 1:
         raise AestheticConfigError("the prefetch and commit sizes must be at least 1")
     states = answer_states(store)
@@ -141,6 +159,10 @@ def run_aesthetic_vlm(
     wave: list[Any] = []
     unreadable: list[str] = []
     ledger_stop: str | None = None
+    # the S7 watch over the sent outcomes: a window of connection failures stops the stage (`BACKEND_DOWN`), so a down
+    # backend is not asked image after image (every attempt is a counted ledger object)
+    width = max(1, sum(b.max_concurrency for b in client.settings.backends.values()))
+    recent = _DownWatch(width)
 
     def flush() -> None:
         nonlocal number
@@ -150,35 +172,44 @@ def run_aesthetic_vlm(
             summary.n_answered += len(wave)
             wave.clear()
 
+    def take(out: Any) -> Any:
+        """Count one outcome and keep its answer; a retryable no-answer is counted by its reason (nothing is stored)."""
+        nonlocal ledger_stop
+        summary.n_asked += 1
+        summary.n_sent += int(out.attempts_sent)
+        res = result_of(out.request_id, out)
+        if res.answer is not None:
+            wave.append(res.answer)
+        elif res.verdict is not None:
+            summary.retryable[res.verdict.reason] = summary.retryable.get(res.verdict.reason, 0) + 1
+            if res.verdict.stop is not None and ledger_stop is None:
+                ledger_stop = res.verdict.stop
+        return res
+
     with client.dispatch(
         _requests(pending, ref, assets, read_image, role_mode, unreadable), buffer=prefetch
     ) as d:
         try:
             for _pos, out in d:
-                summary.n_asked += 1
-                summary.n_sent += int(out.attempts_sent)
-                res = result_of(out.request_id, out)
-                if res.answer is not None:
-                    wave.append(res.answer)
-                    if len(wave) >= commit:
-                        flush()
-                elif res.verdict is not None and res.verdict.stop is not None and ledger_stop is None:
-                    ledger_stop = res.verdict.stop
+                stopped = ledger_stop is not None
+                res = take(out)
+                if out.sent:
+                    recent.sent(connection_failure(out))
+                if res.answer is not None and len(wave) >= commit:
+                    flush()
+                if ledger_stop is None and recent.down(d.in_flight):
+                    ledger_stop = BACKEND_DOWN
+                if ledger_stop is not None and not stopped:
                     d.stop()  # nothing more is pulled; the requests in flight are still collected by the loop
         finally:
             for _pos, out in d.drain():  # every paid answer is stored on any exit path, an interrupt included
-                summary.n_asked += 1
-                summary.n_sent += int(out.attempts_sent)
-                res = result_of(out.request_id, out)
-                if res.answer is not None:
-                    wave.append(res.answer)
-                elif res.verdict is not None and res.verdict.stop is not None and ledger_stop is None:
-                    ledger_stop = res.verdict.stop
+                take(out)
             flush()
     summary.stop = ledger_stop
     summary.n_unreadable = len(unreadable)
     summary.peak_in_flight = dict(getattr(d, "peak", {}))
     summary.reasons = _unscored(store, ref, assets, items, unreadable)
+    summary.n_unanswered = summary.reasons.get(NO_ANSWER, 0) + summary.reasons.get(IMAGE_UNREADABLE, 0)
     return summary
 
 
@@ -267,8 +298,8 @@ def run_from_profile(
             client,
             role_mode=vlm.roles[ref.role].mode,
             read_image=storage_reader(store, config),
-            prefetch=_positive(config, "vlm.stage.prefetch_requests"),
-            commit=_positive(config, "vlm.stage.commit_answers"),
+            prefetch=_positive(config, PREFETCH_REQUESTS_KEY),
+            commit=_positive(config, COMMIT_ANSWERS_KEY),
         )
     finally:
         client.close()

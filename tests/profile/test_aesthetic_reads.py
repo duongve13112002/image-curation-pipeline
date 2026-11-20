@@ -18,10 +18,14 @@ from curation.aesthetic.head import active_vector_settings, model_ref_of
 from curation.aesthetic.vlm import identity_of
 from curation.aesthetic.vlm_stage import _positive, storage_reader
 from curation.profile import Config, FrozenDict, reads, thaw
+from curation.vlm.stage_settings import COMMIT_ANSWERS_KEY, PREFETCH_REQUESTS_KEY
 from profile_helpers import load_data, set_path
 
 ROLE = "scorer"
 DIGEST = "0" * 64
+PROJECT_ROOT = (
+    Path(__file__).resolve().parents[2]
+)  # the settings reader only stores it; no file under it is read here
 VLM_BLOCK = {
     "enabled": True,
     "source": "vlm",
@@ -94,9 +98,9 @@ class Recorder:
 def _vlm_paths(config: Config) -> list[str]:
     """Every key the `vlm` source reads, as leaf paths: the keys the settings readers ask for, expanded to their leaves."""
     rec = Recorder(config)
-    identity_of(rec, ROLE)
-    _positive(rec, "vlm.stage.prefetch_requests")
-    _positive(rec, "vlm.stage.commit_answers")
+    identity_of(rec, ROLE, PROJECT_ROOT)
+    _positive(rec, PREFETCH_REQUESTS_KEY)
+    _positive(rec, COMMIT_ANSWERS_KEY)
     storage_reader(None, rec)  # type: ignore[arg-type]  # only the profile is read here, never the store
     out: list[str] = []
     for key in dict.fromkeys(rec.seen):
@@ -116,8 +120,8 @@ def test_the_vlm_source_reads_the_keys_the_probe_expects(root: Path, ready: dict
         "vlm.image_resample",
         "vlm.budget_ledger",
         "vlm.image_memo_bytes",
-        "vlm.stage.prefetch_requests",
-        "vlm.stage.commit_answers",
+        PREFETCH_REQUESTS_KEY,
+        COMMIT_ANSWERS_KEY,
         "integrity.max_image_pixels",
         "input.sources[0].root",
         f"vlm.roles.{ROLE}.prompt_id",
@@ -240,3 +244,80 @@ def test_head_keys_move_nothing_in_s9_when_the_column_is_off_or_the_vlm_is_the_s
     base = config.stage_hash_input("S9")
     for path, new in _head_changes(_config(root, dict(ready) | {"aesthetic": HEAD_BLOCK}, None)):
         assert _with(config, path, new).stage_hash_input("S9") == base, path
+
+
+def test_the_vlm_identity_takes_the_given_project_root_and_never_the_working_directory(
+    root: Path, ready: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from curation.export import ExportSettings
+    from curation.export.errors import ExportConfigError
+
+    config = _config(root, ready, VLM_BLOCK)
+
+    def no_cwd() -> Path:
+        raise AssertionError("the ambient working directory was read")
+
+    with monkeypatch.context() as patched:  # only around the calls: pytest itself reads the working directory
+        patched.setattr(Path, "cwd", staticmethod(no_cwd))
+        with pytest.raises(ExportConfigError, match="project root"):
+            ExportSettings.from_config(config)
+        settings = ExportSettings.from_config(config, root)
+        expected = identity_of(config, ROLE, root)
+    assert settings.aesthetic is not None and settings.aesthetic.vlm is not None
+    assert settings.aesthetic.vlm.identity == expected
+
+
+# keys of the `vlm` source that decide how fast or how much, never what an answer means: they stay out of the identity
+# (and so out of the fitted letter scores' digest); every other key the source reads must move it
+_SPEED_OR_VOLUME = (
+    ".max_concurrency",
+    ".timeout_s",
+    ".retries",
+    "vlm.budget_calls.",
+    "vlm.budget_ledger",
+    "vlm.image_memo_bytes",
+    PREFETCH_REQUESTS_KEY,
+    COMMIT_ANSWERS_KEY,
+    "input.sources",
+    ".base_urls",
+    ".max_request_image_bytes",
+    ".api_key_file",  # where the credential is read from, never what is asked
+    ".admission.",  # pacing of the first requests of a backend
+)
+
+
+def test_the_identity_digest_moves_with_every_key_that_changes_what_the_model_sees_or_how_it_answers(
+    root: Path, ready: dict[str, Any]
+) -> None:
+    from curation.aesthetic.vlm import identity_digest, role_identity
+
+    config = _config(root, ready, VLM_BLOCK)
+    base = identity_digest(role_identity(config, ROLE, PROJECT_ROOT))
+    moving: set[str] = set()
+    still: list[str] = []
+    for path in _vlm_paths(config):
+        changed = _with(config, path, _changed(_leaf(config, path)))
+        try:
+            digest = identity_digest(role_identity(changed, ROLE, PROJECT_ROOT))
+        except Exception:  # a changed value the settings reader refuses is a refusal, not an unseen change
+            continue
+        if digest != base:
+            moving.add(path)
+        elif not any(s in path for s in _SPEED_OR_VOLUME):
+            still.append(path)
+    assert not still, f"keys the identity digest ignores: {still}"
+    for name in (
+        "model.revision",
+        "model.id",
+        "image_max_side",
+        "max_image_pixels",
+        "logprobs.enabled",
+        "reasoning.mode",
+        "sampling.temperature",
+        "output.format",
+    ):
+        assert any(p.endswith(name) for p in moving), f"{name} does not move the identity: {sorted(moving)}"
+    # `_changed` makes an invalid resample name, so this one is moved by hand with another valid filter
+    other = "nearest" if config.get("vlm.image_resample") != "nearest" else "bilinear"
+    resampled = identity_digest(role_identity(_with(config, "vlm.image_resample", other), ROLE, PROJECT_ROOT))
+    assert resampled != base

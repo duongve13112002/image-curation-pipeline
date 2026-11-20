@@ -498,7 +498,7 @@ def _decide(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any],
     from curation.export import ExportSettings
 
     ds, concepts = _decision_parts(config)
-    export = ExportSettings.from_config(config)
+    export = ExportSettings.from_config(config, root)
     rep_stage_hash = _rep_stage_hash(config)  # composition time: a refusal precedes `Storage.open`
 
     def steps(store: Any) -> list[Step]:

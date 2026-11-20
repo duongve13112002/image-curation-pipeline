@@ -22,6 +22,7 @@ from typing import Any
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from curation.aesthetic.vlm import identity_digest, role_identity
 from curation.profile import load_profile as load_pipeline_profile
 from curation.profile.config import thaw
 from curation.storage import Storage, StorageSettings
@@ -121,7 +122,14 @@ def pipeline_vlm(profile: dict[str, Any], project_root: Path) -> Iterator[Pipeli
     )
     store = Storage.open(StorageSettings.from_config(config), project_root, selection["run_id"])
     try:
-        key = build_score_key(requested, backend, role, config, settings.image_max_side)
+        key = build_score_key(
+            requested,
+            backend,
+            role,
+            config,
+            settings.image_max_side,
+            identity_sha256=identity_digest(role_identity(config, role.name, project_root)),
+        )
         client = VlmClient(settings, store)
         try:
             yield PipelineVlm(client, role.name, key)
@@ -142,7 +150,13 @@ def resolved_settings_digest(config: Any) -> str:
 
 
 def build_score_key(
-    requested: dict[str, Any], backend: Any, role: Any, config: Any, image_max_side: int | None
+    requested: dict[str, Any],
+    backend: Any,
+    role: Any,
+    config: Any,
+    image_max_side: int | None,
+    *,
+    identity_sha256: str | None = None,
 ) -> ScoreKey:
     """What a fitted artifact is bound to: letters, provider, model, prompt label AND text, resolved settings, image
     side. Identity by content, not by label (an edit of `vlm.prompt` or of a base profile changes it)."""
@@ -154,6 +168,7 @@ def build_score_key(
         _digest(requested["prompt"], requested["fallback_prompt"]),
         resolved_settings_digest(config),
         image_max_side,
+        identity_sha256,
     )
 
 

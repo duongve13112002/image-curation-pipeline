@@ -198,7 +198,8 @@ def read_scores(
         ids = table["content_id"].combine_chunks()
         if len(ids) == 0:
             continue
-        if not pc.all(pc.equal(table["model_id"].combine_chunks(), model_ref)).as_py():
+        # `skip_nulls=False`: a null model_id is no proof of the model, so it fails the check like another model does
+        if not pc.all(pc.equal(table["model_id"].combine_chunks(), model_ref), skip_nulls=False).as_py():
             raise AestheticConfigError(
                 f"gpu_pass shard {st.shard} holds vectors of another model than the profile's main embedding {model_ref!r}"
             )
