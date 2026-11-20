@@ -445,9 +445,13 @@ def _rep_stage_hash(config: Any) -> str:
     return rep_hash(FlagsSettings.from_config(config))
 
 
-def decision_inputs(store: Any, config: Any, ds: Any, concepts: Any) -> Any:
+def decision_inputs(
+    store: Any, config: Any, ds: Any, concepts: Any, rep_stage_hash: str | None = None
+) -> Any:
     """The S8 reader of this profile over `store`: the one composition `decide`, the review chains and the apply command's
-    check (d) share, so the three cannot hash different inputs (T-E2EAPPLY)."""
+    check (d) share, so the three cannot hash different inputs (T-E2EAPPLY). `decide` and the review chains compute
+    `rep_stage_hash` once at composition time and pass it, so an S5 key refusal surfaces before the store is opened; a
+    caller that passes none (the apply command) gets it computed here."""
     from curation.decision import StorageDecisionInputs
 
     return StorageDecisionInputs(
@@ -455,7 +459,7 @@ def decision_inputs(store: Any, config: Any, ds: Any, concepts: Any) -> Any:
         [s.id for s in ds.sources],
         concepts,
         chunk_set=ds.chunk_set,
-        rep_stage_hash=_rep_stage_hash(config),
+        rep_stage_hash=_rep_stage_hash(config) if rep_stage_hash is None else rep_stage_hash,
     )
 
 
@@ -480,11 +484,12 @@ def _decide(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any],
 
     ds, concepts = _decision_parts(config)
     export = ExportSettings.from_config(config)
+    rep_stage_hash = _rep_stage_hash(config)  # composition time: a refusal precedes `Storage.open`
 
     def steps(store: Any) -> list[Step]:
         from curation.decision.tables import STAGE as DECISIONS
 
-        inputs = decision_inputs(store, config, ds, concepts)
+        inputs = decision_inputs(store, config, ds, concepts, rep_stage_hash)
 
         def export_step() -> list[Any]:
             extra: dict[str, Any] = {}
@@ -517,11 +522,12 @@ def _review(which: str) -> Callable[[Any, Path, str, Runners], Callable[[Any], l
 
         ds, concepts = _decision_parts(config)
         rs = ReviewSettings.from_config(config)
+        rep_stage_hash = _rep_stage_hash(config)  # composition time: a refusal precedes `Storage.open`
 
         def steps(store: Any) -> list[Step]:
             from curation.decision import DecisionNotRun
 
-            inputs = decision_inputs(store, config, ds, concepts)
+            inputs = decision_inputs(store, config, ds, concepts, rep_stage_hash)
 
             def run() -> list[Outcome]:
                 try:

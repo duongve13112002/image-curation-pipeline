@@ -21,7 +21,7 @@ extends: curation.example.yaml
 status: template
 purpose: production
 
-integrity: {min_side_px: 32}               # decision 372: the user's DESIGN value (below 32 px on the short side = TOO_SMALL, invalid); not fitted on any answer key and never a fit result (no fit mode exists for it, docs/run-guide.md)
+integrity: {min_side_px: 32}               # decision 374: the user's DESIGN value (below 32 px on the short side = TOO_SMALL, invalid); not fitted on any answer key and never a fit result (no fit mode exists for it, docs/run-guide.md)
 features: {working_size_long_side: fit_from_gt}   # gap J: a design value or a fit mode that does not exist (stays open)
 
 embedding:

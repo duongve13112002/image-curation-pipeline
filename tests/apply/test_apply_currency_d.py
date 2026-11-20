@@ -72,7 +72,8 @@ def test_check_d_refuses_when_an_s8_setting_changed_after_the_decisions_were_mad
     after = DecisionSettings.from_config(load_profile(changed, project_root=root.resolve(), mode="apply"))
     assert before.stage_hash != after.stage_hash  # the probe is not vacuous
     code, out, err = _run(root, changed, capsys)
-    assert code == 2 and "the S8 decisions are not current" in err and "decide" in err
+    assert code == 2 and "the S8 decisions are not current" in err
+    assert "has no current `decisions` shard" in err and "decide" in err  # the new stage hash finds no shard
     assert "plan id" not in out
 
 
@@ -83,6 +84,7 @@ def test_check_d_refuses_when_the_inputs_changed_after_the_decisions_were_made(
     w.inputs.digest = "g2"  # an earlier stage was rerun: the digest S8 hashed is no longer the current one
     code, out, err = _run(root, profile, capsys)
     assert code == 2 and "the S8 decisions are not current" in err and "plan id" not in out
+    assert "has no current `decisions` shard" in err  # the input digest no longer matches the committed shard
 
 
 def test_check_d_is_refused_not_skipped_when_the_real_reader_finds_no_decode_index(
@@ -97,7 +99,9 @@ def test_check_d_is_refused_not_skipped_when_the_real_reader_finds_no_decode_ind
     )  # S8 and S9 under the helper settings; the profile's own S8 hash differs, and there is no decode index
     code, out, err = _run(root, profile, capsys)
     assert code == 2 and "plan id" not in out
-    assert "not_run" not in out and ("not current" in err or "cannot be built" in err)
+    assert "not_run" not in out
+    assert "the S8 decisions are not current" in err and "no committed decode index" in err
+    assert "decode pass" in err  # the missing stage, named by the real reader
 
 
 def test_delete_mode_plans_on_a_current_manifest_and_is_refused_on_a_stale_one(
@@ -110,7 +114,8 @@ def test_delete_mode_plans_on_a_current_manifest_and_is_refused_on_a_stale_one(
     assert code == 0 and "dry run" in out, err
     w.inputs.digest = "g3"
     code, out, err = _run(root, delete, capsys)
-    assert code == 2 and "not current" in err
+    assert code == 2 and "the S8 decisions are not current" in err
+    assert "has no current `decisions` shard" in err
 
 
 @pytest.mark.parametrize("listing", [[], ["decode"]])
@@ -296,3 +301,28 @@ def test_the_shared_composition_hands_the_reader_what_decide_hands_it(
         "rep_stage_hash": rep_hash(FlagsSettings.from_config(config)),
     }
     assert adopted_states(sentinel, config, concepts) is None  # the profile lists no adopted stage
+    assert decision_inputs(sentinel, config, ds, concepts, "given-hash") == "reader"
+    assert (
+        seen[-1][2]["rep_stage_hash"] == "given-hash"
+    )  # a hash computed at composition time is used as given
+
+
+@pytest.mark.parametrize("chain", ["decide", "review-export", "review-import"])
+def test_the_representative_hash_is_computed_when_the_chain_is_composed_not_when_the_store_is_open(
+    root: Path, monkeypatch: pytest.MonkeyPatch, chain: str
+) -> None:
+    # an S5 key refusal must surface before `Storage.open` writes its probe record (as before the shared helper)
+    from curation.cli import compose
+
+    make_root(root)
+    config = load_profile(_profile(root), project_root=root.resolve(), mode="apply")
+
+    class Refusal(Exception):
+        pass
+
+    def refuse(config: Any) -> str:
+        raise Refusal("an S5 key is refused")
+
+    monkeypatch.setattr(compose, "_rep_stage_hash", refuse)
+    with pytest.raises(Refusal):
+        compose._CHAINS[chain](config, root, "run-1", None)  # type: ignore[arg-type]  # composing needs no runners

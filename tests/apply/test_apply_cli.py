@@ -72,7 +72,7 @@ def _tree(base: Path, skip: Path) -> dict[str, bytes | None]:
 def test_the_command_writes_nothing_under_the_data_root_but_the_journal_and_its_outputs(
     root: Path, execute: bool, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # F5: the command reads the export through `ReadOnlyExport`; it never opens the storage layer, so no probe,
+    # F5: the command reads the export through `ReadOnlyExport`; it never calls `Storage.open`, so no probe,
     # registry or run record is written (round 0 called `Storage.open`, which wrote them even on a dry run)
     make_root(root)
     profile = _profile(root)

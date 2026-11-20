@@ -6,7 +6,7 @@
 
 **Unconfirmed fits stay safe (decision 356).** A cut whose experiment did not reach its target is not a value: it is a sentinel (or `review`), and this report gives its best measured operating point and its real precision below (rows 4, 7, 9, 11, 17-19, 22, 23). No production VLM is named (decision 52). Timeouts, retries and role sampling take the values tested on the dev machine, labelled "dev-tested, DE line" in the proposal (Q2 of T-DEVPROV); memory, VRAM and shard bounds stay `design_required` / `fit_from_bench`.
 
-**Loader checks (this run).** `python -m curation.profile configs/curation.server.fitted.yaml --project-root .` and the deploy example: exit 0, "accepted at inspect level: template profile", 159 sentinels listed in the deploy example (22 `deploy_required`, 3 `ask_user`, 55 `design_required`, 2 `fit_from_audit`, 44 `fit_from_bench`, 22 `fit_from_gt`, 10 `fit_from_pilot`, 1 `fit_from_reference_outliers`). `--mode route`: exit 1, "profile refused: 32 problem(s)"; `--mode decide`: "profile refused: 20 problem(s)". **After decision 372 (T-E2EAPPLY, 2026-11-20)** `integrity.min_side_px` is the user's design value 32, so the deploy example lists 158 sentinels (`fit_from_gt` 21, the others unchanged), `--mode decide` refuses 19 problems and `--mode route` still 32 (`--mode score` 87). Every problem is `status: template` or a named sentinel (`tests/fit/test_devprov_profile.py`).
+**Loader checks (this run).** `python -m curation.profile configs/curation.server.fitted.yaml --project-root .` and the deploy example: exit 0, "accepted at inspect level: template profile", 159 sentinels listed in the deploy example (22 `deploy_required`, 3 `ask_user`, 55 `design_required`, 2 `fit_from_audit`, 44 `fit_from_bench`, 22 `fit_from_gt`, 10 `fit_from_pilot`, 1 `fit_from_reference_outliers`). `--mode route`: exit 1, "profile refused: 32 problem(s)"; `--mode decide`: "profile refused: 20 problem(s)". **After decision 374 (T-E2EAPPLY, 2026-11-20)** `integrity.min_side_px` is the user's design value 32, so the deploy example lists 158 sentinels (`fit_from_gt` 21, the others unchanged), `--mode decide` refuses 19 problems and `--mode route` still 32 (`--mode score` 87). Every problem is `status: template` or a named sentinel (`tests/fit/test_devprov_profile.py`).
 
 ## Table: every inventory row
 
@@ -19,7 +19,7 @@ Status: **DT** = dev-tested value in `curation.server.fitted.yaml` (decision 355
 | 3 | `dedup.possible_dup_band` | `fit_from_audit` | SENT | A7 `not_run` in every run; needs `fit.false_flag_budget.possible_dup_band` (0.05, decision 298) | B |
 | 4 | `dedup.crop_copies.band` (`enabled: false` kept) | `fit_from_audit` | SENT | unconfirmed: dev 37/37, best test 40/41 = 0.9756 < 0.99 (`tasks/active/T-CROPFIT.md`); decision 217 | E |
 | 5 | `filters.min_side.flag_below`, `filters.aspect.flag_above`, `filters.file_bytes.flag_below` | 256, 3.0, 5120 | DT, `start_retained` | not contradicted by gold: `evidence/fit/rebuild-cal-router-v1-1/fit_evidence.md:14-16` (`4a9f5ee`); flagged dev 0/2/0 of 468, test 0/1/0 of 458; each only flags (R-003). Not a fit result | none |
-| 6a | `integrity.min_side_px` | 32 | UD | decision 372 (user, 2026-11-20): a **design value**, not a fit result and not tuned on any answer key; no fit mode exists for it (`docs/run-guide.md`); below 32 px on the short side = TOO_SMALL (invalid). Set in `curation.server.proposal.yaml`, inherited by the fitted and deploy profiles | closed |
+| 6a | `integrity.min_side_px` | 32 | UD | decision 374 (user, 2026-11-20): a **design value**, not a fit result and not tuned on any answer key; no fit mode exists for it (`docs/run-guide.md`); below 32 px on the short side = TOO_SMALL (invalid). Set in `curation.server.proposal.yaml`, inherited by the fitted and deploy profiles | closed |
 | 6b | `features.working_size_long_side` | `fit_from_gt` | SENT | no experiment fits it (`docs/run-guide.md`); the start 512 is not adopted | J |
 | 7 | `filters.blur.threshold`, `filters.compression.threshold` | `fit_from_gt` | SENT | `evidence/softsweep/summary.md` (`8718340`): blur share does not transfer, best re-weighted precision 0.46-0.56 (recall 0.854 on Kwentar); compression `not_run` (AUC 0.94, no cut reaches the precision); decision 224 | G |
 | 8 | `fit.label_sources.assumed_prevalence.{blur,compression,watermark,nsfw}` | `fit_from_pilot` | SENT | decision 224: nothing adopted until a measured crawl sample | G |
@@ -73,7 +73,7 @@ Status: **DT** = dev-tested value in `curation.server.fitted.yaml` (decision 355
 | G | Soft filters and NSFW cuts: a measured crawl prevalence, another compression signal, a stronger watermark signal, a code change to read `nsfw_level` | The user (crawl sample); code |
 | H | `fit_from_bench` benchmarks (S2 batch and VRAM, S4 index, storage) with the `nvidia-smi` baseline rule | The user's server (the dev GPU is 8 GB) |
 | I | The 8B A4 arm, if wanted | Server and a user choice (Q4) |
-| J | `features.working_size_long_side`: a design value or a fit mode that does not exist (`integrity.min_side_px` was closed by decision 372: 32, a user design value) | The user |
+| J | `features.working_size_long_side`: a design value or a fit mode that does not exist (`integrity.min_side_px` was closed by decision 374: 32, a user design value) | The user |
 
 ## Questions for the user, with recommendations
 
