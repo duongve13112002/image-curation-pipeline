@@ -384,7 +384,7 @@ def test_soft_labels_run_reads_only_the_constructed_labels_and_says_so(
     got = _soft_world(monkeypatch, {"s": "wrong_folder", "d": "defect_positives"})
     with pytest.raises(Stop):
         run_fit(
-            NO_STORE, None, _soft_settings(), ["s", "d"],  # type: ignore[arg-type]
+            NO_STORE, None, _soft_settings(), ["s", "d"],
             project_root=project, run_id="r", overlay=project / "o.yaml", calibration_only=True, soft_labels=True,
         )  # fmt: skip
     assert got["read"] == ["d"]  # only the defect_positives scenario was read
@@ -402,13 +402,13 @@ def test_soft_labels_refusals(monkeypatch: pytest.MonkeyPatch, project: Path) ->
     args: dict[str, Any] = {"project_root": project, "run_id": "r", "overlay": project / "o.yaml"}
     _soft_world(monkeypatch, {"s": "wrong_folder"})
     with pytest.raises(FitError, match="extends --calibration-only"):
-        run_fit(NO_STORE, None, _soft_settings(), ["s"], soft_labels=True, **args)  # type: ignore[arg-type]
+        run_fit(NO_STORE, None, _soft_settings(), ["s"], soft_labels=True, **args)
     with pytest.raises(FitError, match="needs the profile block fit.label_sources"):
-        run_fit(NO_STORE, None, _soft_settings(None), ["s"], calibration_only=True, soft_labels=True, **args)  # type: ignore[arg-type]
+        run_fit(NO_STORE, None, _soft_settings(None), ["s"], calibration_only=True, soft_labels=True, **args)
     with pytest.raises(
         FitError, match="no `defect_positives` scenario"
     ):  # nothing to fit on: never a silent empty run
-        run_fit(NO_STORE, None, _soft_settings(), ["s"], calibration_only=True, soft_labels=True, **args)  # type: ignore[arg-type]
+        run_fit(NO_STORE, None, _soft_settings(), ["s"], calibration_only=True, soft_labels=True, **args)
     with pytest.raises(
         FitError, match="no silver or label-source fit"
     ):  # the restriction's own refusals are kept
@@ -421,7 +421,7 @@ def test_soft_labels_refusals(monkeypatch: pytest.MonkeyPatch, project: Path) ->
             soft_labels=True,
             silver_run="x",
             **args,
-        )  # type: ignore[arg-type]
+        )
     with pytest.raises(FitError, match="no silver or label-source fit"):
         run_fit(
             NO_STORE,
@@ -432,4 +432,4 @@ def test_soft_labels_refusals(monkeypatch: pytest.MonkeyPatch, project: Path) ->
             soft_labels=True,
             benchmark_sources=("b",),
             **args,
-        )  # type: ignore[arg-type]
+        )
