@@ -315,6 +315,7 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule(
         "decision.reject_min_judges", ("S8",)
     ),  # decision 375: a review reject needs this many independent judges
+    ReadRule("decision.user_reject_final", ("S8",)),  # decision 387: the user's own review reject is final
     ReadRule("decision.run.workers", ("S8",)),
     ReadRule("decision.uncertain_action.**", ("S8",)),  # T-NOREVIEW (decision 291)
     ReadRule("export.untagged_folder", ("S9", "APPLY")),

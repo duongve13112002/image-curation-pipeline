@@ -4,8 +4,8 @@ clock, no random numbers, no process state: the same facts and the same `Policy`
 Order of the rules (docs/stages/S8-policy.md): hard technical facts (R-003), duplicates, filters, then concepts in folder
 mode. `reject` is reached only through a hard technical reason, at least two independent filter signals whose profile
 action is `reject` (the levels come from fitted cut points, R-003 and R-004; decision 214) or a reviewed `reject`
-confirmed by at least `reject_min_judges` independent judges (decision 375: `apply_verdicts`; one judge's `reject`
-keeps the image with `UNCONFIRMED_REJECT`). One
+confirmed by at least `reject_min_judges` independent judges (decision 375: `apply_verdicts`; one agent's `reject`
+keeps the image with `UNCONFIRMED_REJECT`), or by the user alone when `user_reject_final` (decision 387). One
 signal alone goes to `review` with its reason code and the queue reason `single_signal_reject` (R-001). Doubt goes to
 `review` with a reason code, or, when `Policy.uncertain_action` says `keep_flagged` for its kind (T-NOREVIEW, decision
 291), the later rules still run and the occurrence keeps their outcome and tags with the doubt's reason codes and the
@@ -207,6 +207,10 @@ class Policy:
     # image. The floor is the safety invariant; the default is that floor (test-only: the settings always pass the
     # profile value), and a lower value is refused
     reject_min_judges: int = REJECT_MIN_JUDGES_FLOOR
+    # decision.user_reject_final (decision 387, R-007): the user is the gold annotator, so a review `reject` by the user alone
+    # is final, whatever the agents answered; the two-judge floor above then binds agent judges only. test-only default
+    # False (the decision 375 rule): the settings always pass the profile value
+    user_reject_final: bool = False
 
     def __post_init__(self) -> None:
         if self.reject_min_judges < REJECT_MIN_JUDGES_FLOOR:
@@ -587,12 +591,15 @@ def lead_verdict(panel: Sequence[Verdict]) -> Verdict | None:
     return panel[0]
 
 
-def reject_confirmed(panel: Sequence[Verdict], min_judges: int) -> bool:
+def reject_confirmed(panel: Sequence[Verdict], min_judges: int, user_final: bool = False) -> bool:
     """Decision 375 (R-001): a review `reject` removes an image only when at least `min_judges` independent judges
     rejected it and no judge kept it. Independence is the panel itself: one verdict per judge, a judge being the user or
     one agent family (`verdicts.judge_of`), so two runs of one family never count twice. A `keep` among the judges is
     dissent, which is doubt, and doubt is kept. The user's own `keep`, `unsure` or `refused` outranks the agents, so
-    it ends the question before this is asked."""
+    it ends the question before this is asked. Decision 387 (`user_final`): the user's own `reject` is final, so it is
+    confirmed alone, even against an agent `keep` (the user is gold, R-007); the floor then binds agent judges only."""
+    if user_final and any(v.judge == USER_JUDGE and v.verdict == "reject" for v in panel):
+        return True
     judges = {v.judge for v in panel if v.verdict == "reject"}
     dissent = any(v.verdict == "keep" for v in panel)
     return len(judges) >= max(min_judges, REJECT_MIN_JUDGES_FLOOR) and not dissent
@@ -608,6 +615,6 @@ def apply_verdicts(d: Decision, panel: Sequence[Verdict], p: Policy) -> tuple[De
     lead = lead_verdict(panel)
     if lead is None or not (d.outcome == REVIEW or d.uncertain):
         return d, "none"
-    if lead.verdict != "reject" or reject_confirmed(panel, p.reject_min_judges):
+    if lead.verdict != "reject" or reject_confirmed(panel, p.reject_min_judges, p.user_reject_final):
         return _apply_one(d, lead, p)
     return replace(d, reasons=tuple(dict.fromkeys((*d.reasons, UNCONFIRMED_REJECT)))), SECOND_JUDGE

@@ -134,6 +134,7 @@ def build_policy(settings: DecisionSettings, inputs: DecisionInputs) -> tuple[Po
         signal_weights=settings.signal_weights,
         uncertain_action=settings.uncertain_action,
         reject_min_judges=settings.reject_min_judges,
+        user_reject_final=settings.user_reject_final,
     )
     return policy, warnings
 
