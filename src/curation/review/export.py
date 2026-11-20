@@ -40,7 +40,7 @@ from curation.decision.inputs import DecisionInputs, digest_parts
 from curation.decision.run import STALE_VERDICT, committed_shards
 from curation.decision.settings import DecisionSettings
 from curation.decision.tables import DECISIONS_FILE, OCCURRENCE, QUEUE_FILE, STR_LIST
-from curation.decision.verdicts import bound_key, effective
+from curation.decision.verdicts import AGENT, bound_key, effective
 from curation.export import ExportSettings
 from curation.export.manifest import remove_of
 from curation.profile.paths import run_id_problem
@@ -102,6 +102,7 @@ BATCH_SCHEMA = pa.schema(
     ]
 )
 PENDING, FLAGGED = "pending", "flagged"  # protocol-bound: `review_queue.status`
+SECOND_JUDGE = "second_judge"  # protocol-bound: `review_queue.status` of an unconfirmed reject (decision 375)
 MONITOR_COLUMN = "monitor_sample"
 BATCH_FILE = re.compile(r"batch-([0-9]+)\.parquet")
 VERDICT_FILE = re.compile(r"verdicts-([0-9]+)\.parquet")
@@ -199,6 +200,7 @@ class ExportReport:
     items: int = 0
     skipped_in_batch: int = 0  # pending items already in a batch (unanswered, or answered and usable)
     skipped_unresolved: int = 0  # not pending: `unsure` or `refused` is final for the export
+    second_judge_items: int = 0  # unconfirmed rejects sent to another judge now (decision 375)
     no_folder_concept: int = (
         0  # folder-mode items with no route and no concept row for their folder (sent with none)
     )
@@ -249,14 +251,18 @@ def _pending(
     in_batch: set[tuple[str, str, str | None]],
     rs: ReviewSettings,
     run_id: str,
-) -> list[dict[str, Any]]:
-    """The `pending` rows, sorted; every `flagged` row not yet in a batch goes to the monitoring pool instead."""
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """The `pending` rows and the `second_judge` rows (an unconfirmed reject waiting for another judge, decision 375), each
+    sorted; every `flagged` row not yet in a batch goes to the monitoring pool instead."""
     rows: list[dict[str, Any]] = []
+    second: list[dict[str, Any]] = []
     for _ref, state in committed_shards(store, dsettings, inputs):
         key = next(f.key for f in state.files if f.key.rpartition("/")[2] == QUEUE_FILE)
         for r in store.read_table(state, key).to_pylist():
             if r["status"] == PENDING:
                 rows.append(r)
+            elif r["status"] == SECOND_JUDGE:
+                second.append(r)
             elif r["status"] == FLAGGED:
                 item = _item(r)
                 if item not in in_batch:
@@ -264,8 +270,9 @@ def _pending(
                     monitor.add(Candidate(key_, item, strata_of(r["queue_reason"], r["reasons"]), r))
             else:
                 report.skipped_unresolved += 1
-    rows.sort(key=lambda r: (r["occurrence_id"]["source_id"], r["occurrence_id"]["relative_path"]))
-    return rows
+    for group in (rows, second):
+        group.sort(key=lambda r: (r["occurrence_id"]["source_id"], r["occurrence_id"]["relative_path"]))
+    return rows, second
 
 
 def _thumb_refs(inputs: DecisionInputs, todo: Sequence[dict[str, Any]]) -> list[tuple[str, int] | None]:
@@ -423,7 +430,17 @@ def export_review(
     monitor = SampleBuilder(cap)
     for item, strata in earlier.items():
         monitor.add(Candidate(item_key(rs.monitor_sample_seed, run_id, item), item, tuple(strata)))
-    pending = _pending(store, dsettings, inputs, report, monitor, sent | outstanding, rs, run_id)
+    pending, again = _pending(store, dsettings, inputs, report, monitor, sent | outstanding, rs, run_id)
+    # decision 375: an unconfirmed reject goes to another judge unless a batch holding it is still unanswered. The agents
+    # that already judged the item (any verdict, any run) are barred from its new batch through `exclude_agents`, the
+    # column the runner and the import already enforce (R-007), so the second judge is never the first judge again
+    second = [r for r in again if _item(r) not in outstanding]
+    judged: dict[tuple[str, str, str | None], set[str]] = defaultdict(set)
+    if second:
+        want = {_item(r) for r in second}
+        for v in inputs.verdicts():
+            if v["source"] == AGENT and v["agent"] is not None and bound_key(v) in want:
+                judged[bound_key(v)].add(v["agent"])
     fresh = [c for c in monitor.choose() if c.item not in earlier]
     sample = fresh if cap is None else fresh[: max(0, cap - len(earlier))]
     report.monitor_pool = monitor.pool - len(earlier)
@@ -453,8 +470,14 @@ def export_review(
         report.audit_sent_before = len(audit_sent & {c.item for c in picked.chosen})
         audit_drawn = picked.drawn
         audit_rows = [c.row for c in picked.chosen if c.item not in audit_sent]
-    if not todo and not audit_rows:
+    if not todo and not second and not audit_rows:
         return report
+    # the second-judge items fill batches of their own, so the agents barred for them never bar a first-line item
+    todo = [*second, *todo]
+    bounds = [(s, min(s + rs.batch_size, len(second))) for s in range(0, len(second), rs.batch_size)] + [
+        (s, min(s + rs.batch_size, len(todo))) for s in range(len(second), len(todo), rs.batch_size)
+    ]
+    report.second_judge_items = len(second)
     # v2 (T-NOREVIEW): the batches also carry the monitoring sample of the occurrences kept in doubt
     digest = digest_parts("review.export.v2", inputs.global_digest(), dsettings.stage_hash)
     audit_digest = digest_parts(
@@ -506,7 +529,10 @@ def export_review(
         (rows carrying `audit`) has its own digest and no cross-family check (it measures removals, no second judge)."""
         sheet_key = f"{prefix}/batch-{number}.{_EXT[rs.format]}"
         occs = [(r["occurrence_id"]["source_id"], r["occurrence_id"]["relative_path"]) for r in chunk]
-        excluded = exclude_agents(labels_gt, occs)
+        # decision 375: the families that already judged a second-judge item are barred from its batch
+        excluded = sorted(
+            {*exclude_agents(labels_gt, occs), *(a for r in chunk for a in judged.get(_item(r), ()))}
+        )
         is_audit = bool(chunk) and chunk[0].get(AUDIT_COLUMN) is not None
         cross = not is_audit and cross_family_sampled(
             rs.cross_family_seed, run_id, number, rs.cross_family_fraction
@@ -586,17 +612,16 @@ def export_review(
     # T-RESOPT-CONCEPTS (decision 296): one reader pool for the whole export; the thumbnails of the next
     # `review.run.read_ahead_batches` batches are read while the current batch renders, so at most 1 + that many
     # batches of thumbnail bytes are held. The batches, their order and their bytes do not change.
-    starts = list(range(0, len(todo), rs.batch_size))
     reads: deque[list[Future[bytes | None]]] = deque()
     images: list[bytes | None] = []
     pool = ThreadPoolExecutor(max_workers=rs.workers, thread_name_prefix="review-read")
     try:
-        for index, start in enumerate(starts):
-            for ahead in starts[index + len(reads) : index + 1 + rs.read_ahead_batches]:
-                reads.append([pool.submit(read, r) for r in thumbs[ahead : ahead + rs.batch_size]])
+        for index, (start, end) in enumerate(bounds):
+            for a, b in bounds[index + len(reads) : index + 1 + rs.read_ahead_batches]:
+                reads.append([pool.submit(read, r) for r in thumbs[a:b]])
             images = [f.result() for f in reads.popleft()]
             number += 1
-            emit(number, todo[start : start + rs.batch_size], thumbs[start : start + rs.batch_size], images)
+            emit(number, todo[start:end], thumbs[start:end], images)
             images.clear()  # fix round 1 (RC2): this batch is gone before the next window is read
         # T-024: the audit batches, one batch in memory at a time. A removed duplicate takes two cells (the item, then its
         # cluster representative labelled `<n>R`) when the sheet has room for the pair.

@@ -1853,6 +1853,7 @@
         "recall_target",
         "review_budget_fraction",
         "uncertain_action",
+        "reject_min_judges",
         "vlm_present_p_min",
         "vlm_absent_p_max",
         "vlm_candidate_present_p_min",
@@ -1874,6 +1875,7 @@
             "folder_unhealthy": {"enum": ["review", "keep_flagged"]}
           }
         },
+        "reject_min_judges": {"type": "integer", "minimum": 2},
         "vlm_present_p_min": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]},
         "vlm_absent_p_max": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]},
         "vlm_candidate_present_p_min": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]},

@@ -34,6 +34,7 @@ from .enums import (
     NUDENET_RUN_MODES,
     ONNX_PROVIDERS,
     OUTCOMES,
+    REJECT_MIN_JUDGES_FLOOR,
     RELATIONS,
     SAMPLING_NAMES,
     STORAGE_BACKENDS,
@@ -1172,6 +1173,9 @@ def build_profile_spec() -> Obj:
             uncertain_action=obj(
                 **cast(dict[str, Any], {kind: enum(*UNCERTAIN_ACTIONS) for kind in DOUBT_KINDS})
             ),
+            # decision 375 (R-001): independent judges (agent families or the user) that must reject before a review
+            # `reject` removes an image; below 2 is refused (a safety floor, never a deployment choice)
+            reject_min_judges=integer(min=REJECT_MIN_JUDGES_FLOOR),
             # T-012 piece 3 (S8): the calibrated VLM probability of an own or candidate request is `present` at or above
             # the first and `absent` at or below the second (R-006: fitted per mode and model, never 0.5)
             vlm_present_p_min=fraction(FG),

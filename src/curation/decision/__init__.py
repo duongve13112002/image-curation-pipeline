@@ -12,7 +12,7 @@ from .errors import (
     DecisionPopulationError,
 )
 from .inputs import DecisionInputs, ShardData, ShardRef, SourceRelations, StorageDecisionInputs
-from .policy import Decision, Facts, Policy, RouteFact, Verdict, apply_verdict, decide
+from .policy import Decision, Facts, Policy, RouteFact, Verdict, apply_verdicts, decide
 from .run import DecideSummary, ShardResult, build_policy, run_decisions
 from .settings import DecisionSettings
 from .tables import DECISIONS_SCHEMA, QUEUE_SCHEMA, STAGE
@@ -43,7 +43,7 @@ __all__ = [
     "StorageDecisionInputs",
     "TagBook",
     "Verdict",
-    "apply_verdict",
+    "apply_verdicts",
     "build_policy",
     "decide",
     "run_decisions",
