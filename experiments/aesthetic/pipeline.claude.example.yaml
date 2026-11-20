@@ -10,7 +10,7 @@ purpose: smoke
 vlm:
   backends:
     cloud_claude:
-      max_concurrency: 4
+      max_concurrency: 8                                 # decision 388, T-CONC8 (tasks/active/T-CONC8.md): 2.04x faster than 4, 0 x 429, 0 retries; the experiment profile's `vlm.*` repeats it
       timeout_s: 120
       retries: {max: 2, backoff_s: 2.0, max_retry_after_s: 30, jitter: 0.1}
       thinking_off_wire: {thinking: {type: disabled}}   # N127: the fragment the model named in decision 88 takes; it depends on the model

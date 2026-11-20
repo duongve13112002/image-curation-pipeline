@@ -54,31 +54,22 @@ def test_two_independent_judges_remove_and_the_user_counts_as_a_judge() -> None:
         assert (d.outcome, d.reasons, state) == ("reject", ("REVIEW_REJECT",), "applied")
 
 
-def test_a_lone_user_reject_is_one_judge_and_does_not_remove() -> None:
-    d, state = apply_verdicts(queued(), [rej(USER)], policy())
+def test_with_the_key_off_a_lone_user_reject_is_one_judge_and_does_not_remove() -> None:
+    """Decision 375 restored: `decision.user_reject_final: false` makes the user one judge like any agent."""
+    off = policy(user_reject_final=False)
+    d, state = apply_verdicts(queued(), [rej(USER)], off)
+    assert (d.outcome, state) == ("review", "second_judge")
+    d, state = apply_verdicts(queued(), [rej(USER), keep(A)], off)  # dissent blocks, as before decision 387
     assert (d.outcome, state) == ("review", "second_judge")
 
 
-def test_a_reject_plus_a_keep_stays_kept_and_asks_for_a_judge() -> None:
-    d, state = apply_verdicts(queued(), [rej(A), keep(B)], policy())
-    assert (d.outcome, d.reasons, state) == (
-        "review",
-        ("UNCERTAIN_CONCEPT", "UNCONFIRMED_REJECT"),
-        "second_judge",
-    )
-    # two rejects with a dissenting keep are doubt too
-    d, state = apply_verdicts(queued(), [rej(A), rej(B), keep(C)], policy())
-    assert (d.outcome, state) == ("review", "second_judge")
+# ---- decision 387: a user reject is final -------------------------------------------------------------------------------
+FINAL = policy(user_reject_final=True)
 
 
-def test_the_users_own_keep_outranks_any_number_of_agent_rejects() -> None:
-    d, state = apply_verdicts(queued(), [keep(USER), rej(A), rej(B), rej(C)], policy())
-    assert (d.outcome, d.tags, state) == ("keep", ("Dog",), "applied")
-    d, state = apply_verdicts(queued(), [Verdict("unsure", (), USER), rej(A), rej(B)], policy())
-    assert (d.outcome, d.reasons, state) == ("review", ("UNRESOLVED_REVIEW",), "unresolved")
-
-
-def test_kept_in_doubt_stays_kept_with_uncertain_and_the_code() -> None:
+def test_a_lone_user_reject_is_final_and_removes() -> None:
+    d, state = apply_verdicts(queued(), [rej(USER)], FINAL)
+    assert (d.outcome, d.tags, d.reasons, state) == ("reject", (), ("REVIEW_REJECT",), "applied")
     held = Decision(
         "keep",
         ("Dog",),
@@ -87,32 +78,36 @@ def test_kept_in_doubt_stays_kept_with_uncertain_and_the_code() -> None:
         queue_reason="x",
         uncertain=True,
     )
-    d, state = apply_verdicts(held, [rej(A)], policy())
-    assert (d.outcome, d.tags, d.uncertain, state) == ("keep", ("Dog",), True, "second_judge")
-    assert d.reasons == ("UNCERTAIN_CONCEPT", "UNCONFIRMED_REJECT") and "uncertain" in d.flags
-    d, state = apply_verdicts(held, [rej(A), rej(B)], policy())
+    d, state = apply_verdicts(held, [rej(USER)], FINAL)  # a kept-in-doubt image too
     assert (d.outcome, d.uncertain, d.reasons, state) == ("reject", False, ("REVIEW_REJECT",), "applied")
 
 
-def test_a_higher_minimum_needs_that_many_judges() -> None:
-    p = policy(reject_min_judges=3)
-    assert apply_verdicts(queued(), [rej(A), rej(B)], p)[0].outcome == "review"
-    assert apply_verdicts(queued(), [rej(A), rej(B), rej(C)], p)[0].outcome == "reject"
-    assert reject_confirmed([rej(A), rej(B), rej(C)], 3) and not reject_confirmed([rej(A), rej(B)], 3)
+def test_a_user_reject_beats_an_agent_keep_the_user_is_gold() -> None:
+    for pan in ([rej(USER), keep(A)], [keep(A), rej(USER), keep(B)], [rej(USER), rej(A), keep(B)]):
+        d, state = apply_verdicts(queued(), pan, FINAL)
+        assert (d.outcome, state) == ("reject", "applied")
 
 
-def test_the_floor_is_a_safety_invariant_in_the_policy_and_in_the_check() -> None:
-    assert REJECT_MIN_JUDGES_FLOOR == 2
-    for low in (1, 0, -1):
-        with pytest.raises(DecisionInputError, match="floor"):
-            policy(reject_min_judges=low)
-    assert not reject_confirmed([rej(A)], 1)  # the check clamps to the floor even when handed a lower number
+def test_a_user_keep_beats_agent_rejects_with_the_key_on() -> None:
+    d, state = apply_verdicts(queued(), [keep(USER), rej(A), rej(B), rej(C)], FINAL)
+    assert (d.outcome, d.tags, state) == ("keep", ("Dog",), "applied")
 
 
-def test_the_lead_verdict_and_the_empty_panel() -> None:
-    assert lead_verdict([]) is None and apply_verdicts(queued(), [], policy())[1] == "none"
-    assert lead_verdict([keep(A), rej(B)]) == rej(B)  # a reject stays visible
-    assert lead_verdict([Verdict("unsure", (), A), keep(B)]) == keep(B)
+def test_a_user_unsure_or_refused_is_not_a_reject_and_agent_rejects_stay_ruled_by_the_floor() -> None:
+    for kind in ("unsure", "refused"):
+        user = Verdict(kind, (), USER)
+        d, state = apply_verdicts(queued(), [user, rej(A), rej(B)], FINAL)
+        assert (d.outcome, d.reasons, state) == ("review", ("UNRESOLVED_REVIEW",), "unresolved")
+        d, state = apply_verdicts(queued(), [user], FINAL)
+        assert (d.outcome, state) == ("review", "unresolved")
+
+
+def test_agents_alone_keep_the_two_judge_floor_with_the_key_on() -> None:
+    assert apply_verdicts(queued(), [rej(A)], FINAL)[0].outcome == "review"
+    assert apply_verdicts(queued(), [rej(A), rej(B)], FINAL)[0].outcome == "reject"
+    assert apply_verdicts(queued(), [rej(A), rej(B), keep(C)], FINAL)[0].outcome == "review"
+    assert not reject_confirmed([rej(A)], 2, True) and reject_confirmed([rej(USER)], 2, True)
+    assert not reject_confirmed([rej(USER)], 2, False)
 
 
 # ---- independence is read from the verdict rows' own provenance columns -------------------------------------------------
@@ -216,6 +211,76 @@ def test_property_a_decision_that_is_not_queued_is_never_touched(pan: list[Verdi
     assert apply_verdicts(clean, pan, policy()) == (clean, "none")
 
 
+@given(panels())
+def test_property_with_the_key_on_a_user_reject_removes_and_otherwise_the_floor_rules(
+    pan: list[Verdict],
+) -> None:
+    d, _ = apply_verdicts(queued(), pan, FINAL)
+    user = next((v for v in pan if v.judge == USER), None)
+    if user is not None and user.verdict == "reject":
+        assert d.outcome == "reject"
+    elif user is None or user.verdict == "reject":
+        assert (d.outcome == "reject") == _removable(pan, 2)
+    else:
+        assert d.outcome != "reject"
+
+
+def test_a_reject_plus_a_keep_stays_kept_and_asks_for_a_judge() -> None:
+    d, state = apply_verdicts(queued(), [rej(A), keep(B)], policy())
+    assert (d.outcome, d.reasons, state) == (
+        "review",
+        ("UNCERTAIN_CONCEPT", "UNCONFIRMED_REJECT"),
+        "second_judge",
+    )
+    # two rejects with a dissenting keep are doubt too
+    d, state = apply_verdicts(queued(), [rej(A), rej(B), keep(C)], policy())
+    assert (d.outcome, state) == ("review", "second_judge")
+
+
+def test_the_users_own_keep_outranks_any_number_of_agent_rejects() -> None:
+    d, state = apply_verdicts(queued(), [keep(USER), rej(A), rej(B), rej(C)], policy())
+    assert (d.outcome, d.tags, state) == ("keep", ("Dog",), "applied")
+    d, state = apply_verdicts(queued(), [Verdict("unsure", (), USER), rej(A), rej(B)], policy())
+    assert (d.outcome, d.reasons, state) == ("review", ("UNRESOLVED_REVIEW",), "unresolved")
+
+
+def test_kept_in_doubt_stays_kept_with_uncertain_and_the_code() -> None:
+    held = Decision(
+        "keep",
+        ("Dog",),
+        flags=("uncertain",),
+        reasons=("UNCERTAIN_CONCEPT",),
+        queue_reason="x",
+        uncertain=True,
+    )
+    d, state = apply_verdicts(held, [rej(A)], policy())
+    assert (d.outcome, d.tags, d.uncertain, state) == ("keep", ("Dog",), True, "second_judge")
+    assert d.reasons == ("UNCERTAIN_CONCEPT", "UNCONFIRMED_REJECT") and "uncertain" in d.flags
+    d, state = apply_verdicts(held, [rej(A), rej(B)], policy())
+    assert (d.outcome, d.uncertain, d.reasons, state) == ("reject", False, ("REVIEW_REJECT",), "applied")
+
+
+def test_a_higher_minimum_needs_that_many_judges() -> None:
+    p = policy(reject_min_judges=3)
+    assert apply_verdicts(queued(), [rej(A), rej(B)], p)[0].outcome == "review"
+    assert apply_verdicts(queued(), [rej(A), rej(B), rej(C)], p)[0].outcome == "reject"
+    assert reject_confirmed([rej(A), rej(B), rej(C)], 3) and not reject_confirmed([rej(A), rej(B)], 3)
+
+
+def test_the_floor_is_a_safety_invariant_in_the_policy_and_in_the_check() -> None:
+    assert REJECT_MIN_JUDGES_FLOOR == 2
+    for low in (1, 0, -1):
+        with pytest.raises(DecisionInputError, match="floor"):
+            policy(reject_min_judges=low)
+    assert not reject_confirmed([rej(A)], 1)  # the check clamps to the floor even when handed a lower number
+
+
+def test_the_lead_verdict_and_the_empty_panel() -> None:
+    assert lead_verdict([]) is None and apply_verdicts(queued(), [], policy())[1] == "none"
+    assert lead_verdict([keep(A), rej(B)]) == rej(B)  # a reject stays visible
+    assert lead_verdict([Verdict("unsure", (), A), keep(B)]) == keep(B)
+
+
 # ---- the settings key ------------------------------------------------------------------------------------------------
 def test_the_key_reaches_the_policy_and_a_non_default_value_is_read() -> None:
     from test_s8_settings import _InputsDouble
@@ -233,6 +298,31 @@ def test_the_key_reaches_the_policy_and_a_non_default_value_is_read() -> None:
 def test_a_value_below_the_floor_or_of_another_type_is_refused_with_its_key(bad: Any) -> None:
     with pytest.raises(DecisionConfigError, match=r"decision\.reject_min_judges"):
         settings(set_in(values(), "decision.reject_min_judges", bad))
+
+
+def test_the_user_reject_key_reaches_the_policy_and_both_values_are_read() -> None:
+    from test_s8_settings import _InputsDouble
+
+    from curation.decision.run import build_policy
+
+    assert settings().user_reject_final is True
+    off = settings(set_in(values(), "decision.user_reject_final", False))
+    assert off.user_reject_final is False
+    assert build_policy(off, _InputsDouble())[0].user_reject_final is False  # type: ignore[arg-type]
+    assert build_policy(settings(), _InputsDouble())[0].user_reject_final is True  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad", [1, 0, "true", "yes", None, 2.5, Sentinel("fit_from_gt")])
+def test_a_non_boolean_user_reject_key_is_refused_with_its_key(bad: Any) -> None:
+    with pytest.raises(DecisionConfigError, match=r"decision\.user_reject_final"):
+        settings(set_in(values(), "decision.user_reject_final", bad))
+
+
+def test_a_missing_user_reject_key_is_refused_never_defaulted() -> None:
+    v = copy.deepcopy(values())
+    del v["decision"]["user_reject_final"]
+    with pytest.raises(DecisionConfigError, match=r"decision\.user_reject_final is missing"):
+        settings(v)
 
 
 def test_a_missing_key_is_refused_never_defaulted() -> None:
@@ -290,6 +380,24 @@ def test_stage_user_plus_one_agent_remove_and_a_dissenting_keep_blocks(root: Pat
     user = second(base, None, source="user")
     store, w, _ = run(root, [user, second(base, "judge-1")])
     assert rows_of(store, w, DECISIONS_FILE)[("a", "dogs/2.jpg")]["outcome"] == "reject"
+
+
+def test_stage_a_lone_user_reject_removes_with_the_key_on_and_waits_with_it_off(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> None:
+    user = second(verdict("dogs/2.jpg", "reject"), None, source="user")
+    p1 = tmp_path_factory.mktemp("u1") / "p"
+    p1.mkdir()
+    store, w, _ = run(p1, [user])
+    d = rows_of(store, w, DECISIONS_FILE)[("a", "dogs/2.jpg")]
+    assert (d["outcome"], d["reasons"]) == ("reject", ["REVIEW_REJECT"])
+    assert ("a", "dogs/2.jpg") not in rows_of(store, w, QUEUE_FILE)
+    p2 = tmp_path_factory.mktemp("u2") / "p"
+    p2.mkdir()
+    store, w, _ = run(p2, [user], settings(set_in(values(), "decision.user_reject_final", False)))
+    d = rows_of(store, w, DECISIONS_FILE)[("a", "dogs/2.jpg")]
+    assert d["outcome"] == "review" and d["reasons"][-1] == "UNCONFIRMED_REJECT"
+    assert rows_of(store, w, QUEUE_FILE)[("a", "dogs/2.jpg")]["status"] == "second_judge"
 
 
 def test_stage_dissent_keeps_the_image(tmp_path_factory: pytest.TempPathFactory) -> None:

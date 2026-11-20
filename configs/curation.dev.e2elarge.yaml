@@ -113,7 +113,7 @@ vlm:
       timeout_s: 60
       retries: {max: 2, backoff_s: 1.0, max_retry_after_s: 30, jitter: 0.25}
     cloud_claude:                       # model id claude-haiku-5-5: inherited from curation.example.yaml:485; the earlier Haiku runs used it (T-VLMCAL, fit key of vlmcal-fit-3)
-      max_concurrency: 4                # [HAIKU] experiments/aesthetic/pipeline.claude.example.yaml:13 and the T-VLMCAL full-run proposal; EXAMPLE value, the rate limit of the key is unknown (the pilot checks)
+      max_concurrency: 8                # [HAIKU] decision 388, measured in T-CONC8 (tasks/active/T-CONC8.md): 2.04x faster than 4, 0 x 429, 0 retries; the same value as experiments/aesthetic/pipeline.claude.example.yaml:13. EXAMPLE value for this key and tier, not a limit
       timeout_s: 120                    # [HAIKU] aesthetic Claude profile :14
       retries: {max: 2, backoff_s: 2.0, max_retry_after_s: 30, jitter: 0.1}   # [HAIKU] aesthetic Claude profile :15; every attempt is a counted ledger object
       thinking_off_wire: {thinking: {type: disabled}}   # [HAIKU] N127: the fragment Haiku 5.5 takes (T-ROW8B row8b.yaml:75)
