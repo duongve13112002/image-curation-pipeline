@@ -6,7 +6,10 @@
 schema_version: 1
 
 pool:
-  label_tables: [data/e2elarge/label_table.parquet]   # the oracle: key rows of both sides (read only)
+  # The oracle: key rows of both sides (read only). Every `key_sources` build below needs its table listed here
+  # (the loader refuses otherwise): the extras build holds the key rows of 385 calibration dev items that
+  # the first full run lost as `no_key_row` when only the main table was listed.
+  label_tables: [data/e2elarge/label_table.parquet, data/e2elarge-x2/label_table.parquet]
   s7_exports: [runs/e2elarge/al-pool/cal/vlm_calls.parquet]   # export-run of vlm2-fit-layer.yaml (5 cal sources, chunk set e2e-cal)
   side: calibration          # never held_out
   fit_split: dev             # selection draws from the fit's dev rows only

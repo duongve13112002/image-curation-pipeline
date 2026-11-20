@@ -535,7 +535,9 @@ class S9World:
         finally:
             store.close("check")
 
-    def publish(self, run_id: str, manifests: dict[str, list[dict[str, Any]]]) -> None:
+    def publish(
+        self, run_id: str, manifests: dict[str, list[dict[str, Any]]], *, write_latest: bool = True
+    ) -> None:
         store = self.store(f"{run_id}-w")
         try:
             with store.shard_writer(
@@ -547,7 +549,8 @@ class S9World:
                 w.write_bytes(
                     "report.json", json.dumps({"built_by_run": run_id, "format": "parquet"}).encode()
                 )
-            export_publish(store, store.read_state(al.S9_STAGE, al.S9_SHARD))
+            if write_latest:  # False: a committed shard whose publish never ran
+                export_publish(store, store.read_state(al.S9_STAGE, al.S9_SHARD))
         finally:
             store.close(f"{run_id}-w")
 
@@ -736,6 +739,104 @@ def test_published_rows_refuse_another_profile_an_altered_latest_and_altered_man
         s9.overwrite(store, latest["manifests"]["src"], b"altered bytes")
         with pytest.raises(al.AlError, match="not the published one"):
             al.published_rows(store, S9World.STAGE_HASH)
+
+
+def test_published_rows_refuse_a_missing_or_unparseable_latest_and_a_manifest_without_a_file_entry(
+    built: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    s9 = S9World(built, monkeypatch, "s9d")
+    row = {"relative_path": "a.jpg", "remove": False, "tags": ["t"], "uncertain": False, "generated_tags": []}
+    s9.publish("run-a", {"src": [row]}, write_latest=False)  # committed shard, publish never ran
+    with s9.opened() as store:
+        with pytest.raises(al.AlError, match="exports/latest.json is missing"):
+            al.published_rows(store, S9World.STAGE_HASH)
+    s9.publish("run-b", {"src": [row]})
+    with s9.opened() as store:
+        latest = json.loads(store.backend.read(al.LATEST_KEY))
+        for junk in (b"{not json", b"\xff\xfe"):
+            s9.overwrite(store, al.LATEST_KEY, junk)
+            with pytest.raises(al.AlError, match="is not valid JSON"):
+                al.published_rows(store, S9World.STAGE_HASH)
+        s9.overwrite(
+            store, al.LATEST_KEY, b"[]"
+        )  # valid JSON of the wrong shape: refused as not the committed one
+        with pytest.raises(al.AlError, match="does not name the committed"):
+            al.published_rows(store, S9World.STAGE_HASH)
+        # `latest.json` that equals what the shard derives but lists no file entry for a named manifest: an AlError
+        key = latest["manifests"]["src"]
+        broken = {**latest, "files": {k: v for k, v in latest["files"].items() if k != key}}
+        s9.overwrite(store, al.LATEST_KEY, json.dumps(broken).encode())
+        monkeypatch.setattr(al, "expected_latest", lambda _store, _state: broken)
+        with pytest.raises(al.AlError, match="lists no file entry"):
+            al.published_rows(store, S9World.STAGE_HASH)
+
+
+def test_key_sources_whose_label_table_is_not_listed_in_the_pool_are_refused(project: Path) -> None:
+    extra = project / "built2"
+    (extra / "key").mkdir(parents=True)
+    (extra / "key_index.json").write_text("{}", encoding="utf-8")
+    pq.write_table(pa.table({"x": [1]}), project / "built" / al.KEY_LABEL_FILE)
+    pq.write_table(pa.table({"x": [1]}), extra / al.KEY_LABEL_FILE)
+    pool = {**_config_dict()["pool"], "label_tables": ["built/label_table.parquet"]}
+    with pytest.raises(al.AlError, match=r"built2.*does not list"):
+        cfg_of(project, pool=pool, key_sources=["built", "built2"])
+    with pytest.raises(al.AlError, match=r"built.*does not list"):  # the first build's table unlisted too
+        cfg_of(project, pool={**pool, "label_tables": ["labels.parquet"]}, key_sources=["built"])
+    both = {**pool, "label_tables": ["built/label_table.parquet", "built2/label_table.parquet"]}
+    cfg = cfg_of(project, pool=both, key_sources=["built", "built2"])  # override: every table listed
+    assert [p.name for p in cfg.key_sources] == ["built", "built2"]
+    # a build without a label table (the tiny fixtures) needs none: the check is about a table that exists
+    assert cfg_of(project, key_sources=["built2"], pool=both).key_sources[0].name == "built2"
+    (project / "built2" / al.KEY_LABEL_FILE).unlink()
+    assert cfg_of(project, pool=pool, key_sources=["built", "built2"]).key_sources
+
+
+def test_the_shipped_example_lists_the_label_table_of_every_key_source() -> None:
+    raw = yaml.safe_load((HERE / "al.example.yaml").read_text(encoding="utf-8"))
+    listed = {Path(p).as_posix() for p in raw["pool"]["label_tables"]}
+    assert {f"{Path(k).as_posix()}/{al.KEY_LABEL_FILE}" for k in raw["key_sources"]} <= listed
+
+
+def test_a_key_source_that_holds_none_of_the_scenarios_is_refused_in_the_fit(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = cfg_of(project)
+    stages = al.CommandStages(cfg, project, run=Recorder(project))
+    rd = cfg.output_dir / "r"
+    monkeypatch.setattr(al, "profile_storage", lambda profile, root: None)
+    monkeypatch.setattr(al, "install_filtered_key", lambda *a, **k: [])
+    with pytest.raises(al.AlError, match="holds none of the configured"):
+        stages.fit(frozenset(), rd, "t")
+
+
+def test_the_default_log_is_flushed_and_the_simulation_flushes_stdout_before_its_loop(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    flushed: list[bool] = []
+
+    class Out:
+        def write(self, s: str) -> int:
+            return len(s)
+
+        def flush(self) -> None:
+            flushed.append(True)
+
+    monkeypatch.setattr(al.sys, "stdout", Out())
+    al.say("x")
+    assert flushed == [True]  # print(..., flush=True) reached the stream's flush
+    flushed.clear()
+    cfg = type("C", (), {"side": "calibration", "fit_split": "dev"})()
+
+    class Stop(Exception):
+        pass
+
+    def prepare(_self: object) -> None:  # the first stage call: the flush must have happened before it
+        raise Stop
+
+    stages = type("S", (), {"prepare": prepare})()
+    with pytest.raises(Stop):
+        al.run_simulation(cfg, stages, [], {})  # type: ignore[arg-type]
+    assert flushed  # the caller's earlier prints are out before round 0 starts
 
 
 def test_cli_refuses_a_bad_config_with_exit_2(project: Path, capsys: pytest.CaptureFixture[str]) -> None:

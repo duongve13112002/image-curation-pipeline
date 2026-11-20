@@ -61,6 +61,9 @@ from .split import CALIBRATION, DEV, HELD_OUT, TEST
 
 UNCERTAINTY, RANDOM, MONITOR = "uncertainty", "random", "monitor_stratified"
 RULES = (UNCERTAINTY, RANDOM, MONITOR)  # protocol-bound registry of selection rules
+KEY_LABEL_FILE = (
+    "label_table.parquet"  # artifact-bound: the file name every key build (`build`, `extras`) writes
+)
 PAID_CALL_CEILING = 6000  # safety-bound: decision 372 (at most 6,000 new calls for the simulation)
 FIXED_TEST_LABELS = ("free", "counted")
 SPLIT_NAMES = (DEV, TEST)
@@ -75,6 +78,11 @@ ItemId = tuple[str, str]  # (source id, relative path in the source) = the key's
 
 class AlError(ValueError):
     """A refusal: a bad configuration value, a leak guard, or a spend guard."""
+
+
+def say(message: str) -> None:
+    """The default log line: flushed at once, so a redirected log shows progress while a long run is going."""
+    print(message, flush=True)
 
 
 class PaidCallRefused(AlError):
@@ -257,6 +265,18 @@ def load_config(path: Path, project_root: Path) -> AlConfig:
         _inside(root, p, "pool.label_tables", exists=True)
         for p in _names(pool["label_tables"], "pool.label_tables")
     )
+    key_sources = tuple(
+        _inside(root, p, "key_sources", exists=True) for p in _names(raw["key_sources"], "key_sources")
+    )
+    # A key build whose label table is not an oracle input would drop all its answered items as `no_key_row`.
+    unlisted = [
+        k for k in key_sources if (k / KEY_LABEL_FILE).is_file() and k / KEY_LABEL_FILE not in label_tables
+    ]
+    if unlisted:
+        raise AlError(
+            f"`key_sources` {[k.relative_to(root).as_posix() for k in unlisted]} hold a {KEY_LABEL_FILE} that "
+            "`pool.label_tables` does not list: its items would have no oracle label; list it there"
+        )
     inputs = {
         "cal_profile": _inside(root, raw["cal_profile"], "cal_profile", exists=True),
         "held_profile": _inside(root, raw["held_profile"], "held_profile", exists=True),
@@ -285,7 +305,7 @@ def load_config(path: Path, project_root: Path) -> AlConfig:
         paid_call_cap=cap,
         cal=cal,
         held=held,
-        key_sources=tuple(_inside(root, p, "key_sources", exists=True) for p in _names(raw["key_sources"], "key_sources")),
+        key_sources=key_sources,
         cal_profile=inputs["cal_profile"],
         held_profile=inputs["held_profile"],
         base_overlay=inputs["base_overlay"],
@@ -590,7 +610,7 @@ class CommandStages:
     """Live stages: copies of the two data roots and the key stores under the project, then the unchanged commands."""
 
     def __init__(
-        self, cfg: AlConfig, project_root: Path, run: Runner = run_command, log: Callable[[str], None] = print
+        self, cfg: AlConfig, project_root: Path, run: Runner = run_command, log: Callable[[str], None] = say
     ) -> None:
         self.cfg, self.root, self._run, self._log = cfg, resolve(project_root), run, log
 
@@ -694,8 +714,8 @@ class CommandStages:
         overlay.write_text(text, encoding="utf-8", newline="\n")
         profile = self.fit_profile(round_dir, overlay)
         settings = profile_storage(profile, self.root)
-        for n, _ in enumerate(self.cfg.key_sources):
-            install_filtered_key(
+        for n, src in enumerate(self.cfg.key_sources):
+            installed = install_filtered_key(
                 self.cfg.output_dir / "key-src" / str(n),
                 settings,
                 self.root,
@@ -703,6 +723,9 @@ class CommandStages:
                 self.cfg.scenarios,
                 run_id=f"{tag}-key{n}",
             )
+            # a listed build that feeds the fit nothing is a configuration error, not a skip
+            if not installed:
+                raise AlError(f"`key_sources` {str(src)!r} holds none of the configured `scenarios`")
         argv = ["-m", "curation.fit", "--profile", str(profile), "--project-root", str(self.root), "--run-id", f"{tag}-fit",
                 "--overlay", str(overlay), "--vlm-calls", "--calibration-only"]  # fmt: skip
         for sid in self.cfg.scenarios:
@@ -776,7 +799,11 @@ def published_rows(store: Any, export_stage_hash: str) -> list[dict[str, Any]]:
         raise AlError(f"{LATEST_KEY} does not name the committed S9 shard exactly: refusing to score it")
     rows: list[dict[str, Any]] = []
     for sid, key in sorted(latest["manifests"].items()):
-        entry = latest["files"][key]
+        entry = latest["files"].get(key)
+        if entry is None:
+            raise AlError(
+                f"{LATEST_KEY} names the manifest {key} of source {sid!r} but lists no file entry for it"
+            )
         data = store.backend.read(key) if store.stat(key) is not None else None
         if data is None or len(data) != entry["size"] or hashlib.sha256(data).hexdigest() != entry["sha256"]:
             raise AlError(f"the manifest {key} of source {sid!r} is missing or not the published one")
@@ -843,9 +870,10 @@ def run_simulation(
     stages: Stages,
     pool: Sequence[PoolItem],
     labels: Mapping[ItemId, Mapping[str, Any]],
-    log: Callable[[str], None] = print,
+    log: Callable[[str], None] = say,
 ) -> list[dict[str, Any]]:
     """Every (seed, rule) track, round 0 to `rounds`; a finished round whose state key matches is `resumed`."""
+    sys.stdout.flush()  # the caller's pool statistics reach a redirected log before the long loop, not at exit
     assert_selectable([p.key for p in pool], labels, cfg.side, cfg.fit_split)
     stages.prepare()
     out = cfg.output_dir
