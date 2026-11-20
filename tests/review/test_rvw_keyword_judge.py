@@ -444,6 +444,21 @@ def test_a_judge_named_in_exclude_agents_is_refused_at_import_even_if_a_file_exi
         import_keyword_judgments(store, RUN, 1)
 
 
+def test_a_case_or_space_variant_of_a_barred_family_is_barred_at_import_and_in_the_plan(root: Path) -> None:
+    store, log = exported(root), root / "calls.log"
+    judge(store, root, {"A": provider("A", "ok", log)})
+    key = f"{PREFIX}/keyword-1.parquet"
+    batch = read_parquet(store, key)
+    rows = [{**r, "exclude_agents": [" a "]} for r in batch.to_pylist()]
+    _put_table(store, key, pa.Table.from_pylist(rows, schema=batch.schema))
+    plan = "\n".join(
+        plan_keyword_judge(store, keyword_agents(project(root), {"A": provider("A", "ok", log)}), RUN)
+    )
+    assert "sheet 1:" in plan and "eligible []" in plan.split("sheet 1:")[1].split("sheet 2:")[0]
+    with pytest.raises(SilverError, match=r"in the exclude_agents of .* \(R-007\)"):
+        import_keyword_judgments(store, RUN, 1)
+
+
 def test_judgments_of_a_batch_that_does_not_exist_are_refused(root: Path) -> None:
     store, log = exported(root), root / "calls.log"
     judge(store, root, {"A": provider("A", "ok", log)})

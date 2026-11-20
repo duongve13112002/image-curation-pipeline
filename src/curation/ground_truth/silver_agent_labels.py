@@ -27,6 +27,7 @@ from typing import Any
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from curation.agent_family import barred as family_barred
 from curation.review.export import numbered, read_parquet, review_prefix
 from curation.storage import Storage, shard_id_for
 from curation.storage.errors import ObjectNotFound
@@ -200,7 +201,7 @@ def _check_judgments(
             e["silver_run_id"],
         ):
             raise SilverError(f"{name}: {k} does not carry its batch row's sheet, split or run")
-        if r["agent"] in e["barred"]:
+        if family_barred([r["agent"]], e["barred"]):
             raise SilverError(f"{name}: agent {r['agent']!r} is in the exclude_agents of {k} (R-007)")
         if r["schema_id"] != SCHEMA_ID:
             raise SilverError(f"{name}: schema_id {r['schema_id']!r} is not {SCHEMA_ID!r}")

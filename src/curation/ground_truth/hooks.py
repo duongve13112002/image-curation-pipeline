@@ -14,6 +14,7 @@ from collections.abc import Collection
 from dataclasses import dataclass
 from typing import Any
 
+from curation.agent_family import barred as family_barred
 from curation.storage import Storage, shard_id_for
 
 from .build import (
@@ -105,7 +106,7 @@ def invariance_pairs(labels: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 def without_annotators(labels: list[dict[str, Any]], annotators: Collection[str]) -> list[dict[str, Any]]:
     """Rows not written by the given annotators: a model family is never scored on its own labels."""
-    return [r for r in labels if r["annotator"] not in set(annotators)]
+    return [r for r in labels if not family_barred([r["annotator"]], annotators)]
 
 
 def require_min_items_for_fit(settings: GroundTruthSettings) -> int:

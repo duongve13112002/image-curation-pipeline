@@ -14,6 +14,8 @@ from typing import Any
 
 import pyarrow as pa
 
+from curation.agent_family import family_key
+
 from .errors import DecisionInputError
 from .tables import OCCURRENCE, STR_LIST
 
@@ -140,7 +142,7 @@ def judge_of(row: Mapping[str, Any]) -> str:
     which strings are families."""
     if row["source"] == USER:
         return USER
-    return f"{AGENT}:{(row['agent'] or '').strip().casefold()}"
+    return f"{AGENT}:{family_key(row['agent'])}"
 
 
 def panel(

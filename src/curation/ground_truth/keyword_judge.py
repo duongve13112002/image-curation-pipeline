@@ -26,6 +26,7 @@ from typing import Any
 
 import pyarrow as pa
 
+from curation.agent_family import barred as family_barred
 from curation.decision.errors import DecisionConfigError
 from curation.decision.settings import block_at, int_at
 from curation.review.agent_settings import AgentSettings, ProviderSettings
@@ -396,7 +397,7 @@ def plan_keyword_judge(store: Storage, ags: AgentSettings, run_id: str) -> list[
         table = read_parquet(store, batches[n])
         questions = sum(len(r) for r in table["keywords"].to_pylist())
         barred = {a for row in table["exclude_agents"].to_pylist() for a in row}
-        eligible = [p for p in ags.providers if not (barred & p.barred_names())]
+        eligible = [p for p in ags.providers if not family_barred(p.barred_names(), barred)]
         need = [p for p in eligible if agent_key(p.agent) not in answered.get(n, set())]
         for p in need:
             todo[p.name] += 1
