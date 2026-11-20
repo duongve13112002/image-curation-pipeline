@@ -51,6 +51,8 @@ class DecisionSettings:
     uncertain_action: Mapping[str, str]
     # decision.reject_min_judges (decision 375): independent judges that must reject before a review reject removes an image
     reject_min_judges: int
+    # decision.user_reject_final (decision 387, R-007): the user's own review `reject` removes the image alone
+    user_reject_final: bool
     workers: int
     max_tags: int | None
     add_parent_tag: bool
@@ -124,7 +126,9 @@ class DecisionSettings:
         # in a folder-mode root is decided as free-style (decision 307, T-ROOTFREE); v8 = the `generated_tags` column
         # (T-CTXGEN), so a shard committed without it is recomputed instead of failing at S9. T-R001 (decision 375) keeps
         # v8: its rule rides on the new required key `decision.reject_min_judges`, which the read rule puts in
-        # `stage_hash_input("S8")`, so the hash moves once, with that key, and a profile that sets it differently moves it again
+        # `stage_hash_input("S8")`, so the hash moves once, with that key, and a profile that sets it differently moves it again.
+        # Decision 387 (T-UREJECT) keeps v8 the same way: the new required key `decision.user_reject_final` is read by S8, so
+        # the hash moves with it, and a profile without the key is refused; no cached decision can be reused across the rule
         stage_hash = "sha256:" + hashlib.sha256(POLICY_SALT + b"\0" + stage_input).hexdigest()
         return cls(
             vlm_present_p_min=present,
@@ -137,6 +141,7 @@ class DecisionSettings:
             review_budget_fraction=_fraction(decision, "decision", "review_budget_fraction"),
             uncertain_action=_uncertain_action(decision),
             reject_min_judges=_int(decision, "decision", "reject_min_judges", REJECT_MIN_JUDGES_FLOOR),
+            user_reject_final=_bool(decision, "decision", "user_reject_final"),
             workers=_int(run, "decision.run", "workers", 1),
             max_tags=None if max_tags is None else int(max_tags),
             add_parent_tag=parent,
@@ -291,6 +296,13 @@ def _int(block: Mapping[str, Any], where: str, key: str, low: int) -> int:
     if not _is_int(value) or value < low:
         raise DecisionConfigError(f"{where}.{key} must be an integer >= {low}, got {value!r}")
     return int(value)
+
+
+def _bool(block: Mapping[str, Any], where: str, key: str) -> bool:
+    value = _get(block, where, key)
+    if not isinstance(value, bool):
+        raise DecisionConfigError(f"{where}.{key} must be true or false, got {value!r}")
+    return value
 
 
 def _fraction(block: Mapping[str, Any], where: str, key: str) -> float:
