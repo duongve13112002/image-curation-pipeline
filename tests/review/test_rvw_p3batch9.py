@@ -133,6 +133,12 @@ def test_family_key_is_the_comparison_the_two_judge_rule_uses(a: str, b: str) ->
     assert (family_key(a) == family_key(b)) == (judge_of(row) == judge_of({**row, "agent": b}))
 
 
+def test_judge_of_counts_a_case_or_space_variant_as_the_one_family() -> None:
+    row = {"source": "agent", "agent": " Gemini "}
+    assert judge_of(row) == judge_of({**row, "agent": "gemini"}) == "agent:gemini"
+    assert judge_of({"source": "agent", "agent": None}) == "agent:"
+
+
 def test_barred_compares_families_not_verbatim_text() -> None:
     assert barred(["Claude-A", "alias"], [" claude-a "]) and barred([" ALIAS"], ["alias"])
     assert not barred(["claude-b"], ["claude-a"]) and not barred([], ["x"]) and not barred(["x"], [])

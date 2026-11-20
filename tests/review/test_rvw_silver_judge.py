@@ -451,6 +451,23 @@ def test_a_judge_named_in_exclude_agents_is_refused_at_import_even_if_a_file_exi
         import_silver_judgments(store, RUN, ITEMS)
 
 
+def test_a_case_or_space_variant_of_the_teacher_family_is_barred_at_import_and_in_the_plan(
+    root: Path,
+) -> None:
+    store, log = exported(root), root / "calls.log"
+    variant = f" {TEACHER.upper()} "
+    plan = "\n".join(
+        plan_silver_judge(store, silver_agents(project(root), {"V": provider(variant, "ok", log)}), RUN)
+    )
+    assert "eligible []" in plan and "2 call(s) needed" not in plan
+    judge(store, root, {"A": provider("A", "ok", log)})
+    key = f"{PREFIX}/silver-verdicts-1-{agent_key(variant)}.parquet"
+    rows = [{**r, "agent": variant} for r in rows_of(store, 1, "A")]
+    _put_table(store, key, pa.Table.from_pylist(rows, schema=JUDGMENT_SCHEMA))
+    with pytest.raises(SilverError, match=r"in the exclude_agents of .* \(R-007\)"):
+        import_silver_judgments(store, RUN, ITEMS)
+
+
 def test_judgments_of_a_batch_that_does_not_exist_are_refused(root: Path) -> None:
     store, log = exported(root), root / "calls.log"
     judge(store, root, {"A": provider("A", "ok", log)})

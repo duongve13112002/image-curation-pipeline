@@ -28,6 +28,7 @@ from typing import Any
 
 import pyarrow as pa
 
+from curation.agent_family import barred as family_barred
 from curation.review.agent_settings import AgentSettings, ProviderSettings
 from curation.review.answer import AnswerError, pick
 from curation.review.export import _put_table, numbered, read_parquet, review_prefix
@@ -376,7 +377,7 @@ def plan_silver_judge(store: Storage, ags: AgentSettings, run_id: str) -> list[s
         check_fields(table, batches[n])
         barred = {a for row in table["exclude_agents"].to_pylist() for a in row}
         fields = sum(len(r) for r in table["disagreements"].to_pylist())
-        eligible = [p for p in ags.providers if not (barred & p.barred_names())]
+        eligible = [p for p in ags.providers if not family_barred(p.barred_names(), barred)]
         need = [p for p in eligible if agent_key(p.agent) not in answered.get(n, set())]
         for p in need:
             todo[p.name] += 1

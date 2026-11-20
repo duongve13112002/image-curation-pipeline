@@ -392,6 +392,12 @@ def test_gt_a_gold_timestamp_change_after_reading_aborts(
 
 
 # ---- A10 hooks ----------------------------------------------------------------------------------------------------
+def test_without_annotators_treats_a_case_or_space_variant_as_one_family() -> None:
+    rows = [{"annotator": "Gemini"}, {"annotator": "gemini "}, {"annotator": "user"}]
+    assert without_annotators(rows, {" GEMINI"}) == [{"annotator": "user"}]
+    assert without_annotators(rows, {"other"}) == rows
+
+
 def test_gt_hooks_for_the_teacher_panel(world: World) -> None:
     base = world.one("gold_baseline").labels
     ref = concept_reference_rows(base)
