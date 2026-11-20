@@ -326,10 +326,12 @@ def test_the_export_samples_every_removal_reason_and_shows_a_duplicate_with_its_
     run_decisions(store, d, w, run_id="r1")
     vals = avals(per_reason_max=1)
     report = export_review(store, d, ReviewSettings.from_values(vals), w, "run-a", export=export_cfg())
-    # the removed rows of `world()`: cats/3 exact duplicate, notes.txt not an image, dogs/3 two reject reasons
+    # the removed rows of `world()`: cats/3 exact duplicate, notes.txt not an image (no thumbnail: decision 395, never
+    # sampled), dogs/3 two reject reasons
     assert report.audit_pool == 3
-    assert report.audit_strata == {"EXACT_DUP": 1, "NON_IMAGE": 1, "TEXT_HEAVY": 1, "WATERMARK": 1}
-    assert report.audit_items == 3 and report.audit_sent_before == 0
+    assert report.audit_strata == {"EXACT_DUP": 1, "TEXT_HEAVY": 1, "WATERMARK": 1}
+    assert report.audit_unauditable == {"NON_IMAGE": 1}
+    assert report.audit_items == 2 and report.audit_sent_before == 0
     batches = {
         n: read_parquet(store, k).to_pylist() for n, k in numbered(store, "review/run-a", BATCH_FILE).items()
     }
@@ -337,9 +339,11 @@ def test_the_export_samples_every_removal_reason_and_shows_a_duplicate_with_its_
         assert len({r["audit"] is None for r in rows}) == 1
     audit = audit_rows(store)
     by_path = {r["occurrence_id"]["relative_path"]: r for r in audit}
-    assert sorted(by_path) == ["cats/3.jpg", "dogs/3.jpg", "notes.txt"]  # no kept row, no `review` row
+    assert sorted(by_path) == [
+        "cats/3.jpg",
+        "dogs/3.jpg",
+    ]  # no kept row, no `review` row, no row without a thumbnail
     assert by_path["dogs/3.jpg"]["audit"]["strata"] == ["TEXT_HEAVY", "WATERMARK"]  # one item, two reasons
-    assert by_path["notes.txt"]["audit"]["strata"] == ["NON_IMAGE"]
     dup = by_path["cats/3.jpg"]
     assert (
         dup["queue_reason"],
@@ -355,7 +359,7 @@ def test_the_export_samples_every_removal_reason_and_shows_a_duplicate_with_its_
     )
     # a rerun sends nothing, and the doubt items are untouched
     again = export_review(store, d, ReviewSettings.from_values(vals), w, "run-a", export=export_cfg())
-    assert again.written == [] and again.audit_sent_before == 3 and again.audit_items == 0
+    assert again.written == [] and again.audit_sent_before == 2 and again.audit_items == 0
     assert sorted(
         r["occurrence_id"]["relative_path"] for rows in batches.values() for r in rows if r["audit"] is None
     ) == ["dogs/2.jpg", "free/2.jpg"]
@@ -388,7 +392,7 @@ def test_the_sheet_labels_the_representative_next_to_its_duplicate(
         2,
         ["1", "1R"],
     ) in seen  # the duplicate, then its representative, in the two cells of the 1x2 sheet
-    assert (2, ["1", "2"]) in seen  # the two other removed items share one sheet
+    assert (1, ["1"]) in seen  # the other removed item with a thumbnail has its own sheet
 
 
 def test_the_export_refuses_an_audit_without_the_export_settings_and_does_nothing_when_disabled(
@@ -414,7 +418,6 @@ def test_the_removal_rule_is_the_export_profile(root: Path) -> None:
         "cats/2.jpg",
         "cats/3.jpg",
         "dogs/3.jpg",
-        "notes.txt",
     }
     # a flag that removes: free/1 carries `blur`; the rule names it, so the audit does
     store2 = open_store(root / "b")
@@ -440,13 +443,13 @@ def test_a_quota_of_zero_sends_no_audit_item_and_a_larger_quota_adds_without_res
     one = export_review(
         store, d, ReviewSettings.from_values(avals(per_reason_max=1)), w, "run-a", export=export_cfg()
     )
-    assert one.audit_items == 3
+    assert one.audit_items == 2
     more = export_review(
         store, d, ReviewSettings.from_values(avals(per_reason_max=9)), w, "run-a", export=export_cfg()
     )
     assert (
-        more.audit_items == 0 and more.audit_sent_before == 3
-    )  # the same three removed items: nothing twice
+        more.audit_items == 0 and more.audit_sent_before == 2
+    )  # the same two auditable removed items: nothing twice
 
 
 # ---- the import: measurement only ---------------------------------------------------------------------------------------
@@ -495,7 +498,7 @@ def exported(root: Path) -> tuple[Any, Any, dict[str, tuple[int, str]]]:
 
 def test_audit_verdicts_go_to_their_own_table_and_never_to_the_one_s8_reads(root: Path) -> None:
     store, w, where = exported(root)
-    answers = {"cats/3.jpg": "reject", "dogs/3.jpg": "keep", "notes.txt": "unsure"}
+    answers = {"cats/3.jpg": "reject", "dogs/3.jpg": "keep"}
     for n in sorted({n for n, _ in where.values()}):
         put(
             store,
@@ -506,7 +509,7 @@ def test_audit_verdicts_go_to_their_own_table_and_never_to_the_one_s8_reads(root
     report = import_verdicts(store, settings(), rs_, w, "run-a")
     assert (
         report.audit_committed
-        and report.audit_rows == 3
+        and report.audit_rows == 2
         and report.n_rows == 0
         and len(report.audit_files) == 2
     )
@@ -527,16 +530,14 @@ def test_audit_verdicts_go_to_their_own_table_and_never_to_the_one_s8_reads(root
         1,
         1.0,
     )
-    assert (got["WATERMARK"]["disagree"], got["TEXT_HEAVY"]["disagree"], got["NON_IMAGE"]["unsure"]) == (
-        1,
-        1,
-        1,
-    )
+    assert (got["WATERMARK"]["disagree"], got["TEXT_HEAVY"]["disagree"]) == (1, 1)
+    assert "NON_IMAGE" not in got  # no thumbnail: never sampled, so never `unsure` (decision 395)
     assert (got["EXACT_DUP"]["wilson_low_95"], got["EXACT_DUP"]["wilson_high_95"]) == pytest.approx(
         wilson(1, 1)
     )
     text = store.backend.read("review/run-a/audit-report.md").decode("utf-8")
     assert "| EXACT_DUP | 1 | 1 | 1 | 0 | 0 | 0 | 0 | 100.0% |" in text
+    assert "## Not auditable by image, decided by file checks" in text and "| NON_IMAGE | 1 | 1 |" in text
     # idempotent: the same files again commit nothing and write the same report bytes
     before = store.backend.read("review/run-a/audit-report.md")
     again = import_verdicts(store, settings(), rs_, w, "run-a")
@@ -615,7 +616,7 @@ def test_the_runner_judges_an_audit_batch_with_the_audit_prompt(root: Path) -> N
         assert ids == ({"review_audit_v0"} if n in audit_batches else {"review_batch_v0"})
     # the import keeps the two kinds apart: the doubt verdicts reach `agent_reviews`, the audit ones `audit_reviews`
     imported = import_verdicts(store, d, ReviewSettings.from_values(vals), w, "run-a")
-    assert imported.n_rows == 2 and imported.audit_rows == 3
+    assert imported.n_rows == 2 and imported.audit_rows == 2
     state = store.read_state("agent_reviews", shard_id_for("agent_reviews", "all"))
     assert state is not None
     assert {r["prompt_id"] for r in w_rows(store, state)} == {"review_batch_v0"}

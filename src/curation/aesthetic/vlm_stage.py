@@ -46,14 +46,12 @@ class StageSummary:
     n_sent: int = 0  # attempts that reached the transport (the ledger objects this run added)
     n_answered: int = 0  # final answers stored by this run
     n_unreadable: int = 0
-    n_unanswered: int = (
-        -1
-    )  # images without a stored answer after this run (set by the run; -1: not yet known)
+    # images without a stored answer after this run (set by the run; -1: not yet known)
+    n_unanswered: int = -1
     stop: str | None = None  # why the run ended before the last request: the stop's reason code
     reasons: dict[str, int] = field(default_factory=dict)  # null-score images by reason, after this run
-    retryable: dict[str, int] = field(
-        default_factory=dict
-    )  # this run's retryable no-answers by verdict reason
+    # this run's retryable no-answers by verdict reason
+    retryable: dict[str, int] = field(default_factory=dict)
     peak_in_flight: dict[str, int] = field(default_factory=dict)
 
     @property

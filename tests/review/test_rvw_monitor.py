@@ -24,11 +24,11 @@ REASONS = ("WATERMARK", "TEXT_HEAVY", "NSFW", "UNCERTAIN_CONCEPT", "FOLDER_UNHEA
 QUEUES = ("filter", "uncertain_concept", "folder_unhealthy")
 
 
-def pool(spec: list[tuple[int, str, tuple[str, ...]]], seed: int = 0, run: str = "r") -> list[Candidate]:
+def pool(spec: list[tuple[int, str, tuple[str, ...]]], seed: int = 0) -> list[Candidate]:
     out = []
     for n, queue, reasons in spec:
         item = ("a", f"{n}.jpg", f"c{n}")
-        out.append(Candidate(item_key(seed, run, item), item, strata_of(queue, reasons)))
+        out.append(Candidate(item_key(seed, item), item, strata_of(queue, reasons)))
     return out
 
 
@@ -65,9 +65,9 @@ def test_a_stratum_earlier_batches_did_not_cover_is_served_first() -> None:
     assert [c.item for c in choose_sample([a, b], cap=1, covered=["NSFW"])] == [b.item]
 
 
-def test_the_key_moves_with_the_seed_and_the_run_and_the_strata_name_the_queue() -> None:
+def test_the_key_moves_with_the_seed_and_the_item_and_the_strata_name_the_queue() -> None:
     item = ("a", "x.jpg", None)
-    assert item_key(1, "r", item) != item_key(2, "r", item) != item_key(1, "s", item)
+    assert item_key(1, item) != item_key(2, item) and item_key(1, item) != item_key(1, ("a", "x.jpg", "c"))
     assert strata_of("filter", ["NSFW"]) == ("NSFW", "queue:filter")
 
 
