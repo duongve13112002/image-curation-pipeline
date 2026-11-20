@@ -791,6 +791,45 @@ def test_key_sources_whose_label_table_is_not_listed_in_the_pool_are_refused(pro
     assert cfg_of(project, pool=pool, key_sources=["built", "built2"]).key_sources
 
 
+def test_a_linked_label_table_is_listed_whichever_spelling_names_it(project: Path) -> None:
+    """The key build's `label_table.parquet` is a link to a file elsewhere in the project: listing the link or its
+    target is one location (both sides resolved the same way); an unrelated file is not."""
+    (project / "real").mkdir()
+    pq.write_table(pa.table({"x": [1]}), project / "real" / "target.parquet")
+    try:
+        (project / "built" / al.KEY_LABEL_FILE).symlink_to(project / "real" / "target.parquet")
+    except OSError:
+        pytest.skip("symlinks unavailable on this machine")
+    for listed in ("built/label_table.parquet", "real/target.parquet", "built/../real/target.parquet"):
+        pool = {**_config_dict()["pool"], "label_tables": [listed]}
+        assert cfg_of(project, pool=pool).key_sources[0].name == "built"
+    with pytest.raises(al.AlError, match="does not list"):
+        cfg_of(project, pool={**_config_dict()["pool"], "label_tables": ["labels.parquet"]})
+
+
+def test_same_location_compares_resolved_paths_whatever_the_spelling(project: Path) -> None:
+    """Every machine (no link privilege needed): a non-canonical spelling of a listed table is that table."""
+    table = project / "built" / al.KEY_LABEL_FILE
+    pq.write_table(pa.table({"x": [1]}), table)
+    listed = [al.resolve(table)]
+    assert al.resolve(project / "built" / ".." / "built" / al.KEY_LABEL_FILE) == listed[0]
+    for spelling in (
+        project
+        / "built"
+        / ".."
+        / "built"
+        / al.KEY_LABEL_FILE,  # a `..` segment, never resolved by the caller
+        project / "built" / "." / al.KEY_LABEL_FILE,
+        table,
+    ):
+        assert al._same_location(spelling, listed)
+    assert not al._same_location(project / "labels.parquet", listed)
+    assert not al._same_location(table, [])
+    # the config accepts the same table listed through a `..` spelling
+    pool = {**_config_dict()["pool"], "label_tables": ["built/../built/label_table.parquet"]}
+    assert cfg_of(project, pool=pool).key_sources[0].name == "built"
+
+
 def test_the_shipped_example_lists_the_label_table_of_every_key_source() -> None:
     raw = yaml.safe_load((HERE / "al.example.yaml").read_text(encoding="utf-8"))
     listed = {Path(p).as_posix() for p in raw["pool"]["label_tables"]}

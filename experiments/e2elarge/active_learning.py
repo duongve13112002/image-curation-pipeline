@@ -173,6 +173,12 @@ def _inside(root: Path, value: Any, name: str, *, exists: bool = False) -> Path:
     return got
 
 
+def _same_location(path: Path, others: Iterable[Path]) -> bool:
+    """True when `path`, resolved like every configured path, is one of `others` (themselves resolved by `_inside`)."""
+    here = resolve(path)
+    return any(is_under(here, o) and is_under(o, here) for o in others)
+
+
 def _root_cfg(root: Path, raw: Mapping[str, Any], name: str, *, baseline: bool) -> RootCfg:
     keys = ["source", "scratch", "ledger_dir", "allowance", "paid_backend", "other_backends"]
     sec = _section(raw, name, keys + (["baseline_export"] if baseline else []))
@@ -269,8 +275,11 @@ def load_config(path: Path, project_root: Path) -> AlConfig:
         _inside(root, p, "key_sources", exists=True) for p in _names(raw["key_sources"], "key_sources")
     )
     # A key build whose label table is not an oracle input would drop all its answered items as `no_key_row`.
+    # Both sides go through `resolve` and `is_under` (links, `..`, case, extended prefix), as `_inside` resolved the listed ones.
     unlisted = [
-        k for k in key_sources if (k / KEY_LABEL_FILE).is_file() and k / KEY_LABEL_FILE not in label_tables
+        k
+        for k in key_sources
+        if (k / KEY_LABEL_FILE).is_file() and not _same_location(k / KEY_LABEL_FILE, label_tables)
     ]
     if unlisted:
         raise AlError(
