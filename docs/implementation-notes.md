@@ -2,6 +2,12 @@
 
 Decisions, deviations, assumptions, tradeoffs, rejected alternatives and risks, with links (AGENTS.md section 9). A proposal here is never an approval.
 
+## 2026-11-20 T-031 active-learning simulation: go criterion not met
+
+- **Result (experiment, `data/e2elarge-al/out2/report.md`, config `runs/e2elarge/al-full2.yaml`, 0 paid calls):** pool 1,300 calibration dev items with an S7 answer; held-out side scored only. Labels until the first adopted VLM calibration, seeds 1/2/3: `uncertainty` 1,300/1,300/1,300 (the whole pool), `random` 600/1,200/1,000, `monitor_stratified` (decision 291's sampler) 900/1,000/800. Every adopted point has 0 wrong rejects and kept-correct recall 1.000; with the whole pool every rule gives the reference uncertain share 0.213 (the full fit's result reproduced). Mean over seeds reaches 0.213 at 1,000 labels for `monitor_stratified`, at 1,300 for `uncertainty` and `random` (random seed 2 adopts only at 1,200).
+- **Verdict against the plan's criterion (`.tmp/t031/plan.md` section 4, PM proposal):** NOT met: `uncertainty` needed more labels than `random`, not at most half. The curve is a step: the fit adopts nothing until each calibration kind has `ground_truth.min_items_per_class` (30) labels of each class, and the rare classes (candidate present, keyword absent) bind. Uncertainty sampling ranks by distance to 0.5 (no cut adopted yet) and so rarely draws the rare classes; the stratified sampler draws them sooner. Assumption (not tested): a sampler stratified by kind and raw-score band would reach the floor with fewer labels.
+- **Consequence (PM proposal, the user decides):** no uncertainty-driven shadow mode; keep decision 291's monitoring sample as the label source. First full run was invalid (pool 920: the example config omitted the extras label table; `tasks/active/T-031.md`).
+
 ## 2026-11-20 T-E2EAPPLY apply check (d) in the command; production `integrity.min_side_px` 32
 
 - **Defect 5 of the T-E2ELARGE live run (decision 367):** the apply command never built `S8Check`, so `d_decisions_current` was `not_run` and delete mode was refused (the note above, "Command limit", is superseded). It is now built by `apply.compose.build_s8_check` from the same helpers `decide` uses (`cli.compose.decision_inputs`, `adopted_states`; no relations provider, as `decide`), over the read-only view.
