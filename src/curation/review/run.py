@@ -46,6 +46,7 @@ from curation.storage import Storage
 
 from .agent_settings import PLACEHOLDERS, AgentSettings, ProviderSettings
 from .answer import AnswerError, checked_table, judge_rows, pick, validator_for
+from .audit import REP_SUFFIX, is_audit_batch
 from .export import BATCH_FILE, VERDICT_FILE, _put, _put_table, numbered, read_parquet, review_prefix
 from .process import CANCELLED, EXIT, ORPHANS, STILL_RUNNING, ChildResult, run_child, stop_recorded
 
@@ -330,6 +331,10 @@ class _Runner(ABC):
         """A hook for a kind that records something of every batch of the run (answered or not)."""
         return None
 
+    def _prompt_sha_of(self, batch: _Batch) -> str:
+        """The hash of the prompt template that batch is judged with (a kind with several templates overrides it)."""
+        return self.prompt_sha
+
     def _eligible(self, n: int) -> list[ProviderSettings]:
         """The providers that may judge batch `n` (R-007: none whose agent or alias is in its `exclude_agents`)."""
         barred = self.batches[n].barred
@@ -527,7 +532,7 @@ class _Runner(ABC):
             "provider": p.name,
             "agent": p.agent,
             "config_hash": self.ags.config_hash,
-            "prompt_sha256": self.prompt_sha,
+            "prompt_sha256": self._prompt_sha_of(batch),
             "started_at": self.now().isoformat(),
             "scratch": job.relative_to(self.project_root.resolve()).as_posix(),
             "scratch_token": token,
@@ -681,6 +686,31 @@ class _S8Runner(_Runner):
         self.cross_family: list[
             int
         ] = []  # every batch of the run whose second judge (another family) is not run
+        self.audit_batches: set[int] = (
+            set()
+        )  # T-024: batches of removed occurrences, judged with the audit prompt
+        self.audit_template: str | None = None
+        self.audit_sha = ""
+
+    def _load_audit_prompt(self) -> None:
+        """Read `prompts/<review.audit.prompt_id>.md` once, when the first audit batch is met (a run with no audit batch
+        never needs it)."""
+        if self.audit_template is not None:
+            return
+        name = self.ags.audit_prompt_id
+        if name is None:
+            raise ReviewRunError(
+                "the run has an audit batch but the settings carry no review.audit.prompt_id"
+            )
+        path = self.project_root / PROMPTS / f"{name}.md"
+        try:
+            self.audit_template = path.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise ReviewRunError(f"review.audit.prompt_id: cannot read {path.as_posix()} ({exc})") from exc
+        self.audit_sha = sha256(self.audit_template.encode("utf-8")).hexdigest()
+
+    def _prompt_sha_of(self, batch: _Batch) -> str:
+        return self.audit_sha if batch.number in self.audit_batches else self.prompt_sha
 
     def _tag(self, p: ProviderSettings) -> str:
         return ""  # one verdict file per batch, whoever wrote it
@@ -691,6 +721,10 @@ class _S8Runner(_Runner):
     def _seen(self, n: int, table: pa.Table) -> None:
         if any(table["cross_family_check"].to_pylist()):
             self.cross_family.append(n)
+        if is_audit_batch(table):
+            self.audit_batches.add(n)
+            if not self.answered_by[n]:
+                self._load_audit_prompt()  # only a batch still to judge needs its template
 
     def _complete(self, n: int) -> bool:
         return bool(self.answered_by[n])
@@ -700,6 +734,8 @@ class _S8Runner(_Runner):
             report.not_run[CROSS_FAMILY_CHECK_PENDING] = sorted(self.cross_family)
 
     def _prompt(self, batch: _Batch, sheet: Path) -> str:
+        if batch.number in self.audit_batches:
+            return self._audit_prompt(batch, sheet)
         items = []
         for row in batch.table.to_pylist():
             items.append(
@@ -726,6 +762,42 @@ class _S8Runner(_Runner):
             + "\n"
         )
 
+    def _audit_prompt(self, batch: _Batch, sheet: Path) -> str:
+        """T-024: the same sheet protocol, but every item is an image the pipeline REMOVED: the reason codes, the outcome and
+        the cell of its representative (a removed duplicate) are data; the template asks whether the removal is correct."""
+        self._load_audit_prompt()
+        assert self.audit_template is not None
+        items = []
+        for row in batch.table.to_pylist():
+            audit = row["audit"]
+            items.append(
+                {
+                    "sheet_index": row["sheet_index"],
+                    "outcome": audit["outcome"],
+                    "removal_reasons": audit["strata"],
+                    "codes": row["reasons"],
+                    "flags": row["flags"],
+                    "representative_cell": (
+                        None if audit["rep_content_id"] is None else f"{row['sheet_index']}{REP_SUFFIX}"
+                    ),
+                    "concepts": [
+                        {k: c[k] for k in ("role", "keywords", "description", "p_present")}
+                        for c in row["concepts"]
+                    ],
+                }
+            )
+        body = {
+            "batch_id": str(batch.table["batch_id"][0].as_py()),
+            "sheet_image": sheet.as_posix(),
+            "items": items,
+        }
+        return (
+            self.audit_template.rstrip("\n")
+            + "\n\nBatch:\n"
+            + json.dumps(body, ensure_ascii=False, indent=1)
+            + "\n"
+        )
+
     def _judge(self, p: ProviderSettings, batch: _Batch, result: ChildResult) -> tuple[str, str]:
         """(outcome, detail): `answered` once the verdict file is written, else the code of what failed."""
         if result.outcome != EXIT:
@@ -739,7 +811,12 @@ class _S8Runner(_Runner):
         n = batch.number
         try:
             answer = pick(result.stdout, p.answer_key, self.validator, p.envelope)
-            rows = judge_rows(answer, batch.table, p, prompt_id=self.ags.prompt_id, reviewed_at=self.now())
+            prompt_id = (
+                self.ags.audit_prompt_id
+                if n in self.audit_batches and self.ags.audit_prompt_id
+                else self.ags.prompt_id
+            )
+            rows = judge_rows(answer, batch.table, p, prompt_id=prompt_id, reviewed_at=self.now())
             key = f"{self.prefix}/verdicts-{n}.parquet"
             table = checked_table(rows, batch.table, name=key, book=self.book, run_id=self.run_id)
         except AnswerError as exc:

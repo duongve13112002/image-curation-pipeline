@@ -34,6 +34,7 @@ from .enums import (
     NUDENET_RUN_MODES,
     ONNX_PROVIDERS,
     OUTCOMES,
+    REJECT_MIN_JUDGES_FLOOR,
     RELATIONS,
     SAMPLING_NAMES,
     STORAGE_BACKENDS,
@@ -1128,6 +1129,14 @@ def build_profile_spec() -> Obj:
             # at most this many per run (null: no cap, every kept-in-doubt image goes out), chosen by this seed
             monitor_sample_max=integer(min=0, nullable=True),
             monitor_sample_seed=integer(min=0),
+            # T-024: the audit sample of the images S8 REMOVED, drawn at `review-export` per removal reason: `per_reason_max`
+            # items for every reason present, chosen by `seed`; judged with `prompt_id`. Measurement only: no decision changes
+            audit=obj(
+                enabled=Bool(),
+                per_reason_max=integer(min=0),
+                seed=integer(min=0),
+                prompt_id=Str(kind="filename"),  # `prompts/<prompt_id>.md`; recorded in every audit verdict
+            ),
             # threads that read the thumbnails; batches whose reads start while the current one renders (0: none)
             run=obj(workers=integer(min=1), read_ahead_batches=integer(min=0)),
             # T-013c (agent review runner): the CLI jobs that judge the exported batches. The profile order of
@@ -1164,6 +1173,9 @@ def build_profile_spec() -> Obj:
             uncertain_action=obj(
                 **cast(dict[str, Any], {kind: enum(*UNCERTAIN_ACTIONS) for kind in DOUBT_KINDS})
             ),
+            # decision 375 (R-001): independent judges (agent families or the user) that must reject before a review
+            # `reject` removes an image; below 2 is refused (a safety floor, never a deployment choice)
+            reject_min_judges=integer(min=REJECT_MIN_JUDGES_FLOOR),
             # T-012 piece 3 (S8): the calibrated VLM probability of an own or candidate request is `present` at or above
             # the first and `absent` at or below the second (R-006: fitted per mode and model, never 0.5)
             vlm_present_p_min=fraction(FG),

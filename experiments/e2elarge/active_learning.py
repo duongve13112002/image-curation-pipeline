@@ -755,7 +755,7 @@ class CommandStages:
         """(a Storage on the held scratch root, the profile's S9 stage hash); a seam, replaced by a double in tests."""
         config = load_profile(profile, project_root=self.root, mode="decide")
         store = open_store(StorageSettings.from_config(config), self.root, f"{tag}-s9")
-        return store, ExportSettings.from_config(config).stage_hash
+        return store, ExportSettings.from_config(config, self.root).stage_hash
 
     def evaluate(self, fit: FitOutput, round_dir: Path, tag: str) -> Evaluation:
         overlay = yaml.safe_load(fit.overlay.read_text(encoding="utf-8")) or {}

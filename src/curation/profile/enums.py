@@ -61,6 +61,9 @@ DOUBT_KINDS: tuple[str, ...] = (
     "folder_unhealthy",
 )
 UNCERTAIN_ACTIONS: tuple[str, ...] = ("review", "keep_flagged")
+# safety-bound: R-001 and decision 375: one agent `reject` never removes an image. `decision.reject_min_judges`, the
+# number of independent judges that must reject, may not go below this floor (profile schema, settings and policy)
+REJECT_MIN_JUDGES_FLOOR = 2
 
 REASON_CODES: tuple[str, ...] = (
     "NON_IMAGE",
@@ -85,6 +88,8 @@ REASON_CODES: tuple[str, ...] = (
     "LOW_QUALITY",
     "REVIEW_REJECT",
     "UNRESOLVED_REVIEW",
+    # decision 375: kept in doubt although a judge rejected it, until a second independent judge also rejects it
+    "UNCONFIRMED_REJECT",
 )
 
 ACTIONS: tuple[str, ...] = ("flag", "review", "reject")

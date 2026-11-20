@@ -42,7 +42,8 @@
           "AI_DETECTED",
           "LOW_QUALITY",
           "REVIEW_REJECT",
-          "UNRESOLVED_REVIEW"
+          "UNRESOLVED_REVIEW",
+          "UNCONFIRMED_REJECT"
         ]
       }
     },

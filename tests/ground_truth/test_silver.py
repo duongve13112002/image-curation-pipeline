@@ -632,6 +632,7 @@ REVIEW_VALUES = {
         "cross_family_seed": 7,
         "monitor_sample_max": 3,  # T-NOREVIEW: required by ReviewSettings (test-only values)
         "monitor_sample_seed": 0,
+        "audit": {"enabled": False, "per_reason_max": 2, "seed": 0, "prompt_id": "review_audit_v0"},  # T-024
         "run": {"workers": 2, "read_ahead_batches": 1},
         "verdict_schema": "agent_review.v0",
     }

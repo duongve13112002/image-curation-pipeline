@@ -7,7 +7,8 @@ Refused, with the file named (a verdict is final evidence and is never repaired 
 contract's, an occurrence outside the batch or repeated, a `batch_id` that is not the batch's, an unknown verdict or
 source, `keep` without tags (unless the batch row lists no concept: a free-style item) or tags that are not keywords of the
 run, an agent verdict without its agent name, a verdict whose `agent` is listed in the batch's `exclude_agents` (R-007), and a
-verdict file with no batch. Each stored verdict carries the batch row's `content_id`: S8 applies it only to that content."""
+verdict file with no batch. T-024: the verdicts of an audit batch (removed occurrences) go to the table `audit_reviews`, never to
+`agent_reviews`, so no decision reads them, and a per-reason report is written beside the batches. Each stored verdict carries the batch row's `content_id`: S8 applies it only to that content."""
 
 from __future__ import annotations
 
@@ -30,13 +31,25 @@ from curation.decision.verdicts import (
     KEEP,
     REVIEWS_SCHEMA,
     UNSURE,
+    bound_key,
     check_row,
+    effective,
     key_of,
     merged,
 )
 from curation.storage import Storage, shard_id_for
 
-from .export import BATCH_FILE, VERDICT_FILE, numbered, read_parquet, review_prefix
+from .audit import (
+    AUDIT_FILE,
+    AUDIT_STAGE,
+    REPORT_MARKDOWN,
+    REPORT_PARQUET,
+    is_audit_batch,
+    report_markdown,
+    report_rows,
+    report_table,
+)
+from .export import BATCH_FILE, VERDICT_FILE, _put, _put_table, numbered, read_parquet, review_prefix
 from .settings import ReviewSettings
 
 
@@ -48,6 +61,11 @@ class ImportReport:
     n_new: int = 0  # accumulated rows new or changed by this import
     n_unsure: int = 0
     notes: list[str] = field(default_factory=list)
+    # T-024: the audit verdict files among `files`, their rows, rows new or changed and whether `audit_reviews` committed
+    audit_files: list[str] = field(default_factory=list)
+    audit_rows: int = 0
+    audit_new: int = 0
+    audit_committed: bool = False
 
 
 def _rows_of(raw: bytes, batch: pa.Table, name: str, book: TagBook, run_id: str) -> list[dict[str, Any]]:
@@ -64,6 +82,7 @@ def _rows_of(raw: bytes, batch: pa.Table, name: str, book: TagBook, run_id: str)
     except (pa.ArrowException, ValueError) as exc:
         raise DecisionInputError(f"{name}: a column has the wrong type ({exc})") from exc
     in_batch = {key_of(r): r for r in batch.select(["occurrence_id", "content_id", "concepts"]).to_pylist()}
+    audit = is_audit_batch(batch)  # T-024: `keep` there means "the removal is wrong": no tag is asked for
     batch_id = set(batch["batch_id"].to_pylist())
     excluded = {a for row in batch["exclude_agents"].to_pylist() for a in row}
     digests = set(batch["inputs_digest"].to_pylist())
@@ -79,7 +98,9 @@ def _rows_of(raw: bytes, batch: pa.Table, name: str, book: TagBook, run_id: str)
         if row["batch_id"] not in batch_id:
             raise DecisionInputError(f"{name}: batch_id {row['batch_id']!r} is not the batch's")
         # a `keep` names a tag unless the item had no concept to choose from (a free-style item: contracts, `tags`)
-        check_row(row, name=f"{name}: occurrence {k}", tags_required=bool(in_batch[k]["concepts"]))
+        check_row(
+            row, name=f"{name}: occurrence {k}", tags_required=bool(in_batch[k]["concepts"]) and not audit
+        )
         if row["source"] == AGENT:
             if row["agent"] is None:
                 raise DecisionInputError(f"{name}: occurrence {k}: an agent verdict names its `agent`")
@@ -107,6 +128,43 @@ def _rows_of(raw: bytes, batch: pa.Table, name: str, book: TagBook, run_id: str)
     return out
 
 
+def _import_audit(
+    store: Storage,
+    run_id: str,
+    batches: dict[int, pa.Table],
+    fresh: list[dict[str, Any]],
+    stage_hash: str,
+    report: ImportReport,
+) -> None:
+    """T-024: accumulate the audit verdicts in `audit_reviews` (a table S8 never reads: measurement only), then write the
+    per-reason report of this run next to the batches. Same keys and merge rule as `agent_reviews`, so an import twice
+    commits nothing; the report is a pure function of the batches and the effective verdicts, so it is rewritten with equal bytes."""
+    shard = shard_id_for(AUDIT_STAGE, "all")
+    state = store.read_state(AUDIT_STAGE, shard)
+    existing: list[dict[str, Any]] = []
+    if state is not None:
+        key = next(f.key for f in state.files if f.key.rpartition("/")[2] == AUDIT_FILE)
+        existing = store.read_table(state, key).to_pylist()
+    rows_all = merged(existing, fresh)
+    before = {(r["run_id"], r["batch_id"], *key_of(r)): r for r in existing}
+    report.audit_new = sum(1 for r in rows_all if before.get((r["run_id"], r["batch_id"], *key_of(r))) != r)
+    body = json.dumps(rows_all, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
+    digest = digest_parts("audit_reviews.input.v1", hashlib.sha256(body).hexdigest())
+    if not store.resume_check(AUDIT_STAGE, shard, stage_hash, digest).done:
+        with store.shard_writer(AUDIT_STAGE, shard, stage_hash, digest) as writer:
+            writer.write_parquet(AUDIT_FILE, pa.Table.from_pylist(rows_all, schema=REVIEWS_SCHEMA))
+        report.audit_committed = True
+    if not batches:
+        return
+    batch_rows = [r for table in batches.values() for r in table.to_pylist()]
+    mine = [r for r in rows_all if r["run_id"] == run_id]
+    rows = report_rows(batch_rows, effective(mine, key=bound_key))
+    prefix = review_prefix(run_id)
+    _put_table(store, f"{prefix}/{REPORT_PARQUET}", report_table(rows))
+    _put(store, f"{prefix}/{REPORT_MARKDOWN}", report_markdown(run_id, rows).encode("utf-8"))
+    report.notes.append(f"audit report: {prefix}/{REPORT_MARKDOWN} ({len(rows)} reason(s))")
+
+
 def import_verdicts(
     store: Storage,
     dsettings: DecisionSettings,
@@ -123,15 +181,38 @@ def import_verdicts(
     stage_hash = digest_parts(
         "agent_reviews.stage.v2", rs.verdict_schema
     )  # v2: the table gained `content_id`
+    audit_hash = digest_parts("audit_reviews.stage.v1", rs.verdict_schema)
     book = TagBook(inputs.concept_keywords(), dsettings.compare)
     fresh: list[dict[str, Any]] = []
+    fresh_audit: list[
+        dict[str, Any]
+    ] = []  # T-024: verdicts on audit batches go to `audit_reviews`, never to S8's table
+    audit_batches: dict[int, pa.Table] = {}
+    for n in sorted(batches):
+        table = read_parquet(store, batches[n])
+        if is_audit_batch(table):
+            audit_batches[n] = table
     for n in sorted(files):
         if n not in batches:
             raise DecisionInputError(f"{files[n]}: there is no batch-{n}.parquet of the same run to answer")
-        rows = _rows_of(store.backend.read(files[n]), read_parquet(store, batches[n]), files[n], book, run_id)
-        fresh.extend({**r, "stage_hash": stage_hash} for r in rows)
+        table = audit_batches.get(n)
+        rows = _rows_of(
+            store.backend.read(files[n]),
+            read_parquet(store, batches[n]) if table is None else table,
+            files[n],
+            book,
+            run_id,
+        )
+        if table is None:
+            fresh.extend({**r, "stage_hash": stage_hash} for r in rows)
+        else:
+            fresh_audit.extend({**r, "stage_hash": audit_hash} for r in rows)
+            report.audit_files.append(files[n])
         report.files.append(files[n])
     report.n_rows = len(fresh)
+    report.audit_rows = len(fresh_audit)
+    if audit_batches or fresh_audit:
+        _import_audit(store, run_id, audit_batches, fresh_audit, audit_hash, report)
     existing = inputs.verdicts()
     rows_all = merged(existing, fresh)
     before = {(r["run_id"], r["batch_id"], *key_of(r)): r for r in existing}

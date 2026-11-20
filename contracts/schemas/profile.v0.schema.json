@@ -1721,6 +1721,7 @@
         "cross_family_seed",
         "monitor_sample_max",
         "monitor_sample_seed",
+        "audit",
         "run",
         "agents",
         "silver_judge",
@@ -1746,6 +1747,17 @@
         "cross_family_seed": {"type": "integer", "minimum": 0},
         "monitor_sample_max": {"anyOf": [{"type": "integer", "minimum": 0}, {"type": "null"}]},
         "monitor_sample_seed": {"type": "integer", "minimum": 0},
+        "audit": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled", "per_reason_max", "seed", "prompt_id"],
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "per_reason_max": {"type": "integer", "minimum": 0},
+            "seed": {"type": "integer", "minimum": 0},
+            "prompt_id": {"type": "string", "minLength": 1, "x-curation-kind": "filename"}
+          }
+        },
         "run": {
           "type": "object",
           "additionalProperties": false,
@@ -1841,6 +1853,7 @@
         "recall_target",
         "review_budget_fraction",
         "uncertain_action",
+        "reject_min_judges",
         "vlm_present_p_min",
         "vlm_absent_p_max",
         "vlm_candidate_present_p_min",
@@ -1862,6 +1875,7 @@
             "folder_unhealthy": {"enum": ["review", "keep_flagged"]}
           }
         },
+        "reject_min_judges": {"type": "integer", "minimum": 2},
         "vlm_present_p_min": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]},
         "vlm_absent_p_max": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]},
         "vlm_candidate_present_p_min": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]},

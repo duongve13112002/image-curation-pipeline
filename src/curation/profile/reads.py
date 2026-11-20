@@ -289,6 +289,12 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("review.cross_family_seed", ("RX",)),
     ReadRule("review.monitor_sample_max", ("RX",)),  # T-NOREVIEW: drawn at export, so S8 never reruns for it
     ReadRule("review.monitor_sample_seed", ("RX",)),
+    ReadRule("review.audit.enabled", ("RX",)),  # T-024: drawn at export, so S8 never reruns for it
+    ReadRule("review.audit.per_reason_max", ("RX",)),
+    ReadRule("review.audit.seed", ("RX",)),
+    ReadRule(
+        "review.audit.prompt_id", ("RV",)
+    ),  # the audit prompt of the runner; recorded in every audit verdict
     ReadRule("review.run.workers", ("RX",)),
     ReadRule("review.run.read_ahead_batches", ("RX",)),  # T-RESOPT-CONCEPTS: export thumbnail read-ahead
     ReadRule("review.agents.prompt_id", ("RV",)),  # the S8 prompt; the silver judge has its own
@@ -306,13 +312,17 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("decision.vlm_absent_p_max", ("S8",)),
     ReadRule("decision.vlm_candidate_present_p_min", ("S8",)),  # T-VLMKINDS: the candidate kind's cuts
     ReadRule("decision.vlm_candidate_absent_p_max", ("S8",)),
+    ReadRule(
+        "decision.reject_min_judges", ("S8",)
+    ),  # decision 375: a review reject needs this many independent judges
     ReadRule("decision.run.workers", ("S8",)),
     ReadRule("decision.uncertain_action.**", ("S8",)),  # T-NOREVIEW (decision 291)
     ReadRule("export.untagged_folder", ("S9", "APPLY")),
     # APPLY compares the S9 stage hash (the whole export block) with `exports/latest.json` (T-013b check b)
     ReadRule("export.format", ("S9", "APPLY")),
     ReadRule("export.extra_columns", ("S9", "APPLY")),
-    ReadRule("export.remove.**", ("S9", "APPLY")),
+    # T-024: `review-export` reads the removal rules (what the audit calls removed); unconditional, as `when` compares text
+    ReadRule("export.remove.**", ("S9", "APPLY", "RX")),
     # T-AESSCORE (decision 379): the ranking column is built by S9 only; S8 never reads it (decision 301); APPLY compares
     # the S9 stage hash, which binds the block when enabled
     ReadRule("aesthetic.**", ("S9", "APPLY")),

@@ -241,7 +241,7 @@ def test_committed_shards_refuses_a_stale_decision(root: Path) -> None:
     ("row", "outcome", "tags", "queue"),
     [
         (verdict("dogs/2.jpg", "keep", ["dog"]), "keep", ["Dog"], None),
-        (verdict("dogs/2.jpg", "reject"), "reject", [], None),
+        (verdict("dogs/2.jpg", "reject"), "review", [], ("second_judge", "reject", [])),  # decision 375
         (verdict("dogs/2.jpg", "unsure"), "review", [], ("unresolved", "unsure", [])),
         (verdict("dogs/2.jpg", "refused"), "review", [], ("unresolved", "refused", ["PROVIDER_REFUSED"])),
         (verdict("dogs/2.jpg", "keep", ["Unicorn"]), "review", [], ("pending", "keep", ["STALE_VERDICT"])),
@@ -301,8 +301,10 @@ def test_a_verdict_of_the_same_content_still_applies(root: Path) -> None:
     store, w = open_store(root), world()
     w.verdict_rows = [verdict("dogs/2.jpg", "reject")]
     summary = run_decisions(store, S, w, run_id="r1")
-    assert rows_of(store, w, DECISIONS_FILE)[("a", "dogs/2.jpg")]["outcome"] == "reject"
-    assert "ORPHAN_VERDICT" not in summary.warnings
+    assert (
+        rows_of(store, w, DECISIONS_FILE)[("a", "dogs/2.jpg")]["outcome"] == "review"
+    )  # one judge: not removed
+    assert "ORPHAN_VERDICT" not in summary.warnings and summary.counts["verdict:second_judge"] == 1
 
 
 def test_a_null_content_verdict_binds_only_a_file_with_no_content_id(root: Path) -> None:
@@ -316,7 +318,9 @@ def test_a_null_content_verdict_binds_only_a_file_with_no_content_id(root: Path)
     ]
     summary = run_decisions(store, S, w, run_id="r1")
     d = rows_of(store, w, DECISIONS_FILE)
-    assert d[("a", "dogs/9.jpg")]["outcome"] == "reject"  # nothing is known of either file: the pair matches
+    # nothing is known of either file: the pair matches, and the lone reject keeps it for a second judge (decision 375)
+    assert d[("a", "dogs/9.jpg")]["outcome"] == "review"
+    assert d[("a", "dogs/9.jpg")]["reasons"] == ["UNRESOLVED_REVIEW", "UNCONFIRMED_REJECT"]
     assert d[("a", "dogs/2.jpg")]["outcome"] == "review" and summary.warnings["ORPHAN_VERDICT"] == 1
 
 

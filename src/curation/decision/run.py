@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import json
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
@@ -29,14 +29,16 @@ from .policy import (
     KEEP,
     NO_MATCH,
     REVIEW,
+    SECOND_JUDGE,
     Decision,
     Facts,
     NoRelations,
     Policy,
     RouteFact,
     Verdict,
-    apply_verdict,
+    apply_verdicts,
     decide,
+    lead_verdict,
 )
 from .settings import FOLDER, DecisionSettings
 from .tables import (
@@ -50,7 +52,7 @@ from .tables import (
     table_of,
 )
 from .tags import TagBook
-from .verdicts import REFUSED, bound_key, effective, key_of
+from .verdicts import REFUSED, bound_key, judge_of, key_of, panel
 
 # protocol-bound: warning codes of the S8 report and of a queue row (contracts/README.md, Warnings)
 RELATIONS_ABSENT = "RELATIONS_ABSENT"
@@ -131,6 +133,7 @@ def build_policy(settings: DecisionSettings, inputs: DecisionInputs) -> tuple[Po
         relations=relations,
         signal_weights=settings.signal_weights,
         uncertain_action=settings.uncertain_action,
+        reject_min_judges=settings.reject_min_judges,
     )
     return policy, warnings
 
@@ -143,8 +146,8 @@ class _Ctx:
     routes: Mapping[str, RouteFact]
     clusters: pa.Table
     verdicts: Mapping[
-        tuple[str, str, str | None], Mapping[str, Any]
-    ]  # by (source, path, content id the judge saw)
+        tuple[str, str, str | None], Sequence[Mapping[str, Any]]
+    ]  # by (source, path, content id the judge saw): one effective verdict per judge, best first
     verdict_paths: frozenset[tuple[str, str]]  # every path a verdict names, whatever content it judged
     run_id: str
     binding: dict[str, int]
@@ -253,40 +256,42 @@ def decide_shard(data: ShardData, source_id: str, ctx: _Ctx) -> tuple[pa.Table, 
         facts, route = _facts(row, data, cluster, rep_content, ctx)
         d = decide(facts, ctx.policy)
         path_key = (row["source_id"], row["relative_path"])
-        v_row = ctx.verdicts.get((*path_key, row["content_id"]))
+        v_rows = ctx.verdicts.get((*path_key, row["content_id"]), ())
         # a verdict names this path but judged other bytes: it says nothing about these pixels, so it is reported and the
         # item stays queued (a re-crawl must never turn an old `reject` into a removal of a new image)
-        other_content = v_row is None and path_key in ctx.verdict_paths
+        other_content = not v_rows and path_key in ctx.verdict_paths
         # a verdict may resolve it (kept in doubt: a sampled monitoring item)
         queued = d.outcome == REVIEW or d.uncertain
         warnings: list[str] = [ORPHAN_VERDICT] if other_content and queued else []
         if other_content:
             counts[f"warning:{ORPHAN_VERDICT}"] += 1
         if queued:
-            verdict = None if v_row is None else Verdict(v_row["verdict"], tuple(v_row["tags"]))
-            final, state = apply_verdict(d, verdict, ctx.policy)
-            if v_row is not None:
+            judges = [Verdict(r["verdict"], tuple(r["tags"]), judge_of(r)) for r in v_rows]
+            verdict = lead_verdict(judges)
+            final, state = apply_verdicts(d, judges, ctx.policy)
+            if v_rows:
                 counts[f"verdict:{state}"] += 1
             if state == "stale":
                 warnings.append(STALE_VERDICT)
-            if verdict is not None and verdict.verdict == REFUSED:
+            if any(j.verdict == REFUSED for j in judges):
                 warnings.append(PROVIDER_REFUSED)
-            if state in ("none", "unresolved", "stale"):
+            if state in ("none", "unresolved", "stale", SECOND_JUDGE):
                 waiting = FLAGGED if d.uncertain else PENDING
+                status = {"unresolved": UNRESOLVED, SECOND_JUDGE: SECOND_JUDGE}.get(state, waiting)
                 queue.append(
                     _queue_row(
                         occ,
                         cluster,
                         row["content_id"],
-                        d,
-                        UNRESOLVED if state == "unresolved" else waiting,
+                        final if state == SECOND_JUDGE else d,
+                        status,
                         None if verdict is None else verdict.verdict,
                         warnings,
                         ctx,
                     )
                 )
             d = final
-        elif v_row is not None and cluster is not None and not facts.is_rep:
+        elif v_rows and cluster is not None and not facts.is_rep:
             counts[f"warning:{ORPHAN_VERDICT}"] += (
                 1  # the verdict names an occurrence that is no longer the representative
             )
@@ -386,7 +391,7 @@ def run_decisions(
             bind_flags(inputs.flags()),
             routes,
             inputs.clusters(),
-            effective(verdict_rows, key=bound_key),
+            panel(verdict_rows, key=bound_key),
             frozenset(key_of(r) for r in verdict_rows),
             run_id,
             binding,

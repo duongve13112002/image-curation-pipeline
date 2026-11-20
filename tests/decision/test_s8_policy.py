@@ -8,7 +8,7 @@ from dataclasses import replace
 
 import pytest
 
-from curation.decision import Decision, Facts, Policy, RouteFact, TagBook, Verdict, apply_verdict, decide
+from curation.decision import Decision, Facts, Policy, RouteFact, TagBook, Verdict, apply_verdicts, decide
 from curation.decision.errors import DecisionInputError
 from curation.decision.policy import (
     FLAG_REASON,
@@ -688,29 +688,37 @@ def queued() -> Decision:
 
 
 def test_keep_verdict_is_final_evidence_and_maps_tags_to_the_runs_spelling() -> None:
-    d, state = apply_verdict(queued(), Verdict("keep", ("DOG", "dog", "feline")), policy())
+    d, state = apply_verdicts(queued(), [Verdict("keep", ("DOG", "dog", "feline"))], policy())
     assert (d.outcome, d.tags, d.reasons, state) == ("keep", ("Dog", "Feline"), (), "applied")
 
 
 def test_keep_verdict_with_a_tag_outside_the_run_is_stale_and_the_item_stays_queued() -> None:
-    d, state = apply_verdict(queued(), Verdict("keep", ("Dog", "Unicorn")), policy())
+    d, state = apply_verdicts(queued(), [Verdict("keep", ("Dog", "Unicorn"))], policy())
     assert d.outcome == "review" and state == "stale"
 
 
 def test_reject_unsure_and_refused_verdicts() -> None:
-    d, state = apply_verdict(queued(), Verdict("reject"), policy())
+    # decision 375: one judge's reject never removes; two independent judges' rejects do
+    d, state = apply_verdicts(queued(), [Verdict("reject", (), "agent:a")], policy())
+    assert (d.outcome, d.reasons, state) == (
+        "review",
+        ("UNCERTAIN_CONCEPT", "UNCONFIRMED_REJECT"),
+        "second_judge",
+    )
+    two = [Verdict("reject", (), "agent:a"), Verdict("reject", (), "agent:b")]
+    d, state = apply_verdicts(queued(), two, policy())
     assert (d.outcome, d.reasons, state) == ("reject", ("REVIEW_REJECT",), "applied")
     for v in ("unsure", "refused"):
-        d, state = apply_verdict(queued(), Verdict(v), policy())
+        d, state = apply_verdicts(queued(), [Verdict(v)], policy())
         assert (d.outcome, d.reasons, state) == ("review", ("UNRESOLVED_REVIEW",), "unresolved")
 
 
 def test_a_verdict_never_changes_a_decision_that_is_not_in_review() -> None:
     d = decide(facts(route("present")), policy())
-    assert apply_verdict(d, Verdict("reject"), policy()) == (d, "none")
-    assert apply_verdict(queued(), None, policy())[1] == "none"
+    assert apply_verdicts(d, [Verdict("reject")], policy()) == (d, "none")
+    assert apply_verdicts(queued(), [], policy())[1] == "none"
     with pytest.raises(DecisionInputError):
-        apply_verdict(queued(), Verdict("maybe"), policy())
+        apply_verdicts(queued(), [Verdict("maybe")], policy())
 
 
 # ---- T-CTXGEN: tags whose keyword text the VLM wrote (design change a) ----------------------------------------------
@@ -759,15 +767,15 @@ def test_a_keep_verdict_marks_a_tag_generated_by_the_q3_definition() -> None:
     """Decision 330 Q3 (fix round 1, F3): a held tag keeps its mark; a tag the decision did not hold is generated when
     every concept of the run holding its keyword is generated."""
     held = Decision("keep", ("Bird", "Cat"), uncertain=True, generated_tags=("Bird", "Cat"))
-    d, state = apply_verdict(held, Verdict("keep", ("bird", "Dog")), policy(book=GEN_BOOK))
+    d, state = apply_verdicts(held, [Verdict("keep", ("bird", "Dog"))], policy(book=GEN_BOOK))
     assert state == "applied" and d.tags == ("Bird", "Dog") and d.generated_tags == ("Bird",)
     # a review decision holds no tag: `Bird` only the generated BIRD holds is marked; `Cat` (also the real CAT's) and
     # `Dog` (the real DOG's) are not
-    review, _ = apply_verdict(queued(), Verdict("keep", ("Bird", "Dog", "cat")), policy(book=GEN_BOOK))
+    review, _ = apply_verdicts(queued(), [Verdict("keep", ("Bird", "Dog", "cat"))], policy(book=GEN_BOOK))
     assert review.tags == ("Bird", "Dog", "Cat") and review.generated_tags == ("Bird",)
     # a held tag a real concept gave to this occurrence stays unmarked, even though only BIRD holds it in the book
-    real, _ = apply_verdict(
-        Decision("keep", ("Bird",), uncertain=True), Verdict("keep", ("Bird",)), policy(book=GEN_BOOK)
+    real, _ = apply_verdicts(
+        Decision("keep", ("Bird",), uncertain=True), [Verdict("keep", ("Bird",))], policy(book=GEN_BOOK)
     )
     assert real.generated_tags == ()
     assert GEN_BOOK.only_generated("bird") and not GEN_BOOK.only_generated("cat")

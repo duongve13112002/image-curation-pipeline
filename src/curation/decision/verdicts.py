@@ -132,6 +132,36 @@ def effective(
     return best
 
 
+def judge_of(row: Mapping[str, Any]) -> str:
+    """Who is behind a verdict row, for the two-judge rule (decision 375): `user`, or `agent:<family>`. The family is the
+    row's existing `agent` column (the provider's `review.agents.providers.<name>.agent`, which the profile keeps unique
+    per provider), compared stripped and case-folded; the `model`, `effort` and `prompt_id` columns say which version of
+    that family judged, so two runs of one family, whatever the model, are one judge. No name list: nothing here knows
+    which strings are families."""
+    if row["source"] == USER:
+        return USER
+    return f"{AGENT}:{(row['agent'] or '').strip().casefold()}"
+
+
+def panel(
+    rows: Iterable[Mapping[str, Any]], key: Callable[[Mapping[str, Any]], Any] = bound_key
+) -> dict[Any, list[Mapping[str, Any]]]:
+    """`key(row)` -> the effective verdict of each judge on it (`judge_of`), best first (the order of `_rank`: the user, then
+    the later `reviewed_at`). A judge's later run replaces its earlier one, so the panel never counts one judge twice.
+    Order independent: the same rows give the same panels in any order."""
+    best: dict[tuple[Any, str], Mapping[str, Any]] = {}
+    for row in rows:
+        k = (key(row), judge_of(row))
+        if k not in best or _rank(row) > _rank(best[k]):
+            best[k] = row
+    out: dict[Any, list[Mapping[str, Any]]] = {}
+    for (item, _), row in best.items():
+        out.setdefault(item, []).append(row)
+    for judges in out.values():
+        judges.sort(key=_rank, reverse=True)
+    return out
+
+
 def merged(existing: Sequence[Mapping[str, Any]], fresh: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     """The accumulated rows after an import: keyed by (run, batch, occurrence), a repeated key replaced by the row that ranks
     higher, sorted by key so equal inputs give equal bytes. Importing the same rows again changes nothing."""

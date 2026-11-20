@@ -96,6 +96,12 @@ def test_the_loop_export_judge_import_decide_resolves_the_queue(root: Path) -> N
     w.verdict_rows, w.digest = rows, "g1+v"
     run_decisions(store, D, w, run_id="r2")
     out = {k[1]: v for k, v in _outcomes(store, w).items()}
+    # decision 375: a lone agent reject never removes; it waits for a second judge
+    assert out["dogs/2.jpg"] == ("keep", ["Dog"]) and out["free/2.jpg"][0] == "review"
+    second = {**rows[1], "agent": "judge-2", "reviewed_at": "2026-11-12T10:30:00+00:00"}  # another family
+    w.verdict_rows, w.digest = [*rows, second], "g1+v2"
+    run_decisions(store, D, w, run_id="r3")
+    out = {k[1]: v for k, v in _outcomes(store, w).items()}
     assert out["dogs/2.jpg"] == ("keep", ["Dog"]) and out["free/2.jpg"] == ("reject", [])
     assert export_review(store, D, RS, w, "run-a").items == 0  # nothing left to send
 
@@ -332,7 +338,13 @@ def test_a_verdict_judges_the_content_of_its_batch_and_not_a_later_file_at_the_s
     assert [r["content_id"] for r in rows] == ["c4"]  # copied from the batch row
     w.verdict_rows, w.digest = rows, "g1+v"
     run_decisions(store, D, w, run_id="r2")
-    assert _outcomes(store, w)[("a", "dogs/2.jpg")][0] == "reject"
+    assert (
+        _outcomes(store, w)[("a", "dogs/2.jpg")][0] == "review"
+    )  # decision 375: one agent reject is not enough
+    second = {**rows[0], "agent": "judge-2", "reviewed_at": "2026-11-12T10:30:00+00:00"}  # another family
+    w.verdict_rows, w.digest = [*rows, second], "g1+v2"
+    run_decisions(store, D, w, run_id="r2b")
+    assert _outcomes(store, w)[("a", "dogs/2.jpg")][0] == "reject"  # two families agree
     _recrawl(w, "dogs/2.jpg", "c4", "c9")
     summary = run_decisions(store, D, w, run_id="r3")
     assert _outcomes(store, w)[("a", "dogs/2.jpg")][0] == "review"  # the new pixels were never judged

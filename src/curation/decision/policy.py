@@ -3,7 +3,9 @@ clock, no random numbers, no process state: the same facts and the same `Policy`
 
 Order of the rules (docs/stages/S8-policy.md): hard technical facts (R-003), duplicates, filters, then concepts in folder
 mode. `reject` is reached only through a hard technical reason, at least two independent filter signals whose profile
-action is `reject` (the levels come from fitted cut points, R-003 and R-004; decision 214) or a reviewed `reject`. One
+action is `reject` (the levels come from fitted cut points, R-003 and R-004; decision 214) or a reviewed `reject`
+confirmed by at least `reject_min_judges` independent judges (decision 375: `apply_verdicts`; one judge's `reject`
+keeps the image with `UNCONFIRMED_REJECT`). One
 signal alone goes to `review` with its reason code and the queue reason `single_signal_reject` (R-001). Doubt goes to
 `review` with a reason code, or, when `Policy.uncertain_action` says `keep_flagged` for its kind (T-NOREVIEW, decision
 291), the later rules still run and the occurrence keeps their outcome and tags with the doubt's reason codes and the
@@ -15,7 +17,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Protocol
 
-from curation.profile.enums import AI_MARKS
+from curation.profile.enums import AI_MARKS, REJECT_MIN_JUDGES_FLOOR
 from curation.router.tables import VIA_BOTH, VIA_MEMBER, VIA_REFERENCE_MEMBER
 
 from .errors import DecisionInputError
@@ -75,6 +77,11 @@ SIGNAL_SOURCE: dict[str, str] = {
 # safety-bound: R-001 ("auto-reject only when two independent signals agree"), user decision 214 (2026-11-15). The
 # number is the requirement itself, not a deployment choice: no profile value may lower it.
 REJECT_MIN_SIGNALS = 2
+USER_JUDGE = "user"  # protocol-bound: `verdicts.judge_of` of a `source: user` verdict
+# protocol-bound: reason code of an image kept although some judge rejected it, and the state and `review_queue.status`
+# that ask for another judge
+UNCONFIRMED_REJECT = "UNCONFIRMED_REJECT"
+SECOND_JUDGE = "second_judge"
 SINGLE_SIGNAL_REJECT = "single_signal_reject"  # protocol-bound: `review_queue.queue_reason`
 ACTIONS = ("flag", "review", "reject")  # protocol-bound: `flags.action`
 UNCERTAIN_CONCEPT, FOLDER_UNHEALTHY, UNRESOLVED_REVIEW = (
@@ -196,6 +203,16 @@ class Policy:
     # doubt kind -> `review` | `keep_flagged` (`decision.uncertain_action`; the settings always name every kind). test-only:
     # a kind absent here goes to review, the rule before T-NOREVIEW, so a test may build a Policy without it
     uncertain_action: Mapping[str, str] = field(default_factory=dict)
+    # decision.reject_min_judges (decision 375): independent judges that must reject before a review reject removes an
+    # image. The floor is the safety invariant; the default is that floor (test-only: the settings always pass the
+    # profile value), and a lower value is refused
+    reject_min_judges: int = REJECT_MIN_JUDGES_FLOOR
+
+    def __post_init__(self) -> None:
+        if self.reject_min_judges < REJECT_MIN_JUDGES_FLOOR:
+            raise DecisionInputError(
+                f"reject_min_judges {self.reject_min_judges} is below the floor {REJECT_MIN_JUDGES_FLOOR} (R-001)"
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -215,6 +232,9 @@ class Decision:
 class Verdict:
     verdict: str  # keep | reject | unsure | refused
     tags: tuple[str, ...] = ()
+    # who judged (`verdicts.judge_of`: `user` or `agent:<family>`); two verdicts of one judge are never both in a panel.
+    # The default is a test-only convenience: a lone verdict of an unnamed agent
+    judge: str = "agent:"
 
 
 def decide(f: Facts, p: Policy) -> Decision:
@@ -518,8 +538,9 @@ def _route_rules(r: RouteFact, p: Policy) -> Decision:
     )
 
 
-def apply_verdict(d: Decision, v: Verdict | None, p: Policy) -> tuple[Decision, str]:
-    """Apply the effective review verdict to a decision the policy sent to review. Status: `none` (no verdict or not a
+def _apply_one(d: Decision, v: Verdict | None, p: Policy) -> tuple[Decision, str]:
+    """Apply ONE verdict to a decision the policy sent to review; a `reject` here is already confirmed by
+    `apply_verdicts` (never call this with an unconfirmed one). Status: `none` (no verdict or not a
     review decision), `applied` (final evidence: the strong-evidence rule does not apply), `unresolved` (`unsure` or
     `refused`: stays review), `stale` (a `keep` whose tags are not keywords of this run: ignored, the item stays queued).
     A decision kept in doubt (`uncertain`, a sampled monitoring item) is resolved the same way: `keep` and `reject` clear
@@ -548,3 +569,45 @@ def apply_verdict(d: Decision, v: Verdict | None, p: Policy) -> tuple[Decision, 
             return replace(d, reasons=tuple(dict.fromkeys((*d.reasons, UNRESOLVED_REVIEW)))), "unresolved"
         return Decision(REVIEW, (), d.flags, (UNRESOLVED_REVIEW,), d.queue_reason), "unresolved"
     raise DecisionInputError(f"verdict {v.verdict!r} is not one of keep, reject, unsure, refused")
+
+
+def lead_verdict(panel: Sequence[Verdict]) -> Verdict | None:
+    """The verdict that speaks for a panel (one verdict per judge, best first; see `verdicts.panel`). The user's own
+    `keep`, `unsure` or `refused` outranks the agents, as it always did (note N162). Otherwise any `reject` leads, so an
+    unconfirmed one stays visible; then the best `keep`; then the best remaining verdict."""
+    if not panel:
+        return None
+    user = next((v for v in panel if v.judge == USER_JUDGE), None)
+    if user is not None and user.verdict != "reject":
+        return user
+    for wanted in ("reject", "keep"):
+        found = next((v for v in panel if v.verdict == wanted), None)
+        if found is not None:
+            return found
+    return panel[0]
+
+
+def reject_confirmed(panel: Sequence[Verdict], min_judges: int) -> bool:
+    """Decision 375 (R-001): a review `reject` removes an image only when at least `min_judges` independent judges
+    rejected it and no judge kept it. Independence is the panel itself: one verdict per judge, a judge being the user or
+    one agent family (`verdicts.judge_of`), so two runs of one family never count twice. A `keep` among the judges is
+    dissent, which is doubt, and doubt is kept. The user's own `keep`, `unsure` or `refused` outranks the agents, so
+    it ends the question before this is asked."""
+    judges = {v.judge for v in panel if v.verdict == "reject"}
+    dissent = any(v.verdict == "keep" for v in panel)
+    return len(judges) >= max(min_judges, REJECT_MIN_JUDGES_FLOOR) and not dissent
+
+
+def apply_verdicts(d: Decision, panel: Sequence[Verdict], p: Policy) -> tuple[Decision, str]:
+    """Apply the verdicts of an occurrence's judges to a decision the policy sent to review or kept in doubt. The state is
+    `none`, `applied`, `unresolved` or `stale` as in `apply_verdict`, or `second_judge`: some judge rejected it, but the
+    rejection is unconfirmed (fewer than `Policy.reject_min_judges` independent judges, or a judge kept it), so the
+    image is not removed. A kept-in-doubt image stays kept with `uncertain`, a review item stays in review, both with the
+    reason code `UNCONFIRMED_REJECT`, and the queue row asks for another judge. Only a confirmed rejection reaches
+    `REJECT` and `REVIEW_REJECT`: no other path of a verdict removes an image."""
+    lead = lead_verdict(panel)
+    if lead is None or not (d.outcome == REVIEW or d.uncertain):
+        return d, "none"
+    if lead.verdict != "reject" or reject_confirmed(panel, p.reject_min_judges):
+        return _apply_one(d, lead, p)
+    return replace(d, reasons=tuple(dict.fromkeys((*d.reasons, UNCONFIRMED_REJECT)))), SECOND_JUDGE

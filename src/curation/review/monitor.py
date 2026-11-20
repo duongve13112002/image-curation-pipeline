@@ -80,6 +80,11 @@ class SampleBuilder:
             if self.budget is not None and len(kept) > self.budget:
                 kept.pop()
 
+    def per_stratum(self) -> dict[str, list[Candidate]]:
+        """Every stratum's own kept list (its `budget` smallest keys, smallest first): the per-stratum quota the audit sample
+        (T-024) needs, where `choose` caps the TOTAL and lets strata take turns."""
+        return {s: [c for _, _, c in kept] for s, kept in sorted(self._lists.items())}
+
     def choose(self, covered: Iterable[str] = ()) -> list[Candidate]:
         """The sample, sorted by item; `covered` are the strata earlier monitoring items of the run already hold."""
         seen = set(covered)

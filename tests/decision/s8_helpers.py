@@ -44,6 +44,7 @@ def values() -> dict[str, Any]:
             # T-NOREVIEW: every doubt kind goes to review here (the rule before it), so the older tests keep their
             # meaning; the keep_flagged tests override it
             "uncertain_action": {k: "review" for k in DOUBT_KINDS},
+            "reject_min_judges": 2,  # decision 375: the floor; the override tests raise it
             "run": {"workers": 2},
         },
         "router": {
@@ -79,6 +80,7 @@ def values() -> dict[str, Any]:
             "cross_family_seed": 7,
             "monitor_sample_max": 3,  # test-only values
             "monitor_sample_seed": 11,
+            "audit": {"enabled": False, "per_reason_max": 2, "seed": 5, "prompt_id": "review_audit_v0"},
             "run": {"workers": 2, "read_ahead_batches": 1},
             "verdict_schema": "agent_review.v0",
         },

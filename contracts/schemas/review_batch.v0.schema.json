@@ -21,7 +21,8 @@
     "cross_family_check",
     "monitor_sample",
     "sheet_file",
-    "inputs_digest"
+    "inputs_digest",
+    "audit"
   ],
   "properties": {
     "batch_id": {
@@ -153,6 +154,49 @@
     },
     "inputs_digest": {
       "type": "string"
+    },
+    "audit": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "required": [
+        "strata",
+        "outcome",
+        "rep_content_id",
+        "rep_thumb_shard",
+        "rep_thumb_offset"
+      ],
+      "properties": {
+        "strata": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "outcome": {
+          "type": "string"
+        },
+        "rep_content_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rep_thumb_shard": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rep_thumb_offset": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      }
     }
   }
 }
