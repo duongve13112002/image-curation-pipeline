@@ -35,7 +35,7 @@ Plan only. **Implementation (T-005 onward) starts only after an explicit user co
 
 ## Phase 2: accuracy and filters
 
-T-020 to T-024 are started by the user's command (decision 211, 2026-11-15) and are taken up when MVP work is blocked or done; T-025 still needs its own command.
+T-020 to T-024 are started by the user's command (decision 211, 2026-11-15) and are taken up when MVP work is blocked or done; T-025 was started by the user's command of 2026-11-20 (decision 399).
 
 | ID | Task | Kind | R-IDs |
 | --- | --- | --- | --- |
