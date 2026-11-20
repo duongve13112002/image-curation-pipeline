@@ -301,6 +301,9 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("decision.vlm_absent_p_max", ("S8",)),
     ReadRule("decision.vlm_candidate_present_p_min", ("S8",)),  # T-VLMKINDS: the candidate kind's cuts
     ReadRule("decision.vlm_candidate_absent_p_max", ("S8",)),
+    ReadRule(
+        "decision.reject_min_judges", ("S8",)
+    ),  # decision 375: a review reject needs this many independent judges
     ReadRule("decision.run.workers", ("S8",)),
     ReadRule("decision.uncertain_action.**", ("S8",)),  # T-NOREVIEW (decision 291)
     ReadRule("export.untagged_folder", ("S9", "APPLY")),

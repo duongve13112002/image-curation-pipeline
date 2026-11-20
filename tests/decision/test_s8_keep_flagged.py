@@ -7,7 +7,7 @@ import pytest
 from s8_helpers import set_in, settings, values
 from test_s8_policy import BOOK, CAT, DOG, ask, facts, ok, policy, route
 
-from curation.decision import Facts, Verdict, apply_verdict, decide
+from curation.decision import Facts, Verdict, apply_verdicts, decide
 from curation.decision.errors import DecisionConfigError
 from curation.decision.policy import CandidateFact, FlagFact, KeywordFact
 from curation.profile.enums import DOUBT_KINDS
@@ -158,7 +158,7 @@ def test_a_filter_doubt_over_a_concept_doubt_that_stays_review_stays_review() ->
     ("verdict", "outcome", "flagged", "reasons"),
     [
         (Verdict("keep", ("dog",)), "keep", False, ()),
-        (Verdict("reject"), "reject", False, ("REVIEW_REJECT",)),
+        (Verdict("reject", (), "agent:a"), "keep", True, ("UNCERTAIN_CONCEPT", "UNCONFIRMED_REJECT")),
         (Verdict("unsure"), "keep", True, ("UNCERTAIN_CONCEPT", "UNRESOLVED_REVIEW")),
         (Verdict("refused"), "keep", True, ("UNCERTAIN_CONCEPT", "UNRESOLVED_REVIEW")),
     ],
@@ -168,11 +168,13 @@ def test_a_verdict_resolves_kept_doubt(
 ) -> None:
     p = policy(uncertain_action=FLAGGED)
     d = decide(facts(route("uncertain")), p)
-    final, state = apply_verdict(d, verdict, p)
+    final, state = apply_verdicts(d, [verdict], p)
     assert (final.outcome, "uncertain" in final.flags, final.reasons) == (outcome, flagged, reasons)
-    assert final.uncertain is flagged and state == ("unresolved" if flagged else "applied")
+    assert final.uncertain is flagged and state == (
+        "second_judge" if verdict.verdict == "reject" else "unresolved" if flagged else "applied"
+    )
     clean = decide(facts(route("present")), p)
-    assert apply_verdict(clean, verdict, p)[1] == "none"  # a clean keep is never touched
+    assert apply_verdicts(clean, [verdict], p)[1] == "none"  # a clean keep is never touched
 
 
 def test_settings_read_every_kind_and_refuse_a_missing_unknown_or_wrong_value() -> None:
