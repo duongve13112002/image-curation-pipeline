@@ -29,6 +29,17 @@ KEYWORD_ANSWER_SCHEMA = "keyword_visibility_answer.v0"  # artifact-bound: the ke
 
 
 @dataclass(frozen=True, slots=True)
+class Envelope:
+    """What a CLI's own JSON envelope must say before its answer is read (an answer after a denied tool call may be a guess)."""
+
+    status_key: (
+        str  # the envelope key holding the CLI's own status; absent or not in `ok_values` fails the attempt
+    )
+    ok_values: tuple[str, ...]  # the status texts that mean the CLI finished its work
+    denied_key: str | None  # the envelope key listing refused tool calls; a non-empty value fails the attempt
+
+
+@dataclass(frozen=True, slots=True)
 class ProviderSettings:
     name: str  # the key under `review.agents.providers`
     agent: str  # verbatim, written into `verdicts.agent` and compared with the batches' `exclude_agents`
@@ -36,6 +47,7 @@ class ProviderSettings:
     command: tuple[str, ...]
     stdin: str
     answer_key: str | None
+    envelope: Envelope | None  # null: the envelope is not checked
     model: str
     effort: str | None
     timeout_s: float
@@ -153,6 +165,13 @@ def _plain(settings: AgentSettings) -> dict[str, Any]:
                 "command": list(p.command),
                 "stdin": p.stdin,
                 "answer_key": p.answer_key,
+                "envelope": None
+                if p.envelope is None
+                else {
+                    "status_key": p.envelope.status_key,
+                    "ok_values": list(p.envelope.ok_values),
+                    "denied_key": p.envelope.denied_key,
+                },
                 "model": p.model,
                 "effort": p.effort,
                 "timeout_s": p.timeout_s,
@@ -188,6 +207,38 @@ def _nullable_text(block: Mapping[str, Any], where: str, key: str) -> str | None
     if value is None:
         return None
     return text_at(block, where, key)
+
+
+def _envelope(entry: Mapping[str, Any], where: str, answer_key: str | None) -> Envelope | None:
+    """`envelope: null` or `{status_key, ok_values, denied_key}`; every key is refused with its dotted path."""
+    at = f"{where}.envelope"
+    if "envelope" not in entry:
+        raise DecisionConfigError(f"{at} is missing (write null to check no envelope)")
+    value = entry["envelope"]
+    if isinstance(value, Sentinel):
+        raise DecisionConfigError(f"{at} still holds the sentinel {value.name!r}")
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        raise DecisionConfigError(f"{at} must be null or a mapping, got {value!r}")
+    unknown = sorted(set(value) - {"status_key", "ok_values", "denied_key"})
+    if unknown:
+        raise DecisionConfigError(f"{at} has the unknown key {unknown[0]!r}")
+    if answer_key is None:
+        raise DecisionConfigError(
+            f"{at} is set but {where}.answer_key is null: there is no envelope object to check"
+        )
+    status_key = text_at(value, at, "status_key")
+    ok = value_at(value, at, "ok_values")
+    if not isinstance(ok, list | tuple) or not ok or not all(isinstance(v, str) and v for v in ok):
+        raise DecisionConfigError(f"{at}.ok_values must be a non-empty list of non-empty texts, got {ok!r}")
+    denied = _nullable_text(value, at, "denied_key")
+    keys = [k for k in (status_key, denied, answer_key) if k is not None]
+    if len(set(keys)) != len(keys):
+        raise DecisionConfigError(
+            f"{at}: status_key, denied_key and {where}.answer_key must be different keys"
+        )
+    return Envelope(status_key=status_key, ok_values=tuple(ok), denied_key=denied)
 
 
 def _provider(name: str, entry: Any) -> ProviderSettings:
@@ -236,13 +287,15 @@ def _provider(name: str, entry: Any) -> ProviderSettings:
         raise DecisionConfigError(
             f"{where}: the prompt is given twice (stdin 'prompt' and {{prompt}} in the command)"
         )
+    answer_key = _nullable_text(entry, where, "answer_key")
     return ProviderSettings(
         name=name,
         agent=text_at(entry, where, "agent"),
         annotator_aliases=tuple(aliases),
         command=tuple(command),
         stdin=stdin,
-        answer_key=_nullable_text(entry, where, "answer_key"),
+        answer_key=answer_key,
+        envelope=_envelope(entry, where, answer_key),
         model=text_at(entry, where, "model"),
         effort=effort,
         timeout_s=_seconds(entry, where, "timeout_s"),

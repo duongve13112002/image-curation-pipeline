@@ -323,7 +323,7 @@ class _KeywordRunner(_Runner):
         binding, questions = self._binding(batch)
         family = family_of(p.model, self.families)
         try:
-            answer = pick(result.stdout, p.answer_key, self.validator)
+            answer = pick(result.stdout, p.answer_key, self.validator, p.envelope)
             rows = judgment_rows(
                 answer,
                 batch.table,

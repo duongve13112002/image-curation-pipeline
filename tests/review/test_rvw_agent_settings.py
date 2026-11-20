@@ -20,6 +20,7 @@ PROVIDER: dict[str, Any] = {
     "command": ["tool", "--model", "{model}", "--effort", "{effort}", "--in", "{sheet}"],
     "stdin": "prompt",
     "answer_key": "result",
+    "envelope": None,
     "model": "m-a",
     "effort": "high",
     "timeout_s": 90,
@@ -216,5 +217,50 @@ def test_the_config_hash_follows_every_value_that_decides_a_call(root: Path) -> 
         {"providers__a__command": ["tool", "{prompt_file}", "--other"], "providers__a__stdin": "none"},
         {"prompt_id": "other"},
         {"providers__b__call_budget": 8},
+        {"providers__a__envelope": ENVELOPE},
     ):
         assert load(root, **changes).config_hash != base, changes
+
+
+# ---- T-REVRUN: `envelope` (override and refusal tests) ----------------------------------------------------------------------
+ENVELOPE = {"status_key": "status", "ok_values": ["SUCCESS"], "denied_key": "denied_actions"}
+
+
+def test_an_envelope_is_taken_from_the_profile(root: Path) -> None:
+    e = load(root, providers__a__envelope=ENVELOPE).provider("a").envelope
+    assert e is not None and (e.status_key, e.ok_values, e.denied_key) == (
+        "status",
+        ("SUCCESS",),
+        "denied_actions",
+    )
+    other = {"status_key": "state", "ok_values": ["OK", "DONE"], "denied_key": None}
+    e = load(root, providers__a__envelope=other).provider("a").envelope
+    assert e is not None and (e.status_key, e.ok_values, e.denied_key) == ("state", ("OK", "DONE"), None)
+    assert load(root).provider("a").envelope is None and load(root).provider("b").envelope is None
+
+
+@pytest.mark.parametrize(
+    ("value", "needle"),
+    [
+        ("SUCCESS", "envelope must be null or a mapping"),
+        ({**ENVELOPE, "status_key": ""}, "envelope.status_key"),
+        ({**ENVELOPE, "status_key": 3}, "envelope.status_key"),
+        ({**ENVELOPE, "ok_values": []}, "ok_values must be a non-empty list"),
+        ({**ENVELOPE, "ok_values": [""]}, "ok_values must be a non-empty list"),
+        ({**ENVELOPE, "ok_values": "SUCCESS"}, "ok_values must be a non-empty list"),
+        ({**ENVELOPE, "denied_key": ""}, "envelope.denied_key"),
+        ({**ENVELOPE, "denied_key": "status"}, "must be different keys"),
+        ({**ENVELOPE, "status_key": "result"}, "must be different keys"),  # the answer key of the provider
+        ({**ENVELOPE, "extra": 1}, "unknown key 'extra'"),
+        ({"status_key": "status", "denied_key": None}, "ok_values"),
+        (Sentinel("design_required"), "envelope"),
+    ],
+)
+def test_a_bad_envelope_is_refused_naming_the_key(root: Path, value: Any, needle: str) -> None:
+    with pytest.raises(DecisionConfigError, match=needle):
+        load(root, providers__a__envelope=value)
+
+
+def test_an_envelope_needs_an_answer_key_to_wrap(root: Path) -> None:
+    with pytest.raises(DecisionConfigError, match="answer_key is null"):
+        load(root, providers__a__envelope=ENVELOPE, providers__a__answer_key=None)

@@ -1,6 +1,6 @@
 """`python -m curation <mode> --profile P --project-root R --run-id ID`: run one mode of docs/execution.md#run-modes.
 
-Modes: score, route, review-export, review-import, decide (stage chains of `compose.py`) and fit (passed through, unchanged
+Modes: score, route, review-export, review-run, review-import, decide, context-export (stage chains of `compose.py`) and fit (passed through, unchanged
 arguments, to `python -m curation.fit`). `apply` is the separate apply script and is not a mode here. A mode refuses, with the
 key paths named, only the sentinels of keys its own stages read (`curation.profile.MODES`). The command never moves, copies or
 deletes an image. Exit codes: 0 every stage done or resumed, 1 refused, 2 bad command line, 3 a stage failed, 4 a `not_run`

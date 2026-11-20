@@ -302,7 +302,7 @@ class _SilverRunner(_Runner):
             return OUTPUT_TRUNCATED, f"standard output is longer than {self.ags.max_capture_bytes} bytes"
         binding, questions = self._binding(batch)
         try:
-            answer = pick(result.stdout, p.answer_key, self.validator)
+            answer = pick(result.stdout, p.answer_key, self.validator, p.envelope)
             rows = judgment_rows(
                 answer,
                 batch.table,

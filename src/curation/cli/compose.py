@@ -30,6 +30,8 @@ PROFILE_MODES: dict[str, tuple[str, ...]] = {
     "decide": ("decide",),
     "review-export": ("review-export", "decide"),
     "review-import": ("decide",),
+    # T-REVRUN: the agent runner reads `review.agents.*` (RV) and the S8 settings through `DecisionSettings`
+    "review-run": ("review-run", "decide"),
     # T-CTXGEN: writes the stored generated concept texts out (mirror or in place); it reads only the S3 settings, which
     # refuse what they read, so no mode's sentinels are refused (a `score` refusal of an unfitted S5 key would block it)
     "context-export": (),
@@ -54,6 +56,7 @@ class Runners:
     export: Callable[..., Any]
     review_export: Callable[..., Any]
     review_import: Callable[..., Any]
+    review_run: Callable[..., Any]  # T-REVRUN: (store, ds, ags, inputs, run_id, *, project_root) -> RunReport
     concept_context: Callable[..., Any]  # T-CTXGEN: (store, settings, ctx, vlm, *, run_id) -> ContextReport
     context_export: Callable[..., Any]  # T-CTXGEN: (store, settings, ctx) -> ExportReport
 
@@ -79,7 +82,7 @@ def default_runners() -> Runners:
     from curation.export import run_export
     from curation.flags import run_s5
     from curation.gpu_pass import run_gpu_pass
-    from curation.review import export_review, import_verdicts
+    from curation.review import export_review, import_verdicts, run_review
     from curation.router import run_router
     from curation.vlm.stage import run_adjudication
 
@@ -95,6 +98,7 @@ def default_runners() -> Runners:
         export=run_export,
         review_export=export_review,
         review_import=import_verdicts,
+        review_run=run_review,
         concept_context=run_context_stage,
         context_export=export_concept_context,
     )
@@ -546,6 +550,31 @@ def _review(which: str) -> Callable[[Any, Path, str, Runners], Callable[[Any], l
     return chain
 
 
+def _review_run(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], list[Step]]:
+    """T-REVRUN: the agent CLI runner over the exported batches (`review.agents.*`); every setting is read at composition
+    time, so a refusal precedes `Storage.open`. A missing executable or a damaged record is the stage's own `failed`."""
+    from curation.review.agent_settings import AgentSettings
+
+    ds, concepts = _decision_parts(config)
+    ags = AgentSettings.from_config(config, root)
+    rep_stage_hash = _rep_stage_hash(config)
+
+    def steps(store: Any) -> list[Step]:
+        from curation.decision import DecisionNotRun
+
+        inputs = decision_inputs(store, config, ds, concepts, rep_stage_hash)
+
+        def run() -> list[Outcome]:
+            try:
+                return [oc.from_review_run(r.review_run(store, ds, ags, inputs, run_id, project_root=root))]
+            except DecisionNotRun as exc:
+                return [Outcome("review-run", oc.NOT_RUN, str(exc))]
+
+        return [Step("review-run", run)]
+
+    return steps
+
+
 def _context_export(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], list[Step]]:
     """T-CTXGEN: one step writing the stored `ok` texts out per `create_context.output`; refused while disabled."""
     from curation.concepts import ConceptsSettings
@@ -574,5 +603,6 @@ _CHAINS: dict[str, Callable[[Any, Path, str, Runners], Callable[[Any], list[Step
     "decide": _decide,
     "review-export": _review("review-export"),
     "review-import": _review("review-import"),
+    "review-run": _review_run,
     "context-export": _context_export,
 }

@@ -421,12 +421,25 @@ def _review_provider() -> Obj:
         command=ListOf(item=text(), min_items=1),
         stdin=enum("prompt", "none"),
         answer_key=text(nullable=True),  # null: stdout is the answer; else a key of a JSON object on stdout
+        # T-REVRUN: null checks no envelope; else the CLI's own status (and refused tool calls) must be clean before the
+        # answer is read; needs `answer_key` (the envelope is the object around it)
+        envelope=Obj(
+            nullable=True,
+            fields={
+                "status_key": text(),
+                "ok_values": ListOf(item=text(), min_items=1),
+                "denied_key": text(nullable=True),
+            },
+        ),
         model=text(),
         effort=text(nullable=True),
         timeout_s=number(min=0, min_open=True),
         concurrency=integer(min=1),
         call_budget=integer(min=0),  # CLI calls the provider may start for the run, retries included
         retries=integer(min=0),  # extra attempts of a batch whose answer failed (each one spends budget)
+        _added={
+            "envelope": "write `envelope: null` to check no envelope, or {status_key, ok_values, denied_key}"
+        },
     )
 
 

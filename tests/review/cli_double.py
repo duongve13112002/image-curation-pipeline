@@ -170,6 +170,15 @@ def main() -> int:
         print("Here is my answer: " + text + " Hope it helps.")
     elif mode == "envelope":
         print(json.dumps({"result": text, "usage": {"calls": 1}}))
+    elif mode in ("env_ok", "env_denied", "env_error", "env_nostatus"):  # an agy-shaped envelope (T-REVRUN)
+        env: dict[str, Any] = {
+            "response": text,
+            "status": "ERROR" if mode == "env_error" else "SUCCESS",
+            "denied_actions": ["read sheet.jpg"] if mode == "env_denied" else [],
+        }
+        if mode == "env_nostatus":
+            del env["status"]
+        print(json.dumps(env))
     else:
         print(text)
     return 0

@@ -107,7 +107,28 @@ One run, in this order; every command stops at its own refusal. **Not run yet:**
 ## Agent review hand-off
 
 1. `python -m curation review-export --profile ... --project-root . --run-id run-001` writes `data_root/review/run-001/batch-<n>.parquet` and a contact sheet per batch. It needs a current `decisions` table, so run `decide` first; without one it prints `review-export: not_run: <reason>` (exit 4).
-2. On the dev machine the orchestrator gives each batch to an agent CLI as a read-only job, never to an agent in the batch's `exclude_agents` ([PM policy](../.agents/policy/PM_POLICY.md) sections 1 and 2); each job writes `verdicts-<n>.parquet` into the same folder. The agent review runner is T-013c.
+2. On the dev machine `python -m curation review-run --profile ... --project-root . --run-id run-001` gives each batch without verdicts to an agent CLI of `review.agents.providers` as a read-only job, never to an agent in the batch's `exclude_agents` ([PM policy](../.agents/policy/PM_POLICY.md) sections 1 and 2), and writes `verdicts-<n>.parquet` into the same folder. Set `call_budget` above 0 only on the providers to use (a provider with budget 0 is listed as skipped and needs no installed CLI); the quota is yours to watch. Exit codes: 0 every batch answered, 3 a batch failed after its retries, 4 a batch not run (budget spent, no eligible provider); run it again and only the unanswered batches are sent. A provider entry that worked live (agy with a Gemini model, T-E2EREV; it reads files only inside its cwd, which the runner makes the job folder holding `sheet.jpg` and `prompt.txt`):
+
+   ```yaml
+   review:
+     agents:
+       providers:
+         agy_gemini:
+           agent: agy_gemini
+           annotator_aliases: []
+           command: [agy, -p, "Read the file {prompt_file} and follow its instructions exactly. Your whole reply must be the one JSON object it asks for.", --model, "{model}", --output-format, json, --print-timeout, 10m]
+           stdin: none
+           answer_key: response
+           envelope: {status_key: status, ok_values: [SUCCESS], denied_key: denied_actions}
+           model: gemini-3.8-flash-high
+           effort: null
+           timeout_s: 660          # above --print-timeout
+           concurrency: 2
+           call_budget: 80
+           retries: 1
+   ```
+
+   `envelope` makes the CLI's own report part of the check: a `status` other than `SUCCESS`, or any `denied_actions`, is a failed attempt (retried per `retries`, never a verdict), so a denied sheet read followed by a guessed answer cannot pass. The key is required: write `envelope: null` for a CLI whose envelope you do not check. A layer's `providers` map adds to the example's providers, it does not replace them (the example ones have budget 0 and send nothing).
 3. `python -m curation review-import --profile ... --project-root . --run-id run-001` adds the verdict files (importing twice commits nothing; a refused file is named and nothing is committed).
 4. `python -m curation decide ...` again: only the shards whose inputs changed are recomputed. Items with no verdict stay `review`.
 

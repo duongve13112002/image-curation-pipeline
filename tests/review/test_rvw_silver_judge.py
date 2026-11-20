@@ -100,6 +100,7 @@ def provider(
         "command": [*command, "--prompt-file", "{prompt_file}"],
         "stdin": "none",
         "answer_key": None,
+        "envelope": None,
         "model": f"model-{who}",
         "effort": "low",
         "timeout_s": 60,
@@ -615,3 +616,15 @@ def test_the_table_schemas_are_the_contracts() -> None:
         )
         assert loaded["$id"] == name
         assert {k: v for k, v in loaded.items() if k not in meta} == row_schema(table)
+
+
+def test_a_denied_tool_call_fails_the_sheet_through_the_configured_envelope(root: Path) -> None:
+    """T-REVRUN: the silver judge reads through the same `pick`, so the provider's `envelope` applies to it too."""
+    store, log = exported(root), root / "calls.log"
+    envelope = {"status_key": "status", "ok_values": ["SUCCESS"], "denied_key": "denied_actions"}
+    guarded = provider("A", "env_denied", log, answer_key="response", envelope=envelope)
+    report = judge(store, root, {"A": guarded})
+    assert report.failed and set(report.failed.values()) == {"envelope_denied"}
+    assert judgment_files(store, PREFIX) == {}
+    unguarded = provider("A", "env_denied", log, answer_key="response")  # no envelope configured: not checked
+    assert judge(store, root, {"A": unguarded}).failed == {}

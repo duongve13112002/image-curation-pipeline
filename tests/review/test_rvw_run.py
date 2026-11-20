@@ -94,6 +94,7 @@ def provider(who: str, mode: str, log: Path, **over: Any) -> dict[str, Any]:
         ],
         "stdin": "none",
         "answer_key": None,
+        "envelope": None,
         "model": f"model-{who}",
         "effort": "low",
         "timeout_s": 60,
@@ -1111,3 +1112,82 @@ def test_a_run_with_nothing_to_do_calls_nobody(root: Path) -> None:
     go(store, w, root, {"A": provider("A", "ok", log)})
     again = go(store, w, root, {"A": provider("A", "ok", log)})
     assert again.calls == {} and again.already_answered == [1, 2] and len(called(log)) == 2
+
+
+# ---- T-REVRUN: the CLI's own envelope status and refused tool calls (decision 372) ------------------------------------------
+AGY_ENVELOPE = {"status_key": "status", "ok_values": ["SUCCESS"], "denied_key": "denied_actions"}
+
+
+def enveloped(who: str, mode: str, log: Path, **over: Any) -> dict[str, Any]:
+    return provider(who, mode, log, answer_key="response", envelope=AGY_ENVELOPE, **over)
+
+
+def test_an_envelope_that_reports_success_is_read(root: Path) -> None:
+    store, w = prepared(root)
+    report = go(store, w, root, {"A": enveloped("A", "env_ok", root / "c.log")})
+    assert report.answered == [1, 2] and report.failed == {}
+
+
+@pytest.mark.parametrize(
+    ("mode", "code"),
+    [
+        ("env_denied", "envelope_denied"),
+        ("env_error", "envelope_status"),
+        ("env_nostatus", "envelope_status"),
+    ],
+)
+def test_a_denied_read_or_a_bad_status_fails_the_attempt_and_writes_no_verdict(
+    root: Path, mode: str, code: str
+) -> None:
+    store, w = prepared(root)
+    report = go(store, w, root, {"A": enveloped("A", mode, root / "c.log")})
+    assert report.failed == {1: code, 2: code} and report.answered == []
+    assert numbered(store, PREFIX, VERDICT_FILE) == {}  # a guessed answer never becomes a verdict
+    # the same answer passes when the profile configures no envelope check: the setting is what stops it
+    free = go(store, w, root, {"A": provider("A", mode, root / "c.log", answer_key="response")})
+    assert free.answered == [1, 2]
+
+
+def test_an_envelope_failure_is_retried_per_retries_and_then_ends(root: Path) -> None:
+    store, w = prepared(root)
+    log = root / "c.log"
+    report = go(store, w, root, {"A": enveloped("A", "env_denied", log, retries=2)})
+    assert report.failed == {1: "envelope_denied", 2: "envelope_denied"}
+    assert report.calls == {"A": 6} and len(called(log)) == 6  # (retries + 1) calls per batch, never more
+
+
+def test_a_failed_envelope_hands_the_batch_to_the_next_eligible_provider(root: Path) -> None:
+    store, w = prepared(root)
+    log = root / "c.log"
+    report = go(store, w, root, {"A": enveloped("A", "env_denied", log), "B": provider("B", "ok", log)})
+    assert sorted(report.answered) == [1, 2] and report.failed == {}
+    assert {r["agent"] for n in (1, 2) for r in verdict_rows(store, n)} == {"B"}
+
+
+def test_a_provider_with_no_budget_needs_no_executable_and_is_listed_as_skipped(root: Path) -> None:
+    store, w = prepared(root)
+    log = root / "c.log"
+    idle = provider("Z", "ok", log, call_budget=0, command=["no-such-agent-cli", "{prompt_file}"])
+    report = go(store, w, root, {"Z": idle, "A": provider("A", "ok", log)})
+    assert report.skipped_providers == ["Z"] and report.answered == [1, 2] and report.calls == {"A": 2}
+    only = go(store, w, root, {"Z": idle})  # every batch answered, one idle provider: still no PATH lookup
+    assert only.skipped_providers == ["Z"] and only.already_answered == [1, 2]
+
+
+def test_a_provider_with_a_budget_still_needs_its_executable(root: Path) -> None:
+    store, w = prepared(root)
+    bad = provider("Z", "ok", root / "c.log", call_budget=1, command=["no-such-agent-cli", "{prompt_file}"])
+    with pytest.raises(ReviewRunError, match="Z.command: executable 'no-such-agent-cli' is not on PATH"):
+        go(store, w, root, {"Z": bad})
+
+
+def test_a_provider_without_a_resolved_executable_is_never_started(root: Path) -> None:
+    from curation.review.run import _S8Runner
+
+    store, w = prepared(root)
+    idle = provider("Z", "ok", root / "c.log", call_budget=0)
+    ags = agents(root, {"Z": idle})
+    runner = _S8Runner(store, D, ags, w, "run-a", project(root), lambda: FIXED, threading.Event())
+    runner.resolve_executables()
+    with pytest.raises(ReviewRunError, match="no executable was resolved"):
+        runner._argv(ags.provider("Z"), {})

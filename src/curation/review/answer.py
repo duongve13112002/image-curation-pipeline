@@ -24,7 +24,7 @@ from curation.decision.errors import DecisionInputError
 from curation.decision.tags import TagBook
 from curation.decision.verdicts import AGENT, JUDGE_SCHEMA
 
-from .agent_settings import ProviderSettings
+from .agent_settings import Envelope, ProviderSettings
 from .import_ import _rows_of
 
 
@@ -85,9 +85,33 @@ def one_object(text: str, where: str) -> dict[str, Any]:
     return obj  # type: ignore[no-any-return]  # the decode started at `{`, so a complete decode is an object
 
 
-def extract(stdout: bytes, answer_key: str | None) -> dict[str, Any]:
+def check_envelope(outer: Mapping[str, Any], envelope: Envelope) -> None:
+    """The CLI's own verdict on its run, read before its answer: the status key must be present and one of `ok_values`, the
+    denied key (when configured) must hold nothing. A missing status fails (fail closed); a missing denied key means the CLI
+    listed no refusal (the CLI's own wording, as `tools/agent-workflow/gemini-review.ps1` reads it). A CLI whose tool call was
+    refused may still write an answer it guessed, so a failed check is a failed attempt, never a verdict (R-001)."""
+    if envelope.status_key not in outer:
+        raise AnswerError("envelope_status", f"the envelope has no {envelope.status_key!r} key")
+    status = outer[envelope.status_key]
+    if not isinstance(status, str) or status not in envelope.ok_values:
+        raise AnswerError(
+            "envelope_status",
+            f"the envelope {envelope.status_key!r} is {str(status)[:60]!r}, not one of {list(envelope.ok_values)}",
+        )
+    if envelope.denied_key is None:
+        return
+    denied = outer.get(envelope.denied_key)
+    if denied is None or (isinstance(denied, str | list | dict) and not denied):
+        return
+    raise AnswerError(
+        "envelope_denied", f"the envelope {envelope.denied_key!r} is not empty: {str(denied)[:120]}"
+    )
+
+
+def extract(stdout: bytes, answer_key: str | None, envelope: Envelope | None) -> dict[str, Any]:
     """The one JSON object that is the answer. With `answer_key` the output is an envelope (an object whose key holds the
-    answer, as an object or as text around one); without it the output itself is the answer."""
+    answer, as an object or as text around one; `envelope` says what the rest of it must report first); without it the
+    output itself is the answer."""
     try:
         text = stdout.decode("utf-8")
     except UnicodeDecodeError as exc:
@@ -95,6 +119,8 @@ def extract(stdout: bytes, answer_key: str | None) -> dict[str, Any]:
     outer = one_object(text, "the output")
     if answer_key is None:
         return outer
+    if envelope is not None:
+        check_envelope(outer, envelope)
     if answer_key not in outer:
         raise AnswerError("no_json", f"the output has no {answer_key!r} key")
     inner = outer[answer_key]
@@ -105,9 +131,12 @@ def extract(stdout: bytes, answer_key: str | None) -> dict[str, Any]:
     raise AnswerError("no_json", f"the {answer_key!r} of the output is neither an object nor text")
 
 
-def pick(stdout: bytes, answer_key: str | None, validator: Draft202012Validator) -> dict[str, Any]:
-    """The answer, when it is exactly one complete object that the schema accepts; else an `AnswerError`."""
-    answer = extract(stdout, answer_key)
+def pick(
+    stdout: bytes, answer_key: str | None, validator: Draft202012Validator, envelope: Envelope | None
+) -> dict[str, Any]:
+    """The answer, when the envelope reports success and the answer is exactly one complete object that the schema accepts;
+    else an `AnswerError`. Every agent-CLI consumer (review runner, silver, keyword and concept judges) reads through this."""
+    answer = extract(stdout, answer_key, envelope)
     errors = sorted(validator.iter_errors(answer), key=lambda e: list(e.absolute_path))
     if errors:
         e = errors[0]
