@@ -61,6 +61,6 @@ Code: `src/curation/decision/` (`policy.py` the pure function, `bind.py` the sto
 
 **Depends on.** S5, S6, S7, G.
 
-**Failure modes.** A wrong fitted threshold produces many wrong decisions at once, so every decision keeps reason codes and every removal reason gets an audit sample (T-024); if ground truth is weak, more items are in doubt and the doubt share grows (review plus kept `uncertain` over all occurrences, reported against `decision.review_budget_fraction`); quota limits review throughput on large runs.
+**Failure modes.** A wrong fitted threshold produces many wrong decisions at once, so every decision keeps reason codes and every removal reason gets an audit sample (T-024: `review-export` draws `review.audit.per_reason_max` removed images per reason code, per `outcome:<o>` without a code and per `export.remove.flags` flag; agents judge whether the removal is correct and `review-import` reports the agreement per reason with a Wilson 95% interval, see [execution](../execution.md#agent-review-hand-off-decision-72); measurement only, an audit verdict never changes a decision); if ground truth is weak, more items are in doubt and the doubt share grows (review plus kept `uncertain` over all occurrences, reported against `decision.review_budget_fraction`); quota limits review throughput on large runs.
 
 **Experiments.** The audit in [G-ground-truth.md](G-ground-truth.md) and A10.

@@ -14,7 +14,10 @@ labels of its items, so the dispatcher never gives a scenario item to the agent 
 
 T-NOREVIEW (decision 291): the `flagged` rows (kept in doubt by S8) are never sent as a whole; after the `pending` items
 the export adds the run's monitoring sample of them (`monitor.py`, at most `review.monitor_sample_max` per run, counted
-over the run's batches), marked `monitor_sample` in the batch rows, and reports the agreement of their verdicts."""
+over the run's batches), marked `monitor_sample` in the batch rows, and reports the agreement of their verdicts.
+
+T-024: with `review.audit.enabled` the export also writes audit batches of REMOVED occurrences (`audit.py`), after the doubt
+batches and never mixed with them; their verdicts are measurement only (see `import_.py`)."""
 
 from __future__ import annotations
 
@@ -22,12 +25,13 @@ import hashlib
 import io
 import re
 from collections import defaultdict, deque
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
 
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 from PIL import Image, ImageDraw, ImageFont
 
@@ -35,12 +39,26 @@ from curation.decision.errors import DecisionInputError
 from curation.decision.inputs import DecisionInputs, digest_parts
 from curation.decision.run import STALE_VERDICT, committed_shards
 from curation.decision.settings import DecisionSettings
-from curation.decision.tables import OCCURRENCE, QUEUE_FILE, STR_LIST
+from curation.decision.tables import DECISIONS_FILE, OCCURRENCE, QUEUE_FILE, STR_LIST
 from curation.decision.verdicts import AGENT, bound_key, effective
+from curation.export import ExportSettings
+from curation.export.manifest import remove_of
 from curation.profile.paths import run_id_problem
 from curation.storage import Storage
 from curation.storage.tables import write_parquet
 
+from .audit import (
+    AUDIT,
+    AUDIT_COLUMN,
+    DUPLICATE_OUTCOME,
+    REMOVED_QUEUE,
+    REP_SUFFIX,
+    audit_key,
+    is_audit_batch,
+    plan_cells,
+    removal_strata,
+    sample_audit,
+)
 from .monitor import Candidate, SampleBuilder, item_key, quality_summary, strata_of
 from .settings import ReviewSettings
 
@@ -79,6 +97,8 @@ BATCH_SCHEMA = pa.schema(
         pa.field(
             "inputs_digest", S, nullable=False
         ),  # of every table S8 read (the decisions the batch was made from)
+        # T-024: set on every item of an audit batch (a REMOVED occurrence sent to measure the removal), null on a doubt item
+        pa.field(AUDIT_COLUMN, AUDIT),
     ]
 )
 PENDING, FLAGGED = "pending", "flagged"  # protocol-bound: `review_queue.status`
@@ -140,11 +160,14 @@ def exclude_agents(labels_gt: pa.Table | None, occurrences: Sequence[tuple[str, 
 NO_THUMBNAIL = "none"  # protocol-bound: the word drawn in the cell of an item that has no thumbnail
 
 
-def contact_sheet(thumbs: Sequence[bytes | None], rs: ReviewSettings) -> bytes:
+def contact_sheet(
+    thumbs: Sequence[bytes | None], rs: ReviewSettings, labels: Sequence[str] | None = None
+) -> bytes:
     """One numbered sheet: `rows x cols` cells of `thumb_long_side` pixels, the thumbnail fitted and centred in its cell, its
     number (1-based, the `sheet_index` of the batch row) drawn in the top-left corner on a white box so it reads on any
     image. An item with no thumbnail (`None`) gets an outlined cell that says so, so the judge sees it is empty and not a
-    blank image. The bytes are a pure function of the thumbnails and the settings."""
+    blank image. `labels` (T-024: an audit cell that holds a representative is labelled `<n>R`) replaces the numbers. The
+    bytes are a pure function of the thumbnails, the labels and the settings."""
     cell = rs.thumb_long_side
     sheet = Image.new("RGB", (rs.cols * cell, rs.rows * cell), rs.background_rgb)
     font = ImageFont.load_default(size=rs.label_px)
@@ -159,7 +182,7 @@ def contact_sheet(thumbs: Sequence[bytes | None], rs: ReviewSettings) -> bytes:
                 tile = raw.convert("RGB")
             tile.thumbnail((cell, cell))
             sheet.paste(tile, (x0 + (cell - tile.width) // 2, y0 + (cell - tile.height) // 2))
-        label = str(i + 1)
+        label = str(i + 1) if labels is None else labels[i]
         left, top, right, bottom = draw.textbbox((x0 + 1, y0 + 1), label, font=font)
         draw.rectangle((x0, y0, right + 1, bottom + 1), fill=(255, 255, 255))
         draw.text((x0 + 1, y0 + 1), label, fill=(0, 0, 0), font=font)
@@ -188,6 +211,11 @@ class ExportReport:
     monitor_items: int = 0
     monitor_sent_before: int = 0
     monitor_quality: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # T-024: removed occurrences seen, the pool size per removal reason, the audit items sent now and before
+    audit_pool: int = 0
+    audit_strata: dict[str, int] = field(default_factory=dict)
+    audit_items: int = 0
+    audit_sent_before: int = 0
 
 
 def _put(store: Storage, key: str, data: bytes) -> None:
@@ -306,6 +334,42 @@ def _own_folder_concept(
     }
 
 
+def _removed_candidates(
+    store: Storage,
+    dsettings: DecisionSettings,
+    inputs: DecisionInputs,
+    export: ExportSettings,
+    run_id: str,
+    seed: int,
+) -> Iterator[Candidate]:
+    """The audit pool, streamed shard by shard: every `decisions` row the export profile removes (see `audit.py`), keyed for
+    the sampler. `Candidate.row` is the decisions row."""
+    for _ref, state in committed_shards(store, dsettings, inputs):
+        key = next(f.key for f in state.files if f.key.rpartition("/")[2] == DECISIONS_FILE)
+        for r in store.read_table(state, key).to_pylist():
+            strata = removal_strata(
+                r["outcome"],
+                r["reasons"],
+                r["flags"],
+                removed_outcome=remove_of(r["outcome"], (), export),
+                remove_flags=export.remove_flags,
+            )
+            if strata:
+                item = _item(r)
+                yield Candidate(audit_key(seed, run_id, item), item, strata, r)
+
+
+def _representatives(inputs: DecisionInputs, cluster_ids: set[str]) -> dict[str, dict[str, Any]]:
+    """cluster_id -> the `is_rep` row of `clusters_rep` (occurrence and content of the representative)."""
+    if not cluster_ids:
+        return {}
+    table = inputs.clusters()
+    wanted = pa.array(sorted(cluster_ids), S)
+    mask = pc.and_(pc.is_in(table["cluster_id"], value_set=wanted), table["is_rep"])
+    rows = table.filter(mask).select(["cluster_id", "occurrence_id", "content_id"]).to_pylist()
+    return {r["cluster_id"]: r for r in rows}
+
+
 def export_review(
     store: Storage,
     dsettings: DecisionSettings,
@@ -314,10 +378,17 @@ def export_review(
     run_id: str,
     *,
     labels_gt: pa.Table | None = None,
+    export: ExportSettings | None = None,
 ) -> ExportReport:
-    """Write the batches of this run that are still missing; the report names the keys written."""
+    """Write the batches of this run that are still missing; the report names the keys written. With `review.audit.enabled`
+    (T-024) `export` (the S9 settings: what the manifest removes) is required and the audit batches go after the doubt
+    batches, never mixed with them."""
     from curation.decode import read_thumbnail
 
+    if rs.audit_enabled and export is None:
+        raise DecisionInputError(
+            "review.audit.enabled needs the export settings (`export.remove.*`) to know what is removed"
+        )
     prefix = review_prefix(run_id)
     report = ExportReport()
     held = numbered(store, prefix, BATCH_FILE)
@@ -325,9 +396,17 @@ def export_review(
     # an item is (occurrence, content): the bytes at a path can change, and the new image was never in those batches
     outstanding: set[tuple[str, str, str | None]] = set()
     sent: set[tuple[str, str, str | None]] = set()
+    audit_sent: set[tuple[str, str, str | None]] = (
+        set()
+    )  # T-024: items of earlier audit batches, answered or not
     monitored: list[tuple[tuple[str, str, str | None], list[str]]] = []  # monitoring items of earlier batches
     for n, key in held.items():
         table = read_parquet(store, key)
+        if is_audit_batch(
+            table
+        ):  # an audit item is a removed occurrence: it never joins the doubt-review bookkeeping
+            audit_sent.update(_item(r) for r in table.select(["occurrence_id", "content_id"]).to_pylist())
+            continue
         cols = ["occurrence_id", "content_id", "queue_reason", "reasons"]
         flags = (
             table[MONITOR_COLUMN].to_pylist()
@@ -377,7 +456,21 @@ def export_review(
             todo.append(r)
     monitor_items = {c.item for c in sample}
     todo += [c.row for c in sample]
-    if not todo and not second:
+    # T-024: the audit sample of the removed occurrences; the chosen set is a pure function of the pool, the seed and the run,
+    # so a resumed export chooses what one uninterrupted export chooses and sends only the items not yet in an audit batch
+    audit_rows: list[dict[str, Any]] = []
+    audit_drawn: dict[tuple[str, str, str | None], tuple[str, ...]] = {}
+    if rs.audit_enabled:
+        assert export is not None
+        picked = sample_audit(
+            _removed_candidates(store, dsettings, inputs, export, run_id, rs.audit_seed),
+            rs.audit_per_reason_max,
+        )
+        report.audit_pool, report.audit_strata = picked.total, picked.pool
+        report.audit_sent_before = len(audit_sent & {c.item for c in picked.chosen})
+        audit_drawn = picked.drawn
+        audit_rows = [c.row for c in picked.chosen if c.item not in audit_sent]
+    if not todo and not second and not audit_rows:
         return report
     # the second-judge items fill batches of their own, so the agents barred for them never bar a first-line item
     todo = [*second, *todo]
@@ -387,7 +480,29 @@ def export_review(
     report.second_judge_items = len(second)
     # v2 (T-NOREVIEW): the batches also carry the monitoring sample of the occurrences kept in doubt
     digest = digest_parts("review.export.v2", inputs.global_digest(), dsettings.stage_hash)
-    thumbs = _thumb_refs(inputs, todo)
+    audit_digest = digest_parts(
+        "review.audit.v1",
+        inputs.global_digest(),
+        dsettings.stage_hash,
+        export.stage_hash if export is not None else "",
+        str(rs.audit_per_reason_max),
+        str(rs.audit_seed),
+    )
+    reps = _representatives(
+        inputs, {r["cluster_id"] for r in audit_rows if r["outcome"] == DUPLICATE_OUTCOME and r["cluster_id"]}
+    )
+    rep_rows = [
+        {
+            "occurrence_id": reps[r["cluster_id"]]["occurrence_id"],
+            "content_id": reps[r["cluster_id"]]["content_id"],
+        }
+        for r in audit_rows
+        if r["cluster_id"] in reps and r["outcome"] == DUPLICATE_OUTCOME
+    ]
+    all_refs = _thumb_refs(inputs, [*todo, *audit_rows, *rep_rows])
+    thumbs = all_refs[: len(todo)]
+    audit_refs = all_refs[len(todo) : len(todo) + len(audit_rows)]
+    rep_refs = iter(all_refs[len(todo) + len(audit_rows) :])
     folders, keywords = inputs.concept_folders(), inputs.concept_keywords()
     by_folder = {(src, folder): ordinal for (src, ordinal), (folder, _) in folders.items()}
     routes: dict[str, dict[str, Any]] = {}
@@ -408,14 +523,20 @@ def export_review(
         chunk: list[dict[str, Any]],
         refs: list[tuple[str, int] | None],
         images: list[bytes | None],
+        labels: list[str] | None = None,
     ) -> None:
-        """Render and write batch `number` (its sheet, then its table: the table's existence makes the batch)."""
+        """Render and write batch `number` (its sheet, then its table: the table's existence makes the batch). An audit batch
+        (rows carrying `audit`) has its own digest and no cross-family check (it measures removals, no second judge)."""
         sheet_key = f"{prefix}/batch-{number}.{_EXT[rs.format]}"
         occs = [(r["occurrence_id"]["source_id"], r["occurrence_id"]["relative_path"]) for r in chunk]
+        # decision 375: the families that already judged a second-judge item are barred from its batch
         excluded = sorted(
             {*exclude_agents(labels_gt, occs), *(a for r in chunk for a in judged.get(_item(r), ()))}
         )
-        cross = cross_family_sampled(rs.cross_family_seed, run_id, number, rs.cross_family_fraction)
+        is_audit = bool(chunk) and chunk[0].get(AUDIT_COLUMN) is not None
+        cross = not is_audit and cross_family_sampled(
+            rs.cross_family_seed, run_id, number, rs.cross_family_fraction
+        )
         rows = []
         for i, r in enumerate(chunk):
             route = routes.get(r["cluster_id"]) if r["cluster_id"] is not None else None
@@ -471,14 +592,21 @@ def export_review(
                     "cross_family_check": cross,
                     MONITOR_COLUMN: _item(r) in monitor_items,
                     "sheet_file": sheet_key,
-                    "inputs_digest": digest,
+                    "inputs_digest": audit_digest if is_audit else digest,
+                    AUDIT_COLUMN: r.get(AUDIT_COLUMN),
                 }
             )
-        _put(store, sheet_key, contact_sheet(images, rs))
+        _put(
+            store,
+            sheet_key,
+            contact_sheet(images, rs) if labels is None else contact_sheet(images, rs, labels),
+        )
         key = f"{prefix}/batch-{number}.parquet"  # written last: its existence makes the batch
         _put_table(store, key, pa.Table.from_pylist(rows, schema=BATCH_SCHEMA))
         report.written.append(key)
         report.items += len(chunk)
+        if is_audit:
+            report.audit_items += len(chunk)
         report.monitor_items += sum(1 for r in chunk if _item(r) in monitor_items)
 
     # T-RESOPT-CONCEPTS (decision 296): one reader pool for the whole export; the thumbnails of the next
@@ -495,6 +623,43 @@ def export_review(
             number += 1
             emit(number, todo[start:end], thumbs[start:end], images)
             images.clear()  # fix round 1 (RC2): this batch is gone before the next window is read
+        # T-024: the audit batches, one batch in memory at a time. A removed duplicate takes two cells (the item, then its
+        # cluster representative labelled `<n>R`) when the sheet has room for the pair.
+        paired = [
+            r["cluster_id"] in reps and r["outcome"] == DUPLICATE_OUTCOME and rs.rows * rs.cols >= 2
+            for r in audit_rows
+        ]
+        for members in plan_cells(paired, rs.batch_size, rs.rows * rs.cols):
+            chunk, cell_refs, labels = [], [], []
+            for slot, i in enumerate(members, start=1):
+                r = audit_rows[i]
+                rep = reps[r["cluster_id"]] if paired[i] else None
+                rep_ref = next(rep_refs) if rep is not None else None  # `rep_rows` is in the same order
+                cell_refs.append(audit_refs[i])
+                labels.append(str(slot))
+                if rep is not None:
+                    cell_refs.append(rep_ref)
+                    labels.append(f"{slot}{REP_SUFFIX}")
+                chunk.append(
+                    {
+                        "occurrence_id": r["occurrence_id"],
+                        "content_id": r["content_id"],
+                        "cluster_id": r["cluster_id"],
+                        "queue_reason": REMOVED_QUEUE,
+                        "reasons": list(r["reasons"]),
+                        AUDIT_COLUMN: {
+                            "strata": list(audit_drawn[_item(r)]),
+                            "outcome": r["outcome"],
+                            "rep_content_id": None if rep is None else rep["content_id"],
+                            "rep_thumb_shard": None if rep_ref is None else rep_ref[0],
+                            "rep_thumb_offset": None if rep_ref is None else rep_ref[1],
+                        },
+                    }
+                )
+            images = list(pool.map(read, cell_refs))
+            number += 1
+            emit(number, chunk, [audit_refs[i] for i in members], images, labels)
+            images.clear()
     finally:
         # A failed export: the traceback's frames still name this list (emit, the render), so empty it in place.
         images.clear()

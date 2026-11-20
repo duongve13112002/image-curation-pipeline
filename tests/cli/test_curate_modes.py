@@ -234,6 +234,30 @@ def test_review_export_and_import_call_the_existing_functions_with_their_setting
     assert calls.args_of("review_import")[-1] == "rv"
 
 
+def test_review_export_hands_the_export_settings_to_the_audit_only_when_it_is_enabled(
+    root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """T-024: the audit is of what the manifest removes, so an enabled audit gets the S9 settings; a disabled one none."""
+    from curation.export import ExportSettings
+
+    on = Calls()
+    code, _, _ = run(
+        root, "review-export", write_ready(root, {"review.audit.enabled": True}), on, capsys, run_id="rv"
+    )
+    kwargs = next(k for n, _, k in on.log if n == "review_export")
+    assert code == 0 and isinstance(kwargs["export"], ExportSettings)
+    off = Calls()
+    code, _, _ = run(
+        root,
+        "review-export",
+        write_ready(root, {"review.audit.enabled": False}, name="off.yaml"),
+        off,
+        capsys,
+        run_id="rv",
+    )
+    assert code == 0 and next(k for n, _, k in off.log if n == "review_export") == {}
+
+
 def test_review_export_without_current_decisions_is_not_run(
     ready: Path, root: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

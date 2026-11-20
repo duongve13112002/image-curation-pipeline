@@ -71,6 +71,8 @@ class AgentSettings:
     config_hash: (
         str  # of every value above: an attempt records it, so a changed profile is visible in the records
     )
+    # T-024: the prompt of the removal-audit batches (`review.audit.prompt_id`); None for the silver and keyword judges
+    audit_prompt_id: str | None = None
 
     @classmethod
     def from_values(
@@ -106,6 +108,15 @@ class AgentSettings:
             verdict_schema = text_at(review, "review", "verdict_schema")
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", prompt_id):
             raise DecisionConfigError(f"{prompt_key} must be a plain file name stem, got {prompt_id!r}")
+        audit_prompt_id: str | None = None
+        if not (silver or keyword):
+            audit_prompt_id = text_at(
+                block_at(review, "review.audit", name="audit"), "review.audit", "prompt_id"
+            )
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", audit_prompt_id):
+                raise DecisionConfigError(
+                    f"review.audit.prompt_id must be a plain file name stem, got {audit_prompt_id!r}"
+                )
         providers_block = block_at(block, f"{where}.providers", name="providers")
         if not providers_block:
             raise DecisionConfigError(f"{where}.providers needs at least one provider")
@@ -126,6 +137,7 @@ class AgentSettings:
             providers=providers,
             verdict_schema=verdict_schema,
             config_hash="",
+            audit_prompt_id=audit_prompt_id,
         )
         body = json.dumps(
             {k: v for k, v in _plain(settings).items() if k != "config_hash"},

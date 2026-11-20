@@ -132,6 +132,8 @@ One run, in this order; every command stops at its own refusal. **Not run yet:**
 3. `python -m curation review-import --profile ... --project-root . --run-id run-001` adds the verdict files (importing twice commits nothing; a refused file is named and nothing is committed).
 4. `python -m curation decide ...` again: only the shards whose inputs changed are recomputed. Items with no verdict stay `review`.
 
+**Removal audit (T-024).** With `review.audit.enabled: true` step 1 also exports a bounded sample of the images the profile REMOVES (`export.remove.*`), at most `review.audit.per_reason_max` per removal reason, in batches after the doubt batches; step 2 judges them with `prompts/<review.audit.prompt_id>.md` ("is the removal correct?"; a removed duplicate is shown next to its representative, the cell labelled `<n>R`); step 3 stores their verdicts in `audit_reviews` (never in `agent_reviews`) and writes `review/<run id>/audit-report.md` and `audit-report.parquet`: per reason the count, agree, disagree, unsure and the Wilson 95% interval of the agreement. It is measurement only: the audit verdicts change no decision and restore no image; read the report to see which reason (which threshold) removes too much, then decide. `enabled: false` sends no audit batch.
+
 ## Resume after an interruption
 
 Run the same command again with the same profile and `--run-id`. Every stage keeps a state file per shard under `data_root/registry/state/<stage>/`, written after its outputs; a rerun skips each shard whose stage hash, input digest and listed files still match and prints `resumed`, and redoes any shard without a state file (a half-written one). A changed profile value that a stage reads changes that stage's hash, so it and its dependants recompute; `runtime.resume: false` redoes everything. If a stage failed, fix the cause and rerun: the stages after it show `skipped` until it has finished. Two passes over one source at the same time are unsupported.
@@ -146,7 +148,7 @@ Ctrl-C stops the run and still prints every stage's outcome so far: the stage th
 | `route` | `registry/state/router/`, `vlm_calls/` | `S6 router: done`, `S7 vlm: done` (a stop for budget, key or backend shows `not_run: stopped: ...` and the next run continues) |
 | `decide` | `registry/state/decisions/`, `exports/latest.json` and the manifest it names (`relative_path`, `remove`, `tags`) | `S8 decisions` and `S9 export` lines; the manifest is the truth, folders are views |
 | `review-export` | `review/<run id>/batch-<n>.parquet` and `.png` or `.jpg` sheets | the line names the batch files written |
-| `review-import` | the `agent_reviews` table | the line counts verdict files and new rows |
+| `review-import` | the `agent_reviews` table; with audit batches also the `audit_reviews` table and `review/<run id>/audit-report.{parquet,md}` | the line counts verdict files and new rows (and the audit files, measurement only) |
 | any | `registry/storage/<run id>/<process id>.json` (storage probe record) | |
 
 The command never moves, copies or deletes an image; only the apply script does, and only with `--execute`.
