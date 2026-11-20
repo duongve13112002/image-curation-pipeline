@@ -219,7 +219,7 @@ def test_property_with_the_key_on_a_user_reject_removes_and_otherwise_the_floor_
     user = next((v for v in pan if v.judge == USER), None)
     if user is not None and user.verdict == "reject":
         assert d.outcome == "reject"
-    elif user is None or user.verdict == "reject":
+    elif user is None:
         assert (d.outcome == "reject") == _removable(pan, 2)
     else:
         assert d.outcome != "reject"
