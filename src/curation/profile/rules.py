@@ -981,6 +981,30 @@ def _fitted(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
     for i, key in enumerate(keys):
         if isinstance(key, str) and (problem := _fitted_key_problem(v, key)) is not None:
             _err(ctx, "cross", f"fitted.keys[{i}]", f"{key!r} {problem}")
+    raw_released = block.get("released")
+    if not raw_released:
+        # the schema lets `evidence` and `keys` be empty only for a block that releases keys (T-E2ESRC); any other block
+        # keeps the minimum of one report and one key
+        for field in ("evidence", "keys"):
+            if block.get(field) == []:
+                _err(
+                    ctx,
+                    "cross",
+                    f"fitted.{field}",
+                    f"fitted.{field} must not be empty unless `fitted.released` is set",
+                )
+    for i, key in enumerate(raw_released if isinstance(raw_released, list) else []):
+        if not isinstance(key, str):
+            continue
+        if key in keys:
+            _err(
+                ctx,
+                "cross",
+                f"fitted.released[{i}]",
+                f"{key!r} is also listed in fitted.keys: a key is fitted or released",
+            )
+        elif (problem := _fitted_key_problem(v, key)) == "names no key of this profile":
+            _err(ctx, "cross", f"fitted.released[{i}]", f"{key!r} {problem}")
     records = block.get("records")
     if "production_use" in block:
         _production_use(v, ctx, root, block, use)

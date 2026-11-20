@@ -2131,10 +2131,10 @@
         "evidence": {
           "type": "array",
           "items": {"type": "string", "minLength": 1, "x-curation-kind": "relative"},
-          "minItems": 1,
           "uniqueItems": true
         },
-        "keys": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "uniqueItems": true},
+        "keys": {"type": "array", "items": {"type": "string", "minLength": 1}, "uniqueItems": true},
+        "released": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "uniqueItems": true},
         "records": {
           "type": "array",
           "items": {
@@ -2150,8 +2150,7 @@
                 "uniqueItems": true
               }
             }
-          },
-          "minItems": 1
+          }
         },
         "production_use": {
           "type": "object",

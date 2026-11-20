@@ -1302,17 +1302,22 @@ def build_profile_spec() -> Obj:
         # T-022a: written by the `fit` mode into a dev-fitted profile; a production profile may not carry it
         # T-FITMERGE: `records` binds each key to the evidence report of the run that fitted it (a file without it names one
         # report for all its keys); `evidence` and `keys` stay as the unions
+        # T-E2ESRC (defect 2): `released` lists the keys a fit released while a parent file still held a fitted value for them;
+        # the overlay writes the chain-root value for each (the sentinel of a fit-written key), so the ancestor's value does not
+        # come back. They are no fitted values: never in `keys` or `records`. A block that only releases has empty
+        # `evidence` and `keys`.
         fitted=obj(
-            _optional=("records", "production_use"),
+            _optional=("records", "production_use", "released"),
             origin=enum("dev", "production"),
-            evidence=ListOf(item=Str(kind="relative"), min_items=1, unique=True),
-            keys=ListOf(item=Str(), min_items=1, unique=True),
+            evidence=ListOf(item=Str(kind="relative"), min_items=0, unique=True),
+            keys=ListOf(item=Str(), min_items=0, unique=True),
+            released=ListOf(item=Str(), min_items=1, unique=True),
             records=ListOf(
                 item=obj(
                     evidence=Str(kind="relative"),
                     keys=ListOf(item=Str(), min_items=1, unique=True),
                 ),
-                min_items=1,
+                min_items=0,  # empty: a block that only releases replaces the parent's records (T-E2ESRC)
             ),
             # T-DEVPROV (decision 355): present = "dev-tested values, refit on the real crawl"; the overlay is the dev-fitted
             # file that holds the current bindings (rules.py `fitted_origin` checks every binding against it)

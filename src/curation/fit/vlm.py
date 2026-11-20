@@ -330,6 +330,19 @@ def _group_reasons(left_out: Sequence[Mapping[str, Any]], group: str) -> str:
     return f"; the fit left them out: {' | '.join(mine)}" if mine else ""
 
 
+def _short_cells(rows: Sequence[VlmRow], kind: str, s: CalSettings) -> str:
+    """Each split x class cell of one request kind below the minimum, with its count ("none" when every cell reaches it:
+    the kind's group then lacks an entry for another reason, which the reason before this text says)."""
+    short = [
+        f"{split} {cls} {n}"
+        for split in (DEV, TEST)
+        for cls, want in (("present", True), ("absent", False))
+        if (n := sum(1 for r in rows if r.kind == kind and r.split == split and bool(r.label) == want))
+        < s.min_items_per_class
+    ]
+    return ", ".join(short) if short else "none"
+
+
 def balance_table(rows: Sequence[VlmRow]) -> tuple[dict[str, Any], ...]:
     """Rows per request kind x split x class x population (where the label comes from): what each kind's calibration and
     cuts rest on, readable before any fitted number."""
@@ -393,6 +406,33 @@ def fit_vlm(
         for kind, group in s.vlm_kind_groups.items()
         if (why := _kind_fit(fits, kind, ROLE_OF[kind], roles[ROLE_OF[kind]], group)[1])
     }
+    if blocked:
+        # T-E2ESRC (defect 3): S7 refuses this file, so the fit adopts nothing that stands on it: no file name and no cut
+        # (each cut is on the probability scale of the file's maps). The tables stay as the evidence of what is short.
+        why = (
+            f"the calibration file {s.vlm_artifact!r} is not adopted: S7 refuses a file that lacks an entry for any configured "
+            "request kind (`vlm.stage.calibration_kinds`), and the cuts below stand on its maps, so none is adopted either. "
+            + " | ".join(
+                f"kind {kind!r}: no entry ({blocked[kind]}); cells below ground_truth.min_items_per_class "
+                f"{s.min_items_per_class}: {_short_cells(rows, kind, s)}"
+                for kind in sorted(blocked)
+            )
+        )
+        return [
+            not_run(
+                NAMES[0],
+                why,
+                target=target,
+                counts={
+                    "keys": numbers,
+                    "left_out": [f"{r['key']}: {r['reason']}" for r in left_out],
+                    "kinds_without_entry": blocked,
+                },
+                notes=(CONSTRUCTION_NOTE, KIND_NOTE),
+                tables=tables,
+            ),
+            *(not_run(n, why) for n in NAMES[1:]),
+        ]
     identity_keys = [r["key"] for r in table if r.get("method") == IDENTITY and r["status"] == "fitted"]
     followed = dict(info.get("calibration", {}).get("vlm_mode_follows_answers") or {})
     calibration = FitResult(
@@ -416,11 +456,6 @@ def fit_vlm(
             + "): the entries are keyed on the stored mode; S7 starts on this file when the role's backend answers in that mode "
             "(`vlm.backends.<n>.logprobs`), whatever the role's configured mode"
             if followed
-            else ""
-        )
-        + (
-            f"; request kind(s) {', '.join(sorted(blocked))} have no entry, so S7 refuses to start on this file"
-            if blocked
             else ""
         ),
         values={"vlm.stage.calibration_artifact": s.vlm_artifact},

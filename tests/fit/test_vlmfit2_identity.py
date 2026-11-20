@@ -96,10 +96,12 @@ def test_the_confirm_rule_decides_the_identity_like_the_router_head() -> None:
 
 
 def test_the_fit_result_carries_the_identity_entry_the_cuts_and_the_reason_of_a_kind_without_entry() -> None:
-    own = rows(SHIFTED_DEV, CALIBRATED_TEST)
+    # the other kinds are covered, so the file is adopted (T-E2ESRC: a file S7 refuses is not)
+    own = rows(SHIFTED_DEV, CALIBRATED_TEST) + vlm_world(kinds=("candidate", "keyword"))
     result = fit_vlm(cal_settings(router=False), own, ROLES, {})
     doc = result[0].artifacts["vlm_fitted.json"]
-    assert [e["method"] for e in doc["entries"]] == ["isotonic"] and doc["entries"][0]["x"] == [0.0, 1.0]
+    (own_entry,) = [e for e in doc["entries"] if e["key"]["request_kind"] == "own"]
+    assert own_entry["method"] == "isotonic" and own_entry["x"] == [0.0, 1.0]
     assert "use the raw probability as is" in result[0].reason
     own_cuts = [r for r in result if r.name == NAMES[2]]
     assert own_cuts and "calibrated keys" not in own_cuts[0].reason  # the own cut is fitted on the raw scale
@@ -110,7 +112,8 @@ def test_the_fit_result_carries_the_identity_entry_the_cuts_and_the_reason_of_a_
 
 
 def test_the_identity_entry_is_read_by_s7_as_an_ordinary_entry() -> None:
-    result = fit_vlm(cal_settings(router=False), rows(SHIFTED_DEV, CALIBRATED_TEST), ROLES, {})
+    others = vlm_world(kinds=("candidate", "keyword"))
+    result = fit_vlm(cal_settings(router=False), rows(SHIFTED_DEV, CALIBRATED_TEST) + others, ROLES, {})
     doc = finalize(
         dict(result[0].artifacts["vlm_fitted.json"]), "run-x", "evidence/fit/run-x/fit_evidence.md"
     )

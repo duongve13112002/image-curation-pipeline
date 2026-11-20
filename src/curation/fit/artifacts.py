@@ -7,6 +7,14 @@ the canonical body (`router/artifact.py`). Every file is checked by the reader t
 `parse_calibration`) before it is written and read back through the reader's own loader afterwards. The previous bytes of
 each file are kept, so a run that fails after the write puts them back (`Written.undo`): an artifact must never outlive the
 report and the overlay that cite it.
+
+Two SHA-256 forms name one artifact file (T-E2ESRC, defect 6: a difference between them is no defect). The ARTIFACT hash is
+the one this module writes into the file's own `sha256` member and into the record (`info.calibrator_artifacts`), and the
+one every fit message and the overlay's release text print: it covers the canonical body (the document without its
+`sha256` member, keys sorted, compact separators, UTF-8; `router/artifact.py` `body_sha256`), so it survives a re-save with
+other whitespace. The FILE hash is `sha256sum` of the bytes on disk (copy ledgers and run records print it); it differs
+from the artifact hash by construction, and a byte-identical copy keeps both. Compare like with like: the artifact hash
+of a file is the value of its `sha256` member.
 """
 
 from __future__ import annotations
