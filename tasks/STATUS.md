@@ -69,11 +69,12 @@ Current state only (character budget: [doc_budgets.json](../tools/agent-workflow
 - **Dev machine baseline (Windows, Python 3.12, 2026-11-11, main `7d3e11f`):** `tools/agent-workflow/tests` 3207 passed, 9 skipped, 0 failed; `tests/profile` 855 passed, 2 skipped.
 - **Agent tooling:** hooks live; Codex CLI 0.169.0 adopted after the host probe passed (canary denied, DACL `D:AI`; report `.tmp/pm-state/codex-probe-0.169.0.json`); Antigravity read-only jobs work (`agy_purge.py` deletes finished conversations by recorded ID; on Linux its tests pass in CI, a real store there is untested); Claude and Codex transcripts go through `cli_worker.py retire --purge-transcript`. Details: A4W.
 - **Ground truth (decision 80):** `dataset/real_dataset/`, Git-ignored: 43 concept folders, 936 images (jpg, webp, png), every folder has `info.txt`, 9 folders have several keywords on line 1, 4 folders hold 438 `*.ideogram.json` side files.
-- **Open now (S28; 2026-11-20 19:00 local):**
+- **Open now (S28; 2026-11-20 20:40 local):**
   - CI after the T-AESSCORE merge: run 44729477300 red (`tests/aesthetic` in no shard; a torch import), fixed `bbd5d24`; run 44732926260 21/22 green, the `profile` shard timed out on a slow runner, rebalanced `c990c64`.
   - T-UREJECT MERGED `c98aa2e` (decisions 387, 388; Gemini and Opus PASS): required `decision.user_reject_final` (example true); Haiku example `max_concurrency` 8.
   - T-P3BATCH9 MERGED (decisions 394, 395; Gemini PASS): data-fixed monitoring sample, no audit sample without a thumbnail, audit batches bar judged families, shared `agent_family.family_key`, grid and aesthetic P3s. PM decision pending user review: a monitoring item reviewed in an earlier run counts in the new run's quality summary.
-  - Open P3s: `verdicts.judge_of` should call `family_key`; the `ground_truth` silver and keyword judges compare `exclude_agents` verbatim; a user-only removal shares the reason `REVIEW_REJECT`; a hand-written verdict file declaring `source: user` is trusted at import (residual risk, now one reject removes); T-REVRUN 3 P3s.
+  - T-FAMKEY MERGED `7cdb41e` (Gemini PASS): `judge_of` and the `ground_truth` silver and keyword judges and import checks compare agent families through `agent_family` (case and space variants are one family); no S8 pin moved; 6/6 mutants.
+  - Open P3s: a user-only removal shares the reason `REVIEW_REJECT`; a hand-written verdict file declaring `source: user` is trusted at import (residual risk, now one reject removes); T-REVRUN 3 P3s.
   - Work window (decision 393): until 23:00 today; then everything is stopped.
   - Dataset cleanup done (decisions 383, 385): the user deleted TAD66K and AADB; the PM deleted the part 1 `decode` shards; vector tables and evidence are kept.
   - Third judge for the 32 `second_judge` items (decision 386): Codex, after its quota resets on the evening of 21/11.
