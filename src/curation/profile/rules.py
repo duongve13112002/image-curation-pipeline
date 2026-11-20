@@ -947,7 +947,7 @@ def _fitted_key_problem(v: dict[str, Any], dotted: str) -> str | None:
 
 @rule(
     "fitted_origin",
-    "a `fitted` block (written by the fit mode) has origin dev (production is refused until a production fit exists) and purpose smoke; each listed key is a fitted value, each evidence file exists, and the fit record beside it (origin, adopted values) agrees with the profile, and with `records` (T-FITMERGE) each key is checked against the record of the evidence report it is bound to; values fitted on the main embedding's scores (enums.EMBEDDING_FITTED_PREFIXES) name that model and match embedding.main_model.chosen (T-020b); `production_use` (T-DEVPROV, decision 355) lets a purpose-production profile carry dev-fitted values only when exactly one chain file (none of purpose smoke) sets `fitted` and declares it, `records` bind every key to an adopting result (fitted or start_retained), and each binding and value equals the dev-fitted overlay `source_overlay` and its models agree in repository and revision",
+    "a `fitted` block (written by the fit mode) has origin dev (production is refused until a production fit exists) and purpose smoke; each listed key is a fitted value, each evidence file exists, and the fit record beside it (origin, adopted values) agrees with the profile, and with `records` (T-FITMERGE) each key is checked against the record of the evidence report it is bound to; values fitted on the main embedding's scores (enums.EMBEDDING_FITTED_PREFIXES) name that model and match embedding.main_model.chosen (T-020b); `production_use` (T-DEVPROV, decision 355) lets a purpose-production profile carry dev-fitted values only when exactly one chain file (none of purpose smoke) sets `fitted` and declares it, `records` bind every key to an adopting result (fitted or start_retained), and each binding and value equals the dev-fitted overlay `source_overlay` and its models agree in repository and revision; `evidence`, `keys` and `records` are never empty unless `released` (keys a fit gave back to the chain root) is set, and a block that sets it still has non-empty `evidence` and a `records` list whenever it lists a key, and no `evidence` without a key",
 )
 def _fitted(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
     block = v.get("fitted")
@@ -982,10 +982,11 @@ def _fitted(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
         if isinstance(key, str) and (problem := _fitted_key_problem(v, key)) is not None:
             _err(ctx, "cross", f"fitted.keys[{i}]", f"{key!r} {problem}")
     raw_released = block.get("released")
+    evidence_list = block.get("evidence") if isinstance(block.get("evidence"), list) else []
     if not raw_released:
-        # the schema lets `evidence` and `keys` be empty only for a block that releases keys (T-E2ESRC); any other block
-        # keeps the minimum of one report and one key
-        for field in ("evidence", "keys"):
+        # the schema lets these lists be empty only for a block that releases keys (T-E2ESRC); any other block keeps the
+        # minimum of one report, one key and one record (when `records` is written)
+        for field in ("evidence", "keys", "records"):
             if block.get(field) == []:
                 _err(
                     ctx,
@@ -993,6 +994,24 @@ def _fitted(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
                     f"fitted.{field}",
                     f"fitted.{field} must not be empty unless `fitted.released` is set",
                 )
+    else:
+        # a releasing block still binds each fitted key to evidence: the exemption covers only the keys it releases
+        if keys and not evidence_list:
+            _err(ctx, "cross", "fitted.evidence", "must not be empty while `fitted.keys` lists a fitted key")
+        if not keys and evidence_list:
+            _err(
+                ctx,
+                "cross",
+                "fitted.evidence",
+                "must be empty when `fitted.keys` is empty: no key is bound to it",
+            )
+        if keys and not isinstance(block.get("records"), list):
+            _err(
+                ctx,
+                "cross",
+                "fitted.records",
+                "needs `fitted.records` when `fitted.released` is set beside fitted keys: each key is bound to its report",
+            )
     for i, key in enumerate(raw_released if isinstance(raw_released, list) else []):
         if not isinstance(key, str):
             continue

@@ -194,3 +194,112 @@ def test_generated_block_lists_only_the_released_keys_it_restored() -> None:
     tree = yaml.safe_load(generated_block(merged))
     assert tree["router"]["candidate_p_min"] == "fit_from_gt" and tree["fitted"]["released"] == [KEY]
     assert tree["fitted"]["keys"] == [] and tree["fitted"]["records"] == []
+
+
+def _rewrite_block(top: Path, edit: Any) -> None:
+    """Hand-edit the generated region of `top`: `edit(tree)` changes the parsed region, which is written back."""
+    head, tail = top.read_text(encoding="utf-8").split(MARKER, 1)
+    tree = yaml.safe_load(tail)
+    edit(tree)
+    text = yaml.safe_dump(tree, sort_keys=True, default_flow_style=False)
+    top.write_text(head + MARKER + "\n" + text, encoding="utf-8", newline="\n")
+
+
+def test_a_releasing_block_that_lists_a_key_without_evidence_is_refused(project: Path, chain: Any) -> None:
+    """R1: `released` exempts only the keys it releases; a fitted key bound to no evidence never loads."""
+
+    def edit(tree: dict[str, Any]) -> None:
+        del tree["router"]
+        tree["fitted"] = {
+            "origin": "dev",
+            "evidence": [],
+            "keys": ["filters.min_side.flag_below"],
+            "released": [KEY],
+        }
+
+    _, top = chain
+    _rewrite_block(top, edit)
+    with pytest.raises(ProfileError, match="must not be empty while `fitted.keys` lists a fitted key"):
+        load_profile(top, project_root=project)
+
+
+def test_a_releasing_block_with_keys_and_evidence_but_no_records_is_refused(
+    project: Path, unfitted: Path
+) -> None:
+    """The canonical chain (no parent holder, so no `records` is inherited): the writer always writes `records`."""
+
+    def edit(tree: dict[str, Any]) -> None:
+        del tree["router"]
+        tree["fitted"]["keys"] = [k for k in tree["fitted"]["keys"] if k != KEY]
+        tree["fitted"]["released"] = [KEY]
+        del tree["fitted"]["records"]
+
+    overlay = unfitted / "curation.dev.fitted.yaml"
+    _fit(overlay, project, "r-1", [fitted("anchor", dict(ANCHOR)), fitted("cand", {KEY: TOP_VALUE})], ["sc"])
+    _rewrite_block(overlay, edit)
+    with pytest.raises(ProfileError, match=r"needs `fitted\.records`"):
+        load_profile(overlay, project_root=project)
+
+
+def test_a_releasing_block_with_evidence_but_no_key_is_refused(project: Path, chain: Any) -> None:
+    def edit(tree: dict[str, Any]) -> None:
+        del tree["router"]
+        del tree["filters"]
+        tree["fitted"]["keys"] = []
+        tree["fitted"]["released"] = [KEY]
+        tree["fitted"]["records"] = []  # the evidence list still names a report that no key is bound to
+
+    _, top = chain
+    _rewrite_block(top, edit)
+    with pytest.raises(ProfileError, match="must be empty when `fitted.keys` is empty"):
+        load_profile(top, project_root=project)
+
+
+def test_an_empty_records_list_without_released_is_refused(project: Path, chain: Any) -> None:
+    def edit(tree: dict[str, Any]) -> None:
+        tree["fitted"]["records"] = []
+
+    _, top = chain
+    _rewrite_block(top, edit)
+    with pytest.raises(ProfileError, match=r"fitted\.records must not be empty"):
+        load_profile(top, project_root=project)
+
+
+def test_a_release_looks_at_every_holder_of_the_parent_chain(project: Path, unfitted: Path) -> None:
+    """R3: top -> mid (a holder that fits only the anchor) -> dev-fitted (a holder that fits KEY): the farther holder's value
+    must not come back when the top releases KEY."""
+    ancestor = unfitted / "curation.dev.fitted.yaml"
+    _fit(
+        ancestor,
+        project,
+        "r-0",
+        [fitted("anchor", dict(ANCHOR)), fitted("cand", {KEY: ANCESTOR_VALUE})],
+        ["sc"],
+    )
+    mid = top_overlay(unfitted, name="mid.yaml")
+    _fit(mid, project, "r-1", [fitted("anchor", dict(ANCHOR))], ["sc"])
+    assert KEY not in _block(mid)["keys"] and effective(mid, project) == ANCESTOR_VALUE
+    top = top_overlay(unfitted, extends="mid.yaml")
+    _fit(top, project, "r-2", [fitted("anchor", dict(ANCHOR)), fitted("cand", {KEY: TOP_VALUE})], ["sc"])
+    assert effective(top, project) == TOP_VALUE
+    _fit(top, project, "r-3", [fitted("anchor", dict(ANCHOR)), not_run("cand", "labelled double")], ["sc"])
+    # the anchor is listed by both holders too (the merge leaves it alone: the top adopts it)
+    assert parent_fitted_values(top, project)[KEY] == "fit_from_gt"
+    assert isinstance(effective(top, project), Sentinel) and _block(top)["released"] == [KEY]
+
+
+def test_the_nearest_holder_that_lists_a_key_decides_it(project: Path, unfitted: Path) -> None:
+    """R3: both holders list KEY: the nearer one's value is the one the top inherits, and the root value is the sentinel."""
+    ancestor = unfitted / "curation.dev.fitted.yaml"
+    _fit(
+        ancestor,
+        project,
+        "r-0",
+        [fitted("anchor", dict(ANCHOR)), fitted("cand", {KEY: ANCESTOR_VALUE})],
+        ["sc"],
+    )
+    mid = top_overlay(unfitted, name="mid.yaml")
+    _fit(mid, project, "r-1", [fitted("anchor", dict(ANCHOR)), fitted("cand", {KEY: 0.6})], ["sc"])
+    top = top_overlay(unfitted, extends="mid.yaml")
+    _fit(top, project, "r-2", [fitted("anchor", dict(ANCHOR)), fitted("cand", {KEY: TOP_VALUE})], ["sc"])
+    assert parent_fitted_values(top, project)[KEY] == "fit_from_gt"

@@ -386,9 +386,12 @@ def _plain(value: Any) -> Any:
 
 def parent_fitted_values(path: Path, project_root: Path) -> dict[str, Any]:
     """{key: chain-root value} for each key whose fitted value an ancestor holder of `fitted` would bring back (T-E2ESRC): the
-    key is listed in `fitted.keys` of the nearest parent file that sets `fitted`, the parent chain still gives it the value
-    that file wrote (no file between them replaced it, so a value a middle file states on purpose stays the user's), and the
-    root of the `extends` chain holds another one (its sentinel for a fit-written key). Empty when no parent sets `fitted`."""
+    key is listed in `fitted.keys` of a parent file that sets `fitted` (every holder of the parent chain is read, nearest
+    first, and a key is taken from the nearest holder that lists it), the parent chain still gives it the value that file
+    wrote (no file between them replaced it, so a value a middle file states on purpose BELOW the holder stays the user's),
+    and the root of the `extends` chain holds another one (its sentinel for a fit-written key). A user value stated ABOVE the
+    holder (between it and the root) is not restored: on release the overlay writes the root value instead (decision 374 (2):
+    the overlay writes its sentinel, it never inherits an ancestor value). Empty when no parent sets `fitted`."""
     chain = [path]
     for _ in range(EXTENDS_DEPTH):
         data = yaml.safe_load(chain[-1].read_text(encoding="utf-8"))
@@ -398,14 +401,18 @@ def parent_fitted_values(path: Path, project_root: Path) -> dict[str, Any]:
         chain.append((chain[-1].parent / parent).resolve())
     else:
         raise FitError(f"the `extends` chain of {path.name} is deeper than {EXTENDS_DEPTH}")
-    holder: dict[str, Any] = {}
+    holders: list[dict[str, Any]] = []
     for parent_file in chain[1:]:
         data = yaml.safe_load(parent_file.read_text(encoding="utf-8")) or {}
         if isinstance(data.get("fitted"), dict):
-            holder = data
-            break
-    listed = holder.get("fitted", {}).get("keys")
-    if not isinstance(listed, list):
+            holders.append(data)
+    # each key belongs to the nearest holder that lists it; a farther holder never brings it back past a nearer one
+    owner_of: dict[str, dict[str, Any]] = {}
+    for holder in holders:
+        listed = holder["fitted"].get("keys")
+        for key in listed if isinstance(listed, list) else []:
+            owner_of.setdefault(key, holder)
+    if not owner_of:
         return {}
     try:
         below = thaw(load_profile(chain[1], project_root=project_root).values)
@@ -415,7 +422,7 @@ def parent_fitted_values(path: Path, project_root: Path) -> dict[str, Any]:
             f"the parent chain of {path.name} does not load, so a released key cannot be resolved: {exc}"
         ) from exc
     out: dict[str, Any] = {}
-    for key in listed:
+    for key, holder in owner_of.items():
         try:
             wrote, held, base = _get(holder, key), _get(below, key), _get(root, key)
         except (KeyError, TypeError):
