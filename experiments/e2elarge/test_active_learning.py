@@ -145,6 +145,21 @@ def test_nested_bad_values_are_refused(project: Path) -> None:
             al.load_config(path, project)
 
 
+@pytest.mark.parametrize("root_name", ["cal", "held"])
+@pytest.mark.parametrize("bad", ["main", 5, None, {"main": 0}, [1], [""], ["main", "main"]])
+def test_other_backends_must_be_a_list_of_distinct_names(project: Path, root_name: str, bad: Any) -> None:
+    roots = _config_dict()["roots"]
+    roots[root_name]["other_backends"] = bad
+    with pytest.raises(al.AlError, match=f"{root_name}.other_backends"):
+        cfg_of(project, roots=roots)
+
+
+def test_other_backends_may_be_an_empty_list(project: Path) -> None:
+    roots = _config_dict()["roots"]
+    roots["cal"]["other_backends"] = []
+    assert cfg_of(project, roots=roots).cal.other_backends == ()
+
+
 def test_a_linked_scratch_that_leaves_the_project_is_refused(project: Path, tmp_path: Path) -> None:
     outside = tmp_path / "outside"
     outside.mkdir()

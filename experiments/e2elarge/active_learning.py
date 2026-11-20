@@ -133,9 +133,15 @@ def _int(value: Any, name: str, low: int) -> int:
     return value
 
 
-def _names(value: Any, name: str, *, allowed: Sequence[str] | None = None) -> tuple[str, ...]:
-    if not isinstance(value, list) or not value or not all(isinstance(v, str) and v for v in value):
-        raise AlError(f"`{name}` must be a non-empty list of strings")
+def _names(
+    value: Any, name: str, *, allowed: Sequence[str] | None = None, allow_empty: bool = False
+) -> tuple[str, ...]:
+    if (
+        not isinstance(value, list)
+        or (not value and not allow_empty)
+        or not all(isinstance(v, str) and v for v in value)
+    ):
+        raise AlError(f"`{name}` must be a {'list' if allow_empty else 'non-empty list'} of strings")
     if len(set(value)) != len(value):
         raise AlError(f"`{name}` holds a duplicate")
     if allowed is not None and not set(value) <= set(allowed):
@@ -171,7 +177,7 @@ def _root_cfg(root: Path, raw: Mapping[str, Any], name: str, *, baseline: bool) 
         ledger_dir=sec["ledger_dir"],
         allowance=_int(sec["allowance"], f"{name}.allowance", 0),
         paid_backend=sec["paid_backend"],
-        other_backends=tuple(sec["other_backends"]) if isinstance(sec["other_backends"], list) else (),
+        other_backends=_names(sec["other_backends"], f"{name}.other_backends", allow_empty=True),
         baseline_export=_inside(root, sec["baseline_export"], f"{name}.baseline_export", exists=True)
         if baseline
         else None,
