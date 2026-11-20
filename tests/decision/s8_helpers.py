@@ -44,6 +44,7 @@ def values() -> dict[str, Any]:
             # T-NOREVIEW: every doubt kind goes to review here (the rule before it), so the older tests keep their
             # meaning; the keep_flagged tests override it
             "uncertain_action": {k: "review" for k in DOUBT_KINDS},
+            "reject_min_judges": 2,  # decision 375: the floor; the override tests raise it
             "run": {"workers": 2},
         },
         "router": {

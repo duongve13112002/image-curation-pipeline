@@ -676,6 +676,8 @@ decision:
   review_budget_fraction: 0.05           # R-036; the share of occurrences in doubt (review plus kept `uncertain`); above it the run reports and the operating point is refitted
   # T-NOREVIEW (decision 291): per doubt kind, `review` (the old rule) or `keep_flagged` (kept with the `uncertain` flag and its reason codes; only the monitoring sample `review.monitor_sample_max` goes to review). `unprocessed` and `too_large` always go to review. `single_signal_reject` stays `review`: a lone reject signal such as explicit NSFW is a safety path (R-009, R-035, decision 214; PM decision pending user review)
   uncertain_action: {filter: keep_flagged, single_signal_reject: review, uncertain_concept: keep_flagged, unrouted: keep_flagged, folder_unhealthy: keep_flagged}
+  # decision 375 (R-001): a review `reject` removes an image only when this many independent judges (distinct agent families, or the user) rejected it and none kept it; fewer keeps the image with `uncertain` and `UNCONFIRMED_REJECT` and queues it for another judge. Integer >= 2: a lower value is refused (safety floor). Example value, not a measured threshold
+  reject_min_judges: 2
   vlm_present_p_min: fit_from_gt         # T-012 piece 3: the calibrated VLM probability of an own or candidate request at or above it is `present` (never 0.5, R-006)
   vlm_absent_p_max: fit_from_gt          # at or below it a confident `no`; below vlm_present_p_min (checked at load)
   # T-VLMKINDS: the two cuts above are the OWN kind's; the candidate kind has its own pair on its own calibration's scale (a sentinel leaves every asked candidate `UNCERTAIN`, so review)

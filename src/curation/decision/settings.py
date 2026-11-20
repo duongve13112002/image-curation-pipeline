@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from curation.ground_truth.keywords import Compare
-from curation.profile.enums import DOUBT_KINDS, UNCERTAIN_ACTIONS
+from curation.profile.enums import DOUBT_KINDS, REJECT_MIN_JUDGES_FLOOR, UNCERTAIN_ACTIONS
 from curation.profile.sentinels import Sentinel
 from curation.source_mode import effective_mode, folder_of
 
@@ -49,6 +49,8 @@ class DecisionSettings:
     review_budget_fraction: float
     # decision.uncertain_action (T-NOREVIEW, decision 291): doubt kind -> `review` or `keep_flagged`, every kind listed
     uncertain_action: Mapping[str, str]
+    # decision.reject_min_judges (decision 375): independent judges that must reject before a review reject removes an image
+    reject_min_judges: int
     workers: int
     max_tags: int | None
     add_parent_tag: bool
@@ -120,7 +122,9 @@ class DecisionSettings:
         # v5 = the candidate kind has its own VLM cuts (T-VLMKINDS); v6 = doubt may be kept with the `uncertain` flag
         # (`decision.uncertain_action`, T-NOREVIEW) and a verdict also resolves such an occurrence; v7 = a file directly
         # in a folder-mode root is decided as free-style (decision 307, T-ROOTFREE); v8 = the `generated_tags` column
-        # (T-CTXGEN), so a shard committed without it is recomputed instead of failing at S9
+        # (T-CTXGEN), so a shard committed without it is recomputed instead of failing at S9. T-R001 (decision 375) keeps
+        # v8: its rule rides on the new required key `decision.reject_min_judges`, which the read rule puts in
+        # `stage_hash_input("S8")`, so the hash moves once, with that key, and a profile that sets it differently moves it again
         stage_hash = "sha256:" + hashlib.sha256(POLICY_SALT + b"\0" + stage_input).hexdigest()
         return cls(
             vlm_present_p_min=present,
@@ -132,6 +136,7 @@ class DecisionSettings:
             keyword_auto_accept=keyword_auto_accept,
             review_budget_fraction=_fraction(decision, "decision", "review_budget_fraction"),
             uncertain_action=_uncertain_action(decision),
+            reject_min_judges=_int(decision, "decision", "reject_min_judges", REJECT_MIN_JUDGES_FLOOR),
             workers=_int(run, "decision.run", "workers", 1),
             max_tags=None if max_tags is None else int(max_tags),
             add_parent_tag=parent,
