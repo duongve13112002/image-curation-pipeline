@@ -1,0 +1,43 @@
+{
+ "label": "dev-machine experiment (T-AESSCORE part 1 refit, decisions 377, 379, 383); nothing adopted; CPU only, no download, no GPU, no paid call",
+ "inputs": "the kept S2 vectors of part 1: TAD66K train 5,000 / tune 1,000 / test 3,000 (same rows as aesscore-part1.json), AADB test 1,000; pipeline vectors (siglip2-so400m fp16, thumbnails 640 px q95: PM decision pending user review, unit L2, float16) and control = raw experiment vectors of the same rows",
+ "selection": "learning rate and epochs chosen on the tune split only (lowest tune MSE; fit_head picks the best epoch inside the cap); test and AADB were read once, after the choice. Seed 42, batch 32, CPU. Grid: learning rate in {1e-4, 3e-4, 1e-3, 3e-3, 1e-2, 3e-2, 1e-1, 3e-1}, cap 300 epochs; a winner whose best epoch equals the cap is rerun at 3x the cap (not needed: neither winner was cap-limited). Full grids: refit-grid-pipe.json and refit-grid-control.json under runs/t-aesthetic/aesscore/part1/ (Git-ignored); scripts refit_grid.py, refit_final.py there",
+ "grid_summary": {
+  "pipeline_head": "tune MSE by learning rate (cap 300): 1e-4 2.0712 (best epoch 300), 3e-4 1.9795 (300), 1e-3 1.8249 (300), 3e-3 1.7235 (298), 1e-2 1.6823 (298), 3e-2 1.6768 (190), 1e-1 1.6780 (63), 3e-1 1.6762 (22): plateau from 3e-2 up. The earlier fixed setting (1e-3, 100 epochs) reached tune MSE 1.9676 at epoch 100 = under-fitted",
+  "control_head": "chosen 1e-3, best epoch 31, tune MSE 1.7129 = the earlier setting; 3e-1 diverged (training diverged)"
+ },
+ "settings": {
+  "pipeline_head": {"learning_rate": 0.3, "epochs": 300, "best_epoch": 22, "tune_mse": 1.6761819124221802, "tune_spearman": 0.43323414341093686},
+  "control_head": {"learning_rate": 0.001, "epochs": 300, "best_epoch": 31, "tune_mse": 1.7128806114196777, "tune_spearman": 0.41941597184498686}
+ },
+ "heads": {
+  "pipeline_head": {"head_file": "runs/t-aesthetic/aesscore/part1/pipe-refit-head.parquet", "head_sha256": "9169b46d0e53bbfdb09209e36cb5262b886175469da05a306f31ff741b9e2382", "binding_sha256": "03d7ab1a8b238c47d9c1a44b8f926cb143ded75491370c595cd53e89f02af914", "note": "weights, bias and fit record refit; tower_binding (vector_source incl. thumbnails 640 px q95) copied unchanged from the earlier head because the vectors are the same"},
+  "control_head": {"head_file": "runs/t-aesthetic/aesscore/part1/control-refit-head.parquet", "head_sha256": "7e655be3f034ee97cb2629b8452a4037b48a1b829061abf9413318845308b236", "binding_sha256": "046fee6f2ba5fbcfacf698470e8795162db412ebd2d281f35212d445db2e3015"}
+ },
+ "interval_method": "NEW: seeded percentile bootstrap, 2,000 paired resamples, seed 42, scipy spearmanr (the method of aesscore-part1.json)",
+ "tad_test": {
+  "items": 3000,
+  "spearman": {"pipeline_head": 0.44906686028017423, "control_head": 0.4475887772816974},
+  "ci95": {"pipeline_head": [0.41836727413509606, 0.47858247643591423], "control_head": [0.41596173126419295, 0.4770403399094648]},
+  "differences": {"pipeline_head - control_head": {"point": 0.0014780829984768484, "ci95": [-0.006695892783298564, 0.009922616842194578]}}
+ },
+ "tad_test_v3_150": {
+  "items": 150,
+  "spearman": {"pipeline_head": 0.517782995074128, "control_head": 0.5334800694561844, "vlm_v3": 0.2965897233517646},
+  "ci95": {"pipeline_head": [0.3930603061524876, 0.6295871384113151], "control_head": [0.41117293757020085, 0.6421635211993345], "vlm_v3": [0.13023090593412517, 0.44358427290450403]},
+  "differences": {
+   "pipeline_head - vlm_v3": {"point": 0.22119327172236336, "ci95": [0.053011937818043274, 0.39818380045201013]},
+   "control_head - vlm_v3": {"point": 0.23689034610441984, "ci95": [0.06567812687369645, 0.4109105955936781]},
+   "pipeline_head - control_head": {"point": -0.015697074382056475, "ci95": [-0.05323272911078714, 0.021708916735993504]}
+  }
+ },
+ "aadb": {
+  "items": 1000,
+  "spearman": {"pipeline_head": 0.452974978178397, "control_head": 0.44509844678152166},
+  "ci95": {"pipeline_head": [0.40009611966927755, 0.5007318509977241], "control_head": [0.39142144530725, 0.4937226220322079]},
+  "differences": {"pipeline_head - control_head": {"point": 0.00787653139687533, "ci95": [-0.013099504689718025, 0.029340098002371053]}}
+ },
+ "pipeline_head_test_quantiles": {"0.0": 2.691326856613159, "0.01": 3.719641218185425, "0.05": 4.225589227676392, "0.25": 4.9553526639938354, "0.5": 5.389803171157837, "0.75": 5.887494921684265, "0.95": 6.628029584884643, "0.99": 7.162503800392148, "1.0": 8.073265075683594},
+ "finding": "the part 1 loss of the pipeline vectors (0.323 test) was the fixed schedule, not the vector path: refit with tune-chosen settings the pipeline head equals the control head (difference +0.0015, interval includes 0) and beats VLM v3 on the same 150 images (+0.221 [0.053, 0.398])",
+ "caveats": "5,000-row fit (full-train head 0.4788 on the same 3,000); thumbnails 640 px q95 are a PM decision pending user review and are bound into the head; the flag fit stays refused (decisions 342, 344); the 150-image VLM comparison has wide intervals; evidence/aesthetic/aesscore-vlm-v3.json was copied from the main checkout with its group_metrics rows written one per line (same content)"
+}

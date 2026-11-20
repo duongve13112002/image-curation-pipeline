@@ -505,7 +505,7 @@ def build_profile_spec() -> Obj:
     """The full-profile schema. `extends` and `overlay_of` are consumed by the loader and are not keys here."""
     posix_or_object = tuple(STORAGE_BACKENDS)
     return obj(
-        _optional=("pvc", "fitted"),
+        _optional=("pvc", "fitted", "aesthetic"),
         schema_version=Const(value=1),  # artifact-bound: the schema generation this file describes
         status=enum("template", "ready"),
         purpose=enum("production", "smoke"),
@@ -1361,6 +1361,21 @@ def build_profile_spec() -> Obj:
                 no_match=Bool(),
                 unresolved_review=Bool(),
                 flags=ListOf(item=enum(*FLAGS), unique=True),
+            ),
+        ),
+        # T-AESSCORE phase B (decision 379): the optional `aesthetic_score` ranking column of the S9 manifest; the block
+        # may be left out (= off, every hash unchanged); `head` is read only when `source` is `head`
+        aesthetic=obj(
+            _optional=("head", "vlm"),
+            enabled=Bool(),
+            source=enum("head", "vlm"),
+            head=obj(path=Str(kind="relative"), sha256=text()),
+            # `vlm` is read only when `source` is `vlm`: the role of `vlm.roles`, the versioned prompt file and the
+            # fitted letter scores, each pinned by SHA-256
+            vlm=obj(
+                role=text(),
+                prompt=obj(path=Str(kind="relative"), sha256=text()),
+                scores=obj(path=Str(kind="relative"), sha256=text()),
             ),
         ),
         apply=obj(

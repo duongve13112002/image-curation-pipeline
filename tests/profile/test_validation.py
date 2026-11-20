@@ -810,8 +810,15 @@ def test_a_token_file_needs_an_https_or_loopback_hub(
 
 
 def test_every_block_has_an_override_and_a_refusal_row() -> None:
-    # `pvc` and `fitted` are optional blocks with their own tests (test_the_pvc_block_..., tests/fit/test_fit_profile.py)
-    blocks = {name for name in PROFILE_SPEC.fields} - {"schema_version", "status", "pvc", "fitted"}
+    # `pvc`, `fitted` and `aesthetic` are optional blocks with their own tests (test_the_pvc_block_...,
+    # tests/fit/test_fit_profile.py, tests/aesthetic: every key's override and refusal, T-AESSCORE)
+    blocks = {name for name in PROFILE_SPEC.fields} - {
+        "schema_version",
+        "status",
+        "pvc",
+        "fitted",
+        "aesthetic",
+    }
     assert blocks <= blocks_of(REFUSALS), blocks - blocks_of(REFUSALS)
     assert blocks <= blocks_of(OVERRIDES), blocks - blocks_of(OVERRIDES)
 

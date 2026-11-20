@@ -894,6 +894,15 @@ class _Read:
     refs: int
 
 
+def connection_failure(out: Outcome) -> bool:
+    """A sent request that ended on the connection (the input of `_DownWatch`; a spent quota is not a down backend)."""
+    return (
+        out.result is None
+        and isinstance(out.error, ProviderUnavailable | TransportError)
+        and not isinstance(out.error, QuotaExhausted)
+    )
+
+
 @dataclass(slots=True)
 class _DownWatch:
     """`BACKEND_DOWN` over the SENT outcomes in completion order (fix round 1, F3): a count since an event, not a
@@ -1099,11 +1108,7 @@ class _Run:
             # written (its row is the same retryable row of the stop reason)
             self._result(index, key, result)
         if out.sent:
-            recent.sent(
-                out.result is None
-                and isinstance(out.error, ProviderUnavailable | TransportError)
-                and not isinstance(out.error, QuotaExhausted)
-            )
+            recent.sent(connection_failure(out))
         if self.stop is None and result.verdict is not None and result.verdict.stop is not None:
             self.stop = result.verdict.stop
         if self.stop is None and recent.down(d.in_flight):

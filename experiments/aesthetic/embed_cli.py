@@ -37,17 +37,26 @@ def embedding_stage_config(profile: dict[str, Any]) -> dict[str, Any]:
     image hashes in the identity).
     """
     runtime, cfg = profile["runtime"], profile["embedding"]
-    return {
+    config = {
         "tower_kind": cfg["tower_kind"],  # selects the pooling path of the tower
         "precision": runtime["precision"],  # the tower computes in this dtype
         "max_image_pixels": runtime["max_image_pixels"],  # decides which images are accepted
         "storage_dtype": cfg["storage_dtype"],  # the stored column type
     }
+    if "vector_source" in cfg:
+        # Vectors made by the pipeline's S2 (thumbnail, fp16, L2 norm): bound too, so such a head and a raw-vector head
+        # refuse each other. Absent on experiment-embedded profiles, whose binding bytes stay unchanged.
+        config["vector_source"] = cfg["vector_source"]
+    return config
 
 
 def embed_profile(
     profile: dict[str, Any], profile_path: Path, *, on_shard: Callable[[int], None] | None = None
 ) -> Path:
+    if "vector_source" in profile["embedding"]:
+        raise ValueError(
+            "embedding.vector_source is set: these vectors come from the pipeline S2, not from `embed`"
+        )
     with shard_lock(profile["paths"]["embedding_shards"]):
         return _embed_profile(profile, profile_path, on_shard=on_shard)
 

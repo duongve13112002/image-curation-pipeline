@@ -2247,6 +2247,50 @@
         }
       }
     },
+    "aesthetic": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "source"],
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "source": {"enum": ["head", "vlm"]},
+        "head": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["path", "sha256"],
+          "properties": {
+            "path": {"type": "string", "minLength": 1, "x-curation-kind": "relative"},
+            "sha256": {"type": "string", "minLength": 1}
+          }
+        },
+        "vlm": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["role", "prompt", "scores"],
+          "properties": {
+            "role": {"type": "string", "minLength": 1},
+            "prompt": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["path", "sha256"],
+              "properties": {
+                "path": {"type": "string", "minLength": 1, "x-curation-kind": "relative"},
+                "sha256": {"type": "string", "minLength": 1}
+              }
+            },
+            "scores": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["path", "sha256"],
+              "properties": {
+                "path": {"type": "string", "minLength": 1, "x-curation-kind": "relative"},
+                "sha256": {"type": "string", "minLength": 1}
+              }
+            }
+          }
+        }
+      }
+    },
     "apply": {
       "type": "object",
       "additionalProperties": false,

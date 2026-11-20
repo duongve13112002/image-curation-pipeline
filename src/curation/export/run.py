@@ -23,6 +23,8 @@ from typing import Any
 
 import pyarrow as pa
 
+from curation import aesthetic
+from curation.aesthetic import AestheticConfigError
 from curation.decision.errors import DecisionNotRun
 from curation.decision.inputs import DecisionInputs, ShardRef, digest_parts
 from curation.decision.run import committed_shards
@@ -32,7 +34,7 @@ from curation.storage import ShardState, Storage
 from curation.storage.keys import validate_component
 
 from .adopted import REPORT_KEY, StageStates, provenance
-from .errors import ExportPublishError
+from .errors import ExportConfigError, ExportPublishError
 from .manifest import build_manifest
 from .report import build_report, report_bytes, report_text, source_report, warnings_of
 from .settings import PROVENANCE_KEY, ExportSettings
@@ -62,8 +64,23 @@ class ExportSummary:
         return "\n".join(lines)
 
 
+def aesthetic_parts(
+    store: Storage, settings: ExportSettings, shards: Sequence[tuple[ShardRef, ShardState]]
+) -> list[str]:
+    """The input-digest parts of the `aesthetic_score` column (empty when it is off, so the digest is unchanged): the pinned
+    head digest and every S2 embedding file the scores are computed from. The apply script's check (d) calls it too."""
+    if settings.aesthetic is None:
+        return []
+    try:
+        return aesthetic.digest_inputs(store, settings.aesthetic, shards)
+    except AestheticConfigError as exc:
+        raise ExportConfigError(str(exc)) from exc
+
+
 def input_digest(
-    shards: Sequence[tuple[ShardRef, ShardState]], adopted: Mapping[str, StageStates] | None = None
+    shards: Sequence[tuple[ShardRef, ShardState]],
+    adopted: Mapping[str, StageStates] | None = None,
+    aesthetic_inputs: Sequence[str] = (),
 ) -> str:
     """The S9 input digest, the one formula S9 (`run_export`) and the apply script's check (d) both call. It hashes every
     `decisions` shard S9 reads, in listing order. Their stage hashes and input digests carry everything S8 read (profile
@@ -78,6 +95,7 @@ def input_digest(
     if adopted:
         counts = json.dumps(provenance(adopted), sort_keys=True, separators=(",", ":"), ensure_ascii=True)
         parts += [REPORT_KEY, counts]
+    parts += list(aesthetic_inputs)  # T-AESSCORE: empty when the column is off
     return digest_parts(STAGE, *parts)
 
 
@@ -98,6 +116,7 @@ def _build(
     run_id: str,
     digest: str,
     adopted: Mapping[str, Mapping[str, Any]] | None = None,
+    scores: Mapping[str, float] | None = None,
 ) -> ShardState:
     def load(item: tuple[ShardRef, ShardState]) -> tuple[pa.Table, dict[str, int], pa.Array]:
         _ref, st = item
@@ -119,7 +138,9 @@ def _build(
     generated = inputs.generated_concepts()
     for s in dsettings.sources:
         parts = by_source[s.id]
-        manifest = build_manifest(s.id, [t for _, t in parts], settings, where=[k for k, _ in parts])
+        manifest = build_manifest(
+            s.id, [t for _, t in parts], settings, where=[k for k, _ in parts], scores=scores
+        )
         if settings.provenance is not None:  # schema metadata only: no column changes (T-DEVPROV)
             manifest = manifest.replace_schema_metadata(
                 {**(manifest.schema.metadata or {}), PROVENANCE_KEY.encode(): settings.provenance.encode()}
@@ -289,7 +310,13 @@ def run_export(
         shards = committed_shards(store, dsettings, inputs)
     except DecisionNotRun as exc:
         return ExportSummary("not_run", str(exc))
-    digest = input_digest(shards, adopted)
+    loaded = None
+    if settings.aesthetic is not None:  # verified on every call: a swapped or unbound file never resumes
+        try:
+            loaded = aesthetic.load_source(store.project_root, settings.aesthetic)
+        except AestheticConfigError as exc:
+            raise ExportConfigError(str(exc)) from exc
+    digest = input_digest(shards, adopted, aesthetic_parts(store, settings, shards))
     counts = provenance(adopted) if adopted else None  # the report key; the digest binds the same counts
     verdict = store.resume_check(STAGE, SHARD, settings.stage_hash, digest)
     if verdict.done and verdict.state is not None:
@@ -299,5 +326,21 @@ def run_export(
         if current is not None:
             return ExportSummary("resumed", latest=current, report=report)
         return ExportSummary("republished", latest=publish(store, state), report=report)
-    state = _build(store, settings, dsettings, inputs, shards, run_id=run_id, digest=digest, adopted=counts)
+    scores: dict[str, float] | None = None
+    if settings.aesthetic is not None and loaded is not None:
+        try:
+            scores = aesthetic.column_scores(store, settings.aesthetic, shards, loaded)
+        except AestheticConfigError as exc:
+            raise ExportConfigError(str(exc)) from exc
+    state = _build(
+        store,
+        settings,
+        dsettings,
+        inputs,
+        shards,
+        run_id=run_id,
+        digest=digest,
+        adopted=counts,
+        scores=scores,
+    )
     return ExportSummary("done", latest=publish(store, state), report=_report_of(store, state))

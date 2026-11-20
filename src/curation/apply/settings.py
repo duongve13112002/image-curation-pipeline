@@ -101,7 +101,9 @@ class ApplySettings:
                     )
 
     @classmethod
-    def from_values(cls, values: Mapping[str, Any], *, project_root: Path) -> ApplySettings:
+    def from_values(
+        cls, values: Mapping[str, Any], *, project_root: Path, export_settings: ExportSettings | None = None
+    ) -> ApplySettings:
         block = _block(values, "apply")
         unknown = sorted(str(k) for k in block if k not in _KEYS)
         if unknown:
@@ -125,7 +127,9 @@ class ApplySettings:
                 f"characters and must not end with a dot or space, got {replacement!r}"
             )
         try:
-            export = ExportSettings.from_values(values)
+            # `from_config` passes the settings it built from the profile: with the aesthetic column on they need the
+            # active S2 vector values or the VLM role identity, which the raw values do not hold
+            export = export_settings if export_settings is not None else ExportSettings.from_values(values)
         except ExportConfigError as exc:
             raise ApplyConfigError(str(exc)) from exc
         untagged = export.untagged_folder
@@ -163,7 +167,11 @@ class ApplySettings:
     def from_config(cls, config: Any, *, project_root: Path) -> ApplySettings:
         from curation.profile import thaw
 
-        return cls.from_values(thaw(config.values), project_root=project_root)
+        try:
+            export = ExportSettings.from_config(config, project_root)
+        except ExportConfigError as exc:
+            raise ApplyConfigError(str(exc)) from exc
+        return cls.from_values(thaw(config.values), project_root=project_root, export_settings=export)
 
 
 def _sources(values: Mapping[str, Any], project_root: Path) -> tuple[SourceRoot, ...]:

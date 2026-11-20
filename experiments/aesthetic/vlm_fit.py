@@ -341,6 +341,10 @@ class ScoreKey:
         str  # digest of the RESOLVED `vlm` settings of the pipeline profile (extends included)
     )
     image_max_side: int | None
+    # digest of the pipeline role's full identity (`curation.aesthetic.vlm.identity_digest(role_identity(...))`: role,
+    # backend revision, wire fields, image block) recorded by `write_artifact` for the aesthetic `vlm` source, which refuses
+    # an artifact whose digest differs; the experiment's own `load_artifact` does not compare it (None: not recorded)
+    identity_sha256: str | None = None
 
 
 def write_artifact(
@@ -366,6 +370,7 @@ def write_artifact(
         "prompts_sha256": key.prompts_sha256,
         "pipeline_profile_sha256": key.pipeline_profile_sha256,
         "image_max_side": key.image_max_side,
+        "identity_sha256": key.identity_sha256,
         "mode": mode,
         "form": fit.form,
         "lambda": fit.lam,
@@ -383,6 +388,7 @@ def write_artifact(
     }
     nullable = {  # a null value must keep its numeric column type
         "image_max_side": pa.int64(),
+        "identity_sha256": pa.string(),
         "lambda": pa.float64(),
         "tune_spearman": pa.float64(),
         "outside_mass_mean": pa.float64(),

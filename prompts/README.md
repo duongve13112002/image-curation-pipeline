@@ -19,6 +19,10 @@ Answer with one letter.
 
 Contract: thinking off; one generated token; read logprobs of A, B, C, D; normalise over the four letters and also record the probability mass outside them; `P_present = p_C + p_D`, prominence `p_D`; a second pass with the option order swapped on a sample to measure position bias. Structured form (a backend without token logprobs, or a role in mode `structured_answer`; the S7 stage code, `src/curation/vlm/stage_prompts.py`): the same text, but the last line is `Answer with a JSON object: {"choice": <one letter>, "confidence": {"A": <number from 0 to 1>, "B": <number from 0 to 1>, "C": <number from 0 to 1>, "D": <number from 0 to 1>}}.` validated by [structured_answer.v0](../contracts/schemas/structured_answer.v0.schema.json); the verbal confidences are calibrated as their own mode. Variants to test: with or without the concept description (text file or CSV), with or without the sibling line, four options versus Yes/No.
 
+## `aesthetic_abcd_anchored_v1` (`aesthetic_score` VLM source, T-AESSCORE B2), status: experiment-fitted, not validated for production
+
+The file [aesthetic_abcd_anchored_v1.md](aesthetic_abcd_anchored_v1.md) holds the exact texts (`id`, `letters`, `first_token`, `structured`, one fenced block each; the text of a block is what is sent) of the part 2 prompt `v3`: four ordered levels with anchors (poor, fair, good, excellent). Its fitted letter scores are bound to the digest of the two texts, so a changed word is a new id and needs a new fit. Test Spearman 0.2966 on 150 TAD66K images with one backend (`evidence/aesthetic/aesscore-vlm-v3.json`); weaker than the head source (decision 379).
+
 ## `keyword_visibility_abcd_v0` (S7 partial band, form `per_keyword_calls`), status: unvalidated
 
 For one keyword of a multi-keyword concept (decisions 79, 81; [S7](../docs/stages/S7-vlm.md)). Same placeholders plus `keyword` (the one keyword being checked, verbatim); the full keyword list and the description stay as context. A PM proposal tested in experiment A16 against the `subset_call` form. Image first, then:

@@ -64,6 +64,12 @@ class SourceRoot:
     mode: str
 
 
+# protocol-bound: the profile keys of the request stream knobs; every VLM request stream (S7, the aesthetic stage) reads
+# them from here, so a rename is made in one place
+PREFETCH_REQUESTS_KEY = "vlm.stage.prefetch_requests"
+COMMIT_ANSWERS_KEY = "vlm.stage.commit_answers"
+
+
 @dataclass(frozen=True, slots=True)
 class StageSettings:
     vlm: VlmSettings
@@ -106,8 +112,8 @@ class StageSettings:
             vlm=vlm,
             chunk_requests=_int(config, "vlm.stage.chunk_requests", 1),
             chunk_set=chunk_set_of(config),
-            prefetch_requests=_int(config, "vlm.stage.prefetch_requests", 1),
-            commit_answers=_int(config, "vlm.stage.commit_answers", 1),
+            prefetch_requests=_int(config, PREFETCH_REQUESTS_KEY, 1),
+            commit_answers=_int(config, COMMIT_ANSWERS_KEY, 1),
             calibration_artifact=_plain_name(config, "vlm.stage.calibration_artifact"),
             max_calls_per_cluster=_int(config, "vlm.max_calls_per_cluster", 1),
             keyword_form=form,

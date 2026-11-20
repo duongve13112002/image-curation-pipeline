@@ -11,8 +11,16 @@ import hashlib
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
+from curation.aesthetic import (
+    AestheticConfigError,
+    AestheticSettings,
+    active_vector_settings,
+    identity_of,
+    model_ref_of,
+)
 from curation.profile.config import canonical_bytes
 from curation.profile.enums import FLAGS, MANIFEST_EXTRA_COLUMNS, OUTCOMES
 from curation.profile.sentinels import Sentinel
@@ -53,13 +61,22 @@ class ExportSettings:
     # canonical JSON of {fitted_origin, production_use, evidence} when the profile declares `fitted.production_use`, else None
     # (the report and the manifest then carry no key and every byte equals that of a profile without `fitted`)
     provenance: str | None = None
+    # T-AESSCORE (decision 379): the `aesthetic_score` ranking column; None when the block is absent or disabled (the stage
+    # hash, report and manifest bytes are then those of a profile without it)
+    aesthetic: AestheticSettings | None = None
 
     @property
     def manifest_file(self) -> str:
         return FORMATS[self.format]
 
     @classmethod
-    def from_values(cls, values: Mapping[str, Any]) -> ExportSettings:
+    def from_values(
+        cls,
+        values: Mapping[str, Any],
+        vector_settings: Mapping[str, Any] | None = None,
+        model_ref: str | None = None,
+        vlm_identity: Mapping[str, Any] | None = None,
+    ) -> ExportSettings:
         block = _block(values, "export", "export")
         _no_unknown(block, "export", _KEYS)
         fmt = _get(block, "export", "format")
@@ -84,6 +101,12 @@ class ExportSettings:
         bound = CODE_VERSION + b"\0" + canonical_bytes(block)
         if provenance is not None:  # bound only when present, so a profile without it keeps its stage hash
             bound += b"\0" + provenance.encode("utf-8")
+        try:
+            aesthetic = AestheticSettings.from_values(values, vector_settings, model_ref, vlm_identity)
+        except AestheticConfigError as exc:
+            raise ExportConfigError(str(exc)) from exc
+        if aesthetic is not None:  # bound only when on, so a profile without the column keeps its stage hash
+            bound += b"\0" + aesthetic.bound
         stage_hash = "sha256:" + hashlib.sha256(bound).hexdigest()
         return cls(
             format=fmt,
@@ -95,13 +118,33 @@ class ExportSettings:
             remove_flags=frozenset(flags),
             stage_hash=stage_hash,
             provenance=provenance,
+            aesthetic=aesthetic,
         )
 
     @classmethod
-    def from_config(cls, config: Any) -> ExportSettings:
+    def from_config(cls, config: Any, project_root: Path | None = None) -> ExportSettings:
+        """`project_root` is the project the profile belongs to; the `vlm` aesthetic source needs it (no ambient
+        working directory is read), every other profile ignores it."""
         from curation.profile import thaw
 
-        return cls.from_values(thaw(config.values))
+        values = thaw(config.values)
+        block = values.get("aesthetic")
+        enabled = isinstance(block, Mapping) and block.get("enabled") is True
+        head = enabled and block.get("source") == "head"
+        vlm = enabled and block.get("source") == "vlm" and isinstance(block.get("vlm"), Mapping)
+        role = block["vlm"].get("role") if vlm else None
+        if isinstance(role, str) and role and project_root is None:
+            raise ExportConfigError("aesthetic.source 'vlm' needs the project root to read the VLM role")
+        # the S2 vector values (head) or the role and backend identity (vlm) are read from the profile only when the
+        # column is on with that source: the off path touches nothing new
+        return cls.from_values(
+            values,
+            active_vector_settings(config) if head else None,
+            model_ref_of(config) if head else None,
+            identity_of(config, role, project_root)
+            if isinstance(role, str) and role and project_root
+            else None,
+        )
 
 
 def _provenance(values: Mapping[str, Any]) -> str | None:

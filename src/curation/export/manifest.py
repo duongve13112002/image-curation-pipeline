@@ -22,6 +22,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from curation.aesthetic.settings import COLUMN as AESTHETIC_COLUMN
 from curation.profile.enums import FLAGS, MANIFEST_EXTRA_COLUMNS, OUTCOMES, REASON_CODES
 from curation.storage.errors import StorageError
 from curation.storage.tables import read_table
@@ -61,15 +62,20 @@ _REQUIRED_FIELDS = (
 )
 
 
-def manifest_schema(extra_columns: Sequence[str] = ()) -> pa.Schema:
-    """The required columns, then the chosen optional ones in contract order."""
+# T-AESSCORE (decision 379): the ranking column, present only when `aesthetic` is on; float32, null where no score exists
+_AESTHETIC_FIELD = pa.field(AESTHETIC_COLUMN, pa.float32(), nullable=True)
+
+
+def manifest_schema(extra_columns: Sequence[str] = (), *, aesthetic: bool = False) -> pa.Schema:
+    """The required columns, the ranking column when `aesthetic` is on, then the chosen optional ones in contract order."""
     unknown = [c for c in extra_columns if c not in _EXTRA_FIELDS]
     if unknown:
         raise ManifestError(
             f"unknown manifest columns {unknown}; optional ones are {list(MANIFEST_EXTRA_COLUMNS)}"
         )
     extras = [_EXTRA_FIELDS[c] for c in MANIFEST_EXTRA_COLUMNS if c in extra_columns]
-    return pa.schema([*_REQUIRED_FIELDS, *extras])
+    ranking = [_AESTHETIC_FIELD] if aesthetic else []
+    return pa.schema([*_REQUIRED_FIELDS, *ranking, *extras])
 
 
 def remove_of(outcome: str, flags: Iterable[str], settings: ExportSettings) -> bool:
@@ -157,24 +163,39 @@ def _check_generated(table: pa.Table, where: str) -> None:
 
 
 def build_manifest(
-    source_id: str, decisions: Sequence[pa.Table], settings: ExportSettings, *, where: Sequence[str] = ()
+    source_id: str,
+    decisions: Sequence[pa.Table],
+    settings: ExportSettings,
+    *,
+    where: Sequence[str] = (),
+    scores: Mapping[str, float] | None = None,
 ) -> pa.Table:
     """The manifest of `source_id` from its `decisions` shard tables, in the given (listing) order. `where` names each
-    table for messages (the storage key). A decisions table that breaks its own contract is refused, never repaired."""
-    schema = manifest_schema(settings.extra_columns)
+    table for messages (the storage key). A decisions table that breaks its own contract is refused, never repaired.
+    `scores` (content id -> aesthetic score) is required exactly when `settings.aesthetic` is on; a row whose content id
+    has no score (a file never decoded, or no vector) gets null."""
+    if (scores is None) == (settings.aesthetic is not None):
+        raise ManifestError("`scores` must be given exactly when the aesthetic column is on")
+    schema = manifest_schema(settings.extra_columns, aesthetic=settings.aesthetic is not None)
     parts: list[pa.Table] = []
     for n, table in enumerate(decisions):
         name = where[n] if n < len(where) else f"decisions table {n}"
-        parts.append(_manifest_part(source_id, table, settings, schema, name))
+        parts.append(_manifest_part(source_id, table, settings, schema, name, scores))
     if not parts:
         return schema.empty_table()
     return pa.concat_tables(parts)
 
 
 def _manifest_part(
-    source_id: str, table: pa.Table, settings: ExportSettings, schema: pa.Schema, name: str
+    source_id: str,
+    table: pa.Table,
+    settings: ExportSettings,
+    schema: pa.Schema,
+    name: str,
+    scores: Mapping[str, float] | None = None,
 ) -> pa.Table:
-    for col in ("occurrence_id", "outcome", "tags", "flags", "reasons", *settings.extra_columns):
+    needed = ("content_id",) if scores is not None else ()
+    for col in ("occurrence_id", "outcome", "tags", "flags", "reasons", *needed, *settings.extra_columns):
         if col not in table.column_names:
             raise ManifestError(f"{name}: the decisions table has no column {col!r}")
     tags_type = table.schema.field("tags").type
@@ -207,6 +228,10 @@ def _manifest_part(
         UNCERTAIN: _has_flag(table["flags"], UNCERTAIN),
         GENERATED_TAGS: table[GENERATED_TAGS].cast(TAGS_TYPE),
     }
+    if scores is not None:
+        columns[AESTHETIC_COLUMN] = pa.array(
+            [scores.get(c) if c is not None else None for c in table["content_id"].to_pylist()], pa.float32()
+        )
     for col in settings.extra_columns:
         field = _EXTRA_FIELDS[col]
         arr = table[col]
@@ -265,6 +290,7 @@ _READ_TYPES: Mapping[str, Any] = {
     "tags": _is_string_list,
     UNCERTAIN: pa.types.is_boolean,
     GENERATED_TAGS: _is_string_list,
+    AESTHETIC_COLUMN: pa.types.is_float32,
     "outcome": pa.types.is_string,
     "reasons": _is_string_list,
     "content_id": pa.types.is_string,
@@ -277,6 +303,7 @@ _EXPECTED = {
     "tags": "list<string>",
     UNCERTAIN: "bool",
     GENERATED_TAGS: "list<string>",
+    AESTHETIC_COLUMN: "float32",
     "reasons": "list<string>",
 }
 
@@ -293,7 +320,7 @@ def check_manifest(table: pa.Table, *, name: str) -> pa.Table:
         if not _READ_TYPES[col](found):
             want = _EXPECTED.get(col, "string")
             raise ManifestError(f"{name}: column {col!r} has type {found}, expected {want}; {_REBUILD}")
-        if col not in ("content_id",) and table[col].null_count:
+        if col not in ("content_id", AESTHETIC_COLUMN) and table[col].null_count:
             raise ManifestError(f"{name}: column {col!r} has {table[col].null_count} null rows; {_REBUILD}")
     _check_tags(table["tags"], name)
     _check_generated(table, name)
