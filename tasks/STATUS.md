@@ -74,8 +74,13 @@ Current state only (character budget: [doc_budgets.json](../tools/agent-workflow
   - **Head refit:** the head refit on S2 vectors (1.61 GB re-downloaded, 5,000 train rows) reached 0.323 on TAD test and 0.410 on AADB. The control head on raw vectors reached 0.448 and 0.445. The pipeline vectors lose about 0.12.
   - **PM decision pending user review:** S2 thumbnails 640 px / q95.
   - **Flag fit** refused.
-  - **Next:** CPU refit with tune-chosen epochs, then the phase B column (decision 379) by 2026-11-21 06:00.
-  - **Images not deleted:** the tool guard blocks it, so the user was asked.
+  - **Refit with tune-chosen epochs:** the pipeline-vector head reached 0.4491, level with the control head (0.4476). The earlier 0.12 loss came from the fixed train schedule. The default source is `head`.
+  - **Phase B MERGED `60da5c2` (decision 379):** S9 writes the `aesthetic_score` ranking column; the source is `head` or `vlm` (stage `aesthetic_vlm`). It is off by default.
+    - Review: two reviewers (Opus and Gemini) failed it in round 1 with 2 P2 defects: a down backend did not stop the stage, and the letter-score artifact was not bound to the full role identity. Fix round 2 fixed both, and both reviewers passed the delta.
+    - The old v3 letter-score artifact is now refused, because it lacks `identity_sha256`; the vlm source needs a refit first (user asked).
+    - The merge passed the project root to `review-export` (T-024).
+    - Open P3s: role and backend labels are in the identity digest; trailing comments in `vlm_stage.py`.
+  - **Images not deleted:** the tool guard blocks it, so the user was asked (decision 383 stays pending).
 
   T-R001 MERGED `06ed752` (decision 375): `decision.reject_min_judges` (floor 2), reason `UNCONFIRMED_REJECT`, queue `second_judge`, second-judge export excluding judged families; PM decision pending user review: a lone user reject does not remove. T-024 MERGED `058985b`: `review.audit.*` per-reason audit sample of removed rows, `audit_reviews` (S8 never reads it), per-reason report with Wilson intervals; PM decisions pending user review: example audit on with 25 per reason, a decide rerun uses a new run id, `unsure` counts against agreement. T-E2EREV2 DONE (`tasks/active/T-E2EREV2.md`, run record):
   - **decide3:** the 99 lone `REVIEW_REJECT` rows became `UNCONFIRMED_REJECT`; recall is back to 7,791/7,791.
