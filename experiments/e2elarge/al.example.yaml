@@ -1,0 +1,49 @@
+# Active-learning simulation (T-031; decisions 371, 372; R-004: every number below is a DESIGN CHOICE of the PM's plan,
+# pending user review, never a fitted threshold; the fitted values come from the unchanged `curation.fit`).
+# Run: python -m experiments.e2elarge al --config <this file> --project-root .
+# Prerequisite (once): an `export-run` of the CALIBRATION profile for its S7 answers, listed under pool.s7_exports.
+# Every key is required; a missing or unknown key is refused. Paths are relative to the project root and must stay inside it.
+schema_version: 1
+
+pool:
+  label_tables: [data/e2elarge/label_table.parquet]   # the oracle: key rows of both sides (read only)
+  s7_exports: [runs/e2elarge/al-pool/cal/vlm_calls.parquet]   # export-run of vlm2-fit-layer.yaml (5 cal sources, chunk set e2e-cal)
+  side: calibration          # never held_out
+  fit_split: dev             # selection draws from the fit's dev rows only
+  kinds: [own, keyword, candidate]
+
+rules: [uncertainty, random, monitor_stratified]   # names of the protocol-bound registry
+initial_size: 100
+batch_size: 100
+rounds: 8
+seeds: [1, 2, 3]
+confidence: 0.95
+fixed_test_labels: free      # free | counted: the 2,239 cal `test` confirm labels are equal for every rule
+paid_call_cap: 6000          # at most 6000 (decision 372); the router stays frozen, so 0 is expected
+
+roots:                       # scratch copies under the project (Git-ignored data/); the real roots are only read
+  cal:
+    source: data/e2elarge-cal
+    scratch: data/e2elarge-al/cal
+    ledger_dir: vlm-budget-e2elarge
+    allowance: 0             # new calls the scratch ledger may still admit beyond its current count
+    paid_backend: cloud_claude
+    other_backends: [main, cloud_gemini]
+  held:
+    source: data/e2elarge-run
+    scratch: data/e2elarge-al/held
+    ledger_dir: vlm-budget-e2elarge
+    allowance: 0
+    paid_backend: cloud_claude
+    other_backends: [main, cloud_gemini]
+    baseline_export: runs/e2elarge/export2   # `export-run` of the held run: queued ask keys and stored answers
+
+key_sources: [data/e2elarge, data/e2elarge-x2]   # builds whose calibration key stores hold the scenarios
+cal_profile: runs/e2elarge/vlm2-fit-layer.yaml   # the second VLM fit's profile layer (extends an overlay; replaced per round)
+held_profile: runs/e2elarge/held2.yaml           # extends one layer file that extends the overlay
+base_overlay: runs/e2elarge/overlay.router.yaml  # router fitted, no VLM values: each round fits from here
+scenarios: [web-folders-cal, mixed-crawl-cal, root-files-cal, gold-copy-cal, calxb-cal]
+output_dir: data/e2elarge-al/out
+metrics: [uncertain_share_of_kept, kept_correct_recall, wrong_reject_rate, tag_exact_match]
+reference_uncertain_share: 0.213   # the all-dev-labels result of the held-out score (run record row 51); null = none
+command_timeout_s: 1800
