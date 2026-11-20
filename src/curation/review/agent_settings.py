@@ -14,6 +14,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from curation.agent_family import family_key
 from curation.decision.errors import DecisionConfigError
 from curation.decision.settings import block_at, int_at, is_int, text_at, value_at
 from curation.profile.sentinels import Sentinel
@@ -123,12 +124,14 @@ class AgentSettings:
         providers = tuple(_provider(name, entry) for name, entry in providers_block.items())
         seen: dict[str, str] = {}
         for p in providers:
-            if p.agent in seen:
+            # the family verdicts count by (T-P3BATCH9: `Claude` and `claude` are one)
+            key = family_key(p.agent)
+            if key in seen:
                 raise DecisionConfigError(
-                    f"{where}.providers.{p.name}.agent {p.agent!r} is also the agent of {seen[p.agent]!r}: "
+                    f"{where}.providers.{p.name}.agent {p.agent!r} is also the agent of {seen[key]!r}: "
                     "verdicts could not tell them apart"
                 )
-            seen[p.agent] = p.name
+            seen[key] = p.name
         settings = cls(
             prompt_id=prompt_id,
             work_dir=_work_dir(text_at(block, where, "work_dir"), project_root),

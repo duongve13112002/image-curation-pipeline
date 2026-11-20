@@ -130,6 +130,7 @@ def test_the_stdin_mode_is_taken(root: Path) -> None:
         ("providers", [], "providers"),
         ("providers.a.agent", "", "providers.a.agent"),
         ("providers.a.agent", "agent-b", "also the agent of"),
+        ("providers.a.agent", " Agent-B ", "also the agent of"),  # one family after `family_key` (T-P3BATCH9)
         ("providers.a.annotator_aliases", "alias", "annotator_aliases"),
         ("providers.a.annotator_aliases", [""], "annotator_aliases"),
         ("providers.a.command", [], "providers.a.command"),
