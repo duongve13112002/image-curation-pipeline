@@ -168,13 +168,26 @@ class World:
         return S8Check(self.s8, self.inputs, adopted if adopted is not None else self.adopted)
 
 
-def make_world(root: Path, *, export: dict[str, Any] | None = None) -> World:
-    """Write the synthetic input tree, run S8 and S9 on it, return the open store."""
+def make_world(
+    root: Path,
+    *,
+    export: dict[str, Any] | None = None,
+    s8: DecisionSettings | None = None,
+    export_settings: ExportSettings | None = None,
+) -> World:
+    """Write the synthetic input tree, run S8 and S9 on it, return the open store. `s8` and `export_settings` (the
+    settings a profile yields, T-E2EAPPLY) replace the helper values, so a command that builds them from the profile
+    sees decisions committed under the same stage hash."""
     write_inputs(root)
-    store, w, s8 = open_store(root), real_world(), settings()
+    store, w = open_store(root), real_world()
+    s8 = s8 or settings()
     assert run_decisions(store, s8, w, run_id="r1").status == "done"
     summary = run_export(
-        store, ExportSettings.from_values({"export": export or export_block()}), s8, w, run_id="r1"
+        store,
+        export_settings or ExportSettings.from_values({"export": export or export_block()}),
+        s8,
+        w,
+        run_id="r1",
     )
     assert summary.status == "done", summary.text()
     return World(root, store, s8, w)

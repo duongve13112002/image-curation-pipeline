@@ -4,10 +4,10 @@
 `run` checks that the manifests are the current S9 export of the profile, plans every file operation and writes the
 plan and its report into `apply.journal`; it touches no file unless `--execute` is given. `undo` restores the
 quarantined files of one plan (`PLAN` is the plan id `run` prints). Mode, roots and workers come from the profile only
-(`apply.*`). The command reads the export through a read-only view of a posix data root and never opens the storage
-layer, so it writes nothing outside the journal (no probe or run record). It does not build the S8 inputs (the
-composition root of T-013a will), so check (d) is `not_run` here and a profile with `apply.remove_mode: delete` is
-refused. Exit code 0 when every operation is done, 1 when some are conflicts or failures (listed), 2 for a refusal.
+(`apply.*`). The command reads the export through a read-only view of a posix data root (`readonly.ReadOnlyExport`: a
+storage reader whose every write call is refused; no probe, run record or scratch) and writes nothing outside the
+journal. It builds the S8 settings and inputs of the profile as `decide` does (`apply.compose`), so check (d) proves the
+decisions are the ones S9 published; a profile whose S8 inputs cannot be built is refused. Exit code 0 when every operation is done, 1 when some are conflicts or failures (listed), 2 for a refusal.
 Running `--execute` on real data needs the user's go (decision 88).
 """
 
@@ -21,6 +21,7 @@ from curation.profile import ProfileError, load_profile
 from curation.profile.paths import against_cwd
 from curation.storage import StorageError, StorageSettings
 
+from .compose import build_s8_check
 from .errors import ApplyError
 from .execute import run_apply
 from .readonly import ReadOnlyExport
@@ -55,9 +56,17 @@ def main(argv: list[str] | None = None) -> int:
             return 1 if undone.problems else 0
         manifest = args.manifest.read_bytes() if args.manifest is not None else None
         store = ReadOnlyExport(StorageSettings.from_config(config), root)
-        result = run_apply(
-            store, settings, execute=args.execute, source_ids=args.sources, manifest_bytes=manifest
-        )
+        try:
+            result = run_apply(
+                store,
+                settings,
+                execute=args.execute,
+                source_ids=args.sources,
+                manifest_bytes=manifest,
+                s8=build_s8_check(store, config),
+            )
+        finally:
+            store.close()
     except (ProfileError, ApplyError, StorageError, OSError) as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 2

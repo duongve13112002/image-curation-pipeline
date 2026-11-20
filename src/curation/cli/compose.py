@@ -445,30 +445,54 @@ def _rep_stage_hash(config: Any) -> str:
     return rep_hash(FlagsSettings.from_config(config))
 
 
+def decision_inputs(store: Any, config: Any, ds: Any, concepts: Any) -> Any:
+    """The S8 reader of this profile over `store`: the one composition `decide`, the review chains and the apply command's
+    check (d) share, so the three cannot hash different inputs (T-E2EAPPLY)."""
+    from curation.decision import StorageDecisionInputs
+
+    return StorageDecisionInputs(
+        store,
+        [s.id for s in ds.sources],
+        concepts,
+        chunk_set=ds.chunk_set,
+        rep_stage_hash=_rep_stage_hash(config),
+    )
+
+
+def adopted_states(store: Any, config: Any, concepts: Any) -> Any:
+    """T-ADOPTSTALE: the states of the stages the profile lists in `runtime.adopt_stale_config`, as S9 binds them into its
+    input digest; None when it lists none (the digest is then the one of a run without the key)."""
+    if not concepts.adopt_stale_config:
+        return None
+    from curation.decode import DecodeSettings
+    from curation.export.adopted import collect
+
+    return collect(store, concepts.adopt_stale_config, DecodeSettings.from_config(config), concepts)
+
+
+def decision_parts(config: Any) -> tuple[Any, Any]:
+    """`(DecisionSettings, ConceptsSettings)` of the profile; a refusal is the settings' own error."""
+    return _decision_parts(config)
+
+
 def _decide(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], list[Step]]:
     from curation.export import ExportSettings
 
     ds, concepts = _decision_parts(config)
     export = ExportSettings.from_config(config)
-    rep_stage_hash = _rep_stage_hash(config)
 
     def steps(store: Any) -> list[Step]:
-        from curation.decision import StorageDecisionInputs
         from curation.decision.tables import STAGE as DECISIONS
 
-        inputs = StorageDecisionInputs(
-            store, [s.id for s in ds.sources], concepts, chunk_set=ds.chunk_set, rep_stage_hash=rep_stage_hash
-        )
+        inputs = decision_inputs(store, config, ds, concepts)
 
         def export_step() -> list[Any]:
             extra: dict[str, Any] = {}
-            if concepts.adopt_stale_config:  # T-ADOPTSTALE: the report says which stages kept stale shards
-                from curation.decode import DecodeSettings
-                from curation.export.adopted import collect
-
-                extra["adopted"] = collect(
-                    store, concepts.adopt_stale_config, DecodeSettings.from_config(config), concepts
-                )
+            adopted = adopted_states(
+                store, config, concepts
+            )  # the report says which stages kept stale shards
+            if adopted is not None:
+                extra["adopted"] = adopted
             return [oc.from_export(r.export(store, export, ds, inputs, run_id=run_id, **extra))]
 
         return [
@@ -493,18 +517,11 @@ def _review(which: str) -> Callable[[Any, Path, str, Runners], Callable[[Any], l
 
         ds, concepts = _decision_parts(config)
         rs = ReviewSettings.from_config(config)
-        rep_stage_hash = _rep_stage_hash(config)
 
         def steps(store: Any) -> list[Step]:
-            from curation.decision import DecisionNotRun, StorageDecisionInputs
+            from curation.decision import DecisionNotRun
 
-            inputs = StorageDecisionInputs(
-                store,
-                [s.id for s in ds.sources],
-                concepts,
-                chunk_set=ds.chunk_set,
-                rep_stage_hash=rep_stage_hash,
-            )
+            inputs = decision_inputs(store, config, ds, concepts)
 
             def run() -> list[Outcome]:
                 try:
