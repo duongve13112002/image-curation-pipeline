@@ -97,6 +97,27 @@ Wall time and resources: held-out score 988 s (S2 916 s), route 3,272 s (S7 3,25
 6. Not verified: the router calibrator hash in the fit message (bfeab3db...49a1) differs from the copied file bytes (9f5b578e...8857), probably a canonical-form hash.
 7. Not covered: TOO_SMALL, soft filters, router absent cut (unconfirmed 761/779), candidate cuts (not_run, 10 present test pairs), agent review of the 500 exported items (not run).
 
+### Follow-up (decisions 365, 367, 374; 2026-11-20; nothing hidden)
+
+Same held-out side, router frozen, second VLM fit from stored and new calibration answers (`runs/e2elarge/run-record.md` rows "Re-key" to "Watermark", "T-E2EREV", "T-031").
+
+| Measure | Before | After the follow-up | Reading |
+|---|---|---|---|
+| VLM calibration kinds | own only | own, keyword, candidate (fit `e2e-cal-vlm2b`, extras build `data/e2elarge-x2`) | defect 3 closed by data: each kind has 30 pairs per class |
+| uncertain_share_of_kept | 0.484 | **0.213** (2,091/9,806), 0 new held-out calls | the stored Haiku answers now decide |
+| kept_correct_recall / wrong rejects | 7,791/7,791, 0 | 7,791/7,791, **0** | R-001 met |
+| own calls adjudicated | 0 | 2,242/2,242, accuracy at the cut 0.971 (`score-run2`) | |
+| tag_exact_match | 3,382/3,382 | 3,358/3,382 | 24 drops, all in one gold multi-keyword folder (`Ao_nhat_binh_...`): one of two headwear keywords removed; probably right, NOT verified |
+| off-topic (437) | 0 removed, kept unflagged | 0 removed, **422 flagged uncertain** | still not cleaned automatically: R-001 keeps doubt; only review can remove |
+| TOO_SMALL at 32 px (copy, test only) | not tested | 39/40 tiny files removed, 0 wrong | production `integrity.min_side_px` 32 by decision 374 |
+| apply dry run checks a-d | d `not_run` | a-d passed (plan `eccb5d43`) | defect 5 fixed (T-E2EAPPLY) |
+
+Agent review of the 500 exported items (T-E2EREV, Gemini `gemini-3.8-flash-high` through agy, 63 calls against the user's Gemini quota, 0 failures): agreement with the key 368/473 (0.778, Wilson 95% 0.738-0.813; keeps 278/374, a lower bound because of keyword spelling variants; rejects 90/99). After import and S8 (`e2e-held2-decide2`): keep 9,707, reject 99 (`REVIEW_REJECT`), uncertain 1,600. **10 of the 99 rejects are `keep` by the key**: one agent reject on a monitoring item removes the image, which conflicts with R-001 (two independent signals); asked the user.
+
+Not run, with reason: crop-copy band fit and held-out pair recall (the key has no `near_duplicates` scenario and the corpus near-dup groups hold no crop; pair recall 164/505 is caused by resize-plus-re-encode pairs the near-dup cuts miss, not by crops: a corpus or key change is needed); watermark, blur and compression soft fits (each needs `fit.label_sources.assumed_prevalence`, `fit/soft_sources.py:343-350`; decision 374 for blur and compression); T-024 removal-reason audit sample (no sampler of removed rows exists). Safety: no known-content hash list exists, so no hash screening; NSFW is flagged by the model only (R-009).
+
+Defects found and fixed in the follow-up: extras gold fingerprint (T-E2EXFP), released-key sentinel (T-E2ESRC), apply check (d) (T-E2EAPPLY), review runner mode, CLI envelope check and budget-0 executables (T-REVRUN). Paid calls: **18,979 of 50,000** (the follow-up added 4,861 calibration calls; 0 held-out). Active learning (T-031): go criterion not met (`docs/implementation-notes.md`).
+
 ### Labels
 
 - **Current status:** phase 2 done; numbers above are final for this configuration.
