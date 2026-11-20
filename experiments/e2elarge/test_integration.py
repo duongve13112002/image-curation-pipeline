@@ -438,10 +438,10 @@ def test_s7_score_bands_status_auc_cut_and_spend() -> None:
         _label(f"n{i}", off_topic=True, folder_correct=False, known_present_tags=["y"]) for i in range(6)
     ]
     calls = [
-        {"source_id": "web-folders", "relative_path": f"p{i}", "cluster_id": f"c{i}", "request_kind": "own", "status": "ok", "raw_p_present": 0.9 - i * 0.01}
+        {"source_id": "web-folders", "relative_path": f"p{i}", "cluster_id": f"c{i}", "request_kind": "own", "status": "ok", "raw_p_present": 0.9 - i * 0.01, "p_present": 0.9 - i * 0.01}
         for i in range(6)
     ] + [
-        {"source_id": "web-folders", "relative_path": f"n{i}", "cluster_id": f"d{i}", "request_kind": "own", "status": "ok", "raw_p_present": 0.2 + i * 0.01}
+        {"source_id": "web-folders", "relative_path": f"n{i}", "cluster_id": f"d{i}", "request_kind": "own", "status": "ok", "raw_p_present": 0.2 + i * 0.01, "p_present": 0.2 + i * 0.01}
         for i in range(6)
     ] + [{"source_id": "web-folders", "relative_path": "p0", "cluster_id": "c0", "request_kind": "candidate", "status": "failed", "raw_p_present": None},
          {"source_id": "elsewhere", "relative_path": "x", "cluster_id": "z", "request_kind": "own", "status": "ok", "raw_p_present": 0.5}]  # fmt: skip
@@ -475,6 +475,62 @@ def test_s7_score_bands_status_auc_cut_and_spend() -> None:
     assert "no cut given" in none["own_accuracy_at_cut"] and none["spend"]["budget_used_share"] is None
     few = s7_score(labels, calls, routing, answers, {}, 0.95, 50, None)
     assert "not computed" in few["own_raw_p_present_auc"]
+
+
+def test_s7_score_uses_unadjudicated_rows_that_carry_a_raw_answer() -> None:
+    """Defect 4 (T-E2EX): a run whose calibration lacked a kind has every row `unadjudicated` with the raw answer kept; the
+    scorer used to keep `status == ok` only and saw 0 rows. Raw AUC counts every answered row; a cut counts calibrated rows."""
+    labels = [_label(f"p{i}") for i in range(6)] + [
+        _label(f"n{i}", off_topic=True, folder_correct=False, known_present_tags=["y"]) for i in range(6)
+    ]
+    una = {
+        "status": "unadjudicated",
+        "reason": "CALIBRATION_MISSING",
+        "p_present": None,
+        "request_kind": "own",
+    }
+    calls = [
+        {
+            **una,
+            "source_id": "web-folders",
+            "relative_path": f"p{i}",
+            "cluster_id": "c",
+            "raw_p_present": 0.9 - i * 0.01,
+        }
+        for i in range(6)
+    ]
+    calls += [
+        {
+            **una,
+            "source_id": "web-folders",
+            "relative_path": f"n{i}",
+            "cluster_id": "c",
+            "raw_p_present": 0.2 + i * 0.01,
+        }
+        for i in range(6)
+    ]
+    calls += [{**una, "source_id": "web-folders", "relative_path": "p0", "cluster_id": "c", "raw_p_present": None, "reason": "BUDGET_EXHAUSTED"}]  # fmt: skip
+    out = s7_score(labels, calls, [], [], {}, 0.95, 5, 0.5)
+    assert out["own_requests_scored"] == {"in_own_folder": 6, "off_topic": 6}
+    assert out["own_raw_p_present_auc"][0] == 1.0
+    assert out["own_rows_answered"] == 12 and out["own_rows_calibrated"] == 0
+    assert (
+        out["own_accuracy_at_cut"]["n"] == 0 and out["own_accuracy_at_cut"]["wilson"] is None
+    )  # no calibrated row: no cut applied
+    assert out["unadjudicated_rows_per_kind_status_reason"] == {
+        "own/unadjudicated/BUDGET_EXHAUSTED": 1,
+        "own/unadjudicated/CALIBRATION_MISSING": 12,
+    }
+    assert out["rows_without_answer_per_kind"] == {"own": 1}
+    calls[0] = {
+        **calls[0],
+        "status": "ok",
+        "reason": None,
+        "p_present": 0.97,
+    }  # one calibrated row is measured at the cut
+    mixed = s7_score(labels, calls, [], [], {}, 0.95, 5, 0.5)
+    assert mixed["own_rows_calibrated"] == 1 and mixed["own_accuracy_at_cut"]["n"] == 1
+    assert mixed["own_accuracy_at_cut"]["answered_rows_not_calibrated_left_out"] == 11
 
 
 def test_too_small_is_reported_untested_when_the_cut_is_below_every_tiny_image() -> None:

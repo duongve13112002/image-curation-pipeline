@@ -33,6 +33,43 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--tolerance", type=float, required=True, help="allowed share away from the target, e.g. 0.1"
     )
+    xp = sub.add_parser(
+        "plan-extras",
+        help="dry build of the calibration-only extras: expected pair counts per kind, class and split from the key "
+        "alone (no model, no call, no image read)",
+    )
+    xp.add_argument("--spec", type=Path, required=True, help="the extras spec (corpus.extras.e2elarge.yaml)")
+    xp.add_argument(
+        "--balance",
+        type=Path,
+        default=None,
+        help="vlm_kind_balance.parquet of an earlier VLM fit: adds the shortfall to the floor per cell (needs --profile)",
+    )
+    xp.add_argument(
+        "--profile",
+        type=Path,
+        default=None,
+        help="the run profile whose ground_truth.min_items_per_class is the floor",
+    )
+    xp.add_argument("--project-root", type=Path, default=None)
+    xb = sub.add_parser(
+        "build-extras", help="build the calibration-only extras (copies, label table, calibration key)"
+    )
+    xb.add_argument("--spec", type=Path, required=True)
+    xb.add_argument(
+        "--out", type=Path, required=True, help="output root; must equal the extras spec's output_root"
+    )
+    sl = sub.add_parser(
+        "soft-labels",
+        help="write the calibration side's soft-edit labels (`defect_positives` key scenario) beside the corpus key",
+    )
+    sl.add_argument("--spec", type=Path, required=True, help="the main corpus spec (built already)")
+    sl.add_argument(
+        "--soft-spec",
+        type=Path,
+        required=True,
+        help="soft_labels.e2elarge.yaml: edit operation -> filter field",
+    )
     k = sub.add_parser("install-key", help="install one side's key tables into the data root of a profile")
     k.add_argument("--built", type=Path, required=True, help="the build's output root")
     k.add_argument("--side", choices=SIDES, required=True)
@@ -117,6 +154,39 @@ def main(argv: list[str] | None = None) -> int:
             for p in problems:
                 print(f"PROBLEM: {p}", file=sys.stderr)
             return 3 if problems else 0
+        elif args.cmd == "soft-labels":
+            from .soft_labels import load_soft_spec, write_soft_labels
+
+            report = write_soft_labels(load_spec(args.spec), load_soft_spec(args.soft_spec))
+            print(json.dumps(report, indent=1, sort_keys=True, ensure_ascii=False))
+        elif args.cmd == "plan-extras":
+            from .coverage import min_items_per_class
+            from .extras import load_extras_spec, plan_extras_report, read_balance
+
+            xs = load_extras_spec(args.spec)
+            existing = floor = None
+            if args.balance is not None:
+                if args.profile is None or args.project_root is None:
+                    raise SpecError("--balance needs --profile (the floor) and --project-root")
+                existing = read_balance(args.balance, args.project_root)
+                floor = min_items_per_class(args.profile, args.project_root)
+            print(
+                json.dumps(plan_extras_report(xs, existing=existing, floor=floor), indent=1, sort_keys=True)
+            )
+        elif args.cmd == "build-extras":
+            from curation.fspath import resolve
+
+            from .extras import build_extras, load_extras_spec
+
+            xs = load_extras_spec(args.spec)
+            if resolve(args.out) != xs.output_root:
+                raise SpecError(
+                    f"--out {str(args.out)!r} is not the extras spec's output_root {str(xs.output_root)!r}"
+                )
+            report = build_extras(xs)
+            print(
+                f"built {report['label_rows']} rows; content checked against {report['content_checked_against']}"
+            )
         elif args.cmd == "install-key":
             from .install import install_key_tables, profile_storage
 

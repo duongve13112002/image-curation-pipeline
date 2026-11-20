@@ -341,3 +341,95 @@ def test_run_fit_refusals() -> None:
     args: dict[str, Any] = {"project_root": Path("."), "run_id": "r", "overlay": Path("o.yaml")}
     with pytest.raises(FitError, match="needs --router or --vlm-calls"):
         run_fit(NO_STORE, None, base_settings(), ["s"], calibration_only=True, **args)
+
+
+# ---- T-E2EX: --soft-labels extends the restriction with the constructed-label soft fits ---------------------------------
+def _soft_world(monkeypatch: pytest.MonkeyPatch, kinds: dict[str, str]) -> dict[str, Any]:
+    """Labelled doubles for every loader up to `run_experiments`; records what the soft path read."""
+    from types import SimpleNamespace
+
+    got: dict[str, Any] = {"read": []}
+
+    def stop(store: Any, settings: Any, inputs: Any, soft: Any, **kw: Any) -> Any:
+        got.update(info=inputs.info, defect=inputs.defect, kwargs=kw, soft=soft)
+        raise Stop
+
+    monkeypatch.setattr(
+        fit_run,
+        "load_inputs",
+        lambda *a, **k: SimpleNamespace(info={"scenarios": kinds}, cal=None, defect=None),
+    )
+    monkeypatch.setattr(fit_run, "overlay_view", lambda overlay, root: {})
+    monkeypatch.setattr(
+        fit_run, "load_defect_rows", lambda store, sid: got["read"].append(sid) or [{"row": sid}]
+    )
+    monkeypatch.setattr(
+        fit_run, "load_defect_inputs", lambda *a, **k: ({"synthetic": "D"}, {"synthetic": {}})
+    )
+    monkeypatch.setattr(fit_run, "SoftSettings", SimpleNamespace(from_config=lambda c: "SS"))
+    monkeypatch.setattr(fit_run, "run_experiments", stop)
+    return got
+
+
+def _soft_settings(sources: Any = ("synthetic",)) -> Any:
+    from types import SimpleNamespace
+
+    label_sources = None if sources is None else SimpleNamespace(sources=tuple(sources))
+    return SimpleNamespace(confirm_scope="test_split", label_sources=label_sources)
+
+
+def test_soft_labels_run_reads_only_the_constructed_labels_and_says_so(
+    monkeypatch: pytest.MonkeyPatch, project: Path
+) -> None:
+    got = _soft_world(monkeypatch, {"s": "wrong_folder", "d": "defect_positives"})
+    with pytest.raises(Stop):
+        run_fit(
+            NO_STORE, None, _soft_settings(), ["s", "d"],
+            project_root=project, run_id="r", overlay=project / "o.yaml", calibration_only=True, soft_labels=True,
+        )  # fmt: skip
+    assert got["read"] == ["d"]  # only the defect_positives scenario was read
+    assert got["defect"] == {"synthetic": "D"} and got["soft"] == "SS"
+    assert got["kwargs"]["calibration_only"] is True and got["kwargs"]["label_settings"].sources == (
+        "synthetic",
+    )
+    assert got["info"]["calibration_only"] == {
+        "fits": ["soft (constructed labels)"],
+        "not_run": ["technical", "health", "dedup"],  # `soft` is no longer in the list: it ran
+    }
+
+
+def test_soft_labels_refusals(monkeypatch: pytest.MonkeyPatch, project: Path) -> None:
+    args: dict[str, Any] = {"project_root": project, "run_id": "r", "overlay": project / "o.yaml"}
+    _soft_world(monkeypatch, {"s": "wrong_folder"})
+    with pytest.raises(FitError, match="extends --calibration-only"):
+        run_fit(NO_STORE, None, _soft_settings(), ["s"], soft_labels=True, **args)
+    with pytest.raises(FitError, match="needs the profile block fit.label_sources"):
+        run_fit(NO_STORE, None, _soft_settings(None), ["s"], calibration_only=True, soft_labels=True, **args)
+    with pytest.raises(
+        FitError, match="no `defect_positives` scenario"
+    ):  # nothing to fit on: never a silent empty run
+        run_fit(NO_STORE, None, _soft_settings(), ["s"], calibration_only=True, soft_labels=True, **args)
+    with pytest.raises(
+        FitError, match="no silver or label-source fit"
+    ):  # the restriction's own refusals are kept
+        run_fit(
+            NO_STORE,
+            None,
+            _soft_settings(),
+            ["s"],
+            calibration_only=True,
+            soft_labels=True,
+            silver_run="x",
+            **args,
+        )
+    with pytest.raises(FitError, match="no silver or label-source fit"):
+        run_fit(
+            NO_STORE,
+            None,
+            _soft_settings(),
+            ["s"],
+            calibration_only=True,
+            soft_labels=True,
+            benchmark_sources=("b",),
+            **args,
+        )
