@@ -198,7 +198,7 @@ Kind: run. R-001, R-002, R-004, R-008, R-031; decisions 373, 377, 352, 306 (S44)
 
 Each variant profile has `call_budget` 441 (= 170 + 80 + 150 + 1 + 0 swap + 40 reserve; the validator, `experiments/aesthetic/profile.py:246-255`, requires the whole plan inside it); the shared ledger at 1,000 is the overall cap. Before each stage the driver reads the ledger's net attempts; if attempts so far plus the stage's item count plus 40 would pass 1,000, it stops and asks. Local VLM: 5 images.
 
-### Commands (cwd = worktree; `P` = `D:/Project_github/image-curation-pipeline/.venv/Scripts/python.exe`; `R` = `D:/Project_github/image-curation-pipeline`; `PYTHONPATH` = worktree and worktree `src`; `PYTHONNOUSERSITE=1`, `PYTHONDONTWRITEBYTECODE=1`; `TEMP`/`TMP` = worktree `.tmp/aes`)
+### Commands (cwd = worktree; `P` = `<project root>/.venv/Scripts/python.exe`; `R` = `<project root>`; `PYTHONPATH` = worktree and worktree `src`; `PYTHONNOUSERSITE=1`, `PYTHONDONTWRITEBYTECODE=1`; `TEMP`/`TMP` = worktree `.tmp/aes`)
 
 ```
 $P -B -I $R/runs/t-aesthetic/aesscore/make_profiles.py            # cwd $R; writes v1-v3 profiles, copies the 2.3 MB dataset table (digest checked)
