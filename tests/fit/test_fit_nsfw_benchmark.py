@@ -1,7 +1,8 @@
 """T-NSFWFIT: the NSFW fits on a benchmark label set (`fit.label_sources.decisive.nsfw`, decision 228).
 
-Labelled doubles only: no stage table is read and no model runs. Hand-computed: with `P` positives and `N` negatives
-the positives carry `pi / P` each and the negatives `(1 - pi) / N`.
+Labelled doubles only: no stage table is read and no model runs. The cut itself (T-NSFWSIG, decision 409: the soft
+suggestive cut reads `nsfw_level` only) is tested in `test_fit_nsfw_safe_probability.py`; this file holds the label-source
+settings, the level-map evidence, the disabled and missing-label results and the run.
 """
 
 from __future__ import annotations
@@ -15,12 +16,13 @@ from soft_helpers import data, soft_settings
 from test_fit_label_sources import defect_inputs, label_values
 from test_fit_soft_run import fit_settings
 
+from curation.fit import run as fit_run
 from curation.fit.errors import FitConfigError
 from curation.fit.label_sources import LabelSources
-from curation.fit.result import FITTED, NOT_RUN, UNCONFIRMED
+from curation.fit.result import FITTED, NOT_RUN, FitResult
 from curation.fit.run import run_experiments
 from curation.fit.soft import SoftData, SoftImage
-from curation.fit.soft_nsfw_sources import CUT_KEY, fit_nsfw_benchmark
+from curation.fit.soft_nsfw_sources import fit_nsfw_benchmark
 from fit_helpers import fit_open_store
 
 POS, NONE = "nsfw_suggestive", "none"
@@ -49,21 +51,15 @@ def ss(**over: Any) -> Any:
     )
 
 
-def images(split: str, pos_scores: list[float], neg_scores: list[float]) -> list[SoftImage]:
-    out = []
-    for n, s in enumerate(pos_scores):
-        out.append(SoftImage(split, f"{split}-p{n}", {"nudenet_suggestive": s}, "high", {"nsfw": POS}))
-    for n, s in enumerate(neg_scores):
-        out.append(SoftImage(split, f"{split}-n{n}", {"nudenet_suggestive": s}, "neutral", {"nsfw": NONE}))
+def images(split: str, n_pos: int, n_neg: int) -> list[SoftImage]:
+    """Labelled images with no score row: the level map reads only the model label, the cut reads probabilities."""
+    out = [SoftImage(split, f"{split}-p{n}", {}, "high", {"nsfw": POS}) for n in range(n_pos)]
+    out += [SoftImage(split, f"{split}-n{n}", {}, "neutral", {"nsfw": NONE}) for n in range(n_neg)]
     return out
 
 
-def world(*, test_neg: list[float] | None = None, dev_neg: list[float] | None = None) -> SoftData:
-    pos = [0.9, 0.8, 0.7, 0.6, 0.55, 0.5]
-    low = [0.1 + 0.01 * k for k in range(12)]
-    return data(
-        [*images("dev", pos, dev_neg or low), *images("test", pos, test_neg or low)], nsfw_labels=MODEL_LABELS
-    )
+def world() -> SoftData:
+    return data([*images("dev", 6, 12), *images("test", 6, 12)], nsfw_labels=MODEL_LABELS)
 
 
 def by_name(results: list[Any]) -> dict[str, Any]:
@@ -115,99 +111,13 @@ def test_a_bad_nsfw_entry_is_refused(override: dict[str, Any], fragment: str) ->
         LabelSources.from_values(nsfw_values(**override))
 
 
-# ---- the cut ----------------------------------------------------------------------------------------------------------
-def test_the_suggestive_cut_is_the_loosest_one_that_reaches_the_reweighted_precision_and_test_confirms() -> (
-    None
-):
-    got = by_name(fit_nsfw_benchmark(ss(), labels(), world(), {}))
-    cut = got["soft.nsfw_nudenet"]
-    assert cut.status == FITTED and cut.values == {CUT_KEY: pytest.approx(0.5)}
-    assert cut.counts["dev"]["raw_precision"] == 1.0 and cut.counts["dev"][
-        "weighted_precision"
-    ] == pytest.approx(1.0)
-    assert cut.counts["class_sizes"] == {"dev": [6, 12], "test": [6, 12]}
-    assert cut.counts["assumed_prevalence"] == 0.1 and cut.counts["positive_class"] == POS
-    assert any("not fitted, a binary benchmark label" in n for n in cut.notes), (
-        "the explicit side is reported"
-    )
-    assert [m.split for m in cut.metrics] == ["dev", "test"]
-    assert "explicit" not in " ".join(cut.values), "only the suggestive key is ever written"
-
-
-def test_a_lower_precision_target_never_moves_the_cut_above_a_better_one() -> None:
-    mixed = world(
-        dev_neg=[0.52, *[0.1 + 0.01 * k for k in range(11)]]
-    )  # one negative inside the positives' range
-    strict = by_name(fit_nsfw_benchmark(ss(), labels(), mixed, {}))["soft.nsfw_nudenet"]
-    loose = by_name(
-        fit_nsfw_benchmark(ss(**{"fit.precision_min.nsfw_suggestive": 0.5}), labels(), mixed, {})
-    )["soft.nsfw_nudenet"]
-    assert strict.status == FITTED and loose.status == FITTED
-    assert strict.values[CUT_KEY] > loose.values[CUT_KEY], "a stricter target needs a higher cut"
-
-
-def test_a_test_split_that_does_not_confirm_gives_no_value() -> None:
-    got = by_name(fit_nsfw_benchmark(ss(), labels(), world(test_neg=[0.6] * 12), {}))["soft.nsfw_nudenet"]
-    assert got.status == UNCONFIRMED and not got.values and "does not confirm" in got.reason
-
-
-def test_the_prevalence_decides_the_cut_and_a_sentinel_writes_nothing() -> None:
-    sentinel = by_name(
-        fit_nsfw_benchmark(ss(), labels(assumed_prevalence={"nsfw": "fit_from_pilot"}), world(), {})
-    )
-    assert (
-        sentinel["soft.nsfw_nudenet"].status == NOT_RUN and "sentinel" in sentinel["soft.nsfw_nudenet"].reason
-    )
-    assert not sentinel["soft.nsfw_nudenet"].values and not sentinel["soft.nsfw_level_map"].values
-    low = by_name(fit_nsfw_benchmark(ss(), labels(assumed_prevalence={"nsfw": 0.01}), world(), {}))
-    assert low["soft.nsfw_nudenet"].counts["assumed_prevalence"] == 0.01
-    one_in_twelve = world(dev_neg=[0.52, *[0.1 + 0.01 * k for k in range(11)]])
-    at_01 = by_name(fit_nsfw_benchmark(ss(), labels(assumed_prevalence={"nsfw": 0.1}), one_in_twelve, {}))
-    at_90 = by_name(fit_nsfw_benchmark(ss(), labels(assumed_prevalence={"nsfw": 0.9}), one_in_twelve, {}))
-    assert at_01["soft.nsfw_nudenet"].values[CUT_KEY] > at_90["soft.nsfw_nudenet"].values[CUT_KEY], (
-        "a rarer crawl positive needs a higher cut for the same precision"
-    )
-
-
-def test_a_reject_action_is_refused_when_none_images_would_be_lost() -> None:
-    """R-001: with prevalence 0.9 a cut that flags 2 of 12 `none` images still reaches the precision, but the guard refuses."""
-    dev_neg = [0.52, 0.51, *[0.1 + 0.01 * k for k in range(10)]]
-    strict = ss(**{"filters.nsfw.actions": {"nsfw_suggestive": "reject", "nsfw_explicit": "reject"}})
-    got = by_name(
-        fit_nsfw_benchmark(strict, labels(assumed_prevalence={"nsfw": 0.9}), world(dev_neg=dev_neg), {})
-    )
-    assert got["soft.nsfw_nudenet"].status == NOT_RUN and "(R-001)" in got["soft.nsfw_nudenet"].reason
-    flag_only = by_name(
-        fit_nsfw_benchmark(ss(), labels(assumed_prevalence={"nsfw": 0.9}), world(dev_neg=dev_neg), {})
-    )
-    assert flag_only["soft.nsfw_nudenet"].status == FITTED
-
-
-def test_small_classes_a_disabled_filter_and_missing_labels_are_not_run_with_their_reason() -> None:
-    few = data(
-        [*images("dev", [0.9, 0.8], [0.1] * 12), *images("test", [0.9] * 6, [0.1] * 12)],
-        nsfw_labels=MODEL_LABELS,
-    )
-    small = by_name(fit_nsfw_benchmark(ss(), labels(), few, {}))["soft.nsfw_nudenet"]
-    assert (
-        small.status == NOT_RUN
-        and "min_items_per_class" in small.reason
-        and small.counts["class_sizes"]["dev"] == [2, 12]
-    )
+# ---- the two benchmark experiments ----------------------------------------------------------------------------------------
+def test_a_disabled_filter_and_missing_labels_are_not_run_with_their_reason() -> None:
     off = fit_nsfw_benchmark(ss(**{"filters.nsfw.enabled": False}), labels(), world(), {})
     assert {r.status for r in off} == {NOT_RUN} and all("enabled is false" in r.reason for r in off)
     for absent in (None, data([SoftImage("dev", "x", {}, None, {"blur": "none"})], nsfw_labels=None)):
         none = fit_nsfw_benchmark(ss(), labels(), absent, {})
         assert {r.status for r in none} == {NOT_RUN} and all("no NSFW labels" in r.reason for r in none)
-
-
-def test_an_image_without_the_nudenet_score_is_not_a_negative() -> None:
-    extra = [SoftImage("dev", f"dev-q{n}", {}, "neutral", {"nsfw": NONE}) for n in range(5)]
-    base = world()
-    got = by_name(
-        fit_nsfw_benchmark(ss(), labels(), data([*base.images, *extra], nsfw_labels=MODEL_LABELS), {})
-    )
-    assert got["soft.nsfw_nudenet"].counts["class_sizes"]["dev"] == [6, 12]
 
 
 # ---- the level map is evidence only -------------------------------------------------------------------------------------
@@ -238,10 +148,9 @@ def test_the_run_reads_the_benchmark_for_nsfw_when_it_is_decisive_and_resumes(pr
             store, fit_settings(), defect_inputs(sources), ss(), label_settings=labels()
         )
         got = {r.name: r for r in first if r.name.startswith("soft.nsfw")}
-        assert (
-            set(got) == {"soft.nsfw_level_map", "soft.nsfw_nudenet"}
-            and got["soft.nsfw_nudenet"].status == FITTED
-        )
+        # T-NSFWSIG: a profile without the pair still lists the cut, as a not_run that names the missing keys
+        assert set(got) == {"soft.nsfw_level_map", "soft.nsfw_safe_probability"}
+        assert got["soft.nsfw_safe_probability"].status == NOT_RUN
         assert resumed == []
         _, again = run_experiments(
             store, fit_settings(), defect_inputs(sources), ss(), label_settings=labels()
@@ -263,6 +172,37 @@ def test_the_run_reads_the_benchmark_for_nsfw_when_it_is_decisive_and_resumes(pr
             label_settings=labels(),
         )
         assert "soft.nsfw" not in other, "the precision target is in the stage hash"
+    finally:
+        store.close("run-1")
+
+
+def test_a_shard_committed_under_the_old_nsfw_revision_is_recomputed_not_resumed(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T-NSFWSIG fix round 1 (R-031): the benchmark experiment set changed, so the `soft.nsfw` revision moved on and a
+    shard written under revision 2 (which held `soft.nsfw_nudenet`) never resumes."""
+    assert fit_run.RULE_REVISIONS["soft.nsfw"] >= 3
+    stale = FitResult("soft.nsfw_nudenet", FITTED, "committed by the old rule")
+    store = fit_open_store(project)
+    try:
+        sources = {"benchmark": world()}
+        with monkeypatch.context() as old:
+            old.setitem(fit_run.RULE_REVISIONS, "soft.nsfw", 2)
+            old.setattr(fit_run, "fit_nsfw_benchmark", lambda *args: [stale])
+            written, _ = run_experiments(
+                store, fit_settings(), defect_inputs(sources), ss(), label_settings=labels()
+            )
+        assert "soft.nsfw_nudenet" in {r.name for r in written}
+        results, resumed = run_experiments(
+            store, fit_settings(), defect_inputs(sources), ss(), label_settings=labels()
+        )
+        assert "soft.nsfw" not in resumed
+        names = {r.name for r in results if r.name.startswith("soft.nsfw")}
+        assert names == {"soft.nsfw_level_map", "soft.nsfw_safe_probability"}
+        _, again = run_experiments(
+            store, fit_settings(), defect_inputs(sources), ss(), label_settings=labels()
+        )
+        assert "soft.nsfw" in again
     finally:
         store.close("run-1")
 
