@@ -123,6 +123,17 @@ def ids_digest(content_ids: Sequence[str]) -> str:
     return "sha256:" + h.hexdigest()
 
 
+def pair_workers(s: DedupSettings, blocks: int) -> int:
+    """Threads that run the pair blocks. `compute: cpu`: `runtime.cpu_workers`, at most one per block. `compute: gpu`: exactly
+    one. The blocks share ONE searcher (one faiss GPU index and its `StandardGpuResources`, or one torch device), and
+    "Faiss GPU indices are not thread-safe, even for read only functions": a `StandardGpuResources` has one user at a
+    time and needs one object per calling CPU thread (faiss wiki, "Threads and asynchronous calls", docs/note/N156 row 11).
+    So the single worker is a library invariant (`safety-bound`), not a deployment choice, and `cpu_workers` (a CPU count)
+    never raises it. The GPU is still fed whole blocks by one thread; more throughput comes from the index itself, not
+    from threads sharing it (a speed-up is not claimed without a measurement, R-008)."""
+    return 1 if s.compute == "gpu" else max(1, min(s.workers, blocks))
+
+
 def key_of(state: ShardState, name: str) -> str:
     return next(f.key for f in state.files if f.key.rpartition("/")[2] == name)
 
@@ -384,8 +395,7 @@ class _Run:
                     if attempt == s.retry_limit:
                         raise DedupError(f"pairs block {b} failed after {attempt + 1} tries: {exc}") from exc
 
-        workers = 1 if s.compute == "gpu" else max(1, min(s.workers, len(todo)))
-        pool = ThreadPoolExecutor(max_workers=workers)
+        pool = ThreadPoolExecutor(max_workers=pair_workers(s, len(todo)))
         try:
             for future in [pool.submit(one, b) for b in todo]:
                 future.result()

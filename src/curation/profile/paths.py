@@ -121,6 +121,30 @@ def source_root_conflicts(root: Path, sources: Sequence[tuple[object, object]]) 
     return out
 
 
+def source_data_root_conflicts(
+    root: Path, sources: Sequence[tuple[object, object]], data_root: object
+) -> list[tuple[int, str]]:
+    """Every input source whose `root` overlaps `storage.data_root` (T-P3SRC P3-01): equal, one inside the other, or a source
+    root that contains the working data. The listing walks a source root, so pipeline output (thumbnails, tables,
+    manifests) under it could be listed as input images; input roots are read only and the data root is written. Same
+    comparison as `source_root_conflicts` (`locations_overlap`: links resolved, URIs by scheme and whole path segments,
+    a path and a URI never overlap, decisions 56 and 366). `sources` are (id, root) in profile order; an entry whose id or
+    root is not a non-empty text, or a `data_root` that is not (a sentinel, a failed value), is skipped. Returns (index of
+    the source, message naming the source id, both locations as configured)."""
+    if not isinstance(data_root, str) or not data_root:
+        return []
+    return [
+        (
+            n,
+            f"input.sources[{sid}].root ({r}) overlaps storage.data_root ({data_root}): the data root holds the "
+            "pipeline's own output and is written, a source root is read-only input, so output could be listed "
+            "as input images; give them separate folders",
+        )
+        for n, (sid, r) in enumerate(sources)
+        if isinstance(sid, str) and sid and isinstance(r, str) and r and locations_overlap(root, r, data_root)
+    ]
+
+
 def info_root_conflicts(
     root: Path,
     sources: Sequence[tuple[str, object, object]],

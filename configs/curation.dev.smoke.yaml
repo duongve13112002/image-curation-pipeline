@@ -11,9 +11,10 @@ status: ready                      # a run mode needs `ready`; it does not mean 
 purpose: smoke
 
 input:
-  # placeholder: set `root` to the crawl folder of a scenario built by `python -m curation.ground_truth`, never to `dataset/`
+  # placeholder: set `root` to the crawl folder of a scenario built by `python -m curation.ground_truth`, never to `dataset/`;
+  # a source root may not overlap `storage.data_root` (here `data`), so a scenario kept under `data/` needs another data root
   sources:
-    - {id: crawl, root: data/curate-input, mode: folder, concept_csv: auto, info_root: null}
+    - {id: crawl, root: inputs/curate-input, mode: folder, concept_csv: auto, info_root: null}
 
 storage:
   posix:
