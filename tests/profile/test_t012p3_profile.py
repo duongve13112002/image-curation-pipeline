@@ -5,6 +5,7 @@ may not overlap, a `fit_from_gt` band is refused by `decide` only, and `decide` 
 
 from __future__ import annotations
 
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
@@ -135,3 +136,14 @@ def test_the_jpeg_quality_is_read_only_while_the_format_is_jpeg(root: Path, read
     first = load_data(root, ready).stage_hash_input("RX")
     set_path(ready, "review.contact_sheet.jpeg_quality", 70)
     assert load_data(root, ready).stage_hash_input("RX") != first
+
+
+def test_review_export_digest_binds_the_user_verdict_folder(root: Path, ready: dict[str, Any]) -> None:
+    before = load_data(root, ready).stage_hash_inputs()
+    # T-USERSRC F1: RX counts answers under review.user_path.folder.
+    assert (
+        sha256(before["RX"]).hexdigest() == "75f1689780d5305b73443f3c2f67ee91ebf5b596373d2cdf5a2ad152a187e112"
+    )
+    set_path(ready, "review.user_path.folder", "owner")
+    after = load_data(root, ready).stage_hash_inputs()
+    assert {stage for stage in before if before[stage] != after[stage]} == {"RI", "RX"}

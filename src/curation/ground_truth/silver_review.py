@@ -16,7 +16,6 @@ whose answers differed, so the dispatcher never gives an item to the agent that 
 
 from __future__ import annotations
 
-import re
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -26,14 +25,12 @@ import pyarrow as pa
 
 from curation.review.export import contact_sheet, numbered, read_parquet, review_prefix
 from curation.review.settings import ReviewSettings
+from curation.review_paths import SILVER_BATCH_FILE as SILVER_BATCH_FILE
 from curation.storage import Storage
 from curation.storage.tables import write_parquet
 
 from .judgment_seal import sheet_digest
 
-SILVER_BATCH_FILE = re.compile(
-    r"silver-([0-9]+)\.parquet"
-)  # protocol-bound: never matches `batch-<n>.parquet`
 _EXT = {"png": "png", "jpeg": "jpg"}  # protocol-bound: file extension of a contact sheet by format
 _S = pa.string()
 DISAGREEMENT = pa.struct(

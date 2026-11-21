@@ -1717,6 +1717,7 @@
         "batch_size",
         "contact_sheet",
         "verdict_schema",
+        "user_path",
         "cross_family_check_fraction",
         "cross_family_seed",
         "monitor_sample_max",
@@ -1743,6 +1744,19 @@
           }
         },
         "verdict_schema": {"type": "string", "minLength": 1, "x-curation-kind": "filename"},
+        "user_path": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["folder"],
+          "properties": {
+            "folder": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^(?:[A-Za-z0-9_-]+)$",
+              "x-curation-kind": "filename"
+            }
+          }
+        },
         "cross_family_check_fraction": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["fit_from_pilot"]}]},
         "cross_family_seed": {"type": "integer", "minimum": 0},
         "monitor_sample_max": {"anyOf": [{"type": "integer", "minimum": 0}, {"type": "null"}]},

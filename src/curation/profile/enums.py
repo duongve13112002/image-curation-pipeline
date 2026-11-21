@@ -87,10 +87,14 @@ REASON_CODES: tuple[str, ...] = (
     "AI_DETECTED",
     "LOW_QUALITY",
     "REVIEW_REJECT",
+    "USER_REJECT",
     "UNRESOLVED_REVIEW",
     # decision 375: kept in doubt although a judge rejected it, until a second independent judge also rejects it
     "UNCONFIRMED_REJECT",
 )
+
+# Protocol-bound: a review directory cannot alias a sibling's extension-bearing review artifact.
+USER_REVIEW_FOLDER_PATTERN = r"[A-Za-z0-9_-]+"
 
 ACTIONS: tuple[str, ...] = ("flag", "review", "reject")
 # protocol-bound: the image format names a VLM backend may list as taken unchanged (vlm.backends.<name>.accepted_image_formats)

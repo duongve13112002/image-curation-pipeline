@@ -19,7 +19,6 @@ folder's keywords, so every keyword position is covered by construction.
 from __future__ import annotations
 
 import hashlib
-import re
 from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -29,6 +28,7 @@ import pyarrow as pa
 
 from curation.review.export import contact_sheet, numbered, read_parquet, review_prefix
 from curation.review.settings import ReviewSettings
+from curation.review_paths import KEYWORD_BATCH_FILE as KEYWORD_BATCH_FILE
 from curation.storage import Storage
 
 from .errors import SilverError
@@ -36,9 +36,6 @@ from .hooks import concept_reference_rows
 from .judgment_seal import sheet_digest
 from .silver_review import _put, _put_table
 
-KEYWORD_BATCH_FILE = re.compile(
-    r"keyword-([0-9]+)\.parquet"
-)  # protocol-bound: never matches `batch-<n>.parquet` or `silver-<n>.parquet`
 _EXT = {"png": "png", "jpeg": "jpg"}  # protocol-bound: file extension of a contact sheet by format
 SPLITS = ("dev", "test")  # protocol-bound: the two splits of the answer key
 _S = pa.string()

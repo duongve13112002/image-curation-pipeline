@@ -1,7 +1,7 @@
 """The agent review runner (T-013c, R-034, decision 72): give every exported batch that has no verdicts to a configured agent CLI,
 validate its answer, write `verdicts-<n>.parquet` where `import_verdicts` reads it, and report what could not run.
 
-Truth of "answered" is the existence of `verdicts-<n>.parquet` (the export's own rule), so a batch with verdicts is never sent
+Agent completion is the existence of `verdicts-<n>.parquet` beside the batch, so a batch with agent verdicts is never sent
 again (R-031) and the export and the runner can never disagree. Besides it the runner keeps small immutable records of every
 CLI call under `review/<run_id>/dispatch/`: `attempt-<n>-<k>-started.json` (written before the child starts, counts against the
 provider's `call_budget` whatever happens next), `attempt-<n>-<k>-child.json` (PID and creation time) and
@@ -43,6 +43,7 @@ from curation.agent_family import barred as family_barred
 from curation.decision.inputs import DecisionInputs
 from curation.decision.settings import DecisionSettings
 from curation.decision.tags import TagBook
+from curation.review_paths import DISPATCH, VERDICT_STEM
 from curation.storage import Storage
 
 from .agent_settings import PLACEHOLDERS, AgentSettings, ProviderSettings
@@ -54,7 +55,6 @@ from .process import CANCELLED, EXIT, ORPHANS, STILL_RUNNING, ChildResult, run_c
 RECORD = re.compile(
     r"attempt-([0-9]+)-([0-9]+)-(started|child|done)\.json"
 )  # protocol-bound: the record file names
-DISPATCH = "dispatch"  # protocol-bound: the folder of the records under `review/<run_id>/`
 RECORD_VERSION = (
     2  # protocol-bound: version of the `started` record (2 adds `scratch` and `scratch_token`; absent = 1)
 )
@@ -818,7 +818,7 @@ class _S8Runner(_Runner):
                 else self.ags.prompt_id
             )
             rows = judge_rows(answer, batch.table, p, prompt_id=prompt_id, reviewed_at=self.now())
-            key = f"{self.prefix}/verdicts-{n}.parquet"
+            key = f"{self.prefix}/{VERDICT_STEM}-{n}.parquet"
             table = checked_table(rows, batch.table, name=key, book=self.book, run_id=self.run_id)
         except AnswerError as exc:
             return exc.code, str(exc)[:300]

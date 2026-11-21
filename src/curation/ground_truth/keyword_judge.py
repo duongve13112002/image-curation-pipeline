@@ -16,7 +16,6 @@ least `review.keyword_judge.min_judges` judges answered and all named the same o
 from __future__ import annotations
 
 import json
-import re
 import threading
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
@@ -43,6 +42,7 @@ from curation.review.run import (
     _Runner,
     load_attempts,
 )
+from curation.review_paths import DISPATCH_KEYWORD, KEYWORD_VERDICT_FILE
 from curation.storage import Storage
 
 from .judgment_seal import binding_of, make_seal, seal_key, sheet_digest
@@ -51,12 +51,6 @@ from .silver import family_of
 from .silver_judge import UNSURE, agent_key
 from .silver_review import _put
 
-KEYWORD_VERDICT_FILE = re.compile(
-    r"keyword-verdicts-([0-9]+)-([0-9a-f]{16})\.parquet"
-)  # protocol-bound: never matches `verdicts-<n>.parquet` or `silver-verdicts-...`
-DISPATCH_KEYWORD = (
-    "dispatch-keyword"  # protocol-bound: the call records of the keyword judge, apart from S8's and silver's
-)
 VISIBLE, NOT_VISIBLE = "visible", "not_visible"  # protocol-bound: the two values that become a label
 VALUES = (VISIBLE, NOT_VISIBLE, UNSURE)  # protocol-bound: `keyword_visibility_answer.v0`
 SCHEMA_ID = "keyword_visibility_answer.v0"  # protocol-bound: contracts/schemas

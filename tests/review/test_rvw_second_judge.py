@@ -9,11 +9,12 @@ from typing import Any
 
 import pytest
 from s8_helpers import jpeg, set_in, settings, values, world
+from test_rvw_import import judged, put, stored
 from test_s8_stage import verdict
 
 import curation.decode
 from curation.decision import run_decisions
-from curation.review import ReviewSettings, export_review
+from curation.review import ReviewSettings, export_review, import_verdicts
 from curation.review.export import read_parquet
 from stage_helpers import open_store
 
@@ -63,6 +64,27 @@ def test_the_second_judges_reject_confirms_it_and_nothing_more_is_sent(root: Pat
     run_decisions(store, d, w, run_id="r2")
     more = export_review(store, d, rs, w, "run-a")
     assert more.second_judge_items == 0  # confirmed: no queue row is left for dogs/2.jpg
+
+
+def test_user_only_answer_counts_as_answered_for_second_judge(root: Path) -> None:
+    store, w = open_store(root), world()
+    vals = set_in(set_in(_vals(), "decision.user_reject_final", False), "review.user_path.folder", "owner")
+    d, rs = settings(vals), ReviewSettings.from_values(vals)
+    run_decisions(store, d, w, run_id="r1")
+    export_review(store, d, rs, w, "run-a")
+    put(
+        store,
+        "review/run-a/owner/verdicts-1.parquet",
+        [judged("dogs/2.jpg", "reject", source="user", agent=None)],
+    )
+    import_verdicts(store, d, rs, w, "run-a")
+    w.verdict_rows, w.digest = stored(store), "g1+user"
+    run_decisions(store, d, w, run_id="r2")
+    again = export_review(store, d, rs, w, "run-a")
+    assert again.second_judge_items == 1
+    (item,) = read_parquet(store, "review/run-a/batch-2.parquet").to_pylist()
+    assert item["occurrence_id"]["relative_path"] == "dogs/2.jpg"
+    assert item["exclude_agents"] == []
 
 
 def test_a_second_judge_that_kept_it_gets_it_again_without_the_agents_that_judged(root: Path) -> None:

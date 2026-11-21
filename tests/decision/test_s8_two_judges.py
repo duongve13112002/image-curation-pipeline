@@ -69,7 +69,7 @@ FINAL = policy(user_reject_final=True)
 
 def test_a_lone_user_reject_is_final_and_removes() -> None:
     d, state = apply_verdicts(queued(), [rej(USER)], FINAL)
-    assert (d.outcome, d.tags, d.reasons, state) == ("reject", (), ("REVIEW_REJECT",), "applied")
+    assert (d.outcome, d.tags, d.reasons, state) == ("reject", (), ("USER_REJECT",), "applied")
     held = Decision(
         "keep",
         ("Dog",),
@@ -79,13 +79,18 @@ def test_a_lone_user_reject_is_final_and_removes() -> None:
         uncertain=True,
     )
     d, state = apply_verdicts(held, [rej(USER)], FINAL)  # a kept-in-doubt image too
-    assert (d.outcome, d.uncertain, d.reasons, state) == ("reject", False, ("REVIEW_REJECT",), "applied")
+    assert (d.outcome, d.uncertain, d.reasons, state) == ("reject", False, ("USER_REJECT",), "applied")
 
 
 def test_a_user_reject_beats_an_agent_keep_the_user_is_gold() -> None:
-    for pan in ([rej(USER), keep(A)], [keep(A), rej(USER), keep(B)], [rej(USER), rej(A), keep(B)]):
+    for pan in ([rej(USER), keep(A)], [keep(A), rej(USER), keep(B)]):
         d, state = apply_verdicts(queued(), pan, FINAL)
-        assert (d.outcome, state) == ("reject", "applied")
+        assert (d.outcome, d.reasons, state) == ("reject", ("USER_REJECT",), "applied")
+
+
+def test_user_and_agent_reject_keep_the_review_reason_with_dissent() -> None:
+    d, state = apply_verdicts(queued(), [rej(USER), rej(A), keep(B)], FINAL)
+    assert (d.outcome, d.reasons, state) == ("reject", ("REVIEW_REJECT",), "applied")
 
 
 def test_a_user_keep_beats_agent_rejects_with_the_key_on() -> None:
@@ -218,7 +223,8 @@ def test_property_with_the_key_on_a_user_reject_removes_and_otherwise_the_floor_
     d, _ = apply_verdicts(queued(), pan, FINAL)
     user = next((v for v in pan if v.judge == USER), None)
     if user is not None and user.verdict == "reject":
-        assert d.outcome == "reject"
+        agent_agrees = any(v.judge != USER and v.verdict == "reject" for v in pan)
+        assert (d.outcome, d.reasons) == ("reject", ("REVIEW_REJECT" if agent_agrees else "USER_REJECT",))
     elif user is None:
         assert (d.outcome == "reject") == _removable(pan, 2)
     else:
@@ -390,7 +396,7 @@ def test_stage_a_lone_user_reject_removes_with_the_key_on_and_waits_with_it_off(
     p1.mkdir()
     store, w, _ = run(p1, [user])
     d = rows_of(store, w, DECISIONS_FILE)[("a", "dogs/2.jpg")]
-    assert (d["outcome"], d["reasons"]) == ("reject", ["REVIEW_REJECT"])
+    assert (d["outcome"], d["reasons"]) == ("reject", ["USER_REJECT"])
     assert ("a", "dogs/2.jpg") not in rows_of(store, w, QUEUE_FILE)
     p2 = tmp_path_factory.mktemp("u2") / "p"
     p2.mkdir()

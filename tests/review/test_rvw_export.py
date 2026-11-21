@@ -102,18 +102,20 @@ def test_an_unanswered_batch_is_not_sent_twice(root: Path) -> None:
     assert export_review(store, D, rs(), w, "run-b").items == 2  # another run is another folder
 
 
-def test_an_item_a_verdict_settled_is_not_resent_but_an_unusable_one_is(root: Path) -> None:
+@pytest.mark.parametrize("folder", ["", "user/"], ids=["agent", "user"])
+def test_an_item_a_verdict_settled_is_not_resent_but_an_unusable_one_is(root: Path, folder: str) -> None:
     store, w = ready(root)
     export_review(store, D, rs(), w, "run-a")
     writer = store.open_writer(
-        "review/run-a/verdicts-1.parquet"
+        f"review/run-a/{folder}verdicts-1.parquet"
     )  # the batch is now answered (content is not read here)
     writer.write(b"x")
     writer.commit()
     assert export_review(store, D, rs(), w, "run-a").skipped_in_batch == 2
-    w.verdict_rows = [
-        _verdict("dogs/2.jpg", "keep", ["Unicorn"])
-    ]  # a keep verdict whose tag is not a keyword: stale
+    row = _verdict("dogs/2.jpg", "keep", ["Unicorn"])  # a tag that no longer belongs to the run: stale
+    if folder:
+        row.update(source="user", agent=None)
+    w.verdict_rows = [row]
     w.digest = "g1+v"
     run_decisions(store, D, w, run_id="r2")
     resent = export_review(store, D, rs(), w, "run-a")

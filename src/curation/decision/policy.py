@@ -542,7 +542,7 @@ def _route_rules(r: RouteFact, p: Policy) -> Decision:
     )
 
 
-def _apply_one(d: Decision, v: Verdict | None, p: Policy) -> tuple[Decision, str]:
+def _apply_one(d: Decision, v: Verdict | None, p: Policy, panel: Sequence[Verdict]) -> tuple[Decision, str]:
     """Apply ONE verdict to a decision the policy sent to review; a `reject` here is already confirmed by
     `apply_verdicts` (never call this with an unconfirmed one). Status: `none` (no verdict or not a
     review decision), `applied` (final evidence: the strong-evidence rule does not apply), `unresolved` (`unsure` or
@@ -567,7 +567,10 @@ def _apply_one(d: Decision, v: Verdict | None, p: Policy) -> tuple[Decision, str
         )
         return Decision(KEEP, tuple(tags), resolved, (), generated_tags=gen), "applied"
     if v.verdict == "reject":
-        return Decision(REJECT, (), resolved, ("REVIEW_REJECT",)), "applied"
+        # Decision 397: a confirmed reject can rest on the user alone, even if an agent kept the image.
+        agent_agrees = any(j.judge != USER_JUDGE and j.verdict == "reject" for j in panel)
+        reason = "REVIEW_REJECT" if agent_agrees else "USER_REJECT"
+        return Decision(REJECT, (), resolved, (reason,)), "applied"
     if v.verdict in ("unsure", "refused"):
         if d.uncertain:
             return replace(d, reasons=tuple(dict.fromkeys((*d.reasons, UNRESOLVED_REVIEW)))), "unresolved"
@@ -611,10 +614,10 @@ def apply_verdicts(d: Decision, panel: Sequence[Verdict], p: Policy) -> tuple[De
     rejection is unconfirmed (fewer than `Policy.reject_min_judges` independent judges, or a judge kept it), so the
     image is not removed. A kept-in-doubt image stays kept with `uncertain`, a review item stays in review, both with the
     reason code `UNCONFIRMED_REJECT`, and the queue row asks for another judge. Only a confirmed rejection reaches
-    `REJECT` and `REVIEW_REJECT`: no other path of a verdict removes an image."""
+    `REJECT`, with `USER_REJECT` for a user-only reject and `REVIEW_REJECT` when an agent agrees."""
     lead = lead_verdict(panel)
     if lead is None or not (d.outcome == REVIEW or d.uncertain):
         return d, "none"
     if lead.verdict != "reject" or reject_confirmed(panel, p.reject_min_judges, p.user_reject_final):
-        return _apply_one(d, lead, p)
+        return _apply_one(d, lead, p, panel)
     return replace(d, reasons=tuple(dict.fromkeys((*d.reasons, UNCONFIRMED_REJECT)))), SECOND_JUDGE
