@@ -164,12 +164,17 @@ def panel(
     return out
 
 
+def stored_key(row: Mapping[str, Any]) -> tuple[str, str, str, str, str]:
+    """One slot per submission path for each occurrence of a batch (decision 398)."""
+    return (row["run_id"], row["batch_id"], *key_of(row), row["source"])
+
+
 def merged(existing: Sequence[Mapping[str, Any]], fresh: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """The accumulated rows after an import: keyed by (run, batch, occurrence), a repeated key replaced by the row that ranks
-    higher, sorted by key so equal inputs give equal bytes. Importing the same rows again changes nothing."""
-    keyed: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+    """Accumulate one row per stored key, with the higher-ranked row winning ties on the key.
+    Sorting keeps imports deterministic and idempotent."""
+    keyed: dict[tuple[str, str, str, str, str], dict[str, Any]] = {}
     for row in [*existing, *fresh]:
-        k = (row["run_id"], row["batch_id"], *key_of(row))
+        k = stored_key(row)
         if k not in keyed or _rank(row) > _rank(keyed[k]):
             keyed[k] = dict(row)
     return [keyed[k] for k in sorted(keyed)]

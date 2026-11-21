@@ -31,6 +31,7 @@ PIPELINE_STAGES: tuple[str, ...] = (
     "G",  # ground-truth builder (docs/stages/G-ground-truth.md)
     "FIT",  # `fit` mode experiments
     "RX",  # `review-export` mode
+    "RI",  # `review-import` mode
     "RV",  # `review-run` mode (T-013c: agent CLI jobs on the exported batches)
     "SJ",  # `silver-judge` mode (T-022c: agent CLI jobs on the silver disagreement sheets)
     "KJ",  # `keyword-judge` mode (T-022d: agent CLI jobs on the keyword-visibility sheets)
@@ -279,6 +280,7 @@ READ_RULES: tuple[ReadRule, ...] = (
         "review.verdict_schema", ("RX", "RV", "S8")
     ),  # `decide` reads only the verdict format (T-012 piece 3)
     ReadRule("review.batch_size", ("RX",)),
+    ReadRule("review.user_path.folder", ("RI",)),
     ReadRule("review.contact_sheet.format", ("RX",)),
     ReadRule("review.contact_sheet.jpeg_quality", ("RX",), when=("review.contact_sheet.format", "jpeg")),
     ReadRule("review.contact_sheet.grid", ("RX",)),

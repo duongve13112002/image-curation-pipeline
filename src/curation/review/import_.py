@@ -1,7 +1,6 @@
-"""Verdict import (R-034, decision 72): read every `verdicts-<n>.parquet` of a run, check it against the batch of the same
-number and add the rows to `agent_reviews`. Idempotent and order independent: the accumulated rows are keyed by (run,
-batch, occurrence) and sorted, so importing the same files again, or the files in another order, commits nothing and a
-changed file commits the same bytes whatever came first. One importer at a time (decision 92: the shard has one writer).
+"""Verdict import (R-034, decisions 72 and 398): agents and the user submit verdict files in separate folders. Check
+each file against the source of its folder and the batch of the same number. Accumulate rows by run, batch,
+occurrence and source so a batch can retain both votes. One importer at a time (decision 92: the shard has one writer).
 
 Refused, with the file named (a verdict is final evidence and is never repaired by guessing): other columns than the
 contract's, an occurrence outside the batch or repeated, a `batch_id` that is not the batch's, an unknown verdict or
@@ -14,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -32,11 +32,13 @@ from curation.decision.verdicts import (
     KEEP,
     REVIEWS_SCHEMA,
     UNSURE,
+    USER,
     bound_key,
     check_row,
     effective,
     key_of,
     merged,
+    stored_key,
 )
 from curation.storage import Storage, shard_id_for
 
@@ -54,6 +56,14 @@ from .audit import (
 from .export import BATCH_FILE, VERDICT_FILE, _put, _put_table, numbered, read_parquet, review_prefix
 from .settings import ReviewSettings
 
+IMPORT_REFUSALS_FILE = "import-refusals.parquet"  # protocol-bound: latest source mismatch of this run
+IMPORT_REFUSALS_SCHEMA = pa.schema(
+    [
+        pa.field(name, pa.string(), nullable=False)
+        for name in ("file", "expected_source", "declared_source", "reason", "file_sha256")
+    ]
+)
+
 
 @dataclass(slots=True)
 class ImportReport:
@@ -70,7 +80,19 @@ class ImportReport:
     audit_committed: bool = False
 
 
-def _rows_of(raw: bytes, batch: pa.Table, name: str, book: TagBook, run_id: str) -> list[dict[str, Any]]:
+def _verdict_files(store: Storage, prefix: str, user_prefix: str) -> Iterator[tuple[str, int, str]]:
+    # List from the run prefix once so POSIX listing excludes nested links, including a linked user folder.
+    sources = {prefix: AGENT, user_prefix: USER}
+    for page in store.list_pages(prefix):
+        for item in page.items:
+            folder, _, filename = item.key.rpartition("/")
+            source = sources.get(folder)
+            number = VERDICT_FILE.fullmatch(filename)
+            if source is not None and number is not None:
+                yield source, int(number[1]), item.key
+
+
+def _read_verdict_table(raw: bytes, name: str) -> pa.Table:
     try:
         table = pq.read_table(pa.BufferReader(raw))
     except (pa.ArrowException, OSError) as exc:
@@ -80,9 +102,44 @@ def _rows_of(raw: bytes, batch: pa.Table, name: str, book: TagBook, run_id: str)
             f"{name}: columns must be exactly {list(JUDGE_COLUMNS)}, got {list(table.column_names)}"
         )
     try:
-        table = table.cast(JUDGE_SCHEMA)
+        return table.cast(JUDGE_SCHEMA)
     except (pa.ArrowException, ValueError) as exc:
         raise DecisionInputError(f"{name}: a column has the wrong type ({exc})") from exc
+
+
+def _verdict_table(store: Storage, name: str, expected: str, prefix: str, user_prefix: str) -> pa.Table:
+    raw = store.backend.read(name)
+    table = _read_verdict_table(raw, name)
+    opposite = USER if expected == AGENT else AGENT
+    if opposite in table["source"].unique().to_pylist():
+        reason = f"{name}: source {opposite!r} is refused here; expected {expected!r}"
+        if opposite == USER:
+            destination = f"{user_prefix}/{name.rpartition('/')[2]}"
+            reason += f". Move legacy user verdict files to {destination} (split mixed files by source) and rerun review-import"
+        refusal = {
+            "file": name,
+            "expected_source": expected,
+            "declared_source": opposite,
+            "reason": reason,
+            "file_sha256": hashlib.sha256(raw).hexdigest(),
+        }
+        _put_table(
+            store,
+            f"{prefix}/{IMPORT_REFUSALS_FILE}",
+            pa.Table.from_pylist([refusal], schema=IMPORT_REFUSALS_SCHEMA),
+        )
+        raise DecisionInputError(reason)
+    return table
+
+
+def _rows_of(raw: bytes, batch: pa.Table, name: str, book: TagBook, run_id: str) -> list[dict[str, Any]]:
+    # answer.py validates the agent runner's encoded bytes before it writes the file.
+    return _checked_rows(_read_verdict_table(raw, name), batch, name, book, run_id)
+
+
+def _checked_rows(
+    table: pa.Table, batch: pa.Table, name: str, book: TagBook, run_id: str
+) -> list[dict[str, Any]]:
     in_batch = {key_of(r): r for r in batch.select(["occurrence_id", "content_id", "concepts"]).to_pylist()}
     audit = is_audit_batch(batch)  # T-024: `keep` there means "the removal is wrong": no tag is asked for
     batch_id = set(batch["batch_id"].to_pylist())
@@ -148,8 +205,8 @@ def _import_audit(
         key = next(f.key for f in state.files if f.key.rpartition("/")[2] == AUDIT_FILE)
         existing = store.read_table(state, key).to_pylist()
     rows_all = merged(existing, fresh)
-    before = {(r["run_id"], r["batch_id"], *key_of(r)): r for r in existing}
-    report.audit_new = sum(1 for r in rows_all if before.get((r["run_id"], r["batch_id"], *key_of(r))) != r)
+    before = {stored_key(r): r for r in existing}
+    report.audit_new = sum(1 for r in rows_all if before.get(stored_key(r)) != r)
     body = json.dumps(rows_all, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
     digest = digest_parts("audit_reviews.input.v1", hashlib.sha256(body).hexdigest())
     if not store.resume_check(AUDIT_STAGE, shard, stage_hash, digest).done:
@@ -181,8 +238,8 @@ def import_verdicts(
     give the same accumulated rows."""
     report = ImportReport()
     prefix = review_prefix(run_id)
+    user_prefix = f"{prefix}/{rs.user_folder}"
     batches = numbered(store, prefix, BATCH_FILE)
-    files = numbered(store, prefix, VERDICT_FILE)
     stage_hash = digest_parts(
         "agent_reviews.stage.v2", rs.verdict_schema
     )  # v2: the table gained `content_id`
@@ -197,31 +254,31 @@ def import_verdicts(
         table = read_parquet(store, batches[n])
         if is_audit_batch(table):
             audit_batches[n] = table
-    for n in sorted(files):
+    seen: set[tuple[str, int]] = set()
+    for expected, n, name in sorted(_verdict_files(store, prefix, user_prefix)):
+        verdicts = _verdict_table(store, name, expected, prefix, user_prefix)
+        if (expected, n) in seen:
+            raise DecisionInputError(f"{name}: multiple {expected} verdict files answer batch {n}")
+        seen.add((expected, n))
         if n not in batches:
-            raise DecisionInputError(f"{files[n]}: there is no batch-{n}.parquet of the same run to answer")
+            raise DecisionInputError(f"{name}: there is no batch-{n}.parquet of the same run to answer")
         table = audit_batches.get(n)
-        rows = _rows_of(
-            store.backend.read(files[n]),
-            read_parquet(store, batches[n]) if table is None else table,
-            files[n],
-            book,
-            run_id,
-        )
-        if table is None:
-            fresh.extend({**r, "stage_hash": stage_hash} for r in rows)
-        else:
+        batch = read_parquet(store, batches[n]) if table is None else table
+        rows = _checked_rows(verdicts, batch, name, book, run_id)
+        if table is not None:
             fresh_audit.extend({**r, "stage_hash": audit_hash} for r in rows)
-            report.audit_files.append(files[n])
-        report.files.append(files[n])
+            report.audit_files.append(name)
+        else:
+            fresh.extend({**r, "stage_hash": stage_hash} for r in rows)
+        report.files.append(name)
     report.n_rows = len(fresh)
     report.audit_rows = len(fresh_audit)
     if audit_batches or fresh_audit:
         _import_audit(store, run_id, audit_batches, fresh_audit, audit_hash, report)
     existing = inputs.verdicts()
     rows_all = merged(existing, fresh)
-    before = {(r["run_id"], r["batch_id"], *key_of(r)): r for r in existing}
-    report.n_new = sum(1 for r in rows_all if before.get((r["run_id"], r["batch_id"], *key_of(r))) != r)
+    before = {stored_key(r): r for r in existing}
+    report.n_new = sum(1 for r in rows_all if before.get(stored_key(r)) != r)
     report.n_unsure = sum(1 for r in rows_all if r["verdict"] == UNSURE)
     body = json.dumps(rows_all, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
     digest = digest_parts("agent_reviews.input.v1", hashlib.sha256(body).hexdigest())

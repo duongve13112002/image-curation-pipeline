@@ -4,12 +4,15 @@ The export is a `RX` stage: it needs the fitted batch size, sheet grid and cross
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from curation.components import component_problem
 from curation.decision.errors import DecisionConfigError
 from curation.decision.settings import block_at, fraction_at, int_at, is_int, text_at, value_at
+from curation.profile.enums import USER_REVIEW_FOLDER_PATTERN
 
 FORMATS = ("png", "jpeg")  # protocol-bound: contact sheet encodings (Pillow format names, lower case)
 CHANNEL_MAX = 255  # protocol-bound: an 8-bit colour channel
@@ -31,6 +34,7 @@ class ReviewSettings:
     # T-RESOPT-CONCEPTS (decision 296): batches whose thumbnail reads start while the current batch renders (0: none)
     read_ahead_batches: int
     verdict_schema: str
+    user_folder: str
     # T-NOREVIEW (decision 291): the monitoring sample of the occurrences S8 kept in doubt, per run (None: no cap)
     monitor_sample_max: int | None
     monitor_sample_seed: int
@@ -77,6 +81,13 @@ class ReviewSettings:
         seed = int_at(review, "review", "cross_family_seed", 0)
         run = block_at(review, "review.run", name="run")
         audit = block_at(review, "review.audit", name="audit")
+        user_path = block_at(review, "review.user_path", name="user_path")
+        user_folder = text_at(user_path, "review.user_path", "folder")
+        problem = component_problem(user_folder, what="review.user_path.folder")
+        if problem is not None:
+            raise DecisionConfigError(problem)
+        if re.fullmatch(USER_REVIEW_FOLDER_PATTERN, user_folder) is None:
+            raise DecisionConfigError("review.user_path.folder must use letters, digits, '-' or '_'")
         enabled = value_at(audit, "review.audit", "enabled")
         if not isinstance(enabled, bool):
             raise DecisionConfigError(f"review.audit.enabled must be true or false, got {enabled!r}")
@@ -94,6 +105,7 @@ class ReviewSettings:
             workers=int_at(run, "review.run", "workers", 1),
             read_ahead_batches=int_at(run, "review.run", "read_ahead_batches", 0),
             verdict_schema=text_at(review, "review", "verdict_schema"),
+            user_folder=user_folder,
             monitor_sample_max=_cap(review),
             monitor_sample_seed=int_at(review, "review", "monitor_sample_seed", 0),
             audit_enabled=enabled,

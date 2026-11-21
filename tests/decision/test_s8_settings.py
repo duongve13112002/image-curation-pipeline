@@ -279,7 +279,8 @@ def test_numeric_stage_hash_matches_94a11e0() -> None:
     # re-pinned by T-CTXGEN: the policy salt is v8 (the decisions table gains `generated_tags`; was v7
     # `sha256:ed72a29c1bcf9791ae9ca8e838f9e62b9eee76d2257e674b755fe8ed4a9aefb7`), so a v7 decision never resumes. This
     # move is deliberate: the salt alone changed, no S8 setting did.
-    assert settings().stage_hash == "sha256:d68d957a7f755df2eb199cfc22f5e611bf1c361c750b56c91d601b5f0019c7f2"
+    # v9 (decision 397): S8 gives user-only removals their own reason code.
+    assert settings().stage_hash == "sha256:04a3776bce66020ade36c0a8acb04260309009407c53f1dcc90b0e90272967b2"
 
 
 def test_unfitted_router_absent_cut_loads() -> None:

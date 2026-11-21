@@ -9,11 +9,14 @@ from typing import Any
 
 import pyarrow as pa
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 from s8_helpers import MemInputs, jpeg, settings, values, world
 
 import curation.decode
 from curation.decision import DecisionInputError, run_decisions
-from curation.decision.verdicts import JUDGE_SCHEMA
+from curation.decision.errors import DecisionConfigError
+from curation.decision.verdicts import JUDGE_SCHEMA, panel
 from curation.review import ImportReport, ReviewSettings, export_review, import_verdicts
 from curation.review.export import read_parquet
 from curation.storage import Storage, shard_id_for
@@ -190,11 +193,100 @@ def test_tags_are_stored_in_the_runs_spelling_and_a_user_verdict_needs_no_agent(
     store, w = ready(root)
     put(
         store,
-        "review/run-a/verdicts-1.parquet",
+        "review/run-a/user/verdicts-1.parquet",
         [judged("dogs/2.jpg", tags=["dog", "DOG"], source="user", agent=None)],
     )
     import_verdicts(store, D, RS, w, "run-a")
     assert [(r["tags"], r["source"], r["agent"]) for r in stored(store)] == [(["Dog"], "user", None)]
+
+
+def test_user_folder_override_retains_the_agent_vote_and_reimports_idempotently(root: Path) -> None:
+    store, w = ready(root)
+    vals = values()
+    vals["review"]["user_path"]["folder"] = "owner"
+    rs = ReviewSettings.from_values(vals)
+    agent_key = "review/run-a/verdicts-1.parquet"
+    user_key = "review/run-a/owner/verdicts-1.parquet"
+    put(store, agent_key, [judged("dogs/2.jpg", "reject")])
+    put(store, "review/run-a/user/verdicts-1.parquet", [judged("free/2.jpg", "reject", source="user")])
+    put(store, user_key, [judged("dogs/2.jpg", "reject", source="user", agent=None)])
+    first = import_verdicts(store, D, rs, w, "run-a")
+    assert (first.files, first.n_new) == ([agent_key, user_key], 2)
+    w.verdict_rows = stored(store)
+    (judges,) = panel(w.verdict_rows).values()
+    assert [(j["source"], j["verdict"]) for j in judges] == [("user", "reject"), ("agent", "reject")]
+    again = import_verdicts(store, D, rs, w, "run-a")
+    assert not again.committed and again.n_new == 0
+
+
+@pytest.mark.parametrize("in_agent_path", [True, False])
+def test_source_mismatch_refuses_the_import_and_records_the_file(root: Path, in_agent_path: bool) -> None:
+    store, w = ready(root)
+    agent_key = "review/run-a/verdicts-1.parquet"
+    user_key = "review/run-a/user/verdicts-1.parquet"
+    if in_agent_path:
+        key, declared, expected = agent_key, "user", "agent"
+        # A mixed file is refused even after a valid row.
+        put(store, key, [judged("dogs/2.jpg"), judged("free/2.jpg", "reject", source=declared)])
+    else:
+        key, declared, expected = user_key, "agent", "user"
+        put(store, agent_key, [judged("dogs/2.jpg")])  # earlier valid file must not commit
+        put(store, key, [judged("free/2.jpg", "reject")])
+    with pytest.raises(DecisionInputError, match=f"source '{declared}' is refused") as refused:
+        import_verdicts(store, D, RS, w, "run-a")
+    record = read_parquet(store, "review/run-a/import-refusals.parquet").to_pylist()
+    assert record == [
+        {
+            "file": key,
+            "expected_source": expected,
+            "declared_source": declared,
+            "reason": str(refused.value),
+            "file_sha256": hashlib.sha256(store.backend.read(key)).hexdigest(),
+        }
+    ]
+    for stage in ("agent_reviews", "audit_reviews"):
+        assert store.read_state(stage, shard_id_for(stage, "all")) is None
+
+
+def test_legacy_user_file_requires_move_and_preserves_an_already_stored_row(root: Path) -> None:
+    store, w = ready(root)
+    user = judged("dogs/2.jpg", "reject", source="user", agent=None)
+    w.verdict_rows = [
+        {**user, "run_id": "run-a", "content_id": "c4", "inputs_digest": "old", "stage_hash": "old"}
+    ]
+    assert import_verdicts(store, D, RS, w, "run-a").committed
+    initial = reviews_bytes(store)
+    agent_key = "review/run-a/verdicts-1.parquet"
+    put(store, agent_key, [user])
+    with pytest.raises(DecisionInputError, match=r"Move legacy user verdict files to review/run-a/user/"):
+        import_verdicts(store, D, RS, w, "run-a")
+    assert reviews_bytes(store) == initial
+
+
+def test_a_number_alias_cannot_hide_a_misdeclared_source(root: Path) -> None:
+    store, w = ready(root)
+    key = "review/run-a/verdicts-01.parquet"
+    put(store, key, [judged("dogs/2.jpg", "reject", source="user")])
+    put(store, "review/run-a/verdicts-1.parquet", [judged("dogs/2.jpg")])
+    with pytest.raises(DecisionInputError, match="source 'user' is refused"):
+        import_verdicts(store, D, RS, w, "run-a")
+    assert read_parquet(store, "review/run-a/import-refusals.parquet")["file"].to_pylist() == [key]
+    assert store.read_state("agent_reviews", shard_id_for("agent_reviews", "all")) is None
+
+
+def test_user_folder_is_required_in_runtime_settings() -> None:
+    vals = values()
+    del vals["review"]["user_path"]["folder"]
+    with pytest.raises(DecisionConfigError, match=r"review\.user_path\.folder"):
+        ReviewSettings.from_values(vals)
+
+
+@given(st.sampled_from([".", "/", "\\", ":"]), st.text(max_size=20))
+def test_user_folder_refuses_nonportable_or_colliding_components(mark: str, rest: str) -> None:
+    vals = values()
+    vals["review"]["user_path"]["folder"] = f"a{mark}{rest}"
+    with pytest.raises(DecisionConfigError, match=r"review\.user_path\.folder"):
+        ReviewSettings.from_values(vals)
 
 
 def test_a_file_with_no_verdict_files_imports_nothing(root: Path) -> None:

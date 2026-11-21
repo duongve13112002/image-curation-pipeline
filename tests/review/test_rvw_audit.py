@@ -47,7 +47,16 @@ REMOVING = (
     "invalid",
 )  # test-only copy of the example `export.remove.outcomes`
 OUTCOMES = ("keep", "no_match", "review", *REMOVING)
-CODES = ("EXACT_DUP", "NEAR_DUP", "WATERMARK", "TEXT_HEAVY", "NSFW", "TOO_SMALL", "REVIEW_REJECT")
+CODES = (
+    "EXACT_DUP",
+    "NEAR_DUP",
+    "WATERMARK",
+    "TEXT_HEAVY",
+    "NSFW",
+    "TOO_SMALL",
+    "REVIEW_REJECT",
+    "USER_REJECT",
+)
 FLAGS = ("blur", "text_heavy", "watermark_slight")
 FIXED = datetime(2026, 11, 20, 10, 0, tzinfo=UTC)
 
@@ -365,6 +374,24 @@ def test_the_export_samples_every_removal_reason_and_shows_a_duplicate_with_its_
     ) == ["dogs/2.jpg", "free/2.jpg"]
 
 
+def test_user_reject_remains_in_the_removed_row_audit_sample(root: Path) -> None:
+    store, w = open_store(root), world()
+    d, rs = settings(), ReviewSettings.from_values(avals(per_reason_max=1))
+    run_decisions(store, d, w, run_id="r1")
+    export_review(store, d, rs, w, "run-a", export=export_cfg())
+    user = judged("dogs/2.jpg", "reject", "1", source="user", agent=None)
+    put(store, "review/run-a/user/verdicts-1.parquet", [user])
+    import_verdicts(store, d, rs, w, "run-a")
+    state = store.read_state("agent_reviews", shard_id_for("agent_reviews", "all"))
+    assert state is not None
+    w.verdict_rows, w.digest = w_rows(store, state), "g1+user"
+    run_decisions(store, d, w, run_id="r2")
+    report = export_review(store, d, rs, w, "run-b", export=export_cfg())
+    assert report.audit_strata["USER_REJECT"] == 1
+    (item,) = [r for r in audit_rows(store, "run-b") if "USER_REJECT" in r["audit"]["strata"]]
+    assert item["occurrence_id"]["relative_path"] == "dogs/2.jpg"
+
+
 def test_the_sheet_labels_the_representative_next_to_its_duplicate(
     root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -566,6 +593,18 @@ def test_an_audit_verdict_file_is_checked_like_any_verdict_file(root: Path) -> N
     with pytest.raises(DecisionInputError, match="only a `keep` verdict carries tags"):
         import_verdicts(store, settings(), rs_, w, "run-a")
     assert store.read_state("audit_reviews", shard_id_for("audit_reviews", "all")) is None
+
+
+def test_user_path_source_mismatch_aborts_pending_audit_verdicts(root: Path) -> None:
+    store, w, batches = exported(root)
+    path, (number, batch) = next(iter(batches.items()))
+    row = judged(path, "reject", batch)
+    put(store, f"review/run-a/verdicts-{number}.parquet", [row])
+    put(store, f"review/run-a/user/verdicts-{number}.parquet", [row])
+    with pytest.raises(DecisionInputError, match="source 'agent' is refused"):
+        import_verdicts(store, settings(), ReviewSettings.from_values(avals(per_reason_max=1)), w, "run-a")
+    assert store.read_state("audit_reviews", shard_id_for("audit_reviews", "all")) is None
+    assert store.read_state("agent_reviews", shard_id_for("agent_reviews", "all")) is None
 
 
 def test_no_decision_module_reads_the_audit_table() -> None:

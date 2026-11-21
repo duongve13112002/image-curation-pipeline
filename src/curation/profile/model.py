@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from typing import Any, cast
 
+from curation.components import component_problem
 from curation.source_mode import ROOT_LEVEL_IMAGES_RETIRED
 
 from .enums import (
@@ -43,9 +44,12 @@ from .enums import (
     TEXT_HEAVY_SIGNALS,
     TEXT_LIMIT_TYPES,
     UNCERTAIN_ACTIONS,
+    USER_REVIEW_FOLDER_PATTERN,
 )
+from .problems import Ctx
 from .roles import RoleSpec
-from .spec import Bool, Const, Enum, Int, ListOf, MapOf, Num, Obj, Opaque, Spec, Str, Tagged, Union
+from .spec import INVALID, Bool, Const, Enum, Int, ListOf, MapOf, Num, Obj, Opaque, Spec, Str, Tagged, Union
+from .yamlio import Node
 
 FG, FB, FP, FA = "fit_from_gt", "fit_from_bench", "fit_from_pilot", "fit_from_audit"
 PIN, DEP, DES, ASK = "pin_required", "deploy_required", "design_required", "ask_user"
@@ -96,6 +100,18 @@ def obj(
 
 def text(*sentinels: str, nullable: bool = False) -> Str:
     return Str(sentinels=sentinels, nullable=nullable)
+
+
+class _ReviewFolder(Str):
+    def _check(self, node: Node, path: str, ctx: Ctx) -> Any:
+        folder = super()._check(node, path, ctx)
+        if folder is INVALID:
+            return INVALID
+        problem = component_problem(folder, what=path)
+        if problem is not None:
+            ctx.error("name", path, node.mark, problem)
+            return INVALID
+        return folder
 
 
 def integer(*sentinels: str, min: int | None = None, max: int | None = None, nullable: bool = False) -> Int:
@@ -1121,6 +1137,7 @@ def build_profile_spec() -> Obj:
                 label_px=integer(min=1),
             ),
             verdict_schema=Str(kind="filename"),
+            user_path=obj(folder=_ReviewFolder(kind="filename", pattern=USER_REVIEW_FOLDER_PATTERN)),
             cross_family_check_fraction=fraction(FP),
             cross_family_seed=integer(
                 min=0

@@ -97,6 +97,7 @@ dedup:
   candidate_search: {compute: cpu}
 
 review:
+  # The separate user verdict folder is inherited from review.user_path.folder in curation.example.yaml.
   contact_sheet: {format: png, background_rgb: [255, 255, 255], label_px: 16}   # dev-machine example: lossless sheets for the agent CLIs (T-012 piece 3, PM decision pending user review)
   run: {workers: 2, read_ahead_batches: 1}   # dev machine: two reader threads, one batch read ahead
   monitor_sample_max: 20                 # T-NOREVIEW: dev-machine monitoring sample per run (example value, PM decision pending user review)

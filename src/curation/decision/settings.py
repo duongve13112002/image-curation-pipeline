@@ -17,9 +17,7 @@ from curation.source_mode import effective_mode, folder_of
 
 from .errors import DecisionConfigError
 
-POLICY_SALT = (
-    b"decisions.policy.v8"  # protocol-bound: the policy version in the S8 stage hash (see `from_values`)
-)
+POLICY_SALT = b"decisions.policy.v9"  # protocol-bound: S8 stage hash, decision 397 (user-only reject reason)
 
 FOLDER, FREE_STYLE = "folder", "free_style"  # protocol-bound: `input.sources[].mode`
 NORMALIZATIONS = ("NFC", "NFD", "NFKC", "NFKD")  # protocol-bound: `unicodedata.normalize` forms

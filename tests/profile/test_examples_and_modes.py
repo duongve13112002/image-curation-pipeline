@@ -30,11 +30,25 @@ def test_sentinel_names_match_the_contract() -> None:
 @pytest.mark.parametrize("name", ALL_EXAMPLES)
 def test_inspect_level_accepts_example_and_lists_sentinels_by_key_path(root: Path, name: str) -> None:
     config = load_profile(name, project_root=root)
+    assert config["review"]["user_path"]["folder"] == "user"
     assert config.sentinels, "a template example carries sentinels"
     for use in config.sentinels:
         assert use.name in SENTINELS
         assert use.path and not use.path.startswith("."), use
         assert use.origin.startswith("configs/") and ":" in use.origin, use  # file:line of the value
+
+
+def test_review_user_folder_is_required_by_the_profile(root: Path, ready: dict[str, Any]) -> None:
+    del ready["review"]["user_path"]["folder"]
+    assert has_problem(problems_of(root, ready), "review.user_path.folder", "missing_key")
+
+
+@pytest.mark.parametrize(("folder", "code"), [("audit-report.parquet", "pattern"), ("CON", "name")])
+def test_review_user_folder_must_be_portable_and_cannot_shadow_a_file(
+    root: Path, ready: dict[str, Any], folder: str, code: str
+) -> None:
+    ready["review"]["user_path"]["folder"] = folder
+    assert has_problem(problems_of(root, ready), "review.user_path.folder", code)
 
 
 def test_base_example_lists_known_sentinels_by_path(root: Path) -> None:

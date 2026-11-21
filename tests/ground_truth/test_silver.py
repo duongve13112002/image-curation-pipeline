@@ -635,6 +635,7 @@ REVIEW_VALUES = {
         "audit": {"enabled": False, "per_reason_max": 2, "seed": 0, "prompt_id": "review_audit_v0"},  # T-024
         "run": {"workers": 2, "read_ahead_batches": 1},
         "verdict_schema": "agent_review.v0",
+        "user_path": {"folder": "user"},
     }
 }
 

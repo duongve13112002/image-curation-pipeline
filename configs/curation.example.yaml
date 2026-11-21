@@ -613,6 +613,7 @@ review:                                  # R-034, decision 72: batches reviewed 
     background_rgb: [255, 255, 255]      # sheet background (example value)
     label_px: 14                         # height of the number drawn on a thumbnail (example value)
   verdict_schema: agent_review.v0
+  user_path: {folder: user}               # decision 398: user verdicts go under this subfolder of review/<run id>
   cross_family_check_fraction: fit_from_pilot
   cross_family_seed: 0                   # decides which batches the cross-family check samples (example value; recorded in the batch index)
   # T-NOREVIEW (decision 291): of the images S8 kept in doubt (`decision.uncertain_action: keep_flagged`), at most this many per run go to review to watch quality, stratified by reason code (null: no cap). A review budget, not a fitted threshold (PM decision pending user review)
