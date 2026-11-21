@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import re
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -16,7 +17,7 @@ import pytest
 from conftest import make_link
 from hypothesis import given
 from hypothesis import strategies as st
-from test_cli_worker_codex import THREAD_A, World, cb, cw, worker_dict
+from test_cli_worker_codex import THREAD_A, TOOLS, World, cb, cw, worker_dict
 
 
 @pytest.fixture
@@ -584,9 +585,10 @@ def image_turn(admitted: tuple, calls: list[str], receipted: list[str]) -> list[
 def test_custody_validates_every_receipt_before_the_first_move(admitted: tuple) -> None:
     worker, path, _body = admitted
     first, _second = image_turn(admitted, ["call_1", "call_2"], ["call_1"])
-    with pytest.raises(ValueError, match="no successful custody receipt: call_2"):
+    with pytest.raises(ValueError, match=r"no successful custody receipt for 1 call\(s\)") as lost:
         host.read_receipts(worker, path, THREAD_A)
     assert first.read_bytes() == b"call_1"  # nothing moved
+    assert "call_2" not in str(lost.value)  # the call id is an event value: count only
     with (path.parent / (json.loads(path.read_text())["launch_id"] + ".jsonl")).open("a") as log:
         log.write(json.dumps({"type": "hook_failure", "event": "Stop", "reason": "x"}) + "\n")
     with pytest.raises(ValueError, match="host hook failed"):
@@ -605,6 +607,7 @@ def test_custody_failure_keeps_the_completed_transfers(admitted: tuple) -> None:
     assert len(caught.value.moved) == 1 and Path(caught.value.moved[0]).read_bytes() == b"call_1"
     assert not first.exists() and second.read_bytes() == b"call_2"
     assert caught.value.moved[0] in str(caught.value)
+    assert second.name not in str(caught.value) and "call_2" not in str(caught.value)
 
 
 def test_image_prose_foreign_thread_and_unreceipted_call_refuse(admitted: tuple) -> None:
@@ -1017,3 +1020,411 @@ def test_lost_image_receipt_failure_cannot_return_success_without_pending_record
     assert code == 0 and reply["decision"] == "block"
     with pytest.raises(ValueError, match=r"host hook failed.*PostToolUse"):
         host.read_receipts(worker, policy, THREAD_A)
+
+
+# --- PostModelRequest shape per tested Codex release (docs/note/N205) ---------
+
+NEW_KEYS = ("response_id", "attempt_number", "kind", "request_id", "thread_id")
+KINDS = ("sampling", "foreground_compaction", "background_compaction")
+
+
+def model_event(worker: dict, kind: object = "sampling", **over: object) -> dict:
+    """Realistic 0.171.0 PostModelRequest input, per the generated model-request schema."""
+    base = {
+        k: v
+        for k, v in event(worker).items()
+        if k not in ("tool_name", "tool_input", "tool_use_id", "permission_mode")
+    }
+    base.update(
+        hook_event_name="PostModelRequest",
+        status="completed",
+        error=None,
+        token_usage={
+            "input_tokens": 777,
+            "cached_input_tokens": 100,
+            "output_tokens": 5,
+            "reasoning_output_tokens": 0,
+            "total_tokens": 782,
+        },
+        response_id="resp_1",
+        attempt_number=1,
+        kind=kind,
+        request_id="req_1",
+        thread_id=THREAD_A,
+    )
+    base.update(over)
+    return base
+
+
+def pin_version(admitted: tuple, version: object) -> None:
+    _worker, path, body = admitted
+    body["tested_codex_version"] = version
+    path.write_text(json.dumps(body), encoding="utf-8")
+
+
+@pytest.fixture
+def admitted171(admitted: tuple) -> tuple:
+    pin_version(admitted, "0.171.0")
+    return admitted
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_0171_event_of_each_kind_is_accepted_with_the_right_receipt(
+    admitted171: tuple, kind: str
+) -> None:
+    worker, path, body = admitted171
+    first = model_event(worker, "sampling", token_usage={"input_tokens": 100})
+    assert invoke(admitted171, first, "PostModelRequest") == {}
+    assert invoke(admitted171, model_event(worker, kind), "PostModelRequest") == {}
+    receipts = path.parent / (body["launch_id"] + ".jsonl")
+    lines = [json.loads(x) for x in receipts.read_text(encoding="utf-8").splitlines()]
+    if kind == "sampling":
+        assert [x["type"] for x in lines] == ["context", "context"]
+        assert host.read_receipts(worker, path, THREAD_A) == (777, [])
+    else:
+        # A compaction request is a non-context receipt: the context figure stays at 100.
+        assert [x["type"] for x in lines] == ["context", "model_request"]
+        assert lines[1] == {
+            "type": "model_request",
+            "kind": kind,
+            "status": "completed",
+            "input_tokens": 777,
+            "attempt_number": 1,
+            "session_id": THREAD_A,
+            "turn_id": "turn-1",
+        }
+        assert host.read_receipts(worker, path, THREAD_A) == (100, [])
+
+
+def test_0171_failed_compaction_and_null_response_id_are_accepted(admitted171: tuple) -> None:
+    worker, path, _body = admitted171
+    e = model_event(
+        worker, "background_compaction", status="failed", token_usage=None, response_id=None
+    )
+    assert invoke(admitted171, e, "PostModelRequest") == {}
+    assert host.read_receipts(worker, path, THREAD_A) == (None, [])
+
+
+@pytest.mark.parametrize("key", NEW_KEYS)
+def test_0171_missing_new_key_is_refused(admitted171: tuple, key: str) -> None:
+    e = model_event(admitted171[0])
+    del e[key]
+    with pytest.raises(ValueError, match="unexpected argument/input shape"):
+        invoke(admitted171, e, "PostModelRequest")
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("kind", "compaction"),
+        ("kind", None),
+        ("kind", 1),
+        ("kind", ["sampling"]),
+        ("attempt_number", -1),
+        ("attempt_number", True),
+        ("attempt_number", "1"),
+        ("attempt_number", 1.5),
+        ("attempt_number", None),
+        ("request_id", ""),
+        ("request_id", 7),
+        ("request_id", None),
+        ("thread_id", ""),
+        ("thread_id", None),
+        ("response_id", 7),
+        ("response_id", ""),
+    ],
+)
+def test_0171_malformed_new_value_is_refused(admitted171: tuple, key: str, value: object) -> None:
+    e = model_event(admitted171[0], **{key: value})
+    with pytest.raises(ValueError):
+        invoke(admitted171, e, "PostModelRequest")
+
+
+@pytest.mark.parametrize("attempt", [0, 1, 2**32 - 1])
+def test_0171_attempt_number_boundaries_are_accepted(admitted171: tuple, attempt: int) -> None:
+    # Schema type is uint32 with minimum 0.
+    e = model_event(admitted171[0], attempt_number=attempt)
+    assert invoke(admitted171, e, "PostModelRequest") == {}
+
+
+def test_0171_unknown_key_is_still_refused(admitted171: tuple) -> None:
+    e = model_event(admitted171[0], unexpected="x")
+    with pytest.raises(ValueError, match="unexpected argument/input shape"):
+        invoke(admitted171, e, "PostModelRequest")
+
+
+def test_0169_shape_follows_the_tested_version(admitted: tuple) -> None:
+    worker, path, _body = admitted
+    old = {k: v for k, v in model_event(worker).items() if k not in NEW_KEYS}
+    pin_version(admitted, "0.169.0")
+    assert invoke(admitted, old, "PostModelRequest") == {}
+    assert host.read_receipts(worker, path, THREAD_A) == (777, [])
+    with pytest.raises(ValueError, match="unexpected argument/input shape"):
+        invoke(admitted, model_event(worker), "PostModelRequest")
+    pin_version(admitted, "0.171.0")
+    with pytest.raises(ValueError, match="unexpected argument/input shape"):
+        invoke(admitted, old, "PostModelRequest")
+
+
+@pytest.mark.parametrize("version", [None, "", "latest", "0.171", True])
+def test_post_model_request_refuses_a_policy_without_an_exact_version(
+    admitted: tuple, version: object
+) -> None:
+    pin_version(admitted, version)
+    with pytest.raises(ValueError, match="exact release version"):
+        invoke(admitted, model_event(admitted[0]), "PostModelRequest")
+
+
+def test_context_kind_in_a_model_request_receipt_is_refused_on_read(admitted171: tuple) -> None:
+    worker, path, body = admitted171
+    invoke(admitted171, model_event(worker), "PostModelRequest")
+    bad = {"type": "model_request", "kind": "sampling", "session_id": THREAD_A}
+    with (path.parent / (body["launch_id"] + ".jsonl")).open("a", encoding="utf-8") as log:
+        log.write(json.dumps(bad) + "\n")
+    with pytest.raises(ValueError, match="invalid model request receipt"):
+        host.read_receipts(worker, path, THREAD_A)
+
+
+def _plain(value: object) -> bool:
+    import unicodedata
+
+    return (
+        isinstance(value, str)
+        and bool(value)
+        and not any(unicodedata.category(c) in ("Cc", "Cf", "Cs") for c in value)
+    )
+
+
+ANY_VALUE = st.one_of(
+    st.none(),
+    st.booleans(),
+    st.integers(-3, 3),
+    st.floats(allow_nan=False),
+    st.text(max_size=4),
+    st.sampled_from([*KINDS, "x​"]),
+    st.lists(st.integers(), max_size=2),
+)
+
+
+@given(ANY_VALUE, ANY_VALUE, ANY_VALUE, ANY_VALUE, ANY_VALUE)
+def test_model_request_fields_property_matches_an_independent_oracle(
+    kind: object, attempt: object, request: object, thread: object, response: object
+) -> None:
+    fields = {
+        "kind": kind,
+        "attempt_number": attempt,
+        "request_id": request,
+        "thread_id": thread,
+        "response_id": response,
+    }
+    expected = (
+        isinstance(kind, str)
+        and kind in KINDS
+        and type(attempt) is int
+        and attempt >= 0
+        and _plain(request)
+        and _plain(thread)
+        and (response is None or _plain(response))
+    )
+    try:
+        guard.model_request_fields(fields)
+        accepted = True
+    except ValueError:
+        accepted = False
+    assert accepted == expected
+
+
+@given(st.tuples(*[st.integers(0, 400)] * 3))
+def test_post_model_keys_property_follows_the_release_order(version: tuple) -> None:
+    keys = host.post_model_keys(".".join(map(str, version)))
+    assert (set(NEW_KEYS) <= keys) == (version >= (0, 171, 0))
+    assert {"status", "error", "token_usage"} <= keys
+
+
+# --- Follow-up 1: no event key name, value or exception text in denials, receipts, output ----
+
+MARKER = "sk-marker-123"
+
+
+def assert_no_marker(admitted: tuple, capsys: pytest.CaptureFixture, *texts: object) -> None:
+    """The marker is in no denial/text given, no captured stream and no receipt/policy file."""
+    out = capsys.readouterr()
+    for text in (*texts, out.out, out.err):
+        assert MARKER not in str(text)
+    for file in admitted[1].parent.iterdir():
+        if file.is_file():
+            assert MARKER not in file.read_text(encoding="utf-8", errors="replace")
+
+
+def run_main(
+    admitted: tuple, payload: dict, kind: str, capsys: pytest.CaptureFixture
+) -> tuple[int, str]:
+    _worker, policy, body = admitted
+    data = json.dumps(payload).encode("utf-8")
+    argv = ["--policy", str(policy), "--digest", body["digest"], "--event", kind]
+    code = guard.main(argv, io.BytesIO(data))
+    out = capsys.readouterr()
+    for stream in (out.out, out.err):
+        assert MARKER not in stream
+    return code, out.out
+
+
+@pytest.mark.parametrize("version", ["0.169.0", "0.171.0"])
+def test_unknown_key_name_in_a_post_model_request_is_never_echoed(
+    admitted: tuple, capsys: pytest.CaptureFixture, version: str
+) -> None:
+    pin_version(admitted, version)
+    e = model_event(admitted[0], **{MARKER: "x"})
+    if version == "0.169.0":
+        e = {k: v for k, v in e.items() if k not in NEW_KEYS}
+    with pytest.raises(ValueError, match=r"1 unexpected, 0 missing keys") as caught:
+        invoke(admitted, e, "PostModelRequest")
+    assert MARKER not in str(caught.value)
+    code, out = run_main(admitted, e, "PostModelRequest", capsys)
+    assert code == 1 and "ValueError" in out
+    assert_no_marker(admitted, capsys)
+    with pytest.raises(ValueError, match="no hook receipt|host hook failed") as read:
+        host.read_receipts(admitted[0], admitted[1], THREAD_A)
+    assert MARKER not in str(read.value)
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("kind", MARKER),
+        ("status", MARKER),
+        ("attempt_number", MARKER),
+        ("request_id", [MARKER]),
+        ("thread_id", MARKER + "\x00"),
+        ("response_id", MARKER + "​"),
+        ("token_usage", {"input_tokens": MARKER}),
+    ],
+)
+def test_bad_value_in_a_post_model_request_is_never_echoed(
+    admitted171: tuple, capsys: pytest.CaptureFixture, key: str, value: object
+) -> None:
+    e = model_event(admitted171[0], **{key: value})
+    with pytest.raises(ValueError) as caught:
+        invoke(admitted171, e, "PostModelRequest")
+    assert MARKER not in str(caught.value)
+    assert main_reply_code(admitted171, e, capsys)
+    assert_no_marker(admitted171, capsys)
+
+
+def main_reply_code(admitted: tuple, e: dict, capsys: pytest.CaptureFixture) -> bool:
+    code, out = run_main(admitted, e, "PostModelRequest", capsys)
+    return code == 1 and bool(json.loads(out)["systemMessage"])
+
+
+def test_observe_refuses_an_unknown_status_before_writing_a_receipt(
+    admitted171: tuple, capsys: pytest.CaptureFixture
+) -> None:
+    worker, path, body = admitted171
+    with pytest.raises(ValueError, match="unknown model request status") as caught:
+        guard.observe(model_event(worker, status=MARKER), body, path.parent, "PostModelRequest")
+    assert MARKER not in str(caught.value)
+    assert not (path.parent / (body["launch_id"] + ".jsonl")).exists()
+    assert_no_marker(admitted171, capsys)
+
+
+def test_compaction_receipt_holds_only_validated_fixed_fields(admitted171: tuple) -> None:
+    worker, path, body = admitted171
+    e = model_event(worker, "foreground_compaction", request_id=MARKER, response_id=MARKER)
+    assert invoke(admitted171, e, "PostModelRequest") == {}
+    receipt = (path.parent / (body["launch_id"] + ".jsonl")).read_text(encoding="utf-8")
+    fields = {"type", "kind", "status", "input_tokens", "attempt_number", "session_id", "turn_id"}
+    assert MARKER not in receipt and set(json.loads(receipt)) == fields
+
+
+def test_unknown_tool_input_key_name_is_never_echoed(
+    admitted: tuple, capsys: pytest.CaptureFixture
+) -> None:
+    worker = admitted[0]
+    patch = "*** Begin Patch\n*** Add File: safe.txt\n+ok\n*** End Patch\n"
+    for name, args in (
+        ("apply_patch", {"command": patch, MARKER: 1}),
+        ("Bash", {"command": "echo hi", MARKER: 1}),
+        ("view_image", {"path": "a.png", MARKER: 1}),
+    ):
+        code, out = run_main(admitted, event(worker, name, args), "PreToolUse", capsys)
+        reply = json.loads(out)["hookSpecificOutput"]
+        assert code == 0 and reply["permissionDecision"] == "deny"
+        assert "1 unexpected, 0 missing keys" in reply["permissionDecisionReason"]
+    assert_no_marker(admitted, capsys)
+
+
+@pytest.mark.parametrize(
+    "command", [f"kill {MARKER}", f"echo hi > {MARKER}.txt"], ids=["process-guard", "write-guard"]
+)
+def test_shell_guard_findings_deny_with_a_class_not_the_command_text(
+    admitted: tuple, capsys: pytest.CaptureFixture, command: str
+) -> None:
+    code, out = run_main(
+        admitted, event(admitted[0], "Bash", {"command": command}), "PreToolUse", capsys
+    )
+    reply = json.loads(out)["hookSpecificOutput"]
+    assert code == 0 and reply["permissionDecision"] == "deny"
+    assert re.search(r"process guard|finding\(s\) of check: \w+", reply["permissionDecisionReason"])
+    assert_no_marker(admitted, capsys)
+
+
+def test_shell_guard_warnings_carry_section_names_and_counts_only(
+    admitted: tuple, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    import tool_guard as tg
+
+    ctx_check = lambda _ctx: [f"[x] quotes `{MARKER}`", f"second {MARKER}"]  # noqa: E731
+    monkeypatch.setattr(tg, "checks", lambda _ctx: [("write_guard", ctx_check, None)])
+    body = admitted[2]
+    cfg_path = Path(body["root"]) / body["options"]["guard_config"]
+    config = json.loads(cfg_path.read_text(encoding="utf-8"))
+    config["write_guard"]["mode"] = "warn"
+    monkeypatch.setattr("guard_config.load", lambda _path: config)
+    code, out = run_main(
+        admitted, event(admitted[0], "Bash", {"command": "echo hi"}), "PreToolUse", capsys
+    )
+    context = json.loads(out)["hookSpecificOutput"]["additionalContext"]
+    assert code == 0 and context == "2 shell guard warning(s) in: write_guard"
+    assert_no_marker(admitted, capsys)
+
+
+def test_checker_exception_subclasses_show_their_class_only(
+    admitted: tuple, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    import guard_config as gc
+
+    def broken(_path: object) -> dict:
+        raise gc.ConfigError(f"field got {MARKER!r}")
+
+    monkeypatch.setattr(gc, "load", broken)
+    code, out = run_main(
+        admitted, event(admitted[0], "Bash", {"command": "echo hi"}), "PreToolUse", capsys
+    )
+    reply = json.loads(out)["hookSpecificOutput"]
+    assert code == 0 and reply["permissionDecisionReason"] == "admission refused: ConfigError"
+    assert_no_marker(admitted, capsys)
+
+
+def test_json_constant_is_not_echoed(admitted: tuple) -> None:
+    with pytest.raises(ValueError, match="^non-finite JSON constant$"):
+        guard.strict_json(b'{"a": Infinity}')
+
+
+def test_probe_prints_its_own_verdicts_but_only_the_class_of_other_errors(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    monkeypatch.syspath_prepend(str(TOOLS))
+    probe = cw.sibling("codex_hook_probe")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["probe", "--config", "c.json", "--cwd", ".", "--role", "r", "--report", "r.json"],
+    )
+    monkeypatch.setattr(probe, "probe", lambda *args: (_ for _ in ()).throw(ValueError(MARKER)))
+    assert probe.main() == 1
+    err = capsys.readouterr().err
+    assert MARKER not in err and "ValueError (text withheld)" in err
+    monkeypatch.setattr(
+        probe, "probe", lambda *args: (_ for _ in ()).throw(probe.ProbeError("canary FAILED"))
+    )
+    assert probe.main() == 1 and "canary FAILED" in capsys.readouterr().err

@@ -42,6 +42,33 @@ EVENTS = {
     "PostModelRequest": "post_model_request",
     "PostToolUse": "post_tool_use",
 }
+# Protocol-bound (docs/note/N205): PostModelRequest input keys per tested Codex
+# release. The 0.171.0 generated schema adds required keys; 0.169.x events keep the older shape.
+POST_MODEL_KEYS = frozenset(("status", "error", "token_usage"))
+POST_MODEL_KEYS_0171 = frozenset(
+    ("response_id", "attempt_number", "kind", "request_id", "thread_id")
+)
+POST_MODEL_STATUSES = ("completed", "failed", "cancelled")
+POST_MODEL_KINDS = ("sampling", "foreground_compaction", "background_compaction")
+POST_MODEL_SINCE = (0, 171, 0)
+
+
+def version_tuple(value: object) -> tuple[int, int, int]:
+    """Parse an exact release version; anything else is refused, never guessed."""
+    match = re.fullmatch(r"([0-9]+)\.([0-9]+)\.([0-9]+)", value) if isinstance(value, str) else None
+    if match is None:
+        raise ValueError("tested_codex_version must be an exact release version")
+    major, minor, patch = (int(part) for part in match.groups())
+    return major, minor, patch
+
+
+def post_model_keys(version: object) -> frozenset[str]:
+    """Exact PostModelRequest keys beyond the common ones for this tested release."""
+    if version_tuple(version) >= POST_MODEL_SINCE:
+        return POST_MODEL_KEYS | POST_MODEL_KEYS_0171
+    return POST_MODEL_KEYS
+
+
 OPTION_KEYS = (
     "policy_dir",
     "guard_config",
@@ -363,6 +390,8 @@ def prepare(worker: Mapping[str, Any]) -> Path:
         "task_file": worker.get("hooks", {}).get("task_file"),
         "home": cx["home"],
         "thread_id": worker.get("thread_id"),
+        # The guard selects the exact PostModelRequest input shape from this release.
+        "tested_codex_version": cx["tested_codex_version"],
         "digest": fingerprint(root, opts),
     }
     no_links(policy)
@@ -419,6 +448,10 @@ def read_receipts(
                 context = item["input_tokens"]
                 if context is not None and (type(context) is not int or context < 0):
                     raise ValueError("invalid context receipt")
+            elif item["type"] == "model_request":
+                # Compaction receipts never feed the context figure.
+                if item["kind"] not in POST_MODEL_KINDS[1:]:
+                    raise ValueError("invalid model request receipt")
             elif item["type"] == "image_expected":
                 expected.add(item["call_id"])
             elif item["type"] == "image":
@@ -436,9 +469,9 @@ def read_receipts(
                 transfers.append((source, image_destination(cx, thread or "", source.name)))
                 received.add(item["call_id"])
     if expected - received:
+        # Call ids are event values: report the count only.
         raise ValueError(
-            "image admission has no successful custody receipt: "
-            + ", ".join(sorted(expected - received))
+            f"image admission has no successful custody receipt for {len(expected - received)} call(s)"
         )
     # Every receipt is valid before the first irreversible move.
     for source, destination in transfers:
@@ -446,7 +479,10 @@ def read_receipts(
             move_image(source, destination)
         except (OSError, ValueError) as exc:
             done = ", ".join(moved) or "none"
-            raise CustodyError(f"{exc}; completed transfers: {done}", moved) from exc
+            # The OS error text names the call-id path: class only; `done` lists custody results.
+            raise CustodyError(
+                f"image transfer failed ({type(exc).__name__}); completed transfers: {done}", moved
+            ) from exc
         moved.append(str(destination))
     return context, moved
 
@@ -492,7 +528,7 @@ def move_image(source: Path, destination: Path) -> None:
     no_links(destination)
     original = source.stat()
     if not stat.S_ISREG(original.st_mode) or original.st_nlink != 1:
-        raise ValueError(f"image source must be a regular unshared file: {source}")
+        raise ValueError("image source must be a regular unshared file")
     destination.parent.mkdir(parents=True, exist_ok=True)
     no_links(destination)
     temporary = destination.with_name("." + uuid.uuid4().hex + ".moving")
@@ -506,7 +542,7 @@ def move_image(source: Path, destination: Path) -> None:
         if file_digest(source) != file_digest(temporary) or identity(source.stat()) != identity(
             original
         ):
-            raise ValueError(f"image changed during custody transfer: {source}")
+            raise ValueError("image changed during custody transfer")
         publish(temporary, destination)
         committed = True
         if temporary.exists():
