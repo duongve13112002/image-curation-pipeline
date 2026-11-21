@@ -14,7 +14,7 @@ B .git junction to main .git -> D:\...\.tmp\rv-toolp3\s\wt-b
 C _alive(4 System, alive): False
 C _alive(own pid): True
 C OpenProcess(4) handle: 0 GetLastError: 5
-D back-pointer: D:/Project_github/image-curation-pipeline/.tmp/worktrees/toolp3/.git | real resolution: D:\Project_github\image-curation-pipeline
+D back-pointer: <project>/.tmp/worktrees/toolp3/.git | real resolution: <project>
 ```
 
 ## Findings
