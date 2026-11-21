@@ -36,6 +36,7 @@ PIPELINE_STAGES: tuple[str, ...] = (
     "SJ",  # `silver-judge` mode (T-022c: agent CLI jobs on the silver disagreement sheets)
     "KJ",  # `keyword-judge` mode (T-022d: agent CLI jobs on the keyword-visibility sheets)
     "APPLY",  # separate apply script
+    "RT",  # `python -m curation.ground_truth review-truth` (T-025: the evaluation-only review_truth table)
 )
 ALL_STAGES: tuple[str, ...] = (*PIPELINE_STAGES, "CORE", "GUIDE")
 
@@ -281,6 +282,8 @@ READ_RULES: tuple[ReadRule, ...] = (
     ),  # `decide` reads only the verdict format (T-012 piece 3)
     ReadRule("review.batch_size", ("RX",)),
     ReadRule("review.user_path.folder", ("RI", "RX")),
+    # T-025: the review-truth builder only; never FIT (decision 402: no fit reads the table)
+    ReadRule("review.truth.**", ("RT",)),
     ReadRule("review.contact_sheet.format", ("RX",)),
     ReadRule("review.contact_sheet.jpeg_quality", ("RX",), when=("review.contact_sheet.format", "jpeg")),
     ReadRule("review.contact_sheet.grid", ("RX",)),
