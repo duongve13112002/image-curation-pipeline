@@ -90,7 +90,7 @@ filters:
   text_heavy: {threshold: fit_from_gt}   # gap G: fit not_run
   ai_detected: {threshold: fit_from_gt}  # gap G: fit not_run
   nsfw:
-    nudenet_cuts: {suggestive: fit_from_gt, explicit: fit_from_gt}   # gap G: unconfirmed / not_run; needs a code change to read nsfw_level (evidence/nsfwfit/summary.md)
+    nudenet_cuts: {suggestive: fit_from_gt, explicit: fit_from_gt}   # gap G: evidence-only keys, no S5 rule reads them and the benchmark fit no longer reads NudeNet (T-NSFWSIG, decision 409). The soft cut is `safe_labels` + `safe_probability_max` on `nsfw_level`: not set here, it stays a sentinel until the NSFW prevalence is measured (decisions 224, 376); then decision 412 writes it into curation.server.fitted.yaml with its evidence report (evidence/nsfwfit/summary.md)
 
 router:
   # calibrator and candidate_p_min: dev-tested, in curation.server.fitted.yaml (gap B stays: refit on production data and the main model)

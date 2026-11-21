@@ -278,6 +278,22 @@ def test_s5_nsfw_rejects_when_the_profile_does_not_require_a_second_model_or_a_s
     assert next(o for o in other.outcomes if o.name == "nsfw").notes["capped_to_review"] == 1
 
 
+def test_s5_nsfw_reads_only_nsfw_level_so_a_nudenet_row_does_not_lift_the_reject_cap(root: Path) -> None:
+    """T-NSFWSIG (decision 409): `NSFW_SIGNALS` is `("nsfw_level",)`, so the NudeNet rows S2 writes are not read here and an
+    explicit reject stays `review` under `reject_requires_two_models: true` (R-001). The cap lifts only when a later change
+    adds the second model to the signal list, as the test above does with a stand-in."""
+    from curation.flags.filters import NSFW_SIGNALS
+
+    assert NSFW_SIGNALS == ("nsfw_level",)
+    images = nsfw_images()
+    x = s5_inputs(images)
+    for signal in ("nudenet_suggestive", "nudenet_explicit"):
+        x.scores[signal] = ScoreColumn(np.array([3]), np.array([1.0]), [None], "repo/nudenet@rev:0")
+    got = compute_flags(only(s5_settings(root), "nsfw"), x)
+    assert next(r for r in got.rows if r.flag == "nsfw_explicit").action == "review"
+    assert next(o for o in got.outcomes if o.name == "nsfw").notes["capped_to_review"] == 1
+
+
 def test_s5_nsfw_a_label_mapped_to_review_uses_the_uncertain_action(root: Path) -> None:
     images = nsfw_images()
     s = s5_settings(

@@ -169,13 +169,53 @@ def test_a_cut_of_zero_is_refused_because_the_profile_needs_one_above_zero() -> 
 
 
 # ---- the pair and the hash -----------------------------------------------------------------------------------------------
-def test_without_the_pair_the_fit_has_two_results_and_the_view_and_digest_are_unchanged() -> None:
+def test_the_fit_reads_nsfw_level_and_never_the_nudenet_signal() -> None:
+    """T-NSFWSIG (decision 409): a perfectly separating `nudenet_suggestive` over uninformative probabilities gives no
+    cut, and probabilities that separate give the cut whatever the NudeNet rows say."""
+    flat = (0.7, 0.1, 0.1, 0.1)
+    swapped = [
+        SoftImage(
+            i.split,
+            i.content_id,
+            {"nudenet_suggestive": 1.0 if i.labels["nsfw"] == POS else 0.0},
+            "high",
+            i.labels,
+            flat,
+        )
+        for i in world().images
+    ]
+    blind = safe_fit(world_=data(swapped, MODEL_LABELS))
+    assert blind.status == NOT_RUN and not blind.values and "no cut reaches" in blind.reason
+    misleading = [
+        SoftImage(
+            i.split,
+            i.content_id,
+            {"nudenet_suggestive": 0.0 if i.labels["nsfw"] == POS else 1.0},
+            i.nsfw_label,
+            i.labels,
+            i.nsfw_p,
+        )
+        for i in world().images
+    ]
+    assert safe_fit(world_=data(misleading, MODEL_LABELS)).values[SAFE_KEY] == pytest.approx(6e-4)
+    only_nude = [
+        SoftImage(i.split, i.content_id, {"nudenet_suggestive": 1.0}, i.nsfw_label, i.labels)
+        for i in world().images
+    ]
+    assert safe_fit(world_=data(only_nude, MODEL_LABELS)).status == NOT_RUN
+
+
+def test_a_profile_without_the_pair_gets_a_not_run_that_names_the_keys() -> None:
     plain = soft_settings(**{"ground_truth.min_items_per_class": 3})
     assert plain.nsfw_safe_labels is None and "nsfw_safe_labels" not in plain.view()
-    assert [r.name for r in fit_nsfw_benchmark(plain, labels(), world(), {})] == [
-        "soft.nsfw_level_map",
-        "soft.nsfw_nudenet",
-    ]
+    results = fit_nsfw_benchmark(plain, labels(), world(), {})
+    assert [r.name for r in results] == ["soft.nsfw_level_map", SAFE_P]
+    cut = results[1]
+    assert cut.status == NOT_RUN and not cut.values
+    assert "filters.nsfw.safe_labels" in cut.reason and SAFE_KEY in cut.reason
+
+
+def test_with_the_pair_the_view_and_digest_carry_the_labels() -> None:
     asked = ss()
     assert asked.nsfw_safe_labels == ("neutral",) and asked.view()["nsfw_safe_labels"] == ["neutral"]
     assert [r.name for r in fit_nsfw_benchmark(asked, labels(), world(), {})][-1] == SAFE_P
@@ -218,9 +258,7 @@ def test_the_run_fits_the_cut_resumes_and_a_changed_probability_or_label_set_rec
             store, fit_settings(), defect_inputs(sources), ss(), label_settings=labels()
         )
         got = {r.name: r for r in first if r.name.startswith("soft.nsfw")}
-        assert (
-            set(got) == {"soft.nsfw_level_map", "soft.nsfw_nudenet", SAFE_P} and got[SAFE_P].status == FITTED
-        )
+        assert set(got) == {"soft.nsfw_level_map", SAFE_P} and got[SAFE_P].status == FITTED
         assert resumed == []
         _, again = run_experiments(
             store, fit_settings(), defect_inputs(sources), ss(), label_settings=labels()

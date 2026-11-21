@@ -574,6 +574,13 @@ Behaviour: [G-ground-truth](stages/G-ground-truth.md#labels-from-provenance-synt
 - The prevalence stays a sentinel (decision 224); the run reports the grid 0.01, 0.03, 0.10, 0.30 on scratch overlays and adopts nothing.
 - `nudenet_explicit` is not used: a binary label cannot show the explicit class, and S5 has no rule for it.
 
+## T-NSFWSIG: the benchmark NSFW fit reads `nsfw_level` only (decisions 409, 412; PM decisions pending user review where marked)
+
+- Removed: the benchmark `soft.nsfw_nudenet` experiment (`SIGNAL = "nudenet_suggestive"`, AUC 0.65 against 0.87 for `nsfw_level`; it flagged 2 of 528 dev positives). `soft.nsfw_safe_probability` is now always the second benchmark experiment; a profile without the pair gets a `not_run` naming `safe_labels` and `safe_probability_max` (it used to get no result). The silver-label `fit_nsfw_nudenet` stays as evidence. No profile key was added: `nsfw_level` is the wire name of the S2 head (protocol-bound) and the pair already selects it.
+- S5 reads only `nsfw_level` (`NSFW_SIGNALS`), so under `reject_requires_two_models: true` every explicit reject is capped to `review`; documented in S5, S2 and the contracts and pinned by a test. No model change (S44).
+- No value adopted (PM decision, R-004): the server's `safe_probability_max` stays the sentinel until the NSFW prevalence is measured (decisions 224, 376), then decision 412 writes the refit value into `configs/curation.server.fitted.yaml`. The benchmark tables `data/nsfwfit/` no longer exist; the refit needs a new S2 run (separate authorization).
+- Hash effect: none; the benchmark NSFW shard digest and every setting hash are unchanged (no pin moves). A fit run directory written before this change resumes its old shard, which still holds `soft.nsfw_nudenet`: refit under a new run id.
+
 ## T-ANTHFIX: the cloud S7 request is built from documented rules (2026-11-15)
 
 - Cause of the 20 paid, 0 answered requests of `row8b-route-2`: sampling values the API version `2026-10-21` removed, an answer schema with a `$comment` (and, unseen, numeric ranges) that the grammar refuses, and a drop bound that shrank with every drop so the 4th 400 was never read (`client.py`). Primary pages: N127, N128.
