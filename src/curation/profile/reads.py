@@ -280,7 +280,7 @@ READ_RULES: tuple[ReadRule, ...] = (
         "review.verdict_schema", ("RX", "RV", "S8")
     ),  # `decide` reads only the verdict format (T-012 piece 3)
     ReadRule("review.batch_size", ("RX",)),
-    ReadRule("review.user_path.folder", ("RI",)),
+    ReadRule("review.user_path.folder", ("RI", "RX")),
     ReadRule("review.contact_sheet.format", ("RX",)),
     ReadRule("review.contact_sheet.jpeg_quality", ("RX",), when=("review.contact_sheet.format", "jpeg")),
     ReadRule("review.contact_sheet.grid", ("RX",)),

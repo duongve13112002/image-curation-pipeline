@@ -10,6 +10,7 @@ from __future__ import annotations
 from typing import Any, cast
 
 from curation.components import component_problem
+from curation.review_paths import is_review_artifact_stem
 from curation.source_mode import ROOT_LEVEL_IMAGES_RETIRED
 
 from .enums import (
@@ -110,6 +111,9 @@ class _ReviewFolder(Str):
         problem = component_problem(folder, what=path)
         if problem is not None:
             ctx.error("name", path, node.mark, problem)
+            return INVALID
+        if is_review_artifact_stem(folder):
+            ctx.error("name", path, node.mark, f"{folder!r} is reserved for a review artifact")
             return INVALID
         return folder
 

@@ -13,8 +13,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Iterator
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any
 
 import pyarrow as pa
@@ -40,6 +40,7 @@ from curation.decision.verdicts import (
     merged,
     stored_key,
 )
+from curation.review_paths import IMPORT_REFUSALS_FILE
 from curation.storage import Storage, shard_id_for
 
 from .audit import (
@@ -53,14 +54,16 @@ from .audit import (
     report_rows,
     report_table,
 )
-from .export import BATCH_FILE, VERDICT_FILE, _put, _put_table, numbered, read_parquet, review_prefix
+from .export import BATCH_FILE, _put, _put_table, numbered, read_parquet, review_prefix, verdict_files
 from .settings import ReviewSettings
 
-IMPORT_REFUSALS_FILE = "import-refusals.parquet"  # protocol-bound: latest source mismatch of this run
 IMPORT_REFUSALS_SCHEMA = pa.schema(
     [
-        pa.field(name, pa.string(), nullable=False)
-        for name in ("file", "expected_source", "declared_source", "reason", "file_sha256")
+        *(
+            pa.field(name, pa.string(), nullable=False)
+            for name in ("file", "expected_source", "declared_source", "reason", "file_sha256")
+        ),
+        pa.field("refused_at", pa.string()),  # UTC ISO 8601; pre-history records carry no timestamp
     ]
 )
 
@@ -80,18 +83,6 @@ class ImportReport:
     audit_committed: bool = False
 
 
-def _verdict_files(store: Storage, prefix: str, user_prefix: str) -> Iterator[tuple[str, int, str]]:
-    # List from the run prefix once so POSIX listing excludes nested links, including a linked user folder.
-    sources = {prefix: AGENT, user_prefix: USER}
-    for page in store.list_pages(prefix):
-        for item in page.items:
-            folder, _, filename = item.key.rpartition("/")
-            source = sources.get(folder)
-            number = VERDICT_FILE.fullmatch(filename)
-            if source is not None and number is not None:
-                yield source, int(number[1]), item.key
-
-
 def _read_verdict_table(raw: bytes, name: str) -> pa.Table:
     try:
         table = pq.read_table(pa.BufferReader(raw))
@@ -107,14 +98,14 @@ def _read_verdict_table(raw: bytes, name: str) -> pa.Table:
         raise DecisionInputError(f"{name}: a column has the wrong type ({exc})") from exc
 
 
-def _verdict_table(store: Storage, name: str, expected: str, prefix: str, user_prefix: str) -> pa.Table:
+def _verdict_table(store: Storage, name: str, expected: str, prefix: str, user_folder: str) -> pa.Table:
     raw = store.backend.read(name)
     table = _read_verdict_table(raw, name)
     opposite = USER if expected == AGENT else AGENT
     if opposite in table["source"].unique().to_pylist():
         reason = f"{name}: source {opposite!r} is refused here; expected {expected!r}"
         if opposite == USER:
-            destination = f"{user_prefix}/{name.rpartition('/')[2]}"
+            destination = f"{prefix}/{user_folder}/{name.rpartition('/')[2]}"
             reason += f". Move legacy user verdict files to {destination} (split mixed files by source) and rerun review-import"
         refusal = {
             "file": name,
@@ -122,12 +113,12 @@ def _verdict_table(store: Storage, name: str, expected: str, prefix: str, user_p
             "declared_source": opposite,
             "reason": reason,
             "file_sha256": hashlib.sha256(raw).hexdigest(),
+            "refused_at": datetime.now(UTC).isoformat(timespec="microseconds"),
         }
-        _put_table(
-            store,
-            f"{prefix}/{IMPORT_REFUSALS_FILE}",
-            pa.Table.from_pylist([refusal], schema=IMPORT_REFUSALS_SCHEMA),
-        )
+        history_key = f"{prefix}/{IMPORT_REFUSALS_FILE}"
+        history = read_parquet(store, history_key).to_pylist() if store.stat(history_key) is not None else []
+        history.append(refusal)
+        _put_table(store, history_key, pa.Table.from_pylist(history, schema=IMPORT_REFUSALS_SCHEMA))
         raise DecisionInputError(reason)
     return table
 
@@ -238,7 +229,6 @@ def import_verdicts(
     give the same accumulated rows."""
     report = ImportReport()
     prefix = review_prefix(run_id)
-    user_prefix = f"{prefix}/{rs.user_folder}"
     batches = numbered(store, prefix, BATCH_FILE)
     stage_hash = digest_parts(
         "agent_reviews.stage.v2", rs.verdict_schema
@@ -255,8 +245,9 @@ def import_verdicts(
         if is_audit_batch(table):
             audit_batches[n] = table
     seen: set[tuple[str, int]] = set()
-    for expected, n, name in sorted(_verdict_files(store, prefix, user_prefix)):
-        verdicts = _verdict_table(store, name, expected, prefix, user_prefix)
+    ignored: list[str] = []
+    for expected, n, name in sorted(verdict_files(store, prefix, rs.user_folder, ignored=ignored)):
+        verdicts = _verdict_table(store, name, expected, prefix, rs.user_folder)
         if (expected, n) in seen:
             raise DecisionInputError(f"{name}: multiple {expected} verdict files answer batch {n}")
         seen.add((expected, n))
@@ -271,6 +262,13 @@ def import_verdicts(
         else:
             fresh.extend({**r, "stage_hash": stage_hash} for r in rows)
         report.files.append(name)
+    report.notes.extend(
+        f"ignored verdict file outside the submission paths or naming contract: {key}"
+        for key in sorted(ignored)
+    )
+    history_key = f"{prefix}/{IMPORT_REFUSALS_FILE}"
+    if store.stat(history_key) is not None:
+        report.notes.append(f"earlier source refusals are recorded in {history_key}")
     report.n_rows = len(fresh)
     report.audit_rows = len(fresh_audit)
     if audit_batches or fresh_audit:

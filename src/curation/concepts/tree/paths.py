@@ -11,6 +11,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Sequence
 
+from curation.review_paths import CONCEPT_TREE
 from curation.storage import Storage
 from curation.storage.errors import StorageKeyError
 from curation.storage.keys import local_path
@@ -50,7 +51,7 @@ def tree_keys(store: Storage, source_ids: Sequence[str], run_id: str) -> list[st
             keys.extend(f"{shard_dir(stage, shard, spread)}/{_ATTEMPT}/{name}" for name in names)
             keys.append(state_key(stage, shard))
         slug = review_slug(source_id)
-        keys.append(f"review/{run_id}/concept-tree/{slug}/batch-{'9' * _BATCH_NUMBER_DIGITS}.parquet")
+        keys.append(f"review/{run_id}/{CONCEPT_TREE}/{slug}/batch-{'9' * _BATCH_NUMBER_DIGITS}.parquet")
     return keys
 
 

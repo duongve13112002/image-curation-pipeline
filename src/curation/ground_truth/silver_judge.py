@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 import threading
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
@@ -44,6 +43,7 @@ from curation.review.run import (
     _Runner,
     load_attempts,
 )
+from curation.review_paths import DISPATCH_SILVER, SILVER_VERDICT_FILE
 from curation.storage import Storage
 
 from .errors import SilverError
@@ -52,12 +52,6 @@ from .silver import family_of
 from .silver_prompt import FIELD_SPECS, OPTIONS, SILVER_FIELDS
 from .silver_review import SILVER_BATCH_FILE, _put
 
-SILVER_VERDICT_FILE = re.compile(
-    r"silver-verdicts-([0-9]+)-([0-9a-f]{16})\.parquet"
-)  # protocol-bound: never matches `verdicts-<n>.parquet`
-DISPATCH_SILVER = (
-    "dispatch-silver"  # protocol-bound: the call records of the silver judge, apart from S8's `dispatch`
-)
 UNSURE = "unsure"  # protocol-bound: the value of a judge that cannot tell (a judgment, never a label)
 AGENT_KEY_CHARS = (
     16  # protocol-bound: hex characters of the agent key in a verdict file name (a name, not a secret)

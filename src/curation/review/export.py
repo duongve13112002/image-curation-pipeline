@@ -41,10 +41,13 @@ from curation.decision.inputs import DecisionInputs, digest_parts
 from curation.decision.run import STALE_VERDICT, committed_shards
 from curation.decision.settings import DecisionSettings
 from curation.decision.tables import DECISIONS_FILE, OCCURRENCE, QUEUE_FILE, STR_LIST
-from curation.decision.verdicts import AGENT, bound_key, effective
+from curation.decision.verdicts import AGENT, USER, bound_key, effective
 from curation.export import ExportSettings
 from curation.export.manifest import remove_of
 from curation.profile.paths import run_id_problem
+from curation.review_paths import BATCH_FILE as BATCH_FILE
+from curation.review_paths import BATCH_STEM, VERDICT_STEM
+from curation.review_paths import VERDICT_FILE as VERDICT_FILE
 from curation.storage import Storage
 from curation.storage.tables import write_parquet
 
@@ -109,8 +112,6 @@ PENDING, FLAGGED = "pending", "flagged"  # protocol-bound: `review_queue.status`
 DECODED = "ok"  # protocol-bound: `files.status` of a decoded file, the only one with a thumbnail
 SECOND_JUDGE = "second_judge"  # protocol-bound: `review_queue.status` of an unconfirmed reject (decision 375)
 MONITOR_COLUMN = "monitor_sample"
-BATCH_FILE = re.compile(r"batch-([0-9]+)\.parquet")
-VERDICT_FILE = re.compile(r"verdicts-([0-9]+)\.parquet")
 _EXT = {"png": "png", "jpeg": "jpg"}  # protocol-bound: file extension of a contact sheet by format
 
 
@@ -135,6 +136,25 @@ def numbered(store: Storage, prefix: str, pattern: re.Pattern[str]) -> dict[int,
 
 def read_parquet(store: Storage, key: str) -> pa.Table:
     return pq.read_table(pa.BufferReader(store.backend.read(key)))
+
+
+def verdict_files(
+    store: Storage, prefix: str, user_folder: str, *, ignored: list[str] | None = None
+) -> Iterator[tuple[str, int, str]]:
+    """Discover verdicts in the two exact submission paths and optionally collect ignored candidates."""
+    sources = {prefix: AGENT, f"{prefix}/{user_folder}": USER}
+    # List from the run prefix so POSIX listing skips linked children, including a linked user folder.
+    for page in store.list_pages(prefix):
+        for item in page.items:
+            folder, _, filename = item.key.rpartition("/")
+            source = sources.get(folder)
+            number = VERDICT_FILE.fullmatch(filename)
+            if source is not None and number is not None:
+                yield source, int(number[1]), item.key
+            elif ignored is not None:
+                folded = filename.casefold()
+                if folded.startswith(f"{VERDICT_STEM}-") and folded.endswith(".parquet"):
+                    ignored.append(item.key)
 
 
 def cross_family_sampled(seed: int, run_id: str, number: int, fraction: float) -> bool:
@@ -444,7 +464,7 @@ def export_review(
     prefix = review_prefix(run_id)
     report = ExportReport()
     held = numbered(store, prefix, BATCH_FILE)
-    answered = set(numbered(store, prefix, VERDICT_FILE))
+    answered = {n for _, n, _ in verdict_files(store, prefix, rs.user_folder)}
     # an item is (occurrence, content): the bytes at a path can change, and the new image was never in those batches
     outstanding: set[tuple[str, str, str | None]] = set()
     sent: set[tuple[str, str, str | None]] = set()
@@ -607,7 +627,7 @@ def export_review(
     ) -> None:
         """Render and write batch `number` (its sheet, then its table: the table's existence makes the batch). An audit batch
         (rows carrying `audit`) has its own digest and no cross-family check (it measures removals, no second judge)."""
-        sheet_key = f"{prefix}/batch-{number}.{_EXT[rs.format]}"
+        sheet_key = f"{prefix}/{BATCH_STEM}-{number}.{_EXT[rs.format]}"
         occs = [(r["occurrence_id"]["source_id"], r["occurrence_id"]["relative_path"]) for r in chunk]
         # decision 375: the families that already judged a second-judge item are barred from its batch
         excluded = sorted(
@@ -681,7 +701,7 @@ def export_review(
             sheet_key,
             contact_sheet(images, rs) if labels is None else contact_sheet(images, rs, labels),
         )
-        key = f"{prefix}/batch-{number}.parquet"  # written last: its existence makes the batch
+        key = f"{prefix}/{BATCH_STEM}-{number}.parquet"  # written last: its existence makes the batch
         _put_table(store, key, pa.Table.from_pylist(rows, schema=BATCH_SCHEMA))
         report.written.append(key)
         report.items += len(chunk)

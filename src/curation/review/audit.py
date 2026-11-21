@@ -33,6 +33,10 @@ from typing import Any
 
 import pyarrow as pa
 
+from curation.review_paths import REPORT_MARKDOWN as REPORT_MARKDOWN
+from curation.review_paths import REPORT_PARQUET as REPORT_PARQUET
+from curation.review_paths import UNAUDITABLE_FILE
+
 from .monitor import Candidate, ItemKey, SampleBuilder
 
 S = pa.string()
@@ -52,16 +56,9 @@ AUDIT_STAGE, AUDIT_FILE = (
     "audit_reviews",
     "audit_reviews.parquet",
 )  # protocol-bound: stage and file of the audit verdicts
-UNAUDITABLE_FILE = (
-    "audit-unauditable.parquet"  # protocol-bound: file under review/<run>/ (reasons with no thumbnail)
-)
 UNAUDITABLE_TITLE = (
     "Not auditable by image, decided by file checks"  # protocol-bound: heading of the report section
 )
-REPORT_PARQUET, REPORT_MARKDOWN = (
-    "audit-report.parquet",
-    "audit-report.md",
-)  # protocol-bound: files under review/<run>/
 
 AUDIT = pa.struct(
     [

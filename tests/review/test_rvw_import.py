@@ -4,6 +4,7 @@ decide) resolves the queue."""
 from __future__ import annotations
 
 import hashlib
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -235,6 +236,8 @@ def test_source_mismatch_refuses_the_import_and_records_the_file(root: Path, in_
     with pytest.raises(DecisionInputError, match=f"source '{declared}' is refused") as refused:
         import_verdicts(store, D, RS, w, "run-a")
     record = read_parquet(store, "review/run-a/import-refusals.parquet").to_pylist()
+    recorded_at = record[0].pop("refused_at")
+    assert datetime.fromisoformat(recorded_at).utcoffset() == timedelta(0)
     assert record == [
         {
             "file": key,
@@ -246,6 +249,53 @@ def test_source_mismatch_refuses_the_import_and_records_the_file(root: Path, in_
     ]
     for stage in ("agent_reviews", "audit_reviews"):
         assert store.read_state(stage, shard_id_for(stage, "all")) is None
+
+
+@pytest.mark.parametrize(("configured", "present"), [("User", "user"), ("owner", "user")])
+def test_listed_verdict_outside_configured_paths_is_reported_without_authority(
+    root: Path, configured: str, present: str
+) -> None:
+    store, w = ready(root)
+    vals = values()
+    vals["review"]["user_path"]["folder"] = configured
+    key = f"review/run-a/{present}/verdicts-1.parquet"
+    put(store, key, [judged("dogs/2.jpg", "reject", source="user", agent=None)])
+    report = import_verdicts(store, D, ReviewSettings.from_values(vals), w, "run-a")
+    assert report.files == [] and stored(store) == []
+    assert len(report.notes) == 1 and report.notes[0].endswith(key)
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_refusal_history_appends_and_success_keeps_it(root: Path, legacy: bool) -> None:
+    store, w = ready(root)
+    history_key = "review/run-a/import-refusals.parquet"
+    key = "review/run-a/verdicts-1.parquet"
+    user = judged("dogs/2.jpg", "reject", source="user", agent=None)
+    put(store, key, [user])
+    digest = hashlib.sha256(store.backend.read(key)).hexdigest()
+    if legacy:
+        row = dict(
+            file=key, expected_source="agent", declared_source="user", reason="legacy", file_sha256=digest
+        )
+        writer = store.open_writer(history_key)
+        write_parquet(writer, pa.Table.from_pylist([row]))
+        writer.commit()
+    for _ in range(2):
+        with pytest.raises(DecisionInputError, match="source 'user' is refused"):
+            import_verdicts(store, D, RS, w, "run-a")
+    history = read_parquet(store, history_key).to_pylist()
+    assert len(history) == 2 + legacy
+    if legacy:
+        assert history[0]["reason"] == "legacy" and history[0]["refused_at"] is None
+    assert [row["file_sha256"] for row in history] == [digest] * len(history)
+    assert all(datetime.fromisoformat(row["refused_at"]).utcoffset() == timedelta(0) for row in history[-2:])
+    saved = store.backend.read(history_key)
+    store.backend.delete(key)
+    put(store, "review/run-a/user/verdicts-1.parquet", [user])
+    report = import_verdicts(store, D, RS, w, "run-a")
+    assert report.committed and report.n_rows == 1
+    assert report.notes == [f"earlier source refusals are recorded in {history_key}"]
+    assert store.backend.read(history_key) == saved
 
 
 def test_legacy_user_file_requires_move_and_preserves_an_already_stored_row(root: Path) -> None:
@@ -278,6 +328,16 @@ def test_user_folder_is_required_in_runtime_settings() -> None:
     vals = values()
     del vals["review"]["user_path"]["folder"]
     with pytest.raises(DecisionConfigError, match=r"review\.user_path\.folder"):
+        ReviewSettings.from_values(vals)
+
+
+@given(
+    st.sampled_from(["dispatch", "dispatch-keyword", "audit-report", "batch-1", "verdicts-7"]), st.booleans()
+)
+def test_user_folder_refuses_review_artifact_names(name: str, upper: bool) -> None:
+    vals = values()
+    vals["review"]["user_path"]["folder"] = name.upper() if upper else name
+    with pytest.raises(DecisionConfigError, match=r"review\.user_path\.folder.*reserved"):
         ReviewSettings.from_values(vals)
 
 

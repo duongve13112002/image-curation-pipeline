@@ -43,7 +43,10 @@ def test_review_user_folder_is_required_by_the_profile(root: Path, ready: dict[s
     assert has_problem(problems_of(root, ready), "review.user_path.folder", "missing_key")
 
 
-@pytest.mark.parametrize(("folder", "code"), [("audit-report.parquet", "pattern"), ("CON", "name")])
+@pytest.mark.parametrize(
+    ("folder", "code"),
+    [("audit-report.parquet", "pattern"), ("CON", "name"), ("dispatch", "name"), ("DiSpAtCh", "name")],
+)
 def test_review_user_folder_must_be_portable_and_cannot_shadow_a_file(
     root: Path, ready: dict[str, Any], folder: str, code: str
 ) -> None:

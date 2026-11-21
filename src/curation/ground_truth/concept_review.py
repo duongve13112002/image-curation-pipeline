@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 import threading
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
@@ -16,6 +15,8 @@ import pyarrow.parquet as pq
 from curation.review.export import contact_sheet, numbered, read_parquet, review_prefix
 from curation.review.run import _Batch, _now
 from curation.review.settings import ReviewSettings
+from curation.review_paths import DISPATCH_PAIR, PAIR_VERDICT_FILE
+from curation.review_paths import PAIR_BATCH_FILE as PAIR_BATCH_FILE
 from curation.storage import Storage, shard_id_for
 from curation.storage.errors import ObjectNotFound
 
@@ -28,7 +29,6 @@ from .keyword_judge import _KeywordRunner, agent_key, judge_identity, questions_
 from .keyword_review import KEYWORD_BATCH_SCHEMA, sheet_identity
 from .silver_review import _put, _put_table
 
-PAIR_BATCH_FILE = re.compile(r"concept-pair-([0-9]+)\.parquet")
 MEMBER = pa.struct(
     [
         pa.field("concept_key", pa.string(), nullable=False),
@@ -37,7 +37,6 @@ MEMBER = pa.struct(
     ]
 )
 PAIR_BATCH_SCHEMA = KEYWORD_BATCH_SCHEMA.append(pa.field("members", pa.list_(MEMBER), nullable=False))
-PAIR_VERDICT_FILE = re.compile(r"concept-pair-verdicts-([0-9]+)-([0-9a-f]{16})\.parquet")
 CONCEPT_STAGE = "concept_pair_judge"
 CONCEPT_SCHEMA = pa.schema(
     [
@@ -124,7 +123,7 @@ def pair_judgment_files(store: Storage, prefix: str) -> dict[int, dict[str, str]
 
 class PairRunner(_KeywordRunner):
     batch_file = PAIR_BATCH_FILE
-    dispatch_dir = "dispatch-concept-pair"
+    dispatch_dir = DISPATCH_PAIR
 
     def _seen(self, n: int, table: pa.Table) -> None:
         if not table.schema.equals(PAIR_BATCH_SCHEMA, check_metadata=False) or table.num_rows == 0:

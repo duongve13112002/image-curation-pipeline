@@ -13,6 +13,7 @@ from curation.components import component_problem
 from curation.decision.errors import DecisionConfigError
 from curation.decision.settings import block_at, fraction_at, int_at, is_int, text_at, value_at
 from curation.profile.enums import USER_REVIEW_FOLDER_PATTERN
+from curation.review_paths import is_review_artifact_stem
 
 FORMATS = ("png", "jpeg")  # protocol-bound: contact sheet encodings (Pillow format names, lower case)
 CHANNEL_MAX = 255  # protocol-bound: an 8-bit colour channel
@@ -88,6 +89,10 @@ class ReviewSettings:
             raise DecisionConfigError(problem)
         if re.fullmatch(USER_REVIEW_FOLDER_PATTERN, user_folder) is None:
             raise DecisionConfigError("review.user_path.folder must use letters, digits, '-' or '_'")
+        if is_review_artifact_stem(user_folder):
+            raise DecisionConfigError(
+                f"review.user_path.folder {user_folder!r} is reserved for a review artifact"
+            )
         enabled = value_at(audit, "review.audit", "enabled")
         if not isinstance(enabled, bool):
             raise DecisionConfigError(f"review.audit.enabled must be true or false, got {enabled!r}")

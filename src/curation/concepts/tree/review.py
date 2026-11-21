@@ -22,6 +22,7 @@ from typing import Any
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from curation.review_paths import CONCEPT_TREE
 from curation.storage import Storage
 from curation.storage.tables import write_parquet
 
@@ -85,7 +86,7 @@ JUDGES = (SOURCE_AGENT, SOURCE_USER)  # protocol-bound: who may sign a verdict
 
 
 def review_prefix(run_id: str, source_id: str) -> str:
-    return f"review/{run_id}/concept-tree/{review_slug(source_id)}"
+    return f"review/{run_id}/{CONCEPT_TREE}/{review_slug(source_id)}"
 
 
 def _numbered(store: Storage, prefix: str, pattern: re.Pattern[str]) -> dict[int, str]:
