@@ -450,8 +450,13 @@ def _review_provider() -> Obj:
                 "status_key": text(),
                 "ok_values": ListOf(item=text(), min_items=1),
                 "denied_key": text(nullable=True),
+                # T-P3B: what a missing denied key means (`ignore`: nothing was refused; `fail`: the attempt fails);
+                # null exactly when `denied_key` is null
+                "denied_absent": enum("ignore", "fail", nullable=True),
             },
         ),
+        # T-P3B: null checks no stderr; else a stderr that holds this text (case-folded) fails the attempt
+        stderr_fail_text=text(nullable=True),
         model=text(),
         effort=text(nullable=True),
         timeout_s=number(min=0, min_open=True),
@@ -459,7 +464,8 @@ def _review_provider() -> Obj:
         call_budget=integer(min=0),  # CLI calls the provider may start for the run, retries included
         retries=integer(min=0),  # extra attempts of a batch whose answer failed (each one spends budget)
         _added={
-            "envelope": "write `envelope: null` to check no envelope, or {status_key, ok_values, denied_key}"
+            "envelope": "write `envelope: null` to check no envelope, or {status_key, ok_values, denied_key, denied_absent}",
+            "stderr_fail_text": "write `stderr_fail_text: null` to check no stderr, or the text whose presence fails an attempt",
         },
     )
 

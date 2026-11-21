@@ -46,7 +46,7 @@ from curation.export import ExportSettings
 from curation.export.manifest import remove_of
 from curation.profile.paths import run_id_problem
 from curation.review_paths import BATCH_FILE as BATCH_FILE
-from curation.review_paths import BATCH_STEM, VERDICT_STEM
+from curation.review_paths import BATCH_STEM, RESERVED_FOLDERS, VERDICT_STEM
 from curation.review_paths import VERDICT_FILE as VERDICT_FILE
 from curation.storage import Storage
 from curation.storage.tables import write_parquet
@@ -151,7 +151,10 @@ def verdict_files(
             number = VERDICT_FILE.fullmatch(filename)
             if source is not None and number is not None:
                 yield source, int(number[1]), item.key
-            elif ignored is not None:
+            elif (
+                ignored is not None
+                and folder.removeprefix(prefix).lstrip("/").partition("/")[0] not in RESERVED_FOLDERS
+            ):
                 folded = filename.casefold()
                 if folded.startswith(f"{VERDICT_STEM}-") and folded.endswith(".parquet"):
                     ignored.append(item.key)

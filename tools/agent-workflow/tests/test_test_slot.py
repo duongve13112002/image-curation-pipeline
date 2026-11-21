@@ -7,11 +7,12 @@ import os
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 from types import ModuleType
 
 import pytest
-from conftest import make_link
+from conftest import make_link, patch_module_sleep
 from hypothesis import given
 from hypothesis import strategies as st
 
@@ -175,7 +176,7 @@ def test_a_worktree_copy_and_the_canonical_script_share_one_directory_one_max_an
     assert not (
         checkouts.locks / "max"
     ).exists()  # `max` stays in the parent a Codex worker cannot write
-    monkeypatch.setattr(checkouts.copy.time, "sleep", stop_waiting)
+    patch_module_sleep(monkeypatch, checkouts.copy, stop_waiting)
     with pytest.raises(Waited):  # the worktree copy sees the canonical lock and waits
         checkouts.copy._acquire()
     held.unlink()
@@ -341,7 +342,7 @@ def test_a_live_lock_the_checker_cannot_query_is_never_deleted(
     lock = checkouts.locks / "slot-0.lock"
     lock.write_text("424242 2026-11-21T00:00:00 elsewhere\n", encoding="ascii")
     monkeypatch.setattr(mod, "NATIVE_WINDOWS", False)
-    monkeypatch.setattr(mod.time, "sleep", stop_waiting)
+    patch_module_sleep(monkeypatch, mod, stop_waiting)
 
     def denied(_pid: int, _signal: int) -> None:
         raise PermissionError(1, "EPERM")
@@ -367,7 +368,7 @@ def test_a_live_lock_of_the_older_flat_layout_still_counts_until_it_ends(
     (checkouts.slots / "max").write_text("1\n", encoding="ascii")
     legacy = checkouts.slots / "slot-0.lock"
     legacy.write_text(f"{os.getpid()} 2026-11-21T00:00:00 old-runner\n", encoding="ascii")
-    monkeypatch.setattr(mod.time, "sleep", stop_waiting)
+    patch_module_sleep(monkeypatch, mod, stop_waiting)
     with pytest.raises(Waited):
         mod._acquire()
     legacy.write_text(f"{finished_pid()} 2026-11-21T00:00:00 old-runner\n", encoding="ascii")
@@ -534,3 +535,86 @@ def test_off_windows_the_error_mode_is_left_alone(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(ts, "NATIVE_WINDOWS", False)
     assert ts._suppress_error_dialogs() is None
     ts._restore_error_mode(None)  # a no-op, no ctypes.windll needed
+
+
+# --- T-P3B: both lock layouts count, an unreadable old lock is live, an impossible PID never crashes ----------------------
+
+
+def test_live_locks_of_both_layouts_together_never_exceed_max(
+    checkouts: Checkouts, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One old flat lock plus two `locks/` locks (one above the index range of `max` 3 minus the old one) fill 3 slots."""
+    mod = checkouts.copy
+    checkouts.locks.mkdir(parents=True)
+    (checkouts.slots / "max").write_text("3\n", encoding="ascii")
+    mine = f"{os.getpid()} 2026-11-21T00:00:00 holder\n"
+    (checkouts.slots / "slot-0.lock").write_text(mine, encoding="ascii")  # old layout
+    (checkouts.locks / "slot-1.lock").write_text(mine, encoding="ascii")
+    (checkouts.locks / "slot-2.lock").write_text(mine, encoding="ascii")  # outside range(3 - 1)
+    patch_module_sleep(monkeypatch, mod, stop_waiting)
+    with pytest.raises(Waited):
+        mod._acquire()
+    assert not (checkouts.locks / "slot-0.lock").exists()  # the lock it took was given back
+    (checkouts.locks / "slot-2.lock").unlink()  # one holder ends: a slot is free
+    assert mod._acquire() == checkouts.locks / "slot-0.lock"
+
+
+def test_an_unreadable_old_lock_counts_as_live(
+    checkouts: Checkouts, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mod = checkouts.copy
+    checkouts.slots.mkdir(parents=True)
+    (checkouts.slots / "max").write_text("1\n", encoding="ascii")
+    legacy = checkouts.slots / "slot-0.lock"
+    patch_module_sleep(monkeypatch, mod, stop_waiting)
+    for text in ("", "not-a-pid\n"):  # no owner text, no integer
+        legacy.write_text(text, encoding="ascii")
+        assert mod._legacy_live() == 1
+        with pytest.raises(Waited):
+            mod._acquire()
+        assert legacy.read_text(encoding="ascii") == text  # never deleted as stale
+
+
+@pytest.mark.parametrize("pid", [0, -1, 2**32, 2**64])
+def test_a_pid_no_process_can_own_is_not_provably_gone_and_never_crashes(
+    monkeypatch: pytest.MonkeyPatch, pid: int
+) -> None:
+    double = Kernel32Double(7, 0)  # would say "exited" if it were asked
+    assert ts._windows_alive(double, lambda: 87, pid) is True
+    assert double.closed == 0
+    if (
+        pid != 2**32
+    ):  # 2**32 is a valid `pid_t` on 64-bit Windows: only the double is asked there, never the OS
+        monkeypatch.setattr(ts, "NATIVE_WINDOWS", False)
+        assert ts._alive(pid) is True
+
+
+def test_stopping_the_wait_of_one_module_leaves_the_process_wide_sleep_alone(
+    checkouts: Checkouts, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CI 44933629366: `monkeypatch.setattr(mod.time, "sleep", ...)` patched the global module, and on POSIX
+    `Popen.wait(timeout)` polls with `time.sleep`, so `finished_pid()` raised `Waited`. Windows waits on a handle and hid it;
+    the identity check below fails on every platform, and the waits after it are what failed on POSIX."""
+    mod = checkouts.copy
+    real_sleep = time.sleep
+    patch_module_sleep(monkeypatch, mod, stop_waiting)
+    assert time.sleep is real_sleep and mod.time.strftime("%Y") == time.strftime("%Y")
+    with pytest.raises(Waited):
+        mod.time.sleep(1)  # the module under test still sees the stop
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.2)"])
+    assert child.wait(timeout=60) == 0  # a timed wait polls with the real sleep on POSIX
+    assert isinstance(finished_pid(), int)
+
+
+def test_a_lock_naming_an_impossible_pid_is_kept_not_a_crash(
+    checkouts: Checkouts, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mod = checkouts.copy
+    checkouts.locks.mkdir(parents=True)
+    (checkouts.slots / "max").write_text("1\n", encoding="ascii")
+    lock = checkouts.locks / "slot-0.lock"
+    lock.write_text(f"{2**70} 2026-11-21T00:00:00 corrupt\n", encoding="ascii")
+    patch_module_sleep(monkeypatch, mod, stop_waiting)
+    with pytest.raises(Waited):
+        mod._acquire()
+    assert lock.exists()

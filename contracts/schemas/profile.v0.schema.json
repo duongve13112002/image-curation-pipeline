@@ -1810,6 +1810,7 @@
                   "stdin",
                   "answer_key",
                   "envelope",
+                  "stderr_fail_text",
                   "model",
                   "effort",
                   "timeout_s",
@@ -1828,16 +1829,18 @@
                       {
                         "type": "object",
                         "additionalProperties": false,
-                        "required": ["status_key", "ok_values", "denied_key"],
+                        "required": ["status_key", "ok_values", "denied_key", "denied_absent"],
                         "properties": {
                           "status_key": {"type": "string", "minLength": 1},
                           "ok_values": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1},
-                          "denied_key": {"anyOf": [{"type": "string", "minLength": 1}, {"type": "null"}]}
+                          "denied_key": {"anyOf": [{"type": "string", "minLength": 1}, {"type": "null"}]},
+                          "denied_absent": {"anyOf": [{"enum": ["ignore", "fail"]}, {"type": "null"}]}
                         }
                       },
                       {"type": "null"}
                     ]
                   },
+                  "stderr_fail_text": {"anyOf": [{"type": "string", "minLength": 1}, {"type": "null"}]},
                   "model": {"type": "string", "minLength": 1},
                   "effort": {"anyOf": [{"type": "string", "minLength": 1}, {"type": "null"}]},
                   "timeout_s": {"type": "number", "exclusiveMinimum": 0},

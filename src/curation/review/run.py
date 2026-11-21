@@ -47,7 +47,7 @@ from curation.review_paths import DISPATCH, VERDICT_STEM
 from curation.storage import Storage
 
 from .agent_settings import PLACEHOLDERS, AgentSettings, ProviderSettings
-from .answer import AnswerError, checked_table, judge_rows, pick, validator_for
+from .answer import AnswerError, check_stderr, checked_table, judge_rows, pick, validator_for
 from .audit import REP_SUFFIX, is_audit_batch
 from .export import BATCH_FILE, VERDICT_FILE, _put, _put_table, numbered, read_parquet, review_prefix
 from .process import CANCELLED, EXIT, ORPHANS, STILL_RUNNING, ChildResult, run_child, stop_recorded
@@ -811,6 +811,7 @@ class _S8Runner(_Runner):
             return OUTPUT_TRUNCATED, f"standard output is longer than {self.ags.max_capture_bytes} bytes"
         n = batch.number
         try:
+            check_stderr(p, result.stderr, result.stderr_truncated)
             answer = pick(result.stdout, p.answer_key, self.validator, p.envelope)
             prompt_id = (
                 self.ags.audit_prompt_id

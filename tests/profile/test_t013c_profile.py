@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 
+from curation.decision.errors import DecisionConfigError
 from curation.review import AgentSettings
 from profile_helpers import del_path, has_problem, load_data, problems_of, set_path
 
@@ -98,19 +99,31 @@ def test_the_example_checks_the_agy_envelope_and_the_other_entries_check_none(
         "denied_actions",
     )
     assert (
+        agy.envelope.denied_absent == "ignore"
+    )  # T-P3B: the explicit choice of the example (agy lists refusals only when any)
+    assert (
         settings.provider("claude_example").envelope is None
         and settings.provider("codex_example").envelope is None
     )
+    # T-P3B: every example provider states its stderr check; agy names the text its own script fails on
+    assert agy.stderr_fail_text == "partial output"
+    assert settings.provider("claude_example").stderr_fail_text is None
+    assert settings.provider("codex_example").stderr_fail_text is None
 
 
 def test_a_non_default_envelope_loads_and_reaches_the_runner_settings(
     root: Path, ready: dict[str, Any]
 ) -> None:
     set_path(
-        ready, f"{AGY}.envelope", {"status_key": "state", "ok_values": ["OK", "DONE"], "denied_key": None}
+        ready,
+        f"{AGY}.envelope",
+        {"status_key": "state", "ok_values": ["OK", "DONE"], "denied_key": None, "denied_absent": None},
     )
+    set_path(ready, f"{AGY}.stderr_fail_text", "stopped early")
     config = load_data(root, ready, "review-run")
-    envelope = AgentSettings.from_config(config, root).provider("agy_example").envelope
+    provider = AgentSettings.from_config(config, root).provider("agy_example")
+    envelope = provider.envelope
+    assert provider.stderr_fail_text == "stopped early"
     assert envelope is not None and (envelope.status_key, envelope.ok_values, envelope.denied_key) == (
         "state",
         ("OK", "DONE"),
@@ -131,6 +144,9 @@ def test_a_non_default_envelope_loads_and_reaches_the_runner_settings(
         (f"{AGY}.envelope.ok_values", []),
         (f"{AGY}.envelope.ok_values", [""]),
         (f"{AGY}.envelope.denied_key", ""),
+        (f"{AGY}.envelope.denied_absent", "maybe"),
+        (f"{AGY}.stderr_fail_text", ""),
+        (f"{AGY}.stderr_fail_text", 3),
         (f"{AGY}.envelope.unknown_key", 1),
     ],
 )
@@ -142,6 +158,16 @@ def test_a_bad_envelope_is_refused_naming_the_key(
     assert has_problem(problems, path) or any(p.path.startswith(path) for p in problems), [
         (p.path, p.code) for p in problems
     ]
+
+
+def test_a_missing_denied_absent_choice_is_refused_by_the_runner_settings(
+    root: Path, ready: dict[str, Any]
+) -> None:
+    """The profile shape allows null; the runner settings require the choice while `denied_key` is set (cross-key rule)."""
+    set_path(ready, f"{AGY}.envelope.denied_absent", None)
+    config = load_data(root, ready, "review-run")
+    with pytest.raises(DecisionConfigError, match="denied_absent must be one of ignore, fail"):
+        AgentSettings.from_config(config, root)
 
 
 @pytest.mark.parametrize(("path", "value"), REFUSED)
@@ -173,6 +199,7 @@ def test_a_bad_value_is_refused_naming_the_key(
                 "stdin",
                 "answer_key",
                 "envelope",
+                "stderr_fail_text",
                 "model",
                 "effort",
                 "timeout_s",

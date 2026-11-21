@@ -21,6 +21,7 @@ PROVIDER: dict[str, Any] = {
     "stdin": "prompt",
     "answer_key": "result",
     "envelope": None,
+    "stderr_fail_text": None,
     "model": "m-a",
     "effort": "high",
     "timeout_s": 90,
@@ -224,19 +225,30 @@ def test_the_config_hash_follows_every_value_that_decides_a_call(root: Path) -> 
 
 
 # ---- T-REVRUN: `envelope` (override and refusal tests) ----------------------------------------------------------------------
-ENVELOPE = {"status_key": "status", "ok_values": ["SUCCESS"], "denied_key": "denied_actions"}
+ENVELOPE = {
+    "status_key": "status",
+    "ok_values": ["SUCCESS"],
+    "denied_key": "denied_actions",
+    "denied_absent": "ignore",
+}
 
 
 def test_an_envelope_is_taken_from_the_profile(root: Path) -> None:
     e = load(root, providers__a__envelope=ENVELOPE).provider("a").envelope
-    assert e is not None and (e.status_key, e.ok_values, e.denied_key) == (
+    assert e is not None and (e.status_key, e.ok_values, e.denied_key, e.denied_absent) == (
         "status",
         ("SUCCESS",),
         "denied_actions",
+        "ignore",
     )
-    other = {"status_key": "state", "ok_values": ["OK", "DONE"], "denied_key": None}
+    other = {"status_key": "state", "ok_values": ["OK", "DONE"], "denied_key": None, "denied_absent": None}
     e = load(root, providers__a__envelope=other).provider("a").envelope
-    assert e is not None and (e.status_key, e.ok_values, e.denied_key) == ("state", ("OK", "DONE"), None)
+    assert e is not None and (e.status_key, e.ok_values, e.denied_key, e.denied_absent) == (
+        "state",
+        ("OK", "DONE"),
+        None,
+        None,
+    )
     assert load(root).provider("a").envelope is None and load(root).provider("b").envelope is None
 
 
@@ -255,11 +267,47 @@ def test_an_envelope_is_taken_from_the_profile(root: Path) -> None:
         ({**ENVELOPE, "extra": 1}, "unknown key 'extra'"),
         ({"status_key": "status", "denied_key": None}, "ok_values"),
         (Sentinel("design_required"), "envelope"),
+        # T-P3B: the meaning of a missing denied key is an explicit choice that exists exactly when there is a key
+        ({k: v for k, v in ENVELOPE.items() if k != "denied_absent"}, "denied_absent is missing"),
+        ({**ENVELOPE, "denied_absent": None}, "denied_absent must be one of ignore, fail"),
+        ({**ENVELOPE, "denied_absent": "maybe"}, "denied_absent must be one of ignore, fail"),
+        ({**ENVELOPE, "denied_key": None}, "denied_absent must be null while"),
     ],
 )
 def test_a_bad_envelope_is_refused_naming_the_key(root: Path, value: Any, needle: str) -> None:
     with pytest.raises(DecisionConfigError, match=needle):
         load(root, providers__a__envelope=value)
+
+
+def test_denied_absent_fail_is_taken_from_the_profile(root: Path) -> None:
+    e = load(root, providers__a__envelope={**ENVELOPE, "denied_absent": "fail"}).provider("a").envelope
+    assert e is not None and e.denied_absent == "fail"
+
+
+# ---- T-P3B: `stderr_fail_text` (override and refusal tests) -------------------------------------------------------------------
+def test_stderr_fail_text_is_taken_from_the_profile_and_changes_the_hash(root: Path) -> None:
+    base = load(root)
+    assert base.provider("a").stderr_fail_text is None
+    changed = load(root, providers__a__stderr_fail_text="partial output")
+    assert changed.provider("a").stderr_fail_text == "partial output"
+    assert changed.config_hash != base.config_hash
+    assert load(root, providers__a__envelope=ENVELOPE).config_hash != base.config_hash
+    assert (
+        load(root, providers__a__envelope={**ENVELOPE, "denied_absent": "fail"}).config_hash
+        != load(root, providers__a__envelope=ENVELOPE).config_hash
+    )
+
+
+@pytest.mark.parametrize("value", ["", "  ", 3, ["x"], Sentinel("design_required")])
+def test_a_bad_stderr_fail_text_is_refused_naming_the_key(root: Path, value: Any) -> None:
+    with pytest.raises(DecisionConfigError, match="providers.a.stderr_fail_text"):
+        load(root, providers__a__stderr_fail_text=value)
+
+
+def test_a_missing_stderr_fail_text_is_refused(root: Path) -> None:
+    entry = {k: v for k, v in PROVIDER.items() if k != "stderr_fail_text"}
+    with pytest.raises(DecisionConfigError, match="providers.a.stderr_fail_text is missing"):
+        load(root, providers__a=entry)
 
 
 def test_an_envelope_needs_an_answer_key_to_wrap(root: Path) -> None:

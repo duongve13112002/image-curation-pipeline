@@ -48,6 +48,7 @@ ERROR_INVALID_PARAMETER = (
 # Test seam only: None means "the main checkout's directory" (slots_dir). Never a deployment setting.
 SLOTS: Path | None = None
 POLL_SECONDS = 15.0
+WINDOWS_PID_MAX = 2**32 - 1  # protocol-bound: a Windows process id is a DWORD
 NATIVE_WINDOWS = hasattr(sys, "getwindowsversion")
 # safety-bound: SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX. An unattended runner must never
 # block on a dialog, so this is a fixed invariant, not a profile setting.
@@ -147,6 +148,9 @@ def _windows_alive(kernel32: Any, last_error: Callable[[], int], pid: int) -> bo
     account or sandbox) or inspected counts as alive, so its live lock is never deleted."""
     import ctypes
 
+    # T-P3B: a lock text no process can own is never provably gone, and never reaches an OS call that would raise
+    if not 0 < pid <= WINDOWS_PID_MAX:
+        return True
     handle = kernel32.OpenProcess(0x1000, False, pid)
     if not handle:
         return last_error() != ERROR_INVALID_PARAMETER
@@ -168,12 +172,16 @@ def _alive(pid: int) -> bool:
         kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
         kernel32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
         return _windows_alive(kernel32, ctypes.get_last_error, pid)
+    if pid <= 0:  # `kill(0 | -1, 0)` addresses a process group or every process: not a lock owner
+        return True
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
-    except OSError:  # EPERM (another user or sandbox) or anything unknown: the owner may still run
-        return True
+    except OverflowError:
+        return True  # T-P3B: a PID beyond `pid_t`; a lock text alone never proves its owner gone
+    except OSError:
+        return True  # EPERM (another user or sandbox) or anything unknown: the owner may still run
     return True
 
 
@@ -221,13 +229,30 @@ def _legacy_live() -> int:
     return live
 
 
+def _live_locks(slots: Path, *, skip: Path | None = None) -> int:
+    """Lock files of `locks/` whose owner is not provably gone (an unreadable one counts as live); `skip` is the caller's own."""
+    live = 0
+    for lock in slots.glob("slot-*.lock"):
+        if lock == skip:
+            continue
+        try:
+            owner = int(lock.read_text(encoding="ascii").split()[0])
+        except (OSError, ValueError, IndexError):
+            live += 1
+            continue
+        if _alive(owner):
+            live += 1
+    return live
+
+
 def _acquire() -> Path:
     slots = locks_dir()
     slots.mkdir(parents=True, exist_ok=True)
     announced = False
     while True:
         reclaimed = False
-        for index in range(max(0, _limit() - _legacy_live())):
+        legacy = _legacy_live()
+        for index in range(max(0, _limit() - legacy)):
             slot = slots / f"slot-{index}.lock"
             try:
                 fd = os.open(slot, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
@@ -243,6 +268,12 @@ def _acquire() -> Path:
                 continue
             with os.fdopen(fd, "w", encoding="ascii") as handle:
                 handle.write(f"{os.getpid()} {time.strftime('%Y-%m-%dT%H:%M:%S')} {os.getcwd()}\n")
+            # T-P3B: the index range only counts the older flat layout. A live lock of a higher index (left from before `max`
+            # was lowered) or a racing newcomer can still fill the pool: count every live lock of both layouts and give this
+            # one back when the pool is already full (it waits and tries again).
+            if _live_locks(slots, skip=slot) + legacy >= _limit():
+                slot.unlink(missing_ok=True)
+                break
             return slot
         if reclaimed:  # a freed slot is taken now, not after the next poll
             continue
