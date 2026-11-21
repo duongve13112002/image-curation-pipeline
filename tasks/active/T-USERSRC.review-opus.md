@@ -9,7 +9,7 @@
 ## Scope and evidence
 
 - Diff `git diff d1bd850 87edad9` (24 files). Read: `src/curation/review/{import_,settings,export,run}.py`, `src/curation/decision/{policy,verdicts}.py`, `src/curation/storage/posix.py:269-305`, `contracts/README.md`, `docs/run-guide.md`, `docs/stages/S8-policy.md` and the new tests.
-- Probe file (kept, small): `.tmp/rvw-opus/test_probe_usersrc.py`. Run through the canonical limiter `D:/Project_github/image-curation-pipeline/tools/agent-workflow/test_slot.py`, `.venv` Python, `-B -m pytest -q -s -p no:cacheprovider --basetemp .tmp/b -o "pythonpath=src tests/decision tests/stages tests/review"`. Results are quoted below. `.tmp/b` and `TEMP` scratch were removed afterwards.
+- Probe file (kept, small): `.tmp/rvw-opus/test_probe_usersrc.py`. Run through the canonical limiter `tools/agent-workflow/test_slot.py` of the main checkout, `.venv` Python, `-B -m pytest -q -s -p no:cacheprovider --basetemp .tmp/b -o "pythonpath=src tests/decision tests/stages tests/review"`. Results are quoted below. `.tmp/b` and `TEMP` scratch were removed afterwards.
 - My own mutants: `not_run`. The implementer's six killed mutants cover the changed lines I would have mutated: the source check, the merge source, the user and joint reasons, the refusal record and the salt. I used the step budget for the probes below.
 
 ## Findings
@@ -71,7 +71,7 @@
    - Gaps: the agent-folder collision (F3), and no case-fold comparison (F2).
 5. **Legacy files:** refused with an upgrade hint that names the destination and "split mixed files by source". Tested.
 6. **Docs and contracts:** they match the code, except the S8-policy second-judge sentence, which F1 falsifies for user-only answers.
-7. **Main checkout:** `D:/Project_github/image-curation-pipeline` at `ca47e6e`, which descends from `d1bd850`. Neither `review/run.py`, the process code nor the two test files changed between those commits. I ran the 5 named tests once through the canonical limiter, `-n 2 --basetemp .tmp/b`. Result: **`5 passed in 77.13s`**, and `.tmp/b` was removed afterwards.
+7. **Main checkout:** the project root at `ca47e6e`, which descends from `d1bd850`. Neither `review/run.py`, the process code nor the two test files changed between those commits. I ran the 5 named tests once through the canonical limiter, `-n 2 --basetemp .tmp/b`. Result: **`5 passed in 77.13s`**, and `.tmp/b` was removed afterwards.
    - They do not fail without the change.
    - The change does not touch `review/run.py` or process handling either. The implementer's failures therefore point to their session environment, where the sandboxed worker could not stop recorded PIDs. They do not point to this change. I did not rerun them in the worktree; the brief limits that run to the main checkout.
 8. **Tooling:** yes, file this as a tooling defect (P2, tooling, outside this change).
