@@ -24,8 +24,9 @@ from typing import Any, NoReturn
 
 HERE = Path(__file__).resolve().parent
 CONFIG = HERE / "codex_profiles.json"
-# artifact-bound: the limiter directory below the project root; test_slot.SLOTS_PARTS must stay equal (tested).
-SLOT_PARTS = (".tmp", "pm-state", "test-slots")
+# artifact-bound: the lock directory of the limiter below the project root, not its parent, which holds `max`;
+# test_slot.LOCKS_PARTS must stay equal (tested).
+LOCK_PARTS = (".tmp", "pm-state", "test-slots", "locks")
 # Only reader selection uses this seam; tests never mutate the shared sys module.
 READER_PLATFORM = sys.platform
 VENV_READ_GRANT_HELP = (
@@ -530,18 +531,19 @@ def write_paths(
 
 
 def slot_grant(root: Path) -> str:
-    """The project-relative test-slot directory every worker may write, and nothing else of `.tmp/pm-state/`.
+    """The project-relative lock directory every worker may write, and nothing else of `.tmp/pm-state/`.
 
-    The limiter (test_slot.py) keeps one project-wide lock there, also for a worker whose cwd is a worktree; without
-    the grant a sandboxed worker cannot take the slot (errno 13). Created here, so the grant names an existing
-    directory and a worker never needs write access to its parent."""
-    path = root.joinpath(*SLOT_PARTS)
+    The limiter (test_slot.py) keeps its project-wide lock files there, also for a worker whose cwd is a worktree;
+    without the grant a sandboxed worker cannot take the slot (errno 13). `max` stays in the parent, which a worker
+    cannot write, so it cannot change the limit. Created here, so the grant names an existing directory and a worker
+    never needs write access to its parent."""
+    path = root.joinpath(*LOCK_PARTS)
     refuse_link_components(path)
     try:
         path.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         refuse(f"cannot create the test-slot directory: {type(exc).__name__}")
-    return "/".join(SLOT_PARTS)
+    return "/".join(LOCK_PARTS)
 
 
 def refuse_venv_writes(venv_dir: str | Path, areas: Sequence[str | Path], root: Path) -> None:

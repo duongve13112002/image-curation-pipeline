@@ -442,7 +442,8 @@ def observe(event: dict[str, Any], policy: dict[str, Any], directory: Path, kind
         # Enum-checked before anything is stored: a receipt carries only validated typed values, never free text.
         if event["status"] not in host.POST_MODEL_STATUSES:
             raise ValueError("unknown model request status")
-        # Schema types of 0.169.x and 0.171.0 (docs/note/N205): error is a string or null, token_usage an object or null.
+        # Schema types of 0.169.x and 0.171.0 (docs/note/N205): error is a string or null, token_usage an object or
+        # null whose `input_tokens` is a required int64 (this guard additionally refuses a negative count).
         if event["error"] is not None and not isinstance(event["error"], str):
             raise ValueError("invalid model request error type")
         if usage is not None and not isinstance(usage, dict):

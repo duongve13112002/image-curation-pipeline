@@ -671,10 +671,12 @@ def test_extra_deny_paths_accept_absolute_and_root_relative_entries(world: World
 
 
 def test_extra_write_paths_grant_only_the_configured_limiter_folder(world: World) -> None:
-    world.write_config(put(RUNTIME + ["extra_write_paths"], [".tmp/pm-state/test-slots"]))
+    world.write_config(put(RUNTIME + ["extra_write_paths"], [".tmp/pm-state/test-slots/locks"]))
     assert world.start() == 0
     cx = world.entry()["codex"]
-    granted = str(world.root / ".tmp" / "pm-state" / "test-slots")
+    granted = str(
+        world.root / ".tmp" / "pm-state" / "test-slots" / "locks"
+    )  # listed once, merged with the built-in
     assert cx["write"] == [granted] and cx["project_root"] == str(world.root)
     for call in [world.execs()[0], world.sandboxes()[0]]:
         item = next(
@@ -694,11 +696,13 @@ def writable_by(path: Path, grants: list[str], workspace: Path) -> bool:
     return any(path.is_relative_to(Path(root)) for root in [*grants, str(workspace)])
 
 
-def test_every_codex_worker_may_write_exactly_the_slot_directory_of_pm_state(world: World) -> None:
-    """T-TOOLP3: the default config grants nothing, yet the limiter directory is writable and the rest is not."""
+def test_every_codex_worker_may_write_exactly_the_lock_directory_of_pm_state(world: World) -> None:
+    """T-TOOLP3: the default config grants nothing, yet `test-slots/locks` is writable and the rest is not.
+
+    `max` (in the parent) is not writable, so a worker cannot change the project-wide limit (review F4)."""
     assert world.start() == 0
     cx = world.entry()["codex"]
-    slots = world.state / "test-slots"
+    slots = world.state / "test-slots" / "locks"
     assert cx["write"] == [str(slots.resolve())] and slots.is_dir()
     for call in [world.execs()[0], world.sandboxes()[0]]:
         item = next(
@@ -706,10 +710,15 @@ def test_every_codex_worker_may_write_exactly_the_slot_directory_of_pm_state(wor
         )
         table = tomllib.loads(item)["permissions"]["project-worker"]["filesystem"]
         assert [p for p, access in table.items() if access == "write"] == cx["write"]
-    for name in ("test-slots/slot-0.lock", "test-slots/max", "test-slots"):
+    for name in ("test-slots/locks/slot-0.lock", "test-slots/locks"):
         assert writable_by(world.state / name, cx["write"], world.cwd)
     for name in (
         ".",
+        "test-slots",
+        "test-slots/max",  # the limit: readable, never writable by a worker
+        "test-slots/slot-0.lock",  # a lock of the older flat layout
+        "test-slots/locks-other",
+        "test-slots/locksX/slot-0.lock",
         "cli-workers.json",
         "worker-ledger.jsonl",
         "codex-hooks/policy.json",
@@ -725,11 +734,12 @@ def test_the_slot_grant_equals_the_limiters_own_directory_and_is_refused_through
     world: World,
 ) -> None:
     limiter = cw.sibling("test_slot")
-    assert cb.SLOT_PARTS == limiter.SLOTS_PARTS
-    assert (world.root.joinpath(*cb.SLOT_PARTS)) == world.state / "test-slots"
+    assert cb.LOCK_PARTS == limiter.LOCKS_PARTS
+    assert (world.root.joinpath(*cb.LOCK_PARTS)) == world.state / "test-slots" / "locks"
     outside = world.tmp / "outside"
     outside.mkdir()
-    if not make_link(world.state / "test-slots", outside):
+    (world.state / "test-slots").mkdir(parents=True)
+    if not make_link(world.state / "test-slots" / "locks", outside):
         pytest.skip("host cannot create directory links")
     with pytest.raises(SystemExit, match="linked path"):
         world.start()
@@ -922,7 +932,9 @@ def test_empty_grants_still_validate_every_deny_at_load_and_emission(
         cfg, "codex-dev", world.root, world.cwd, "w1", world.config, os.environ
     )
     # No configured grant: only the built-in limiter directory is granted (T-TOOLP3), and every deny is still checked.
-    assert cx["write"] == [str((world.root / ".tmp" / "pm-state" / "test-slots").resolve())]
+    assert cx["write"] == [
+        str((world.root / ".tmp" / "pm-state" / "test-slots" / "locks").resolve())
+    ]
     if failure == "link":
         if which in {"root", "cwd"}:
             (leaf / "README.md").unlink()  # owned dummy only
