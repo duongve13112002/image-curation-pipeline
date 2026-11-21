@@ -13,7 +13,7 @@ A broken rule fails the handoff.
 7. **Leave nothing running:** stop every process you started, by recorded PID only, never by name or command line.
 8. **Clean up** scratch before handoff (keep small cited reports); never recurse through links or junctions.
 9. **Configuration:** AGENTS.md section 5 and the template's audit.
-10. **Test slots:** run every pytest, mutant or probe command through the limiter from the project root: `<venv python> -B tools/agent-workflow/test_slot.py -- <interpreter> -m pytest ...`. It allows 4 test commands at once (limit file `.tmp/pm-state/test-slots/max`, else 2); never bypass it.
+10. **Test slots:** run every pytest, mutant or probe command through the limiter from the project root: `<venv python> -B tools/agent-workflow/test_slot.py -- <interpreter> -m pytest -p no:cacheprovider ...`. It allows 4 test commands at once (limit file `.tmp/pm-state/test-slots/max`, else 2); never bypass it.
 11. **Economy:** final reply about 10 short lines (details in the task file; reviewers add the full findings index); keep tool output small (`pytest -q`, grep, tail; no whole files or diffs).
 12. **GPU for models:** allowed model work runs on the GPU through the profile's device setting; GPU busy: wait or report, never fall back to CPU (CPU: tiny doubles and unit tests).
 13. **Hooks:** obey `[ctx-nudge]` and `[loop-warning]`.
