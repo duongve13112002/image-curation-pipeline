@@ -1427,10 +1427,17 @@ def test_native_windows_process_checks_ignore_module_local_platform_strings(
     def no_signal(*args: Any) -> None:
         raise AssertionError("Windows liveness reached os.kill")
 
+    # A PID that is provably gone on native Windows: a child that already exited (-1 is not "gone" for test_slot).
+    child = subprocess.Popen([sys.executable, "-c", "raise SystemExit(0)"])
+    child.wait(timeout=60)
+    gone = child.pid
+
     for module, check in ((cw, cw.pid_alive), (slot, slot._alive)):
         monkeypatch.setattr(module, "sys", SimpleNamespace(platform="linux"))
         monkeypatch.setattr(module, "os", SimpleNamespace(name="posix", kill=no_signal))
-        assert check(-1) is False
+        assert check(gone) is False
+        # An impossible PID differs by purpose: a worker check says dead, a lock owner is never provably gone (T-P3B).
+        assert check(-1) is (check is slot._alive)
 
 
 def test_startup_check_writes_exactly_the_reader_source_and_a_control_file(world: World) -> None:
