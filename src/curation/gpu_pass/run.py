@@ -9,6 +9,7 @@ nothing left to do touches no GPU."""
 from __future__ import annotations
 
 import queue
+import shutil
 import time
 from collections import Counter, deque
 from collections.abc import Callable
@@ -16,6 +17,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from curation.storage import Storage, adopt_preflight
+from curation.timing import UtilizationSampler, utilization_key, write_table
 
 if TYPE_CHECKING:
     from curation.concepts.discover import FolderRules
@@ -56,6 +58,10 @@ class PassReport:
     )  # `already_done` shards kept under another config hash
     # counts of a listed stage (`current`, `kept_stale`, `no_parts`, `redo`, `ran_new`); empty when not listed
     adopted: dict[str, int] = field(default_factory=dict)
+    # T-030 utilization sampler (`gpu_pass.profiling.sample_s`): its pid, the evidence file, or why there is none
+    sampler_pid: int | None = None
+    sampler_key: str = ""
+    sampler_note: str = ""
 
     @property
     def statuses(self) -> Counter[str]:
@@ -82,6 +88,7 @@ def run_gpu_pass(
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
     reference_rules: FolderRules | None = None,
+    sampler_factory: Callable[[float, list[int]], UtilizationSampler | None] | None = None,
 ) -> PassReport:
     """Run S2 over every source. `launcher`, `probe`, `sleep` and `clock` are for tests (labelled doubles); by default
     workers are spawned processes and the GPUs are read with `nvidia-smi`. `reference_rules` (the profile's folder-mode
@@ -146,7 +153,26 @@ def run_gpu_pass(
     results = the_launcher.new_queue()
     workers: dict[int, Worker] = {}
     primary: BaseException | None = None
+    sampler: UtilizationSampler | None = None
     try:
+        if settings.profiling_sample_s is not None and settings.compute == "gpu":
+            make = sampler_factory or _nvidia_smi_sampler
+            sampler = make(settings.profiling_sample_s, [d for d in chosen if d is not None])
+            if sampler is None:
+                report.sampler_note = (
+                    "gpu_pass.profiling.sample_s is set but nvidia-smi was not found: no samples"
+                )
+            else:
+                try:
+                    sampler.start()
+                    report.sampler_pid = sampler.pid
+                except (
+                    OSError
+                ) as exc:  # evidence only: the pass runs, the report says why there are no samples
+                    report.sampler_note = f"the sampler did not start: {type(exc).__name__}: {exc}"
+                    sampler = None
+        elif settings.profiling_sample_s is not None:
+            report.sampler_note = "gpu_pass.compute is cpu: no GPU to sample"
         for wid, device in enumerate(chosen):
             jobs_q = the_launcher.new_queue()
             args = WorkerArgs(
@@ -169,7 +195,10 @@ def run_gpu_pass(
         primary = exc
         raise
     finally:
-        teardown(workers, results, the_launcher, settings.worker_stop_s, report)
+        try:
+            teardown(workers, results, the_launcher, settings.worker_stop_s, report)
+        finally:
+            _finish_sampler(sampler, store, run_id, report)
         if (
             settings.compute == "gpu"
             and check.after_must_match_baseline
@@ -302,6 +331,29 @@ def drive(
             if not report.failed and last_error:
                 report.failed[report.unfinished[0]] = last_error[-1]
             return
+
+
+def _nvidia_smi_sampler(interval_s: float, gpus: list[int]) -> UtilizationSampler | None:
+    exe = shutil.which("nvidia-smi")
+    return None if exe is None else UtilizationSampler(exe, interval_s, gpus)
+
+
+def _finish_sampler(
+    sampler: UtilizationSampler | None, store: Storage, run_id: str, report: PassReport
+) -> None:
+    """Stop the sampler on every outcome and keep its rows as run evidence. Evidence only: a failure here is
+    reported in `sampler_note` and never fails or masks the pass."""
+    if sampler is None:
+        return
+    try:
+        sampler.stop()
+        key = utilization_key(run_id, STAGE)
+        write_table(store, key, sampler.table())
+        report.sampler_key = key
+        if sampler.bad_lines:
+            report.sampler_note = f"{sampler.bad_lines} sampler line(s) were not numeric and were skipped"
+    except Exception as exc:  # noqa: BLE001 - evidence only, reported
+        report.sampler_note = f"sampler evidence not kept: {type(exc).__name__}: {exc}"
 
 
 def teardown(

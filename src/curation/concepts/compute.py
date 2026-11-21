@@ -15,6 +15,7 @@ import pyarrow as pa
 
 from curation.gpu_pass.errors import ModelContractError, VramBudgetExceeded
 from curation.storage import Storage, StorageError
+from curation.timing import Meter, record, timing_doc
 
 from .adopt import adoption_of, hash_parts
 from .errors import ConceptsStale
@@ -59,6 +60,7 @@ class TaskResult:
     statuses: Counter[str] = field(default_factory=Counter)
     peak_vram_mb: float | None = None
     sweep_note: str = ""
+    timing_note: str = ""  # T-030 (scoring shards): why the timing file was not written
     worker_id: int = -1
     adopted: bool = False  # skipped because a config-only stale shard was kept (T-ADOPTSTALE)
 
@@ -328,9 +330,13 @@ def score_shard(
         result.skipped = True
         result.adopted = verdict.adopted
         return result
+    meter = Meter()  # T-030: evidence only, a timing file after the commit, read by no stage
+    started = meter.now()
     dim = int(settings.main.output_dim or 0)
-    cids, x = read_population(store, ref, dim)
-    own = own_ordinals(store, ref, inputs.concepts.folder_to_ordinal, cids)
+    with meter.span("read_s"):
+        cids, x = read_population(store, ref, dim)
+        own = own_ordinals(store, ref, inputs.concepts.folder_to_ordinal, cids)
+    compute_started = meter.now()
     scores_rows: list[dict[str, Any]] = []
     keyword_rows: list[dict[str, Any]] = []
     step = settings.run.score_block
@@ -392,10 +398,16 @@ def score_shard(
         FILE_SCORES: pa.Table.from_pylist(scores_rows, schema=SCORES_SCHEMA),
         FILE_KEYWORD_SCORES: pa.Table.from_pylist(keyword_rows, schema=KEYWORD_SCORES_SCHEMA),
     }
-    result.attempt_id, result.sweep_note = commit_shard(
-        store, STAGE_SCORES, shard, stage_hash, digest, tables, hash_parts=hash_parts(settings)
-    )
+    meter.add("compute_s", meter.now() - compute_started)
+    with meter.span("write_s"):  # the table writes, the commit and the orphan sweep after it
+        result.attempt_id, result.sweep_note = commit_shard(
+            store, STAGE_SCORES, shard, stage_hash, digest, tables, hash_parts=hash_parts(settings)
+        )
     result.statuses["scored"] = len(cids)
+    # T-030: evidence only, after the commit; a failed write is a note, the shard stays committed
+    phases = {p: meter.get(p) for p in ("read_s", "compute_s", "write_s")}
+    timing = timing_doc(meter.now() - started, len(cids), phases)
+    result.timing_note = record(store, STAGE_SCORES, shard, result.attempt_id, timing)
     return result
 
 

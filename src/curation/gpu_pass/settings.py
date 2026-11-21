@@ -256,6 +256,8 @@ class GpuPassSettings:
     decode_threads: int
     prefetch_batches: int
     prepared_buffer_mb: int
+    # T-030: seconds between `nvidia-smi` utilization samples of the parent; None = no sampler (evidence only)
+    profiling_sample_s: float | None
     worker_stop_s: float
     shard_timeout_s: float
     slots: tuple[SlotSpec, ...]
@@ -337,6 +339,7 @@ class GpuPassSettings:
             decode_threads=_int(gp, "gpu_pass", "decode_threads", 1),
             prefetch_batches=_int(gp, "gpu_pass", "prefetch_batches", 1),
             prepared_buffer_mb=_int(gp, "gpu_pass", "prepared_buffer_mb", 1),
+            profiling_sample_s=_sample_s(_block(gp, "gpu_pass", name="profiling")),
             worker_stop_s=_number(gp, "gpu_pass", "worker_stop_s"),
             shard_timeout_s=_number(gp, "gpu_pass", "shard_timeout_s"),
             slots=slots,
@@ -776,6 +779,13 @@ def _get(block: Mapping[str, Any], where: str, key: str, *, allow_none: bool = F
     if value is None and not allow_none:
         raise GpuPassConfigError(f"{where}.{key} must not be null")
     return value
+
+
+def _sample_s(block: Mapping[str, Any]) -> float | None:
+    """`gpu_pass.profiling.sample_s`: null (no sampler) or a number > 0; missing is refused."""
+    if _get(block, "gpu_pass.profiling", "sample_s", allow_none=True) is None:
+        return None
+    return _number(block, "gpu_pass.profiling", "sample_s")
 
 
 def _block(values: Mapping[str, Any], where: str, *, name: str | None = None) -> Mapping[str, Any]:

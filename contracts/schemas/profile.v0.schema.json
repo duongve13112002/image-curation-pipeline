@@ -767,6 +767,7 @@
         "decode_threads",
         "prefetch_batches",
         "prepared_buffer_mb",
+        "profiling",
         "shard_timeout_s",
         "worker_stop_s",
         "heads"
@@ -777,6 +778,12 @@
         "decode_threads": {"type": "integer", "minimum": 1},
         "prefetch_batches": {"type": "integer", "minimum": 1},
         "prepared_buffer_mb": {"type": "integer", "minimum": 1},
+        "profiling": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["sample_s"],
+          "properties": {"sample_s": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"type": "null"}]}}
+        },
         "shard_timeout_s": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"enum": ["design_required"]}]},
         "worker_stop_s": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"enum": ["design_required"]}]},
         "heads": {

@@ -82,6 +82,8 @@ def main(argv: list[str] | None = None, *, runners: Runners | None = None) -> in
         return (
             oc.EXIT_OK if fit_main(args_in[1:]) == 0 else oc.EXIT_REFUSED
         )  # its 2 (refusal) is this command's 1
+    if mode == "timings":  # T-030: read-only timing summary of one run (curation.timing), no stage runs
+        return _timings(_parser().parse_args(args_in[1:]))
     if mode not in PROFILE_MODES:
         _parser().error(
             f"the first argument must be a mode ({', '.join(MODES)}), got {mode!r}; "
@@ -118,6 +120,28 @@ def main(argv: list[str] | None = None, *, runners: Runners | None = None) -> in
     code = oc.exit_code(outcomes)
     print(f"curate {mode}: exit {code} ({_MEANING[code]})")
     return code
+
+
+def _timings(args: argparse.Namespace) -> int:
+    """Write `timings/<run_id>/timings.parquet` under the data root and print the summary (evidence, no stage)."""
+    from curation.storage import Storage, StorageError, StorageSettings
+    from curation.timing import summarize
+
+    root = args.project_root.resolve()
+    profile = args.profile if args.profile.is_absolute() else Path.cwd() / args.profile
+    try:
+        config = load_profile(profile, project_root=root)
+        store = Storage.open(StorageSettings.from_config(config), root, args.run_id)
+    except (ProfileError, StorageError) as exc:
+        return _refuse(str(exc))
+    try:
+        key, lines = summarize(store, args.run_id)
+    finally:
+        store.close(args.run_id)
+    for line in lines:
+        print(line)
+    print(f"timings: wrote {key}")
+    return oc.EXIT_OK
 
 
 _MEANING = {

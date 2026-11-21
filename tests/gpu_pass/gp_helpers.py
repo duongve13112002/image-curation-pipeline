@@ -207,6 +207,7 @@ def gp_values(root: Path, **overrides: Any) -> dict[str, Any]:
             "decode_threads": 2,
             "prefetch_batches": 2,
             "prepared_buffer_mb": 4096,
+            "profiling": {"sample_s": None},
             "shard_timeout_s": 300,  # test-only: the clock includes a cold spawned worker's model load, 60 s flaked under load
             "worker_stop_s": 10,
             "heads": {
