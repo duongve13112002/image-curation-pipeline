@@ -128,7 +128,7 @@ class ShardRunner:
         shared: dict[str, Future[Analysis]] = {}
         lock = threading.Lock()
 
-        meter = Meter()  # T-030: evidence only, written into decode_meta.json
+        meter = Meter()  # T-030: evidence only, a timing file after the commit (never in decode_meta.json)
         started = meter.now()
 
         def read_task(entry: Entry) -> tuple[ReadResult, Future[Analysis] | None]:

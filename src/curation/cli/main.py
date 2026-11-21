@@ -26,7 +26,10 @@ def _parser() -> argparse.ArgumentParser:
         prog="python -m curation",
         usage="python -m curation <mode> --profile PROFILE --project-root PROJECT_ROOT --run-id RUN_ID",
         description=__doc__,
-        epilog=f"modes (the first argument): {', '.join(MODES)}; `fit` takes the arguments of `python -m curation.fit`",
+        epilog=(
+            f"modes (the first argument): {', '.join(MODES)}; `fit` takes the arguments of `python -m curation.fit`; "
+            "`timings` runs no stage and summarizes the timing files of --run-id"
+        ),
     )
     parser.add_argument(
         "--profile",

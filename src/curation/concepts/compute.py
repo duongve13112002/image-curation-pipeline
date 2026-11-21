@@ -15,7 +15,7 @@ import pyarrow as pa
 
 from curation.gpu_pass.errors import ModelContractError, VramBudgetExceeded
 from curation.storage import Storage, StorageError
-from curation.timing import Meter, record, timing_doc
+from curation.timing import Meter, record_within, timing_doc
 
 from .adopt import adoption_of, hash_parts
 from .errors import ConceptsStale
@@ -61,6 +61,7 @@ class TaskResult:
     peak_vram_mb: float | None = None
     sweep_note: str = ""
     timing_note: str = ""  # T-030 (scoring shards): why the timing file was not written
+    timing: dict[str, Any] | None = None  # T-030: the scoring timing to write after the result is sent
     worker_id: int = -1
     adopted: bool = False  # skipped because a config-only stale shard was kept (T-ADOPTSTALE)
 
@@ -404,11 +405,19 @@ def score_shard(
             store, STAGE_SCORES, shard, stage_hash, digest, tables, hash_parts=hash_parts(settings)
         )
     result.statuses["scored"] = len(cids)
-    # T-030: evidence only, after the commit; a failed write is a note, the shard stays committed
+    # T-030: evidence only. The worker sends this result first, then writes the timing (`record_timing`), so the
+    # write never counts against the shard timeout and a failed write is a note on a committed shard
     phases = {p: meter.get(p) for p in ("read_s", "compute_s", "write_s")}
-    timing = timing_doc(meter.now() - started, len(cids), phases)
-    result.timing_note = record(store, STAGE_SCORES, shard, result.attempt_id, timing)
+    result.timing = timing_doc(meter.now() - started, len(cids), phases)
     return result
+
+
+def record_timing(store: Storage, result: TaskResult, bound_s: float) -> str:
+    """T-030: write a committed scoring shard's timing within `bound_s` (`concepts.run.shard_timeout_s`, counted apart
+    from the shard); "" when written or when the task has no timing."""
+    if result.timing is None or result.attempt_id is None:
+        return ""
+    return record_within(bound_s, store, STAGE_SCORES, result.shard_id, result.attempt_id, result.timing)
 
 
 def commit_empty_scores(

@@ -782,10 +782,16 @@ def _get(block: Mapping[str, Any], where: str, key: str, *, allow_none: bool = F
 
 
 def _sample_s(block: Mapping[str, Any]) -> float | None:
-    """`gpu_pass.profiling.sample_s`: null (no sampler) or a number > 0; missing is refused."""
+    """`gpu_pass.profiling.sample_s`: null (no sampler) or a number > 0 and <= `SAMPLE_S_MAX` (the sampler's
+    millisecond argument range); missing is refused."""
     if _get(block, "gpu_pass.profiling", "sample_s", allow_none=True) is None:
         return None
-    return _number(block, "gpu_pass.profiling", "sample_s")
+    from curation.sampler_limits import SAMPLE_S_MAX  # protocol-bound: nvidia-smi's `-lms` range
+
+    value = _number(block, "gpu_pass.profiling", "sample_s")
+    if value > SAMPLE_S_MAX:
+        raise GpuPassConfigError(f"gpu_pass.profiling.sample_s must be <= {SAMPLE_S_MAX:g}, got {value!r}")
+    return value
 
 
 def _block(values: Mapping[str, Any], where: str, *, name: str | None = None) -> Mapping[str, Any]:

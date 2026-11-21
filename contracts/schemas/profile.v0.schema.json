@@ -782,7 +782,9 @@
           "type": "object",
           "additionalProperties": false,
           "required": ["sample_s"],
-          "properties": {"sample_s": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"type": "null"}]}}
+          "properties": {
+            "sample_s": {"anyOf": [{"type": "number", "exclusiveMinimum": 0, "maximum": 2147483.647}, {"type": "null"}]}
+          }
         },
         "shard_timeout_s": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"enum": ["design_required"]}]},
         "worker_stop_s": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"enum": ["design_required"]}]},

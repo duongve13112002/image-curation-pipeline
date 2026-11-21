@@ -30,6 +30,7 @@ from typing import IO, Any, Protocol
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from curation.sampler_limits import MS_PER_S, SAMPLE_MS_MAX, SAMPLE_S_MAX
 from curation.storage import Storage, StorageError
 
 TIMING_LAYOUT = "stage_timing.v2"  # protocol-bound: Parquet schema metadata `layout` of a timing file
@@ -38,7 +39,6 @@ TIMINGS_FILE = "timings.parquet"  # protocol-bound
 UTIL_PREFIX = "gpu_util-"  # protocol-bound: one sampler file per GPU pass invocation
 UTIL_FIELDS = "index,utilization.gpu,memory.used"  # protocol-bound: nvidia-smi --query-gpu field names
 SAMPLER_STOP_S = 5.0  # safety-bound: wait for the sampler to exit after terminate, then kill
-MS_PER_S = 1000  # protocol-bound
 # protocol-bound: the stages that record timing, in report order
 STAGES: tuple[str, ...] = ("decode", "gpu_pass", "concept_scores", "flags", "dedup_rep")
 PHASES = ("read_s", "read_wait_s", "decode_s", "decode_wait_s", "compute_s", "write_s")  # protocol-bound
@@ -118,7 +118,9 @@ def _popen(argv: list[str]) -> SamplerProcess:
 @dataclass
 class UtilizationSampler:
     """`nvidia-smi` in loop mode for the GPUs of one pass. `start` and `stop` belong to the pass that owns it; `stop` is
-    idempotent and always ends the process (terminate, then kill after `SAMPLER_STOP_S`), by handle only."""
+    idempotent and ends the process by handle only: terminate, then kill after `SAMPLER_STOP_S`; an interrupt during
+    the graceful wait kills and reaps before it propagates. The handle is kept until the child has exited, so a
+    `stop` that could not reap it can be called again."""
 
     exe: str
     interval_s: float
@@ -128,11 +130,19 @@ class UtilizationSampler:
     rows: list[tuple[float, int, float, float]] = field(default_factory=list)
     bad_lines: int = 0
     pid: int | None = None
+    early_exit: int | None = None  # the return code when the child had exited before `stop` (never expected)
+    reader_error: str = ""  # why the reader stopped before the end of the stream
     _proc: SamplerProcess | None = None
     _reader: threading.Thread | None = None
 
     def argv(self) -> list[str]:
+        # refused at load; a hand-built setting fails here, before any process exists. The seconds are checked
+        # before rounding (an infinite product cannot round) and the milliseconds after it.
+        if not self.interval_s <= SAMPLE_S_MAX:
+            raise ValueError(f"sampling interval {self.interval_s:g} s is above {SAMPLE_S_MAX:g} s")
         ms = max(1, round(self.interval_s * MS_PER_S))
+        if ms > SAMPLE_MS_MAX:
+            raise ValueError(f"sampling interval {self.interval_s:g} s is above {SAMPLE_S_MAX:g} s")
         ids = ",".join(str(d) for d in self.devices)
         return [
             self.exe,
@@ -145,42 +155,63 @@ class UtilizationSampler:
     def start(self) -> None:
         if self._proc is not None:
             raise RuntimeError("the sampler is already started")
-        self._proc = self.popen(self.argv())
+        argv = self.argv()
+        self._proc = self.popen(argv)
         self.pid = getattr(self._proc, "pid", None)
-        self._reader = threading.Thread(target=self._read, name="gpu-util-sampler", daemon=True)
+        # the reader owns its stream: `stop` may clear the handle before a slow reader thread first runs
+        self._reader = threading.Thread(
+            target=self._read, args=(self._proc.stdout,), name="gpu-util-sampler", daemon=True
+        )
         self._reader.start()
 
-    def _read(self) -> None:
-        proc = self._proc
-        assert proc is not None and proc.stdout is not None
-        for line in proc.stdout:
-            parts = [p.strip() for p in line.split(",")]
-            try:
-                index, util, mem = int(parts[0]), float(parts[1]), float(parts[2])
-            except (IndexError, ValueError):
-                self.bad_lines += 1  # a header, a `[N/A]` or a torn line is counted, never guessed
-                continue
-            self.rows.append((self.clock(), index, util, mem))
+    def _read(self, stream: IO[str] | None) -> None:
+        if stream is None:
+            self.reader_error = "the sampler process has no stdout"
+            return
+        try:
+            for line in stream:
+                parts = [p.strip() for p in line.split(",")]
+                try:
+                    index, util, mem = int(parts[0]), float(parts[1]), float(parts[2])
+                except (IndexError, ValueError):
+                    self.bad_lines += 1  # a header, a `[N/A]` or a torn line is counted, never guessed
+                    continue
+                self.rows.append((self.clock(), index, util, mem))
+        except (OSError, ValueError) as exc:  # ValueError: the stream was closed under the reader
+            self.reader_error = f"{type(exc).__name__}: {exc}"
 
     def stop(self) -> None:
-        proc, self._proc = self._proc, None
+        proc = self._proc
         if proc is None:
             return
         try:
-            if proc.poll() is None:
+            code = proc.poll()
+            if code is not None:
+                self.early_exit = code
+            else:
                 proc.terminate()
                 try:
                     proc.wait(SAMPLER_STOP_S)
                 except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(SAMPLER_STOP_S)
+                    _kill_and_reap(proc)
+        except BaseException:
+            # an interrupt or error in the graceful wait: kill and reap, then propagate the original; a child that
+            # outlives this keeps its handle (below), so a later `stop` can end it
+            try:
+                _kill_and_reap(proc)
+            except Exception:  # noqa: BLE001, S110 - the original exception is the one that propagates
+                pass
+            raise
         finally:
-            if self._reader is not None:
-                self._reader.join(SAMPLER_STOP_S)
-            if proc.stdout is not None:
-                proc.stdout.close()
+            if proc.poll() is not None:  # exited: the handle is released and the stream drained
+                self._proc = None
+                if self._reader is not None:
+                    self._reader.join(SAMPLER_STOP_S)
+                if proc.stdout is not None:
+                    proc.stdout.close()
 
     def table(self) -> pa.Table:
+        """The samples; the schema metadata names the process (`pid`) and the interval."""
         cols: list[tuple[Any, ...]] = list(zip(*self.rows, strict=True)) if self.rows else [(), (), (), ()]
         return pa.table(
             {
@@ -188,8 +219,18 @@ class UtilizationSampler:
                 "device": pa.array(cols[1], pa.int32()),
                 "utilization_pct": pa.array(cols[2], pa.float64()),
                 "memory_used_mb": pa.array(cols[3], pa.float64()),
-            }
+            },
+            metadata={"pid": str(self.pid), "interval_s": repr(self.interval_s)},
         )
+
+
+def _kill_and_reap(proc: SamplerProcess) -> None:
+    """Kill by handle and wait `SAMPLER_STOP_S` for the exit. A child already gone is not an error."""
+    try:
+        proc.kill()
+    except OSError:
+        pass  # it exited between the check and the kill
+    proc.wait(SAMPLER_STOP_S)
 
 
 def write_table(store: Storage, key: str, table: pa.Table) -> None:
@@ -246,16 +287,36 @@ def timing_table(stage: str, shard: str, attempt_id: str, doc: Mapping[str, Any]
 
 
 def record(store: Storage, stage: str, shard: str, attempt_id: str, doc: Mapping[str, Any]) -> str:
-    """Write a committed shard's timing file; call it only after the commit. Returns "" or a note and never raises for
-    a storage failure: the shard stays committed and the summary reports its timing as missing."""
+    """Write a committed shard's timing file; call it only after the commit. Returns "" or a note. No `Exception` gets
+    out (a local `OSError`, a `StorageError`, an object-store SDK or transport error, an Arrow error): the shard stays
+    committed and the summary reports its timing as missing. `KeyboardInterrupt` and `SystemExit` propagate."""
     if store.run_id is None:
         return "timing not recorded: the store was opened without a run id"
     key = timing_key(store.run_id, stage, shard, attempt_id)
     try:
         write_table(store, key, timing_table(stage, shard, attempt_id, doc))
-    except (OSError, StorageError, pa.ArrowException, ValueError) as exc:
+    except Exception as exc:  # noqa: BLE001 - evidence only: reported, never allowed to fail a committed shard
         return f"timing not recorded: {exc!r}"
     return ""
+
+
+def record_within(
+    bound_s: float, store: Storage, stage: str, shard: str, attempt_id: str, doc: Mapping[str, Any]
+) -> str:
+    """`record` on its own daemon thread, waited for at most `bound_s` (the stage's shard timeout: the timing write
+    gets the same budget as a shard, counted apart from it). A write still running then goes on in the background
+    and the note says so; the caller carries on with its next shard."""
+    notes: list[str] = []
+    thread = threading.Thread(
+        target=lambda: notes.append(record(store, stage, shard, attempt_id, doc)),
+        name="timing-record",
+        daemon=True,
+    )
+    thread.start()
+    thread.join(bound_s)
+    if thread.is_alive():
+        return f"timing not recorded within {bound_s:g} s (the shard timeout); the write goes on in the background"
+    return notes[0] if notes else "timing not recorded: the writer thread ended without an answer"
 
 
 def _states(store: Storage, stage: str) -> Iterator[str]:

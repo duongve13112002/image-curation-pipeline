@@ -100,7 +100,28 @@ def from_gpu_pass(report: Any) -> Outcome:
     if report.vram_error:
         return Outcome("S2 gpu_pass", FAILED, f"VRAM check: {report.vram_error}")
     status = RESUMED if n_done == 0 and n_before > 0 else DONE
-    return Outcome("S2 gpu_pass", status, f"{n_done} shard(s) written, {n_before} already committed")
+    return Outcome(
+        "S2 gpu_pass",
+        status,
+        f"{n_done} shard(s) written, {n_before} already committed",
+        _evidence_lines(report),
+    )
+
+
+def _evidence_lines(report: Any) -> tuple[str, ...]:
+    """T-030 evidence of an S2 pass: the sampler's PID, its Parquet key and note, and every shard whose timing file
+    was not written. Evidence only: none of it changes the outcome."""
+    lines: list[str] = []
+    pid, key, note = (getattr(report, k, None) for k in ("sampler_pid", "sampler_key", "sampler_note"))
+    if pid is not None:
+        lines.append(f"GPU utilization sampler pid {pid}: samples in {key or '(not kept)'}")
+    if note:
+        lines.append(f"warning: GPU utilization sampler: {note}")
+    for shard in report.shards:
+        timing_note = getattr(shard, "timing_note", "")
+        if timing_note:
+            lines.append(f"{shard.shard_id}: warning: {timing_note}; the shard is committed")
+    return tuple(lines)
 
 
 def _reference_lines(sid: str, section: dict[str, Any]) -> list[str]:

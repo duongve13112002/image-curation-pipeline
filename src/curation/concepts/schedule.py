@@ -137,6 +137,9 @@ class _Scheduler:
         self.alive: set[int] = set()
         self.idle: set[int] = set()
         self.in_flight: dict[int, _Queued] = {}
+        self.recording: dict[
+            int, Any
+        ] = {}  # worker -> its committed TaskResult whose timing it writes (T-030)
         self.since: dict[int, float] = {}
         self.timed_out: set[int] = set()
         self.last_error: list[str] = []
@@ -312,10 +315,19 @@ class _Scheduler:
             if wid in self.alive:
                 self.idle.add(wid)
         elif kind == "done":
-            item = self.in_flight.pop(wid, None)
+            item = self.in_flight.pop(wid, None)  # committed: the shard clock stops here (T-030)
             self.report.shards.append(message[2])
             if item is not None:
                 self._task_ended(pool, item)
+            if len(message) > 3 and message[3]:
+                self.recording[wid] = message[2]  # the worker writes the timing, then sends "idle"
+            elif wid in self.alive:
+                self.idle.add(wid)
+        elif kind == "idle":
+            _, _, shard, note = message
+            done = self.recording.pop(wid, None)
+            if done is not None and done.shard_id == shard:
+                done.timing_note = note
             if wid in self.alive:
                 self.idle.add(wid)
         elif kind == "error":
@@ -407,7 +419,9 @@ class _Scheduler:
                 self._grow()
                 self._hand_out()
                 self._observe()
-                if not self._active() and not self.in_flight and not self.heap:
+                # a live worker still writing a committed shard's timing is waited for (bounded in the worker)
+                writing = self.recording.keys() & self.alive
+                if not self._active() and not self.in_flight and not self.heap and not writing:
                     waiting = [o for o, s in self.state.items() if s == _WAITING]
                     if self.stop or not waiting:
                         break

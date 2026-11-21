@@ -36,7 +36,7 @@ PROFILE_MODES: dict[str, tuple[str, ...]] = {
     # refuse what they read, so no mode's sentinels are refused (a `score` refusal of an unfitted S5 key would block it)
     "context-export": (),
 }
-MODES: tuple[str, ...] = (*PROFILE_MODES, "fit")
+MODES: tuple[str, ...] = (*PROFILE_MODES, "fit", "timings")  # `timings` runs no stage (T-030 summary)
 
 
 class Refused(Exception):

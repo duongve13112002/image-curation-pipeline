@@ -26,6 +26,7 @@ from curation.concepts.schedule import Snapshot
 from curation.concepts.tables import STAGE_HEALTH, STAGE_REF_SCORES
 from curation.gpu_pass.launch import WorkerHandle
 from curation.storage import Storage
+from curation.timing import collect
 from gp_doubles import FaultPlan
 from gp_helpers import FixedProbe
 
@@ -164,8 +165,13 @@ def test_equal(tmp_path: Path, workers: int) -> None:
             launcher = _Recording()
             over = {"concepts.run.overlap": overlap, "concepts.run.cpu_processes": workers}
             report = _run(project, launcher, **over)
+            # T-030: every committed scoring shard has its timing file (written after the commit, outside _digest)
+            timed = [
+                r for r in collect(project.store, "run-ov").to_pylist() if r["stage"] == "concept_scores"
+            ]
         finally:
             project.store.close()
+        assert timed and all(r["timing"] == "recorded" and r["wall_s"] > 0 for r in timed)
         assert len(report.executions) == 1  # one pool for the stage
         assert 1 <= len(launcher.started) <= workers
         assert not any(h.is_alive() for h in launcher.handles)

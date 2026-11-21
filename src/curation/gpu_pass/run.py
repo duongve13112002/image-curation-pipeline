@@ -156,21 +156,7 @@ def run_gpu_pass(
     sampler: UtilizationSampler | None = None
     try:
         if settings.profiling_sample_s is not None and settings.compute == "gpu":
-            make = sampler_factory or _nvidia_smi_sampler
-            sampler = make(settings.profiling_sample_s, [d for d in chosen if d is not None])
-            if sampler is None:
-                report.sampler_note = (
-                    "gpu_pass.profiling.sample_s is set but nvidia-smi was not found: no samples"
-                )
-            else:
-                try:
-                    sampler.start()
-                    report.sampler_pid = sampler.pid
-                except (
-                    OSError
-                ) as exc:  # evidence only: the pass runs, the report says why there are no samples
-                    report.sampler_note = f"the sampler did not start: {type(exc).__name__}: {exc}"
-                    sampler = None
+            sampler = _start_sampler(sampler_factory or _nvidia_smi_sampler, settings, chosen, report)
         elif settings.profiling_sample_s is not None:
             report.sampler_note = "gpu_pass.compute is cpu: no GPU to sample"
         for wid, device in enumerate(chosen):
@@ -240,6 +226,7 @@ def drive(
     alive: set[int] = set(workers)
     timed_out: set[int] = set()  # killed here for the shard timeout: the dead-worker path reports that reason
     last_error: list[str] = []
+    recording: dict[int, ShardResult] = {}  # worker -> its committed shard whose timing it is writing (T-030)
 
     def attempt_failed(job: ShardJob, text: str) -> None:
         attempts[job.shard_id] += 1
@@ -255,8 +242,18 @@ def drive(
             if wid in alive:
                 idle.add(wid)
         elif kind == "done":
-            in_flight.pop(wid, None)
+            in_flight.pop(wid, None)  # committed: the shard clock stops here (T-030)
             report.shards.append(message[2])
+            timing_pending = len(message) > 3 and message[3]
+            if timing_pending:
+                recording[wid] = message[2]  # the worker writes the timing, then sends "idle"
+            elif wid in alive:
+                idle.add(wid)
+        elif kind == "idle":
+            _, _, shard, note = message
+            done = recording.pop(wid, None)
+            if done is not None and done.shard_id == shard:
+                done.timing_note = note
             if wid in alive:
                 idle.add(wid)
         elif kind == "error":
@@ -287,7 +284,9 @@ def drive(
             except queue.Empty:
                 return
 
-    while pending or in_flight:
+    # a live worker still writing a committed shard's timing is waited for (its write is bounded in the worker by
+    # `record_within`); a worker that dies meanwhile leaves that timing missing, never a failed shard
+    while pending or in_flight or (recording.keys() & alive):
         for wid in sorted(idle):
             if not pending:
                 break
@@ -338,22 +337,60 @@ def _nvidia_smi_sampler(interval_s: float, gpus: list[int]) -> UtilizationSample
     return None if exe is None else UtilizationSampler(exe, interval_s, gpus)
 
 
+def _start_sampler(
+    make: Callable[[float, list[int]], UtilizationSampler | None],
+    settings: GpuPassSettings,
+    chosen: list[int | None],
+    report: PassReport,
+) -> UtilizationSampler | None:
+    """Build and start the optional sampler. Evidence only: any `Exception` (no executable, a refused interval, a
+    failed spawn) is a `sampler_note` and the pass runs without samples; a child that did start is stopped first."""
+    assert settings.profiling_sample_s is not None
+    sampler: UtilizationSampler | None = None
+    try:
+        sampler = make(settings.profiling_sample_s, [d for d in chosen if d is not None])
+        if sampler is None:
+            report.sampler_note = (
+                "gpu_pass.profiling.sample_s is set but nvidia-smi was not found: no samples"
+            )
+            return None
+        sampler.start()
+        report.sampler_pid = sampler.pid
+        return sampler
+    except Exception as exc:  # noqa: BLE001 - evidence only, reported
+        report.sampler_note = f"the sampler did not start: {type(exc).__name__}: {exc}"
+        if sampler is not None:
+            try:
+                sampler.stop()
+            except Exception as stop_exc:  # noqa: BLE001 - reported with the start failure
+                report.sampler_note += f"; stopping it failed: {type(stop_exc).__name__}: {stop_exc}"
+        return None
+
+
 def _finish_sampler(
     sampler: UtilizationSampler | None, store: Storage, run_id: str, report: PassReport
 ) -> None:
-    """Stop the sampler on every outcome and keep its rows as run evidence. Evidence only: a failure here is
-    reported in `sampler_note` and never fails or masks the pass."""
+    """Stop the sampler on every outcome and keep its rows as run evidence. Evidence only: an `Exception` here is
+    reported in `sampler_note` and never fails or masks the pass; an interrupt propagates after the child is reaped
+    (`UtilizationSampler.stop`)."""
     if sampler is None:
         return
+    notes: list[str] = []
     try:
         sampler.stop()
+        if sampler.early_exit is not None:
+            notes.append(f"the sampler exited before the pass ended (return code {sampler.early_exit})")
+        if sampler.reader_error:
+            notes.append(f"the sampler output could not be read to the end: {sampler.reader_error}")
+        if sampler.bad_lines:
+            notes.append(f"{sampler.bad_lines} sampler line(s) were not numeric and were skipped")
         key = utilization_key(run_id, STAGE)
         write_table(store, key, sampler.table())
         report.sampler_key = key
-        if sampler.bad_lines:
-            report.sampler_note = f"{sampler.bad_lines} sampler line(s) were not numeric and were skipped"
     except Exception as exc:  # noqa: BLE001 - evidence only, reported
-        report.sampler_note = f"sampler evidence not kept: {type(exc).__name__}: {exc}"
+        notes.append(f"sampler evidence not kept: {type(exc).__name__}: {exc}")
+    finally:
+        report.sampler_note = "; ".join([n for n in (report.sampler_note, *notes) if n])
 
 
 def teardown(

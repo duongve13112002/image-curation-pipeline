@@ -26,7 +26,7 @@ from curation.decode import STAGE as DECODE_STAGE
 from curation.decode import IndexStale
 from curation.decode.thumbs import read_member
 from curation.storage import ShardState, Storage, StorageError
-from curation.timing import Meter, meta_bytes, record, timing_doc
+from curation.timing import Meter, meta_bytes, record_within, timing_doc
 
 from . import tables
 from .adapters import ModelAdapter
@@ -56,6 +56,9 @@ class ShardResult:
     peak_vram_mb: float | None = None
     sweep_note: str = ""
     timing_note: str = ""  # T-030: why the timing file was not written ("" = written)
+    timing: dict[str, Any] | None = (
+        None  # T-030: the timing to write after the result is sent (None: skipped shard)
+    )
     worker_id: int = -1
     process_loads: int = 0  # adapters the worker process had loaded when the shard finished
     adopted: bool = False  # skipped because a config-only stale shard was kept (T-ADOPTSTALE)
@@ -296,6 +299,20 @@ class ShardProcessor:
         self._adopt = adoption_of(settings)
         self._parts = hash_parts(settings)
 
+    def record_timing(self, result: ShardResult) -> str:
+        """T-030: write the timing of a shard this processor committed, bounded by `gpu_pass.shard_timeout_s` (counted
+        apart from the shard). "" when written or when there is nothing to write (a skipped shard)."""
+        if result.timing is None or result.attempt_id is None:
+            return ""
+        return record_within(
+            self._settings.shard_timeout_s,
+            self._store,
+            STAGE,
+            result.shard_id,
+            result.attempt_id,
+            result.timing,
+        )
+
     def run(self, job: ShardJob) -> ShardResult:
         verdict = self._store.resume_check(STAGE, job.shard_id, self._hash, job.input_digest, self._adopt)
         result = ShardResult(job.shard_id, job.source_id, job.position, resume_reason=verdict.reason)
@@ -356,10 +373,10 @@ class ShardProcessor:
         meter.add("write_s", meter.now() - commit_started)  # the state commit (leaving the block)
         result.attempt_id = writer.result.attempt_id
         result.statuses.update(s for s, _ in status.values())
-        # T-030: evidence only, after the commit; a failed write is a note, the shard stays committed
+        # T-030: evidence only. The worker sends this result first, then writes the timing (`record_timing`), so the
+        # write never counts against the shard timeout and a failed write is a note on a committed shard
         phases = {p: meter.get(p) for p in ("read_s", "decode_s", "decode_wait_s", "write_s")}
-        timing = timing_doc(meter.now() - started, len(order), phases, models)
-        result.timing_note = record(self._store, STAGE, job.shard_id, result.attempt_id, timing)
+        result.timing = timing_doc(meter.now() - started, len(order), phases, models)
         try:  # housekeeping after the commit: a failure here is reported, never allowed to fail a committed shard
             sweep = self._store.sweep_orphans(STAGE, job.shard_id)
             result.sweep_note = (

@@ -9,7 +9,7 @@ import json
 import subprocess
 import threading
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 import pyarrow.parquet as pq
 import pytest
@@ -30,7 +30,7 @@ class FakeSmi:
     """test-only double of an `nvidia-smi -lms` process: yields scripted lines, records terminate/kill/wait."""
 
     def __init__(self, lines: list[str], *, hang: bool = False) -> None:
-        self.stdout = io.StringIO("".join(lines))
+        self.stdout: IO[str] | None = io.StringIO("".join(lines))
         self.pid = 4242
         self.calls: list[str] = []
         self._alive = True
@@ -168,7 +168,7 @@ def test_committed_files_are_byte_identical_with_timing_off_and_on(root: Path, m
     log = root / "events"
     log.mkdir()
     # timing off: no timing file is written (test-only patch of the S2 recorder) and the sampler is off
-    monkeypatch.setattr(gp_shard, "record", lambda *a, **k: "")
+    monkeypatch.setattr(gp_shard, "record_within", lambda *a, **k: "")
     off = _run(store, settings_of(root), log)
     assert off.sampler_pid is None and off.sampler_key == "" and off.sampler_note == ""
     assert _timing_keys(store, RUN, "gpu_pass") == []
@@ -294,3 +294,175 @@ def test_sampler_never_starts_when_null_or_on_cpu(root: Path) -> None:
     cpu = settings_of(root, **{"gpu_pass.profiling.sample_s": 1, "gpu_pass.compute": "cpu"})
     report = _run(store, cpu, log, sampler_factory=factory)
     assert report.sampler_note == "gpu_pass.compute is cpu: no GPU to sample"
+
+
+# ---- fix round 1 (Codex R1-R7, Gemini P3s): each test fails on c1cc5fb ----------------------------------------------
+class SdkUploadError(Exception):
+    """test-only stand-in for an object-store SDK error (boto3's S3UploadFailedError is not an OSError)."""
+
+
+def test_r1_an_sdk_error_of_the_timing_write_is_a_note_never_an_exception(
+    root: Path, monkeypatch: Any
+) -> None:
+    store, _, _ = build_decoded(root, 2)
+
+    def refuse(*_: Any) -> None:
+        raise SdkUploadError("test-only timing object PUT rejected")
+
+    monkeypatch.setattr(timing, "write_table", refuse)
+    note = record(store, "flags", "all", "a" * 32, timing_doc(1.0, 1, {}))
+    assert note == "timing not recorded: SdkUploadError('test-only timing object PUT rejected')"
+    monkeypatch.setattr(timing, "write_table", lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
+    with pytest.raises(KeyboardInterrupt):  # cancellation still propagates
+        record(store, "flags", "all", "a" * 32, timing_doc(1.0, 1, {}))
+
+
+def test_r2_a_slow_timing_write_never_fails_a_committed_shard(root: Path, monkeypatch: Any) -> None:
+    store, _, _ = build_decoded(root, 2)
+    log = root / "events"
+    log.mkdir()
+    release = threading.Event()
+
+    def slow(*_: Any, **__: Any) -> str:
+        release.wait(30)  # test-only: far past the shard timeout below; released at the end of the test
+        return ""
+
+    monkeypatch.setattr(timing, "record", slow)
+    monkeypatch.setattr(gp_shard, "record", slow, raising=False)  # the c1cc5fb call site
+    settings = settings_of(root, **{"gpu_pass.shard_timeout_s": 2, "runtime.retry_limit": 0})
+    try:
+        report = _run(store, settings, log)
+    finally:
+        release.set()
+    assert not report.failed and not report.unfinished and report.shards
+    assert all(s.timing_note.startswith("timing not recorded within 2 s") for s in report.shards)
+
+
+class InterruptedSmi(FakeSmi):
+    """test-only: alive after terminate (as a POSIX child may be after SIGTERM); the graceful wait is interrupted."""
+
+    def terminate(self) -> None:
+        self.calls.append("terminate")
+
+    def wait(self, timeout: float | None = None) -> int:
+        self.calls.append("wait")
+        if self._alive and self.calls.count("wait") == 1:
+            raise KeyboardInterrupt
+        if self._alive:
+            raise subprocess.TimeoutExpired("nvidia-smi", timeout or 0)
+        return 0
+
+
+def test_r3_an_interrupt_in_the_graceful_wait_kills_and_reaps_then_propagates() -> None:
+    proc = InterruptedSmi([])
+    sampler = UtilizationSampler("nvidia-smi", 1.0, [0], popen=lambda argv: proc)
+    sampler.start()
+    with pytest.raises(KeyboardInterrupt):
+        sampler.stop()
+    assert proc.calls == ["terminate", "wait", "kill", "wait"] and proc.poll() == 0
+    assert sampler._proc is None  # reaped: released only now
+
+    alive = InterruptedSmi([])
+    alive.kill = lambda: alive.calls.append("kill")  # type: ignore[method-assign]  # test-only: survives a kill
+    keeper = UtilizationSampler("nvidia-smi", 1.0, [0], popen=lambda argv: alive)
+    keeper.start()
+    with pytest.raises(KeyboardInterrupt):
+        keeper.stop()
+    assert keeper._proc is alive  # not reaped: the handle is kept, so a later stop can end it
+
+
+def test_r4_the_score_outcome_shows_the_sampler_pid_key_and_notes(root: Path) -> None:
+    from curation.cli import outcome as oc
+
+    store, _, _ = build_decoded(root, 2)
+    log = root / "events"
+    log.mkdir()
+    on = settings_of(root, **{"gpu_pass.profiling.sample_s": 0.5})
+    report = _run(
+        store,
+        on,
+        log,
+        sampler_factory=lambda i, g: UtilizationSampler("smi", i, g, popen=lambda a: FakeSmi([])),
+    )
+    lines = oc.from_gpu_pass(report).lines
+    assert f"GPU utilization sampler pid 4242: samples in {report.sampler_key}" in lines
+    assert pq.read_schema(io.BytesIO(store.backend.read(report.sampler_key))).metadata[b"pid"] == b"4242"
+    _redo(store)
+    missing = _run(store, on, log, sampler_factory=lambda i, g: None)
+    assert oc.from_gpu_pass(missing).lines == (
+        "warning: GPU utilization sampler: gpu_pass.profiling.sample_s is set but nvidia-smi was not found: no samples",
+    )
+
+
+def test_r5_an_interval_beyond_the_millisecond_range_is_refused_and_a_bad_launch_is_a_note(
+    root: Path,
+) -> None:
+    from curation.sampler_limits import SAMPLE_S_MAX
+
+    assert (
+        settings_of(root, **{"gpu_pass.profiling.sample_s": SAMPLE_S_MAX}).profiling_sample_s == SAMPLE_S_MAX
+    )
+    assert UtilizationSampler("smi", SAMPLE_S_MAX, [0]).argv()[-1] == "-lms=2147483647"
+    for bad in (SAMPLE_S_MAX + 0.001, 1e307):
+        with pytest.raises(GpuPassConfigError, match="gpu_pass.profiling.sample_s must be <="):
+            settings_of(root, **{"gpu_pass.profiling.sample_s": bad})
+    spawned: list[list[str]] = []
+
+    def spawn(argv: list[str]) -> FakeSmi:
+        spawned.append(argv)
+        return FakeSmi([])
+
+    huge = UtilizationSampler("smi", 1e307, [0], popen=spawn)
+    with pytest.raises(ValueError, match="is above"):
+        huge.start()
+    assert spawned == []  # refused before any process exists
+    store, _, _ = build_decoded(root, 2)
+    log = root / "events"
+    log.mkdir()
+    report = _run(
+        store, settings_of(root, **{"gpu_pass.profiling.sample_s": 1}), log, sampler_factory=lambda i, g: huge
+    )
+    assert report.shards and report.sampler_note.startswith("the sampler did not start: ValueError")
+
+
+class LateThread(threading.Thread):
+    """test-only: the reader body runs only when `stop` joins it (a reader slower than a fast stop)."""
+
+    def start(self) -> None:
+        pass
+
+    def join(self, timeout: float | None = None) -> None:
+        self.run()
+
+
+def test_r6_a_fast_stop_keeps_the_samples_and_an_early_exit_is_reported(root: Path, monkeypatch: Any) -> None:
+    monkeypatch.setattr("curation.timing.threading.Thread", LateThread)
+    proc = FakeSmi(["0, 87, 1024\n"])
+    sampler = UtilizationSampler("nvidia-smi", 1.0, [0], popen=lambda argv: proc, clock=lambda: 1.0)
+    sampler.start()
+    sampler.stop()
+    monkeypatch.undo()
+    assert sampler.rows == [(1.0, 0, 87.0, 1024.0)] and sampler.reader_error == ""
+
+    gone = FakeSmi([])
+    gone._alive = False
+    gone.poll = lambda: 2  # type: ignore[method-assign]  # test-only: the child exited with code 2 before the stop
+    store, _, _ = build_decoded(root, 2)
+    log = root / "events"
+    log.mkdir()
+    early = UtilizationSampler("nvidia-smi", 1.0, [0], popen=lambda argv: gone)
+    report = _run(
+        store,
+        settings_of(root, **{"gpu_pass.profiling.sample_s": 1}),
+        log,
+        sampler_factory=lambda i, g: early,
+    )
+    assert report.sampler_note == "the sampler exited before the pass ended (return code 2)"
+    assert gone.calls == []  # an exited child is not terminated again
+
+
+def test_r7_the_help_lists_the_timings_mode() -> None:
+    from curation.cli.compose import MODES
+    from curation.cli.main import _parser
+
+    assert "timings" in MODES and "timings" in _parser().format_help()
