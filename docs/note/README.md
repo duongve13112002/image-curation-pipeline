@@ -8,6 +8,7 @@ Counts (recounted 2026-11-12 from the 131 rows below; a note with several classe
 
 | ID | Note | Class | Used in |
 | --- | --- | --- | --- |
+| N205 | [Codex hook input schemas: PostModelRequest keys, rust-v0.169.0 versus rust-v0.171.0](N205-codex-hook-model-request-schema.md) | source-verified (generated schemas of both tags) | `codex_guard.py` PostModelRequest shape, `codex_hook_probe.py` (T-CDXHOOK, decisions 60, 403) |
 | N204 | [Oxford-IIIT Pet (`timm/oxford-iiit-pet`): revision, shard hashes, counts, breed names, licence](N204-oxford-iiit-pet-download.md) | documented (card), experiment (hashes, counts) | large E2E test sources (T-E2ELARGE, decisions 362, 363) |
 | N203 | [Oxford Flowers 102 (`nkirschi/oxford-flowers`): revision, shard hashes, counts, numeric labels, licence](N203-oxford-flowers102-download.md) | documented (card), experiment (hashes, counts) | large E2E test sources (T-E2ELARGE, decisions 362, 363) |
 | N202 | [Food-101 validation split (`ethz/food101`): revision, shard hashes, counts, labels, licence](N202-food101-validation-download.md) | documented (card), experiment (hashes, counts) | large E2E test sources (T-E2ELARGE, decisions 362, 363) |

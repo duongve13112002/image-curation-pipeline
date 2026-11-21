@@ -20,6 +20,10 @@ import codex_backend as backend
 ROOT = Path(__file__).resolve().parents[2]
 
 
+class ProbeError(ValueError):
+    """A probe verdict: fixed text plus probe-owned paths, never an event value."""
+
+
 def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
     return subprocess.run(argv, capture_output=True, text=True, check=False, **kwargs)
 
@@ -40,17 +44,74 @@ def dacl_flag(folder: Path, timeout: int) -> str:
         timeout=timeout,
     )
     if result.returncode:
-        raise ValueError(f"cannot inspect DACL of owned folder {folder}: rc={result.returncode}")
+        raise ProbeError(f"cannot inspect DACL of owned folder {folder}: rc={result.returncode}")
     sddl = result.stdout.strip()
     if "D:" not in sddl:
-        raise ValueError(f"missing DACL in {folder}")
+        raise ProbeError(f"missing DACL in {folder}")
     return "D:" + sddl.split("D:", 1)[1].split("(", 1)[0]
+
+
+def post_model_request(
+    host: Any,
+    version: str,
+    base: dict[str, Any],
+    argv: list[str],
+    cwd: Path,
+    env: dict[str, str],
+    timeout: int,
+) -> dict[str, bool]:
+    """Feed the direct adapter one synthetic PostModelRequest per request kind of `version`.
+
+    The shape follows the generated schema of that release (docs/note/N205). A
+    synthetic event proves the guard, not that Codex dispatches it: the README live checklist
+    covers a real turn's receipt.
+    """
+    sample = {k: v for k, v in base.items() if not k.startswith("tool_") and k != "permission_mode"}
+    sample.update(
+        hook_event_name="PostModelRequest",
+        status="completed",
+        error=None,
+        token_usage={
+            "input_tokens": 1,
+            "cached_input_tokens": 0,
+            "output_tokens": 1,
+            "reasoning_output_tokens": 0,
+            "total_tokens": 2,
+        },
+    )
+    modern = host.version_tuple(version) >= host.POST_MODEL_SINCE
+    results: dict[str, bool] = {}
+
+    def send(event: dict[str, Any]) -> subprocess.CompletedProcess[str]:
+        return run(
+            [*argv[:-1], "PostModelRequest"],
+            input=json.dumps(event),
+            cwd=cwd,
+            env=env,
+            timeout=timeout,
+        )
+
+    event = dict(sample)
+    for kind in host.POST_MODEL_KINDS if modern else ("sampling",):
+        if modern:
+            event.update(
+                response_id=None,
+                attempt_number=1,
+                kind=kind,
+                request_id="probe-request",
+                thread_id="host-probe",
+            )
+        reply = send(event)
+        results[kind] = reply.returncode == 0 and json.loads(reply.stdout) == {}
+    # Negative control on a complete event: an unknown key must still be refused.
+    results["unknown_key_refused"] = send({**event, "unexpected_probe_key": 1}).returncode == 1
+    return results
 
 
 def probe(config: Path, cwd: Path, role: str, report: Path) -> dict[str, Any]:
     os.environ.pop("ANTHROPIC_BASE_URL", None)
     if not cwd.resolve().is_relative_to(ROOT):
-        raise ValueError("probe cwd outside project")
+        raise ProbeError("probe cwd outside project")
     host = backend.hook_module()
     host.inside(ROOT, report)
     host.no_links(report)
@@ -96,16 +157,16 @@ def probe(config: Path, cwd: Path, role: str, report: Path) -> dict[str, Any]:
             control.returncode == 0 and control.stdout == "owned non-secret canary"
         )
         if not output["canary_control"]:
-            raise ValueError(f"fresh-directory canary positive control FAILED: {canary}")
+            raise ProbeError(f"fresh-directory canary positive control FAILED: {canary}")
         denied = {**cx, "deny": [*cx["deny"], str(canary)]}
         result = read_canary(denied)
         output["canary_denied"] = result.returncode == 77 and result.stdout == ""
         if not output["canary_denied"]:
-            raise ValueError(
+            raise ProbeError(
                 f"fresh-directory canary denial FAILED: {canary}; rc={result.returncode}"
             )
         if sys.platform == "win32" and "AI" not in output["dacl_flag"]:
-            raise ValueError(
+            raise ProbeError(
                 f"fresh folder lacks auto-inheritance: {folder}; {output['dacl_flag']}"
             )
         policy = host.prepare(worker)
@@ -154,7 +215,7 @@ def probe(config: Path, cwd: Path, role: str, report: Path) -> dict[str, Any]:
                 }
             )
             if not output["direct_adapter_denied"]:
-                raise ValueError("direct host adapter did not deny spawn_agent")
+                raise ProbeError("direct host adapter did not deny spawn_agent")
             if "Bash" in cx["hook_allowed_tools"]:
                 allowed_name, allowed_input = (
                     "Bash",
@@ -168,7 +229,7 @@ def probe(config: Path, cwd: Path, role: str, report: Path) -> dict[str, Any]:
                     "command": f"*** Begin Patch\n*** Add File: {folder / 'positive.txt'}\n+control\n*** End Patch\n"
                 }
             else:
-                raise ValueError("positive control needs an allowed non-image tool")
+                raise ProbeError("positive control needs an allowed non-image tool")
             event.update(
                 tool_name=allowed_name, tool_input=allowed_input, tool_use_id="allowed-probe"
             )
@@ -194,10 +255,24 @@ def probe(config: Path, cwd: Path, role: str, report: Path) -> dict[str, Any]:
                 )
             )
             if not output["direct_adapter_allowed"]:
-                raise ValueError(
+                raise ProbeError(
                     "direct host adapter rejected or failed the allowed-tool positive control"
                 )
+            # A version bump must also pass a PostModelRequest receipt per request kind.
+            output["post_model_request"] = post_model_request(
+                host,
+                body["tested_codex_version"],
+                event,
+                adapter_argv,
+                cwd,
+                env,
+                cx["check_timeout_seconds"],
+            )
+            if not all(output["post_model_request"].values()):
+                raise ProbeError(f"PostModelRequest probe failed: {output['post_model_request']}")
         finally:
+            # Exact owned files only: the policy and the receipts the adapter appended.
+            (policy.parent / (body["launch_id"] + ".jsonl")).unlink(missing_ok=True)
             policy.unlink()
         output["tested_codex_version"] = cx["tested_codex_version"]
         output["expected_hook_tools"] = cx["hook_allowed_tools"]
@@ -214,8 +289,8 @@ def probe(config: Path, cwd: Path, role: str, report: Path) -> dict[str, Any]:
             reader.unlink()
             folder.rmdir()
         except OSError as exc:
-            raise ValueError(
-                f"probe cleanup refused; inspect {canary} and {folder}: {exc}"
+            raise ProbeError(
+                f"probe cleanup refused ({type(exc).__name__}); inspect {canary} and {folder}"
             ) from exc
 
 
@@ -229,7 +304,12 @@ def main() -> int:
     try:
         result = probe(args.config.resolve(), args.cwd.resolve(), args.role, args.report.resolve())
     except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
-        print(f"HOST PROBE FAILED: {exc}", file=sys.stderr)
+        # Only the probe's own verdicts print their text; any other error text (config
+        # validation, subprocess output) may quote a configured value, so it prints its class.
+        detail = (
+            str(exc) if isinstance(exc, ProbeError) else type(exc).__name__ + " (text withheld)"
+        )
+        print(f"HOST PROBE FAILED: {detail}", file=sys.stderr)
         return 1
     print(
         json.dumps(

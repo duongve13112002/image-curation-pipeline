@@ -43,6 +43,10 @@ def test_probe_fresh_canary_denial_and_dacl_are_required(
     def run(argv: list[str], **kwargs: object) -> SimpleNamespace:
         if "--event" in argv:
             payload = json.loads(kwargs["input"])
+            if argv[-1] == "PostModelRequest":
+                # Double: the real guard shape is covered by the 0.171.0 probe test below.
+                refused = "unexpected_probe_key" in payload
+                return SimpleNamespace(returncode=1 if refused else 0, stdout="{}")
             if payload["tool_name"] == "Bash":
                 assert payload["tool_input"] == {"command": "echo codex-hook-positive-control"}
                 return SimpleNamespace(returncode=0, stdout="{}")
@@ -130,7 +134,7 @@ def test_probe_rejects_a_deliberately_broken_adapter(
         if broken == "crash_negative_only":
             stream = args[1]
             payload = stream.read()
-            if json.loads(payload)["tool_name"] != "spawn_agent":
+            if json.loads(payload).get("tool_name") != "spawn_agent":
                 return original_run(args[0], io.BytesIO(payload), args[2])
         raise RuntimeError("deliberately broken adapter")
 
@@ -160,6 +164,68 @@ def test_probe_rejects_a_deliberately_broken_adapter(
     with pytest.raises(ValueError):
         probe.probe(world.config, world.cwd, "codex-dev", report)
     assert not report.exists()
+
+
+@pytest.mark.parametrize("drop_new_keys", [False, True])
+def test_probe_checks_a_post_model_request_receipt_per_kind_on_0171(
+    world: World,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture,
+    drop_new_keys: bool,
+) -> None:
+    """Real guard on a 0.171.0 profile; the stale-shape variant is the 0.171 probe that passed."""
+    monkeypatch.syspath_prepend(str(TOOLS))
+    probe = cw.sibling("codex_hook_probe")
+    monkeypatch.setattr(probe, "ROOT", world.root)
+    monkeypatch.setattr(probe, "backend", cb)
+    monkeypatch.setattr(cb, "startup_check", lambda *args: None)
+    monkeypatch.setattr(cb.hook_module(), "check_version", lambda *args: None)
+    monkeypatch.setattr(probe, "dacl_flag", lambda *args: "D:AI")
+    monkeypatch.setattr(
+        guard, "__file__", str(world.root / "tools/agent-workflow/hooks/codex_guard.py")
+    )
+    world.write_config(lambda cfg: cfg["runtime"].update(tested_codex_version="0.171.0"))
+    sent: list[str] = []
+
+    def dispatch(argv: list[str], **kwargs: object) -> SimpleNamespace:
+        if "--event" not in argv:
+            return (
+                SimpleNamespace(returncode=0, stdout="owned non-secret canary")
+                if argv[-1] == "echo"
+                else SimpleNamespace(returncode=77, stdout="")
+            )
+        payload = json.loads(kwargs["input"])
+        if argv[-1] == "PostModelRequest":
+            sent.append(payload.get("kind", "no-kind"))
+            if drop_new_keys:
+                for key in ("kind", "request_id", "attempt_number", "thread_id", "response_id"):
+                    payload.pop(key, None)
+        capsys.readouterr()
+        code = guard.main(argv[4:], io.BytesIO(json.dumps(payload).encode("utf-8")))
+        return SimpleNamespace(returncode=code, stdout=capsys.readouterr().out)
+
+    monkeypatch.setattr(probe, "run", dispatch)
+    report = world.root / "post-model.json"
+    if drop_new_keys:
+        with pytest.raises(ValueError, match="PostModelRequest probe failed"):
+            probe.probe(world.config, world.cwd, "codex-dev", report)
+        assert not report.exists()
+    else:
+        result = probe.probe(world.config, world.cwd, "codex-dev", report)
+        assert result["post_model_request"] == {
+            "sampling": True,
+            "foreground_compaction": True,
+            "background_compaction": True,
+            "unknown_key_refused": True,
+        }
+        assert sent == [
+            "sampling",
+            "foreground_compaction",
+            "background_compaction",
+            "background_compaction",
+        ]
+    # The probe removes its own policy and receipt files.
+    assert not list((world.root / ".tmp" / "pm-state" / "codex-hooks").glob("*.jsonl"))
 
 
 def test_probe_wrong_canary_control_path_cannot_pass(

@@ -39,8 +39,8 @@ def strict_json(data: bytes) -> Any:
             out[key] = value
         return out
 
-    def invalid(value: str) -> Any:
-        raise ValueError(f"non-finite JSON constant: {value}")
+    def invalid(_value: str) -> Any:
+        raise ValueError("non-finite JSON constant")
 
     return json.loads(
         data.decode("utf-8-sig", errors="strict"), object_pairs_hook=pairs, parse_constant=invalid
@@ -168,16 +168,34 @@ def patch_targets(patch: str, limit_bytes: int, limit_targets: int) -> list[str]
 
 
 def shape(value: object, required: set[str], optional: set[str] | None = None) -> dict[str, Any]:
-    if (
-        not isinstance(value, dict)
-        or not required <= value.keys()
-        or value.keys() - required - (optional or set())
-    ):
-        raise ValueError("unexpected argument/input shape")
+    if not isinstance(value, dict):
+        raise ValueError("unexpected argument/input shape: not an object")
+    missing, unexpected = required - value.keys(), value.keys() - required - (optional or set())
+    if missing or unexpected:
+        # Counts only: an unexpected key's name can itself be a secret.
+        raise ValueError(
+            f"unexpected argument/input shape: {len(unexpected)} unexpected, {len(missing)} missing keys"
+        )
     return value
 
 
+def model_request_fields(event: dict[str, Any]) -> None:
+    """Validate the typed fields that Codex 0.171.0 added to PostModelRequest."""
+    import codex_hooks as host
+
+    if event["kind"] not in host.POST_MODEL_KINDS:
+        raise ValueError("unknown model request kind")
+    text(event["request_id"])
+    text(event["thread_id"])
+    if type(event["attempt_number"]) is not int or event["attempt_number"] < 0:
+        raise ValueError("invalid model request attempt number")
+    if event["response_id"] is not None:
+        text(event["response_id"])
+
+
 def identity(event: dict[str, Any], policy: dict[str, Any], kind: str) -> None:
+    import codex_hooks as host
+
     common = {"session_id", "turn_id", "transcript_path", "cwd", "hook_event_name", "model"}
     extra = {
         "PreToolUse": {"permission_mode", "tool_name", "tool_input", "tool_use_id"},
@@ -189,9 +207,13 @@ def identity(event: dict[str, Any], policy: dict[str, Any], kind: str) -> None:
             "tool_response",
         },
         "Stop": {"permission_mode", "stop_hook_active", "last_assistant_message"},
-        "PostModelRequest": {"status", "error", "token_usage"},
+        "PostModelRequest": set(),  # replaced below: the key set depends on the tested release
     }[kind]
+    if kind == "PostModelRequest":
+        extra = set(host.post_model_keys(policy.get("tested_codex_version")))
     shape(event, common | extra, {"agent_id", "agent_type"} if kind != "Stop" else set())
+    if "kind" in extra:
+        model_request_fields(event)
     for key in ("session_id", "turn_id", "cwd", "model"):
         text(event[key])
     if event["hook_event_name"] != kind or event.get("agent_id") or event.get("agent_type"):
@@ -225,8 +247,11 @@ def admit(event: dict[str, Any], policy: dict[str, Any]) -> dict[str, Any]:
     except AdmissionRefusalError:
         raise
     except ValueError as exc:
-        # The worker must see why it was refused, or it retries blind.
-        raise AdmissionRefusalError(str(exc)) from exc
+        # The worker must see why it was refused, or it retries blind. Only this module's own
+        # fixed texts (a plain ValueError) are shown; a subclass raised by a shared checker or
+        # parser may quote the command or a configured value, so it shows its class name only.
+        reason = str(exc) if type(exc) is ValueError else "admission refused: " + type(exc).__name__
+        raise AdmissionRefusalError(reason) from exc
 
 
 def check_tool(event: dict[str, Any], policy: dict[str, Any]) -> dict[str, Any]:
@@ -259,29 +284,35 @@ def check_tool(event: dict[str, Any], policy: dict[str, Any]) -> dict[str, Any]:
         pg.CLASSIFY_CACHE.cache_clear()
         reason = pg._classify(command, "ps" if native_tool == "PowerShell" else "bash", 0)
         if reason:
-            raise ValueError(reason)
+            # The classifier text quotes command words; keep the class, drop the words.
+            raise ValueError("shell command refused by the process guard")
         ctx = tg.Context(
             {**event, "tool_name": native_tool},
             cfg,
             argparse.Namespace(git_mode="worker", worktree=None),
             root,
         )
-        warnings: list[str] = []
+        # Check messages quote command text, so only the fixed section names and counts leave.
+        warned: dict[str, int] = {}
         for section, check, _trigger in tg.checks(ctx):
             mode = cfg[section]["mode"]
             if mode != "off":
                 found = check(ctx)  # exception always denies, regardless of trigger/mode
                 if found and mode == "block":
-                    raise ValueError("; ".join(found))
-                warnings.extend(found)
+                    raise ValueError(
+                        f"shell command refused by {len(found)} finding(s) of check: {section}"
+                    )
+                if found:
+                    warned[section] = len(found)
         return (
             {
                 "hookSpecificOutput": {
                     "hookEventName": "PreToolUse",
-                    "additionalContext": "\n".join(warnings),
+                    "additionalContext": f"{sum(warned.values())} shell guard warning(s) in: "
+                    + ", ".join(warned),
                 }
             }
-            if warnings
+            if warned
             else {}
         )
     if name == "apply_patch":
@@ -375,13 +406,29 @@ def observe(event: dict[str, Any], policy: dict[str, Any], directory: Path, kind
     receipt: dict[str, Any] | None = None
     if kind == "PostModelRequest":
         usage = event["token_usage"]
+        counted: int | None = None
+        # Enum-checked before anything is stored: a receipt never carries a raw event value.
+        if event["status"] not in host.POST_MODEL_STATUSES:
+            raise ValueError("unknown model request status")
         if event["status"] == "completed" and isinstance(usage, dict):
-            count = usage.get("input_tokens")
-            if type(count) is not int or count < 0:
+            counted = usage.get("input_tokens")
+            if type(counted) is not int or counted < 0:
                 raise ValueError("invalid observed input_tokens")
-            receipt = {"type": "context", "input_tokens": count}
+        # Before 0.171.0 only sampling requests existed and carried no `kind` key.
+        request_kind = event.get("kind", "sampling")
+        if request_kind not in host.POST_MODEL_KINDS:
+            raise ValueError("unknown model request kind")
+        if request_kind == "sampling":
+            receipt = {"type": "context", "input_tokens": counted}
         else:
-            receipt = {"type": "context", "input_tokens": None}
+            # A compaction request is not the model's working context: never a context receipt.
+            receipt = {
+                "type": "model_request",
+                "kind": request_kind,
+                "status": event["status"],
+                "input_tokens": counted,
+                "attempt_number": event["attempt_number"],
+            }
     elif event["tool_name"] == host.IMAGE_TOOL:
         if host.IMAGE_TOOL not in policy["allowed_tools"]:
             raise ValueError("image response outside role admission")
