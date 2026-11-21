@@ -1695,6 +1695,22 @@ def _source_roots(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
 
 
 @rule(
+    "source_root_data_root_disjoint",
+    "no input.sources[].root is the same place as storage.data_root or inside or around it, after resolving links "
+    "(the pipeline's output is never listed as input)",
+)
+def _source_data_root(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
+    sources = g(v, "input.sources")
+    if not isinstance(sources, list):
+        return
+    pairs = [
+        (item.get("id"), item.get("root")) if isinstance(item, dict) else (None, None) for item in sources
+    ]
+    for n, message in P.source_data_root_conflicts(root, pairs, g(v, "storage.data_root")):
+        _err(ctx, "cross", f"input.sources[{n}].root", message)
+
+
+@rule(
     "info_root_disjoint",
     "input.sources[].info_root is null on a free_style source and never overlaps any source's root, another "
     "info_root or storage.data_root",

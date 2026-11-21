@@ -1018,6 +1018,15 @@ WIRES = ["temperature", "top_k", "output_config.format", "thinkingBudget", "seed
         ),  # two named: nothing is guessed
         ({"error": {"message": "invalid image format"}}, None),  # prose is not a field name
         ({"error": {"message": "the field top_kk is unknown"}}, None),  # whole tokens only
+        (
+            {"error": {"message": "the field top_kế is unknown"}},
+            None,
+        ),  # a non-ASCII letter after: one longer word
+        (
+            {"error": {"message": "the field ẽseed is unknown"}},
+            None,
+        ),  # a non-ASCII letter before: one longer word
+        ({"error": {"message": "“seed” is not allowed"}}, "seed"),  # non-ASCII punctuation is an edge
         ({"error": {"message": "output_config.format: schema not supported"}}, "output_config.format"),
         (
             {

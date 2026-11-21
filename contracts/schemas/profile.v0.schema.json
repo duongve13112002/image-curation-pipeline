@@ -3209,6 +3209,10 @@
       "rule": "no two input.sources[] have the same root or one root inside another, after resolving links (decision 284)"
     },
     {
+      "id": "source_root_data_root_disjoint",
+      "rule": "no input.sources[].root is the same place as storage.data_root or inside or around it, after resolving links (the pipeline's output is never listed as input)"
+    },
+    {
       "id": "info_root_disjoint",
       "rule": "input.sources[].info_root is null on a free_style source and never overlaps any source's root, another info_root or storage.data_root"
     },

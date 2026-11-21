@@ -414,7 +414,10 @@ def schema_wire_name(schema_id: str) -> str:
     return re.sub(r"[^A-Za-z0-9_-]", "_", schema_id)[:64] or "schema"
 
 
-_TOKEN_EDGE = r"(?<![A-Za-z0-9_])%s(?![A-Za-z0-9_])"
+# protocol-bound: a whole-token edge of a wire field name in a provider message. `\w` is the Unicode word class of a `str`
+# pattern, so a letter of any script next to the name (Vietnamese `ế`, Cyrillic) is part of a longer word, not an edge;
+# this is a structural boundary, not a word list
+_TOKEN_EDGE = r"(?<!\w)%s(?!\w)"
 
 
 def _norm(text: str) -> str:

@@ -207,3 +207,85 @@ def test_property_a_path_always_conflicts_with_its_own_descendant(
     assert len(P.source_root_conflicts(base, [("x", parent), ("y", child)])) == 1
     assert len(P.source_root_conflicts(base, [("y", child), ("x", parent)])) == 1
     assert len(P.source_root_conflicts(base, [("x", parent), ("y", parent)])) == 1  # equal
+
+
+# ---- T-P3SRC P3-01: a source root never overlaps storage.data_root (the output would be listed as input) ----------------------
+
+SD_KEY = "input.sources[0].root"
+
+
+def _data_refused(root: Path, ready: dict[str, Any]) -> list[Any]:
+    return [
+        p
+        for p in problems_of(root, ready)
+        if p.path == SD_KEY and p.code == "cross" and "storage.data_root" in p.message
+    ]
+
+
+@pytest.mark.parametrize(
+    ("source", "data"),
+    [
+        ("data", "data"),  # the same place
+        ("data/", "data"),  # trailing separator
+        ("data/out", "data"),  # the data root around the source
+        ("data", "data/work"),  # the source around the data root: its listing would walk the output
+        ("data/work/images", "data/work"),
+        (".", "data"),  # the project root as a source holds the data root
+    ],
+)
+def test_a_source_root_overlapping_the_data_root_is_refused_naming_both(
+    root: Path, ready: dict[str, Any], source: str, data: str
+) -> None:
+    set_path(ready, "input.sources[0].root", source)
+    set_path(ready, "input.sources[0].info_root", None)
+    set_path(ready, "storage.data_root", data)
+    (problem,) = _data_refused(root, ready)
+    assert f"({source})" in problem.message and f"storage.data_root ({data})" in problem.message
+
+
+def test_sources_beside_the_data_root_are_accepted(root: Path, ready: dict[str, Any]) -> None:
+    set_path(ready, "input.sources[0].info_root", None)
+    for source, data in [
+        ("in/a", "data"),
+        ("data-in", "data"),
+        ("data", "data-out"),
+        ("data/in", "data/work"),
+    ]:
+        set_path(ready, "input.sources[0].root", source)
+        set_path(ready, "storage.data_root", data)
+        assert _data_refused(root, ready) == [], (source, data)
+
+
+def test_a_link_to_the_data_root_as_a_source_root_is_refused(root: Path, ready: dict[str, Any]) -> None:
+    _link(root / "data" / "work", root / "in" / "alias")
+    set_path(ready, "input.sources[0].info_root", None)
+    set_path(ready, "input.sources[0].root", "in/alias")
+    set_path(ready, "storage.data_root", "data/work")
+    assert len(_data_refused(root, ready)) == 1
+
+
+def test_object_store_source_and_data_roots_compare_by_scheme_bucket_and_whole_segments(root: Path) -> None:
+    for source, data, overlaps in [
+        ("s3://bucket/in", "s3://bucket/in", True),
+        ("s3://bucket", "s3://bucket/work", True),  # the source around the data root
+        ("s3://bucket/work/images", "s3://bucket/work", True),
+        ("s3://bucket/work", "s3://bucket/workshop", False),  # a name prefix is not a path prefix
+        ("s3://one/work", "s3://two/work", False),
+        ("s3://bucket/work", "gs://bucket/work", False),
+        ("in/a", "s3://bucket/in/a", False),  # a path never overlaps a URI
+    ]:
+        assert (P.source_data_root_conflicts(root, [("one", source)], data) != []) is overlaps, (source, data)
+
+
+def test_data_root_conflicts_skip_values_that_are_not_text(root: Path) -> None:
+    assert P.source_data_root_conflicts(root, [("a", "data")], None) == []
+    assert P.source_data_root_conflicts(root, [("a", "data")], "") == []
+    assert (
+        P.source_data_root_conflicts(root, [(None, "data"), ("b", ""), ("c", 3), ("d", None)], "data") == []
+    )
+
+
+def test_the_data_root_rule_is_in_the_index() -> None:
+    from curation.profile.rules import RULE_INDEX
+
+    assert "source_root_data_root_disjoint" in dict(RULE_INDEX)
