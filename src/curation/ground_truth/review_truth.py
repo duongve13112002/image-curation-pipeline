@@ -167,12 +167,14 @@ def _agreement(n_agree: int, n_agents: int) -> str:
 
 
 def _vote(a: Mapping[str, Any], user: Mapping[str, Any], kind: str) -> dict[str, Any]:
+    # R1-3: `_rank` (decision/verdicts.py) ties null and "" on optional provenance, so `panel` may keep either spelling;
+    # one emitted spelling (null) keeps the rows a function of the verdicts, not of their order
     return {
         "family": family_key(a["agent"]),
-        "agent": a["agent"],
-        "model": a["model"],
-        "effort": a["effort"],
-        "prompt_id": a["prompt_id"],
+        "agent": a["agent"] or None,
+        "model": a["model"] or None,
+        "effort": a["effort"] or None,
+        "prompt_id": a["prompt_id"] or None,
         "verdict": a["verdict"],
         "tags": sorted(a["tags"]),
         "run_id": a["run_id"],

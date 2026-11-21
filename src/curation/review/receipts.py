@@ -67,9 +67,14 @@ def record_receipts(store: Storage, fresh: Sequence[Mapping[str, Any]], stage_ha
     return True
 
 
-# the columns that say what was judged and by whom; `stage_hash` and `inputs_digest` are import metadata (a legacy row and
-# the same verdict re-submitted through the user folder tie in `merged`, which keeps the stored row)
-JUDGEMENT = tuple(n for n in REVIEWS_SCHEMA.names if n not in ("stage_hash", "inputs_digest"))
+# the columns that bind a verdict: what was judged, by whom, and the batch it answers (`inputs_digest`, R1-2: the same
+# answer to another batch is other evidence). Only `stage_hash` is left out: import metadata, which an older import may
+# have written differently for the same verdict (a legacy row and its re-submission tie in `merged`, which keeps the
+# stored row).
+JUDGEMENT = tuple(n for n in REVIEWS_SCHEMA.names if n != "stage_hash")
+# optional provenance that `decision/verdicts.py` `_rank` compares as `value or ""`: null and empty are one verdict there,
+# so `merged` may keep either spelling; compared the same way here
+OPTIONAL = ("agent", "model", "effort", "prompt_id", "reason")
 
 
 def vouched(row: Mapping[str, Any], receipts: Mapping[tuple[Any, ...], Mapping[str, Any]], kind: str) -> bool:
@@ -78,7 +83,15 @@ def vouched(row: Mapping[str, Any], receipts: Mapping[tuple[Any, ...], Mapping[s
     receipt = receipts.get((kind, *stored_key(row)))
     if receipt is None or parse_time(receipt["reviewed_at"]) != parse_time(row["reviewed_at"]):
         return False
-    return all(receipt[name] == row[name] for name in JUDGEMENT if name != "reviewed_at")
+    for name in JUDGEMENT:
+        if name == "reviewed_at":
+            continue
+        mine, theirs = receipt[name], row[name]
+        if name in OPTIONAL:
+            mine, theirs = mine or "", theirs or ""
+        if mine != theirs:
+            return False
+    return True
 
 
 def by_slot(receipts: Sequence[Mapping[str, Any]]) -> dict[tuple[Any, ...], Mapping[str, Any]]:

@@ -247,8 +247,9 @@ def test_f1_a_user_row_without_a_user_path_receipt_makes_no_row_and_is_counted()
     other = receipts_for([user("a.jpg", "keep", ("Sen",))])
     out, skips = build_rows(inputs(rows, receipts=other), ONE)
     assert out == [] and skips.unverified_user == 1
-    # the same verdict with other import metadata (a re-submitted legacy row) is vouched
-    meta = [{**r, "stage_hash": "old", "inputs_digest": "old"} for r in receipts_for(rows)]
+    # the same verdict with other import metadata (a re-submitted legacy row of the same batch) is vouched; another
+    # batch digest is not (R1-2, `test_r1_2_...`)
+    meta = [{**r, "stage_hash": "old"} for r in receipts_for(rows)]
     assert len(build_rows(inputs(rows, receipts=meta), ONE)[0]) == 1
 
 
@@ -321,6 +322,32 @@ def test_f5_a_swapped_spelling_resumes(store: Storage) -> None:
     assert not first.resumed and again.resumed and again.digest == first.digest
 
 
+def test_r1_2_a_receipt_of_another_batch_digest_vouches_for_nothing() -> None:
+    rows = [agent("a.jpg", "keep", ("Sen",)), user("a.jpg", "reject")]
+    [good] = receipts_for(rows)
+    assert len(build(rows, receipts=[good])) == 1
+    out, skips = build_rows(inputs(rows, receipts=[{**good, "inputs_digest": "sha256:other"}]), ONE)
+    assert out == [] and skips.unverified_user == 1
+    # control: another content id excludes too (the receipt's slot and pixels differ from the stored row)
+    out, skips = build_rows(inputs(rows, receipts=[{**good, "content_id": "c2"}]), ONE)
+    assert out == [] and skips.unverified_user == 1
+    # import metadata alone does not unbind, and null and "" are one optional value (as in `_rank`)
+    assert len(build(rows, receipts=[{**good, "stage_hash": "sha256:older", "model": ""}])) == 1
+
+
+def test_r1_3_null_and_empty_provenance_give_the_same_rows_in_either_order(store: Storage) -> None:
+    tied = [
+        {**agent("a.jpg", "keep", ("Sen",)), "model": None, "prompt_id": ""},
+        {**agent("a.jpg", "keep", ("Sen",)), "model": "", "prompt_id": None},
+    ]
+    rows = [*tied, user("a.jpg", "reject")]
+    first = commit(store, inputs(rows), ONE)
+    again = commit(store, inputs([rows[1], rows[0], rows[2]]), ONE)
+    assert not first.resumed and again.resumed and again.digest == first.digest
+    [vote] = json.loads(read_review_truth(store)[0][0]["agent_verdicts"])
+    assert (vote["model"], vote["prompt_id"]) == (None, None)
+
+
 def _row() -> dict[str, Any]:
     return build([agent("a.jpg", "keep", ("Sen",)), user("a.jpg", "keep", ("Sen",))])[0]
 
@@ -335,6 +362,8 @@ def _row() -> dict[str, Any]:
         {"agreement": "unknown"},
         {"agent_families": []},
         {"agent_families": [""]},
+        {"agent_families": ["  "]},  # R1-4: whitespace only
+        {"agent_families": ["codex", "\t "]},
         {"review_kind": "other"},
         {"population": "removal_audit"},
     ],
@@ -365,7 +394,8 @@ def test_the_table_schema_is_the_contract() -> None:
     expected = [POPULATIONS[k] for k in KINDS]
     assert [c["then"]["properties"]["population"]["const"] for c in loaded["allOf"]] == expected
     # the shape equals the Arrow schema
-    strip = {"const", "enum", "minItems", "minLength"}
+    assert props["agent_families"]["items"]["pattern"] == r"\S"
+    strip = {"const", "enum", "minItems", "minLength", "pattern"}
 
     def shape(node: Any) -> Any:
         if isinstance(node, dict):

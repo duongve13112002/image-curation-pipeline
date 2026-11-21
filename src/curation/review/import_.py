@@ -282,9 +282,6 @@ def import_verdicts(
     report.audit_rows = len(fresh_audit)
     if audit_batches or fresh_audit:
         _import_audit(store, run_id, audit_batches, fresh_audit, audit_hash, report)
-    # T-025 F1: written before the `agent_reviews` resume check, so re-importing a moved legacy file that changes no
-    # stored row still records its user-path provenance; `agent_reviews` and its digest are unchanged
-    record_receipts(store, fresh_receipts, digest_parts("user_path_receipts.stage.v1", rs.verdict_schema))
     existing = inputs.verdicts()
     rows_all = merged(existing, fresh)
     before = {stored_key(r): r for r in existing}
@@ -294,10 +291,14 @@ def import_verdicts(
     digest = digest_parts("agent_reviews.input.v1", hashlib.sha256(body).hexdigest())
     shard = shard_id_for(REVIEWS_STAGE, "all")
     verdict = store.resume_check(REVIEWS_STAGE, shard, stage_hash, digest)
-    if verdict.done:
-        return report
-    table = pa.Table.from_pylist(rows_all, schema=REVIEWS_SCHEMA)
-    with store.shard_writer(REVIEWS_STAGE, shard, stage_hash, digest) as writer:
-        writer.write_parquet(REVIEWS_FILE, table)
-    report.committed = True
+    if not verdict.done:
+        table = pa.Table.from_pylist(rows_all, schema=REVIEWS_SCHEMA)
+        with store.shard_writer(REVIEWS_STAGE, shard, stage_hash, digest) as writer:
+            writer.write_parquet(REVIEWS_FILE, table)
+        report.committed = True
+    # T-025 F1, R1-1: the receipts are published last, only once every read, validation and write above succeeded (a
+    # refused import leaves them unchanged), and also on the done path, so re-importing a moved legacy file that changes
+    # no stored row still records its user-path provenance. A failure here leaves verdicts without receipts: unverified
+    # (fail-safe) until the next import records them. `agent_reviews` and its digest are unchanged.
+    record_receipts(store, fresh_receipts, digest_parts("user_path_receipts.stage.v1", rs.verdict_schema))
     return report

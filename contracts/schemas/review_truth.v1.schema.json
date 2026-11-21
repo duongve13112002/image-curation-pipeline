@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "review_truth.v1",
   "title": "One row of review_truth.parquet",
-  "$comment": "One row of review_truth.parquet (T-025, decisions 401, 402): a user keep or reject on a review or removal-audit item that named agent families judged; label = the user's verdict, tier user_reviewed (never gold), evaluation only. The shape is derived from the Arrow schema in src/curation/ground_truth/review_truth.py and the const, enum, minItems, minLength and allOf constraints equal its runtime check (check_rows); a test compares both. Cross-row rules (one row per review_kind and bound key, the rows digest) and the provenance checks of the builder are runtime only.",
+  "$comment": "One row of review_truth.parquet (T-025, decisions 401, 402): a user keep or reject on a review or removal-audit item that named agent families judged; label = the user's verdict, tier user_reviewed (never gold), evaluation only. The shape is derived from the Arrow schema in src/curation/ground_truth/review_truth.py and the const, enum, minItems, minLength, pattern and allOf constraints equal its runtime check (check_rows); a test compares both. The family pattern (a non-whitespace character) mirrors the runtime family_key (strip, casefold) under Python re; on another regex dialect the runtime rule is authoritative. Cross-row rules (one row per review_kind and bound key, the rows digest) and the provenance checks of the builder are runtime only.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -83,7 +83,8 @@
       "type": "array",
       "items": {
         "type": "string",
-        "minLength": 1
+        "minLength": 1,
+        "pattern": "\\S"
       },
       "minItems": 1
     },
