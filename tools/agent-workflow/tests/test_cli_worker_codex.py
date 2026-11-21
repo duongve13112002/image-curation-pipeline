@@ -449,23 +449,28 @@ FORBIDDEN_INSERTS = [
 
 
 def test_the_whole_assembled_argv_is_checked_not_only_a_part(world: World, tmp_path: Path) -> None:
+    grants = worker_dict(world)["codex"]["write"]  # the built-in limiter directory
     for resume in (False, True):
         args = good_args(world, resume, tmp_path)
         mode = "resume" if resume else "exec"
         table = next(x[6:] for x in args if x.startswith("hooks="))
-        assert cb.check_argv(args, mode, hooks_table=table) == len(args) - (2 if resume else 1)
+        assert cb.check_argv(args, mode, grants, hooks_table=table) == len(args) - (
+            2 if resume else 1
+        )
         for insert in FORBIDDEN_INSERTS:
             for at in flag_boundaries(args):
                 with pytest.raises(SystemExit, match="refused"):
-                    cb.check_argv([*args[:at], *insert, *args[at:]], mode, hooks_table=table)
+                    cb.check_argv(
+                        [*args[:at], *insert, *args[at:]], mode, grants, hooks_table=table
+                    )
         with pytest.raises(SystemExit, match="refused"):
-            cb.check_argv([*args, "extra"], mode, hooks_table=table)
+            cb.check_argv([*args, "extra"], mode, grants, hooks_table=table)
         for key in (cb.SERVICE_TIER_PIN, cb.FAST_MODE_PIN):
             cut = args.index(key)
             # The tier pin is mandatory: without its `-c key` pair the command is refused.
             without = [*args[: cut - 1], *args[cut + 1 :]]
             with pytest.raises(SystemExit, match="missing required"):
-                cb.check_argv(without, mode, hooks_table=table)
+                cb.check_argv(without, mode, grants, hooks_table=table)
     with pytest.raises(SystemExit, match="refused"):
         cb.check_argv(good_args(world, False, tmp_path)[:1] + ["resume"], "exec")
 
@@ -527,6 +532,7 @@ def test_build_command_never_emits_a_refused_argument(world: World, tmp_path: Pa
         cb.check_argv(
             args,
             "resume" if resume else "exec",
+            worker_dict(world)["codex"]["write"],
             hooks_table=next(x[6:] for x in args if x.startswith("hooks=")),
         )
         assert not {"--last", "-s", "--sandbox"} & set(args)
@@ -681,6 +687,52 @@ def test_extra_write_paths_grant_only_the_configured_limiter_folder(world: World
     unsafe = 'permissions.project-worker.filesystem={"/outside"="write"}'
     with pytest.raises(SystemExit):
         cb.check_override(unsafe, cx["write"])
+
+
+def writable_by(path: Path, grants: list[str], workspace: Path) -> bool:
+    """Whether the `:workspace` profile plus the `write` grants make `path` writable (the sandbox's own rule)."""
+    return any(path.is_relative_to(Path(root)) for root in [*grants, str(workspace)])
+
+
+def test_every_codex_worker_may_write_exactly_the_slot_directory_of_pm_state(world: World) -> None:
+    """T-TOOLP3: the default config grants nothing, yet the limiter directory is writable and the rest is not."""
+    assert world.start() == 0
+    cx = world.entry()["codex"]
+    slots = world.state / "test-slots"
+    assert cx["write"] == [str(slots.resolve())] and slots.is_dir()
+    for call in [world.execs()[0], world.sandboxes()[0]]:
+        item = next(
+            a for a in call["argv"] if a.startswith("permissions.project-worker.filesystem=")
+        )
+        table = tomllib.loads(item)["permissions"]["project-worker"]["filesystem"]
+        assert [p for p, access in table.items() if access == "write"] == cx["write"]
+    for name in ("test-slots/slot-0.lock", "test-slots/max", "test-slots"):
+        assert writable_by(world.state / name, cx["write"], world.cwd)
+    for name in (
+        ".",
+        "cli-workers.json",
+        "worker-ledger.jsonl",
+        "codex-hooks/policy.json",
+        "inbox/message.md",
+        "test-slotsX/max",  # a sibling whose name only starts like the grant
+        "test-slots-other",
+    ):
+        assert not writable_by(world.state / name, cx["write"], world.cwd), name
+    assert not writable_by(world.state.parent, cx["write"], world.cwd)  # .tmp itself
+
+
+def test_the_slot_grant_equals_the_limiters_own_directory_and_is_refused_through_a_link(
+    world: World,
+) -> None:
+    limiter = cw.sibling("test_slot")
+    assert cb.SLOT_PARTS == limiter.SLOTS_PARTS
+    assert (world.root.joinpath(*cb.SLOT_PARTS)) == world.state / "test-slots"
+    outside = world.tmp / "outside"
+    outside.mkdir()
+    if not make_link(world.state / "test-slots", outside):
+        pytest.skip("host cannot create directory links")
+    with pytest.raises(SystemExit, match="linked path"):
+        world.start()
 
 
 @pytest.mark.parametrize(
@@ -869,7 +921,8 @@ def test_empty_grants_still_validate_every_deny_at_load_and_emission(
     cx, _, _ = cb.resolve_worker(
         cfg, "codex-dev", world.root, world.cwd, "w1", world.config, os.environ
     )
-    assert cx["write"] == []
+    # No configured grant: only the built-in limiter directory is granted (T-TOOLP3), and every deny is still checked.
+    assert cx["write"] == [str((world.root / ".tmp" / "pm-state" / "test-slots").resolve())]
     if failure == "link":
         if which in {"root", "cwd"}:
             (leaf / "README.md").unlink()  # owned dummy only

@@ -479,7 +479,8 @@ def read_receipts(
             move_image(source, destination)
         except (OSError, ValueError) as exc:
             done = ", ".join(moved) or "none"
-            # The OS error text names the call-id path: class only; `done` lists custody results.
+            # The OS error text names the call-id path: class only. `done` still lists the completed destination
+            # paths (their names derive from call ids): the PM needs them to recover those images.
             raise CustodyError(
                 f"image transfer failed ({type(exc).__name__}); completed transfers: {done}", moved
             ) from exc

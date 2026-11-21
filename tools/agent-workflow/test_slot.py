@@ -5,6 +5,10 @@ At most N test commands run at once, N read from .tmp/pm-state/test-slots/max
 (4 normally, 2 while a GPU job runs). The command waits for a free slot, runs,
 and its exit code is returned. A slot whose owner process is gone is reclaimed.
 
+The slot directory is always the MAIN checkout's, also for a copy of this script inside a linked worktree (resolved
+from the worktree's `.git` pointer); a checkout whose main checkout cannot be resolved exits 2 instead of taking a
+private lock (T-TOOLP3). Codex workers get write access to exactly that directory (codex_backend.slot_grant).
+
 A bare command name (`python`, `pytest`, `ruff`) is looked up first in the directory of the interpreter that runs
 this script (a virtual environment's `Scripts`/`bin`, never resolved through its link), then on PATH, and that
 directory leads PATH for the child too: `<venv python> test_slot.py -- python -m pytest` runs the venv, not the
@@ -25,7 +29,13 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-SLOTS = ROOT / ".tmp" / "pm-state" / "test-slots"
+SLOTS_PARTS = (
+    ".tmp",
+    "pm-state",
+    "test-slots",
+)  # artifact-bound: the one directory Codex workers may write
+# Test seam only: None means "the main checkout's directory" (slots_dir). Never a deployment setting.
+SLOTS: Path | None = None
 POLL_SECONDS = 15.0
 NATIVE_WINDOWS = hasattr(sys, "getwindowsversion")
 # safety-bound: SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX. An unattended runner must never
@@ -33,9 +43,51 @@ NATIVE_WINDOWS = hasattr(sys, "getwindowsversion")
 ERROR_MODE_FLAGS = 0x0001 | 0x0002 | 0x8000
 
 
-def _limit() -> int:
+class SlotRootError(Exception):
+    """The main checkout cannot be resolved; the message is a fixed phrase (no path, no file text)."""
+
+
+def main_checkout(checkout: Path) -> Path:
+    """The main checkout of the repository that `checkout` belongs to (itself, or the owner of a linked worktree).
+
+    Reads only the checkout's own `.git` entry, so it works in a sandbox that cannot read the main repository: a
+    directory means this is the main checkout; a `gitdir: <main>/.git/worktrees/<name>` file means a linked worktree
+    (same location `git rev-parse --git-common-dir` reports). Anything else is refused, never guessed.
+    """
+    marker = checkout / ".git"
+    if marker.is_dir():
+        return checkout.resolve()
+    if not marker.is_file():
+        raise SlotRootError("the checkout has no .git entry")
     try:
-        value = int((SLOTS / "max").read_text(encoding="ascii").strip())
+        lines = marker.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError):
+        raise SlotRootError("the .git file is unreadable") from None
+    first = lines[0] if lines else ""
+    if not first.startswith("gitdir:"):
+        raise SlotRootError("the .git file is not a gitdir pointer")
+    gitdir = Path(first[len("gitdir:") :].strip())
+    try:
+        gitdir = (gitdir if gitdir.is_absolute() else checkout / gitdir).resolve()
+    except (OSError, RuntimeError, ValueError):  # ValueError: an embedded NUL in the pointer
+        raise SlotRootError("the gitdir pointer cannot be resolved") from None
+    common = gitdir.parent.parent
+    if gitdir.parent.name != "worktrees" or common.name != ".git" or not common.is_dir():
+        raise SlotRootError("the checkout is not a linked worktree of a main checkout")
+    return common.parent
+
+
+def slots_dir() -> Path:
+    """The one slot directory of the main checkout, shared by the canonical script and every worktree copy."""
+    if SLOTS is not None:
+        return SLOTS
+    return main_checkout(ROOT).joinpath(*SLOTS_PARTS)
+
+
+def _limit() -> int:
+    slots = slots_dir()
+    try:
+        value = int((slots / "max").read_text(encoding="ascii").strip())
     except (OSError, ValueError):
         return 2  # Unknown state: assume the stricter GPU-time limit.
     return value if 1 <= value <= 8 else 2
@@ -82,11 +134,12 @@ def _restore_error_mode(previous: int | None) -> None:
 
 
 def _acquire() -> Path:
-    SLOTS.mkdir(parents=True, exist_ok=True)
+    slots = slots_dir()
+    slots.mkdir(parents=True, exist_ok=True)
     announced = False
     while True:
         for index in range(_limit()):
-            slot = SLOTS / f"slot-{index}.lock"
+            slot = slots / f"slot-{index}.lock"
             try:
                 fd = os.open(slot, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             except FileExistsError:
@@ -123,6 +176,16 @@ def main(argv: list[str]) -> int:
         print("usage: test_slot.py -- <command> [args...]", file=sys.stderr)
         return 2
     command, env = _prepare(argv[argv.index("--") + 1 :])
+    try:
+        slots_dir()
+    except (
+        SlotRootError
+    ) as exc:  # a private per-checkout lock would silently break the project-wide limit
+        print(
+            f"test_slot: {exc}; refusing to run without the main checkout's slot directory",
+            file=sys.stderr,
+        )
+        return 2
     slot = _acquire()
     previous_mode = _suppress_error_dialogs()
     try:

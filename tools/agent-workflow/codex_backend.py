@@ -24,6 +24,8 @@ from typing import Any, NoReturn
 
 HERE = Path(__file__).resolve().parent
 CONFIG = HERE / "codex_profiles.json"
+# artifact-bound: the limiter directory below the project root; test_slot.SLOTS_PARTS must stay equal (tested).
+SLOT_PARTS = (".tmp", "pm-state", "test-slots")
 # Only reader selection uses this seam; tests never mutate the shared sys module.
 READER_PLATFORM = sys.platform
 VENV_READ_GRANT_HELP = (
@@ -527,6 +529,21 @@ def write_paths(
     return list(dict.fromkeys(grants))
 
 
+def slot_grant(root: Path) -> str:
+    """The project-relative test-slot directory every worker may write, and nothing else of `.tmp/pm-state/`.
+
+    The limiter (test_slot.py) keeps one project-wide lock there, also for a worker whose cwd is a worktree; without
+    the grant a sandboxed worker cannot take the slot (errno 13). Created here, so the grant names an existing
+    directory and a worker never needs write access to its parent."""
+    path = root.joinpath(*SLOT_PARTS)
+    refuse_link_components(path)
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        refuse(f"cannot create the test-slot directory: {type(exc).__name__}")
+    return "/".join(SLOT_PARTS)
+
+
 def refuse_venv_writes(venv_dir: str | Path, areas: Sequence[str | Path], root: Path) -> None:
     """Protect both configured and canonical project environments from every writable area."""
     try:
@@ -598,7 +615,9 @@ def resolve_worker(
     for extra in runtime["extra_deny_paths"]:
         path = Path(os.path.expanduser(extra))
         deny.append(str(path if path.is_absolute() else root / path))
-    grants = write_paths(root, deny, runtime["extra_write_paths"], relative=True)
+    grants = write_paths(
+        root, deny, [*runtime["extra_write_paths"], slot_grant(root)], relative=True
+    )
     refuse_venv_writes(venv_dir, [cwd, *grants], root)
     cx: dict[str, Any] = {
         "role": role,

@@ -59,8 +59,11 @@ def post_model_request(
     cwd: Path,
     env: dict[str, str],
     timeout: int,
+    receipts: Path,
 ) -> dict[str, bool]:
-    """Feed the direct adapter one synthetic PostModelRequest per request kind of `version`.
+    """Feed the direct adapter one synthetic PostModelRequest per request kind of `version`, then check which
+    receipts it wrote in `receipts` (a context line for sampling, a model_request line per compaction kind, one
+    hook_failure line for the unknown-key control).
 
     The shape follows the generated schema of that release (docs/note/N205). A
     synthetic event proves the guard, not that Codex dispatches it: the README live checklist
@@ -92,6 +95,8 @@ def post_model_request(
         )
 
     event = dict(sample)
+    seen = len(read_receipts(receipts))
+    expected: list[dict[str, Any]] = []
     for kind in host.POST_MODEL_KINDS if modern else ("sampling",):
         if modern:
             event.update(
@@ -103,9 +108,41 @@ def post_model_request(
             )
         reply = send(event)
         results[kind] = reply.returncode == 0 and json.loads(reply.stdout) == {}
+        # Only a sampling request is the model's working context; a compaction is its own receipt type.
+        expected.append(
+            {"type": "context", "input_tokens": 1}
+            if kind == "sampling"
+            else {
+                "type": "model_request",
+                "kind": kind,
+                "status": "completed",
+                "input_tokens": 1,
+                "attempt_number": 1,
+            }
+        )
     # Negative control on a complete event: an unknown key must still be refused.
     results["unknown_key_refused"] = send({**event, "unexpected_probe_key": 1}).returncode == 1
+    expected.append({"type": "hook_failure", "event": "PostModelRequest"})
+    # The receipts this call appended, in order: one per event, with the expected type and fields.
+    written = read_receipts(receipts)[seen:]
+    results["receipts_expected"] = len(written) == len(expected) and all(
+        all(item.get(key) == value for key, value in want.items())
+        for item, want in zip(written, expected, strict=True)
+    )
     return results
+
+
+def read_receipts(path: Path) -> list[dict[str, Any]]:
+    """The JSON lines of a receipt file (none when it does not exist yet); a non-object line counts as an empty one."""
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return []
+    items: list[dict[str, Any]] = []
+    for line in lines:
+        parsed = json.loads(line) if line.strip() else {}
+        items.append(parsed if isinstance(parsed, dict) else {})
+    return items
 
 
 def probe(config: Path, cwd: Path, role: str, report: Path) -> dict[str, Any]:
@@ -267,6 +304,7 @@ def probe(config: Path, cwd: Path, role: str, report: Path) -> dict[str, Any]:
                 cwd,
                 env,
                 cx["check_timeout_seconds"],
+                policy.parent / (body["launch_id"] + ".jsonl"),
             )
             if not all(output["post_model_request"].values()):
                 raise ProbeError(f"PostModelRequest probe failed: {output['post_model_request']}")

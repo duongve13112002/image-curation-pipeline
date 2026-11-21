@@ -18,6 +18,27 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> World:
     return World(tmp_path, monkeypatch)
 
 
+def write_double_receipt(argv: list[str], payload: dict, refused: bool) -> None:
+    """Labelled double of the receipt the real guard appends for one PostModelRequest event."""
+    policy = Path(argv[argv.index("--policy") + 1])
+    launch = json.loads(policy.read_text(encoding="utf-8"))["launch_id"]
+    kind = payload.get("kind", "sampling")
+    if refused:
+        item = {"type": "hook_failure", "event": "PostModelRequest"}
+    elif kind == "sampling":
+        item = {"type": "context", "input_tokens": 1}
+    else:
+        item = {
+            "type": "model_request",
+            "kind": kind,
+            "status": "completed",
+            "input_tokens": 1,
+            "attempt_number": payload["attempt_number"],
+        }
+    with (policy.parent / (launch + ".jsonl")).open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(item) + "\n")
+
+
 def test_probe_fresh_canary_denial_and_dacl_are_required(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -46,6 +67,7 @@ def test_probe_fresh_canary_denial_and_dacl_are_required(
             if argv[-1] == "PostModelRequest":
                 # Double: the real guard shape is covered by the 0.171.0 probe test below.
                 refused = "unexpected_probe_key" in payload
+                write_double_receipt(argv, payload, refused)
                 return SimpleNamespace(returncode=1 if refused else 0, stdout="{}")
             if payload["tool_name"] == "Bash":
                 assert payload["tool_input"] == {"command": "echo codex-hook-positive-control"}
@@ -91,6 +113,59 @@ def test_probe_fresh_canary_denial_and_dacl_are_required(
     with pytest.raises(ValueError, match="canary denial FAILED"):
         probe.probe(world.config, world.cwd, "codex-dev", report)
     assert len(folders) == 2 and all(not folder.exists() for folder in folders)
+
+
+@pytest.mark.parametrize("mutant", ["compaction_as_context", "no_receipt", "wrong_attempt"])
+def test_probe_fails_a_guard_that_admits_every_kind_but_writes_the_wrong_receipt(
+    world: World,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture,
+    mutant: str,
+) -> None:
+    """T-TOOLP3 (T-CDXHOOK P3 1): exit code 0 and `{}` are not enough; the receipt kinds are asserted too."""
+    monkeypatch.syspath_prepend(str(TOOLS))
+    probe = cw.sibling("codex_hook_probe")
+    monkeypatch.setattr(probe, "ROOT", world.root)
+    monkeypatch.setattr(probe, "backend", cb)
+    monkeypatch.setattr(cb, "startup_check", lambda *args: None)
+    monkeypatch.setattr(cb.hook_module(), "check_version", lambda *args: None)
+    monkeypatch.setattr(probe, "dacl_flag", lambda *args: "D:AI")
+    monkeypatch.setattr(
+        guard, "__file__", str(world.root / "tools/agent-workflow/hooks/codex_guard.py")
+    )
+    world.write_config(lambda cfg: cfg["runtime"].update(tested_codex_version="0.171.0"))
+    original = guard.observe
+
+    def broken(event: dict, policy: dict, directory: Path, kind: str) -> None:
+        if kind == "PostModelRequest" and mutant == "compaction_as_context":
+            event = {**event, "kind": "sampling"}  # every request counted as the working context
+        elif kind == "PostModelRequest" and mutant == "no_receipt":
+            return
+        elif kind == "PostModelRequest" and mutant == "wrong_attempt":
+            event = {**event, "attempt_number": 2}
+        original(event, policy, directory, kind)
+
+    monkeypatch.setattr(guard, "observe", broken)
+
+    def dispatch(argv: list[str], **kwargs: object) -> SimpleNamespace:
+        if "--event" not in argv:
+            return (
+                SimpleNamespace(returncode=0, stdout="owned non-secret canary")
+                if argv[-1] == "echo"
+                else SimpleNamespace(returncode=77, stdout="")
+            )
+        capsys.readouterr()
+        code = guard.main(argv[4:], io.BytesIO(kwargs["input"].encode("utf-8")))
+        return SimpleNamespace(returncode=code, stdout=capsys.readouterr().out)
+
+    monkeypatch.setattr(probe, "run", dispatch)
+    report = world.root / "mutant.json"
+    with pytest.raises(
+        ValueError, match=r"PostModelRequest probe failed.*'receipts_expected': False"
+    ):
+        probe.probe(world.config, world.cwd, "codex-dev", report)
+    assert not report.exists()
+    assert not list((world.root / ".tmp" / "pm-state" / "codex-hooks").glob("*.jsonl"))
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows DACL wire only")
@@ -217,6 +292,7 @@ def test_probe_checks_a_post_model_request_receipt_per_kind_on_0171(
             "foreground_compaction": True,
             "background_compaction": True,
             "unknown_key_refused": True,
+            "receipts_expected": True,
         }
         assert sent == [
             "sampling",

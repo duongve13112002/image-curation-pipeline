@@ -10,6 +10,8 @@ from pathlib import Path
 from types import ModuleType
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
 TOOLS = Path(__file__).resolve().parents[1]
 
@@ -95,6 +97,146 @@ def test_the_exit_code_of_the_command_is_returned(world: dict[str, Path]) -> Non
 
 def test_usage_error_without_a_command(capsys: pytest.CaptureFixture[str]) -> None:
     assert ts.main([]) == 2 and ts.main(["--"]) == 2
+
+
+# --- T-TOOLP3: one project-wide slot directory for the canonical script and every worktree copy ----------------------
+
+
+def load_copy(script: Path) -> ModuleType:
+    """A fresh module for one physical copy of test_slot.py (its ROOT follows its own location)."""
+    spec = importlib.util.spec_from_file_location(
+        "test_slot_copy_" + str(abs(hash(script))), script
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def copy_script(checkout: Path) -> ModuleType:
+    folder = checkout / "tools" / "agent-workflow"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "test_slot.py").write_text(
+        (TOOLS / "test_slot.py").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    return load_copy(folder / "test_slot.py")
+
+
+class Checkouts:
+    """A synthetic main checkout (a `.git` directory) and a linked worktree below it (labelled filesystem double)."""
+
+    def __init__(self, tmp: Path) -> None:
+        self.main = (tmp / "main").resolve()
+        self.worktree = self.main / ".tmp" / "worktrees" / "wt"
+        (self.main / ".git" / "worktrees" / "wt").mkdir(parents=True)
+        self.worktree.mkdir(parents=True)
+        self.pointer = self.worktree / ".git"
+        self.pointer.write_text(
+            f"gitdir: {(self.main / '.git' / 'worktrees' / 'wt').as_posix()}\n", encoding="utf-8"
+        )
+        self.canonical = copy_script(self.main)
+        self.copy = copy_script(self.worktree)
+        self.slots = self.main / ".tmp" / "pm-state" / "test-slots"
+
+
+@pytest.fixture
+def checkouts(tmp_path: Path) -> Checkouts:
+    return Checkouts(tmp_path)
+
+
+def test_a_worktree_copy_and_the_canonical_script_share_one_directory_one_max_and_one_lock(
+    checkouts: Checkouts, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert checkouts.canonical.slots_dir() == checkouts.slots == checkouts.copy.slots_dir()
+    checkouts.slots.mkdir(parents=True)
+    (checkouts.slots / "max").write_text("1\n", encoding="ascii")
+    assert (
+        checkouts.canonical._limit() == 1 == checkouts.copy._limit()
+    )  # one `max`, not the private default 2
+    held = checkouts.canonical._acquire()
+    assert held == checkouts.slots / "slot-0.lock" and held.exists()
+
+    class Waited(Exception):
+        pass
+
+    def stop_waiting(_seconds: float) -> None:
+        raise Waited
+
+    monkeypatch.setattr(checkouts.copy.time, "sleep", stop_waiting)
+    with pytest.raises(Waited):  # the worktree copy sees the canonical lock and waits
+        checkouts.copy._acquire()
+    held.unlink()
+    assert checkouts.copy._acquire() == held  # and takes it once it is free
+    assert not (checkouts.worktree / ".tmp" / "pm-state").exists()  # no private lock directory
+
+
+def test_a_relative_gitdir_pointer_resolves_to_the_same_main_checkout(checkouts: Checkouts) -> None:
+    relative = os.path.relpath(checkouts.main / ".git" / "worktrees" / "wt", checkouts.worktree)
+    checkouts.pointer.write_text(f"gitdir: {relative}\n", encoding="utf-8")
+    assert checkouts.copy.slots_dir() == checkouts.slots
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        None,
+        "",
+        "nothing useful\n",
+        "gitdir:\n",
+        "gitdir: ../elsewhere\n",
+        "gitdir: ../../.git/modules/x\n",
+    ],
+)
+def test_an_unresolvable_main_checkout_is_refused_not_replaced_by_a_private_lock(
+    checkouts: Checkouts, capsys: pytest.CaptureFixture[str], content: str | None
+) -> None:
+    if content is None:
+        checkouts.pointer.unlink()
+    else:
+        checkouts.pointer.write_text(content, encoding="utf-8")
+    with pytest.raises(checkouts.copy.SlotRootError):
+        checkouts.copy.slots_dir()
+    assert checkouts.copy.main(["--", sys.executable, "-c", "raise SystemExit(0)"]) == 2
+    err = capsys.readouterr().err
+    assert "refusing to run" in err and str(checkouts.main) not in err
+    assert not (checkouts.worktree / ".tmp" / "pm-state").exists() and not checkouts.slots.exists()
+
+
+def test_a_gitdir_pointing_at_a_missing_main_repository_is_refused(checkouts: Checkouts) -> None:
+    (checkouts.main / ".git" / "worktrees" / "wt").rmdir()
+    (checkouts.main / ".git" / "worktrees").rmdir()
+    (checkouts.main / ".git").rmdir()
+    with pytest.raises(checkouts.copy.SlotRootError):
+        checkouts.copy.slots_dir()
+
+
+FIXED_ROOT_MESSAGES = {
+    "the checkout has no .git entry",
+    "the .git file is unreadable",
+    "the .git file is not a gitdir pointer",
+    "the gitdir pointer cannot be resolved",
+    "the checkout is not a linked worktree of a main checkout",
+}
+
+
+def test_any_git_pointer_text_resolves_to_a_main_checkout_or_is_refused_with_a_fixed_text(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "outer" / ".git").mkdir(parents=True)  # lets a `../` pointer reach a real directory
+    checkout = tmp_path / "outer" / "inner"
+    checkout.mkdir()
+
+    @given(st.text(max_size=60))
+    def check(content: str) -> None:
+        (checkout / ".git").write_bytes(content.encode("utf-8"))
+        try:
+            main = ts.main_checkout(checkout)
+        except ts.SlotRootError as exc:
+            assert str(exc) in FIXED_ROOT_MESSAGES
+        else:  # only a `<main>/.git/worktrees/<name>` pointer to an existing `.git` directory resolves
+            assert (main / ".git").is_dir()
+
+    check()
 
 
 # --- T-SEMODE: no modal error dialog from a crashing child (Windows) ---------------------------------------------
