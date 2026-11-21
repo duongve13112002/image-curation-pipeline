@@ -37,6 +37,6 @@ S38 | At a red or exhausted Claude 5-hour limit: arm a wake just after its reset
 S39 | Public research datasets are test data only: never hold one back over licence, privacy or source; record those as facts | decision 228 | remembered only
 S40 | Retire every finished agent at once (`retire --purge-transcript`); keep a worker only while its task needs it (RAM, page file) | decision 248 | remembered only
 S41 | Spare the SSD: data, models, worktrees read in place; scratch only changed files; bounded tests; report the GB a heavy run wrote | decision 250 | remembered only
-S42 | Shared machine: at most 3 agents per PM (Claude, Codex, Gemini together), one pytest per project, full suite only after asking the other PMs, RAM 6 GiB and commit 8 GiB free before a start | decisions 297, 403 | `test_slot.py`
+S42 | Shared machine: at most 3 agents per PM (Claude, Codex, Gemini together), one pytest per project, full suite only after asking the other PMs, RAM and commit 8 GiB free each before a start | decisions 297, 403 | `test_slot.py`
 S43 | Server used to capacity: no serial requests or stage barriers, decode once, back off only on overload, no accuracy loss; prove equal to the serial path | decision 296 | remembered only
 S44 | Models: never add, drop, switch or turn off a pipeline model, or pick its tier, without asking the user first | decision 306 | remembered only
