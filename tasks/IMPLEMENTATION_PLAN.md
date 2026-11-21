@@ -52,7 +52,7 @@ T-020 to T-024 are started by the user's command (decision 211, 2026-11-15) and 
 
 | ID | Task | Kind |
 | --- | --- | --- |
-| T-030 | (Started by the user's command of 2026-11-21, decision 405; dev-GPU smoke and benchmarks allowed by decision 407.) Performance: lazy scoring with a late representative, FP8 VLM, batching, GPU decode for JPEG if CPU-bound | feature |
+| T-030 | (Started by the user's command of 2026-11-21, decision 405; dev-GPU smoke and benchmarks allowed by decision 407.) Performance: lazy scoring with a late representative, batching, GPU decode for JPEG if CPU-bound (FP8 VLM dropped, decision 411) | feature |
 | T-031 | Active learning over the review queue; started by the user's command (decision 371) after the T-E2ELARGE follow-up: simulation on the E2E corpus first (answer key as oracle, random-sampling baseline, untouched held-out part), then the real version with user-confirmed labels in shadow mode (unconfirmed labels never adopted and never remove an image) | feature |
 | T-032 | Per-folder classifiers on frozen embeddings | feature |
 | T-033 | Semantic density score for diversity (optional) | feature |
