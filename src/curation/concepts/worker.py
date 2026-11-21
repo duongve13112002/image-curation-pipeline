@@ -27,7 +27,6 @@ from .compute import (
     TaskResult,
     TextEncoder,
     build_inputs,
-    record_timing,
     run_stats_task,
     run_text_task,
     score_shard,
@@ -256,13 +255,8 @@ def worker_main(args: ConceptsWorkerArgs, jobs: Any, results: Any) -> None:
             try:
                 result = _handle(task, args, store, backend, host, cache)
                 result.worker_id = wid
-                # T-030: the committed result goes first (the parent stops the shard clock), then the timing write
-                # under its own bound; "idle" asks for the next task
-                timing_pending = result.timing is not None
-                results.put(("done", wid, result, timing_pending))
-                if timing_pending:
-                    note = record_timing(store, result, args.settings.run.shard_timeout_s)
-                    results.put(("idle", wid, task.shard_id, note))
+                # T-030: `result.timing` carries the scoring shard's timing numbers; the parent writes the timing file
+                results.put(("done", wid, result))
             except FATAL_ERRORS as exc:
                 results.put(("error", wid, task.shard_id, _text(exc), True))
                 break

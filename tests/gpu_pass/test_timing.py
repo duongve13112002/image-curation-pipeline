@@ -8,15 +8,15 @@ import io
 import json
 import subprocess
 import threading
+import time
 from pathlib import Path
-from typing import IO, Any
+from typing import IO, Any, cast
 
 import pyarrow.parquet as pq
 import pytest
 
 from curation import timing
 from curation.gpu_pass import run as gp_run
-from curation.gpu_pass import shard as gp_shard
 from curation.gpu_pass.settings import GpuPassConfigError, GpuPassSettings
 from curation.storage import Storage
 from curation.timing import Meter, UtilizationSampler, collect, record, report_lines, summarize, timing_doc
@@ -168,7 +168,7 @@ def test_committed_files_are_byte_identical_with_timing_off_and_on(root: Path, m
     log = root / "events"
     log.mkdir()
     # timing off: no timing file is written (test-only patch of the S2 recorder) and the sampler is off
-    monkeypatch.setattr(gp_shard, "record_within", lambda *a, **k: "")
+    monkeypatch.setattr(gp_run, "record_timing", lambda *a, **k: "")
     off = _run(store, settings_of(root), log)
     assert off.sampler_pid is None and off.sampler_key == "" and off.sampler_note == ""
     assert _timing_keys(store, RUN, "gpu_pass") == []
@@ -317,25 +317,159 @@ def test_r1_an_sdk_error_of_the_timing_write_is_a_note_never_an_exception(
         record(store, "flags", "all", "a" * 32, timing_doc(1.0, 1, {}))
 
 
-def test_r2_a_slow_timing_write_never_fails_a_committed_shard(root: Path, monkeypatch: Any) -> None:
+TIMING_THREADS = {"timing-record", "gpu-util-sampler"}  # names of the threads the timing code ever started
+
+
+def _timing_threads() -> list[str]:
+    return [t.name for t in threading.enumerate() if t.name in TIMING_THREADS and t.is_alive()]
+
+
+def test_r2_d2_a_slow_timing_write_is_outside_the_shard_timeout_and_ends_before_the_pass_returns(
+    root: Path, monkeypatch: Any
+) -> None:
     store, _, _ = build_decoded(root, 2)
     log = root / "events"
     log.mkdir()
-    release = threading.Event()
+    real = timing.write_table
+    active: list[int] = [0]
+    seen: list[int] = []
 
-    def slow(*_: Any, **__: Any) -> str:
-        release.wait(30)  # test-only: far past the shard timeout below; released at the end of the test
-        return ""
+    def slow(store_: Storage, key: str, table: Any) -> None:
+        active[0] += 1
+        seen.append(active[0])
+        try:
+            if "/gpu_pass/" in key:
+                time.sleep(2.5)  # test-only: longer than the shard timeout below
+            real(store_, key, table)
+        finally:
+            active[0] -= 1
 
-    monkeypatch.setattr(timing, "record", slow)
-    monkeypatch.setattr(gp_shard, "record", slow, raising=False)  # the c1cc5fb call site
+    monkeypatch.setattr(timing, "write_table", slow)
     settings = settings_of(root, **{"gpu_pass.shard_timeout_s": 2, "runtime.retry_limit": 0})
-    try:
-        report = _run(store, settings, log)
-    finally:
-        release.set()
+    report = _run(store, settings, log)
     assert not report.failed and not report.unfinished and report.shards
-    assert all(s.timing_note.startswith("timing not recorded within 2 s") for s in report.shards)
+    assert [s.timing_note for s in report.shards] == [""] * len(report.shards)  # every write finished
+    assert active == [0] and max(seen) == 1  # no write outlives the pass, and writes never overlap
+    assert len(_timing_keys(store, RUN, "gpu_pass")) == len(report.shards)
+    assert _timing_threads() == []
+
+
+def test_d1_a_timing_writer_failure_never_leaves_the_pass_waiting(root: Path, monkeypatch: Any) -> None:
+    store, _, _ = build_decoded(root, 2)
+    log = root / "events"
+    log.mkdir()
+    real_start = threading.Thread.start
+
+    def start(self: threading.Thread) -> None:
+        if self.name == "timing-record":  # the 9ce5444 writer thread: it cannot start
+            raise RuntimeError("can't start new thread")
+        real_start(self)
+
+    def refuse(*_: Any) -> None:
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(threading.Thread, "start", start)
+    monkeypatch.setattr(timing, "write_table", refuse)
+    box: list[Any] = []
+    # test-only watchdog: on 9ce5444 the pass waits for an "idle" that never comes; the bound makes that a failure
+    runner = threading.Thread(target=lambda: box.append(_run(store, settings_of(root), log)), daemon=True)
+    runner.start()
+    runner.join(60)
+    assert not runner.is_alive() and box, "the pass kept waiting after a timing writer failure"
+    report = box[0]
+    assert not report.failed and report.shards
+    note = 'timing not recorded: RuntimeError("can\'t start new thread")'
+    assert all(s.timing_note == note for s in report.shards)
+
+
+class InterruptingSmi(FakeSmi):
+    """test-only: a spawned child whose stdout access is interrupted once, after the sampler set the handle and pid."""
+
+    _interrupted: bool = False
+    _stdout: IO[str] | None = None
+
+    @property
+    def stdout(self) -> IO[str] | None:
+        if not self._interrupted:
+            self._interrupted = True
+            raise KeyboardInterrupt
+        return self._stdout
+
+    @stdout.setter
+    def stdout(self, value: IO[str] | None) -> None:
+        self._interrupted = False
+        self._stdout = value
+
+
+def test_d3_an_interrupted_sampler_start_still_reaps_the_child(root: Path) -> None:
+    store, _, _ = build_decoded(root, 2)
+    log = root / "events"
+    log.mkdir()
+    proc = InterruptingSmi([])
+    on = settings_of(root, **{"gpu_pass.profiling.sample_s": 0.5})
+
+    def make(interval_s: float, gpus: list[int]) -> UtilizationSampler:
+        return UtilizationSampler("smi", interval_s, gpus, popen=lambda a: proc)
+
+    with pytest.raises(KeyboardInterrupt):
+        _run(store, on, log, sampler_factory=make)
+    assert proc.calls[:2] == ["terminate", "wait"] and proc.poll() == 0  # stopped and reaped by the pass
+    assert _timing_threads() == []
+
+
+class UnstartableThread(threading.Thread):
+    """test-only: the reader thread's own `start` is interrupted, so it never runs."""
+
+    def start(self) -> None:
+        raise KeyboardInterrupt
+
+
+def test_d3_a_reader_interrupted_in_its_start_leaves_a_stoppable_sampler(monkeypatch: Any) -> None:
+    proc = FakeSmi([])
+    sampler = UtilizationSampler("nvidia-smi", 1.0, [0], popen=lambda argv: proc)
+    monkeypatch.setattr("curation.timing.threading.Thread", UnstartableThread)
+    with pytest.raises(KeyboardInterrupt):
+        sampler.start()
+    monkeypatch.undo()
+    sampler.stop()  # never-started reader: nothing to join, no RuntimeError
+    assert proc.calls == ["terminate", "wait"] and sampler._proc is None
+
+
+def test_d4_a_failed_score_keeps_the_sampler_evidence(root: Path) -> None:
+    from types import SimpleNamespace
+
+    from curation.cli import compose
+    from curation.cli import outcome as oc
+
+    store, _, _ = build_decoded(root, 2)
+    log = root / "events"
+    log.mkdir()
+    on = settings_of(root, **{"gpu_pass.profiling.sample_s": 0.5, "runtime.retry_limit": 0})
+    procs: list[FakeSmi] = []
+
+    def spawn(argv: list[str]) -> FakeSmi:
+        procs.append(FakeSmi([]))
+        return procs[-1]
+
+    def gpu_pass(store_: Storage, gpu: GpuPassSettings, run_id: str, reference_rules: Any) -> Any:
+        return gp_run.run_gpu_pass(
+            store_,
+            gpu,
+            run_id=run_id,
+            adapter_factory=factory_for(FaultPlan(str(log), raise_on_run=(1, 2, 3, 4))),
+            launcher=ThreadLauncher(),
+            probe=FixedProbe(IDLE_GPU),
+            sleep=lambda s: None,
+            sampler_factory=lambda i, g: UtilizationSampler("smi", i, g, popen=spawn),
+        )
+
+    # test-only: the one runner `_gpu_pass_step` calls
+    runners = cast(Any, SimpleNamespace(gpu_pass=gpu_pass))
+    out = compose._gpu_pass_step(runners, store, on, "run-t", ())
+    assert [o.status for o in out] == [oc.FAILED]
+    head = "GPU utilization sampler pid 4242: samples in timings/run-t/gpu_util-gpu_pass-"
+    assert out[0].lines[0].startswith(head)
+    assert procs and all(p.poll() == 0 for p in procs) and _timing_threads() == []
 
 
 class InterruptedSmi(FakeSmi):

@@ -26,7 +26,7 @@ from curation.decode import STAGE as DECODE_STAGE
 from curation.decode import IndexStale
 from curation.decode.thumbs import read_member
 from curation.storage import ShardState, Storage, StorageError
-from curation.timing import Meter, meta_bytes, record_within, timing_doc
+from curation.timing import Meter, meta_bytes, record, timing_doc
 
 from . import tables
 from .adapters import ModelAdapter
@@ -299,20 +299,6 @@ class ShardProcessor:
         self._adopt = adoption_of(settings)
         self._parts = hash_parts(settings)
 
-    def record_timing(self, result: ShardResult) -> str:
-        """T-030: write the timing of a shard this processor committed, bounded by `gpu_pass.shard_timeout_s` (counted
-        apart from the shard). "" when written or when there is nothing to write (a skipped shard)."""
-        if result.timing is None or result.attempt_id is None:
-            return ""
-        return record_within(
-            self._settings.shard_timeout_s,
-            self._store,
-            STAGE,
-            result.shard_id,
-            result.attempt_id,
-            result.timing,
-        )
-
     def run(self, job: ShardJob) -> ShardResult:
         verdict = self._store.resume_check(STAGE, job.shard_id, self._hash, job.input_digest, self._adopt)
         result = ShardResult(job.shard_id, job.source_id, job.position, resume_reason=verdict.reason)
@@ -373,8 +359,8 @@ class ShardProcessor:
         meter.add("write_s", meter.now() - commit_started)  # the state commit (leaving the block)
         result.attempt_id = writer.result.attempt_id
         result.statuses.update(s for s, _ in status.values())
-        # T-030: evidence only. The worker sends this result first, then writes the timing (`record_timing`), so the
-        # write never counts against the shard timeout and a failed write is a note on a committed shard
+        # T-030: evidence only. The parent writes the timing (`record_timing`) after the shard left its in-flight set,
+        # so the write never counts against the shard timeout and a failed write is a note on a committed shard
         phases = {p: meter.get(p) for p in ("read_s", "decode_s", "decode_wait_s", "write_s")}
         result.timing = timing_doc(meter.now() - started, len(order), phases, models)
         try:  # housekeeping after the commit: a failure here is reported, never allowed to fail a committed shard
@@ -664,3 +650,12 @@ def _score_row(
     return tables.ScoreRow(
         content_id, "nsfw_level", ref, nsfw_level_value(row), {"labels": list(labels), "p": probs}
     )
+
+
+def record_timing(store: Storage, result: ShardResult, run_id: str) -> str:
+    """T-030: the pass parent writes a committed shard's timing under the pass's `run_id`, synchronously on its own
+    store (bounded per call by the store's settings); "" when written or when there is nothing to write (a skipped
+    shard), else the note."""
+    if result.timing is None or result.attempt_id is None:
+        return ""
+    return record(store, STAGE, result.shard_id, result.attempt_id, result.timing, run_id)

@@ -84,12 +84,8 @@ def worker_main(args: WorkerArgs, jobs: Any, results: Any) -> None:
                 result = processor.run(job)
                 result.worker_id = wid
                 result.process_loads = host.loads
-                # T-030: the committed result goes first (the parent stops the shard clock), then the timing write
-                # under its own bound; "idle" asks for the next shard
-                timing_pending = result.timing is not None
-                results.put(("done", wid, result, timing_pending))
-                if timing_pending:
-                    results.put(("idle", wid, job.shard_id, processor.record_timing(result)))
+                # T-030: `result.timing` carries the shard's timing numbers; the parent writes the timing file
+                results.put(("done", wid, result))
             except FATAL_ERRORS as exc:
                 results.put(("error", wid, job.shard_id, _text(exc), True))
                 break

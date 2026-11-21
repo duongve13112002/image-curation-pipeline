@@ -206,7 +206,11 @@ class UtilizationSampler:
             if proc.poll() is not None:  # exited: the handle is released and the stream drained
                 self._proc = None
                 if self._reader is not None:
-                    self._reader.join(SAMPLER_STOP_S)
+                    # `Thread.join` raises RuntimeError for a thread never started (a start interrupted before it)
+                    try:
+                        self._reader.join(SAMPLER_STOP_S)
+                    except RuntimeError:
+                        pass
                 if proc.stdout is not None:
                     proc.stdout.close()
 
@@ -286,37 +290,27 @@ def timing_table(stage: str, shard: str, attempt_id: str, doc: Mapping[str, Any]
     return pa.Table.from_pylist(rows, schema=SUMMARY_SCHEMA)
 
 
-def record(store: Storage, stage: str, shard: str, attempt_id: str, doc: Mapping[str, Any]) -> str:
+def record(
+    store: Storage, stage: str, shard: str, attempt_id: str, doc: Mapping[str, Any], run_id: str | None = None
+) -> str:
     """Write a committed shard's timing file; call it only after the commit. Returns "" or a note. No `Exception` gets
     out (a local `OSError`, a `StorageError`, an object-store SDK or transport error, an Arrow error): the shard stays
-    committed and the summary reports its timing as missing. `KeyboardInterrupt` and `SystemExit` propagate."""
-    if store.run_id is None:
+    committed and the summary reports its timing as missing. `KeyboardInterrupt` and `SystemExit` propagate.
+
+    Synchronous on the caller's thread and store, so the write has ended before the caller can close that store; it
+    starts no thread. Its duration is bounded per request by the store (`storage.object.timeouts`, `request_retries`;
+    a local filesystem by the OS), never by a shard timeout: S2 and S3 call it in the parent after the shard left the
+    in-flight set, passing the pass's `run_id` (the one its workers committed under; the parent's store may carry
+    another)."""
+    run = run_id if run_id is not None else store.run_id
+    if run is None:
         return "timing not recorded: the store was opened without a run id"
-    key = timing_key(store.run_id, stage, shard, attempt_id)
+    key = timing_key(run, stage, shard, attempt_id)
     try:
         write_table(store, key, timing_table(stage, shard, attempt_id, doc))
     except Exception as exc:  # noqa: BLE001 - evidence only: reported, never allowed to fail a committed shard
         return f"timing not recorded: {exc!r}"
     return ""
-
-
-def record_within(
-    bound_s: float, store: Storage, stage: str, shard: str, attempt_id: str, doc: Mapping[str, Any]
-) -> str:
-    """`record` on its own daemon thread, waited for at most `bound_s` (the stage's shard timeout: the timing write
-    gets the same budget as a shard, counted apart from it). A write still running then goes on in the background
-    and the note says so; the caller carries on with its next shard."""
-    notes: list[str] = []
-    thread = threading.Thread(
-        target=lambda: notes.append(record(store, stage, shard, attempt_id, doc)),
-        name="timing-record",
-        daemon=True,
-    )
-    thread.start()
-    thread.join(bound_s)
-    if thread.is_alive():
-        return f"timing not recorded within {bound_s:g} s (the shard timeout); the write goes on in the background"
-    return notes[0] if notes else "timing not recorded: the writer thread ended without an answer"
 
 
 def _states(store: Storage, stage: str) -> Iterator[str]:

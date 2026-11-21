@@ -96,9 +96,10 @@ def from_gpu_pass(report: Any) -> Outcome:
             "S2 gpu_pass",
             FAILED,
             f"{len(report.failed)} shard(s) failed, {len(report.unfinished)} not taken ({', '.join(shards)}); {reasons}",
+            _evidence_lines(report),
         )
     if report.vram_error:
-        return Outcome("S2 gpu_pass", FAILED, f"VRAM check: {report.vram_error}")
+        return Outcome("S2 gpu_pass", FAILED, f"VRAM check: {report.vram_error}", _evidence_lines(report))
     status = RESUMED if n_done == 0 and n_before > 0 else DONE
     return Outcome(
         "S2 gpu_pass",
@@ -106,6 +107,14 @@ def from_gpu_pass(report: Any) -> Outcome:
         f"{n_done} shard(s) written, {n_before} already committed",
         _evidence_lines(report),
     )
+
+
+def from_gpu_pass_error(exc: Exception) -> Outcome:
+    """A raised S2 failure: its message, plus the evidence lines of the pass report it carries (`GpuPassError.report`:
+    a failed shard, a VRAM check, an error after the sampler started), so a failed `score` keeps them too."""
+    report = getattr(exc, "report", None)
+    lines = _evidence_lines(report) if report is not None else ()
+    return Outcome("S2 gpu_pass", FAILED, _first_line(exc), lines)
 
 
 def _evidence_lines(report: Any) -> tuple[str, ...]:
@@ -117,7 +126,7 @@ def _evidence_lines(report: Any) -> tuple[str, ...]:
         lines.append(f"GPU utilization sampler pid {pid}: samples in {key or '(not kept)'}")
     if note:
         lines.append(f"warning: GPU utilization sampler: {note}")
-    for shard in report.shards:
+    for shard in getattr(report, "shards", ()):
         timing_note = getattr(shard, "timing_note", "")
         if timing_note:
             lines.append(f"{shard.shard_id}: warning: {timing_note}; the shard is committed")

@@ -248,6 +248,19 @@ def _bad(outcomes: list[Outcome]) -> bool:
     return any(o.status in (oc.FAILED, oc.SKIPPED) for o in outcomes)
 
 
+def _gpu_pass_step(r: Runners, store: Any, gpu: Any, run_id: str, rules: Any) -> list[Outcome]:
+    """S2 in `score`. A raised failure that carries its pass report (`GpuPassError.report`) becomes a failed outcome
+    with the report's evidence lines (T-030 sampler pid, samples key, notes); `_guarded` would keep only the message.
+    `KeyboardInterrupt` is not caught: it belongs to `run_steps`."""
+    try:
+        report = r.gpu_pass(store, gpu, run_id=run_id, reference_rules=rules)
+    except Exception as exc:  # noqa: BLE001 - a stage's failure is an outcome, as in `_guarded`
+        if getattr(exc, "report", None) is None:
+            raise  # `_guarded` reports it
+        return [oc.from_gpu_pass_error(exc)]
+    return [oc.from_gpu_pass(report)]
+
+
 def _guarded(step: Step, clock: dict[str, float]) -> list[Outcome]:
     """A stage's failure is an outcome. Only `Exception` is caught: a `KeyboardInterrupt` belongs to `run_steps`."""
     started = time.monotonic()
@@ -370,9 +383,7 @@ def _score(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], 
             Step("S0/S1 decode", lambda: [oc.from_decode(r.decode(store, decode))], stages=(DECODE,)),
             Step(
                 "S2 gpu_pass",
-                lambda: [
-                    oc.from_gpu_pass(r.gpu_pass(store, gpu, run_id=run_id, reference_rules=concepts.rules))
-                ],
+                lambda: _gpu_pass_step(r, store, gpu, run_id, concepts.rules),
                 ("S0/S1 decode",),
                 (GPU_PASS,),
                 reference_sources=gpu.source_ids,

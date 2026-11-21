@@ -32,7 +32,7 @@ from .launch import ProcessLauncher, WorkerHandle, WorkerLauncher
 from .modelstore import ensure_models
 from .plan import STAGE, ShardJob, plan_jobs, reference_jobs
 from .settings import GpuPassSettings
-from .shard import ShardResult
+from .shard import ShardResult, record_timing
 from .stagehash import stage_hash_of
 from .worker import WorkerArgs
 
@@ -156,7 +156,10 @@ def run_gpu_pass(
     sampler: UtilizationSampler | None = None
     try:
         if settings.profiling_sample_s is not None and settings.compute == "gpu":
-            sampler = _start_sampler(sampler_factory or _nvidia_smi_sampler, settings, chosen, report)
+            # ownership first: `sampler` is set before `start`, so the `finally` below stops whatever started
+            sampler = _make_sampler(sampler_factory or _nvidia_smi_sampler, settings, chosen, report)
+            if sampler is not None and not _start_sampler(sampler, report):
+                sampler = None
         elif settings.profiling_sample_s is not None:
             report.sampler_note = "gpu_pass.compute is cpu: no GPU to sample"
         for wid, device in enumerate(chosen):
@@ -176,7 +179,17 @@ def run_gpu_pass(
             workers[wid] = Worker(handle, jobs_q)
             if handle.pid is not None:
                 report.pids.append(handle.pid)
-        drive(pending, settings.retry_limit, settings.shard_timeout_s, workers, results, report, clock)
+        drive(
+            pending,
+            settings.retry_limit,
+            settings.shard_timeout_s,
+            workers,
+            results,
+            report,
+            clock,
+            store,
+            run_id,
+        )
     except BaseException as exc:
         primary = exc
         raise
@@ -217,6 +230,8 @@ def drive(
     results: Any,
     report: PassReport,
     clock: Callable[[], float],
+    store: Storage,
+    run_id: str,
 ) -> None:
     pending: deque[ShardJob] = deque(jobs)
     attempts: Counter[str] = Counter()
@@ -226,7 +241,6 @@ def drive(
     alive: set[int] = set(workers)
     timed_out: set[int] = set()  # killed here for the shard timeout: the dead-worker path reports that reason
     last_error: list[str] = []
-    recording: dict[int, ShardResult] = {}  # worker -> its committed shard whose timing it is writing (T-030)
 
     def attempt_failed(job: ShardJob, text: str) -> None:
         attempts[job.shard_id] += 1
@@ -244,18 +258,11 @@ def drive(
         elif kind == "done":
             in_flight.pop(wid, None)  # committed: the shard clock stops here (T-030)
             report.shards.append(message[2])
-            timing_pending = len(message) > 3 and message[3]
-            if timing_pending:
-                recording[wid] = message[2]  # the worker writes the timing, then sends "idle"
-            elif wid in alive:
-                idle.add(wid)
-        elif kind == "idle":
-            _, _, shard, note = message
-            done = recording.pop(wid, None)
-            if done is not None and done.shard_id == shard:
-                done.timing_note = note
             if wid in alive:
                 idle.add(wid)
+            # T-030: evidence written here, synchronously on the parent's store, after the shard left `in_flight`;
+            # `timing.record` turns every `Exception` into this note
+            message[2].timing_note = record_timing(store, message[2], run_id)
         elif kind == "error":
             _, _, shard, text, fatal = message
             job = in_flight.pop(wid, None)
@@ -284,9 +291,7 @@ def drive(
             except queue.Empty:
                 return
 
-    # a live worker still writing a committed shard's timing is waited for (its write is bounded in the worker by
-    # `record_within`); a worker that dies meanwhile leaves that timing missing, never a failed shard
-    while pending or in_flight or (recording.keys() & alive):
+    while pending or in_flight:
         for wid in sorted(idle):
             if not pending:
                 break
@@ -337,34 +342,40 @@ def _nvidia_smi_sampler(interval_s: float, gpus: list[int]) -> UtilizationSample
     return None if exe is None else UtilizationSampler(exe, interval_s, gpus)
 
 
-def _start_sampler(
+def _make_sampler(
     make: Callable[[float, list[int]], UtilizationSampler | None],
     settings: GpuPassSettings,
     chosen: list[int | None],
     report: PassReport,
 ) -> UtilizationSampler | None:
-    """Build and start the optional sampler. Evidence only: any `Exception` (no executable, a refused interval, a
-    failed spawn) is a `sampler_note` and the pass runs without samples; a child that did start is stopped first."""
+    """Build (never start) the optional sampler. Evidence only: any `Exception` is a `sampler_note`, no samples."""
     assert settings.profiling_sample_s is not None
-    sampler: UtilizationSampler | None = None
     try:
         sampler = make(settings.profiling_sample_s, [d for d in chosen if d is not None])
-        if sampler is None:
-            report.sampler_note = (
-                "gpu_pass.profiling.sample_s is set but nvidia-smi was not found: no samples"
-            )
-            return None
-        sampler.start()
-        report.sampler_pid = sampler.pid
-        return sampler
     except Exception as exc:  # noqa: BLE001 - evidence only, reported
         report.sampler_note = f"the sampler did not start: {type(exc).__name__}: {exc}"
-        if sampler is not None:
-            try:
-                sampler.stop()
-            except Exception as stop_exc:  # noqa: BLE001 - reported with the start failure
-                report.sampler_note += f"; stopping it failed: {type(stop_exc).__name__}: {stop_exc}"
         return None
+    if sampler is None:
+        report.sampler_note = "gpu_pass.profiling.sample_s is set but nvidia-smi was not found: no samples"
+    return sampler
+
+
+def _start_sampler(sampler: UtilizationSampler, report: PassReport) -> bool:
+    """Start a sampler the pass already owns (its `finally` stops it, so an interrupt anywhere in a start, after the
+    spawn included, still reaps the child). Evidence only: an `Exception` (a refused interval, a failed spawn) is a
+    `sampler_note`, the started part is stopped here and False tells the pass to drop the sampler."""
+    try:
+        sampler.start()
+        report.sampler_pid = sampler.pid
+        return True
+    except Exception as exc:  # noqa: BLE001 - evidence only, reported
+        report.sampler_note = f"the sampler did not start: {type(exc).__name__}: {exc}"
+        try:
+            sampler.stop()
+        except Exception as stop_exc:  # noqa: BLE001 - reported with the start failure
+            report.sampler_note += f"; stopping it failed: {type(stop_exc).__name__}: {stop_exc}"
+            return True  # a child that may outlive this stays owned: the pass's `finally` stops it again
+        return False
 
 
 def _finish_sampler(
@@ -376,6 +387,8 @@ def _finish_sampler(
     if sampler is None:
         return
     notes: list[str] = []
+    if report.sampler_pid is None and sampler.pid is not None:
+        report.sampler_pid = sampler.pid  # spawned, but the start was interrupted before it returned
     try:
         sampler.stop()
         if sampler.early_exit is not None:

@@ -48,6 +48,7 @@ from curation.gpu_pass.modelstore import ensure_models
 from curation.gpu_pass.run import QUEUE_POLL_S, PassReport, Worker, teardown
 from curation.storage import Storage
 
+from .compute import record_timing
 from .errors import ConceptsError
 from .settings import ConceptsSettings
 from .worker import ConceptsWorkerArgs, Task, process_entry
@@ -137,9 +138,6 @@ class _Scheduler:
         self.alive: set[int] = set()
         self.idle: set[int] = set()
         self.in_flight: dict[int, _Queued] = {}
-        self.recording: dict[
-            int, Any
-        ] = {}  # worker -> its committed TaskResult whose timing it writes (T-030)
         self.since: dict[int, float] = {}
         self.timed_out: set[int] = set()
         self.last_error: list[str] = []
@@ -319,17 +317,11 @@ class _Scheduler:
             self.report.shards.append(message[2])
             if item is not None:
                 self._task_ended(pool, item)
-            if len(message) > 3 and message[3]:
-                self.recording[wid] = message[2]  # the worker writes the timing, then sends "idle"
-            elif wid in self.alive:
-                self.idle.add(wid)
-        elif kind == "idle":
-            _, _, shard, note = message
-            done = self.recording.pop(wid, None)
-            if done is not None and done.shard_id == shard:
-                done.timing_note = note
             if wid in self.alive:
                 self.idle.add(wid)
+            # T-030: evidence written here, synchronously on the parent's store, after the shard left `in_flight`;
+            # `timing.record` turns every `Exception` into this note
+            message[2].timing_note = record_timing(self.ex.store, message[2], self.ex.run_id)
         elif kind == "error":
             _, _, _shard, text, fatal = message
             item = self.in_flight.pop(wid, None)
@@ -419,9 +411,7 @@ class _Scheduler:
                 self._grow()
                 self._hand_out()
                 self._observe()
-                # a live worker still writing a committed shard's timing is waited for (bounded in the worker)
-                writing = self.recording.keys() & self.alive
-                if not self._active() and not self.in_flight and not self.heap and not writing:
+                if not self._active() and not self.in_flight and not self.heap:
                     waiting = [o for o, s in self.state.items() if s == _WAITING]
                     if self.stop or not waiting:
                         break
