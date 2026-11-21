@@ -13,7 +13,10 @@ every gold folder to a new Parquet pin file, for `ground_truth.split.pinned` onc
 `silver_judge_cli.py`.
 
 `keyword-export|keyword-judge|keyword-import` (T-022d): the same for the keyword-visibility question of multi-keyword gold
-folders; see `keyword_judge_cli.py`."""
+folders; see `keyword_judge_cli.py`.
+
+`python -m curation.ground_truth review-truth --profile P --project-root R --run-id ID` (T-025): user verdicts on
+agent-judged review items become the evaluation-only table `review_truth.v1`; see `review_truth_cli.py`."""
 
 from __future__ import annotations
 
@@ -143,6 +146,13 @@ def main(argv: list[str] | None = None) -> int:
     uv.add_argument(
         "--from", dest="source", required=True, type=Path, help="the user's verdict file (Markdown tables)"
     )
+    rt = sub.add_parser(
+        "review-truth",
+        help="turn user verdicts on agent-judged review items into the evaluation-only table review_truth.v1 (T-025)",
+    )
+    rt.add_argument("--profile", required=True, type=Path)
+    rt.add_argument("--project-root", required=True, type=Path)
+    rt.add_argument("--run-id", required=True, help="one path component naming this run")
     args = parser.parse_args(argv)
     # a relative profile path is read against the current directory, as `python -m curation` and `curation.profile` do
     # (`load_profile` alone would read it against the project root)
@@ -152,6 +162,10 @@ def main(argv: list[str] | None = None) -> int:
         from .user_verdicts_cli import run_import_command as import_verdicts
 
         return import_verdicts(args.profile, args.project_root, args.run_id, args.scenario, args.source)
+    if args.command == "review-truth":
+        from .review_truth_cli import run_review_truth_command
+
+        return run_review_truth_command(args.profile, args.project_root, args.run_id)
     if args.command in ("pair-export", "pair-judge", "pair-import"):
         from .concept_judge_cli import run_command
 

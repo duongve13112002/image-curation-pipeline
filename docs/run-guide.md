@@ -151,7 +151,10 @@ Ctrl-C stops the run and still prints every stage's outcome so far: the stage th
 | `decide` | `registry/state/decisions/`, `exports/latest.json` and the manifest it names (`relative_path`, `remove`, `tags`) | `S8 decisions` and `S9 export` lines; the manifest is the truth, folders are views |
 | `review-export` | `review/<run id>/batch-<n>.parquet` and `.png` or `.jpg` sheets | the line names the batch files written |
 | `review-import` | the `agent_reviews` table; with audit batches also the `audit_reviews` table and `review/<run id>/audit-report.{parquet,md}` | the line counts verdict files and new rows (and the audit files, measurement only) |
+| `ground_truth review-truth` (T-025) | the `review_truth` table, `review_truth_run.json` and `review_truth_report.md` in its shard | the line counts items per kind, agreement and the left-out verdicts; a re-run with the same verdicts says `(already committed)` |
 | any | `registry/storage/<run id>/<process id>.json` (storage probe record) | |
+
+**Review truth (T-025, decisions 401, 402).** After `review-import`, `python -m curation.ground_truth review-truth --profile P --project-root . --run-id R` turns every user `keep` or `reject` on a review or audit item that at least `review.truth.min_agent_judges` named agent families judged into a `user_reviewed` label with an `agreement` column (details: [G-ground-truth.md](stages/G-ground-truth.md#review-truth-user-verdicts-on-agent-judged-review-items-t-025-decisions-399-401-402-r-007-r-034)). It needs the finished S0 decode index of every source the verdicts name. The rows come from the review band and the removal audit only (items the pipeline doubted or removed), so they measure verifier and agent accuracy there and are never used to fit a threshold. A user verdict without user-path provenance (stored before decision 398) is left out and counted; the command prints how to fix it: move the file to `review/<run id>/<review.user_path.folder>/` and run `review-import` again.
 
 The command never moves, copies or deletes an image; only the apply script does, and only with `--execute`.
 

@@ -55,6 +55,9 @@ from .audit import (
     report_table,
 )
 from .export import BATCH_FILE, _put, _put_table, numbered, read_parquet, review_prefix, verdict_files
+from .receipts import AUDIT as RECEIPT_AUDIT
+from .receipts import REVIEW as RECEIPT_REVIEW
+from .receipts import record_receipts
 from .settings import ReviewSettings
 
 IMPORT_REFUSALS_SCHEMA = pa.schema(
@@ -244,6 +247,7 @@ def import_verdicts(
         table = read_parquet(store, batches[n])
         if is_audit_batch(table):
             audit_batches[n] = table
+    fresh_receipts: list[dict[str, Any]] = []  # T-025 F1: provenance of the user-folder rows
     seen: set[tuple[str, int]] = set()
     ignored: list[str] = []
     for expected, n, name in sorted(verdict_files(store, prefix, rs.user_folder, ignored=ignored)):
@@ -257,10 +261,15 @@ def import_verdicts(
         batch = read_parquet(store, batches[n]) if table is None else table
         rows = _checked_rows(verdicts, batch, name, book, run_id)
         if table is not None:
-            fresh_audit.extend({**r, "stage_hash": audit_hash} for r in rows)
+            stamped = [{**r, "stage_hash": audit_hash} for r in rows]
+            fresh_audit.extend(stamped)
             report.audit_files.append(name)
         else:
-            fresh.extend({**r, "stage_hash": stage_hash} for r in rows)
+            stamped = [{**r, "stage_hash": stage_hash} for r in rows]
+            fresh.extend(stamped)
+        if expected == USER:  # T-025 F1: only this branch vouches that a row came through the user folder
+            kind = RECEIPT_AUDIT if table is not None else RECEIPT_REVIEW
+            fresh_receipts.extend({**r, "review_kind": kind, "file": name} for r in stamped)
         report.files.append(name)
     report.notes.extend(
         f"ignored verdict file outside the submission paths or naming contract: {key}"
@@ -282,10 +291,14 @@ def import_verdicts(
     digest = digest_parts("agent_reviews.input.v1", hashlib.sha256(body).hexdigest())
     shard = shard_id_for(REVIEWS_STAGE, "all")
     verdict = store.resume_check(REVIEWS_STAGE, shard, stage_hash, digest)
-    if verdict.done:
-        return report
-    table = pa.Table.from_pylist(rows_all, schema=REVIEWS_SCHEMA)
-    with store.shard_writer(REVIEWS_STAGE, shard, stage_hash, digest) as writer:
-        writer.write_parquet(REVIEWS_FILE, table)
-    report.committed = True
+    if not verdict.done:
+        table = pa.Table.from_pylist(rows_all, schema=REVIEWS_SCHEMA)
+        with store.shard_writer(REVIEWS_STAGE, shard, stage_hash, digest) as writer:
+            writer.write_parquet(REVIEWS_FILE, table)
+        report.committed = True
+    # T-025 F1, R1-1: the receipts are published last, only once every read, validation and write above succeeded (a
+    # refused import leaves them unchanged), and also on the done path, so re-importing a moved legacy file that changes
+    # no stored row still records its user-path provenance. A failure here leaves verdicts without receipts: unverified
+    # (fail-safe) until the next import records them. `agent_reviews` and its digest are unchanged.
+    record_receipts(store, fresh_receipts, digest_parts("user_path_receipts.stage.v1", rs.verdict_schema))
     return report

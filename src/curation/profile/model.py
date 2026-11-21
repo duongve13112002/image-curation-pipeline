@@ -1142,6 +1142,9 @@ def build_profile_spec() -> Obj:
             ),
             verdict_schema=Str(kind="filename"),
             user_path=obj(folder=_ReviewFolder(kind="filename", pattern=USER_REVIEW_FOLDER_PATTERN)),
+            # T-025 (decisions 401, 402): the evaluation-only table of user verdicts on agent-judged items; how many
+            # distinct agent families an item needs before the user's verdict on it becomes a row. Read by `RT` only.
+            truth=obj(min_agent_judges=integer(min=1)),
             cross_family_check_fraction=fraction(FP),
             cross_family_seed=integer(
                 min=0

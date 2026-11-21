@@ -313,6 +313,83 @@ def test_legacy_user_file_requires_move_and_preserves_an_already_stored_row(root
     assert reviews_bytes(store) == initial
 
 
+def test_t025_only_the_user_folder_writes_receipts_and_a_resubmitted_legacy_row_is_vouched(
+    root: Path,
+) -> None:
+    """T-025 fix round 1 F1: a stored legacy user row has no receipt; an agent-folder import writes none; re-submitting the
+    same verdict through the user folder records one that vouches for the stored row, and `agent_reviews` is unchanged."""
+    from curation.decision.verdicts import stored_key
+    from curation.review.receipts import by_slot, read_receipts, vouched
+
+    store, w = ready(root)
+    user = judged("dogs/2.jpg", "reject", source="user", agent=None)
+    # a legacy row imported earlier from this same batch: same batch digest (R1-2), an older stage hash
+    [batch_digest] = set(read_parquet(store, "review/run-a/batch-1.parquet")["inputs_digest"].to_pylist())
+    w.verdict_rows = [
+        {**user, "run_id": "run-a", "content_id": "c4", "inputs_digest": batch_digest, "stage_hash": "old"}
+    ]
+    put(store, "review/run-a/verdicts-1.parquet", [judged("dogs/2.jpg")])  # an agent verdict, agent folder
+    assert import_verdicts(store, D, RS, w, "run-a").committed
+    assert read_receipts(store) == []
+    initial = reviews_bytes(store)
+    legacy = next(r for r in _reviews(store) if r["source"] == "user")
+    assert not vouched(legacy, by_slot(read_receipts(store)), "review")
+    put(store, "review/run-a/user/verdicts-1.parquet", [user])
+    import_verdicts(store, D, RS, w, "run-a")
+    [receipt] = read_receipts(store)
+    assert receipt["review_kind"] == "review" and receipt["file"] == "review/run-a/user/verdicts-1.parquet"
+    assert stored_key(receipt) == stored_key(legacy)
+    assert reviews_bytes(store) == initial  # the import's own table and S8's input are unchanged
+    assert vouched(legacy, by_slot(read_receipts(store)), "review")
+    changed = {**legacy, "verdict": "keep", "tags": ["dogs"]}
+    assert vouched(changed, by_slot(read_receipts(store)), "review") is False
+    # R1-2: the same answer stored from another batch's evidence stays unverified
+    assert vouched({**legacy, "inputs_digest": "old"}, by_slot(read_receipts(store)), "review") is False
+
+
+def test_t025_r1_1_a_refused_import_publishes_no_receipt(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """R1-1: the production storage reader refuses an `agent_reviews` table written before `content_id`; the user-folder
+    verdicts of that import were read and validated, yet no receipt is published. After the table is rebuilt, the same
+    files import and the receipt is recorded."""
+    from types import SimpleNamespace
+    from typing import cast
+
+    from curation.decision.inputs import StorageDecisionInputs
+    from curation.decision.verdicts import REVIEWS_SCHEMA
+    from curation.review.receipts import SHARD as RECEIPTS_SHARD
+    from curation.review.receipts import STAGE as RECEIPTS_STAGE
+    from curation.review.receipts import read_receipts
+
+    store, w = ready(root)
+    shard = shard_id_for("agent_reviews", "all")
+    pre_content = pa.schema([f for f in REVIEWS_SCHEMA if f.name != "content_id"])
+    with store.shard_writer("agent_reviews", shard, "sha256:old", "sha256:old") as writer:
+        writer.write_parquet("agent_reviews.parquet", pa.Table.from_pylist([], schema=pre_content))
+    old_state = store.read_state("agent_reviews", shard)
+    # the production method on the real store (it reads only `self.store`); the rest of the inputs stay the world double
+    production = cast(StorageDecisionInputs, SimpleNamespace(store=store))
+    monkeypatch.setattr(w, "verdicts", lambda: StorageDecisionInputs.verdicts(production), raising=False)
+    refused = judged("dogs/2.jpg", "reject", source="user", agent=None)
+    put(store, "review/run-a/user/verdicts-1.parquet", [refused])
+    with pytest.raises(DecisionInputError, match="no `content_id` column"):
+        import_verdicts(store, D, RS, w, "run-a")
+    assert store.read_state(RECEIPTS_STAGE, RECEIPTS_SHARD) is None and read_receipts(store) == []
+    assert store.read_state("agent_reviews", shard) == old_state
+    # control: with a current table the same import publishes the receipt
+    with store.shard_writer("agent_reviews", shard, "sha256:new", "sha256:new") as writer:
+        writer.write_parquet("agent_reviews.parquet", pa.Table.from_pylist([], schema=REVIEWS_SCHEMA))
+    import_verdicts(store, D, RS, w, "run-a")
+    assert [r["source"] for r in read_receipts(store)] == ["user"]
+
+
+def _reviews(store: Storage) -> list[dict[str, Any]]:
+    state = store.read_state("agent_reviews", shard_id_for("agent_reviews", "all"))
+    assert state is not None
+    key = next(f.key for f in state.files if f.key.endswith("agent_reviews.parquet"))
+    rows: list[dict[str, Any]] = store.read_table(state, key).to_pylist()
+    return rows
+
+
 def test_a_number_alias_cannot_hide_a_misdeclared_source(root: Path) -> None:
     store, w = ready(root)
     key = "review/run-a/verdicts-01.parquet"
