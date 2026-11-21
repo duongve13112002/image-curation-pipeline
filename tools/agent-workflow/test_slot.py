@@ -3,7 +3,15 @@
 Usage: python -B test_slot.py -- <command> [args...]
 At most N test commands run at once, N read from .tmp/pm-state/test-slots/max
 (4 normally, 2 while a GPU job runs). The command waits for a free slot, runs,
-and its exit code is returned. A slot whose owner process is gone is reclaimed.
+and its exit code is returned. A slot is reclaimed only when its owner is provably gone: a process that cannot be
+queried (access denied, another sandbox or account) counts as alive.
+
+The slot directory is always the MAIN checkout's, also for a copy of this script inside a linked worktree (resolved
+from the worktree's `.git` pointer and git's back-pointer in the main `.git`, which this needs to read); a checkout
+whose main checkout cannot be resolved or verified exits 2 instead of taking a private lock (T-TOOLP3). `max` lives in
+`test-slots/`; the lock files live in `test-slots/locks/`, the only directory Codex workers may write
+(codex_backend.slot_grant), so a worker cannot change the limit. Locks of the older flat layout
+(`test-slots/slot-N.lock`) still count while their owner is alive.
 
 A bare command name (`python`, `pytest`, `ruff`) is looked up first in the directory of the interpreter that runs
 this script (a virtual environment's `Scripts`/`bin`, never resolved through its link), then on PATH, and that
@@ -19,13 +27,26 @@ from __future__ import annotations
 
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
-SLOTS = ROOT / ".tmp" / "pm-state" / "test-slots"
+# artifact-bound: the slot directory holding `max`; Codex workers may NOT write it (they could change the limit)
+SLOTS_PARTS = (".tmp", "pm-state", "test-slots")
+# artifact-bound: the lock files; the one directory Codex workers may write (codex_backend.LOCK_PARTS equals it)
+LOCKS_PARTS = (*SLOTS_PARTS, "locks")
+# artifact-bound: a tracked file of this project; the resolved main checkout must hold it
+PROJECT_MARKER = (".agents", "project.json")
+ERROR_INVALID_PARAMETER = (
+    87  # protocol-bound: what Windows OpenProcess reports for a process id that does not exist
+)
+# Test seam only: None means "the main checkout's directory" (slots_dir). Never a deployment setting.
+SLOTS: Path | None = None
 POLL_SECONDS = 15.0
 NATIVE_WINDOWS = hasattr(sys, "getwindowsversion")
 # safety-bound: SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX. An unattended runner must never
@@ -33,29 +54,126 @@ NATIVE_WINDOWS = hasattr(sys, "getwindowsversion")
 ERROR_MODE_FLAGS = 0x0001 | 0x0002 | 0x8000
 
 
-def _limit() -> int:
+class SlotRootError(Exception):
+    """The main checkout cannot be resolved; the message is a fixed phrase (no path, no file text)."""
+
+
+def main_checkout(checkout: Path) -> Path:
+    """The main checkout of the repository that `checkout` belongs to (itself, or the owner of a linked worktree).
+
+    A `.git` that is a link or a junction is refused (it would make a worktree look like a main checkout). A real
+    directory means this is the main checkout. A `gitdir: <main>/.git/worktrees/<name>` file means a linked worktree
+    (same location `git rev-parse --git-common-dir` reports) and is trusted only when git's back-pointer
+    `<gitdir>/gitdir` names this checkout's `.git`. Anything else is refused, never guessed.
+    """
+    marker = checkout / ".git"
     try:
-        value = int((SLOTS / "max").read_text(encoding="ascii").strip())
+        info = marker.lstat()
+    except FileNotFoundError:
+        raise SlotRootError("the checkout has no .git entry") from None
+    except (OSError, ValueError):
+        raise SlotRootError("the .git entry cannot be inspected") from None
+    if (
+        stat.S_ISLNK(info.st_mode)
+        or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    ):
+        raise SlotRootError("the .git entry is a link")
+    if stat.S_ISDIR(info.st_mode):
+        return checkout.resolve()
+    if not stat.S_ISREG(info.st_mode):
+        raise SlotRootError("the .git entry is neither a directory nor a file")
+    pointer = _first_line(marker)
+    if not pointer.startswith("gitdir:"):
+        raise SlotRootError("the .git file is not a gitdir pointer")
+    gitdir = _resolve(pointer[len("gitdir:") :].strip(), checkout)
+    common = gitdir.parent.parent
+    if (
+        gitdir.parent.name != "worktrees"
+        or common.name != ".git"
+        or not common.is_dir()
+        or not gitdir.is_dir()
+    ):
+        raise SlotRootError("the checkout is not a linked worktree of a main checkout")
+    back = _resolve(_first_line(gitdir / "gitdir"), gitdir)
+    if os.path.normcase(str(back)) != os.path.normcase(str(marker.resolve())):
+        raise SlotRootError("the main repository does not list this checkout as its worktree")
+    return common.parent
+
+
+def _first_line(path: Path) -> str:
+    """First line of a small text file; `utf-8-sig` so a BOM written by a Windows tool does not hide the keyword."""
+    try:
+        lines = path.read_text(encoding="utf-8-sig").splitlines()
+    except (OSError, UnicodeError):
+        raise SlotRootError("a git pointer file is unreadable") from None
+    return lines[0].strip() if lines else ""
+
+
+def _resolve(text: str, base: Path) -> Path:
+    try:
+        path = Path(text)
+        return (path if path.is_absolute() else base / path).resolve()
+    except (OSError, RuntimeError, ValueError):  # ValueError: an embedded NUL
+        raise SlotRootError("a git pointer cannot be resolved") from None
+
+
+def slots_dir() -> Path:
+    """The slot directory (`max`) of the main checkout, shared by the canonical script and every worktree copy."""
+    if SLOTS is not None:
+        return SLOTS
+    main = main_checkout(ROOT)
+    if not main.joinpath(*PROJECT_MARKER).is_file():
+        raise SlotRootError("the main checkout is not this project")
+    return main.joinpath(*SLOTS_PARTS)
+
+
+def locks_dir() -> Path:
+    """Where the lock files live: `locks/` below the slot directory (the only part a Codex worker may write)."""
+    return slots_dir() / "locks"
+
+
+def _limit() -> int:
+    slots = slots_dir()
+    try:
+        value = int((slots / "max").read_text(encoding="ascii").strip())
     except (OSError, ValueError):
         return 2  # Unknown state: assume the stricter GPU-time limit.
     return value if 1 <= value <= 8 else 2
+
+
+def _windows_alive(kernel32: Any, last_error: Callable[[], int], pid: int) -> bool:
+    """Windows liveness with the OS calls injected (a labelled double in tests). Only "no such process"
+    (ERROR_INVALID_PARAMETER) or an exit code means dead; a process that cannot be opened (access denied: another
+    account or sandbox) or inspected counts as alive, so its live lock is never deleted."""
+    import ctypes
+
+    handle = kernel32.OpenProcess(0x1000, False, pid)
+    if not handle:
+        return last_error() != ERROR_INVALID_PARAMETER
+    try:
+        code = ctypes.c_ulong()
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+            return True
+        return bool(code.value == 259)  # STILL_ACTIVE
+    finally:
+        kernel32.CloseHandle(handle)
 
 
 def _alive(pid: int) -> bool:
     if NATIVE_WINDOWS:
         import ctypes
 
-        handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
-        if not handle:
-            return False
-        code = ctypes.c_ulong()
-        ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
-        ctypes.windll.kernel32.CloseHandle(handle)
-        return code.value == 259  # STILL_ACTIVE
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        return _windows_alive(kernel32, ctypes.get_last_error, pid)
     try:
         os.kill(pid, 0)
-    except OSError:
+    except ProcessLookupError:
         return False
+    except OSError:  # EPERM (another user or sandbox) or anything unknown: the owner may still run
+        return True
     return True
 
 
@@ -81,12 +199,36 @@ def _restore_error_mode(previous: int | None) -> None:
         ctypes.windll.kernel32.SetErrorMode(previous)
 
 
+def _legacy_live() -> int:
+    """Live locks of the older flat layout (`test-slots/slot-N.lock`): they still occupy a slot until their owner ends.
+
+    A dead one is removed when this process may (a sandboxed worker cannot write there: the error is ignored); an
+    unreadable one counts as live."""
+    live = 0
+    for old in slots_dir().glob("slot-*.lock"):
+        try:
+            owner = int(old.read_text(encoding="ascii").split()[0])
+        except (OSError, ValueError, IndexError):
+            live += 1
+            continue
+        if _alive(owner):
+            live += 1
+        else:
+            try:
+                old.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return live
+
+
 def _acquire() -> Path:
-    SLOTS.mkdir(parents=True, exist_ok=True)
+    slots = locks_dir()
+    slots.mkdir(parents=True, exist_ok=True)
     announced = False
     while True:
-        for index in range(_limit()):
-            slot = SLOTS / f"slot-{index}.lock"
+        reclaimed = False
+        for index in range(max(0, _limit() - _legacy_live())):
+            slot = slots / f"slot-{index}.lock"
             try:
                 fd = os.open(slot, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             except FileExistsError:
@@ -94,12 +236,16 @@ def _acquire() -> Path:
                     owner = int(slot.read_text(encoding="ascii").split()[0])
                 except (OSError, ValueError, IndexError):
                     continue
+                # Provably gone (see _alive): the only place a stale lock is removed.
                 if not _alive(owner):
                     slot.unlink(missing_ok=True)
+                    reclaimed = True
                 continue
             with os.fdopen(fd, "w", encoding="ascii") as handle:
                 handle.write(f"{os.getpid()} {time.strftime('%Y-%m-%dT%H:%M:%S')} {os.getcwd()}\n")
             return slot
+        if reclaimed:  # a freed slot is taken now, not after the next poll
+            continue
         if not announced:
             print(f"test_slot: waiting for one of {_limit()} test slots", flush=True)
             announced = True
@@ -123,6 +269,16 @@ def main(argv: list[str]) -> int:
         print("usage: test_slot.py -- <command> [args...]", file=sys.stderr)
         return 2
     command, env = _prepare(argv[argv.index("--") + 1 :])
+    try:
+        slots_dir()
+    except (
+        SlotRootError
+    ) as exc:  # a private per-checkout lock would silently break the project-wide limit
+        print(
+            f"test_slot: {exc}; refusing to run without the main checkout's slot directory",
+            file=sys.stderr,
+        )
+        return 2
     slot = _acquire()
     previous_mode = _suppress_error_dialogs()
     try:

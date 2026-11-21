@@ -14,6 +14,35 @@ from pathlib import Path, PureWindowsPath
 from typing import Any, BinaryIO
 
 PATH_METACHARACTERS = frozenset('<>"|?*$%`')
+UINT32_MAX = (
+    2**32 - 1
+)  # protocol-bound: the generated schema types attempt_number as uint32 (docs/note/N205)
+# Fixed rule ids of the process guard (hooks/process_guard.py). A denial names one id and never the classifier text,
+# which quotes command words. Each entry is (kind, fragment of the guard's own fixed wording, rule id); the first match
+# wins, prefixes before tails, and an unmatched reason is `unclassified` (a new guard message never leaks).
+PROCESS_RULES: tuple[tuple[str, str, str], ...] = (
+    ("start", "calls .Kill()", "object-kill-method"),
+    ("start", "pipes processes into", "foreach-kill-pipeline"),
+    ("start", "invokes the Terminate method", "cim-terminate-method"),
+    ("start", "removes a Win32_Process", "cim-remove-process"),
+    ("start", "wmic process", "wmic-process-stop"),
+    ("start", "nesting too deep", "nesting-too-deep"),
+    ("start", "taskkill", "taskkill-selector"),
+    ("start", "Stop-Process", "stop-process-selector"),
+    ("start", "kill ", "kill-selector"),
+    ("start", "process killer", "numeric-only-pipeline"),
+    ("end", "stops processes by name or pattern", "name-pattern-killer"),
+    ("end", "mentions a process-stopping verb", "launcher-argument-limit"),
+    ("end", "is not a literal numeric PID", "numeric-only-target"),
+)
+
+
+def process_rule(reason: str) -> str:
+    """The fixed rule id for one process-guard classifier reason."""
+    for kind, fragment, rule in PROCESS_RULES:
+        if reason.startswith(fragment) if kind == "start" else reason.endswith(fragment):
+            return rule
+    return "unclassified"
 
 
 class AdmissionRefusalError(ValueError):
@@ -187,7 +216,8 @@ def model_request_fields(event: dict[str, Any]) -> None:
         raise ValueError("unknown model request kind")
     text(event["request_id"])
     text(event["thread_id"])
-    if type(event["attempt_number"]) is not int or event["attempt_number"] < 0:
+    attempt = event["attempt_number"]
+    if type(attempt) is not int or not 0 <= attempt <= UINT32_MAX:
         raise ValueError("invalid model request attempt number")
     if event["response_id"] is not None:
         text(event["response_id"])
@@ -284,8 +314,10 @@ def check_tool(event: dict[str, Any], policy: dict[str, Any]) -> dict[str, Any]:
         pg.CLASSIFY_CACHE.cache_clear()
         reason = pg._classify(command, "ps" if native_tool == "PowerShell" else "bash", 0)
         if reason:
-            # The classifier text quotes command words; keep the class, drop the words.
-            raise ValueError("shell command refused by the process guard")
+            # The classifier text quotes command words; keep only a fixed rule id, drop the words.
+            raise ValueError(
+                f"shell command refused by the process guard: rule {process_rule(reason)}"
+            )
         ctx = tg.Context(
             {**event, "tool_name": native_tool},
             cfg,
@@ -407,13 +439,22 @@ def observe(event: dict[str, Any], policy: dict[str, Any], directory: Path, kind
     if kind == "PostModelRequest":
         usage = event["token_usage"]
         counted: int | None = None
-        # Enum-checked before anything is stored: a receipt never carries a raw event value.
+        # Enum-checked before anything is stored: a receipt carries only validated typed values, never free text.
         if event["status"] not in host.POST_MODEL_STATUSES:
             raise ValueError("unknown model request status")
-        if event["status"] == "completed" and isinstance(usage, dict):
-            counted = usage.get("input_tokens")
-            if type(counted) is not int or counted < 0:
+        # Schema types of 0.169.x and 0.171.0 (docs/note/N205): error is a string or null, token_usage an object or
+        # null whose `input_tokens` is a required int64 (this guard additionally refuses a negative count).
+        if event["error"] is not None and not isinstance(event["error"], str):
+            raise ValueError("invalid model request error type")
+        if usage is not None and not isinstance(usage, dict):
+            raise ValueError("invalid model request token_usage type")
+        # A completed request must report its count; a failed or cancelled one may omit it, but never mistype it.
+        if isinstance(usage, dict) and (event["status"] == "completed" or "input_tokens" in usage):
+            value = usage.get("input_tokens")
+            if type(value) is not int or value < 0:
                 raise ValueError("invalid observed input_tokens")
+            if event["status"] == "completed":
+                counted = value
         # Before 0.171.0 only sampling requests existed and carried no `kind` key.
         request_kind = event.get("kind", "sampling")
         if request_kind not in host.POST_MODEL_KINDS:

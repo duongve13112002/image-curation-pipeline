@@ -76,7 +76,9 @@ def test_features_and_trust_on_every_exec_resume(world: World, tmp_path: Path) -
         table = next(x[6:] for x in overrides if x.startswith("hooks="))
         assert "trusted_hash" in table and "--digest" in table
         assert str(world.cwd) not in table
-        assert cb.check_argv(argv[3:], "resume" if resume else "exec", hooks_table=table)
+        assert cb.check_argv(
+            argv[3:], "resume" if resume else "exec", worker["codex"]["write"], hooks_table=table
+        )
 
 
 @pytest.mark.parametrize(
@@ -1428,3 +1430,120 @@ def test_probe_prints_its_own_verdicts_but_only_the_class_of_other_errors(
         probe, "probe", lambda *args: (_ for _ in ()).throw(probe.ProbeError("canary FAILED"))
     )
     assert probe.main() == 1 and "canary FAILED" in capsys.readouterr().err
+
+
+# --- T-TOOLP3: T-CDXHOOK P3 follow-ups (attempt bound, wrong-type error/token_usage, process-guard rule ids) ----
+
+
+@pytest.mark.parametrize(
+    ("attempt", "accepted"),
+    [(0, True), (1, True), (2**32 - 1, True), (2**32, False), (10**60, False), (-1, False)],
+)
+def test_attempt_number_is_bounded_to_uint32(
+    admitted171: tuple, attempt: int, accepted: bool
+) -> None:
+    worker, path, body = admitted171
+    e = model_event(worker, "foreground_compaction", attempt_number=attempt)
+    if accepted:
+        assert invoke(admitted171, e, "PostModelRequest") == {}
+        receipt = (path.parent / (body["launch_id"] + ".jsonl")).read_text(encoding="utf-8")
+        assert json.loads(receipt)["attempt_number"] == attempt
+    else:
+        with pytest.raises(ValueError, match="invalid model request attempt number"):
+            invoke(admitted171, e, "PostModelRequest")
+        assert not (path.parent / (body["launch_id"] + ".jsonl")).exists()
+
+
+@pytest.mark.parametrize("version", ["0.169.0", "0.171.0"])
+@pytest.mark.parametrize(
+    ("key", "value", "status"),
+    [
+        ("error", {"a": 1}, "failed"),
+        ("error", 7, "failed"),
+        ("error", [MARKER], "cancelled"),
+        ("token_usage", "x", "completed"),
+        ("token_usage", [1], "completed"),
+        ("token_usage", 5, "failed"),
+        ("token_usage", {"input_tokens": "x"}, "failed"),
+        ("token_usage", {"input_tokens": -1}, "cancelled"),
+    ],
+)
+def test_wrong_type_error_or_token_usage_is_refused_with_a_fixed_text(
+    admitted: tuple, version: str, key: str, value: object, status: str
+) -> None:
+    pin_version(admitted, version)
+    worker, path, body = admitted
+    e = model_event(worker, "sampling", status=status, **{key: value})
+    if version == "0.169.0":
+        e = {k: v for k, v in e.items() if k not in NEW_KEYS}
+    with pytest.raises(ValueError, match="invalid (model request|observed)") as caught:
+        invoke(admitted, e, "PostModelRequest")
+    assert MARKER not in str(caught.value)
+    assert not (path.parent / (body["launch_id"] + ".jsonl")).exists()
+
+
+@pytest.mark.parametrize(
+    ("error", "usage", "status"),
+    [
+        (None, None, "failed"),
+        ("provider said no", None, "failed"),
+        ("cancelled by user", {}, "cancelled"),
+        (None, {"input_tokens": 12}, "failed"),
+        (None, {"input_tokens": 0}, "completed"),
+    ],
+)
+def test_schema_valid_error_and_token_usage_are_still_admitted(
+    admitted171: tuple, error: object, usage: object, status: str
+) -> None:
+    worker, _path, _body = admitted171
+    e = model_event(worker, "sampling", status=status, error=error, token_usage=usage)
+    assert invoke(admitted171, e, "PostModelRequest") == {}
+
+
+PROCESS_RULE_CASES = [
+    ("taskkill /IM sk-marker-123.exe /F", "taskkill-selector"),
+    ("pkill -f sk-marker-123", "name-pattern-killer"),
+    ("Stop-Process -Name sk-marker-123", "stop-process-selector"),
+    ("wmic process where name='sk-marker-123' delete", "wmic-process-stop"),
+]
+
+
+@pytest.mark.parametrize(("command", "rule"), PROCESS_RULE_CASES)
+def test_process_guard_denial_names_a_fixed_rule_id_and_never_the_command(
+    admitted: tuple, command: str, rule: str
+) -> None:
+    with pytest.raises(guard.AdmissionRefusalError) as caught:
+        invoke(admitted, event(admitted[0], "Bash", {"command": command}))
+    assert str(caught.value) == f"shell command refused by the process guard: rule {rule}"
+    assert MARKER not in str(caught.value)
+
+
+def test_every_process_guard_reason_template_maps_to_a_distinct_known_rule() -> None:
+    import process_guard as pg
+
+    known = {rule for _kind, _fragment, rule in guard.PROCESS_RULES}
+    reasons = [reason for _pattern, reason in pg.TEXT_PATTERNS]
+    reasons += [
+        "nesting too deep to inspect a command that mentions a process-stopping verb",
+        "taskkill /PID needs a literal numeric PID",
+        "taskkill option `x` selects processes by name, image or filter",
+        "taskkill without /PID <n>",
+        "Stop-Process/kill receives processes from a pipeline",
+        "Stop-Process target `x` is not a literal numeric PID",
+        "kill receives its targets from a pipeline",
+        "kill target `x` is not a literal numeric PID (process groups and names are not allowed)",
+        "process killer receives its targets from a pipeline",
+        "`x` is not a literal numeric PID",
+        "`pkill` stops processes by name or pattern",
+        "`bash` with more than 9 arguments mentions a process-stopping verb",
+    ]
+    rules = [guard.process_rule(reason) for reason in reasons]
+    assert "unclassified" not in rules and set(rules) <= known
+    assert guard.process_rule("a message nobody wrote yet, quoting sk-marker-123") == "unclassified"
+    assert len(set(rules)) >= 8
+
+
+@given(st.text(max_size=40))
+def test_process_rule_property_returns_only_a_fixed_id(reason: str) -> None:
+    rule = guard.process_rule(reason)
+    assert rule in {r for _k, _f, r in guard.PROCESS_RULES} | {"unclassified"}
