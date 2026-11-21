@@ -93,6 +93,7 @@ def provider(
         "stdin": "none",
         "answer_key": None,
         "envelope": None,
+        "stderr_fail_text": None,
         "model": f"model-{who}",
         "effort": "low",
         "timeout_s": 60,
@@ -971,9 +972,24 @@ def test_the_resolution_rule(given_values: list[str], minimum: int) -> None:
 def test_a_denied_tool_call_fails_the_sheet_through_the_configured_envelope(root: Path) -> None:
     """T-REVRUN: the keyword judge reads through the same `pick`, so the provider's `envelope` applies to it too."""
     store, log = exported(root), root / "calls.log"
-    envelope = {"status_key": "status", "ok_values": ["SUCCESS"], "denied_key": "denied_actions"}
+    envelope = {
+        "status_key": "status",
+        "ok_values": ["SUCCESS"],
+        "denied_key": "denied_actions",
+        "denied_absent": "ignore",
+    }
     guarded = provider("A", "env_denied", log, answer_key="response", envelope=envelope)
     report = judge(store, root, {"A": guarded})
     assert set(report.failed.values()) == {"envelope_denied"} and judgment_files(store, PREFIX) == {}
     unguarded = provider("A", "env_denied", log, answer_key="response")  # no envelope configured: not checked
     assert judge(store, root, {"A": unguarded}).failed == {}
+
+
+def test_a_stderr_text_named_by_the_provider_fails_the_sheet(root: Path) -> None:
+    """T-P3B: the keyword judge applies the provider's `stderr_fail_text` like the S8 runner does."""
+    store, log = exported(root), root / "calls.log"
+    flagged = provider("A", "stderr_partial", log, stderr_fail_text="partial output")
+    report = judge(store, root, {"A": flagged})
+    assert report.failed and set(report.failed.values()) == {"stderr_reported"}
+    assert judgment_files(store, PREFIX) == {}
+    assert judge(store, root, {"A": provider("A", "stderr_partial", log)}).failed == {}  # null: not checked

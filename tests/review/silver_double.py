@@ -71,7 +71,11 @@ def main() -> int:
         denied = ["read sheet"] if args.mode == "env_denied" else []
         print(json.dumps({"response": reply, "status": "SUCCESS", "denied_actions": denied}))
         return 0
-    print(json.dumps(answer(batch, args.mode, args.pick)))
+    mode = args.mode
+    if mode == "stderr_partial":  # T-P3B: a valid answer, but standard error reports a partial reply
+        sys.stderr.write("Warning: Partial Output\n")
+        mode = "ok"
+    print(json.dumps(answer(batch, mode, args.pick)))
     return 0
 
 

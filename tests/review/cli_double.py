@@ -143,6 +143,14 @@ def main() -> int:
     if mode == "no_json":
         print("I am not able to help with this request.")
         return 0
+    if mode == "empty":  # T-P3B: a CLI that ends cleanly with nothing on standard output
+        return 0
+    if mode in ("stderr_partial", "stderr_long"):  # T-P3B: a valid answer, but standard error reports trouble
+        if mode == "stderr_partial":
+            sys.stderr.write("Warning: Partial Output, the reply stopped early\n")
+        else:  # the text the profile names is the last thing written, far past a small capture bound
+            sys.stderr.write("w" * 9000 + " partial output\n")
+        mode = "ok"
     text = json.dumps(answer(batch, mode))
     if (
         mode == "truncated"

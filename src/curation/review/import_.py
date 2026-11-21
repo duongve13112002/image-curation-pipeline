@@ -15,12 +15,13 @@ import hashlib
 import json
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, NoReturn
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
 from curation.agent_family import barred as family_barred
+from curation.agent_family import family_key
 from curation.decision.errors import DecisionInputError
 from curation.decision.inputs import REVIEWS_FILE, REVIEWS_STAGE, DecisionInputs, digest_parts
 from curation.decision.settings import DecisionSettings
@@ -110,20 +111,46 @@ def _verdict_table(store: Storage, name: str, expected: str, prefix: str, user_f
         if opposite == USER:
             destination = f"{prefix}/{user_folder}/{name.rpartition('/')[2]}"
             reason += f". Move legacy user verdict files to {destination} (split mixed files by source) and rerun review-import"
-        refusal = {
-            "file": name,
-            "expected_source": expected,
-            "declared_source": opposite,
-            "reason": reason,
-            "file_sha256": hashlib.sha256(raw).hexdigest(),
-            "refused_at": datetime.now(UTC).isoformat(timespec="microseconds"),
-        }
-        history_key = f"{prefix}/{IMPORT_REFUSALS_FILE}"
-        history = read_parquet(store, history_key).to_pylist() if store.stat(history_key) is not None else []
-        history.append(refusal)
-        _put_table(store, history_key, pa.Table.from_pylist(history, schema=IMPORT_REFUSALS_SCHEMA))
-        raise DecisionInputError(reason)
+        _refuse(store, prefix, name, expected, opposite, reason, raw)
+    # T-P3B (T-025 F2): an agent verdict names the family it counts under; a blank or whitespace-only one would count as no
+    # family at all (`family_key`), so the file is refused whole, like a wrong source, and the refusal is kept in the history
+    blank = [
+        i
+        for i, (source, agent) in enumerate(
+            zip(table["source"].to_pylist(), table["agent"].to_pylist(), strict=True)
+        )
+        if source == AGENT and agent is not None and not family_key(agent)
+    ]
+    if blank:
+        _refuse(
+            store,
+            prefix,
+            name,
+            expected,
+            AGENT,
+            f"{name}: row {blank[0]} has a blank `agent` (an agent verdict names its agent family)",
+            raw,
+        )
     return table
+
+
+def _refuse(
+    store: Storage, prefix: str, name: str, expected: str, declared: str, reason: str, raw: bytes
+) -> NoReturn:
+    """Append the refusal to `import-refusals.parquet` (append-only history), then fail the import with `reason`."""
+    refusal = {
+        "file": name,
+        "expected_source": expected,
+        "declared_source": declared,
+        "reason": reason,
+        "file_sha256": hashlib.sha256(raw).hexdigest(),
+        "refused_at": datetime.now(UTC).isoformat(timespec="microseconds"),
+    }
+    history_key = f"{prefix}/{IMPORT_REFUSALS_FILE}"
+    history = read_parquet(store, history_key).to_pylist() if store.stat(history_key) is not None else []
+    history.append(refusal)
+    _put_table(store, history_key, pa.Table.from_pylist(history, schema=IMPORT_REFUSALS_SCHEMA))
+    raise DecisionInputError(reason)
 
 
 def _rows_of(raw: bytes, batch: pa.Table, name: str, book: TagBook, run_id: str) -> list[dict[str, Any]]:

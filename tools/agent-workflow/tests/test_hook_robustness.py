@@ -10,6 +10,7 @@ from pathlib import Path
 from types import ModuleType
 
 import pytest
+from conftest import patch_module_sleep
 
 HOOKS = Path(__file__).resolve().parents[1] / "hooks"
 NON_ASCII = "D:/Projekte/Đức/Müller"
@@ -244,7 +245,7 @@ def make_precompact(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ModuleTy
     monkeypatch.setattr(hook, "NOTE", state / "pm-continuation.md")
     monkeypatch.setattr(hook, "git_status", lambda: ["## main"])
     monkeypatch.setattr(hook, "worker_registry", lambda: {})
-    monkeypatch.setattr(hook.time, "sleep", lambda _s: None)
+    patch_module_sleep(monkeypatch, hook, lambda _s: None)
     return hook
 
 

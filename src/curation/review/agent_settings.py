@@ -23,6 +23,10 @@ from curation.profile.sentinels import Sentinel
 PLACEHOLDERS = ("prompt", "prompt_file", "sheet", "model", "effort", "work_dir")
 _PLACEHOLDER = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
 STDIN_MODES = ("prompt", "none")  # protocol-bound: how the prompt reaches the child's standard input
+DENIED_ABSENT_MODES = (
+    "ignore",
+    "fail",
+)  # protocol-bound: the two meanings of a missing envelope `denied_key`
 SILVER_ANSWER_SCHEMA = (
     "silver_review_answer.v0"  # artifact-bound: contracts/schemas file of a silver judge's answer (T-022c)
 )
@@ -38,6 +42,9 @@ class Envelope:
     )
     ok_values: tuple[str, ...]  # the status texts that mean the CLI finished its work
     denied_key: str | None  # the envelope key listing refused tool calls; a non-empty value fails the attempt
+    # what a missing `denied_key` means (T-P3B): `ignore` (the CLI lists refusals only when there are some) or `fail`;
+    # None exactly when `denied_key` is None
+    denied_absent: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,6 +56,9 @@ class ProviderSettings:
     stdin: str
     answer_key: str | None
     envelope: Envelope | None  # null: the envelope is not checked
+    # T-P3B: null = stderr is not checked; else a stderr holding this text (case-folded) fails the attempt (a provider
+    # value: the text a CLI writes on a partial or refused run is the user's to name, never fixed in source)
+    stderr_fail_text: str | None
     model: str
     effort: str | None
     timeout_s: float
@@ -186,7 +196,9 @@ def _plain(settings: AgentSettings) -> dict[str, Any]:
                     "status_key": p.envelope.status_key,
                     "ok_values": list(p.envelope.ok_values),
                     "denied_key": p.envelope.denied_key,
+                    "denied_absent": p.envelope.denied_absent,
                 },
+                "stderr_fail_text": p.stderr_fail_text,
                 "model": p.model,
                 "effort": p.effort,
                 "timeout_s": p.timeout_s,
@@ -225,7 +237,7 @@ def _nullable_text(block: Mapping[str, Any], where: str, key: str) -> str | None
 
 
 def _envelope(entry: Mapping[str, Any], where: str, answer_key: str | None) -> Envelope | None:
-    """`envelope: null` or `{status_key, ok_values, denied_key}`; every key is refused with its dotted path."""
+    """`envelope: null` or `{status_key, ok_values, denied_key, denied_absent}`; every key is refused with its dotted path."""
     at = f"{where}.envelope"
     if "envelope" not in entry:
         raise DecisionConfigError(f"{at} is missing (write null to check no envelope)")
@@ -236,7 +248,7 @@ def _envelope(entry: Mapping[str, Any], where: str, answer_key: str | None) -> E
         return None
     if not isinstance(value, Mapping):
         raise DecisionConfigError(f"{at} must be null or a mapping, got {value!r}")
-    unknown = sorted(set(value) - {"status_key", "ok_values", "denied_key"})
+    unknown = sorted(set(value) - {"status_key", "ok_values", "denied_key", "denied_absent"})
     if unknown:
         raise DecisionConfigError(f"{at} has the unknown key {unknown[0]!r}")
     if answer_key is None:
@@ -253,7 +265,24 @@ def _envelope(entry: Mapping[str, Any], where: str, answer_key: str | None) -> E
         raise DecisionConfigError(
             f"{at}: status_key, denied_key and {where}.answer_key must be different keys"
         )
-    return Envelope(status_key=status_key, ok_values=tuple(ok), denied_key=denied)
+    absent = _nullable_text(value, at, "denied_absent")
+    if denied is None and absent is not None:
+        raise DecisionConfigError(
+            f"{at}.denied_absent must be null while {at}.denied_key is null, got {absent!r}"
+        )
+    if denied is not None and absent not in DENIED_ABSENT_MODES:
+        raise DecisionConfigError(
+            f"{at}.denied_absent must be one of {', '.join(DENIED_ABSENT_MODES)} while {at}.denied_key is set, got {absent!r}"
+        )
+    return Envelope(status_key=status_key, ok_values=tuple(ok), denied_key=denied, denied_absent=absent)
+
+
+def _stderr_fail_text(entry: Mapping[str, Any], where: str) -> str | None:
+    """null (stderr is not checked) or a text with a visible character; a blank text would match every stderr."""
+    value = _nullable_text(entry, where, "stderr_fail_text")
+    if value is not None and not value.strip():
+        raise DecisionConfigError(f"{where}.stderr_fail_text must be null or a text with a visible character")
+    return value
 
 
 def _provider(name: str, entry: Any) -> ProviderSettings:
@@ -311,6 +340,7 @@ def _provider(name: str, entry: Any) -> ProviderSettings:
         stdin=stdin,
         answer_key=answer_key,
         envelope=_envelope(entry, where, answer_key),
+        stderr_fail_text=_stderr_fail_text(entry, where),
         model=text_at(entry, where, "model"),
         effort=effort,
         timeout_s=_seconds(entry, where, "timeout_s"),

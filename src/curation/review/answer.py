@@ -87,8 +87,9 @@ def one_object(text: str, where: str) -> dict[str, Any]:
 
 def check_envelope(outer: Mapping[str, Any], envelope: Envelope) -> None:
     """The CLI's own verdict on its run, read before its answer: the status key must be present and one of `ok_values`, the
-    denied key (when configured) must hold nothing. A missing status fails (fail closed); a missing denied key means the CLI
-    listed no refusal (the CLI's own wording, as `tools/agent-workflow/gemini-review.ps1` reads it). A CLI whose tool call was
+    denied key (when configured) must hold nothing. A missing status fails (fail closed); a missing denied key is the
+    provider's choice (`denied_absent`, T-P3B): `ignore` reads it as "no refusal listed" (how `tools/agent-workflow/gemini-review.ps1`
+    reads agy's `denied_actions`), `fail` fails the attempt. A CLI whose tool call was
     refused may still write an answer it guessed, so a failed check is a failed attempt, never a verdict (R-001)."""
     if envelope.status_key not in outer:
         raise AnswerError("envelope_status", f"the envelope has no {envelope.status_key!r} key")
@@ -100,12 +101,31 @@ def check_envelope(outer: Mapping[str, Any], envelope: Envelope) -> None:
         )
     if envelope.denied_key is None:
         return
+    if envelope.denied_key not in outer and envelope.denied_absent == "fail":
+        raise AnswerError("envelope_denied", f"the envelope has no {envelope.denied_key!r} key")
     denied = outer.get(envelope.denied_key)
     if denied is None or (isinstance(denied, str | list | dict) and not denied):
         return
     raise AnswerError(
         "envelope_denied", f"the envelope {envelope.denied_key!r} is not empty: {str(denied)[:120]}"
     )
+
+
+def check_stderr(provider: ProviderSettings, stderr: bytes, truncated: bool) -> None:
+    """T-P3B: a CLI that reports a partial or refused run on stderr (agy: `tools/agent-workflow/gemini-review.ps1` fails
+    such a reply) may still write an answer on stdout; when the provider names that text (`stderr_fail_text`, never fixed in
+    source) its presence fails the attempt. Standard error kept only up to the capture bound: a miss in a cut stream proves
+    nothing, so it fails closed (`stderr_unchecked`). Null checks nothing."""
+    needle = provider.stderr_fail_text
+    if needle is None:
+        return
+    if needle.casefold() in stderr.decode("utf-8", errors="replace").casefold():
+        raise AnswerError("stderr_reported", f"standard error holds the text {needle!r}")
+    if truncated:
+        raise AnswerError(
+            "stderr_unchecked",
+            f"standard error is longer than the capture bound, so {needle!r} cannot be ruled out",
+        )
 
 
 def extract(stdout: bytes, answer_key: str | None, envelope: Envelope | None) -> dict[str, Any]:

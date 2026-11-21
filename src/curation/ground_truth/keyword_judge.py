@@ -29,7 +29,7 @@ from curation.agent_family import barred as family_barred
 from curation.decision.errors import DecisionConfigError
 from curation.decision.settings import block_at, int_at
 from curation.review.agent_settings import AgentSettings, ProviderSettings
-from curation.review.answer import AnswerError, pick
+from curation.review.answer import AnswerError, check_stderr, pick
 from curation.review.export import _put_table, numbered, read_parquet, review_prefix
 from curation.review.process import EXIT, ChildResult
 from curation.review.run import (
@@ -318,6 +318,7 @@ class _KeywordRunner(_Runner):
         binding, questions = self._binding(batch)
         family = family_of(p.model, self.families)
         try:
+            check_stderr(p, result.stderr, result.stderr_truncated)
             answer = pick(result.stdout, p.answer_key, self.validator, p.envelope)
             rows = judgment_rows(
                 answer,

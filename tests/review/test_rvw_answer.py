@@ -46,6 +46,7 @@ P = ProviderSettings(
     stdin="none",
     answer_key=None,
     envelope=None,
+    stderr_fail_text=None,
     model="m",
     effort=None,
     timeout_s=1.0,
@@ -331,7 +332,18 @@ def test_an_answer_must_cover_exactly_the_numbers_of_its_batch(answer: dict[str,
 
 
 # ---- T-REVRUN: the envelope of the CLI is read before its answer -------------------------------------------------------------
-ENV = Envelope(status_key="status", ok_values=("SUCCESS", "PARTIAL_OK"), denied_key="denied_actions")
+ENV = Envelope(
+    status_key="status",
+    ok_values=("SUCCESS", "PARTIAL_OK"),
+    denied_key="denied_actions",
+    denied_absent="ignore",
+)
+ENV_STRICT = Envelope(
+    status_key="status",
+    ok_values=("SUCCESS",),
+    denied_key="denied_actions",
+    denied_absent="fail",
+)
 GOOD = {"batch_id": "1", "verdicts": [{"sheet_index": 1, "verdict": "keep", "tags": []}]}
 
 
@@ -350,13 +362,25 @@ def code_of(out: bytes, envelope: Envelope | None = ENV) -> str:
 def test_an_envelope_with_success_and_nothing_denied_gives_the_answer() -> None:
     assert pick(enveloped(), "response", V, ENV) == GOOD
     assert pick(enveloped(status="PARTIAL_OK"), "response", V, ENV) == GOOD  # every listed value is taken
-    only_status = Envelope("status", ("SUCCESS",), None)
+    only_status = Envelope("status", ("SUCCESS",), None, None)
     assert (
         pick(enveloped(denied_actions=["read sheet"]), "response", V, only_status) == GOOD
     )  # no denied key set
     no_denied_listed = json.dumps({"response": json.dumps(GOOD), "status": "SUCCESS"}).encode()
     assert pick(no_denied_listed, "response", V, ENV) == GOOD  # an absent denied key lists no refusal
     assert pick(enveloped(denied_actions=None), "response", V, ENV) == GOOD
+
+
+def test_a_missing_denied_key_is_the_providers_explicit_choice() -> None:
+    """T-P3B: `ignore` reads it as nothing denied; `fail` fails the attempt; a present empty or filled key is unchanged."""
+    missing = json.dumps({"response": json.dumps(GOOD), "status": "SUCCESS"}).encode()
+    assert pick(missing, "response", V, ENV) == GOOD
+    assert code_of(missing, ENV_STRICT) == "envelope_denied"
+    assert (
+        pick(enveloped(), "response", V, ENV_STRICT) == GOOD
+    )  # a listed empty list is still "nothing denied"
+    assert pick(enveloped(denied_actions=None), "response", V, ENV_STRICT) == GOOD
+    assert code_of(enveloped(denied_actions=["read sheet"]), ENV_STRICT) == "envelope_denied"
 
 
 def test_an_envelope_status_that_is_absent_or_not_listed_fails_before_the_answer_is_read() -> None:

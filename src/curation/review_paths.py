@@ -25,12 +25,12 @@ UNAUDITABLE_FILE = "audit-unauditable.parquet"
 REPORT_PARQUET = "audit-report.parquet"
 REPORT_MARKDOWN = "audit-report.md"
 
+# protocol-bound: the folders directly under `review/<run id>/` that the pipeline itself writes (T-P3B: their files, such as
+# the concept-tree review's own `verdicts-<n>.parquet`, are not stray verdict files of the S8 review)
+RESERVED_FOLDERS = frozenset({DISPATCH, DISPATCH_PAIR, DISPATCH_KEYWORD, DISPATCH_SILVER, CONCEPT_TREE})
+
 _FIXED_STEMS = {
-    DISPATCH,
-    DISPATCH_PAIR,
-    DISPATCH_KEYWORD,
-    DISPATCH_SILVER,
-    CONCEPT_TREE,
+    *RESERVED_FOLDERS,
     *(
         name.rpartition(".")[0]
         for name in (IMPORT_REFUSALS_FILE, UNAUDITABLE_FILE, REPORT_PARQUET, REPORT_MARKDOWN)

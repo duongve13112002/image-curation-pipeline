@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 
 import pytest
+from conftest import patch_module_sleep
 
 SCRIPT = Path(__file__).resolve().parents[1] / "cli_worker.py"
 spec = importlib.util.spec_from_file_location("cli_worker_live", SCRIPT)
@@ -97,7 +98,7 @@ def test_stale_registry_lock_is_broken_and_a_fresh_one_is_not(
     assert not list(reg.glob("*.stale-*"))
 
     cw.LOCK.write_text("", encoding="utf-8")  # fresh: held by a live launcher
-    monkeypatch.setattr(cw.time, "sleep", lambda _s: None)
+    patch_module_sleep(monkeypatch, cw, lambda _s: None)
     with pytest.raises(SystemExit, match="lock busy"), cw.RegistryLock():
         pass
     assert cw.LOCK.exists()
@@ -116,7 +117,7 @@ def test_save_leaves_no_temp_file_and_retries_a_blocked_replace(
         real(src, dst)  # type: ignore[arg-type]
 
     monkeypatch.setattr(cw.os, "replace", flaky)
-    monkeypatch.setattr(cw.time, "sleep", lambda _s: None)
+    patch_module_sleep(monkeypatch, cw, lambda _s: None)
     cw.save({"a": worker()})
     assert len(calls) == 3
     assert json.loads(cw.REGISTRY.read_text(encoding="utf-8"))["a"]["model"] == "haiku"
@@ -130,7 +131,7 @@ def test_save_gives_up_after_the_attempt_budget_and_cleans_up(
         raise PermissionError("blocked")
 
     monkeypatch.setattr(cw.os, "replace", blocked)
-    monkeypatch.setattr(cw.time, "sleep", lambda _s: None)
+    patch_module_sleep(monkeypatch, cw, lambda _s: None)
     monkeypatch.setattr(cw, "REPLACE_ATTEMPTS", 3)
     with pytest.raises(PermissionError):
         cw.save({})
@@ -690,7 +691,7 @@ def test_a_live_lock_owner_is_never_broken_however_old_the_lock(
     cw.LOCK.write_text(held, encoding="ascii")
     old = time.time() - 10 * cw.STALE_LOCK_SECONDS
     os.utime(cw.LOCK, (old, old))
-    monkeypatch.setattr(cw.time, "sleep", lambda _s: None)
+    patch_module_sleep(monkeypatch, cw, lambda _s: None)
     with pytest.raises(SystemExit, match=f"owner pid {os.getpid()}"), cw.RegistryLock():
         pass
     assert cw.LOCK.read_text(encoding="ascii") == held
@@ -706,7 +707,7 @@ def test_a_dead_owner_lock_is_broken_at_once_even_when_fresh(reg: Path) -> None:
 def test_an_ownerless_lock_is_broken_by_age_only(
     reg: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(cw.time, "sleep", lambda _s: None)
+    patch_module_sleep(monkeypatch, cw, lambda _s: None)
     cw.LOCK.write_text("garbage", encoding="ascii")
     with pytest.raises(SystemExit, match="lock busy"), cw.RegistryLock():
         pass

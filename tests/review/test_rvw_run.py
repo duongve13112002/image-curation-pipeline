@@ -95,6 +95,7 @@ def provider(who: str, mode: str, log: Path, **over: Any) -> dict[str, Any]:
         "stdin": "none",
         "answer_key": None,
         "envelope": None,
+        "stderr_fail_text": None,
         "model": f"model-{who}",
         "effort": "low",
         "timeout_s": 60,
@@ -259,6 +260,9 @@ def test_the_prompt_can_come_by_standard_input(root: Path) -> None:
     [
         ("no_json", "no_json"),
         ("exit1", "nonzero_exit"),
+        # T-P3B item 3: the `codex exec` shape (no answer key, no envelope, so no status or denial field to read): a refused
+        # tool shows only as a non-zero exit, an empty output or an unparsable one, and each is a failed attempt
+        ("empty", "no_json"),
         ("bad_numbers", "answer_mismatch"),
         ("bad_tag", "import_refused"),
         ("bad_verdict", "schema_invalid"),
@@ -1114,8 +1118,59 @@ def test_a_run_with_nothing_to_do_calls_nobody(root: Path) -> None:
     assert again.calls == {} and again.already_answered == [1, 2] and len(called(log)) == 2
 
 
+# ---- T-P3B: stderr_fail_text -------------------------------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    ("mode", "text", "capture", "code"),
+    [
+        ("stderr_partial", "partial output", 100000, "stderr_reported"),  # matched case-insensitively
+        (
+            "stderr_long",
+            "partial output",
+            4000,
+            "stderr_unchecked",
+        ),  # the text lies past the kept bytes: fail closed
+        ("stderr_long", "partial output", 100000, "stderr_reported"),
+    ],
+)
+def test_a_stderr_text_named_by_the_provider_fails_the_attempt_and_writes_no_verdict(
+    root: Path, mode: str, text: str, capture: int, code: str
+) -> None:
+    store, w = prepared(root, batch_size=2)
+    log = root / "c.log"
+    report = go(
+        store,
+        w,
+        root,
+        {"A": provider("A", mode, log, stderr_fail_text=text)},
+        max_capture_bytes=capture,
+    )
+    assert report.failed == {1: code} and report.answered == []
+    assert numbered(store, PREFIX, VERDICT_FILE) == {}  # the answer on stdout was valid, and is not used
+
+
+@pytest.mark.parametrize(
+    ("mode", "text"),
+    [
+        ("stderr_partial", None),  # null: stderr is not checked
+        ("stderr_partial", "never written"),  # another text does not match this stderr
+        ("ok", "partial output"),  # a clean stderr never matches
+    ],
+)
+def test_a_stderr_that_does_not_match_leaves_the_answer_in_force(
+    root: Path, mode: str, text: str | None
+) -> None:
+    store, w = prepared(root, batch_size=2)
+    report = go(store, w, root, {"A": provider("A", mode, root / "c.log", stderr_fail_text=text)})
+    assert report.answered == [1] and report.failed == {}
+
+
 # ---- T-REVRUN: the CLI's own envelope status and refused tool calls (decision 372) ------------------------------------------
-AGY_ENVELOPE = {"status_key": "status", "ok_values": ["SUCCESS"], "denied_key": "denied_actions"}
+AGY_ENVELOPE = {
+    "status_key": "status",
+    "ok_values": ["SUCCESS"],
+    "denied_key": "denied_actions",
+    "denied_absent": "ignore",
+}
 
 
 def enveloped(who: str, mode: str, log: Path, **over: Any) -> dict[str, Any]:

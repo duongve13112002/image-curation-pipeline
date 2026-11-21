@@ -14,6 +14,7 @@ from typing import Any, cast
 from unittest import mock
 
 import pytest
+from conftest import patch_module_sleep
 from hypothesis import given
 from hypothesis import strategies as st
 
@@ -470,7 +471,7 @@ def test_a_lock_of_its_real_owner_is_never_broken_however_old(
         write_lock(
             reg, f"{owner.pid} tok {owner.created!r}", age_seconds=10 * cw.STALE_LOCK_SECONDS
         )
-        monkeypatch.setattr(cw.time, "sleep", lambda _s: None)
+        patch_module_sleep(monkeypatch, cw, lambda _s: None)
         cw.RegistryLock.break_stale()
         assert cw.LOCK.exists()
         with pytest.raises(SystemExit, match=f"owner pid {owner.pid}"), cw.RegistryLock():

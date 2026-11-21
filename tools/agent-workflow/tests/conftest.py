@@ -12,7 +12,8 @@ import os
 import shutil
 import subprocess
 import sys
-from collections.abc import Iterator
+import time
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -61,6 +62,25 @@ def git(repo: Path, *args: str) -> str:
     )
     assert proc.returncode == 0, f"git {args}: {proc.stderr}"
     return proc.stdout
+
+
+class _ScopedTime:
+    """TEST DOUBLE (T-P3B item 7): the `time` name of ONE module with `sleep` replaced; every other attribute is the real
+    `time` module's. `monkeypatch.setattr(mod.time, "sleep", ...)` would patch the process-wide module instead, and on POSIX
+    `subprocess.Popen.wait` polls with `time.sleep`: a raising or no-op sleep then breaks or spins every later wait."""
+
+    def __init__(self, sleep: Callable[[float], None]) -> None:
+        self.sleep = sleep
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(time, name)
+
+
+def patch_module_sleep(
+    monkeypatch: pytest.MonkeyPatch, module: Any, sleep: Callable[[float], None]
+) -> None:
+    """Replace what `module` sleeps with, leaving the process-wide `time.sleep` alone."""
+    monkeypatch.setattr(module, "time", _ScopedTime(sleep))
 
 
 def make_link(link: Path, target: Path) -> bool:

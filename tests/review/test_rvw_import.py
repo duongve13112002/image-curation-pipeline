@@ -612,3 +612,55 @@ def test_a_verdict_file_must_belong_to_the_batch_of_the_same_number(root: Path) 
     put(store, "review/run-a/verdicts-2.parquet", [judged("dogs/2.jpg")])
     with pytest.raises(DecisionInputError, match="no batch-2.parquet"):
         import_verdicts(store, D, RS, w, "run-a")
+
+
+# ---- T-P3B item 4: the concept-tree review's own verdict files are not stray ------------------------------------------------
+@pytest.mark.parametrize("reserved", ["concept-tree/src-a", "concept-tree", "dispatch/x"])
+def test_verdict_files_under_a_reserved_folder_are_not_reported_as_ignored(root: Path, reserved: str) -> None:
+    store, w = ready(root)
+    put(store, f"review/run-a/{reserved}/verdicts-1.parquet", [judged("dogs/2.jpg")])
+    stray = "review/run-a/elsewhere/verdicts-1.parquet"  # a user-made folder: still reported
+    put(store, stray, [judged("dogs/2.jpg")])
+    report = import_verdicts(store, D, RS, w, "run-a")
+    assert report.files == [] and len(report.notes) == 1 and report.notes[0].endswith(stray)
+
+
+def test_a_folder_that_only_resembles_a_reserved_name_is_still_reported(root: Path) -> None:
+    store, w = ready(root)
+    near = [
+        "review/run-a/concept-tree-old/verdicts-1.parquet",
+        "review/run-a/Concept-Tree/verdicts-1.parquet",
+    ]
+    for key in near:
+        put(store, key, [judged("dogs/2.jpg")])
+    report = import_verdicts(store, D, RS, w, "run-a")
+    assert sorted(n.rpartition(": ")[2] for n in report.notes if "ignored verdict file" in n) == sorted(near)
+
+
+# ---- T-P3B item 5: a blank agent identity is refused at import and recorded --------------------------------------------------
+@pytest.mark.parametrize("agent", ["", "   ", "\t\n"])
+def test_a_blank_agent_is_refused_whole_and_recorded(root: Path, agent: str) -> None:
+    store, w = ready(root)
+    key = "review/run-a/verdicts-1.parquet"
+    put(store, key, [judged("dogs/2.jpg"), judged("free/2.jpg", "reject", agent=agent)])
+    with pytest.raises(DecisionInputError, match="blank `agent`") as refused:
+        import_verdicts(store, D, RS, w, "run-a")
+    (record,) = read_parquet(store, "review/run-a/import-refusals.parquet").to_pylist()
+    assert (record["file"], record["expected_source"], record["declared_source"]) == (key, "agent", "agent")
+    assert record["reason"] == str(refused.value)
+    assert record["file_sha256"] == hashlib.sha256(store.backend.read(key)).hexdigest()
+    assert (
+        store.read_state("agent_reviews", shard_id_for("agent_reviews", "all")) is None
+    )  # nothing was committed
+
+
+def test_a_named_agent_and_a_user_row_without_one_still_import(root: Path) -> None:
+    store, w = ready(root)
+    put(store, "review/run-a/verdicts-1.parquet", [judged("dogs/2.jpg", agent=" judge-1 ")])
+    put(
+        store,
+        "review/run-a/user/verdicts-1.parquet",
+        [judged("free/2.jpg", "reject", source="user", agent=None)],
+    )
+    report = import_verdicts(store, D, RS, w, "run-a")
+    assert report.n_rows == 2 and report.committed

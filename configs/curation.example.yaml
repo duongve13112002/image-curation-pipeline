@@ -639,7 +639,8 @@ review:                                  # R-034, decision 72: batches reviewed 
         command: [claude, -p, --model, "{model}", --effort, "{effort}", --tools, Read, --permission-mode, dontAsk, --add-dir, "{work_dir}", --output-format, json]
         stdin: prompt                    # prompt | none
         answer_key: result               # null: stdout is the answer; else the key of the JSON object on stdout that holds it
-        envelope: null                   # null: the CLI's own status is not checked; else {status_key, ok_values, denied_key}, see agy_example (no envelope status of this CLI has been verified here)
+        envelope: null                   # null: the CLI's own status is not checked; else {status_key, ok_values, denied_key, denied_absent}, see agy_example (no envelope status of this CLI has been verified here)
+        stderr_fail_text: null           # null: stderr is not checked; else a text (case-insensitive) whose presence in stderr fails the attempt (T-P3B; no stderr phrase of this CLI has been verified here)
         model: sonnet
         effort: medium
         timeout_s: 600
@@ -652,7 +653,8 @@ review:                                  # R-034, decision 72: batches reviewed 
         command: [codex, exec, --image, "{sheet}", --model, "{model}", -c, "model_reasoning_effort=\"{effort}\"", --sandbox, read-only, --skip-git-repo-check, --ephemeral]
         stdin: prompt
         answer_key: null
-        envelope: null                   # needs an answer_key: this CLI's stdout is the answer itself
+        envelope: null                   # needs an answer_key: this CLI's stdout is the answer itself. RESIDUAL (T-P3B): `codex exec` has no status or denial field, so a refused tool shows only as a non-zero exit (`nonzero_exit`), an empty or unparsable stdout (`no_json`, `malformed_json`) or an answer failing the schema; a refusal that still ends with a well-formed, schema-valid answer on exit 0 cannot be told from a normal one
+        stderr_fail_text: null           # no stderr phrase of this CLI has been verified here (T-P3B); a refusal on stderr is caught only when the user names its text
         model: gpt-6.2-sol              # the Codex review row of .agents/policy/PM_POLICY.md section 2 (an example; confirm it with `codex` /model before a run)
         effort: medium
         timeout_s: 600
@@ -665,7 +667,8 @@ review:                                  # R-034, decision 72: batches reviewed 
         command: [agy, -p, "Read the file {prompt_file} and follow its instructions exactly. Your whole reply must be the one JSON object it asks for.", --model, "{model}", --output-format, json, --print-timeout, 10m]  # the live form of T-E2EREV: agy reads files inside its cwd (the job folder) and the multi-line JSON prompt is not passed on the command line ({prompt} would be dataset text there; the runner refuses it when `agy` resolves to a .cmd/.bat shim). Keep --print-timeout below timeout_s
         stdin: none
         answer_key: response             # the agy JSON envelope holds the reply in `response`
-        envelope: {status_key: status, ok_values: [SUCCESS], denied_key: denied_actions}   # agy's own verdict on its run (tools/agent-workflow/gemini-review.ps1): a status other than SUCCESS or a refused tool call (a sheet read denied, then a guessed answer) is a failed attempt, retried per `retries`, never a verdict; an absent denied key means none was listed
+        envelope: {status_key: status, ok_values: [SUCCESS], denied_key: denied_actions, denied_absent: ignore}   # agy's own verdict on its run (tools/agent-workflow/gemini-review.ps1): a status other than SUCCESS or a refused tool call (a sheet read denied, then a guessed answer) is a failed attempt, retried per `retries`, never a verdict. `denied_absent`: what a MISSING denied key means, `ignore` (none was listed: gemini-review.ps1:60 reads a missing `denied_actions` as none) or `fail`; null exactly when denied_key is null
+        stderr_fail_text: partial output  # agy writes this on stderr for a reply that stopped early (gemini-review.ps1:62 fails such a reply); a case-insensitive text match fails the attempt, a stderr cut at max_capture_bytes fails it too (it cannot be ruled out)
         model: gemini-3.8-flash-high
         effort: null
         timeout_s: 660                   # above --print-timeout (10m)
