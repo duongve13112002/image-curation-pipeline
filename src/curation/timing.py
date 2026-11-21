@@ -21,6 +21,7 @@ from __future__ import annotations
 import io
 import json
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -33,7 +34,8 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from curation.sampler_limits import MS_PER_S, SAMPLE_MS_MAX, SAMPLE_S_MAX
-from curation.storage import Storage, StorageError
+from curation.storage import Storage
+from curation.teardown import describe, replaced_interrupt
 
 TIMING_LAYOUT = "stage_timing.v3"  # protocol-bound: Parquet schema metadata `layout` of a pass timing file
 TIMINGS_PREFIX = "timings"  # protocol-bound: data_root/timings/<run_id>/... (evidence, read by no stage)
@@ -123,8 +125,10 @@ def _popen(argv: list[str]) -> SamplerProcess:
 class UtilizationSampler:
     """`nvidia-smi` in loop mode for the GPUs of one pass. `start` and `stop` belong to the pass that owns it; `stop` is
     idempotent and ends the process by handle only: terminate, then kill after `SAMPLER_STOP_S`; an interrupt during
-    the graceful wait kills and reaps before it propagates. The handle is kept until the child has exited, so a
-    `stop` that could not reap it can be called again."""
+    the graceful wait kills and reaps before it propagates. Process, reader thread and pipe stay owned until the
+    child has exited **and** the reader has ended (a timed join can return with the reader still reading); only then
+    is the pipe closed and the handle released, so a `stop` that could not finish, or was interrupted, can be
+    called again."""
 
     exe: str
     interval_s: float
@@ -138,6 +142,8 @@ class UtilizationSampler:
     reader_error: str = ""  # why the reader stopped before the end of the stream
     _proc: SamplerProcess | None = None
     _reader: threading.Thread | None = None
+    # terminate was sent: an exit seen afterwards is this code's doing, not an early one
+    _signalled: bool = False
 
     def argv(self) -> list[str]:
         # refused at load; a hand-built setting fails here, before any process exists. The seconds are checked
@@ -170,8 +176,17 @@ class UtilizationSampler:
 
     @property
     def owned(self) -> bool:
-        """True while the handle is held: started and not yet seen to exit (a `stop` that could not reap it)."""
+        """True while cleanup is not complete: the child was not seen to exit, its reader still runs, or the pipe
+        was not closed (a `stop` that could not finish or was interrupted)."""
         return self._proc is not None
+
+    @property
+    def child_alive(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None
+
+    @property
+    def reader_alive(self) -> bool:
+        return self._reader is not None and self._reader.is_alive()
 
     def _read(self, stream: IO[str] | None) -> None:
         if stream is None:
@@ -196,8 +211,10 @@ class UtilizationSampler:
         try:
             code = proc.poll()
             if code is not None:
-                self.early_exit = code
+                if not self._signalled:
+                    self.early_exit = code
             else:
+                self._signalled = True
                 proc.terminate()
                 try:
                     proc.wait(SAMPLER_STOP_S)
@@ -212,16 +229,30 @@ class UtilizationSampler:
                 pass
             raise
         finally:
-            if proc.poll() is not None:  # exited: the handle is released and the stream drained
-                self._proc = None
-                if self._reader is not None:
-                    # `Thread.join` raises RuntimeError for a thread never started (a start interrupted before it)
-                    try:
-                        self._reader.join(SAMPLER_STOP_S)
-                    except RuntimeError:
-                        pass
-                if proc.stdout is not None:
-                    proc.stdout.close()
+            if proc.poll() is not None:  # exited: drain the stream, then release
+                self._release(proc, SAMPLER_STOP_S)
+
+    def release(self) -> None:
+        """Finish the cleanup of a child that has exited without waiting: after the bounded stops, so a reader join
+        that was interrupted does not leave a finished sampler owned. A live child or reader stays owned."""
+        proc = self._proc
+        if proc is not None and proc.poll() is not None:
+            self._release(proc, 0.0)
+
+    def _release(self, proc: SamplerProcess, wait_s: float) -> None:
+        """The child exited: wait `wait_s` for the reader, and only when it has ended close the pipe and release the
+        handle (last, so an interrupt anywhere before leaves the sampler owned and this can run again)."""
+        reader = self._reader
+        if reader is not None:
+            try:
+                reader.join(wait_s)
+            except RuntimeError:  # `Thread.join` of a thread never started (a start interrupted before it)
+                pass
+            if reader.is_alive():
+                return  # still reading: closing the pipe under it could block; the owner reports it
+        if proc.stdout is not None:
+            proc.stdout.close()
+        self._proc = None
 
     def table(self) -> pa.Table:
         """The samples; the schema metadata names the process (`pid`) and the interval."""
@@ -247,15 +278,29 @@ def _kill_and_reap(proc: SamplerProcess) -> None:
 
 
 def write_table(store: Storage, key: str, table: pa.Table) -> None:
+    """Write one evidence file atomically. A failure aborts the writer; a cleanup that fails too never replaces the
+    failure it cleans up after (D2): an interrupt stays the exception that propagates, also when the backend's own
+    commit cleanup raised over it, and the cleanup error is a note on it. Before the commit publishes, a failure
+    leaves no file (the timing is missing); `AtomicWriter.abort` does nothing once a commit began, so a file whose
+    commit had completed stays and is read as evidence."""
     sink = io.BytesIO()
     pq.write_table(table, sink)
+    # already being handled by the caller (a pass's primary error): never mistaken for ours
+    outer = sys.exception()
     writer = store.open_writer(key)
     try:
         writer.write(sink.getvalue())
         writer.commit()
-    except BaseException:
-        writer.abort()
-        raise
+        return
+    except BaseException as exc:
+        raised = replaced_interrupt(exc, outer) or exc
+        if raised is not exc:
+            raised.add_note(f"the cleanup after it failed: {describe(exc)}")
+        try:
+            writer.abort()
+        except Exception as cleanup:  # noqa: BLE001 - recorded on the failure it must not replace
+            raised.add_note(f"the abort of {key} failed: {describe(cleanup)}")
+    raise raised
 
 
 def utilization_key(run_id: str, stage: str) -> str:
@@ -311,8 +356,11 @@ def record_pass(
     `finally` and before the store closes: never per shard, so no timing I/O delays a dispatch, a deadline check or a
     commit. No `Exception` gets out (a local `OSError`, a `StorageError`, an object-store SDK or transport error, an
     Arrow error): the shards stay committed and the summary reports their timing as missing. `KeyboardInterrupt` and
-    `SystemExit` propagate. Synchronous on the caller's thread; starts no thread. `run_id` is the run the shards
-    were committed under (S2 and S3: the pass's; the parent's store may carry another); default the store's."""
+    `SystemExit` propagate, also when the writer's cleanup failed over them (`write_table`). Synchronous on the
+    caller's thread; starts no thread; its duration has no end-to-end bound (an object store's timeouts are per
+    request, an `fsync` can block), so the caller runs it last, after every required teardown step. `run_id` is the
+    run the shards were committed under (S2 and S3: the pass's; the parent's store may carry another); default the
+    store's."""
     rows = [(shard, attempt, doc) for shard, attempt, doc in entries if attempt and doc is not None]
     if not rows:
         return "", ""
@@ -336,49 +384,75 @@ def _states(store: Storage, stage: str) -> Iterator[str]:
                 yield name[: -len(".json")]
 
 
-def _timing_rows(store: Storage) -> dict[tuple[str, str, str], tuple[str, pa.Table]]:
-    """(stage, shard, attempt) -> (run id, its rows) over every pass timing file `timings/<run>/<stage>/*.parquet`
-    (one file per pass, so this reads as many small files as passes ran, never one per shard)."""
-    found: dict[tuple[str, str, str], tuple[str, pa.Table]] = {}
-    for page in store.list_pages(TIMINGS_PREFIX):
-        for entry in page.items:
-            parts = entry.key.split("/")
-            if len(parts) != 4 or not parts[3].endswith(".parquet"):
-                continue  # the run summary and the sampler files sit one level up
-            table = pq.read_table(io.BytesIO(store.backend.read(entry.key)))
-            table = table.select(SUMMARY_SCHEMA.names).cast(SUMMARY_SCHEMA)
-            groups: dict[tuple[str, str, str], list[int]] = {}
-            cols = (table.column(c).to_pylist() for c in ("stage", "shard_id", "attempt_id"))
-            for i, (stage, shard, attempt) in enumerate(zip(*cols, strict=True)):
-                groups.setdefault((stage, shard, attempt), []).append(i)
-            for ident, rows in groups.items():
-                found[ident] = (parts[1], table.take(rows))
-    return found
+Unreadable = list[tuple[str, str]]  # (key of a timing file that could not be used, why)
 
 
-def collect(store: Storage, run_id: str) -> pa.Table:
-    """The rows of every current committed shard whose timing is in a file under `timings/<run_id>/`, and one
-    `missing` row per current committed shard with timing in no run (a crash before the pass's end-of-pass write, a
-    write that failed, or a pre-T-030 shard)."""
-    files = _timing_rows(store)
-    parts: list[pa.Table] = []
+def _current(store: Storage) -> dict[tuple[str, str], str]:
+    """(stage, shard) -> the attempt id of its committed state, for every timed stage. The registry is the truth:
+    a state that cannot be read fails the summary."""
+    current: dict[tuple[str, str], str] = {}
     for stage in STAGES:
         for shard in sorted(_states(store, stage)):
             state = store.read_state(stage, shard)
-            if state is None:
+            if state is not None:
+                current[(stage, shard)] = state.attempt_id
+    return current
+
+
+def _timing_rows(
+    store: Storage, current: Mapping[tuple[str, str], str]
+) -> tuple[dict[tuple[str, str, str], tuple[str, pa.Table]], Unreadable]:
+    """(stage, shard, attempt) -> (run id, its rows) over the timing files `timings/<run>/<stage>/*.parquet` (one per
+    pass), and the files that could not be used. Each file is read, parsed and cast on its own: one bad file is
+    reported by key and never stops the others (F3). Never opened: a key of another shape or stage, and an old
+    per-shard file `<shard>-<attempt>.parquet` whose attempt is not the shard's current one (a pass file's name, a
+    `uuid4().hex`, holds no `-`): historical evidence the summary has no use for."""
+    found: dict[tuple[str, str, str], tuple[str, pa.Table]] = {}
+    unreadable: Unreadable = []
+    for page in store.list_pages(TIMINGS_PREFIX):
+        for entry in page.items:
+            parts = entry.key.split("/")
+            if len(parts) != 4 or not parts[3].endswith(".parquet") or parts[2] not in STAGES:
+                continue  # the run summary and the sampler files sit one level up
+            shard, dash, attempt = parts[3][: -len(".parquet")].rpartition("-")
+            if dash and current.get((parts[2], shard)) != attempt:
                 continue
-            hit = files.get((stage, shard, state.attempt_id))
-            if hit is None:
-                row = {
-                    "stage": stage,
-                    "shard_id": shard,
-                    "attempt_id": state.attempt_id,
-                    "timing": STATUS_MISSING,
-                }
-                parts.append(pa.Table.from_pylist([row], schema=SUMMARY_SCHEMA))
-            elif hit[0] == run_id:
-                parts.append(hit[1])
-    return pa.concat_tables(parts) if parts else SUMMARY_SCHEMA.empty_table()
+            try:
+                table = pq.read_table(io.BytesIO(store.backend.read(entry.key)))
+                table = table.select(SUMMARY_SCHEMA.names).cast(SUMMARY_SCHEMA)
+                cols = [table.column(c).to_pylist() for c in ("stage", "shard_id", "attempt_id")]
+            except Exception as exc:  # noqa: BLE001 - evidence only: storage, Parquet or schema error, reported by key
+                unreadable.append((entry.key, describe(exc)))
+                continue
+            groups: dict[tuple[str, str, str], list[int]] = {}
+            for i, (stage, shard_id, attempt_id) in enumerate(zip(*cols, strict=True)):
+                groups.setdefault((stage, shard_id, attempt_id), []).append(i)
+            for ident, rows in groups.items():
+                found[ident] = (parts[1], table.take(rows))
+    return found, unreadable
+
+
+def read_evidence(store: Storage, run_id: str) -> tuple[pa.Table, Unreadable]:
+    """The rows of every current committed shard whose timing is in a readable file under `timings/<run_id>/`, one
+    `missing` row per current committed shard with timing in no readable file of any run (a crash before the pass's
+    end-of-pass write, a write that failed or was interrupted before it published, an unreadable file, or a
+    pre-T-030 shard), and the unreadable files."""
+    current = _current(store)
+    files, unreadable = _timing_rows(store, current)
+    parts: list[pa.Table] = []
+    for (stage, shard), attempt in current.items():
+        hit = files.get((stage, shard, attempt))
+        if hit is None:
+            row = {"stage": stage, "shard_id": shard, "attempt_id": attempt, "timing": STATUS_MISSING}
+            parts.append(pa.Table.from_pylist([row], schema=SUMMARY_SCHEMA))
+        elif hit[0] == run_id:
+            parts.append(hit[1])
+    return (pa.concat_tables(parts) if parts else SUMMARY_SCHEMA.empty_table()), unreadable
+
+
+def collect(store: Storage, run_id: str) -> pa.Table:
+    """The table of `read_evidence`."""
+    return read_evidence(store, run_id)[0]
 
 
 def non_rep_share(store: Storage) -> float | None:
@@ -404,12 +478,14 @@ def _sum(values: Sequence[Any]) -> float:
     return float(sum(v for v in values if v is not None))
 
 
-def report_lines(table: pa.Table, share: float | None) -> list[str]:
+def report_lines(
+    table: pa.Table, share: float | None, unreadable: Sequence[tuple[str, str]] = ()
+) -> list[str]:
     """Images/s per stage (items over summed shard wall: per worker, not end to end), the S2 decode-bound share and,
-    per S2 model, the lazy bound = non-representative share x the model's share of S2 wall. Committed shards with no
-    timing are listed first."""
+    per S2 model, the lazy bound = non-representative share x the model's share of S2 wall. The timing files that
+    could not be used come first, each by key, then the committed shards with no timing."""
     data = table.to_pylist()
-    lines: list[str] = []
+    lines = [f"warning: timing file unreadable, skipped: {key}: {why}" for key, why in unreadable]
     missing = [f"{r['stage']}/{r['shard_id']}" for r in data if r["timing"] == STATUS_MISSING]
     if missing:
         lines.append(f"timing missing for {len(missing)} committed shard(s): {', '.join(missing)}")
@@ -445,12 +521,14 @@ def report_lines(table: pa.Table, share: float | None) -> list[str]:
 
 
 def summarize(store: Storage, run_id: str) -> tuple[str, list[str]]:
-    """Write `timings/<run_id>/timings.parquet` and return its key and the printed lines."""
-    table = collect(store, run_id)
+    """Write `timings/<run_id>/timings.parquet` and return its key and the printed lines. An unreadable timing file
+    or `dedup_rep` table is a line, never the end of the summary (F3); the registry and the summary's own write are
+    not evidence: their failure fails the command."""
+    table, unreadable = read_evidence(store, run_id)
     key = f"{TIMINGS_PREFIX}/{run_id}/{TIMINGS_FILE}"
     write_table(store, key, table)
     try:
         share = non_rep_share(store)
-    except (StorageError, KeyError, OSError) as exc:
-        return key, [*report_lines(table, None), f"non-representative share not read: {exc!r}"]
-    return key, report_lines(table, share)
+    except Exception as exc:  # noqa: BLE001 - evidence only: storage, Parquet or schema error, reported
+        return key, [*report_lines(table, None, unreadable), f"non-representative share not read: {exc!r}"]
+    return key, report_lines(table, share, unreadable)

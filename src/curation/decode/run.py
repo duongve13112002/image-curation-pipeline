@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from curation.storage import Storage, adopt_preflight
+from curation.teardown import Teardown, attach, join_threads
 from curation.timing import record_pass
 
 from . import thumbs
@@ -66,6 +67,9 @@ class PassReport:
     # T-030 timing of the shards this pass committed: one file written at the end of the pass, or why it was not
     timing_key: str = ""
     timing_note: str = ""
+    # errors of this pass that are not the one it raised (`curation.teardown`): a teardown step that failed under
+    # another error, the pass's own error when a later interrupt outranked it
+    secondary: list[str] = field(default_factory=list)
 
     @property
     def index_problems(self) -> dict[str, str]:
@@ -219,6 +223,7 @@ def run_decode_pass(
     plans: queue.Queue[ShardPlan | None] = queue.Queue(maxsize=max(1, consumers_n))
     stop = threading.Event()
     errors: list[BaseException] = []
+    primary: BaseException | None = None
     lock = threading.Lock()
 
     def fail(exc: BaseException) -> None:
@@ -293,19 +298,60 @@ def run_decode_pass(
             join_interruptible(t, stop)
         if not errors and not stop.is_set():  # every shard of every source has committed
             _write_indexes(store, places, stage_hash, report)
+    except BaseException as exc:
+        primary = exc
+        raise
     finally:
         stop.set()
-        if own_pool and active is not None:
-            active.close()  # first: pending decodes fail, so a thread waiting on one wakes up and exits
-        for t in (*producers, *consumers):
-            t.join()
-        # T-030: the pass's only timing write, after every consumer ended (no shard is in progress) and before the
-        # caller closes the store; `record_pass` turns every `Exception` into the note
-        report.timing_key, report.timing_note = record_pass(
-            store, STAGE, ((s.shard_id, s.attempt_id, s.timing) for s in report.shards)
-        )
-    if errors:
-        raise errors[0]
+        joined: list[bool] = []
+
+        def close_pool() -> None:
+            # first: pending decodes fail, so a thread waiting on one wakes up and exits. `DecodePool.close` runs
+            # every part and can be called again: a close that did not finish is finished here, before the joins
+            if not (own_pool and active is not None):
+                return
+            try:
+                active.close()
+            except BaseException:
+                active.close()
+                raise
+
+        def join_all() -> None:
+            # every thread, to its end, through repeated interrupts: they publish shards on the caller's store
+            try:
+                join_threads((*producers, *consumers))
+            finally:
+                if not any(t.is_alive() for t in (*producers, *consumers)):
+                    joined.append(True)
+
+        def write_timing() -> None:
+            # T-030: the pass's only timing write, optional and last, only once no thread can publish a shard;
+            # `record_pass` turns every `Exception` into the note
+            if not joined:
+                report.timing_note = "timing not recorded: a decode thread was not seen to end"
+                return
+            report.timing_key, report.timing_note = record_pass(
+                store, STAGE, ((s.shard_id, s.attempt_id, s.timing) for s in report.shards)
+            )
+
+        # One teardown sequence (`curation.teardown`): required steps in order, the optional write last
+        seq = Teardown(primary, report.secondary)
+        try:
+            seq.run(
+                [
+                    ("close the decode pool", close_pool),
+                    ("join the decode threads", join_all),
+                    ("pass timing", write_timing),
+                ]
+            )
+            failure = seq.resolve(errors)  # an error of a producer or consumer keeps its place (D3)
+        except BaseException as raw:
+            attach(raw, report)  # an interrupt between two steps: the later steps still ran
+            raise
+        if failure is not None:
+            attach(failure, report)
+            if failure is not primary:
+                raise failure
     report.shards.sort(key=lambda s: (s.source_id, s.place, s.position))
     if adoption is not None:
         report.adopted["ran_new"] = sum(1 for s in report.shards if not s.skipped)

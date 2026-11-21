@@ -11,9 +11,10 @@ launching module, and a model library imported at the top of the entry would be 
 from __future__ import annotations
 
 import sys
+import threading
 import time
 from collections.abc import Callable, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -155,7 +156,11 @@ def flatten(steps: Sequence[Step], by_name: dict[str, list[Outcome]]) -> list[Ou
 
 
 def run_steps(
-    steps: Sequence[Step], *, parallel: bool, timings: dict[str, float] | None = None
+    steps: Sequence[Step],
+    *,
+    parallel: bool,
+    timings: dict[str, float] | None = None,
+    unsettled: list[Future[Any]] | None = None,
 ) -> dict[str, list[Outcome]]:
     """Run the steps in waves: every step whose needs finished runs in the wave, concurrently when `parallel`. A step whose
     need failed or was skipped is `skipped`; an exception of a stage is a `failed` outcome, never propagated.
@@ -165,7 +170,8 @@ def run_steps(
     exit code is non-zero. Stage threads of a parallel wave cannot be aborted (a stage has no cancel hook): the first Ctrl-C
     waits for them (each shard commit is atomic, R-031), a second one stops waiting, prints the summary and reports them `failed: interrupted` (the process
     still ends only when those threads have stopped).
-    `timings` receives the seconds each step ran in this invocation (`time.monotonic()`)."""
+    `timings` receives the seconds each step ran in this invocation (`time.monotonic()`); `unsettled` the stage threads
+    still running when this returns (a second Ctrl-C): the caller keeps what they use open until they end."""
     by_name: dict[str, list[Outcome]] = {}
     clock = timings if timings is not None else {}
     pending = list(steps)
@@ -193,7 +199,7 @@ def run_steps(
                 break
             running = list(ready)
             if parallel and len(ready) > 1:
-                _wave(ready, by_name, clock)
+                _wave(ready, by_name, clock, unsettled)
             else:
                 for s in ready:
                     # only the step in progress is interrupted; the rest of the wave never started
@@ -201,10 +207,13 @@ def run_steps(
                     by_name[s.name] = _guarded(s, clock)
             running = []
             pending = [s for s in pending if s not in ready]
-    except KeyboardInterrupt:
+    except KeyboardInterrupt as exc:
+        stopped = getattr(exc, STOPPED_STEP, None)  # set by `_guarded`: the step this interrupt came out of
         for s in running:
             if s.name not in by_name:
-                by_name[s.name] = [Outcome(s.name, oc.FAILED, f"{INTERRUPTED}: KeyboardInterrupt")]
+                # that step keeps its pass report (T-030: a sampler or worker still running, the VRAM result, the
+                # error the interrupt outranked); the run stops all the same
+                by_name[s.name] = [oc.interrupted(s.name, exc if s.name == stopped else None, INTERRUPTED)]
         for s in steps:
             if s.name not in by_name:
                 by_name[s.name] = [Outcome(s.name, oc.SKIPPED, f"{INTERRUPTED}: the run was stopped")]
@@ -215,9 +224,20 @@ def run_steps(
     return by_name
 
 
-def _wave(ready: list[Step], by_name: dict[str, list[Outcome]], clock: dict[str, float]) -> None:
+# protocol-bound: attribute of a `KeyboardInterrupt` naming the step it stopped
+STOPPED_STEP = "curate_stopped_step"
+
+
+def _wave(
+    ready: list[Step],
+    by_name: dict[str, list[Outcome]],
+    clock: dict[str, float],
+    unsettled: list[Future[Any]] | None = None,
+) -> None:
     """One parallel wave. The first Ctrl-C waits for the running stage threads; the second stops waiting
-    and lets the summary print (the process still ends only when those threads have stopped)."""
+    and lets the summary print (the process still ends only when those threads have stopped). `unsettled` receives
+    the stage threads still running then: they use the shared store until their own teardown ends, so the caller
+    must not close it before (`_close_when_settled`)."""
     pool = ThreadPoolExecutor(max_workers=len(ready), thread_name_prefix="curate-stage")
     futures = {s.name: pool.submit(_guarded, s, clock) for s in ready}
     interrupted = False
@@ -242,6 +262,34 @@ def _wave(ready: list[Step], by_name: dict[str, list[Outcome]], clock: dict[str,
         # after a second Ctrl-C the summary is printed at once but the process ends only when the running stages have
         # stopped (their own teardown runs; a daemon thread could skip it).
         pool.shutdown(wait=False, cancel_futures=True)
+        if unsettled is not None:
+            unsettled.extend(f for f in futures.values() if not f.done())
+
+
+def _close_when_settled(store: Any, run_id: str, futures: Sequence[Future[Any]]) -> None:
+    """Close the store when the last of `futures` has ended (T-030 D1). After a second Ctrl-C the summary prints at
+    once, but the stage threads still run their own teardown on the shared store: closing it under them would break
+    their last commits and evidence writes. The close then runs on the last stage thread; its failure can no longer
+    be an outcome and goes to stderr."""
+    lock = threading.Lock()
+    left = [len(futures)]
+
+    def ended(_: Future[Any]) -> None:
+        with lock:
+            left[0] -= 1
+            last = left[0] == 0
+        if last:
+            try:
+                store.close(run_id)
+            except Exception as exc:  # noqa: BLE001  the outcomes were already returned
+                print(
+                    f"curate: storage close failed after the interrupted stages stopped: {type(exc).__name__}: {exc}",
+                    file=sys.stderr,
+                )
+
+    print("curate: the storage stays open until the running stages have stopped", file=sys.stderr)
+    for f in futures:
+        f.add_done_callback(ended)
 
 
 def _bad(outcomes: list[Outcome]) -> bool:
@@ -268,6 +316,11 @@ def _guarded(step: Step, clock: dict[str, float]) -> list[Outcome]:
         return step.run()
     except Exception as exc:  # noqa: BLE001  a stage's failure is an outcome; the rest of the chain decides what to skip
         return [oc.failed(step.name, exc)]
+    except KeyboardInterrupt as exc:
+        # still `run_steps`'s to handle; it learns which step it stopped. Only `KeyboardInterrupt`: a `SystemExit`
+        # or another terminal exception passes untouched
+        setattr(exc, STOPPED_STEP, step.name)
+        raise
     finally:
         clock[step.name] = time.monotonic() - started
 
@@ -296,19 +349,25 @@ def run_mode(mode: str, config: Any, root: Path, run_id: str, r: Runners) -> lis
     except (StorageError, OSError) as exc:
         raise Refused(f"storage: {type(exc).__name__}: {exc}") from exc
     close_error: Exception | None = None
+    unsettled: list[Future[Any]] = []
     try:
         try:
             steps = plan.steps(store)
         except Exception as exc:  # noqa: BLE001  building inputs reads nothing; a failure here is a refusal
             raise Refused(f"{type(exc).__name__}: {exc}") from exc
         timings: dict[str, float] = {}
-        by_name = run_steps(steps, parallel=plan.parallel, timings=timings)
+        by_name = run_steps(steps, parallel=plan.parallel, timings=timings, unsettled=unsettled)
         outcomes = flatten(steps, _with_facts(store, steps, by_name, timings))
     finally:
-        try:
-            store.close(run_id)
-        except Exception as exc:  # noqa: BLE001  reported below; it must not hide the outcomes of the run
-            close_error = exc
+        still_running = [f for f in unsettled if not f.done()]
+        if still_running:
+            # T-030 D1: stage threads outlive a second Ctrl-C; the store is closed when the last of them has ended
+            _close_when_settled(store, run_id, still_running)
+        else:
+            try:
+                store.close(run_id)
+            except Exception as exc:  # noqa: BLE001  reported below; it must not hide the outcomes of the run
+                close_error = exc
     if close_error is not None:
         outcomes.append(oc.failed("storage close", close_error))
     return outcomes

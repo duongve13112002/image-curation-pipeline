@@ -46,7 +46,23 @@ def _first_line(exc: BaseException) -> str:
 
 
 def failed(stage: str, exc: BaseException) -> Outcome:
-    return Outcome(stage, FAILED, _first_line(exc))
+    """A stage's failure. When the exception carries its pass report (`.report`, attached by the pass's teardown),
+    the report's evidence lines go with it: the secondary errors (a failed VRAM check, a teardown step) are shown
+    even when another error is the headline."""
+    return Outcome(stage, FAILED, _first_line(exc), _report_lines(exc))
+
+
+def interrupted(stage: str, exc: BaseException | None, prefix: str) -> Outcome:
+    """A step stopped by Ctrl-C; `exc` is the interrupt when it is known to have stopped this step. The pass report
+    it carries gives the evidence lines: a sampler or worker still running, an unverified VRAM return, the error the
+    interrupt outranked."""
+    lines = _report_lines(exc) if exc is not None else ()
+    return Outcome(stage, FAILED, f"{prefix}: KeyboardInterrupt", lines)
+
+
+def _report_lines(exc: BaseException) -> tuple[str, ...]:
+    report = getattr(exc, "report", None)
+    return _evidence_lines(report) if report is not None else ()
 
 
 def _done_or_resumed(total: int, skipped: int) -> str:
@@ -123,8 +139,9 @@ def from_gpu_pass_error(exc: Exception) -> Outcome:
 
 
 def _evidence_lines(report: Any) -> tuple[str, ...]:
-    """T-030 evidence of an S2 pass: the sampler's PID, its Parquet key and note, a sampler left running (a lifecycle
-    defect, which fails the pass), and the pass's timing note. The rest is evidence only and changes no outcome."""
+    """T-030 evidence of a pass (S2; the shared fields of S3 and S0/S1): the sampler's PID, its Parquet key and note,
+    what was left running (sampler, its reader, a worker: lifecycle defects, which fail the pass), the secondary
+    errors, and the pass's timing note. Duck-typed: a report without a field shows no line for it."""
     lines: list[str] = []
     pid, key, note = (getattr(report, k, None) for k in ("sampler_pid", "sampler_key", "sampler_note"))
     if pid is not None:
@@ -134,6 +151,15 @@ def _evidence_lines(report: Any) -> tuple[str, ...]:
     alive = getattr(report, "sampler_alive_pid", None)
     if alive is not None:
         lines.append(f"error: GPU utilization sampler pid {alive} is still running: stop it by that PID")
+    if getattr(report, "sampler_reader_alive", False):
+        lines.append(
+            "error: the reader thread of the GPU utilization sampler is still running (its child exited)"
+        )
+    for wid, worker_pid in sorted(getattr(report, "workers_alive", {}).items()):
+        lines.append(f"error: worker {wid} (pid {worker_pid}) is still running: stop it by that PID")
+    # what did not become the headline: a VRAM check or teardown step that failed under another error, the pass's
+    # own error when an interrupt outranked it
+    lines.extend(f"error: {text}" for text in getattr(report, "secondary", ()))
     lines.extend(_timing_lines(report))
     return tuple(lines)
 

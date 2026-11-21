@@ -42,12 +42,19 @@ from curation.gpu_pass import devices
 from curation.gpu_pass.adapters import AdapterFactory
 from curation.gpu_pass.devices import VramReading
 from curation.gpu_pass.environment import check_cache_dir
-from curation.gpu_pass.errors import GpuPassError
 from curation.gpu_pass.launch import ProcessLauncher, WorkerLauncher
 from curation.gpu_pass.modelstore import ensure_models
-from curation.gpu_pass.run import QUEUE_POLL_S, PassReport, Worker, teardown
+from curation.gpu_pass.run import (
+    QUEUE_POLL_S,
+    PassReport,
+    Worker,
+    check_vram_returned,
+    teardown,
+    workers_alive_text,
+    write_pass_timing,
+)
 from curation.storage import Storage
-from curation.timing import record_pass
+from curation.teardown import Teardown, attach, finish
 
 from .errors import ConceptsError
 from .settings import ConceptsSettings
@@ -428,56 +435,95 @@ class _Scheduler:
             raise
         finally:
             self.stop = True
-            if primary is None:
-                # the loop ended on an idle graph: no parent step runs, so this returns at once
-                pool.shutdown(wait=True)
-            else:
-                # Fix round 1 (RC1): a parent step can block (storage I/O), so on an exception, KeyboardInterrupt or
-                # cancellation the workers stop first, within `worker_stop_s`, never behind that wait. Parent steps
-                # not started are cancelled; a running one cannot be killed and is waited for last (below).
-                pool.shutdown(wait=False, cancel_futures=True)
-            with self.lock:
-                self.closed = True
-            try:
-                teardown(self.workers, self.results, self.launcher, run.worker_stop_s, self.report)
-                self.report.idle_devices = [d for d in self.configured if d not in self.report.devices]
-                check = gpu.vram_check
-                if (
-                    run.compute == "gpu"
-                    and check.after_must_match_baseline
-                    and self.baseline
-                    and self.the_probe is not None
-                ):
-                    try:
-                        self.report.after = devices.check_returned(
-                            self.the_probe, self.baseline, check.tolerance_mb
-                        )
-                    except GpuPassError as problem:
-                        self.report.vram_error = str(problem)
-                        if primary is None and not self.parent_errors:
-                            raise
-            finally:
-                # A running parent step's shard commit lands or never does (one writer per shard, decision 92); the
-                # caller closes the store only after this returns. Unbounded by design: per request only by
-                # `storage.object.timeouts` and `request_retries` on an object store; by nothing on a local filesystem.
-                try:
+            check = gpu.vram_check
+            vram = (
+                run.compute == "gpu"
+                and check.after_must_match_baseline
+                and bool(self.baseline)
+                and self.the_probe is not None
+            )
+            parents_ended: list[bool] = []
+
+            def stop_parents() -> None:
+                if primary is None:
+                    # the loop ended on an idle graph: no parent step runs, so this returns at once
                     pool.shutdown(wait=True)
+                else:
+                    # Fix round 1 (RC1): a parent step can block (storage I/O), so on an exception, KeyboardInterrupt
+                    # or cancellation the workers stop first, within `worker_stop_s`, never behind that wait. Parent
+                    # steps not started are cancelled; a running one cannot be killed and is waited for below.
+                    pool.shutdown(wait=False, cancel_futures=True)
+                with self.lock:
+                    self.closed = True
+
+            def stop_workers() -> None:
+                try:
+                    teardown(self.workers, self.results, self.launcher, run.worker_stop_s, self.report)
                 finally:
-                    # T-030: the pass's only timing write, after every task settled and before the caller closes the
-                    # store; `record_pass` turns every `Exception` into the note
-                    shards = ((s.shard_id, s.attempt_id, s.timing) for s in self.report.shards)
-                    self.report.timing_key, self.report.timing_note = record_pass(
-                        self.ex.store, STAGE_SCORES, shards, self.ex.run_id
-                    )
-        if self.parent_errors:
-            raise self.parent_errors[0]
+                    self.report.idle_devices = [d for d in self.configured if d not in self.report.devices]
+
+            def wait_parents() -> None:
+                # A running parent step's shard commit lands or never does (one writer per shard, decision 92); the
+                # caller closes the store only after this returns, so the wait is finished through repeated
+                # interrupts (a thread cannot be killed). Unbounded by design: per request only by
+                # `storage.object.timeouts` and `request_retries` on an object store; by nothing on a local filesystem.
+                held: list[BaseException] = []
+                finish(lambda: pool.shutdown(wait=True), held.append)
+                parents_ended.append(True)
+                if held:
+                    raise held[0]
+
+            def write_timing() -> None:
+                # T-030: the pass's only timing write, optional and last, only once every publisher has ended: the
+                # workers (`write_pass_timing`) and the parent steps
+                if not parents_ended:
+                    self.report.timing_note = "timing not recorded: a parent step was not seen to end"
+                    return
+                write_pass_timing(self.ex.store, STAGE_SCORES, self.ex.run_id, self.report)
+
+            # One teardown sequence (`curation.teardown`), as in S2: required steps in order, the optional write last
+            seq = Teardown(primary, self.report.secondary)
+            try:
+                seq.run(
+                    [
+                        ("stop parent steps", stop_parents),
+                        ("stop workers", stop_workers),
+                        (
+                            "VRAM check",
+                            lambda: (
+                                check_vram_returned(
+                                    self.report, self.the_probe, self.baseline, check.tolerance_mb
+                                )
+                                if vram
+                                else None
+                            ),
+                        ),
+                        ("wait for parent steps", wait_parents),
+                        ("pass timing", write_timing),
+                    ]
+                )
+                # a parent step's error keeps its place ahead of a teardown failure (D3)
+                failure = seq.resolve(self.parent_errors) or self._pass_failure()
+            except BaseException as raw:
+                attach(raw, self.report)  # an interrupt between two steps: the later steps still ran
+                raise
+            if failure is not None:
+                # `score` shows the VRAM and teardown diagnostics of a failed S3 too
+                attach(failure, self.report)
+                if failure is not primary:
+                    raise failure
+
+    def _pass_failure(self) -> ConceptsError | None:
+        """What fails a pass whose body, parent steps and teardown raised nothing: unfinished tasks, then a worker
+        still running (a lifecycle defect)."""
         if self.report.failed or self.report.unfinished:
-            err = ConceptsError(
+            return ConceptsError(
                 f"{len(self.report.failed)} task(s) failed and {len(self.report.unfinished)} were not taken; "
                 f"committed shards stay and a rerun resumes: {next(iter(self.report.failed.items()), ('', ''))}"
             )
-            err.report = self.report  # type: ignore[attr-defined]
-            raise err
+        if self.report.workers_alive:
+            return ConceptsError(workers_alive_text(self.report.workers_alive))
+        return None
 
 
 def run_nodes(ex: Execution, nodes: list[Node], *, needs_models: bool) -> None:

@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 from typing import IO, Any, cast
 
+import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
@@ -661,7 +662,9 @@ class GrowingProbe:
         return {0: VramReading(0, 256.0 if self.grown else 0.0, 8192.0)}
 
 
-def _score_step(store: Storage, root: Path, log: Path, probe: Any, popen: Any) -> list[Any]:
+def _score_step(
+    store: Storage, root: Path, log: Path, probe: Any, popen: Any, launcher: Any = None
+) -> list[Any]:
     """S2 through the real `score` step (`compose._gpu_pass_step`) with test-only doubles."""
     from types import SimpleNamespace
 
@@ -673,7 +676,7 @@ def _score_step(store: Storage, root: Path, log: Path, probe: Any, popen: Any) -
             gpu,
             run_id=run_id,
             adapter_factory=factory_for(FaultPlan(str(log))),
-            launcher=ThreadLauncher(),
+            launcher=launcher or ThreadLauncher(),
             probe=probe,
             sleep=lambda s: None,
             sampler_factory=lambda i, g: UtilizationSampler("smi", i, g, popen=popen),
@@ -757,3 +760,568 @@ def test_e3_a_sampler_alive_after_the_final_reap_fails_score_with_its_pid(root: 
     )
     assert late.poll() == 0 and report.sampler_alive_pid is None and report.sampler_key
     assert _timing_threads() == []
+
+
+# ---- extra round 1: review 4 (F1-F3) and the design verdict (D1-D3) --------------------------------------------------
+ALIVE_LINE = "error: GPU utilization sampler pid 4242 is still running: stop it by that PID"
+
+
+class LateSmi(FakeSmi):
+    """test-only (review 4 F1): kill never works, terminate works from call `reaped_at` on (None: never), and the
+    first graceful wait is interrupted."""
+
+    def __init__(self, reaped_at: int | None) -> None:
+        super().__init__([])
+        self.reaped_at = reaped_at
+
+    def terminate(self) -> None:
+        self.calls.append("terminate")
+        if self.reaped_at is not None and self.calls.count("terminate") >= self.reaped_at:
+            self._alive = False
+
+    def kill(self) -> None:
+        self.calls.append("kill")
+
+    def wait(self, timeout: float | None = None) -> int:
+        self.calls.append("wait")
+        if self._alive and self.calls.count("wait") == 1:
+            raise KeyboardInterrupt
+        if self._alive:
+            raise subprocess.TimeoutExpired("nvidia-smi", timeout or 0)
+        return 0
+
+
+class FailingLauncher(ThreadLauncher):
+    """test-only: no worker can start: an ordinary primary error of the pass that is not a `GpuPassError`."""
+
+    def start(self, args: Any, jobs: Any, results: Any) -> Any:
+        raise OSError("spawn failed")
+
+
+def _score_run(
+    store: Storage, root: Path, log: Path, probe: Any, popen: Any, launcher: Any = None
+) -> dict[str, list[Any]]:
+    """S2 as a step of the real `compose.run_steps` (serial: S2 is a one-step wave of the `score` graph), followed by
+    a step that needs it."""
+    from curation.cli import compose
+    from curation.cli import outcome as oc
+
+    steps = [
+        compose.Step("S2 gpu_pass", lambda: _score_step(store, root, log, probe, popen, launcher)),
+        compose.Step("after", lambda: [oc.Outcome("after", oc.DONE)], ("S2 gpu_pass",)),
+    ]
+    return compose.run_steps(steps, parallel=False)
+
+
+@pytest.mark.parametrize("reaped_at", [2, None])
+def test_f1_an_interrupt_in_the_first_reap_spends_the_remaining_stop_and_score_keeps_the_pid(
+    root: Path, reaped_at: int | None
+) -> None:
+    from curation.cli import outcome as oc
+    from curation.timing import SAMPLER_STOP_TRIES
+
+    store, _, _ = build_decoded(root, 2)
+    log = root / "events"
+    log.mkdir()
+    smi = LateSmi(reaped_at)
+    by_name = _score_run(store, root, log, FixedProbe(IDLE_GPU), lambda argv: smi)
+    out = by_name["S2 gpu_pass"]
+    assert [o.status for o in out] == [oc.FAILED] and out[0].detail == "interrupted: KeyboardInterrupt"
+    assert by_name["after"][0].status == oc.SKIPPED  # the run stops: the held interrupt is never swallowed
+    assert smi.calls.count("terminate") == SAMPLER_STOP_TRIES  # the remaining bounded stop was spent first
+    if reaped_at is None:  # still alive after the bound: the PID reaches the interrupted outcome
+        assert ALIVE_LINE in out[0].lines and smi.poll() is None
+    else:
+        assert ALIVE_LINE not in out[0].lines and smi.poll() == 0
+        assert out[0].lines[0].startswith("GPU utilization sampler pid 4242: samples in timings/run-t/")
+    assert _committed(store, "gpu_pass") > 0 and _timing_threads() == []
+
+
+def _patch_writers(monkeypatch: Any, marker: str, patch: Any) -> list[str]:
+    """test-only: `patch(writer)` changes the real writer of every evidence key that holds `marker`; the keys."""
+    real_open = Storage.open_writer
+    keys: list[str] = []
+
+    def open_writer(self: Storage, key: str) -> Any:
+        writer = real_open(self, key)
+        if key.startswith("timings/") and marker in key:
+            keys.append(key)
+            patch(writer)
+        return writer
+
+    monkeypatch.setattr(Storage, "open_writer", open_writer)
+    return keys
+
+
+def _interrupted_after_write(writer: Any) -> None:
+    """The real write lands its bytes, then Ctrl-C arrives before the commit (review 4 F2)."""
+    real_write = writer.write
+
+    def write(data: bytes) -> int:
+        real_write(data)
+        raise KeyboardInterrupt
+
+    writer.write = write
+
+
+@pytest.mark.parametrize("marker", ["/gpu_pass/", "/gpu_util-"])
+def test_f2_an_interrupted_evidence_write_never_skips_the_vram_check(
+    root: Path, monkeypatch: Any, marker: str
+) -> None:
+    from curation.gpu_pass import devices
+
+    store, _, _ = build_decoded(root, 4)
+    log = root / "events"
+    log.mkdir()
+    checks: list[int] = []
+    real_check = devices.check_returned
+
+    def counted(*args: Any) -> Any:
+        checks.append(1)
+        return real_check(*args)
+
+    monkeypatch.setattr(devices, "check_returned", counted)
+    keys = _patch_writers(monkeypatch, marker, _interrupted_after_write)
+    smi = FakeSmi([])
+    on = settings_of(root, **{"gpu_pass.profiling.sample_s": 0.5})
+    popen = lambda argv: smi  # noqa: E731
+    with pytest.raises(KeyboardInterrupt) as info:
+        _run(store, on, log, sampler_factory=lambda i, g: UtilizationSampler("smi", i, g, popen=popen))
+    report = info.value.report  # type: ignore[attr-defined]
+    assert checks == [1] and len(keys) == 1  # the configured check ran, before the optional write
+    assert report.after and report.vram_error == "" and smi.poll() == 0 and _timing_threads() == []
+    assert _committed(store, "gpu_pass") > 0  # the shards stay committed
+    if marker == "/gpu_pass/":  # the timing write: nothing published, the shards read as missing
+        assert report.timing_key == "" and "interrupted" in report.timing_note and report.sampler_key
+        missing = [r for r in collect(store, RUN).to_pylist() if r["timing"] == "missing"]
+        assert len(missing) == len(report.shards) > 0
+    else:  # the samples write: the later optional write still ran
+        assert report.sampler_key == "" and "interrupted" in report.sampler_note and report.timing_key
+    monkeypatch.undo()
+    assert _run(store, settings_of(root), log).shards == []  # nothing reruns
+
+
+def test_f3_an_unreadable_timing_file_is_reported_by_key_and_the_summary_still_prints(
+    root: Path, monkeypatch: Any
+) -> None:
+    store, _, _ = build_decoded(root, 2)
+    log = root / "events"
+    log.mkdir()
+    real = timing.write_table
+
+    def refuse(store_: Storage, key: str, table: Any) -> None:
+        if "/gpu_pass/" in key:
+            raise OSError("disk full")
+        real(store_, key, table)
+
+    monkeypatch.setattr(timing, "write_table", refuse)
+    first = _run(store, settings_of(root), log)
+    monkeypatch.undo()
+    assert first.timing_key == "" and first.shards
+    before = summarize(store, RUN)[1]
+    assert before[0].startswith("timing missing for ")
+
+    def put(key: str, data: bytes) -> None:
+        writer = store.open_writer(key)
+        writer.write(data)
+        writer.commit()
+
+    # the reviewer's file: an old per-shard sidecar of an obsolete attempt, malformed: never opened
+    stale = f"timings/historical/gpu_pass/{first.shards[0].shard_id}-{'b' * 32}.parquet"
+    put(stale, b"not parquet")
+    assert summarize(store, RUN)[1] == before
+    # a malformed pass file of another run and a pass file of this run with another schema: reported, by key
+    torn = f"timings/historical/gpu_pass/{'c' * 32}.parquet"
+    put(torn, b"not parquet")
+    sink = io.BytesIO()
+    pq.write_table(pa.table({"stage": ["gpu_pass"]}), sink)
+    other = f"timings/{RUN}/gpu_pass/{'d' * 32}.parquet"
+    put(other, sink.getvalue())
+    key, lines = summarize(store, RUN)
+    head = "warning: timing file unreadable, skipped: "
+    warned = [line for line in lines if line.startswith(head)]
+    assert sorted(line[len(head) :].split(": ")[0] for line in warned) == sorted([torn, other])
+    assert lines[: len(warned)] == warned and lines[len(warned) :] == before  # the summary is unchanged
+    assert stale not in "\n".join(lines)
+    rows = pq.read_table(io.BytesIO(store.backend.read(key))).to_pylist()
+    assert rows and all(r["timing"] == "missing" for r in rows if r["stage"] == "gpu_pass")
+
+
+class StubHandle:
+    """test-only worker handle: dies on `dies_on` (None: never); its first `interrupted_joins` joins are interrupted."""
+
+    def __init__(self, pid: int, dies_on: str | None, interrupted_joins: int = 0) -> None:
+        self.pid = pid
+        self.alive = True
+        self.dies_on = dies_on
+        self.interrupted_joins = interrupted_joins
+        self.calls: list[str] = []
+
+    def is_alive(self) -> bool:
+        return self.alive
+
+    def join(self, timeout: float | None = None) -> None:
+        self.calls.append("join")
+        if self.interrupted_joins:
+            self.interrupted_joins -= 1
+            raise KeyboardInterrupt
+
+    def terminate(self) -> None:
+        self.calls.append("terminate")
+        self.alive = self.alive and self.dies_on != "terminate"
+
+    def kill(self) -> None:
+        self.calls.append("kill")
+        self.alive = self.alive and self.dies_on != "kill"
+
+
+def test_d1_an_interrupted_worker_join_never_skips_another_worker_and_a_live_worker_gates_timing(
+    root: Path,
+) -> None:
+    from curation.cli import outcome as oc
+
+    store, _, _ = build_decoded(root, 2)
+    # Ctrl-C in the graceful wait of the first worker and again after its terminate
+    first = StubHandle(11, "kill", interrupted_joins=2)
+    second = StubHandle(12, None)  # ignores terminate and kill
+    third = StubHandle(13, "terminate")
+    launcher = ThreadLauncher()
+    workers = {
+        wid: gp_run.Worker(cast(Any, handle), launcher.new_queue())
+        for wid, handle in enumerate((first, second, third))
+    }
+    report = gp_run.PassReport("h")
+    with pytest.raises(KeyboardInterrupt):
+        gp_run.teardown(workers, launcher.new_queue(), launcher, 0.01, report)
+    assert first.calls.count("kill") == 1 and not first.alive  # its own stop went on after two interrupts
+    assert (second.calls.count("terminate"), second.calls.count("kill")) == (1, 1)
+    assert third.calls.count("terminate") == 1 and not third.alive
+    assert report.workers_alive == {1: 12}  # accounted for: the one worker not seen dead
+    gp_run.write_pass_timing(store, "gpu_pass", RUN, report)  # no timing while it could still publish a shard
+    assert report.timing_key == "" and "1 worker(s)" in report.timing_note
+    assert "worker 1 (pid 12)" in str(gp_run._pass_failure(report))
+    assert "error: worker 1 (pid 12) is still running: stop it by that PID" in oc._evidence_lines(report)
+
+
+class JoinInterrupted:
+    """test-only: a reader thread whose first join is interrupted."""
+
+    def __init__(self, thread: threading.Thread) -> None:
+        self.thread = thread
+        self.joins = 0
+
+    def join(self, timeout: float | None = None) -> None:
+        self.joins += 1
+        if self.joins == 1:
+            raise KeyboardInterrupt
+        self.thread.join(timeout)
+
+    def is_alive(self) -> bool:
+        return self.thread.is_alive()
+
+
+def test_d1_two_interrupts_across_the_sampler_stops_still_finish_the_cleanup() -> None:
+    proc = InterruptedSmi([])  # Ctrl-C in the graceful wait of the first stop
+    sampler = UtilizationSampler("smi", 0.5, [0], popen=lambda argv: proc)
+    sampler.start()
+    assert sampler._reader is not None
+    sampler._reader = cast(Any, JoinInterrupted(sampler._reader))  # and Ctrl-C again in the reader join
+    report = gp_run.PassReport("h")
+    with pytest.raises(KeyboardInterrupt):
+        gp_run._stop_sampler(sampler, report)
+    assert proc.poll() == 0 and not sampler.owned and not sampler.reader_alive and sampler.early_exit is None
+    assert report.sampler_alive_pid is None and not report.sampler_reader_alive
+    assert proc.stdout is not None and proc.stdout.closed and _timing_threads() == []
+
+
+class BlockedStream:
+    """test-only pipe whose reader blocks until `gate` is set (the pipe still held open after the child exited)."""
+
+    def __init__(self) -> None:
+        self.gate = threading.Event()
+        self.closed = False
+
+    def __iter__(self) -> BlockedStream:
+        return self
+
+    def __next__(self) -> str:
+        self.gate.wait(30)
+        raise StopIteration
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_d1_a_reader_still_running_after_its_join_stays_owned_and_fails_the_pass(
+    root: Path, monkeypatch: Any
+) -> None:
+    monkeypatch.setattr(timing, "SAMPLER_STOP_S", 0.05)
+    store, _, _ = build_decoded(root, 2)
+    log = root / "events"
+    log.mkdir()
+    smi, stream = FakeSmi([]), BlockedStream()
+    smi.stdout = cast(Any, stream)
+    samplers: list[UtilizationSampler] = []
+
+    def factory(interval: float, gpus: list[int]) -> UtilizationSampler:
+        samplers.append(UtilizationSampler("smi", interval, gpus, popen=lambda argv: smi))
+        return samplers[0]
+
+    on = settings_of(root, **{"gpu_pass.profiling.sample_s": 0.5})
+    try:
+        with pytest.raises(GpuPassError, match="reader thread") as info:
+            _run(store, on, log, sampler_factory=factory)
+        report = info.value.report  # type: ignore[attr-defined]
+        assert report.sampler_reader_alive and report.sampler_alive_pid is None
+        # no samples file and no pipe closed under a running reader
+        assert report.sampler_key == "" and not stream.closed
+        assert report.timing_key and samplers[0].owned  # the timing was written; the sampler is still owned
+    finally:
+        stream.gate.set()
+    samplers[0].stop()  # ownership was kept: a later stop finishes the cleanup
+    assert not samplers[0].owned and stream.closed and _timing_threads() == []
+
+
+def test_d1_a_decode_pool_close_that_fails_midway_still_fails_the_pending_work_and_can_be_finished(
+    monkeypatch: Any,
+) -> None:
+    import multiprocessing
+    import queue as queue_mod
+    from collections import deque
+    from concurrent.futures import Future
+
+    from curation.decode import pool as pool_mod
+
+    # test-only: only the state `close` uses, no worker process
+    pool = pool_mod.DecodePool.__new__(pool_mod.DecodePool)
+    pool._lock, pool._closed, pool._close_done = threading.Lock(), False, False
+    pool._stop, pool._workers, pool._retry = threading.Event(), [], deque()
+    pool._queue = queue_mod.Queue()
+    pool._wake_r, pool._wake_w = multiprocessing.Pipe(duplex=False)
+    waiting: Future[Any] = Future()
+    pool._queue.put(pool_mod._Task(b"x", waiting))
+    reaps: list[int] = []
+
+    def kill_all() -> None:
+        reaps.append(1)
+        if len(reaps) == 1:
+            raise OSError("reap failed")
+
+    monkeypatch.setattr(pool, "_kill_all", kill_all)
+    with pytest.raises(OSError, match="reap failed"):
+        pool.close()
+    assert isinstance(waiting.exception(timeout=0), pool_mod.PoolError)  # a thread waiting on it wakes up
+    pool.close()  # the first close did not finish: this one runs every part again, to the end
+    assert len(reaps) == 2
+    pool.close()  # finished: a no-op
+    assert len(reaps) == 2
+
+
+def test_d1_the_store_stays_open_until_the_stage_threads_left_by_a_second_ctrl_c_have_ended() -> None:
+    from concurrent.futures import Future
+
+    from curation.cli import compose
+    from curation.cli import outcome as oc
+
+    started, release = threading.Event(), threading.Event()
+
+    def slow() -> list[Any]:
+        started.set()
+        release.wait(30)
+        return [oc.Outcome("slow", oc.DONE)]
+
+    def ctrl_c() -> list[Any]:
+        started.wait(30)
+        raise KeyboardInterrupt  # `_wave` asks this future twice: the first and the second Ctrl-C
+
+    closed: list[str] = []
+    store = cast(Any, type("Store", (), {"close": lambda self, run_id: closed.append(run_id)})())
+    unsettled: list[Future[Any]] = []
+    try:
+        steps = [compose.Step("ctrl-c", ctrl_c), compose.Step("slow", slow)]
+        by_name = compose.run_steps(steps, parallel=True, unsettled=unsettled)
+        assert by_name["slow"][0].status == oc.FAILED and [f.done() for f in unsettled] == [False]
+        compose._close_when_settled(store, "r", unsettled)
+        assert closed == []  # a stage thread still runs its teardown on the store
+    finally:
+        release.set()
+    unsettled[0].result(timeout=30)
+    deadline = time.monotonic() + 10
+    while not closed and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert closed == ["r"]  # closed once, after the last stage thread ended
+
+
+def _publish_then_interrupt(writer: Any) -> None:
+    real_commit = writer.commit
+
+    def commit() -> Any:
+        real_commit()
+        raise KeyboardInterrupt
+
+    writer.commit = commit
+
+
+def _abort_fails_too(writer: Any) -> None:
+    _interrupted_after_write(writer)
+
+    def abort() -> None:
+        raise OSError("abort failed")
+
+    writer.abort = abort
+
+
+def _commit_cleanup_raises_over_the_interrupt(writer: Any) -> None:
+    def commit() -> Any:
+        try:
+            raise KeyboardInterrupt
+        except KeyboardInterrupt:
+            raise OSError("discard failed")  # noqa: B904 - as a backend cleanup that fails while it handles Ctrl-C
+
+    writer.commit = commit
+
+
+def _disk_full(writer: Any) -> None:
+    def commit() -> Any:
+        raise OSError("disk full")
+
+    writer.commit = commit
+
+
+def test_d2_a_failing_writer_cleanup_never_replaces_the_interrupt_of_an_evidence_write(
+    root: Path, monkeypatch: Any
+) -> None:
+    store, _, _ = build_decoded(root, 2)
+    entry = [("shard-a", "a" * 32, timing_doc(1.0, 1, {}))]
+
+    def published() -> list[str]:
+        return [k for k in _timing_keys(store, store.run_id, "flags") if k.endswith(".parquet")]
+
+    for patch, text in (
+        (_abort_fails_too, "abort failed"),
+        (_commit_cleanup_raises_over_the_interrupt, "discard"),
+    ):
+        _patch_writers(monkeypatch, "/flags/", patch)
+        with pytest.raises(KeyboardInterrupt) as info:  # never turned into a `timing not recorded` note
+            record_pass(store, "flags", entry)
+        assert any(text in note for note in info.value.__notes__)  # the cleanup failure is kept, apart
+        monkeypatch.undo()
+        assert published() == []  # before publication: no timing file (a failed abort leaves only its temp)
+    # an ordinary write failure under a caller's interrupt in flight (a pass's teardown) is still only the note
+    _patch_writers(monkeypatch, "/flags/", _disk_full)
+    try:
+        raise KeyboardInterrupt
+    except KeyboardInterrupt:
+        key, note = record_pass(store, "flags", entry)
+    assert key == "" and "disk full" in note
+    monkeypatch.undo()
+    # interrupted after the commit published: the abort removes nothing and the file is readable evidence
+    _patch_writers(monkeypatch, "/flags/", _publish_then_interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        record_pass(store, "flags", entry)
+    monkeypatch.undo()
+    (key,) = published()
+    assert pq.read_table(io.BytesIO(store.backend.read(key))).num_rows == 1
+
+
+class ExitSmi(FakeSmi):
+    """test-only: a `SystemExit` arrives in the graceful wait (terminate has no effect, kill works)."""
+
+    def terminate(self) -> None:
+        self.calls.append("terminate")
+
+    def wait(self, timeout: float | None = None) -> int:
+        self.calls.append("wait")
+        if self._alive:
+            raise SystemExit(7)
+        return 0
+
+
+def test_d3_secondary_errors_and_an_outranked_primary_reach_score(root: Path) -> None:
+    from curation.cli import outcome as oc
+
+    store, _, _ = build_decoded(root, 2)
+    log = root / "events"
+    log.mkdir()
+    # an ordinary primary that is no `GpuPassError`, a sampler that ignores every kill, VRAM not returned
+    probe, stuck = GrowingProbe(), UnkillableSmi(None)
+    real_terminate = stuck.terminate
+
+    def terminate() -> None:
+        probe.grown = True
+        real_terminate()
+
+    stuck.terminate = terminate  # type: ignore[method-assign]
+    out = _score_step(store, root, log, probe, lambda argv: stuck, FailingLauncher())
+    assert [o.status for o in out] == [oc.FAILED] and out[0].detail == "OSError: spawn failed"
+    assert ALIVE_LINE in out[0].lines  # the PID on this path too
+    assert any(line.startswith("error: VRAM check: ") and "+256 MiB" in line for line in out[0].lines)
+
+    # Ctrl-C during teardown outranks that primary: the run stops and the primary is still shown
+    smi = InterruptedSmi([])
+    by_name = _score_run(store, root, log, FixedProbe(IDLE_GPU), lambda argv: smi, FailingLauncher())
+    step = by_name["S2 gpu_pass"][0]
+    assert (step.status, step.detail) == (oc.FAILED, "interrupted: KeyboardInterrupt")
+    assert "error: pass: OSError: spawn failed" in step.lines and by_name["after"][0].status == oc.SKIPPED
+    assert smi.poll() == 0 and ALIVE_LINE not in step.lines
+
+    # another terminal exception keeps its own semantics: no interrupted outcome, it leaves `run_steps`
+    leaving = ExitSmi([])
+    with pytest.raises(SystemExit) as info:
+        _score_run(store, root, log, FixedProbe(IDLE_GPU), lambda argv: leaving, FailingLauncher())
+    assert info.value.code == 7 and leaving.poll() == 0
+    assert info.value.report.secondary == ["pass: OSError: spawn failed"]  # type: ignore[attr-defined]
+
+
+def test_d3_the_outcome_of_any_stage_shows_the_pass_report_its_error_carries() -> None:
+    from curation.cli import outcome as oc
+    from curation.teardown import attach
+
+    report = gp_run.PassReport("h")  # as S3 and S0/S1 attach theirs: no S2 adapter builds these outcomes
+    report.secondary.append("VRAM check: GpuPassError: not returned")
+    report.workers_alive = {0: 77}
+    expected = [
+        "error: worker 0 (pid 77) is still running: stop it by that PID",
+        "error: VRAM check: GpuPassError: not returned",
+    ]
+    error, ctrl_c = OSError("parent step"), KeyboardInterrupt()
+    attach(error, report)
+    attach(ctrl_c, report)
+    failed = oc.failed("S3 concepts", error)
+    assert failed.detail == "OSError: parent step" and [x for x in failed.lines if x in expected] == expected
+    stopped = oc.interrupted("S3 concepts", ctrl_c, "interrupted")
+    assert (stopped.status, stopped.detail) == (oc.FAILED, "interrupted: KeyboardInterrupt")
+    assert [x for x in stopped.lines if x in expected] == expected
+    assert oc.interrupted("S4 dedup", None, "interrupted").lines == ()  # not the step the interrupt stopped
+    assert oc.failed("S4 dedup", OSError("no report")).lines == ()
+
+
+def test_d3_teardown_runs_every_step_and_resolves_in_the_stage_order() -> None:
+    from curation.teardown import Teardown
+
+    ran: list[str] = []
+
+    def step(name: str, exc: BaseException | None = None) -> tuple[str, Any]:
+        def action() -> None:
+            ran.append(name)
+            if exc is not None:
+                raise exc
+
+        return name, action
+
+    # S3: a parent step's error collected by the stage stays the headline over a failed VRAM check
+    parent = OSError("parent step")
+    lines: list[str] = []
+    seq = Teardown(None, lines)
+    seq.run([step("a"), step("VRAM check", RuntimeError("not returned")), step("c"), step("d")])
+    assert ran == ["a", "VRAM check", "c", "d"] and lines == ["VRAM check: RuntimeError: not returned"]
+    assert seq.resolve([parent]) is parent and lines == ["VRAM check: RuntimeError: not returned"]
+    assert parent.__notes__ == lines
+    # the first interrupt wins over an earlier ordinary primary and over a later interrupt
+    primary, ctrl_c = ValueError("body"), KeyboardInterrupt()
+    lines = []
+    seq = Teardown(primary, lines)
+    seq.run([step("x", ctrl_c), step("y", KeyboardInterrupt()), step("z")])
+    assert ran[-3:] == ["x", "y", "z"] and seq.resolve() is ctrl_c
+    assert lines == ["y: KeyboardInterrupt", "pass: ValueError: body"]
+    assert Teardown(primary, []).resolve() is primary and Teardown().resolve() is None

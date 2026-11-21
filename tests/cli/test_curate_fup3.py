@@ -182,6 +182,9 @@ class _Future:
             raise KeyboardInterrupt
         return self.value
 
+    def done(self) -> bool:
+        return True  # the stage ran inline in `submit`: nothing is left running for the store to wait on
+
 
 class _Pool:
     """TEST DOUBLE of `ThreadPoolExecutor`: runs the stage inline; its futures are `_Future`."""

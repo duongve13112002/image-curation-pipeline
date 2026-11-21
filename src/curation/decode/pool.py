@@ -25,6 +25,8 @@ from dataclasses import dataclass, field
 from multiprocessing.connection import Connection, wait
 from typing import Any, Protocol
 
+from curation.teardown import Teardown
+
 from .analyse import Analysis, analyse, configure_process, scoped_process, unknown_facts
 from .settings import DecodeSettings
 
@@ -130,6 +132,7 @@ class DecodePool:
         self._failed: PoolError | None = None
         self._startup_failures = 0
         self._closed = False
+        self._close_done = False  # every part of `close` ran to its end
         self._lock = threading.Lock()
         self._started: list[Any] = []  # every worker process ever started (tests check none survives close)
         try:
@@ -158,21 +161,44 @@ class DecodePool:
         return future
 
     def close(self) -> None:
+        """Stop the manager and the workers and fail the work still pending. Every part runs even when an earlier
+        one raised or was interrupted, and a close that did not finish can be called again (T-030 D1): the pending
+        futures must fail, or a thread waiting on one never wakes. The first interrupt, else the first error, is
+        raised after the last part; a finished close is a no-op."""
         with self._lock:
-            if self._closed:
+            if self._close_done:
                 return
             self._closed = True
-        self._stop.set()
-        self._poke()
-        if hasattr(self, "_thread"):
-            self._thread.join(timeout=KILL_GRACE_S * 4)
-        self._kill_all()
-        self._fail_pending(PoolError("the pool was closed with work pending"))
-        for end in (self._wake_r, self._wake_w):
-            try:
-                end.close()
-            except OSError:
-                pass
+
+        def stop_manager() -> None:
+            self._stop.set()
+            self._poke()
+            if hasattr(self, "_thread"):
+                self._thread.join(timeout=KILL_GRACE_S * 4)
+
+        def close_wake() -> None:
+            for end in (self._wake_r, self._wake_w):
+                try:
+                    end.close()
+                except OSError:
+                    pass
+
+        seq = Teardown()
+        seq.run(
+            [
+                ("stop the decode manager", stop_manager),
+                ("stop the decode workers", self._kill_all),
+                (
+                    "fail the pending decodes",
+                    lambda: self._fail_pending(PoolError("the pool was closed with work pending")),
+                ),
+                ("close the wake pipe", close_wake),
+            ]
+        )
+        failure = seq.resolve()
+        if failure is not None:
+            raise failure
+        self._close_done = True
 
     def __enter__(self) -> DecodePool:
         return self
