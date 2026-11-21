@@ -9,7 +9,7 @@ S04 | Outcome-deciding defaults (route, verifier, deadline, fail-closed) go to t
 S06 | Questions to the user: recommendation and example per question, end with "Việc bạn cần làm:" | seed | `question_guard.py` (warns)
 S07 | GPU: `nvidia-smi` first, tell peers "starting GPU job" and "GPU free"; busy = recheck every 30 min, never kill; one heavy model | seed; AGENT_PEER_RULES.md | remembered only
 S13 | Every user decision enters DECISIONS_INDEX in the same session with an `applied:` marker | seed | `decisions_applied.py check`
-S14 | Delegate per ORCHESTRATION.md (read before each assignment); at most 5 busy agents (S42); Claude workers only via `cli_worker.py` | seed | `cli_worker.py`
+S14 | Delegate per ORCHESTRATION.md (read before each assignment); at most 3 agents (S42); Claude workers only via `cli_worker.py` | seed | `cli_worker.py`
 S15 | Reuse warm agents; a large build gets a fresh worker above ~120K; retire above ~250K or on an area change | seed | remembered only
 S16 | Every brief: Step 0 then STOP, footer, `Kind:`, R-IDs (feature), class test sets (code) | seed | `brief_lint.py` in `cli_worker.py start/send`
 S17 | Effort: the lowest that can meet the gate; raise effort before changing model; `high` for builds, P2+ and high-risk reviews | seed; N093 | remembered only
@@ -37,6 +37,6 @@ S38 | At a red or exhausted Claude 5-hour limit: arm a wake just after its reset
 S39 | Public research datasets are test data only: never hold one back over licence, privacy or source; record those as facts | decision 228 | remembered only
 S40 | Retire every finished agent at once (`retire --purge-transcript`); keep a worker only while its task needs it (RAM, page file) | decision 248 | remembered only
 S41 | Spare the SSD: data, models, worktrees read in place; scratch only changed files; bounded tests; report the GB a heavy run wrote | decision 250 | remembered only
-S42 | Shared machine: at most 5 busy workers, 2 test runs at once | decision 297 | `test_slot.py`
+S42 | Shared machine: at most 3 agents per PM (Claude, Codex, Gemini together), one pytest per project, full suite only after asking the other PMs, RAM 6 GiB and commit 8 GiB free before a start | decisions 297, 403 | `test_slot.py`
 S43 | Server used to capacity: no serial requests or stage barriers, decode once, back off only on overload, no accuracy loss; prove equal to the serial path | decision 296 | remembered only
 S44 | Models: never add, drop, switch or turn off a pipeline model, or pick its tier, without asking the user first | decision 306 | remembered only
