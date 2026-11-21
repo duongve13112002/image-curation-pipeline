@@ -614,7 +614,10 @@ def test_no_decision_module_reads_the_audit_table() -> None:
         text = path.read_text(encoding="utf-8")
         assert "audit_reviews" not in text and "review.audit" not in text, path.name
     readers = [p for p in src.rglob("*.py") if "audit_reviews" in p.read_text(encoding="utf-8")]
-    assert sorted(p.name for p in readers) == ["audit.py", "import_.py"]
+    # T-025 F3 (PM ruling): the evaluation-only `review_truth` stage (decision 402) reads it too; `receipts.py` and the CLI
+    # only name it in docstrings. No fit or decision module may join this list.
+    expected = ["audit.py", "import_.py", "receipts.py", "review_truth.py", "review_truth_cli.py"]
+    assert sorted(p.name for p in readers) == expected
 
 
 # ---- the runner -------------------------------------------------------------------------------------------------------

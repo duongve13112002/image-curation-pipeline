@@ -2,11 +2,12 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "review_truth.v1",
   "title": "One row of review_truth.parquet",
-  "$comment": "One row of review_truth.parquet (T-025, decisions 401, 402): a user keep or reject on a review item that agents judged; label = the user's verdict, tier user_reviewed (never gold), population review_band, evaluation only. Derived from the Arrow schema in src/curation/ground_truth/review_truth.py; a test compares the two.",
+  "$comment": "One row of review_truth.parquet (T-025, decisions 401, 402): a user keep or reject on a review or removal-audit item that named agent families judged; label = the user's verdict, tier user_reviewed (never gold), evaluation only. The shape is derived from the Arrow schema in src/curation/ground_truth/review_truth.py and the const, enum, minItems, minLength and allOf constraints equal its runtime check (check_rows); a test compares both. Cross-row rules (one row per review_kind and bound key, the rows digest) and the provenance checks of the builder are runtime only.",
   "type": "object",
   "additionalProperties": false,
   "required": [
     "version",
+    "review_kind",
     "source_id",
     "relative_path",
     "content_id",
@@ -18,6 +19,7 @@
     "agent_families",
     "n_agents",
     "n_agree",
+    "n_unnamed",
     "agent_verdicts",
     "run_id",
     "batch_id",
@@ -26,7 +28,15 @@
   ],
   "properties": {
     "version": {
-      "type": "string"
+      "type": "string",
+      "const": "review_truth.v1"
+    },
+    "review_kind": {
+      "type": "string",
+      "enum": [
+        "review",
+        "audit"
+      ]
     },
     "source_id": {
       "type": "string"
@@ -41,7 +51,11 @@
       ]
     },
     "label": {
-      "type": "string"
+      "type": "string",
+      "enum": [
+        "keep",
+        "reject"
+      ]
     },
     "tags": {
       "type": "array",
@@ -50,24 +64,36 @@
       }
     },
     "tier": {
-      "type": "string"
+      "type": "string",
+      "const": "user_reviewed"
     },
     "annotator": {
-      "type": "string"
+      "type": "string",
+      "const": "user"
     },
     "agreement": {
-      "type": "string"
+      "type": "string",
+      "enum": [
+        "agree",
+        "disagree",
+        "mixed"
+      ]
     },
     "agent_families": {
       "type": "array",
       "items": {
-        "type": "string"
-      }
+        "type": "string",
+        "minLength": 1
+      },
+      "minItems": 1
     },
     "n_agents": {
       "type": "integer"
     },
     "n_agree": {
+      "type": "integer"
+    },
+    "n_unnamed": {
       "type": "integer"
     },
     "agent_verdicts": {
@@ -86,7 +112,45 @@
       ]
     },
     "population": {
-      "type": "string"
+      "type": "string",
+      "enum": [
+        "review_band",
+        "removal_audit"
+      ]
     }
-  }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "review_kind": {
+            "const": "review"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "population": {
+            "const": "review_band"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "review_kind": {
+            "const": "audit"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "population": {
+            "const": "removal_audit"
+          }
+        }
+      }
+    }
+  ]
 }

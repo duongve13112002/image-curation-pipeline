@@ -313,6 +313,44 @@ def test_legacy_user_file_requires_move_and_preserves_an_already_stored_row(root
     assert reviews_bytes(store) == initial
 
 
+def test_t025_only_the_user_folder_writes_receipts_and_a_resubmitted_legacy_row_is_vouched(
+    root: Path,
+) -> None:
+    """T-025 fix round 1 F1: a stored legacy user row has no receipt; an agent-folder import writes none; re-submitting the
+    same verdict through the user folder records one that vouches for the stored row, and `agent_reviews` is unchanged."""
+    from curation.decision.verdicts import stored_key
+    from curation.review.receipts import by_slot, read_receipts, vouched
+
+    store, w = ready(root)
+    user = judged("dogs/2.jpg", "reject", source="user", agent=None)
+    w.verdict_rows = [
+        {**user, "run_id": "run-a", "content_id": "c4", "inputs_digest": "old", "stage_hash": "old"}
+    ]
+    put(store, "review/run-a/verdicts-1.parquet", [judged("dogs/2.jpg")])  # an agent verdict, agent folder
+    assert import_verdicts(store, D, RS, w, "run-a").committed
+    assert read_receipts(store) == []
+    initial = reviews_bytes(store)
+    legacy = next(r for r in _reviews(store) if r["source"] == "user")
+    assert not vouched(legacy, by_slot(read_receipts(store)), "review")
+    put(store, "review/run-a/user/verdicts-1.parquet", [user])
+    import_verdicts(store, D, RS, w, "run-a")
+    [receipt] = read_receipts(store)
+    assert receipt["review_kind"] == "review" and receipt["file"] == "review/run-a/user/verdicts-1.parquet"
+    assert stored_key(receipt) == stored_key(legacy)
+    assert reviews_bytes(store) == initial  # the import's own table and S8's input are unchanged
+    assert vouched(legacy, by_slot(read_receipts(store)), "review")
+    changed = {**legacy, "verdict": "keep", "tags": ["dogs"]}
+    assert vouched(changed, by_slot(read_receipts(store)), "review") is False
+
+
+def _reviews(store: Storage) -> list[dict[str, Any]]:
+    state = store.read_state("agent_reviews", shard_id_for("agent_reviews", "all"))
+    assert state is not None
+    key = next(f.key for f in state.files if f.key.endswith("agent_reviews.parquet"))
+    rows: list[dict[str, Any]] = store.read_table(state, key).to_pylist()
+    return rows
+
+
 def test_a_number_alias_cannot_hide_a_misdeclared_source(root: Path) -> None:
     store, w = ready(root)
     key = "review/run-a/verdicts-01.parquet"

@@ -55,6 +55,9 @@ from .audit import (
     report_table,
 )
 from .export import BATCH_FILE, _put, _put_table, numbered, read_parquet, review_prefix, verdict_files
+from .receipts import AUDIT as RECEIPT_AUDIT
+from .receipts import REVIEW as RECEIPT_REVIEW
+from .receipts import record_receipts
 from .settings import ReviewSettings
 
 IMPORT_REFUSALS_SCHEMA = pa.schema(
@@ -244,6 +247,7 @@ def import_verdicts(
         table = read_parquet(store, batches[n])
         if is_audit_batch(table):
             audit_batches[n] = table
+    fresh_receipts: list[dict[str, Any]] = []  # T-025 F1: provenance of the user-folder rows
     seen: set[tuple[str, int]] = set()
     ignored: list[str] = []
     for expected, n, name in sorted(verdict_files(store, prefix, rs.user_folder, ignored=ignored)):
@@ -257,10 +261,15 @@ def import_verdicts(
         batch = read_parquet(store, batches[n]) if table is None else table
         rows = _checked_rows(verdicts, batch, name, book, run_id)
         if table is not None:
-            fresh_audit.extend({**r, "stage_hash": audit_hash} for r in rows)
+            stamped = [{**r, "stage_hash": audit_hash} for r in rows]
+            fresh_audit.extend(stamped)
             report.audit_files.append(name)
         else:
-            fresh.extend({**r, "stage_hash": stage_hash} for r in rows)
+            stamped = [{**r, "stage_hash": stage_hash} for r in rows]
+            fresh.extend(stamped)
+        if expected == USER:  # T-025 F1: only this branch vouches that a row came through the user folder
+            kind = RECEIPT_AUDIT if table is not None else RECEIPT_REVIEW
+            fresh_receipts.extend({**r, "review_kind": kind, "file": name} for r in stamped)
         report.files.append(name)
     report.notes.extend(
         f"ignored verdict file outside the submission paths or naming contract: {key}"
@@ -273,6 +282,9 @@ def import_verdicts(
     report.audit_rows = len(fresh_audit)
     if audit_batches or fresh_audit:
         _import_audit(store, run_id, audit_batches, fresh_audit, audit_hash, report)
+    # T-025 F1: written before the `agent_reviews` resume check, so re-importing a moved legacy file that changes no
+    # stored row still records its user-path provenance; `agent_reviews` and its digest are unchanged
+    record_receipts(store, fresh_receipts, digest_parts("user_path_receipts.stage.v1", rs.verdict_schema))
     existing = inputs.verdicts()
     rows_all = merged(existing, fresh)
     before = {stored_key(r): r for r in existing}
