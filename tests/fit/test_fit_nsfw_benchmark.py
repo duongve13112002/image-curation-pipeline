@@ -16,9 +16,10 @@ from soft_helpers import data, soft_settings
 from test_fit_label_sources import defect_inputs, label_values
 from test_fit_soft_run import fit_settings
 
+from curation.fit import run as fit_run
 from curation.fit.errors import FitConfigError
 from curation.fit.label_sources import LabelSources
-from curation.fit.result import NOT_RUN
+from curation.fit.result import FITTED, NOT_RUN, FitResult
 from curation.fit.run import run_experiments
 from curation.fit.soft import SoftData, SoftImage
 from curation.fit.soft_nsfw_sources import fit_nsfw_benchmark
@@ -171,6 +172,37 @@ def test_the_run_reads_the_benchmark_for_nsfw_when_it_is_decisive_and_resumes(pr
             label_settings=labels(),
         )
         assert "soft.nsfw" not in other, "the precision target is in the stage hash"
+    finally:
+        store.close("run-1")
+
+
+def test_a_shard_committed_under_the_old_nsfw_revision_is_recomputed_not_resumed(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T-NSFWSIG fix round 1 (R-031): the benchmark experiment set changed, so the `soft.nsfw` revision moved on and a
+    shard written under revision 2 (which held `soft.nsfw_nudenet`) never resumes."""
+    assert fit_run.RULE_REVISIONS["soft.nsfw"] >= 3
+    stale = FitResult("soft.nsfw_nudenet", FITTED, "committed by the old rule")
+    store = fit_open_store(project)
+    try:
+        sources = {"benchmark": world()}
+        with monkeypatch.context() as old:
+            old.setitem(fit_run.RULE_REVISIONS, "soft.nsfw", 2)
+            old.setattr(fit_run, "fit_nsfw_benchmark", lambda *args: [stale])
+            written, _ = run_experiments(
+                store, fit_settings(), defect_inputs(sources), ss(), label_settings=labels()
+            )
+        assert "soft.nsfw_nudenet" in {r.name for r in written}
+        results, resumed = run_experiments(
+            store, fit_settings(), defect_inputs(sources), ss(), label_settings=labels()
+        )
+        assert "soft.nsfw" not in resumed
+        names = {r.name for r in results if r.name.startswith("soft.nsfw")}
+        assert names == {"soft.nsfw_level_map", "soft.nsfw_safe_probability"}
+        _, again = run_experiments(
+            store, fit_settings(), defect_inputs(sources), ss(), label_settings=labels()
+        )
+        assert "soft.nsfw" in again
     finally:
         store.close("run-1")
 

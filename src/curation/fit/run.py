@@ -79,7 +79,7 @@ RULE_REVISIONS: dict[str, int] = {
     "soft.blur": 2,
     "soft.compression": 2,
     "soft.watermark": 2,
-    "soft.nsfw": 2,
+    "soft.nsfw": 3,  # 3 = T-NSFWSIG: the benchmark experiment set is `nsfw_level_map` + `nsfw_safe_probability`, no NudeNet cut
     # T-022b: one shard per stage family, because the limits are probabilities of the calibrator fitted in the same shard
     # router 2 = T-KWLEAK: own-folder wrong-folder rows, the keyword cut on the S6 population, the no_own_population_negatives refusal
     # router 3 = T-REFITFIX: the keyword head is trained, calibrated and gated on the own-concept keywords only

@@ -3,7 +3,7 @@
 ## Task brief
 
 - **Task name:** T-NSFWSIG. **Role:** implementer (code). **Model:** Sonnet 5.5, `claude-sonnet-5-5`. Effort: not set by the brief.
-- **Current status:** Step 0 written; **no runtime edit made; stopped on two blockers (below).** Nothing is changed outside this file.
+- **Current status:** attempt 2 and fix round 1 done: the benchmark `nudenet_suggestive` path is removed, the `soft.nsfw` rule revision is 3, docs and tests are updated (see `## Steps`, `## Fix round 1`). No value is adopted by PM decision (the server cut stays the sentinel until a measured prevalence exists). The refit and the fitted-profile write are out of scope until then. Review: `T-NSFWSIG.review-gemini.md` (FAIL, F1 and F2 closed in fix round 1, awaiting re-review of the delta).
 - **Goal / done check / scope:** as in the brief (the soft suggestive cut fitted and applied on `nsfw_level`; CPU refit on the existing ground-truth tables with an evidence report; the value in `configs/curation.server.fitted.yaml`; the explicit two-model reject unchanged).
 - **What was already done (by earlier tasks, verified in source):** T-NSFWFIT2 already built the `nsfw_level` cut: profile pair `filters.nsfw.safe_labels` + `filters.nsfw.safe_probability_max` (`profile/model.py:1034-1037`, rule `nsfw_safe_pair` `profile/rules.py:1432`), S5 reads it (`flags/settings.py:266-285`, `flags/filters.py:199-240`, promote-only, a cut-only `reject` is capped to `review`), the fit experiment `soft.nsfw_safe_probability` (`fit/soft_nsfw_sources.py:193`, only for a profile that carries the pair) and its 8-cell grid on the UnsafeBench tables (`runs/nsfwfit/report.md` section 8).
 - **What must not be repeated:** a refit under the same run id after a code change without moving a hashed setting (shards resume); a cut on the argmax label or on `1 - p(neutral)` (T-NSFWFIT2).
@@ -76,6 +76,17 @@ Literal classes in the changed path: `nsfw_level`, experiment names, `(0, 1]` ra
 - Docs: `G-ground-truth.md`, `S5-soft-flags.md` (one-model state, sentinel, decision 412 trigger), `S2-gpu-pass.md`, `contracts/README.md`, `implementation-notes.md`, `configs/curation.server.proposal.yaml` comment, `evidence/final-config/proposal.md` row 11. Not written: `configs/curation.server.fitted.yaml`, any fitted value (PM answer 2); run guide: no soft-fit list there, the sentence lives in S5 and the proposal comment.
 - Checks: 273 + 2344 passed (tests/fit, tests/flags, s8 settings and s5 store, profile sweeps); ruff check/format clean; mypy win32 and linux clean on the 4 changed py files.
 
+## Fix round 1 (review `T-NSFWSIG.review-gemini.md`, FAIL: F1 P2, F2 P3)
+
+Step 0 (fix round of an approved plan): unknowns: other `RULE_REVISIONS` keys reached by the changed code; whether a revision bump breaks a digest-pin test. Plan: audit, bump, add the recompute test, update the status text, rerun the test sets.
+
+- **Root cause (S31):** the change altered an experiment's evidence (the experiment set of `soft.nsfw`) without advancing its rule revision, the identity the resume check keys on (`run.py` `_experiment`, stage hash = format, name, revision, settings view). The attempt-2 note even recorded the stale resume as "refit under a new run id" instead of fixing the identity.
+- **Audit of every revision key the changed paths reach:** `soft.nsfw` (changed: `soft_nsfw_sources.fit_nsfw_benchmark`, the only code behind the benchmark `nsfw` job) advanced **2 to 3**. The silver `nsfw` job (`fit_nsfw_level_map`, `fit_nsfw_nudenet` in `soft.py`) shares the key and is unchanged, but its shard recomputes once as well: accepted, one key per experiment family. `soft.blur`, `soft.compression`, `soft.watermark` (`soft_sources.py`, untouched), `dedup`, `router`, `technical`, `health`, `external`, `vlm`: not reached, unchanged.
+- **F1:** `fit/run.py` `RULE_REVISIONS["soft.nsfw"] = 3` with the history comment; test `test_a_shard_committed_under_the_old_nsfw_revision_is_recomputed_not_resumed` (`tests/fit/test_fit_nsfw_benchmark.py`): a shard written under revision 2 holding a stale `soft.nsfw_nudenet` result is recomputed (not in `resumed`, result names are the level map and the safe probability), then resumes under revision 3; it fails on `281404b` (revision stays 2, the stale shard resumes).
+- The attempt-2 sentence in `docs/implementation-notes.md` ("a run directory written before this change resumes its old shard ... refit under a new run id") is now false: replaced (scope: that one sentence, a truth fix of the same task's text).
+- **F2:** `Current status` and `## Handoff` rewritten.
+- Pins: `RULE_REVISIONS["soft.nsfw"]` 2 to 3 is the only identity change; it moves the `soft.nsfw` stage hash by design.
+
 ## Configuration audit (attempt 2)
 
 | Value | Config path | Validation | Example/profile | Override + refusal tests | Class |
@@ -93,8 +104,8 @@ None: no setting, digest or schema changed (`SoftSettings.view`, `image_digest`,
 
 ## Handoff
 
-- **Current status:** blocked on questions 1 and 2; no file changed except this one.
-- **What was already done:** hazard map, source-verified design, evidence that `data/nsfwfit/` is gone, the T-NSFWFIT2 grid as the reference values.
-- **What the next agent must do:** after the answers, plan steps 1-5 above.
-- **What must not be repeated:** re-searching for `data/nsfwfit/` (searched `data/`, `runs/`, `.tmp/`, all worktrees, depth 6); picking a prevalence cell without the PM.
+- **Current status:** implemented and fixed after review (attempt 2 + fix round 1); waiting for the delta re-review and the PM's commit. Not blocked.
+- **What was already done:** hazard map; the PM answers (no GPU rebuild, sentinel kept, silver NudeNet fit kept, one-model state documented and pinned); the benchmark `nudenet_suggestive` path removed; `RULE_REVISIONS["soft.nsfw"]` 2 to 3 with a recompute test; docs, contracts, proposal comment.
+- **What the next agent must do:** re-review the delta of fix round 1 (`fit/run.py` revision, the new resume test, this file). Later, when a measured NSFW prevalence exists (decision 376): refit on `nsfw_level` (needs a new S2 run, `data/nsfwfit/` is gone), write the evidence report, then the fitted value per decision 412.
+- **What must not be repeated:** re-searching for `data/nsfwfit/` (searched `data/`, `runs/`, `.tmp/`, all worktrees, depth 6); picking a prevalence cell without the PM; changing an experiment's evidence without advancing its `RULE_REVISIONS` entry.
 - **Noticed, not done:** S5 reads no NudeNet row, so `reject_requires_two_models` is a rule over one signal today (the "two-model explicit reject" has no second model in S5); `tasks/active/T-NSFWFIT.md:126` still says `data/nsfwfit/` stays.
