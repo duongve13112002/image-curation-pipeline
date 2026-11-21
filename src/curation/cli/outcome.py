@@ -79,6 +79,7 @@ def from_decode(report: Any) -> Outcome:
         )
     for where, note in sorted(getattr(report, "index_problems", {}).items()):
         lines.append(f"{where}: warning: pass index housekeeping failed ({note}); the pass itself finished")
+    lines.extend(_timing_lines(report))
     return Outcome(
         "S0/S1 decode",
         _done_or_resumed(total, report.skipped),
@@ -100,6 +101,10 @@ def from_gpu_pass(report: Any) -> Outcome:
         )
     if report.vram_error:
         return Outcome("S2 gpu_pass", FAILED, f"VRAM check: {report.vram_error}", _evidence_lines(report))
+    alive = getattr(report, "sampler_alive_pid", None)  # `run_gpu_pass` raises on it; a report can carry it
+    if alive is not None:
+        detail = f"lifecycle defect: the GPU utilization sampler (pid {alive}) is still running"
+        return Outcome("S2 gpu_pass", FAILED, detail, _evidence_lines(report))
     status = RESUMED if n_done == 0 and n_before > 0 else DONE
     return Outcome(
         "S2 gpu_pass",
@@ -118,19 +123,26 @@ def from_gpu_pass_error(exc: Exception) -> Outcome:
 
 
 def _evidence_lines(report: Any) -> tuple[str, ...]:
-    """T-030 evidence of an S2 pass: the sampler's PID, its Parquet key and note, and every shard whose timing file
-    was not written. Evidence only: none of it changes the outcome."""
+    """T-030 evidence of an S2 pass: the sampler's PID, its Parquet key and note, a sampler left running (a lifecycle
+    defect, which fails the pass), and the pass's timing note. The rest is evidence only and changes no outcome."""
     lines: list[str] = []
     pid, key, note = (getattr(report, k, None) for k in ("sampler_pid", "sampler_key", "sampler_note"))
     if pid is not None:
         lines.append(f"GPU utilization sampler pid {pid}: samples in {key or '(not kept)'}")
     if note:
         lines.append(f"warning: GPU utilization sampler: {note}")
-    for shard in getattr(report, "shards", ()):
-        timing_note = getattr(shard, "timing_note", "")
-        if timing_note:
-            lines.append(f"{shard.shard_id}: warning: {timing_note}; the shard is committed")
+    alive = getattr(report, "sampler_alive_pid", None)
+    if alive is not None:
+        lines.append(f"error: GPU utilization sampler pid {alive} is still running: stop it by that PID")
+    lines.extend(_timing_lines(report))
     return tuple(lines)
+
+
+def _timing_lines(report: Any) -> list[str]:
+    """T-030: why a pass's end-of-pass timing file was not written (its shards stay committed; `timings` lists them
+    as missing). Evidence only."""
+    note = getattr(report, "timing_note", "")
+    return [f"warning: {note}; the shards are committed"] if note else []
 
 
 def _reference_lines(sid: str, section: dict[str, Any]) -> list[str]:
@@ -173,6 +185,8 @@ def from_concepts(report: Any) -> Outcome:
             lines.append(f"{sid}: keywords from " + ", ".join(f"{k} {v}" for k, v in sorted(sources.items())))
         lines.extend(f"{sid}: {n}" for n in getattr(r, "notes", ()))
         lines.extend(_reference_lines(sid, getattr(r, "references", None) or {}))
+    for execution in getattr(report, "executions", ()):
+        lines.extend(_timing_lines(execution))
     return Outcome("S3 concepts", status, detail, tuple(lines))
 
 

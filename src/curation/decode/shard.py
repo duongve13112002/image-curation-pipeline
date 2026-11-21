@@ -13,9 +13,10 @@ import threading
 from collections import Counter
 from concurrent.futures import Future
 from dataclasses import dataclass, field, replace
+from typing import Any
 
 from curation.storage import ReadOnlyView, ShardState, StageAdoption, Storage, StorageError
-from curation.timing import Meter, record, timing_doc
+from curation.timing import Meter, timing_doc
 
 from . import tables, thumbs
 from .analyse import Analysis, unknown_facts
@@ -44,7 +45,8 @@ class ShardReport:
     attempt_id: str | None = None
     resume_reason: str = ""
     sweep_note: str = ""
-    timing_note: str = ""  # T-030: why the timing file was not written ("" = written)
+    # T-030: the shard's timing, kept in memory; the pass writes it at its end (None: skipped)
+    timing: dict[str, Any] | None = None
     thumbnails: int = 0
     position: int = 0  # order of the shard in its source's listing
     input_digest: str = ""
@@ -223,12 +225,11 @@ class ShardRunner:
         report.statuses.update(r.facts.status for r in files_rows)
         report.thumbnails = len(features_rows)
         report.attempt_id = writer.result.attempt_id
-        # T-030: evidence only, after the commit (the tar finish and the commit are inside `wall_s`, outside
-        # `write_s`). Decode runs in the decode pool (threads or processes): its time is not summed here, the
+        # T-030: evidence only, kept in the report; `run_decode_pass` writes every shard's timing once, at its end
+        # (the tar finish and the commit are inside `wall_s`, outside `write_s`). Decode runs in the decode pool (threads or processes): its time is not summed here, the
         # consumer's wait for it is `decode_wait_s`.
         phases = {p: meter.get(p) for p in ("read_s", "read_wait_s", "decode_wait_s", "write_s")}
-        timing = timing_doc(meter.now() - started, n, {**phases, "decode_s": None})
-        report.timing_note = record(self._store, STAGE, plan.shard_id, report.attempt_id, timing)
+        report.timing = timing_doc(meter.now() - started, n, {**phases, "decode_s": None})
         try:  # housekeeping after the commit: a failure here is reported, never allowed to fail a committed shard
             sweep = self._store.sweep_orphans(STAGE, plan.shard_id)
             report.sweep_note = (

@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from curation.storage import Storage, adopt_preflight
+from curation.timing import record_pass
 
 from . import thumbs
 from .adopt import adoption_of, hash_parts
@@ -62,6 +63,9 @@ class PassReport:
     info_index_notes: dict[str, str] = field(default_factory=dict)
     info_other: dict[str, int] = field(default_factory=dict)
     info_other_examples: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    # T-030 timing of the shards this pass committed: one file written at the end of the pass, or why it was not
+    timing_key: str = ""
+    timing_note: str = ""
 
     @property
     def index_problems(self) -> dict[str, str]:
@@ -295,6 +299,11 @@ def run_decode_pass(
             active.close()  # first: pending decodes fail, so a thread waiting on one wakes up and exits
         for t in (*producers, *consumers):
             t.join()
+        # T-030: the pass's only timing write, after every consumer ended (no shard is in progress) and before the
+        # caller closes the store; `record_pass` turns every `Exception` into the note
+        report.timing_key, report.timing_note = record_pass(
+            store, STAGE, ((s.shard_id, s.attempt_id, s.timing) for s in report.shards)
+        )
     if errors:
         raise errors[0]
     report.shards.sort(key=lambda s: (s.source_id, s.place, s.position))

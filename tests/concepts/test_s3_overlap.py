@@ -165,14 +165,18 @@ def test_equal(tmp_path: Path, workers: int) -> None:
             launcher = _Recording()
             over = {"concepts.run.overlap": overlap, "concepts.run.cpu_processes": workers}
             report = _run(project, launcher, **over)
-            # T-030: every committed scoring shard has its timing file (written after the commit, outside _digest)
+            # T-030: every committed scoring shard has its timing, in the one file the pass wrote at its end
+            # (outside _digest)
             timed = [
                 r for r in collect(project.store, "run-ov").to_pylist() if r["stage"] == "concept_scores"
             ]
+            pages = project.store.list_pages("timings/run-ov/concept_scores")
+            files = [e.key for p in pages for e in p.items]
         finally:
             project.store.close()
         assert timed and all(r["timing"] == "recorded" and r["wall_s"] > 0 for r in timed)
         assert len(report.executions) == 1  # one pool for the stage
+        assert files == [report.executions[0].timing_key] and report.executions[0].timing_note == ""
         assert 1 <= len(launcher.started) <= workers
         assert not any(h.is_alive() for h in launcher.handles)
         ran = {sid: (rep.ran, rep.done_before) for sid, rep in report.sources.items()}

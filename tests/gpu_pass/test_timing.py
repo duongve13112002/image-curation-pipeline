@@ -1,6 +1,6 @@
-"""T-030 Part 1: timing evidence. Timing lives in per-shard Parquet files under `timings/<run_id>/<stage>/`, written
-after the commit; no committed shard file (tables or meta) changes; the utilization sampler is owned, started and
-stopped by the pass (CPU double for `nvidia-smi`, labelled test-only)."""
+"""T-030 Part 1: timing evidence. Timing lives in one Parquet file per pass under `timings/<run_id>/<stage>/`, written
+once at the end of the pass; no committed shard file (tables or meta) changes; the utilization sampler is owned,
+started and stopped by the pass (CPU double for `nvidia-smi`, labelled test-only)."""
 
 from __future__ import annotations
 
@@ -17,9 +17,18 @@ import pytest
 
 from curation import timing
 from curation.gpu_pass import run as gp_run
+from curation.gpu_pass.errors import GpuPassError
 from curation.gpu_pass.settings import GpuPassConfigError, GpuPassSettings
 from curation.storage import Storage
-from curation.timing import Meter, UtilizationSampler, collect, record, report_lines, summarize, timing_doc
+from curation.timing import (
+    Meter,
+    UtilizationSampler,
+    collect,
+    record_pass,
+    report_lines,
+    summarize,
+    timing_doc,
+)
 from gp_doubles import FaultPlan, factory_for
 from gp_helpers import IDLE_GPU, FixedProbe, ThreadLauncher, build_decoded, gp_values, settings_of
 
@@ -168,7 +177,7 @@ def test_committed_files_are_byte_identical_with_timing_off_and_on(root: Path, m
     log = root / "events"
     log.mkdir()
     # timing off: no timing file is written (test-only patch of the S2 recorder) and the sampler is off
-    monkeypatch.setattr(gp_run, "record_timing", lambda *a, **k: "")
+    monkeypatch.setattr(gp_run, "record_pass", lambda *a, **k: ("", ""))
     off = _run(store, settings_of(root), log)
     assert off.sampler_pid is None and off.sampler_key == "" and off.sampler_note == ""
     assert _timing_keys(store, RUN, "gpu_pass") == []
@@ -178,7 +187,7 @@ def test_committed_files_are_byte_identical_with_timing_off_and_on(root: Path, m
     assert all("timing" not in d for d in _meta(store, "decode", "decode_meta.json"))
 
     # timing on (recorder and the sampler double), every shard redone: every committed byte, meta files included,
-    # is identical, and each committed shard has one timing file
+    # is identical, and the pass wrote one timing file holding every committed shard
     _redo(store)
     made: list[UtilizationSampler] = []
 
@@ -192,12 +201,13 @@ def test_committed_files_are_byte_identical_with_timing_off_and_on(root: Path, m
     assert _files(store) == files_off
     assert len(made) == 1 and made[0].devices == [0] and on.sampler_pid == 4242
     assert on.sampler_key.startswith("timings/run-t/gpu_util-gpu_pass-") and made[0]._proc is None
-    assert len(_timing_keys(store, RUN, "gpu_pass")) == len(_meta(store, "gpu_pass", "gpu_meta.json"))
+    assert _timing_keys(store, RUN, "gpu_pass") == [on.timing_key] and on.timing_note == ""
     decode_run = store.run_id  # S0/S1 ran earlier, in the helper's run
     assert decode_run is not None and decode_run != RUN
-    assert len(_timing_keys(store, decode_run, "decode")) == len(_meta(store, "decode", "decode_meta.json"))
+    assert len(_timing_keys(store, decode_run, "decode")) == 1  # one decode pass, one file
 
     table = collect(store, RUN)
+    assert len([r for r in table.to_pylist() if r["model_id"] is None]) == len(on.shards)
     shard_rows = [r for r in table.to_pylist() if r["stage"] == "gpu_pass" and r["model_id"] is None]
     model_rows = [r for r in table.to_pylist() if r["stage"] == "gpu_pass" and r["model_id"] is not None]
     images = {d["images"] for d in _meta(store, "gpu_pass", "gpu_meta.json")}
@@ -230,32 +240,38 @@ def test_a_missing_timing_file_is_reported_missing_and_a_failed_write_is_a_note(
     store, _, _ = build_decoded(root, 4)
     log = root / "events"
     log.mkdir()
-    _run(store, settings_of(root), log)
-    keys = sorted(_timing_keys(store, RUN, "gpu_pass"))
-    assert keys
-    store.backend.delete(keys[0])  # as after a crash between the commit and the timing write
-    gone = keys[0].rpartition("/")[2].rpartition("-")[0]
+    first = _run(store, settings_of(root), log)
+    keys = _timing_keys(store, RUN, "gpu_pass")
+    assert keys == [first.timing_key]
+    store.backend.delete(keys[0])  # as after a crash before the end-of-pass timing write
+    gone = sorted(s.shard_id for s in first.shards)
     table = collect(store, RUN)
     missing = [r for r in table.to_pylist() if r["timing"] == "missing"]
-    assert [(r["stage"], r["shard_id"]) for r in missing] == [("gpu_pass", gone)]
-    assert missing[0]["wall_s"] is None
+    assert [(r["stage"], r["shard_id"]) for r in missing] == [("gpu_pass", g) for g in gone]
+    assert all(r["wall_s"] is None for r in missing)
     assert collect(store, "other-run").to_pylist() == missing  # timed in no run: missing for every run
     lines = summarize(store, RUN)[1]
-    assert lines[0] == f"timing missing for 1 committed shard(s): gpu_pass/{gone}"
+    assert lines[0] == f"timing missing for {len(gone)} committed shard(s): " + ", ".join(
+        f"gpu_pass/{g}" for g in gone
+    )
     rerun = _run(store, settings_of(root), log)  # a missing timing file never makes a shard rerun
-    assert rerun.shards == [] and gone in rerun.already_done
+    assert rerun.shards == [] and set(gone) <= set(rerun.already_done)
+    assert rerun.timing_key == "" and rerun.timing_note == ""  # nothing ran: nothing to write
 
     def refuse(*_: Any) -> None:
         raise OSError("disk full")
 
+    entry = [(gone[0], "a" * 32, timing_doc(1.0, 1, {}))]
     monkeypatch.setattr(timing, "write_table", refuse)
-    assert record(store, "gpu_pass", gone, "a" * 32, timing_doc(1.0, 1, {})) == (
-        "timing not recorded: OSError('disk full')"
-    )
+    disk_full = "timing not recorded for 1 shard(s): OSError('disk full')"
+    assert record_pass(store, "gpu_pass", entry) == ("", disk_full)
     monkeypatch.setattr(store, "run_id", None)
-    assert record(store, "gpu_pass", gone, "a" * 32, timing_doc(1.0, 1, {})) == (
-        "timing not recorded: the store was opened without a run id"
+    assert record_pass(store, "gpu_pass", entry) == (
+        "",
+        "timing not recorded for 1 shard(s): the store was opened without a run id",
     )
+    skipped = [(gone[0], None, None)]  # a skipped shard has no timing: nothing to write
+    assert record_pass(store, "gpu_pass", skipped) == ("", "")
 
 
 def test_sampler_is_stopped_when_the_pass_fails(root: Path, monkeypatch: Any) -> None:
@@ -310,11 +326,13 @@ def test_r1_an_sdk_error_of_the_timing_write_is_a_note_never_an_exception(
         raise SdkUploadError("test-only timing object PUT rejected")
 
     monkeypatch.setattr(timing, "write_table", refuse)
-    note = record(store, "flags", "all", "a" * 32, timing_doc(1.0, 1, {}))
-    assert note == "timing not recorded: SdkUploadError('test-only timing object PUT rejected')"
+    entry = [("all", "a" * 32, timing_doc(1.0, 1, {}))]
+    note = record_pass(store, "flags", entry)[1]
+    rejected = "SdkUploadError('test-only timing object PUT rejected')"
+    assert note == f"timing not recorded for 1 shard(s): {rejected}"
     monkeypatch.setattr(timing, "write_table", lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
     with pytest.raises(KeyboardInterrupt):  # cancellation still propagates
-        record(store, "flags", "all", "a" * 32, timing_doc(1.0, 1, {}))
+        record_pass(store, "flags", entry)
 
 
 TIMING_THREADS = {"timing-record", "gpu-util-sampler"}  # names of the threads the timing code ever started
@@ -348,9 +366,9 @@ def test_r2_d2_a_slow_timing_write_is_outside_the_shard_timeout_and_ends_before_
     settings = settings_of(root, **{"gpu_pass.shard_timeout_s": 2, "runtime.retry_limit": 0})
     report = _run(store, settings, log)
     assert not report.failed and not report.unfinished and report.shards
-    assert [s.timing_note for s in report.shards] == [""] * len(report.shards)  # every write finished
+    assert report.timing_note == ""  # the one write finished
     assert active == [0] and max(seen) == 1  # no write outlives the pass, and writes never overlap
-    assert len(_timing_keys(store, RUN, "gpu_pass")) == len(report.shards)
+    assert _timing_keys(store, RUN, "gpu_pass") == [report.timing_key]
     assert _timing_threads() == []
 
 
@@ -378,8 +396,9 @@ def test_d1_a_timing_writer_failure_never_leaves_the_pass_waiting(root: Path, mo
     assert not runner.is_alive() and box, "the pass kept waiting after a timing writer failure"
     report = box[0]
     assert not report.failed and report.shards
-    note = 'timing not recorded: RuntimeError("can\'t start new thread")'
-    assert all(s.timing_note == note for s in report.shards)
+    n = len(report.shards)
+    cause = 'RuntimeError("can\'t start new thread")'
+    assert report.timing_note == f"timing not recorded for {n} shard(s): {cause}"
 
 
 class InterruptingSmi(FakeSmi):
@@ -600,3 +619,141 @@ def test_r7_the_help_lists_the_timings_mode() -> None:
     from curation.cli.main import _parser
 
     assert "timings" in MODES and "timings" in _parser().format_help()
+
+
+# ---- fix round 3 (Codex E1-E3): each test fails on 99988bf ---------------------------------------------------------
+def _committed(store: Storage, stage: str) -> int:
+    return sum(1 for p in store.list_pages(f"registry/state/{stage}", shallow=True) for _ in p.items)
+
+
+def test_e1_the_timing_write_runs_once_after_every_shard_of_the_pass_settled(
+    root: Path, monkeypatch: Any
+) -> None:
+    store, _, _ = build_decoded(root, 6)
+    log = root / "events"
+    log.mkdir()
+    real = timing.write_table
+    committed_at_write: list[int] = []
+
+    def watch(store_: Storage, key: str, table: Any) -> None:
+        if "/gpu_pass/" in key:  # S2 timing: how many S2 shards had committed when it ran
+            committed_at_write.append(_committed(store_, "gpu_pass"))
+        real(store_, key, table)
+
+    monkeypatch.setattr(timing, "write_table", watch)
+    # the probe lists one GPU: one worker takes the shards in turn
+    report = _run(store, settings_of(root), log)
+    n = len(report.shards)
+    assert n >= 2 and report.devices == [0]
+    # no timing I/O between one shard's `done` and the next dispatch: one write, after the last commit
+    assert committed_at_write == [n] and report.timing_key and report.timing_note == ""
+
+
+class GrowingProbe:
+    """test-only `nvidia-smi` probe: GPU 0 idle until `grown`, then 256 MiB above its baseline."""
+
+    def __init__(self) -> None:
+        self.grown = False
+
+    def read(self) -> dict[int, Any]:
+        from curation.gpu_pass.devices import VramReading
+
+        return {0: VramReading(0, 256.0 if self.grown else 0.0, 8192.0)}
+
+
+def _score_step(store: Storage, root: Path, log: Path, probe: Any, popen: Any) -> list[Any]:
+    """S2 through the real `score` step (`compose._gpu_pass_step`) with test-only doubles."""
+    from types import SimpleNamespace
+
+    from curation.cli import compose
+
+    def gpu_pass(store_: Storage, gpu: GpuPassSettings, run_id: str, reference_rules: Any) -> Any:
+        return gp_run.run_gpu_pass(
+            store_,
+            gpu,
+            run_id=run_id,
+            adapter_factory=factory_for(FaultPlan(str(log))),
+            launcher=ThreadLauncher(),
+            probe=probe,
+            sleep=lambda s: None,
+            sampler_factory=lambda i, g: UtilizationSampler("smi", i, g, popen=popen),
+        )
+
+    on = settings_of(root, **{"gpu_pass.profiling.sample_s": 0.5})
+    return compose._gpu_pass_step(cast(Any, SimpleNamespace(gpu_pass=gpu_pass)), store, on, RUN, ())
+
+
+def test_e2_a_failed_post_pass_vram_check_keeps_the_sampler_evidence_in_score(root: Path) -> None:
+    from curation.cli import outcome as oc
+
+    store, _, _ = build_decoded(root, 2)
+    log = root / "events"
+    log.mkdir()
+    probe = GrowingProbe()
+    procs: list[FakeSmi] = []
+
+    def spawn(argv: list[str]) -> FakeSmi:
+        proc = FakeSmi([])
+        real_terminate = proc.terminate
+
+        def terminate() -> None:
+            # the sampler stops after teardown, before the post-pass check: VRAM grows now
+            probe.grown = True
+            real_terminate()
+
+        proc.terminate = terminate  # type: ignore[method-assign]
+        procs.append(proc)
+        return proc
+
+    out = _score_step(store, root, log, probe, spawn)
+    assert [o.status for o in out] == [oc.FAILED] and "+256 MiB" in out[0].detail  # the VRAM failure stays
+    assert out[0].lines[0].startswith("GPU utilization sampler pid 4242: samples in timings/run-t/gpu_util-")
+    assert _committed(store, "gpu_pass") > 0 and procs and procs[0].poll() == 0 and _timing_threads() == []
+
+
+class UnkillableSmi(FakeSmi):
+    """test-only: a child that ignores terminate and its first `kills_ignored` kills (None: every kill)."""
+
+    def __init__(self, kills_ignored: int | None) -> None:
+        super().__init__([])
+        self.kills_ignored = kills_ignored
+
+    def terminate(self) -> None:
+        self.calls.append("terminate")
+
+    def kill(self) -> None:
+        self.calls.append("kill")
+        if self.kills_ignored is not None and self.calls.count("kill") > self.kills_ignored:
+            self._alive = False
+
+
+def test_e3_a_sampler_alive_after_the_final_reap_fails_score_with_its_pid(root: Path) -> None:
+    from curation.cli import outcome as oc
+    from curation.timing import SAMPLER_STOP_TRIES
+
+    store, _, _ = build_decoded(root, 2)
+    log = root / "events"
+    log.mkdir()
+    stuck = UnkillableSmi(None)
+    out = _score_step(store, root, log, FixedProbe(IDLE_GPU), lambda argv: stuck)
+    assert [o.status for o in out] == [oc.FAILED] and oc.exit_code(out) == oc.EXIT_FAILED
+    assert "lifecycle defect" in out[0].detail and "pid 4242" in out[0].detail
+    assert "error: GPU utilization sampler pid 4242 is still running: stop it by that PID" in out[0].lines
+    assert stuck.calls.count("terminate") == SAMPLER_STOP_TRIES  # bounded: never an endless retry
+    assert _committed(store, "gpu_pass") > 0  # the committed shards stay
+    _redo(store)  # the pass itself raises, carrying the PID in its report
+    on = settings_of(root, **{"gpu_pass.profiling.sample_s": 0.5})
+    again = UnkillableSmi(None)
+    stuck_factory = lambda i, g: UtilizationSampler("smi", i, g, popen=lambda a: again)  # noqa: E731
+    with pytest.raises(GpuPassError, match="lifecycle defect") as info:
+        _run(store, on, log, sampler_factory=stuck_factory)
+    assert info.value.report.sampler_alive_pid == 4242  # type: ignore[attr-defined]
+
+    # a delayed reap (alive after terminate and two kills) is retried and ends with the child reaped, no defect
+    _redo(store)
+    late = UnkillableSmi(2)
+    report = _run(
+        store, on, log, sampler_factory=lambda i, g: UtilizationSampler("smi", i, g, popen=lambda argv: late)
+    )
+    assert late.poll() == 0 and report.sampler_alive_pid is None and report.sampler_key
+    assert _timing_threads() == []

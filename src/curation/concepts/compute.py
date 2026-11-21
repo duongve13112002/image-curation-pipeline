@@ -15,7 +15,7 @@ import pyarrow as pa
 
 from curation.gpu_pass.errors import ModelContractError, VramBudgetExceeded
 from curation.storage import Storage, StorageError
-from curation.timing import Meter, record, timing_doc
+from curation.timing import Meter, timing_doc
 
 from .adopt import adoption_of, hash_parts
 from .errors import ConceptsStale
@@ -60,8 +60,7 @@ class TaskResult:
     statuses: Counter[str] = field(default_factory=Counter)
     peak_vram_mb: float | None = None
     sweep_note: str = ""
-    timing_note: str = ""  # T-030 (scoring shards): why the timing file was not written
-    timing: dict[str, Any] | None = None  # T-030: the scoring timing to write after the result is sent
+    timing: dict[str, Any] | None = None  # T-030: scoring timing, written by the parent at the pass's end
     worker_id: int = -1
     adopted: bool = False  # skipped because a config-only stale shard was kept (T-ADOPTSTALE)
 
@@ -405,19 +404,10 @@ def score_shard(
             store, STAGE_SCORES, shard, stage_hash, digest, tables, hash_parts=hash_parts(settings)
         )
     result.statuses["scored"] = len(cids)
-    # T-030: evidence only. The parent writes the timing (`record_timing`) after the shard left its in-flight set, so
-    # the write never counts against the shard timeout and a failed write is a note on a committed shard
+    # T-030: evidence only, sent with the result; the parent writes every shard's timing once, at the pass's end
     phases = {p: meter.get(p) for p in ("read_s", "compute_s", "write_s")}
     result.timing = timing_doc(meter.now() - started, len(cids), phases)
     return result
-
-
-def record_timing(store: Storage, result: TaskResult, run_id: str) -> str:
-    """T-030: the parent writes a committed scoring shard's timing under the run's `run_id`, synchronously on its own
-    store (bounded per call by the store's settings); "" when written or when the task has no timing, else the note."""
-    if result.timing is None or result.attempt_id is None:
-        return ""
-    return record(store, STAGE_SCORES, result.shard_id, result.attempt_id, result.timing, run_id)
 
 
 def commit_empty_scores(

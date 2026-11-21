@@ -41,7 +41,7 @@ def test_s5_an_sdk_error_of_the_timing_write_leaves_both_phases_done(root: Path,
     store = s5_store(root)
     summary = run_s5(store, s5_settings(root), provider=_provider())
     assert [p.status for p in summary.phases] == ["done", "done"]
-    note = "timing not recorded: SdkUploadError('test-only timing object PUT rejected')"
+    note = "timing not recorded for 1 shard(s): SdkUploadError('test-only timing object PUT rejected')"
     assert all(p.lines[-1] == note for p in summary.phases)
     assert store.read_state(REP_STAGE, rep_shard_id()) is not None  # committed
     monkeypatch.undo()  # both committed shards are then listed with their timing missing

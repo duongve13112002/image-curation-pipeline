@@ -23,7 +23,7 @@ import pyarrow as pa
 
 from curation.dedup.stagehash import canonical, library_versions
 from curation.storage import ShardState, Storage, shard_id_for
-from curation.timing import Meter, record, timing_doc
+from curation.timing import Meter, record_pass, timing_doc
 
 from .errors import FlagsInputError, FlagsStale
 from .filters import FilterOutcome, FlagsResult, compute_flags
@@ -137,11 +137,11 @@ def _json(obj: Any) -> bytes:
 def _record(
     store: Storage, stage: str, state: ShardState, meter: Meter, started: float, items: int
 ) -> tuple[str, ...]:
-    """T-030: write the timing file of a committed S5 shard (evidence only); () or the one-line reason it was not."""
+    """T-030: write the timing of the phase's one committed shard (evidence only), at the end of the phase as every
+    pass does (`timing.record_pass`); () or the one-line reason it was not."""
     phases = {p: meter.get(p) for p in ("read_s", "compute_s", "write_s")}
-    note = record(
-        store, stage, state.shard, state.attempt_id, timing_doc(meter.now() - started, items, phases)
-    )
+    doc = timing_doc(meter.now() - started, items, phases)
+    _, note = record_pass(store, stage, [(state.shard, state.attempt_id, doc)])
     return (note,) if note else ()
 
 

@@ -47,10 +47,11 @@ from curation.gpu_pass.launch import ProcessLauncher, WorkerLauncher
 from curation.gpu_pass.modelstore import ensure_models
 from curation.gpu_pass.run import QUEUE_POLL_S, PassReport, Worker, teardown
 from curation.storage import Storage
+from curation.timing import record_pass
 
-from .compute import record_timing
 from .errors import ConceptsError
 from .settings import ConceptsSettings
+from .tables import STAGE_SCORES
 from .worker import ConceptsWorkerArgs, Task, process_entry
 
 Order = tuple[int, int]  # (source index, phase index): the canonical order, a topological order of the graph
@@ -314,14 +315,12 @@ class _Scheduler:
                 self.idle.add(wid)
         elif kind == "done":
             item = self.in_flight.pop(wid, None)  # committed: the shard clock stops here (T-030)
+            # T-030: a scoring shard's timing stays in memory in its result; `run` writes it once, at the pass's end
             self.report.shards.append(message[2])
             if item is not None:
                 self._task_ended(pool, item)
             if wid in self.alive:
                 self.idle.add(wid)
-            # T-030: evidence written here, synchronously on the parent's store, after the shard left `in_flight`;
-            # `timing.record` turns every `Exception` into this note
-            message[2].timing_note = record_timing(self.ex.store, message[2], self.ex.run_id)
         elif kind == "error":
             _, _, _shard, text, fatal = message
             item = self.in_flight.pop(wid, None)
@@ -461,7 +460,15 @@ class _Scheduler:
                 # A running parent step's shard commit lands or never does (one writer per shard, decision 92); the
                 # caller closes the store only after this returns. Unbounded by design: per request only by
                 # `storage.object.timeouts` and `request_retries` on an object store; by nothing on a local filesystem.
-                pool.shutdown(wait=True)
+                try:
+                    pool.shutdown(wait=True)
+                finally:
+                    # T-030: the pass's only timing write, after every task settled and before the caller closes the
+                    # store; `record_pass` turns every `Exception` into the note
+                    shards = ((s.shard_id, s.attempt_id, s.timing) for s in self.report.shards)
+                    self.report.timing_key, self.report.timing_note = record_pass(
+                        self.ex.store, STAGE_SCORES, shards, self.ex.run_id
+                    )
         if self.parent_errors:
             raise self.parent_errors[0]
         if self.report.failed or self.report.unfinished:

@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from curation.storage import Storage, adopt_preflight
-from curation.timing import UtilizationSampler, utilization_key, write_table
+from curation.timing import SAMPLER_STOP_TRIES, UtilizationSampler, record_pass, utilization_key, write_table
 
 if TYPE_CHECKING:
     from curation.concepts.discover import FolderRules
@@ -32,7 +32,7 @@ from .launch import ProcessLauncher, WorkerHandle, WorkerLauncher
 from .modelstore import ensure_models
 from .plan import STAGE, ShardJob, plan_jobs, reference_jobs
 from .settings import GpuPassSettings
-from .shard import ShardResult, record_timing
+from .shard import ShardResult
 from .stagehash import stage_hash_of
 from .worker import WorkerArgs
 
@@ -62,6 +62,12 @@ class PassReport:
     sampler_pid: int | None = None
     sampler_key: str = ""
     sampler_note: str = ""
+    # lifecycle defect: the sampler's pid when it still ran after `SAMPLER_STOP_TRIES` stops (terminate, kill, bounded
+    # waits); the pass fails with it (never left silently), and the PID is the one to stop
+    sampler_alive_pid: int | None = None
+    # T-030 timing of the shards this pass committed: one file written at the end of the pass, or why it was not
+    timing_key: str = ""
+    timing_note: str = ""
 
     @property
     def statuses(self) -> Counter[str]:
@@ -187,8 +193,6 @@ def run_gpu_pass(
             results,
             report,
             clock,
-            store,
-            run_id,
         )
     except BaseException as exc:
         primary = exc
@@ -197,7 +201,14 @@ def run_gpu_pass(
         try:
             teardown(workers, results, the_launcher, settings.worker_stop_s, report)
         finally:
-            _finish_sampler(sampler, store, run_id, report)
+            try:
+                _finish_sampler(sampler, store, run_id, report)
+            finally:
+                # T-030: the pass's only timing write, after every shard settled and before the caller closes the
+                # store; `record_pass` turns every `Exception` into the note
+                report.timing_key, report.timing_note = record_pass(
+                    store, STAGE, ((s.shard_id, s.attempt_id, s.timing) for s in report.shards), run_id
+                )
         if (
             settings.compute == "gpu"
             and check.after_must_match_baseline
@@ -209,6 +220,7 @@ def run_gpu_pass(
             except GpuPassError as problem:
                 report.vram_error = str(problem)
                 if primary is None:
+                    problem.report = report  # type: ignore[attr-defined]  # `score` keeps the evidence lines
                     raise
         if isinstance(primary, GpuPassError):
             primary.report = report  # type: ignore[attr-defined]
@@ -217,9 +229,20 @@ def run_gpu_pass(
             f"{len(report.failed)} shard(s) failed and {len(report.unfinished)} were not taken; committed shards "
             f"stay and a rerun resumes: {next(iter(report.failed.items()), ('', ''))}"
         )
+        err.report = report  # type: ignore[attr-defined]  # its evidence lines carry a live sampler too
+        raise err
+    if report.sampler_alive_pid is not None:  # a lifecycle defect fails the pass, never a silent return
+        err = GpuPassError(sampler_alive_text(report.sampler_alive_pid))
         err.report = report  # type: ignore[attr-defined]
         raise err
     return report
+
+
+def sampler_alive_text(pid: int | None) -> str:
+    return (
+        f"lifecycle defect: the GPU utilization sampler (pid {pid}) still runs after terminate, kill and "
+        f"{SAMPLER_STOP_TRIES} bounded stops; stop that process by its PID"
+    )
 
 
 def drive(
@@ -230,8 +253,6 @@ def drive(
     results: Any,
     report: PassReport,
     clock: Callable[[], float],
-    store: Storage,
-    run_id: str,
 ) -> None:
     pending: deque[ShardJob] = deque(jobs)
     attempts: Counter[str] = Counter()
@@ -257,12 +278,11 @@ def drive(
                 idle.add(wid)
         elif kind == "done":
             in_flight.pop(wid, None)  # committed: the shard clock stops here (T-030)
+            # T-030: the shard's timing stays in memory in its result; the pass writes it once, at its end, so no
+            # timing I/O runs between a `done` and the next dispatch or deadline check
             report.shards.append(message[2])
             if wid in alive:
                 idle.add(wid)
-            # T-030: evidence written here, synchronously on the parent's store, after the shard left `in_flight`;
-            # `timing.record` turns every `Exception` into this note
-            message[2].timing_note = record_timing(store, message[2], run_id)
         elif kind == "error":
             _, _, shard, text, fatal = message
             job = in_flight.pop(wid, None)
@@ -390,7 +410,17 @@ def _finish_sampler(
     if report.sampler_pid is None and sampler.pid is not None:
         report.sampler_pid = sampler.pid  # spawned, but the start was interrupted before it returned
     try:
-        sampler.stop()
+        # a stop whose kill was not reaped in its bounded wait keeps the handle (`owned`): stop again, bounded; a
+        # child still running then is a lifecycle defect (below), never a note
+        for _ in range(SAMPLER_STOP_TRIES):
+            try:
+                sampler.stop()
+            except Exception as exc:  # noqa: BLE001 - reported; `owned` decides whether the child is gone
+                notes.append(f"stopping the sampler failed: {type(exc).__name__}: {exc}")
+            if not sampler.owned:
+                break
+        if sampler.owned:
+            return  # the reader still runs on a live child: no evidence file (the `finally` reports the PID)
         if sampler.early_exit is not None:
             notes.append(f"the sampler exited before the pass ended (return code {sampler.early_exit})")
         if sampler.reader_error:
@@ -403,6 +433,8 @@ def _finish_sampler(
     except Exception as exc:  # noqa: BLE001 - evidence only, reported
         notes.append(f"sampler evidence not kept: {type(exc).__name__}: {exc}")
     finally:
+        if sampler.owned:  # an interrupt in a stop included: the caller learns the PID either way
+            report.sampler_alive_pid = sampler.pid
         report.sampler_note = "; ".join([n for n in (report.sampler_note, *notes) if n])
 
 

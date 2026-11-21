@@ -2,11 +2,13 @@
 measured against the serial path instead of claimed.
 
 Three pieces, all evidence only:
-- `Meter`: thread-safe sums of named durations inside one shard. After a shard commits, its stage calls `record`,
-  which writes one small Parquet file `timings/<run_id>/<stage>/<shard_id>-<attempt_id>.parquet` under the data root
-  (PM ruling 2026-11-22). No committed shard file carries timing, no stage reads a timing file, and none enters a
-  stage hash or an input digest, so timing can never change a result or a committed byte. A crash between the commit
-  and `record` leaves the shard committed and its timing absent: `collect` reports it as missing, never as an error.
+- `Meter`: thread-safe sums of named durations inside one shard. A shard's numbers travel in memory with its result
+  (no per-shard timing I/O, so no timing write sits on a dispatch path, fix round 3); once, at the end of a pass, in
+  the pass's own `finally` and before its store closes, the pass calls `record_pass`, which writes one Parquet file
+  `timings/<run_id>/<stage>/<pass attempt>.parquet` under the data root. No committed shard file carries timing, no
+  stage reads a timing file, and none enters a stage hash or an input digest, so timing can never change a result or
+  a committed byte. A crash before that write loses the pass's timing: `collect` reports its committed shards as
+  missing, never as an error.
 - `UtilizationSampler`: one `nvidia-smi --query-gpu ... -lms` subprocess owned by the GPU pass parent while
   `gpu_pass.profiling.sample_s` is set (null: never started); stopped by handle on every outcome.
 - `summarize`: the read-only `python -m curation timings` summary: one Parquet table of every current committed shard
@@ -22,7 +24,7 @@ import subprocess
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import IO, Any, Protocol
@@ -33,12 +35,14 @@ import pyarrow.parquet as pq
 from curation.sampler_limits import MS_PER_S, SAMPLE_MS_MAX, SAMPLE_S_MAX
 from curation.storage import Storage, StorageError
 
-TIMING_LAYOUT = "stage_timing.v2"  # protocol-bound: Parquet schema metadata `layout` of a timing file
+TIMING_LAYOUT = "stage_timing.v3"  # protocol-bound: Parquet schema metadata `layout` of a pass timing file
 TIMINGS_PREFIX = "timings"  # protocol-bound: data_root/timings/<run_id>/... (evidence, read by no stage)
 TIMINGS_FILE = "timings.parquet"  # protocol-bound
 UTIL_PREFIX = "gpu_util-"  # protocol-bound: one sampler file per GPU pass invocation
 UTIL_FIELDS = "index,utilization.gpu,memory.used"  # protocol-bound: nvidia-smi --query-gpu field names
 SAMPLER_STOP_S = 5.0  # safety-bound: wait for the sampler to exit after terminate, then kill
+# safety-bound: `stop` calls by the pass's final reap before a still-running sampler is a lifecycle defect
+SAMPLER_STOP_TRIES = 2
 # protocol-bound: the stages that record timing, in report order
 STAGES: tuple[str, ...] = ("decode", "gpu_pass", "concept_scores", "flags", "dedup_rep")
 PHASES = ("read_s", "read_wait_s", "decode_s", "decode_wait_s", "compute_s", "write_s")  # protocol-bound
@@ -164,6 +168,11 @@ class UtilizationSampler:
         )
         self._reader.start()
 
+    @property
+    def owned(self) -> bool:
+        """True while the handle is held: started and not yet seen to exit (a `stop` that could not reap it)."""
+        return self._proc is not None
+
     def _read(self, stream: IO[str] | None) -> None:
         if stream is None:
             self.reader_error = "the sampler process has no stdout"
@@ -274,8 +283,9 @@ SUMMARY_SCHEMA = pa.schema(
 )
 
 
-def timing_key(run_id: str, stage: str, shard: str, attempt_id: str) -> str:
-    return f"{TIMINGS_PREFIX}/{run_id}/{stage}/{shard}-{attempt_id}.parquet"
+def pass_timing_key(run_id: str, stage: str) -> str:
+    """One file per (run, stage, pass attempt): a fresh attempt id, so two passes of one run never collide."""
+    return f"{TIMINGS_PREFIX}/{run_id}/{stage}/{uuid.uuid4().hex}.parquet"
 
 
 def timing_table(stage: str, shard: str, attempt_id: str, doc: Mapping[str, Any]) -> pa.Table:
@@ -290,27 +300,32 @@ def timing_table(stage: str, shard: str, attempt_id: str, doc: Mapping[str, Any]
     return pa.Table.from_pylist(rows, schema=SUMMARY_SCHEMA)
 
 
-def record(
-    store: Storage, stage: str, shard: str, attempt_id: str, doc: Mapping[str, Any], run_id: str | None = None
-) -> str:
-    """Write a committed shard's timing file; call it only after the commit. Returns "" or a note. No `Exception` gets
-    out (a local `OSError`, a `StorageError`, an object-store SDK or transport error, an Arrow error): the shard stays
-    committed and the summary reports its timing as missing. `KeyboardInterrupt` and `SystemExit` propagate.
+TimingEntry = tuple[str, str | None, Mapping[str, Any] | None]  # (shard id, attempt id, timing doc)
 
-    Synchronous on the caller's thread and store, so the write has ended before the caller can close that store; it
-    starts no thread. Its duration is bounded per request by the store (`storage.object.timeouts`, `request_retries`;
-    a local filesystem by the OS), never by a shard timeout: S2 and S3 call it in the parent after the shard left the
-    in-flight set, passing the pass's `run_id` (the one its workers committed under; the parent's store may carry
-    another)."""
+
+def record_pass(
+    store: Storage, stage: str, entries: Iterable[TimingEntry], run_id: str | None = None
+) -> tuple[str, str]:
+    """Write the timing of every shard a pass committed as one file; returns (key, "") or ("", note), and ("", "")
+    when no entry has timing (a skipped shard, a non-scoring task). Call it once, at the end of the pass, in its
+    `finally` and before the store closes: never per shard, so no timing I/O delays a dispatch, a deadline check or a
+    commit. No `Exception` gets out (a local `OSError`, a `StorageError`, an object-store SDK or transport error, an
+    Arrow error): the shards stay committed and the summary reports their timing as missing. `KeyboardInterrupt` and
+    `SystemExit` propagate. Synchronous on the caller's thread; starts no thread. `run_id` is the run the shards
+    were committed under (S2 and S3: the pass's; the parent's store may carry another); default the store's."""
+    rows = [(shard, attempt, doc) for shard, attempt, doc in entries if attempt and doc is not None]
+    if not rows:
+        return "", ""
     run = run_id if run_id is not None else store.run_id
     if run is None:
-        return "timing not recorded: the store was opened without a run id"
-    key = timing_key(run, stage, shard, attempt_id)
+        return "", f"timing not recorded for {len(rows)} shard(s): the store was opened without a run id"
+    key = pass_timing_key(run, stage)
     try:
-        write_table(store, key, timing_table(stage, shard, attempt_id, doc))
+        table = pa.concat_tables([timing_table(stage, shard, attempt, doc) for shard, attempt, doc in rows])
+        write_table(store, key, table)
     except Exception as exc:  # noqa: BLE001 - evidence only: reported, never allowed to fail a committed shard
-        return f"timing not recorded: {exc!r}"
-    return ""
+        return "", f"timing not recorded for {len(rows)} shard(s): {exc!r}"
+    return key, ""
 
 
 def _states(store: Storage, stage: str) -> Iterator[str]:
@@ -321,24 +336,31 @@ def _states(store: Storage, stage: str) -> Iterator[str]:
                 yield name[: -len(".json")]
 
 
-def _timing_files(store: Storage) -> dict[tuple[str, str, str], tuple[str, str]]:
-    """(stage, shard, attempt) -> (run id, key) of every per-shard timing file under `timings/`."""
-    found: dict[tuple[str, str, str], tuple[str, str]] = {}
+def _timing_rows(store: Storage) -> dict[tuple[str, str, str], tuple[str, pa.Table]]:
+    """(stage, shard, attempt) -> (run id, its rows) over every pass timing file `timings/<run>/<stage>/*.parquet`
+    (one file per pass, so this reads as many small files as passes ran, never one per shard)."""
+    found: dict[tuple[str, str, str], tuple[str, pa.Table]] = {}
     for page in store.list_pages(TIMINGS_PREFIX):
         for entry in page.items:
             parts = entry.key.split("/")
             if len(parts) != 4 or not parts[3].endswith(".parquet"):
                 continue  # the run summary and the sampler files sit one level up
-            shard, _, attempt = parts[3][: -len(".parquet")].rpartition("-")
-            if shard and attempt:
-                found[(parts[2], shard, attempt)] = (parts[1], entry.key)
+            table = pq.read_table(io.BytesIO(store.backend.read(entry.key)))
+            table = table.select(SUMMARY_SCHEMA.names).cast(SUMMARY_SCHEMA)
+            groups: dict[tuple[str, str, str], list[int]] = {}
+            cols = (table.column(c).to_pylist() for c in ("stage", "shard_id", "attempt_id"))
+            for i, (stage, shard, attempt) in enumerate(zip(*cols, strict=True)):
+                groups.setdefault((stage, shard, attempt), []).append(i)
+            for ident, rows in groups.items():
+                found[ident] = (parts[1], table.take(rows))
     return found
 
 
 def collect(store: Storage, run_id: str) -> pa.Table:
-    """The rows of every current committed shard whose timing file is in `timings/<run_id>/`, and one `missing` row
-    per current committed shard with a timing file in no run (a crash after the commit, or a pre-T-030 shard)."""
-    files = _timing_files(store)
+    """The rows of every current committed shard whose timing is in a file under `timings/<run_id>/`, and one
+    `missing` row per current committed shard with timing in no run (a crash before the pass's end-of-pass write, a
+    write that failed, or a pre-T-030 shard)."""
+    files = _timing_rows(store)
     parts: list[pa.Table] = []
     for stage in STAGES:
         for shard in sorted(_states(store, stage)):
@@ -355,8 +377,7 @@ def collect(store: Storage, run_id: str) -> pa.Table:
                 }
                 parts.append(pa.Table.from_pylist([row], schema=SUMMARY_SCHEMA))
             elif hit[0] == run_id:
-                read = pq.read_table(io.BytesIO(store.backend.read(hit[1])))
-                parts.append(read.select(SUMMARY_SCHEMA.names).cast(SUMMARY_SCHEMA))
+                parts.append(hit[1])
     return pa.concat_tables(parts) if parts else SUMMARY_SCHEMA.empty_table()
 
 
