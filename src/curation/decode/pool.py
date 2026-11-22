@@ -8,6 +8,12 @@ to `runtime.retry_limit` times in a fresh worker, then recorded as `worker_crash
 `integrity.worker_start_timeout_s` is killed and counts as a startup failure. Workers also end themselves when
 their parent disappears (a killed parent leaves no child behind), and `close` stops every worker on every path.
 Lifecycle evidence: tests/stages/test_pool.py (docs/note/N124).
+
+Ownership (T-030 extra round 2). Every submitted task is in `_admitted` until exactly one caller of `_resolve`
+removes it and completes its future, wherever the manager holds the task (queue, dequeued, assigned, retry). `_lock`
+guards the admitted set, the flags and the list of started processes; it is never held across a process start, a
+pipe write or a wait, so `close` can always stop admission and fail the admitted futures at once. A start is admitted
+under `_lock` (never after the pool closed or stopped: no replacement after stop) and counted until it returned.
 """
 
 from __future__ import annotations
@@ -25,7 +31,8 @@ from dataclasses import dataclass, field
 from multiprocessing.connection import Connection, wait
 from typing import Any, Protocol
 
-from curation.teardown import Teardown
+from curation import cancel
+from curation.teardown import Body, child_start, is_interrupt, wait_ended
 
 from .analyse import Analysis, analyse, configure_process, scoped_process, unknown_facts
 from .settings import DecodeSettings
@@ -36,7 +43,8 @@ _READY = "ready"
 
 
 class PoolError(RuntimeError):
-    """The pool cannot make progress (workers cannot start) or was closed with work pending."""
+    """The pool cannot make progress (workers cannot start), was closed with work pending, or could not confirm at
+    `close` that its manager and every started worker had ended."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,7 +61,9 @@ class DecodeBackend(Protocol):
 
 
 def worker_main(conn: Connection, settings: DecodeSettings) -> None:
-    """Entry of a worker process (spawned: nothing is inherited but the arguments)."""
+    """Entry of a worker process (spawned: nothing is inherited but the arguments). SIGINT is ignored first: a
+    console Ctrl-C reaches every process of the console, and the parent decides when a worker stops."""
+    cancel.ignore_interrupts()
     parent = multiprocessing.parent_process()
 
     def watch_parent() -> None:
@@ -86,14 +96,14 @@ def worker_main(conn: Connection, settings: DecodeSettings) -> None:
         conn.send(result)
 
 
-@dataclass(slots=True)
+@dataclass(slots=True, eq=False)
 class _Task:
     data: bytes
     future: Future[Analysis]
     attempts: int = 0
 
 
-@dataclass(slots=True)
+@dataclass(slots=True, eq=False)
 class _Worker:
     proc: Any
     conn: Any  # a Connection (a PipeConnection on Windows)
@@ -132,16 +142,23 @@ class DecodePool:
         self._failed: PoolError | None = None
         self._startup_failures = 0
         self._closed = False
-        self._close_done = False  # every part of `close` ran to its end
+        self._close_done = False  # `close` confirmed the manager's end and every worker's exit code
         self._lock = threading.Lock()
-        self._started: list[Any] = []  # every worker process ever started (tests check none survives close)
+        self._admitted: set[_Task] = set()  # every task whose future nobody has completed yet
+        self._starting = 0  # admitted worker starts that have not returned
+        self._wake_pending = False  # one wake byte is in the pipe: a second poke sends nothing
+        self._started: list[Any] = []  # every worker process ever started; `close` needs an exit code of each
+        self._manager = Body("decode-pool", self._run)
         try:
             for _ in range(self._n):
-                self._workers.append(self._spawn())
-            self._thread = threading.Thread(target=self._run, name="decode-pool", daemon=True)
-            self._thread.start()
+                worker = self._spawn()
+                if worker is not None:
+                    self._workers.append(worker)
+            self._manager.start()
         except BaseException:
-            self._kill_all()
+            with self._lock:
+                self._closed = True
+            self._reap_started()
             raise
 
     # ---- public ----------------------------------------------------------------------------------------------
@@ -152,53 +169,55 @@ class DecodePool:
             # answer is given here without a worker.
             future.set_result(Analysis(unknown_facts("non_image", None), None, None, 0))
             return future
+        task = _Task(data, future)
         with self._lock:
-            if self._closed or self._failed is not None:
-                future.set_exception(self._failed or PoolError("the pool is closed"))
-                return future
-            self._queue.put(_Task(data, future))
+            refused = self._closed or self._failed is not None
+            error = self._failed
+            if not refused:
+                self._admitted.add(task)
+                self._queue.put(task)
+        if refused:
+            future.set_exception(error or PoolError("the pool is closed"))
+            return future
         self._poke()
         return future
 
     def close(self) -> None:
-        """Stop the manager and the workers and fail the work still pending. Every part runs even when an earlier
-        one raised or was interrupted, and a close that did not finish can be called again (T-030 D1): the pending
-        futures must fail, or a thread waiting on one never wakes. The first interrupt, else the first error, is
-        raised after the last part; a finished close is a no-op."""
+        """Stop the pool. Order: task and replacement admission end; every admitted future fails (a thread waiting
+        on one wakes before anything here can wait); every started worker is terminated, then killed (a killed
+        worker breaks its pipe, so a manager held in a pipe write returns); the manager's completion record is
+        waited for, bounded; a worker whose start returned meanwhile is reaped; the pipes are closed only once the
+        manager ended. The close completes only when the manager ended and every started process has an exit code:
+        otherwise it raises a `PoolError` naming what is unresolved, keeps every handle and can be called again. A
+        terminal exception that ended the manager is raised after the confirmation; a finished close is a no-op."""
         with self._lock:
             if self._close_done:
                 return
             self._closed = True
-
-        def stop_manager() -> None:
-            self._stop.set()
-            self._poke()
-            if hasattr(self, "_thread"):
-                self._thread.join(timeout=KILL_GRACE_S * 4)
-
-        def close_wake() -> None:
-            for end in (self._wake_r, self._wake_w):
-                try:
-                    end.close()
-                except OSError:
-                    pass
-
-        seq = Teardown()
-        seq.run(
-            [
-                ("stop the decode manager", stop_manager),
-                ("stop the decode workers", self._kill_all),
-                (
-                    "fail the pending decodes",
-                    lambda: self._fail_pending(PoolError("the pool was closed with work pending")),
-                ),
-                ("close the wake pipe", close_wake),
-            ]
-        )
-        failure = seq.resolve()
-        if failure is not None:
-            raise failure
-        self._close_done = True
+        self._stop.set()
+        self._fail_admitted(PoolError("the pool was closed with work pending"))
+        self._poke()
+        self._reap_started()
+        ended = wait_ended([self._manager], deadline=time.monotonic() + KILL_GRACE_S * 4)
+        alive = self._reap_started()
+        with self._lock:
+            starting = self._starting  # an admitted start that has not returned still owns a worker to end
+        if not ended or alive or starting:
+            raise PoolError(
+                "decode pool unresolved: "
+                f"the manager thread {'ended' if ended else 'was not seen to end'}, {starting} worker start(s) in "
+                f"flight, worker pid(s) without an exit code: {alive or 'none'}; call close again"
+            )
+        for end in (self._wake_r, self._wake_w, *(w.conn for w in self._workers)):
+            try:
+                end.close()
+            except OSError:
+                pass
+        with self._lock:
+            self._close_done = True
+        cause = self._manager.error
+        if cause is not None and is_interrupt(cause):
+            raise cause
 
     def __enter__(self) -> DecodePool:
         return self
@@ -213,27 +232,89 @@ class DecodePool:
         return [p.pid for p in self._started if p.pid is not None and p.is_alive()]
 
     # ---- internals -------------------------------------------------------------------------------------------
-    def _spawn(self) -> _Worker:
-        parent_end, child_end = self._ctx.Pipe(duplex=True)
-        proc = self._ctx.Process(target=self._target, args=(child_end, self._settings), daemon=True)
-        proc.start()
-        child_end.close()
-        self._started.append(proc)
-        return _Worker(proc, parent_end, started=self._clock())
+    def _spawn(self) -> _Worker | None:
+        """Start one worker; None when the pool is closed or stopping (the slot is retired: no replacement after
+        stop). The start is admitted and counted under `_lock`, which is released before the native start, so a
+        start that hangs never keeps `close` from failing the admitted futures. The process is in `_started` the
+        moment its start returned, before anything else can raise."""
+        with self._lock:
+            if self._closed or self._stop.is_set():
+                return None
+            self._starting += 1
+            label = str(len(self._started) + self._starting)
+        try:
+            parent_end, child_end = self._ctx.Pipe(duplex=True)
+            proc = self._ctx.Process(target=self._target, args=(child_end, self._settings), daemon=True)
+            with child_start("decode worker", label) as slot:
+                proc.start()
+                with self._lock:
+                    self._started.append(proc)
+                    closed = self._closed
+                slot.adopt(proc)
+            child_end.close()
+            if closed:
+                # the pool closed while this start was in flight: the starter ends its own worker; `close` reports
+                # the start as unresolved until then and confirms the exit code when it is called again
+                self._reap(_Worker(proc, parent_end))
+                return None
+            return _Worker(proc, parent_end, started=self._clock())
+        finally:
+            with self._lock:
+                self._starting -= 1
 
     def _poke(self) -> None:
+        """Wake the manager. At most one byte waits in the wake pipe, so this never blocks on a full pipe."""
+        with self._lock:
+            if self._wake_pending:
+                return
+            self._wake_pending = True
         try:
             self._wake_w.send_bytes(b"x")
         except (OSError, ValueError):
             pass
 
+    def _resolve(
+        self, task: _Task, *, result: Analysis | None = None, error: BaseException | None = None
+    ) -> bool:
+        """Complete a task's future exactly once: only the caller that removes the task from `_admitted` (under
+        `_lock`) sets the result or the error (outside it). False: another caller had resolved it."""
+        with self._lock:
+            if task not in self._admitted:
+                return False
+            self._admitted.discard(task)
+        if error is not None:
+            task.future.set_exception(error)
+        else:
+            assert result is not None
+            task.future.set_result(result)
+        return True
+
+    def _fail_admitted(self, error: PoolError) -> None:
+        """Fail every admitted future, wherever the manager holds its task. Takes `_lock` only for the swap."""
+        with self._lock:
+            tasks, self._admitted = self._admitted, set()
+        for task in tasks:
+            task.future.set_exception(self._failed or error)
+
     def _next_task(self) -> _Task | None:
-        if self._retry:
-            return self._retry.popleft()
-        try:
-            return self._queue.get_nowait()
-        except queue.Empty:
-            return None
+        while True:
+            if self._retry:
+                task = self._retry.popleft()
+            else:
+                try:
+                    task = self._queue.get_nowait()
+                except queue.Empty:
+                    return None
+            with self._lock:
+                if task in self._admitted:  # a task `close` already failed is dropped here
+                    return task
+
+    def _replace(self, old: _Worker, new: _Worker | None) -> None:
+        index = next(i for i, w in enumerate(self._workers) if w is old)
+        if new is None:
+            del self._workers[index]  # the pool is closing: the slot is retired
+        else:
+            self._workers[index] = new
 
     def _run(self) -> None:
         try:
@@ -253,25 +334,32 @@ class DecodePool:
                 if self._wake_r in ready:
                     while self._wake_r.poll():
                         self._wake_r.recv_bytes()
-                for i, w in enumerate(list(self._workers)):
+                    with self._lock:  # after the drain: a poke in between is covered by the dispatch below
+                        self._wake_pending = False
+                for w in list(self._workers):
                     if w.conn in ready and self._read(w):
                         continue
                     if w.proc.sentinel in ready or not w.proc.is_alive():
-                        self._workers[i] = self._on_death(w)
+                        self._replace(w, self._on_death(w))
                 now = self._clock()
-                for i, w in enumerate(list(self._workers)):
+                for w in list(self._workers):
                     if w.task is not None and now >= w.deadline:
-                        self._workers[i] = self._on_timeout(w)
+                        self._replace(w, self._on_timeout(w))
                     elif not w.ready and now >= w.started + self._start_limit:
                         # a worker that never reports ready (a hung import, a stuck spawn) is killed and counted as a
                         # startup failure, so the pool fails after the same bound as for workers that exit early
-                        self._workers[i] = self._on_death(w, start_limit_hit=True)
+                        self._replace(w, self._on_death(w, start_limit_hit=True))
         except BaseException as exc:  # noqa: BLE001  the manager must never die silently with work pending
-            self._failed = PoolError(f"the decode pool stopped: {exc!r}")
-            self._fail_pending(self._failed)
+            failure = PoolError(f"the decode pool stopped: {exc!r}")
+            failure.__cause__ = exc  # a waiting consumer's error carries the cause (H4)
+            self._failed = failure
+            self._fail_admitted(failure)
+            raise  # kept on the manager's record: `close` raises a terminal one after its confirmation
 
     def _dispatch(self) -> None:
         for w in self._workers:
+            if self._stop.is_set():
+                return
             if w.ready and w.task is None:
                 task = self._next_task()
                 if task is None:
@@ -298,10 +386,10 @@ class DecodePool:
             return True
         task, w.task = w.task, None
         if task is not None and isinstance(message, Analysis):
-            task.future.set_result(message)
+            self._resolve(task, result=message)
         return True
 
-    def _on_death(self, w: _Worker, *, start_limit_hit: bool = False) -> _Worker:
+    def _on_death(self, w: _Worker, *, start_limit_hit: bool = False) -> _Worker | None:
         """A worker is gone. `start_limit_hit`: the parent killed it because it was not ready within
         `integrity.worker_start_timeout_s` (otherwise it exited or crashed by itself); only the message differs."""
         if not w.ready:
@@ -320,9 +408,7 @@ class DecodePool:
                 self._failed = PoolError(
                     f"decode workers cannot start: {self._startup_failures} workers in a row failed, the last one {cause}"
                 )
-                if task is not None:
-                    task.future.set_exception(self._failed)
-                self._fail_pending(self._failed)
+                self._fail_admitted(self._failed)
                 self._stop.set()
                 return w
         elif task is not None:
@@ -330,7 +416,9 @@ class DecodePool:
             if task.attempts <= self._retries:
                 self._retry.append(task)
             else:
-                task.future.set_result(Analysis(unknown_facts("unprocessed", "worker_crash"), None, None, 1))
+                self._resolve(
+                    task, result=Analysis(unknown_facts("unprocessed", "worker_crash"), None, None, 1)
+                )
         return self._spawn()
 
     @staticmethod
@@ -344,11 +432,13 @@ class DecodePool:
         except (EOFError, OSError, ValueError):
             pass
 
-    def _on_timeout(self, w: _Worker) -> _Worker:
+    def _on_timeout(self, w: _Worker) -> _Worker | None:
         task = w.task
         self._reap(w)
         if task is not None:
-            task.future.set_result(Analysis(unknown_facts("unprocessed", "decode_timeout"), None, None, 1))
+            self._resolve(
+                task, result=Analysis(unknown_facts("unprocessed", "decode_timeout"), None, None, 1)
+            )
         return self._spawn()
 
     def _reap(self, w: _Worker) -> None:
@@ -367,33 +457,26 @@ class DecodePool:
         except OSError:
             pass
 
-    def _kill_all(self) -> None:
-        for w in self._workers:
-            if w.ready and w.task is None and w.proc.is_alive():
-                try:
-                    w.conn.send_bytes(b"")  # polite stop first; the reap below makes sure
-                except (OSError, ValueError):
-                    pass
-        for w in self._workers:
-            self._reap(w)
-        self._workers = []
-
-    def _fail_pending(self, error: PoolError) -> None:
-        for w in self._workers:
-            if w.task is not None and not w.task.future.done():
-                w.task.future.set_exception(error)
-                w.task = None
-        for task in list(self._retry):
-            if not task.future.done():
-                task.future.set_exception(error)
-        self._retry.clear()
-        while True:
-            try:
-                task = self._queue.get_nowait()
-            except queue.Empty:
+    def _reap_started(self) -> list[int]:
+        """Terminate, then kill, every started process without an exit code, each round inside one `KILL_GRACE_S`
+        deadline whatever the number of workers. Returns the PIDs still without an exit code. Safe beside the
+        manager's own `_reap` of one of them: a signal to an exited process is a no-op and the exit code is stored
+        by whichever wait saw it."""
+        with self._lock:
+            procs = list(self._started)
+        for action in ("terminate", "kill"):
+            live = [p for p in procs if p.exitcode is None]
+            if not live:
                 break
-            if not task.future.done():
-                task.future.set_exception(error)
+            for p in live:
+                try:
+                    getattr(p, action)()
+                except OSError:
+                    pass  # it exited between the check and the signal
+            deadline = time.monotonic() + KILL_GRACE_S
+            for p in live:
+                p.join(max(0.0, deadline - time.monotonic()))
+        return [p.pid for p in procs if p.exitcode is None]
 
 
 class InlinePool:

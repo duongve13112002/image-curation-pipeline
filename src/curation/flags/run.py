@@ -23,6 +23,7 @@ import pyarrow as pa
 
 from curation.dedup.stagehash import canonical, library_versions
 from curation.storage import ShardState, Storage, shard_id_for
+from curation.teardown import safe_point
 from curation.timing import Meter, record_pass, timing_doc
 
 from .errors import FlagsInputError, FlagsStale
@@ -165,6 +166,7 @@ def run_flags(
         result = compute_flags(settings, x)
         report = _flags_report(result, len(x.content_ids), x.content_ids)
         table = _flags_table(result, x.content_ids)
+    safe_point(SAFE_POINT)  # immediately before the writer opens; never inside the compute or the writer (J5)
     with meter.span("write_s"), store.shard_writer(FLAGS_STAGE, shard, stage_hash, digest) as w:
         w.write_parquet(FLAGS_FILE, table)
         w.write_bytes(FLAGS_REPORT_FILE, _json(report))
@@ -269,6 +271,7 @@ def run_dedup_rep(
     }
     report = {"counts": counts, "representative_order": list(settings.representative_order)}
     meter.add("compute_s", meter.now() - compute_started)
+    safe_point(SAFE_POINT)  # immediately before the writer opens (J5)
     with meter.span("write_s"), store.shard_writer(REP_STAGE, shard, stage_hash, digest) as w:
         w.write_parquet(REP_FILE, result.table)
         w.write_bytes(REP_REPORT_FILE, _json(report))
@@ -279,4 +282,10 @@ def run_dedup_rep(
 def run_s5(store: Storage, settings: FlagsSettings, *, provider: InputProvider | None = None) -> S5Summary:
     """S5 `flags`, then the representative stage on its result."""
     src = provider or StorageFlagInputs(store, settings)
-    return S5Summary([run_flags(store, settings, provider=src), run_dedup_rep(store, settings, provider=src)])
+    safe_point(SAFE_POINT)  # before the first phase
+    flags = run_flags(store, settings, provider=src)
+    safe_point(SAFE_POINT)  # between the phases: `flags` is committed, a rerun resumes it
+    return S5Summary([flags, run_dedup_rep(store, settings, provider=src)])
+
+
+SAFE_POINT = "S5 flags"  # protocol-bound: the stage named by a cooperative stop

@@ -9,10 +9,11 @@ import queue
 import threading
 from collections import Counter
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any
 
 from curation.storage import Storage, adopt_preflight
-from curation.teardown import Teardown, attach, join_threads
+from curation.teardown import Body, Teardown, attach, safe_point, wait_ended
 from curation.timing import record_pass
 
 from . import thumbs
@@ -272,30 +273,26 @@ def run_decode_pass(
             with lock:
                 report.shards.append(shard_report)
 
+    # every thread body has its completion record (`teardown.Body`) before the first start
     producers = [
-        threading.Thread(
-            target=produce, args=(spec.id, n, place), name=f"decode-list-{n}-{place}", daemon=True
-        )
+        Body(f"decode-list-{n}-{place}", partial(produce, spec.id, n, place))
         for n, spec in enumerate(settings.sources)
         for place in places[spec.id]
     ]
-    consumers = [
-        threading.Thread(target=consume, name=f"decode-shard-{n}", daemon=True) for n in range(consumers_n)
-    ]
+    consumers = [Body(f"decode-shard-{n}", consume) for n in range(consumers_n)]
     try:
-        for t in (*consumers, *producers):
-            t.start()
-        for t in producers:
-            join_interruptible(t, stop)
+        for body in (*consumers, *producers):
+            body.start()
+        _pace(producers, stop)
         for _ in consumers:  # one end marker per consumer, after every plan
             while not stop.is_set():
+                safe_point(SAFE_POINT)
                 try:
                     plans.put(None, timeout=QUEUE_POLL_S)
                     break
                 except queue.Full:
                     continue
-        for t in consumers:
-            join_interruptible(t, stop)
+        _pace(consumers, stop)
         if not errors and not stop.is_set():  # every shard of every source has committed
             _write_indexes(store, places, stage_hash, report)
     except BaseException as exc:
@@ -303,31 +300,23 @@ def run_decode_pass(
         raise
     finally:
         stop.set()
-        joined: list[bool] = []
 
         def close_pool() -> None:
-            # first: pending decodes fail, so a thread waiting on one wakes up and exits. `DecodePool.close` runs
-            # every part and can be called again: a close that did not finish is finished here, before the joins
-            if not (own_pool and active is not None):
-                return
-            try:
+            # first: pending decodes fail, so a thread waiting on one wakes up and exits. One close: it confirms by
+            # records (the manager's body ended, every started worker has an exit code) or raises naming what is
+            # unresolved (`decode pool unresolved`), which fails the pass
+            if own_pool and active is not None:
                 active.close()
-            except BaseException:
-                active.close()
-                raise
 
-        def join_all() -> None:
-            # every thread, to its end, through repeated interrupts: they publish shards on the caller's store
-            try:
-                join_threads((*producers, *consumers))
-            finally:
-                if not any(t.is_alive() for t in (*producers, *consumers)):
-                    joined.append(True)
+        def wait_threads() -> None:
+            # every producer and consumer, to its recorded end: they publish shards on the caller's store. No join
+            # and no deadline: a thread cannot be killed, and the store is closed only after this pass returned
+            wait_ended((*producers, *consumers), poll_s=QUEUE_POLL_S)
 
         def write_timing() -> None:
-            # T-030: the pass's only timing write, optional and last, only once no thread can publish a shard;
-            # `record_pass` turns every `Exception` into the note
-            if not joined:
+            # T-030: the pass's only timing write, optional and last, only once no thread can publish a shard (every
+            # record settled); `record_pass` turns every `Exception` into the note
+            if not all(body.settled for body in (*producers, *consumers)):
                 report.timing_note = "timing not recorded: a decode thread was not seen to end"
                 return
             report.timing_key, report.timing_note = record_pass(
@@ -340,7 +329,7 @@ def run_decode_pass(
             seq.run(
                 [
                     ("close the decode pool", close_pool),
-                    ("join the decode threads", join_all),
+                    ("wait for the decode threads", wait_threads),
                     ("pass timing", write_timing),
                 ]
             )
@@ -401,7 +390,17 @@ def _write_indexes(
             notes[source_id] = sweep_index(store, source_id, place)
 
 
-def join_interruptible(thread: threading.Thread, stop: threading.Event) -> None:
-    """Join a thread but give up waiting when `stop` is set (the caller's `finally` joins them all)."""
-    while thread.is_alive() and not stop.is_set():
-        thread.join(timeout=QUEUE_POLL_S)
+SAFE_POINT = "S0/S1 decode"  # protocol-bound: the stage named by a cooperative stop
+
+
+def _pace(bodies: list[Body], stop: threading.Event) -> None:
+    """The coordinator's pacing wait and its safe point: poll the completion records until every body is settled or
+    `stop` is set (the caller's `finally` then waits for them all). A recorded stop raises `Cancelled` here; `stop`
+    is then set, producers stop at their `plans.put` poll and consumers at their `plans.get` poll (a shard
+    boundary). The wait only observes: nothing is decided from a join or from `is_alive()`."""
+    while not stop.is_set():
+        safe_point(SAFE_POINT)
+        waiting = next((body for body in bodies if not body.settled), None)
+        if waiting is None:
+            return
+        waiting.ended.wait(QUEUE_POLL_S)

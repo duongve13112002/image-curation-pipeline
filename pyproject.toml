@@ -25,7 +25,7 @@ dependencies = [
 ]
 
 [project.scripts]
-curate = "curation.cli:main"
+curate = "curation.cli:entry"
 
 [tool.setuptools.packages.find]
 where = ["src"]

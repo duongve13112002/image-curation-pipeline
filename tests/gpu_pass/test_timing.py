@@ -438,20 +438,23 @@ def test_d3_an_interrupted_sampler_start_still_reaps_the_child(root: Path) -> No
 
 
 class UnstartableThread(threading.Thread):
-    """test-only: the reader thread's own `start` is interrupted, so it never runs."""
+    """test-only: the reader thread cannot be started, so it never runs."""
 
     def start(self) -> None:
-        raise KeyboardInterrupt
+        raise RuntimeError("can't start new thread")
 
 
-def test_d3_a_reader_interrupted_in_its_start_leaves_a_stoppable_sampler(monkeypatch: Any) -> None:
+def test_d3_a_reader_that_cannot_start_leaves_a_stoppable_sampler(monkeypatch: Any) -> None:
+    # T-030 extra round 2: the reader is a completion record (`teardown.Body`); a start that raised an `Exception`
+    # leaves it settled (the thread never ran), so the stop releases the sampler without waiting for a reader
     proc = FakeSmi([])
     sampler = UtilizationSampler("nvidia-smi", 1.0, [0], popen=lambda argv: proc)
     monkeypatch.setattr("curation.timing.threading.Thread", UnstartableThread)
-    with pytest.raises(KeyboardInterrupt):
+    with pytest.raises(RuntimeError, match="can't start new thread"):
         sampler.start()
     monkeypatch.undo()
-    sampler.stop()  # never-started reader: nothing to join, no RuntimeError
+    assert not sampler.reader_alive
+    sampler.stop()  # never-started reader: nothing to wait for
     assert proc.calls == ["terminate", "wait"] and sampler._proc is None
 
 
@@ -580,18 +583,26 @@ def test_r5_an_interval_beyond_the_millisecond_range_is_refused_and_a_bad_launch
 
 
 class LateThread(threading.Thread):
-    """test-only: the reader body runs only when `stop` joins it (a reader slower than a fast stop)."""
+    """test-only: the reader body runs only once the child was told to stop (a reader slower than a fast stop)."""
 
-    def start(self) -> None:
-        pass
+    gate = threading.Event()
 
-    def join(self, timeout: float | None = None) -> None:
-        self.run()
+    def run(self) -> None:
+        LateThread.gate.wait(30)
+        super().run()
 
 
 def test_r6_a_fast_stop_keeps_the_samples_and_an_early_exit_is_reported(root: Path, monkeypatch: Any) -> None:
+    LateThread.gate.clear()
     monkeypatch.setattr("curation.timing.threading.Thread", LateThread)
     proc = FakeSmi(["0, 87, 1024\n"])
+    told = proc.terminate
+
+    def terminate() -> None:
+        told()
+        LateThread.gate.set()  # only now does the reader first run: `stop` waits for its completion record
+
+    proc.terminate = terminate  # type: ignore[method-assign]
     sampler = UtilizationSampler("nvidia-smi", 1.0, [0], popen=lambda argv: proc, clock=lambda: 1.0)
     sampler.start()
     sampler.stop()
@@ -1003,29 +1014,11 @@ def test_d1_an_interrupted_worker_join_never_skips_another_worker_and_a_live_wor
     assert "error: worker 1 (pid 12) is still running: stop it by that PID" in oc._evidence_lines(report)
 
 
-class JoinInterrupted:
-    """test-only: a reader thread whose first join is interrupted."""
-
-    def __init__(self, thread: threading.Thread) -> None:
-        self.thread = thread
-        self.joins = 0
-
-    def join(self, timeout: float | None = None) -> None:
-        self.joins += 1
-        if self.joins == 1:
-            raise KeyboardInterrupt
-        self.thread.join(timeout)
-
-    def is_alive(self) -> bool:
-        return self.thread.is_alive()
-
-
-def test_d1_two_interrupts_across_the_sampler_stops_still_finish_the_cleanup() -> None:
-    proc = InterruptedSmi([])  # Ctrl-C in the graceful wait of the first stop
+def test_d1_an_interrupt_in_the_sampler_stop_still_finishes_the_cleanup() -> None:
+    # T-030 extra round 2: the reader is waited for on its completion record, so there is no join left to interrupt
+    proc = InterruptedSmi([])  # a terminal exception in the graceful wait of the first stop
     sampler = UtilizationSampler("smi", 0.5, [0], popen=lambda argv: proc)
     sampler.start()
-    assert sampler._reader is not None
-    sampler._reader = cast(Any, JoinInterrupted(sampler._reader))  # and Ctrl-C again in the reader join
     report = gp_run.PassReport("h")
     with pytest.raises(KeyboardInterrupt):
         gp_run._stop_sampler(sampler, report)
@@ -1082,74 +1075,52 @@ def test_d1_a_reader_still_running_after_its_join_stays_owned_and_fails_the_pass
     assert not samplers[0].owned and stream.closed and _timing_threads() == []
 
 
-def test_d1_a_decode_pool_close_that_fails_midway_still_fails_the_pending_work_and_can_be_finished(
-    monkeypatch: Any,
-) -> None:
+class NoExitCode:
+    """test-only: a started worker process that has no exit code until the test gives it one."""
+
+    pid = 4242
+    exitcode: int | None = None
+
+    def terminate(self) -> None:
+        pass
+
+    def kill(self) -> None:
+        pass
+
+    def join(self, timeout: float | None = None) -> None:
+        pass
+
+
+def test_g3_a_decode_pool_close_fails_the_pending_work_first_and_completes_only_on_exit_codes() -> None:
     import multiprocessing
     import queue as queue_mod
     from collections import deque
     from concurrent.futures import Future
 
     from curation.decode import pool as pool_mod
+    from curation.teardown import Body
 
-    # test-only: only the state `close` uses, no worker process
+    # test-only: only the state `close` uses; the worker is `NoExitCode`, the manager body never started (settled)
     pool = pool_mod.DecodePool.__new__(pool_mod.DecodePool)
     pool._lock, pool._closed, pool._close_done = threading.Lock(), False, False
     pool._stop, pool._workers, pool._retry = threading.Event(), [], deque()
-    pool._queue = queue_mod.Queue()
+    pool._queue, pool._failed, pool._starting, pool._wake_pending = queue_mod.Queue(), None, 0, False
     pool._wake_r, pool._wake_w = multiprocessing.Pipe(duplex=False)
+    pool._manager = Body("decode-pool", lambda: None)
+    proc = NoExitCode()
+    pool._started = [proc]
     waiting: Future[Any] = Future()
-    pool._queue.put(pool_mod._Task(b"x", waiting))
-    reaps: list[int] = []
-
-    def kill_all() -> None:
-        reaps.append(1)
-        if len(reaps) == 1:
-            raise OSError("reap failed")
-
-    monkeypatch.setattr(pool, "_kill_all", kill_all)
-    with pytest.raises(OSError, match="reap failed"):
-        pool.close()
-    assert isinstance(waiting.exception(timeout=0), pool_mod.PoolError)  # a thread waiting on it wakes up
-    pool.close()  # the first close did not finish: this one runs every part again, to the end
-    assert len(reaps) == 2
+    task = pool_mod._Task(b"x", waiting)
+    pool._admitted = {task}
+    pool._queue.put(task)
+    with pytest.raises(pool_mod.PoolError, match=r"decode pool unresolved.*\[4242\]"):
+        pool.close()  # terminate and kill were sent, no exit code was seen: not a completed close
+    assert isinstance(waiting.exception(timeout=0), pool_mod.PoolError)  # a waiting thread woke up first
+    assert not pool._close_done and not pool._wake_r.closed  # every handle is kept: close can be called again
+    proc.exitcode = 0
+    pool.close()  # now every started process has an exit code and the manager's record is settled
+    assert pool._close_done and pool._wake_r.closed
     pool.close()  # finished: a no-op
-    assert len(reaps) == 2
-
-
-def test_d1_the_store_stays_open_until_the_stage_threads_left_by_a_second_ctrl_c_have_ended() -> None:
-    from concurrent.futures import Future
-
-    from curation.cli import compose
-    from curation.cli import outcome as oc
-
-    started, release = threading.Event(), threading.Event()
-
-    def slow() -> list[Any]:
-        started.set()
-        release.wait(30)
-        return [oc.Outcome("slow", oc.DONE)]
-
-    def ctrl_c() -> list[Any]:
-        started.wait(30)
-        raise KeyboardInterrupt  # `_wave` asks this future twice: the first and the second Ctrl-C
-
-    closed: list[str] = []
-    store = cast(Any, type("Store", (), {"close": lambda self, run_id: closed.append(run_id)})())
-    unsettled: list[Future[Any]] = []
-    try:
-        steps = [compose.Step("ctrl-c", ctrl_c), compose.Step("slow", slow)]
-        by_name = compose.run_steps(steps, parallel=True, unsettled=unsettled)
-        assert by_name["slow"][0].status == oc.FAILED and [f.done() for f in unsettled] == [False]
-        compose._close_when_settled(store, "r", unsettled)
-        assert closed == []  # a stage thread still runs its teardown on the store
-    finally:
-        release.set()
-    unsettled[0].result(timeout=30)
-    deadline = time.monotonic() + 10
-    while not closed and time.monotonic() < deadline:
-        time.sleep(0.01)
-    assert closed == ["r"]  # closed once, after the last stage thread ended
 
 
 def _publish_then_interrupt(writer: Any) -> None:

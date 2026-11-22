@@ -1,26 +1,38 @@
 """Ordered teardown of a pass (T-030 Part 1): every step runs, in a fixed order, whatever an earlier step did.
 
 A pass ends with required steps (stop the workers, stop the sampler, the VRAM return check) and optional ones (evidence
-writes). Written as statements of one `finally`, a step that raises or is interrupted decides whether the next one
-runs. `Teardown.run` gives each step its own `try/finally` (by recursion, so the interpreter guarantees the next step,
-not a loop an interrupt could leave); a step's `Exception` is recorded and an interrupt (a `BaseException` that is not
-an `Exception`: `KeyboardInterrupt`, `SystemExit`) is held. `Teardown.resolve` then names the one exception the pass
-raises; every other failure is a text line the pass report keeps, written the moment it happens. The recursion
-halves the step list, so the interpreter's `finally` guarantee holds at a small stack depth.
+writes). Written as statements of one `finally`, a step that raises decides whether the next one runs. `Teardown.run`
+gives each step its own `try/finally` (by recursion, so the interpreter guarantees the next step); a step's
+`Exception` is recorded and a terminal exception (a `BaseException` that is not an `Exception`: `KeyboardInterrupt`,
+`SystemExit`, the cooperative `Cancelled`) is held. `Teardown.resolve` then names the one exception the pass raises;
+every other failure is a text line the pass report keeps, written the moment it happens. The recursion halves the
+step list, so the interpreter's `finally` guarantee holds at a small stack depth.
 
-The helper orders step entry only. A step that owns a resource finishes it or accounts for it itself: a thread is
-joined to its end through repeated interrupts (`finish`, `join_threads`), a process is checked for liveness."""
+Completion is proved by records, never by a join (extra round 2): a `Body` wraps one thread body and sets `ended`
+in its own `finally`; a waiter polls that record (`wait_ended`), re-reading the predicate every poll, so no wake-up
+can be lost and nothing is decided from `is_alive()`, `done()` or a join that returned. Under cooperative
+cancellation (`curation.cancel`) no thread of a run receives an asynchronous exception, so a body's `finally` is
+its positive record. A process is proved ended by the exit code its OS wait stored."""
 
 from __future__ import annotations
 
+import sys
 import threading
+import time
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
+from typing import Any, Protocol
+
+from curation import cancel
+from curation.cancel import POLL_S, Cancelled
 
 Step = tuple[str, Callable[[], None]]
 
 PRIMARY = "pass"  # protocol-bound: label of the pass's own error in a diagnostic line
 COLLECTED = "stage"  # protocol-bound: label of an error the stage collected from its threads
+
+safe_point = cancel.check  # a stage's safe point: raises `Cancelled` when a stop was recorded
+child_start = cancel.children.starting  # announce a child start; `adopt` the handle when the start returns
 
 
 def is_interrupt(exc: BaseException) -> bool:
@@ -42,50 +54,102 @@ def attach(exc: BaseException, report: object) -> None:
         pass
 
 
-def replaced_interrupt(exc: BaseException, outer: BaseException | None) -> BaseException | None:
-    """The interrupt `exc` replaced while a cleanup ran: the first non-`Exception` on its `__context__` chain, up to
-    (never including) `outer`, the exception that was already being handled when the operation began."""
-    seen: set[int] = set()
-    link = exc.__context__
-    while link is not None and link is not outer and id(link) not in seen:
-        if is_interrupt(link):
-            return link
-        seen.add(id(link))
-        link = link.__context__
-    return None
+def terminal_in(exc: BaseException, outer: BaseException | None = None) -> BaseException | None:
+    """The terminal exception `exc` hides: the oldest non-`Exception` reachable from it over `__context__` and
+    `__cause__` (cycle-guarded), never through `outer`, the exception that was already in flight when the operation
+    began. None when there is none; `exc` itself is not looked at."""
+    seen = {id(exc)}
+    found: BaseException | None = None
+    found_depth = 0
+    stack: list[tuple[BaseException, int]] = [(exc, 0)]
+    while stack:
+        node, depth = stack.pop()
+        for link in (node.__context__, node.__cause__):
+            if link is None or link is outer or id(link) in seen:
+                continue
+            seen.add(id(link))
+            if is_interrupt(link) and depth + 1 > found_depth:
+                found, found_depth = link, depth + 1
+            stack.append((link, depth + 1))
+    return found
 
 
-def finish(action: Callable[[], None], on_interrupt: Callable[[BaseException], None]) -> None:
-    """Run a resumable `action` (a thread join, an executor wait) to its end through repeated interrupts: each one is
-    handed to `on_interrupt` and the action is called again. A thread cannot be killed, so only its end keeps what it
-    uses (the shared store) valid; the process ends when it ends, as it would anyway for a non-daemon thread. An
-    `Exception` propagates."""
-    while True:
+replaced_interrupt = terminal_in  # the name of extra round 1 (both chains since round 2)
+
+
+def raise_hidden(exc: BaseException, outer: BaseException | None = None) -> None:
+    """First statement of an `except Exception` that turns the error into a note: when `exc` hides a terminal
+    exception (`terminal_in`), raise that one, with `exc` as its note, instead of going on."""
+    hidden = terminal_in(exc, outer)
+    if hidden is not None:
+        hidden.add_note(f"hidden by: {describe(exc)}")
+        raise hidden
+
+
+class Body:
+    """The completion record of one thread body. `ended` is set in the body's own `finally`, after `result` or
+    `error` was stored, whatever the target did. `settled`: the body ended, or it never ran (never started, or the
+    thread start raised an `Exception`); any other body is unsettled until `ended`. There is no revoke."""
+
+    def __init__(self, name: str, target: Callable[[], Any]) -> None:
+        self.name = name
+        self._target = target
+        self.ended = threading.Event()
+        self.started = False
+        self.result: Any = None
+        self.error: BaseException | None = None
+        self.thread: threading.Thread | None = None
+
+    def run(self) -> None:
         try:
-            action()
-            return
+            self.result = self._target()
+        except BaseException as exc:  # noqa: BLE001 - recorded; the owner of the record decides what it means
+            self.error = exc
+        finally:
+            self.ended.set()
+
+    def start(self) -> None:
+        """Run the body on a daemon thread named after the record. A start that raises an `Exception` leaves the
+        record settled (the thread never ran) and propagates."""
+        self.thread = threading.Thread(target=self.run, name=self.name, daemon=True)
+        self.started = True
+        try:
+            self.thread.start()
         except Exception:
+            self.started = False
             raise
-        except BaseException as exc:  # noqa: BLE001 - held by the caller, raised after the action ended
-            on_interrupt(exc)
+
+    @property
+    def settled(self) -> bool:
+        return self.ended.is_set() or not self.started
 
 
-def join_threads(threads: Iterable[threading.Thread]) -> None:
-    """Join every started thread to its end. An interrupt in one join neither skips the later joins nor ends this
-    one early; the first interrupt is raised after the last thread ended."""
-    held: list[BaseException] = []
-    for thread in threads:
-        if thread.ident is not None:  # never started (a start loop that was interrupted): nothing to join
-            finish(thread.join, held.append)
-    if held:
-        raise held[0]
+class Record(Protocol):
+    """What a wait needs of a completion record: `Body`, or a stage's own record (S3 `ParentStep`)."""
+
+    ended: threading.Event
+
+    @property
+    def settled(self) -> bool: ...
+
+
+def wait_ended(bodies: Iterable[Record], *, poll_s: float = POLL_S, deadline: float | None = None) -> bool:
+    """Poll until every body is settled; False when `deadline` (monotonic) passed first. The predicate is re-read
+    every `poll_s`: nothing is taken from a join or from `is_alive()`."""
+    records = list(bodies)
+    while True:
+        waiting = next((b for b in records if not b.settled), None)
+        if waiting is None:
+            return True
+        if deadline is not None and time.monotonic() >= deadline:
+            return False
+        waiting.ended.wait(poll_s)
 
 
 @dataclass
 class Teardown:
     """One teardown sequence. `primary`: what the pass body raised, if anything. `diagnostics`: the report's list of
-    secondary errors; each step failure is appended as `step: Type: message` when it happens, so it is kept even if
-    an interrupt later lands between two steps."""
+    secondary errors; each step failure is appended as `step: Type: message` when it happens."""
 
     primary: BaseException | None = None
     diagnostics: list[str] = field(default_factory=list)
@@ -107,21 +171,29 @@ class Teardown:
             self.run(steps[mid:])
 
     def _one(self, name: str, action: Callable[[], None]) -> None:
+        # in flight before the step: never mistaken for the step's own
+        outer = sys.exception() or self.primary
         try:
             action()
-        except BaseException as exc:  # noqa: BLE001 - recorded (an interrupt: held); `resolve` raises the right one
-            self.failures.append((name, exc))
-            self._lines[id(exc)] = f"{name}: {describe(exc)}"
-            self.diagnostics.append(self._lines[id(exc)])
+        except BaseException as exc:  # noqa: BLE001 - recorded (a terminal one: held); `resolve` raises the right one
+            # an ordinary error that hides a terminal one (a cleanup that raised over an interrupt, a wrapper raised
+            # `from` it) is recorded as that terminal one: it must not become a note of an ordinary failure
+            kept = exc if is_interrupt(exc) else terminal_in(exc, outer) or exc
+            if kept is not exc:
+                kept.add_note(f"hidden by: {describe(exc)}")
+            self.failures.append((name, kept))
+            self._lines[id(kept)] = f"{name}: {describe(kept)}"
+            self.diagnostics.append(self._lines[id(kept)])
 
     def ok(self, name: str) -> bool:
         return all(step != name for step, _ in self.failures)
 
     def resolve(self, collected: Sequence[BaseException] = ()) -> BaseException | None:
         """The exception the pass raises, or None. Order: the pass's own error, the errors the stage collected from
-        its threads (`collected`), the step failures in step order; the first interrupt among them wins (a Ctrl-C
-        during teardown outranks an earlier ordinary error: returning that error would let the caller go on), else
-        the first of them. Every other one stays in `diagnostics` and is added to the chosen one as a note."""
+        its threads (`collected`), the step failures in step order. The first terminal one that is not `Cancelled`
+        wins (a real `SystemExit` or `KeyboardInterrupt` outranks the vehicle of a cooperative stop), else the
+        first `Cancelled`, else the first of them all. Every other one stays in `diagnostics` and is added to the
+        chosen one as a note."""
         candidates: list[tuple[str, BaseException]] = []
         if self.primary is not None:
             candidates.append((PRIMARY, self.primary))
@@ -129,7 +201,10 @@ class Teardown:
         candidates.extend(self.failures)
         if not candidates:
             return None
-        chosen = next((exc for _, exc in candidates if is_interrupt(exc)), candidates[0][1])
+        terminal = [exc for _, exc in candidates if is_interrupt(exc)]
+        chosen = next((exc for exc in terminal if not isinstance(exc, Cancelled)), None)
+        if chosen is None:
+            chosen = terminal[0] if terminal else candidates[0][1]
         lines: list[str] = []
         for name, exc in candidates:
             line = self._lines.get(id(exc))

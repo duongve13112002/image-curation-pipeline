@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import queue
 import shutil
+import sys
 import time
 from collections import Counter, deque
 from collections.abc import Callable
@@ -18,7 +19,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from curation.storage import Storage, adopt_preflight
-from curation.teardown import Teardown, attach, describe
+from curation.teardown import Teardown, attach, describe, raise_hidden, safe_point, terminal_in
 from curation.timing import SAMPLER_STOP_TRIES, UtilizationSampler, record_pass, utilization_key, write_table
 
 if TYPE_CHECKING:
@@ -389,6 +390,9 @@ def drive(
                 return
 
     while pending or in_flight:
+        # the safe point of the pass (T-030 extra round 2): between rounds no shard of this thread is half written;
+        # a recorded Ctrl-C raises `Cancelled` here and the pass's `finally` runs the whole teardown
+        safe_point("S2 gpu_pass")
         for wid in sorted(idle):
             if not pending:
                 break
@@ -447,9 +451,11 @@ def _make_sampler(
 ) -> UtilizationSampler | None:
     """Build (never start) the optional sampler. Evidence only: any `Exception` is a `sampler_note`, no samples."""
     assert settings.profiling_sample_s is not None
+    outer = sys.exception()
     try:
         sampler = make(settings.profiling_sample_s, [d for d in chosen if d is not None])
     except Exception as exc:  # noqa: BLE001 - evidence only, reported
+        raise_hidden(exc, outer)  # a terminal exception an ordinary error replaced is never a note (G4)
         report.sampler_note = f"the sampler did not start: {type(exc).__name__}: {exc}"
         return None
     if sampler is None:
@@ -460,19 +466,24 @@ def _make_sampler(
 def _start_sampler(sampler: UtilizationSampler, report: PassReport) -> bool:
     """Start a sampler the pass already owns (its `finally` stops it, so an interrupt anywhere in a start, after the
     spawn included, still reaps the child). Evidence only: an `Exception` (a refused interval, a failed spawn) is a
-    `sampler_note`, the started part is stopped here and False tells the pass to drop the sampler."""
+    `sampler_note`, the started part is stopped here and False tells the pass to drop the sampler. The pass keeps a
+    sampler whose stop returned without finishing the cleanup (`owned`: a child or a reader is left), so its
+    `finally` stops it again and reports what remains (H2)."""
+    outer = sys.exception()
     try:
         sampler.start()
         report.sampler_pid = sampler.pid
         return True
     except Exception as exc:  # noqa: BLE001 - evidence only, reported
+        raise_hidden(exc, outer)  # the pass's `finally` owns the sampler and stops it
         report.sampler_note = f"the sampler did not start: {type(exc).__name__}: {exc}"
         try:
             sampler.stop()
         except Exception as stop_exc:  # noqa: BLE001 - reported with the start failure
+            raise_hidden(stop_exc, outer)
             report.sampler_note += f"; stopping it failed: {type(stop_exc).__name__}: {stop_exc}"
             return True  # a child that may outlive this stays owned: the pass's `finally` stops it again
-        return False
+        return sampler.owned
 
 
 def _add_sampler_notes(report: PassReport, notes: list[str]) -> None:
@@ -490,11 +501,17 @@ def _stop_sampler(sampler: UtilizationSampler | None, report: PassReport) -> Non
         report.sampler_pid = sampler.pid  # spawned, but the start was interrupted before it returned
     notes: list[str] = []
     held: list[BaseException] = []
+    outer = sys.exception()
 
     def attempt(action: Callable[[], None]) -> None:
         try:
             action()
         except Exception as exc:  # noqa: BLE001 - reported; `owned` decides whether cleanup is complete
+            hidden = terminal_in(exc, outer)
+            if hidden is not None:
+                # a terminal exception an ordinary error replaced: held like a raw one (G4)
+                held.append(hidden)
+                return
             notes.append(f"stopping the sampler failed: {type(exc).__name__}: {exc}")
         except BaseException as exc:  # noqa: BLE001 - held: the bounded reap finishes before it propagates
             held.append(exc)
@@ -530,6 +547,7 @@ def _keep_samples(
     if sampler is None or sampler.owned or sampler.reader_alive:
         return  # no evidence file from a sampler still running (the report names what is left)
     notes: list[str] = []
+    outer = sys.exception()
     try:
         if sampler.early_exit is not None:
             notes.append(f"the sampler exited before the pass ended (return code {sampler.early_exit})")
@@ -541,6 +559,7 @@ def _keep_samples(
         write_table(store, key, sampler.table())
         report.sampler_key = key
     except Exception as exc:  # noqa: BLE001 - evidence only, reported
+        raise_hidden(exc, outer)
         notes.append(f"sampler evidence not kept: {type(exc).__name__}: {exc}")
     except BaseException:
         notes.append("the samples write was interrupted: its file exists only if the commit had completed")

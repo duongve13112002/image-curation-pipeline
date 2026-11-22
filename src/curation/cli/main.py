@@ -3,22 +3,39 @@
 Modes: score, route, review-export, review-run, review-import, decide, context-export (stage chains of `compose.py`) and fit (passed through, unchanged
 arguments, to `python -m curation.fit`). `apply` is the separate apply script and is not a mode here. A mode refuses, with the
 key paths named, only the sentinels of keys its own stages read (`curation.profile.MODES`). The command never moves, copies or
-deletes an image. Exit codes: 0 every stage done or resumed, 1 refused, 2 bad command line, 3 a stage failed, 4 a `not_run`
-is present (docs/run-guide.md).
+deletes an image. Exit codes: 0 every stage done or resumed, 1 refused (or the forced exit of a third Ctrl-C), 2 bad command
+line, 3 a stage failed, 4 a `not_run` is present (docs/run-guide.md).
+
+Ctrl-C (docs/execution.md#ctrl-c): for the run modes the calling thread is a supervisor that only installs the recorder
+(`curation.cancel`), polls the command body and acts on the presses; everything else (profile load, stage imports, the
+store, the stages, the report) is the command body on the daemon thread `curate-command`. `main()` is the in-process
+contract and never hard-exits; `entry()` is the process entry of the `curate` script and of `python -m curation`.
 """
 
 from __future__ import annotations
 
 import argparse
+import os
 import sys
+import threading
+import time
+from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 
+from curation import cancel
 from curation.profile import ProfileError, load_profile
 from curation.profile.paths import run_id_problem
 from curation.profile.problems import Problem
+from curation.teardown import Body, describe
 
 from . import outcome as oc
-from .compose import MODES, PROFILE_MODES, Refused, Runners, default_runners, run_mode
+from .compose import INTERRUPTED, MODES, PROFILE_MODES, RUN_KEY, Refused, Runners, default_runners, run_mode
+
+EXIT_FORCED = oc.EXIT_REFUSED  # protocol-bound: the forced exit of a third Ctrl-C shares exit code 1
+_exit = os._exit  # the hard exit of the process entry (a labelled test seam wraps it)
+_LOCK = threading.Lock()
+_pending: Body | None = None  # the command body of the last supervised `main()`, while it has not ended
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -61,13 +78,35 @@ def _refuse(message: str) -> int:
 
 
 def main(argv: list[str] | None = None, *, runners: Runners | None = None) -> int:
-    """`runners` replaces the stage run functions (tests pass labelled doubles); by default the real ones are loaded."""
+    """The in-process contract: returns the exit code and never hard-exits, also after a forced exit (the command
+    body then finishes its cleanup on its own thread; `pending()` is its record). `runners` replaces the stage run
+    functions (tests pass labelled doubles); by default the real ones are loaded."""
+    return _main(list(sys.argv[1:] if argv is None else argv), runners, hard=False)
+
+
+def entry() -> None:
+    """The process entry (`curate`, `python -m curation`): `main` over `sys.argv`, except that a forced exit ends the
+    process at once (`os._exit`) with the recorder still installed, and every child process ends with this one."""
+    note = cancel.contain_children()
+    if note:
+        print(f"warning: child containment is not active: {note}", file=sys.stderr)
+    sys.exit(_main(list(sys.argv[1:]), None, hard=True))
+
+
+def pending() -> Body | None:
+    """The command body of a `main()` that returned through the forced exit and has not finished its cleanup (it
+    closes the store once every stage body has ended), else None. A caller waits on its `ended`."""
+    with _LOCK:
+        body = _pending
+    return body if body is not None and not body.ended.is_set() else None
+
+
+def _main(args_in: list[str], runners: Runners | None, *, hard: bool) -> int:
     for stream in (sys.stdout, sys.stderr):
         # a folder or file name in any language (R-011) must never crash the report on a console that cannot encode it
         reconfigure = getattr(stream, "reconfigure", None)
         if reconfigure is not None:
             reconfigure(errors="backslashreplace")
-    args_in = list(sys.argv[1:] if argv is None else argv)
     # The mode is decided here and nowhere else: the first argument. The parser below never sees it, so a mode word anywhere
     # else is an option value or an unrecognized argument, never a second opinion about what to run.
     mode = args_in[0] if args_in else ""
@@ -93,6 +132,109 @@ def main(argv: list[str] | None = None, *, runners: Runners | None = None) -> in
             "the mode is written before the options"
         )  # exits 2
     args = _parser().parse_args(args_in[1:])
+    # only the run modes are supervised: help, `apply`, `fit` and `timings` keep the caller's SIGINT handler
+    return _supervise(partial(_command, mode, args, runners), hard=hard)
+
+
+def _poll_hook() -> None:
+    """Called once per supervisor poll, before the presses are read. A labelled test seam; in production: nothing."""
+
+
+def _supervise(command: Callable[[], int], *, hard: bool) -> int:
+    """Run `command` as the command body and observe the presses. This thread never opens, closes, joins, imports or
+    writes to a stream: it polls the body's completion record every `cancel.POLL_S`, queues notices and, at the third
+    handled press, runs the forced route. The caller's handler is restored on every return and raised result; at
+    the hard process entry the forced route never returns."""
+    global _pending
+    with _LOCK:
+        if _pending is not None and not _pending.ended.is_set():
+            return _refuse(
+                "an earlier `curate` command of this process returned through the forced exit and is still "
+                "cleaning up (curation.cli.pending())"
+            )
+        restore = cancel.install()
+        body = Body("curate-command", command)
+        _pending = body
+    notices = cancel.Notices()
+    try:
+        body.start()
+        while not body.ended.wait(cancel.POLL_S):
+            _poll_hook()
+            count = cancel.presses()
+            if count >= cancel.FORCE_AT:
+                return _force(notices, restore, hard=hard)
+            _notify(count, notices)
+            cancel.acknowledge(count)
+    except BaseException:
+        if not body.started:  # the thread never ran: nothing is pending
+            with _LOCK:
+                _pending = None
+        restore()
+        raise
+    # The body ended: its result was decided against the recorder at its own cutoff (`cancel.cutoff`), the same
+    # list this loop reads, so a press recorded before the cutoff is in the result whether or not it was seen here.
+    notices.close(time.monotonic() + cancel.FORCED_STEP_S)
+    restore()
+    cancel.end()
+    with _LOCK:
+        _pending = None
+    if body.error is not None:
+        raise body.error  # a stage's `SystemExit`, an argument error: raised here, after the handler is restored
+    code: int = body.result
+    return code
+
+
+def _notify(count: int, notices: cancel.Notices) -> None:
+    acted = cancel.acted()
+    if acted < cancel.CANCEL_AT <= count:
+        notices.put(
+            "curate: interrupt received; the running stages stop at their next safe point "
+            "(Ctrl-C again lists what still runs)"
+        )
+    if acted < cancel.LIST_AT <= count:
+        lines = [f"  {line}" for line in cancel.outstanding()]
+        tail = "  a third Ctrl-C forces the exit: no teardown is waited for"
+        notices.put("\n".join(["curate: second interrupt; still running:", *lines, tail]))
+
+
+def _force(notices: cancel.Notices, restore: Callable[[], None], *, hard: bool) -> int:
+    """The forced route, on the supervisor, each step inside one `cancel.FORCED_STEP_S` deadline: close child
+    admission and kill every registered child without an exit code by handle; queue the report and wait for it to be
+    written. Then the hard exit (the recorder stays installed through it: a further press is only recorded), or, in
+    process, the caller's handler is restored and 1 is returned while the command body stays the cleanup owner."""
+    cancel.force()
+    cancel.acknowledge(cancel.presses())
+    before = cancel.outstanding()
+    cancel.children.close()
+    swept = cancel.children.sweep(time.monotonic() + cancel.FORCED_STEP_S)
+    lines = ["curate: third interrupt: forced exit, teardown not completed. Still running at that moment:"]
+    lines += [f"  {line}" for line in before]
+    if cancel.phase() == cancel.CLOSING:
+        lines.append("  the storage close had started and was not seen to finish")
+    lines += [f"  {line}" for line in swept]
+    lines.append(
+        "  storage not closed, VRAM return not verified; committed shards stay and a rerun resumes "
+        f"(exit {EXIT_FORCED})"
+    )
+    notices.put("\n".join(lines))
+    notices.drain(time.monotonic() + cancel.FORCED_STEP_S)
+    if hard:
+        _exit(EXIT_FORCED)
+    notices.close(time.monotonic() + cancel.FORCED_STEP_S)
+    restore()
+    return EXIT_FORCED
+
+
+def _command(mode: str, args: argparse.Namespace, runners: Runners | None) -> int:
+    """The command body: everything that can block or print. Every return path takes the result cutoff."""
+    try:
+        return _run(mode, args, runners)
+    finally:
+        cancel.cutoff()
+
+
+def _run(mode: str, args: argparse.Namespace, runners: Runners | None) -> int:
+    cancel.set_phase(cancel.STARTUP)
     root = args.project_root
     profile = args.profile if args.profile.is_absolute() else Path.cwd() / args.profile
     try:
@@ -118,9 +260,16 @@ def main(argv: list[str] | None = None, *, runners: Runners | None = None) -> in
         outcomes = run_mode(mode, config, root.resolve(), args.run_id, stage_runners)
     except Refused as exc:
         return _refuse(str(exc))
+    cancel.set_phase(cancel.REPORT)
     for o in outcomes:
         print(o.text())
     code = oc.exit_code(outcomes)
+    # The result cutoff, immediately before the exit line: a stop recorded before it (the handler's own list, read
+    # here and not through the supervisor) makes the result a failure; a press after it changes nothing.
+    if cancel.cutoff() and code != oc.EXIT_FAILED:
+        late = oc.Outcome(RUN_KEY, oc.FAILED, f"{INTERRUPTED}: Ctrl-C received before the run finished")
+        print(late.text())
+        code = oc.EXIT_FAILED
     print(f"curate {mode}: exit {code} ({_MEANING[code]})")
     return code
 
@@ -139,8 +288,14 @@ def _timings(args: argparse.Namespace) -> int:
         return _refuse(str(exc))
     try:
         key, lines = summarize(store, args.run_id)
-    finally:
-        store.close(args.run_id)
+    except BaseException as exc:
+        # the summary's own error (an interrupt included) stays the one raised: a close that fails too is its note
+        try:
+            store.close(args.run_id)
+        except Exception as close_exc:  # noqa: BLE001 - recorded on the error it must not replace
+            exc.add_note(f"the storage close failed: {describe(close_exc)}")
+        raise
+    store.close(args.run_id)
     for line in lines:
         print(line)
     print(f"timings: wrote {key}")

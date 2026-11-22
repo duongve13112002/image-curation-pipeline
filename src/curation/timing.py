@@ -28,6 +28,7 @@ import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from functools import partial
 from typing import IO, Any, Protocol
 
 import pyarrow as pa
@@ -35,7 +36,7 @@ import pyarrow.parquet as pq
 
 from curation.sampler_limits import MS_PER_S, SAMPLE_MS_MAX, SAMPLE_S_MAX
 from curation.storage import Storage
-from curation.teardown import describe, replaced_interrupt
+from curation.teardown import Body, child_start, describe, raise_hidden, terminal_in
 
 TIMING_LAYOUT = "stage_timing.v3"  # protocol-bound: Parquet schema metadata `layout` of a pass timing file
 TIMINGS_PREFIX = "timings"  # protocol-bound: data_root/timings/<run_id>/... (evidence, read by no stage)
@@ -141,7 +142,7 @@ class UtilizationSampler:
     early_exit: int | None = None  # the return code when the child had exited before `stop` (never expected)
     reader_error: str = ""  # why the reader stopped before the end of the stream
     _proc: SamplerProcess | None = None
-    _reader: threading.Thread | None = None
+    _reader: Body | None = None  # the reader thread's completion record
     # terminate was sent: an exit seen afterwards is this code's doing, not an early one
     _signalled: bool = False
 
@@ -166,12 +167,14 @@ class UtilizationSampler:
         if self._proc is not None:
             raise RuntimeError("the sampler is already started")
         argv = self.argv()
-        self._proc = self.popen(argv)
+        # a registered child (`curation.cancel`): announced before its start, adopted when the start returns, so the
+        # forced exit of a third Ctrl-C kills it by handle
+        with child_start("GPU utilization sampler", argv[0]) as slot:
+            self._proc = self.popen(argv)
+            slot.adopt(self._proc)
         self.pid = getattr(self._proc, "pid", None)
         # the reader owns its stream: `stop` may clear the handle before a slow reader thread first runs
-        self._reader = threading.Thread(
-            target=self._read, args=(self._proc.stdout,), name="gpu-util-sampler", daemon=True
-        )
+        self._reader = Body("gpu-util-sampler", partial(self._read, self._proc.stdout))
         self._reader.start()
 
     @property
@@ -186,7 +189,7 @@ class UtilizationSampler:
 
     @property
     def reader_alive(self) -> bool:
-        return self._reader is not None and self._reader.is_alive()
+        return self._reader is not None and not self._reader.settled  # the record, never `is_alive()`
 
     def _read(self, stream: IO[str] | None) -> None:
         if stream is None:
@@ -243,12 +246,9 @@ class UtilizationSampler:
         """The child exited: wait `wait_s` for the reader, and only when it has ended close the pipe and release the
         handle (last, so an interrupt anywhere before leaves the sampler owned and this can run again)."""
         reader = self._reader
-        if reader is not None:
-            try:
-                reader.join(wait_s)
-            except RuntimeError:  # `Thread.join` of a thread never started (a start interrupted before it)
-                pass
-            if reader.is_alive():
+        if reader is not None and not reader.settled:
+            reader.ended.wait(wait_s)  # the reader's completion record: nothing is taken from a join
+            if not reader.settled:
                 return  # still reading: closing the pipe under it could block; the owner reports it
         if proc.stdout is not None:
             proc.stdout.close()
@@ -293,13 +293,19 @@ def write_table(store: Storage, key: str, table: pa.Table) -> None:
         writer.commit()
         return
     except BaseException as exc:
-        raised = replaced_interrupt(exc, outer) or exc
+        raised = terminal_in(exc, outer) or exc
         if raised is not exc:
             raised.add_note(f"the cleanup after it failed: {describe(exc)}")
         try:
             writer.abort()
         except Exception as cleanup:  # noqa: BLE001 - recorded on the failure it must not replace
-            raised.add_note(f"the abort of {key} failed: {describe(cleanup)}")
+            hidden = terminal_in(cleanup, raised)
+            if hidden is not None and isinstance(raised, Exception):
+                # the abort's own cleanup replaced a terminal exception: it outranks the ordinary failure (G4)
+                hidden.add_note(f"hidden by the abort of {key}, after: {describe(raised)}")
+                raised = hidden
+            else:
+                raised.add_note(f"the abort of {key} failed: {describe(cleanup)}")
     raise raised
 
 
@@ -368,10 +374,12 @@ def record_pass(
     if run is None:
         return "", f"timing not recorded for {len(rows)} shard(s): the store was opened without a run id"
     key = pass_timing_key(run, stage)
+    outer = sys.exception()  # already being handled by the caller (a pass's primary error): never ours
     try:
         table = pa.concat_tables([timing_table(stage, shard, attempt, doc) for shard, attempt, doc in rows])
         write_table(store, key, table)
     except Exception as exc:  # noqa: BLE001 - evidence only: reported, never allowed to fail a committed shard
+        raise_hidden(exc, outer)  # a terminal exception an ordinary error replaced is never a note (H4)
         return "", f"timing not recorded for {len(rows)} shard(s): {exc!r}"
     return key, ""
 

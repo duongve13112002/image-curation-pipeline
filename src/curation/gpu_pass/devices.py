@@ -13,6 +13,8 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Protocol
 
+from curation import cancel
+
 from .errors import DeviceBusy, DeviceUnavailable, VramNotReturned
 from .settings import GpuPassSettings
 
@@ -63,10 +65,22 @@ Runner = Callable[[list[str], float], str]
 
 
 def _run(argv: list[str], timeout_s: float) -> str:
-    done = subprocess.run(argv, capture_output=True, text=True, timeout=timeout_s, check=False)
-    if done.returncode != 0:
-        raise DeviceUnavailable(f"nvidia-smi exited with {done.returncode}: {done.stderr.strip()[:200]}")
-    return done.stdout
+    """Run the probe as a registered child (`curation.cancel`): announced before its start, adopted when the start
+    returns, killed and reaped on the timeout, and killed by handle by the forced exit of a third Ctrl-C."""
+    with cancel.children.starting("VRAM probe", argv[0]) as slot:
+        proc = subprocess.Popen(  # noqa: S603 - fixed argv, no shell
+            argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        )
+        slot.adopt(proc)
+    try:
+        out, err = proc.communicate(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()  # reaps the child and closes its pipes
+        raise
+    if proc.returncode != 0:
+        raise DeviceUnavailable(f"nvidia-smi exited with {proc.returncode}: {err.strip()[:200]}")
+    return out
 
 
 class NvidiaSmiProbe:

@@ -61,8 +61,17 @@ def interrupted(stage: str, exc: BaseException | None, prefix: str) -> Outcome:
 
 
 def _report_lines(exc: BaseException) -> tuple[str, ...]:
+    """The evidence lines of the pass report an exception carries. A recorded VRAM check failure that neither the
+    exception's own text nor an evidence line shows gets one line here (G5): an unverified VRAM return is never
+    silent, whichever exception became the step's outcome."""
     report = getattr(exc, "report", None)
-    return _evidence_lines(report) if report is not None else ()
+    if report is None:
+        return ()
+    lines = _evidence_lines(report)
+    vram = " ".join(str(getattr(report, "vram_error", "") or "").split())
+    if vram and vram not in " ".join(" ".join([str(exc), *lines]).split()):
+        lines = (*lines, f"error: VRAM check: {vram}")
+    return lines
 
 
 def _done_or_resumed(total: int, skipped: int) -> str:
