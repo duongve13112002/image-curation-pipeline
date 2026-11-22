@@ -922,9 +922,8 @@ def test_d1_a_release_error_is_raised_whatever_the_text_conversion_did() -> None
     assert run_mod.unsettled_reads() == []
 
 
-def test_d1_a_reader_that_left_no_line_gets_the_type_of_its_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The reader's own handler fails (no memory for the line): the teardown caller renders nothing either, the
-    line carries the type of the error the completion record holds."""
+def test_d1_a_reader_that_left_no_line_gets_a_fixed_diagnostic(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failed diagnostic leaves the original read outcome intact."""
 
     def no_line(exc: BaseException) -> str:
         raise MemoryError("no room for the line")
@@ -937,8 +936,177 @@ def test_d1_a_reader_that_left_no_line_gets_the_type_of_its_error(monkeypatch: p
     finally:
         results.eof.set()
     assert body.error is None
-    assert _late_notes(report) == [run_mod.late_read_type_only(MemoryError())]
-    assert _noted(report, "ended by MemoryError (text not rendered);")
+    assert _noted(report, "ended by an error (diagnostic unavailable);")
+
+
+@pytest.mark.parametrize("case", ["lookup raises", "lookup waits on pipe", "release fails"])
+def test_d2_empty_note_never_retries_metadata_on_the_owner(
+    case: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fault injection at the metadata boundary. A pipe bounds the observation and is released in finally."""
+    looked_up: list[str] = []
+    owner_lookup = threading.Event()
+    read_end, write_end = os.pipe()
+    release = OSError("release failed") if case == "release fails" else None
+    results = TornQueue(
+        error=OSError(TextArg(failure=ValueError())), blocks=release is not None, close_error=release
+    )
+
+    def unavailable(*args: object) -> str:
+        thread = threading.current_thread().name
+        looked_up.append(thread)
+        if thread != run_mod.LATE_READER:
+            owner_lookup.set()
+            if case == "lookup waits on pipe":
+                os.read(read_end, 1)
+        raise LookupError("metadata unavailable")
+
+    monkeypatch.setattr(run_mod, "late_read_type_only", unavailable)
+    body, report = _teardown_on_a_thread(results, ProcessLauncher())
+    try:
+        if case == "lookup waits on pipe":
+            assert not owner_lookup.wait(3 * cancel.POLL_S), "owner entered the pipe lookup"
+        assert body.ended.wait(R4_S)
+        assert body.error is release
+        assert looked_up == [run_mod.LATE_READER]
+        assert _noted(report, "ended by an error (diagnostic unavailable);")
+        assert results.writer_closes == int(release is not None)
+    finally:
+        os.write(write_end, b"x")
+        os.close(write_end)
+        assert body.ended.wait(WAIT_S)
+        os.close(read_end)
+    assert run_mod.unsettled_reads() == []
+
+
+@pytest.mark.parametrize("stop", [False, True], ids=["ordinary", "interrupt"])
+def test_d2_original_outcome_survives_any_renderer_failure(
+    stop: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    error = KeyboardInterrupt() if stop else ValueError()
+    seen: list[BaseException] = []
+
+    def unavailable(exc: BaseException) -> str:
+        seen.append(exc)
+        raise SystemExit("formatter failed")
+
+    monkeypatch.setattr(run_mod, "late_read_note", unavailable)
+    body, report = _teardown_on_a_thread(TornQueue(error=error, blocks=False), ProcessLauncher())
+    assert body.ended.wait(R4_S)
+    assert len(seen) == 1 and seen[0] is error
+    assert body.error is (error if stop else None)
+    if stop:
+        assert _late_notes(report) == []
+    else:
+        assert _noted(report, "diagnostic unavailable")
+
+
+def test_d2_terminal_dispatch_stays_on_reader_even_when_ranked_with_release() -> None:
+    arg = TextArg()
+    stop = KeyboardInterrupt(arg)
+    release = OSError("release failed")
+    results = TornQueue(error=stop, close_error=release)
+    body, report = _teardown_on_a_thread(results, ProcessLauncher())
+    assert body.ended.wait(R4_S)
+    assert body.error is stop and _late_notes(report) == []
+    assert any("release failed" in line for line in stop.__notes__)
+    assert arg.threads and set(arg.threads) == {run_mod.LATE_READER}
+
+
+def test_d2_hidden_stop_survives_failure_to_describe_the_read_error() -> None:
+    stop = KeyboardInterrupt("stop")
+    arg = TextArg(failure=ValueError("no text"))
+    error = OSError(arg)
+    error.__cause__ = stop
+    body, report = _teardown_on_a_thread(TornQueue(error=error, blocks=False), ProcessLauncher())
+    assert body.ended.wait(R4_S)
+    assert body.error is stop and _late_notes(report) == []
+    assert stop.__notes__ == ["hidden by: reader error (diagnostic unavailable)"]
+    assert set(arg.threads) == {run_mod.LATE_READER}
+
+
+@pytest.mark.parametrize("terminal", [False, True])
+def test_d2_received_values_are_opaque_through_the_return_of_teardown(terminal: bool) -> None:
+    """Record the thread of each protocol operation on the message, its fields and the read exception."""
+    calls: list[tuple[str, str]] = []
+
+    def observed(operation: str) -> None:
+        calls.append((operation, threading.current_thread().name))
+
+    class Field:
+        def __eq__(self, other: object) -> bool:
+            observed("compare")
+            return other == "exit"
+
+        def __bool__(self) -> bool:
+            observed("truth")
+            return True
+
+        def __format__(self, spec: str) -> str:
+            observed("format")
+            return "field"
+
+    class Message:
+        def __getitem__(self, index: int) -> Field:
+            observed("index")
+            return Field()
+
+    class Observed:
+        def __getattribute__(self, name: str) -> Any:
+            observed(name)
+            return super().__getattribute__(name)
+
+        def __str__(self) -> str:
+            observed("str")
+            return "observed"
+
+        def __repr__(self) -> str:
+            observed("repr")
+            return "observed"
+
+        def __hash__(self) -> int:
+            observed("hash")
+            return object.__hash__(self)
+
+        def __eq__(self, other: object) -> bool:
+            observed("compare")
+            return self is other
+
+    class ObservedType(type):
+        def __getattribute__(self, name: str) -> Any:
+            observed(name)
+            return super().__getattribute__(name)
+
+    class Stop(Observed, cancel.Cancelled, metaclass=ObservedType):
+        pass
+
+    class ReadError(Observed, ValueError, metaclass=ObservedType):
+        pass
+
+    error = Stop() if terminal else ReadError()
+    release = SystemExit(7)
+    results = TornQueue(error=error, close_error=release)
+    reads = iter([Message()])
+    original = results.get_nowait
+
+    def get_message() -> Any:
+        message = next(reads, None)
+        return message if message is not None else original()
+
+    results.get_nowait = get_message  # type: ignore[method-assign]
+    report = run_mod.PassReport("hash")
+    calls.clear()
+    try:
+        run_mod.teardown({}, results, ProcessLauncher(), STOP_S, report)
+    except BaseException as chosen:
+        assert chosen is release
+    else:
+        pytest.fail("release was lost")
+    assert {thread for _, thread in calls} == {run_mod.LATE_READER}
+    assert {"compare", "truth", "format", "index", "str"} <= {operation for operation, _ in calls}
+    assert report.worker_close_errors == ["worker field: field"]
+    if terminal:
+        assert any("Stop: observed" in note for note in release.__notes__)
 
 
 # ---- re-review 1: RR4 (a queue this process put on has a feeder that owns the write end) ----------------------------

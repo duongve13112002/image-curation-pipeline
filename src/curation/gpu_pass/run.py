@@ -23,9 +23,12 @@ from curation.cancel import POLL_S
 from curation.storage import Storage, adopt_preflight
 from curation.teardown import (
     Body,
+    RecordedCancellation,
+    RecordedInterrupt,
     Teardown,
     attach,
     describe,
+    is_genuine,
     is_interrupt,
     raise_hidden,
     rank,
@@ -639,12 +642,14 @@ def _late_line(shown: str) -> str:
     )
 
 
-def late_read_type_only(exc: BaseException, failed: BaseException | None = None) -> str:
-    """The line of a late read whose error has no rendered text (re-review 3, D1): the qualified name of its type,
-    a field of the type object, so no method and no argument of the exception runs. `failed`: what the text
-    conversion raised (its type alone, for the same reason); None: the reader thread left no line."""
-    why = "" if failed is None else f": its conversion raised {type(failed).__qualname__}"
-    return _late_line(f"{type(exc).__qualname__} (text not rendered{why})")
+_NO_LATE_NOTE = _late_line("an error (diagnostic unavailable)")
+
+
+def late_read_type_only(exc: BaseException, failed: BaseException) -> str:
+    """Both type lookups can dispatch to a metaclass. The reader guards the entire diagnostic."""
+    return _late_line(
+        f"{type(exc).__qualname__} (text not rendered: its conversion raised {type(failed).__qualname__})"
+    )
 
 
 def late_read_note(exc: BaseException) -> str:
@@ -659,6 +664,39 @@ def late_read_note(exc: BaseException) -> str:
         return _late_line(f"{type(exc).__name__}: {exc}")
     except BaseException as failed:  # noqa: BLE001 - what the conversion raised is no outcome of the read
         return late_read_type_only(exc, failed)
+
+
+class _LateRead(Body):
+    rendering = False
+    note = _NO_LATE_NOTE
+    candidate: RecordedInterrupt | None = None
+    terminal_notes: list[str]
+
+    @staticmethod
+    def _describe_error(exc: BaseException) -> str:
+        try:
+            return describe(exc)
+        except BaseException:  # noqa: BLE001 - a diagnostic cannot replace the recorded stop
+            return "reader error (diagnostic unavailable)"
+
+    def _record_error(self, exc: BaseException) -> None:
+        self.rendering = True
+        try:
+            self.note = late_read_note(exc)
+        except BaseException:  # noqa: BLE001 - even failure to obtain a type name is diagnostic only
+            pass
+        super()._record_error(exc)
+        if self.terminal is not None:
+            # Rank a local candidate with the release and earlier steps. Only the final raise needs the original.
+            kind = RecordedInterrupt if is_genuine(self.terminal) else RecordedCancellation
+            self.candidate = kind(self._describe_error(self.terminal))
+            # Bind a plain list on the reader. The owner appends only notes produced by its local ranking.
+            state = BaseException.__dict__["__dict__"].__get__(self.terminal)
+            self.terminal_notes = []
+            previous = state.get("__notes__")
+            if isinstance(previous, list):
+                self.terminal_notes.extend(list.__iter__(previous))
+            state["__notes__"] = self.terminal_notes
 
 
 def teardown(
@@ -706,23 +744,13 @@ def teardown(
         messages, an operating-system error) leaves by the completion record and `end_read` notes it. The line
         of that note is finished here, on the reader thread and inside its bounds (re-review 3, D1): the teardown
         caller never runs the text conversion of an exception a decode built."""
-        try:
-            while True:
-                try:
-                    message = results.get_nowait()
-                except queue.Empty:
-                    return
-                if message[0] == "exit" and message[2]:
-                    report.worker_close_errors.append(f"worker {message[1]}: {message[2]}")
-        except BaseException as exc:
-            rendering.append(True)
-            note.append(late_read_note(exc))
-            raise
-
-    # written by the reader thread only: the finished line of the error that ended the read, and the flag the
-    # thread sets before it renders that line
-    note: list[str] = []
-    rendering: list[bool] = []
+        while True:
+            try:
+                message = results.get_nowait()
+            except queue.Empty:
+                return
+            if message[0] == "exit" and message[2]:
+                report.worker_close_errors.append(f"worker {message[1]}: {message[2]}")
 
     # The read runs on a thread this teardown owns, under a bound (review 1, R4): `get_nowait` of a process queue
     # polls and then reads one whole message with no bound (CPython 3.12.10 `multiprocessing/queues.py:115-117`,
@@ -730,7 +758,7 @@ def teardown(
     # write end is open, and this process holds one (N208). The bound is the profile's `worker_stop_s`, never under
     # one poll interval; the steps behind it (the queue close, the check of the workers, the sampler, the VRAM
     # check) no longer wait for the read.
-    late = Body(LATE_READER, read_late)
+    late = _LateRead(LATE_READER, read_late)
     late_s = max(stop_s, POLL_S)
 
     def drain() -> None:
@@ -771,7 +799,7 @@ def teardown(
                 # what the thread is in, from the flag it set itself: nothing is read from the error
                 doing, held = (
                     ("renders the error that ended its read", "that error's text conversion has not returned")
-                    if rendering
+                    if late.rendering
                     else ("reads the result queue", "a worker not seen stopped may hold the pipe open")
                 )
                 errors.append(
@@ -780,11 +808,10 @@ def teardown(
                         f"after the queue was closed and {released}; {held}"
                     )
                 )
-            elif late.terminal is not None:
-                errors.append(late.terminal)
-            elif late.error is not None:
-                # a reader whose handler itself failed left no line: the type of the recorded error alone
-                report.secondary.append(note[0] if note else late_read_type_only(late.error))
+            elif late.candidate is not None:
+                errors.append(late.candidate)
+            elif late.rendering:
+                report.secondary.append(late.note)
             errors.extend(release_errors)
             if errors:
                 raise rank(errors, what="releasing the write end of the result queue failed", outer=outer)
@@ -815,4 +842,8 @@ def teardown(
     )
     failure = seq.resolve()
     if failure is not None:
+        if failure is late.candidate:
+            assert late.terminal is not None
+            late.terminal_notes.extend(getattr(failure, "__notes__", ()))
+            raise late.terminal
         raise failure

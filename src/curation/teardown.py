@@ -42,9 +42,20 @@ def is_interrupt(exc: BaseException) -> bool:
     return not isinstance(exc, Exception)
 
 
+class RecordedInterrupt(BaseException):
+    """A local ranking candidate. Its argument is the diagnostic finished by the reader."""
+
+
+class RecordedCancellation(RecordedInterrupt, Cancelled):
+    """A recorded interrupt with cooperative priority."""
+
+
 def describe(exc: BaseException) -> str:
     """`Type: message`, then the notes attached to it (`add_note`), on one line."""
-    head = f"{type(exc).__name__}: {exc}".rstrip(": ")
+    if type(exc) is RecordedInterrupt or type(exc) is RecordedCancellation:
+        head = exc.args[0]
+    else:
+        head = f"{type(exc).__name__}: {exc}".rstrip(": ")
     return "; ".join([" ".join(head.split()), *getattr(exc, "__notes__", ())])
 
 
@@ -135,6 +146,7 @@ def rank(
     *,
     what: str = "the cleanup failed",
     outer: BaseException | None = None,
+    describe_error: Callable[[BaseException], str] = describe,
 ) -> BaseException:
     """The one precedence rule of every cleanup, record and note site: the first genuine terminal exception wins
     and every other error is secondary evidence. `errors` (not empty) are the errors of one operation in the order
@@ -154,11 +166,11 @@ def rank(
         if chosen is exc:
             continue
         if chosen is hidden[i]:
-            chosen.add_note(f"hidden by: {describe(exc)}")
+            chosen.add_note(f"hidden by: {describe_error(exc)}")
         elif i == 0:
-            chosen.add_note(f"raised while cleaning up after: {describe(exc)}")
+            chosen.add_note(f"raised while cleaning up after: {describe_error(exc)}")
         else:
-            chosen.add_note(f"{what}: {describe(exc)}")
+            chosen.add_note(f"{what}: {describe_error(exc)}")
     return chosen
 
 
@@ -204,13 +216,18 @@ class Body:
         self.terminal: BaseException | None = None
         self.thread: threading.Thread | None = None
 
+    _describe_error = staticmethod(describe)
+
+    def _record_error(self, exc: BaseException) -> None:
+        self.error = exc
+        ranked = rank([exc], describe_error=self._describe_error)
+        self.terminal = ranked if is_interrupt(ranked) else None
+
     def run(self) -> None:
         try:
             self.result = self._target()
         except BaseException as exc:  # noqa: BLE001 - recorded; the owner of the record decides what it means
-            self.error = exc
-            ranked = rank([exc])
-            self.terminal = ranked if is_interrupt(ranked) else None
+            self._record_error(exc)
         finally:
             # the record keeps the outcome, never what the body referenced: a record that outlives its owner in a
             # process-scope list (a sampler's reader in `ProcessEnd.reader`) must not keep that owner alive
