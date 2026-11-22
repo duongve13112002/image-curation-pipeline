@@ -200,27 +200,32 @@ def wait_for_free(
     clock: Callable[[], float] = time.monotonic,
 ) -> dict[int, VramReading]:
     """Wait until every device has at least `budget_gb` free, then return the readings (the baseline). Another
-    session's process means wait and look again (S07), never kill; on timeout `DeviceBusy`."""
+    session's process means wait and look again (S07), never kill; on timeout `DeviceBusy`. Every failed outcome
+    is a VRAM read result: its text names each probe still owned (`with_unsettled`; review 1, R5)."""
     need_mb = budget_gb * MIB_PER_GIB
     deadline = clock() + timeout_s
     while True:
         readings = probe.read()
         absent = [d for d in devices if d not in readings]
         if absent:
-            raise DeviceUnavailable(f"device(s) {absent} disappeared from nvidia-smi")
+            raise DeviceUnavailable(with_unsettled(f"device(s) {absent} disappeared from nvidia-smi"))
         small = {d: readings[d].total_mb for d in devices if readings[d].total_mb < need_mb}
         if small:  # waiting cannot help: the budget is larger than the whole device
             detail = ", ".join(f"GPU {d}: {total:.0f} MiB in total" for d, total in sorted(small.items()))
             raise DeviceUnavailable(
-                f"runtime.vram_budget_gb ({budget_gb}) is {need_mb:.0f} MiB, more than the device holds ({detail}); "
-                "lower the budget in the profile"
+                with_unsettled(
+                    f"runtime.vram_budget_gb ({budget_gb}) is {need_mb:.0f} MiB, more than the device holds "
+                    f"({detail}); lower the budget in the profile"
+                )
             )
         busy = {d: readings[d].free_mb for d in devices if readings[d].free_mb < need_mb}
         if not busy:
             return {d: readings[d] for d in devices}
         if clock() >= deadline:
             detail = ", ".join(f"GPU {d}: {free:.0f} MiB free" for d, free in sorted(busy.items()))
-            raise DeviceBusy(f"{detail}; the budget is {need_mb:.0f} MiB (waited {timeout_s} s)")
+            raise DeviceBusy(
+                with_unsettled(f"{detail}; the budget is {need_mb:.0f} MiB (waited {timeout_s} s)")
+            )
         sleep(poll_s)
 
 

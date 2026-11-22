@@ -11,6 +11,7 @@ from __future__ import annotations
 import queue
 import shutil
 import sys
+import threading
 import time
 from collections import Counter, deque
 from collections.abc import Callable
@@ -18,8 +19,18 @@ from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
+from curation.cancel import POLL_S
 from curation.storage import Storage, adopt_preflight
-from curation.teardown import Teardown, attach, describe, is_interrupt, raise_hidden, rank, safe_point
+from curation.teardown import (
+    Body,
+    Teardown,
+    attach,
+    describe,
+    is_interrupt,
+    raise_hidden,
+    rank,
+    safe_point,
+)
 from curation.timing import SAMPLER_STOP_TRIES, UtilizationSampler, record_pass, utilization_key, write_table
 
 if TYPE_CHECKING:
@@ -31,7 +42,7 @@ from .adopt import adoption_of
 from .devices import VramReading
 from .environment import check_cache_dir
 from .errors import GpuPassError
-from .launch import ProcessLauncher, WorkerHandle, WorkerLauncher
+from .launch import ProcessLauncher, WorkerHandle, WorkerLauncher, end_of_stream
 from .modelstore import ensure_models
 from .plan import STAGE, ShardJob, plan_jobs, reference_jobs
 from .settings import GpuPassSettings
@@ -604,6 +615,21 @@ def _keep_samples(
         _add_sampler_notes(report, notes)
 
 
+# protocol-bound: the name of the thread that reads late worker messages
+LATE_READER = "gpu-pass-late-messages"
+# late-message reads that did not end after their queue was closed: owned by the process, named by `unsettled_reads`
+_LATE_READS: list[Body] = []
+_LATE_LOCK = threading.Lock()
+
+
+def unsettled_reads() -> list[Body]:
+    """The late-message reader threads still running (each inside a message cut short, with a write end of its
+    pipe still open somewhere): owned by the process until their completion record reads ended."""
+    with _LATE_LOCK:
+        _LATE_READS[:] = [body for body in _LATE_READS if not body.settled]
+        return list(_LATE_READS)
+
+
 def teardown(
     workers: dict[int, Worker],
     results: Any,
@@ -641,15 +667,48 @@ def teardown(
             w.handle.kill()
             w.handle.join(stop_s)
 
-    def drain() -> None:
-        # exit messages that arrived late carry close errors; read them before the queue is closed
+    def read_late() -> None:
+        # exit messages that arrived late carry close errors; read before the queue is closed. End of file and a
+        # broken or closed queue end the read like an empty one
         while True:
             try:
                 message = results.get_nowait()
-            except (queue.Empty, OSError, ValueError):
+            except (queue.Empty, EOFError, OSError, ValueError):
                 break
             if message[0] == "exit" and message[2]:
                 report.worker_close_errors.append(f"worker {message[1]}: {message[2]}")
+
+    # The read runs on a thread this teardown owns, under a bound (review 1, R4): `get_nowait` of a process queue
+    # polls and then reads one whole message with no bound (CPython 3.12.10 `multiprocessing/queues.py:115-117`,
+    # `connection.py:390-404,429-437`), so a message whose writer was killed part-way blocks it for as long as a
+    # write end is open, and this process holds one (N208). The bound is the profile's `worker_stop_s`, never under
+    # one poll interval; the steps behind it (the queue close, the check of the workers, the sampler, the VRAM
+    # check) no longer wait for the read.
+    late = Body(LATE_READER, read_late)
+    late_s = max(stop_s, POLL_S)
+
+    def drain() -> None:
+        late.start()
+        if late.ended.wait(late_s) and late.error is not None:
+            raise late.error
+
+    def end_read() -> None:
+        """The read did not end in its bound: it is inside a message cut short. With the queue closed and every
+        worker stopped, closing this process's own write end gives the read its end of file; a read that still
+        does not end is a lifecycle defect, named and kept in the process-scope list."""
+        if late.settled:
+            return
+        end_of_stream(results)
+        if not late.ended.wait(late_s):
+            with _LATE_LOCK:
+                _LATE_READS.append(late)
+            raise GpuPassError(
+                f"lifecycle defect: the thread {LATE_READER} still reads the result queue {late_s:g} s after the "
+                "queue was closed and its write end released; a worker not seen stopped may hold the pipe open"
+            )
+        report.worker_close_errors.append(
+            "a late worker message was cut short by the stop of its writer and was dropped"
+        )
 
     def check() -> None:
         for wid, w in workers.items():
@@ -670,6 +729,7 @@ def teardown(
             ("read late messages", drain),
             ("close the result queue", lambda: launcher.close_queue(results)),
             ("check the workers", check),
+            ("end the late-message read", end_read),
         ]
     )
     failure = seq.resolve()

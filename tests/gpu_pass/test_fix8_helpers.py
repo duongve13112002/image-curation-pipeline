@@ -433,7 +433,7 @@ def test_r8_4_a_failing_close_never_withholds_the_reader_terminal_nor_lets_the_p
     left = _returned(lambda: run_mod._stop_sampler(sampler, report))
     assert left == ("escaped", terminal)  # 61f15a3: returned normally, the terminal was never read
     assert any("OSError: the pipe close failed" in note for note in terminal.__notes__)
-    closer = sampler._closer  # the settlement record: its last close has ended before the count is read
+    closer = sampler._end  # the settlement record: its last close has ended before the count is read
     assert closer is not None and closer.closing is not None and closer.closing.ended.wait(WAIT_S)
     assert stream.closes == STOP_TRIES + 1  # every stop and the release tried the close again
     assert sampler.owned and report.sampler_pipe_open and "pipe was not closed" in report.sampler_note
@@ -630,7 +630,7 @@ def test_r9_2_a_close_confirmed_before_the_final_classification_is_not_reported_
     def release() -> None:
         real_release()  # the last bounded wait: the close is still held
         stream.release.set()
-        closer = sampler._closer
+        closer = sampler._end
         assert closer is not None and closer.closing is not None and closer.closing.ended.wait(WAIT_S)
 
     monkeypatch.setattr(sampler, "release", release)

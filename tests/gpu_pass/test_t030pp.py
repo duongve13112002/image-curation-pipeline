@@ -7,8 +7,11 @@ from __future__ import annotations
 
 import io
 import multiprocessing
+import os
+import struct
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Iterator
 from types import SimpleNamespace
@@ -20,7 +23,7 @@ from curation import cancel, teardown, timing
 from curation.gpu_pass import devices
 from curation.gpu_pass import run as run_mod
 from curation.gpu_pass.devices import VramReading
-from curation.gpu_pass.errors import DeviceUnavailable, VramNotReturned
+from curation.gpu_pass.errors import DeviceBusy, DeviceUnavailable, GpuPassError, VramNotReturned
 from curation.gpu_pass.launch import ProcessLauncher
 
 WAIT_S = 60.0  # test-only: the bound of every wait of a test
@@ -273,3 +276,270 @@ def test_n4_the_pass_report_counts_skipped_lines_and_unreported_values_apart() -
     assert len(notes) == 2 and "skipped" in notes[0]
     assert notes[0].startswith(f"{len(NO_SAMPLE)} sampler line(s)")
     assert notes[1].startswith("2 sampler value(s)") and "null" in notes[1]
+
+
+# ---- review 1: R3 (one record owns child, reader and pipe) --------------------------------------------------------
+class HeldStream:
+    """TEST DOUBLE of the sampler's stdout: the read blocks until the test releases it (the writer is still
+    alive), then the stream ends. Counts its closes."""
+
+    def __init__(self) -> None:
+        self.release = threading.Event()
+        self.closes = 0
+
+    def __iter__(self) -> HeldStream:
+        return self
+
+    def __next__(self) -> str:
+        self.release.wait(WAIT_S)
+        raise StopIteration
+
+    def close(self) -> None:
+        self.closes += 1
+
+
+class Survivor(Smi):
+    """TEST DOUBLE: a sampler child that survives terminate and every kill until the test sets `code`. `eof_on_kill`:
+    the kill that takes also ends the stream, as the exit of a real child does."""
+
+    def __init__(self, *, eof_on_kill: bool) -> None:
+        super().__init__([], pid=801, survives=True)
+        self.stdout = HeldStream()
+        self.eof_on_kill = eof_on_kill
+
+    def kill(self) -> None:
+        super().kill()
+        if self.code is not None and self.eof_on_kill:
+            self.stdout.release.set()
+
+
+def _a_sampler_left_with_a_live_child_and_a_blocked_reader(
+    monkeypatch: pytest.MonkeyPatch, *, eof_on_kill: bool
+) -> tuple[Survivor, teardown.ProcessEnd]:
+    monkeypatch.setattr(timing, "SAMPLER_STOP_S", 0.01)  # test-only: the bound of each stop
+    survivor = Survivor(eof_on_kill=eof_on_kill)
+    sampler = _sampler(survivor)
+    sampler.start()
+    for _ in range(timing.SAMPLER_STOP_TRIES):
+        with pytest.raises(subprocess.TimeoutExpired):
+            sampler.stop()
+    owned = timing.unsettled()
+    assert survivor.kills == 4 and [end.pid for end in owned] == [801]  # the numbers of the review's probe
+    del sampler  # the failed pass returned: only the process-scope record is left
+    return survivor, owned[0]
+
+
+def test_r3_a_retry_that_reaps_the_child_keeps_the_reader_and_the_pipe_owned_until_both_are_done(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Review 1, R3, end of stream after the retry's bound: the next sampler's start reaps the child (kill 5).
+    Before the fix its record left the owner there, with the reader still reading and 0 pipe closes."""
+    survivor, end = _a_sampler_left_with_a_live_child_and_a_blocked_reader(monkeypatch, eof_on_kill=False)
+    survivor.code = -9  # the next kill takes
+    second = _sampler(Smi([], pid=4444))
+    second.start()
+    second.stop()
+    assert survivor.kills == 5 and survivor.stdout.closes == 0
+    assert [e.pid for e in timing.unsettled()] == [801] and not end.settled  # still owned: reader and pipe
+    assert end.code == -9 and end.reader is not None and not end.reader.settled
+    survivor.stdout.release.set()  # the stream ends after the retry's bound
+    assert end.reader.ended.wait(WAIT_S)
+    # the pipe is closed by an attempt only
+    assert survivor.stdout.closes == 0 and [e.pid for e in timing.unsettled()] == [801]
+    third = _sampler(Smi([], pid=4545))
+    third.start()  # the next start attempts the record again: the reader ended, so the pipe is closed
+    third.stop()
+    assert end.closing is not None and end.closing.ended.wait(WAIT_S)
+    assert survivor.stdout.closes == 1 and timing.unsettled() == [] and end.settled
+
+
+def test_r3_a_stream_that_ends_at_the_retrys_kill_is_closed_by_the_same_record(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Review 1, R3, late end of stream: the kill that takes ends the stream; the record that reaped the child waits
+    for the reader and closes the pipe (before the fix: 0 closes, no record)."""
+    survivor, end = _a_sampler_left_with_a_live_child_and_a_blocked_reader(monkeypatch, eof_on_kill=True)
+    survivor.code = -9
+    second = _sampler(Smi([], pid=4444))
+    second.start()
+    second.stop()
+    deadline = time.monotonic() + WAIT_S
+    while timing.unsettled() and time.monotonic() < deadline:
+        # the reader ended after the retry's one poll interval, or the close after it: the next attempt settles
+        timing._CLOSES.retry(0.0, 0.05, "test")
+    assert survivor.stdout.closes == 1 and timing.unsettled() == [] and end.settled
+
+
+def test_r3_the_pipe_is_never_closed_under_a_reader_that_still_reads() -> None:
+    blocked = HeldStream()
+    reader = teardown.Body("r3-reader", lambda: next(blocked, None))
+    end = teardown.ProcessEnd(SimpleNamespace(pid=802), (blocked,), code=0, reader=reader)
+    reader.start()
+    try:
+        assert end.attempt(0.0, 0.05) == [] and blocked.closes == 0 and not end.settled
+    finally:
+        blocked.release.set()
+    assert reader.ended.wait(WAIT_S) and end.attempt(0.0, WAIT_S) == []
+    assert blocked.closes == 1 and end.settled
+
+
+# ---- review 1: R4 (the late-message read cannot hold the teardown) -------------------------------------------------
+R4_S = 20.0  # test-only: the bound of a teardown that must not block (its own bounds below sum to under 1 s)
+STOP_S = 0.05  # test-only: `worker_stop_s`
+
+
+class TornQueue:
+    """TEST DOUBLE of the result queue holding a message cut short: `get_nowait` blocks like the frame read of a
+    process queue until this process's write end (`_writer`) is closed, then meets the end of the stream.
+    `ends=False`: another holder keeps the pipe open (no end of stream until the test releases it)."""
+
+    def __init__(self, *, ends: bool = True) -> None:
+        self.eof = threading.Event()
+        self.closed = 0
+        self._writer = SimpleNamespace(close=self.eof.set if ends else lambda: None)
+
+    def get_nowait(self) -> Any:
+        self.eof.wait(WAIT_S)
+        raise OSError("got end of file during message")
+
+    def close(self) -> None:
+        self.closed += 1
+
+    def cancel_join_thread(self) -> None:
+        pass
+
+
+def _teardown_on_a_thread(results: Any, launcher: Any) -> tuple[teardown.Body, run_mod.PassReport]:
+    report = run_mod.PassReport("hash")
+    body = teardown.Body("r4-teardown", lambda: run_mod.teardown({}, results, launcher, STOP_S, report))
+    body.start()
+    return body, report
+
+
+def test_r4_a_late_message_cut_short_cannot_hold_the_queue_close() -> None:
+    """Review 1, R4 (win32-runnable, a labelled queue double): before the fix the drain ran on the caller and
+    never returned, so the queue close and every later teardown step waited behind it."""
+    results = TornQueue()
+    body, report = _teardown_on_a_thread(results, ProcessLauncher())
+    try:
+        assert body.ended.wait(R4_S), "the teardown is still inside the late-message read"
+    finally:
+        results.eof.set()
+    assert body.error is None and results.closed == 1
+    assert sum("cut short" in line for line in report.worker_close_errors) == 1
+    assert run_mod.unsettled_reads() == []
+
+
+def test_r4_a_read_that_never_ends_is_a_named_lifecycle_defect_behind_a_closed_queue() -> None:
+    results = TornQueue(ends=False)
+    body, _ = _teardown_on_a_thread(results, ProcessLauncher())
+    try:
+        assert body.ended.wait(R4_S), "the teardown is still inside the late-message read"
+        assert isinstance(body.error, GpuPassError) and run_mod.LATE_READER in str(body.error)
+        assert results.closed == 1  # the queue was closed all the same
+        owned = run_mod.unsettled_reads()
+        assert [read.name for read in owned] == [run_mod.LATE_READER]
+    finally:
+        results.eof.set()
+    assert owned[0].ended.wait(WAIT_S) and run_mod.unsettled_reads() == []
+
+
+def test_r4_the_configured_worker_stop_bounds_each_wait_for_the_late_read() -> None:
+    """Configuration audit: `worker_stop_s` (a profile value) bounds each of the two waits for the late read; a
+    value above the floor `POLL_S` is waited for in full (the floor alone would end the teardown after 0.4 s)."""
+    stop_s = 3 * cancel.POLL_S  # test-only: a non-default value above the floor
+    results = TornQueue(ends=False)
+    started = time.monotonic()
+    try:
+        with pytest.raises(GpuPassError, match=run_mod.LATE_READER):
+            run_mod.teardown({}, results, ProcessLauncher(), stop_s, run_mod.PassReport("hash"))
+        elapsed = time.monotonic() - started
+        owned = run_mod.unsettled_reads()
+    finally:
+        results.eof.set()
+    assert elapsed >= 2 * stop_s - 0.1  # two waits of 0.6 s; 0.1 s covers the clock's resolution
+    assert len(owned) == 1 and owned[0].ended.wait(WAIT_S) and run_mod.unsettled_reads() == []
+
+
+def test_r4_whole_late_messages_are_still_read_before_the_queue_is_closed() -> None:
+    import queue
+
+    results: queue.Queue[tuple[Any, ...]] = queue.Queue()
+    results.put(("exit", 3, "close failed"))
+    results.put(("exit", 4, ""))
+    closed: list[int] = []
+    launcher = SimpleNamespace(close_queue=lambda q: closed.append(q.qsize()))  # TEST DOUBLE of the launcher
+    body, report = _teardown_on_a_thread(results, launcher)
+    assert body.ended.wait(R4_S) and body.error is None
+    assert report.worker_close_errors == ["worker 3: close failed"] and closed == [0]
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="needs a byte-stream pipe: a win32 process queue is a message-mode named pipe (PipeConnection)",
+)
+def test_r4_posix_a_frame_cut_short_in_a_real_process_queue_cannot_hold_the_teardown() -> None:
+    """Review 1, R4 on a real spawn-context queue: the bytes a feeder killed part-way leaves, a 4-byte header for
+    16,385 bytes and the first payload byte (CPython 3.12.10 `multiprocessing/connection.py:416-421`), with this
+    process's write end still open. The frame read waits for the other 16,384 bytes (`connection.py:390-404`)."""
+    launcher = ProcessLauncher()
+    results = launcher.new_queue()
+    os.write(results._writer.fileno(), struct.pack("!i", 16385) + b"x")
+    body, report = _teardown_on_a_thread(results, launcher)
+    try:
+        assert body.ended.wait(R4_S), "the teardown is still inside the late-message read"
+    finally:
+        results._writer.close()  # releases the read of the unfixed code
+    assert body.error is None
+    assert sum("cut short" in line for line in report.worker_close_errors) == 1
+    assert run_mod.unsettled_reads() == []
+
+
+# ---- review 1: R5 (baseline outcomes name the probes still owned) ---------------------------------------------------
+def test_r5_the_baseline_timeout_names_the_probe_still_owned() -> None:
+    """Review 1, R5: a successful query `0, 8000, 8000`, a 0.1 s admission wait: the `DeviceBusy` text had 0
+    occurrences of the owned probe's PID."""
+    _leave_a_probe_owned()
+    probe = devices.NvidiaSmiProbe(1.0, runner=lambda argv, t: "0, 8000, 8000\n", executable="nvidia-smi")
+    ticks = iter([0.0, 1.0])
+    with pytest.raises(DeviceBusy, match="GPU 0: 0 MiB free; the budget is 1024 MiB") as caught:
+        devices.wait_for_free(probe, (0,), 1.0, 0.1, 0.01, sleep=lambda s: None, clock=lambda: next(ticks))
+    assert str(caught.value).count("pid 777") == 1
+
+
+@pytest.mark.parametrize(
+    ("wanted", "budget_gb", "text"), [((1,), 1.0, "disappeared"), ((0,), 9.0, "more than")]
+)
+def test_r5_every_other_failed_baseline_outcome_names_it_too(
+    wanted: tuple[int, ...], budget_gb: float, text: str
+) -> None:
+    _leave_a_probe_owned()
+    probe = devices.NvidiaSmiProbe(1.0, runner=lambda argv, t: GOOD, executable="nvidia-smi")
+    with pytest.raises(DeviceUnavailable, match=text) as caught:
+        devices.wait_for_free(probe, wanted, budget_gb, 0.1, 0.01, sleep=lambda s: None)
+    assert str(caught.value).count("pid 777") == 1
+
+
+def test_r5_the_s3_baseline_names_the_owned_probe_in_its_report() -> None:
+    """Review 1, R5: S3 recorded its baseline without the line; with the return check disabled by the profile the
+    report never got it. Only the state `_prepare` uses (labelled doubles of the execution and its settings)."""
+    from curation.concepts import schedule
+
+    _leave_a_probe_owned()
+    check = SimpleNamespace(before=True, query_timeout_s=1.0, wait_timeout_s=0.1, poll_s=0.01)
+    gpu = SimpleNamespace(vram_check=check, gpus=(0,), vram_budget_gb=1.0)
+    settings = SimpleNamespace(gpu=gpu, run=SimpleNamespace(compute="gpu", cpu_processes=1))
+    ex = SimpleNamespace(
+        settings=settings, report=SimpleNamespace(executions=[]), sleep=lambda s: None, clock=time.monotonic
+    )
+    scheduler = schedule._Scheduler.__new__(schedule._Scheduler)
+    vars(scheduler).update(
+        ex=ex,
+        needs_models=False,
+        report=SimpleNamespace(secondary=[], baseline={}),
+        the_probe=devices.NvidiaSmiProbe(1.0, runner=lambda argv, t: GOOD, executable="nvidia-smi"),
+        baseline={},
+    )
+    scheduler._prepare()
+    assert scheduler.report.baseline == {0: VramReading(0, 100.0, 8000.0)}
+    assert sum("VRAM probe pid 777" in line for line in scheduler.report.secondary) == 1

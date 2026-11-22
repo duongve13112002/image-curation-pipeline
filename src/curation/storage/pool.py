@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from typing import TypeVar
 
+from ..cancel import POLL_S
 from ..teardown import rank
 
 T = TypeVar("T")
@@ -104,6 +105,9 @@ class BoundedPool:
         # wakes its idle workers (they hold the executor by weak reference), so they exit (`close` stays the prompt,
         # deterministic path).
         self._threads: list[threading.Thread] = []  # every worker thread whose initializer ran
+        # the workers of this pool that are inside `close` now: a closing worker never waits for one of them
+        self._closers: set[threading.Thread] = set()
+        self._closers_lock = threading.Lock()
         self._executor = ThreadPoolExecutor(
             max_workers=size, thread_name_prefix=name, initializer=_worker_marker(self._local, self._threads)
         )
@@ -144,9 +148,18 @@ class BoundedPool:
         wait on its own, so a wait that raises never leaves the tasks behind it running unwaited (the stdlib joins
         its threads in one loop that stops at the first error: a close called from a worker of this pool cannot
         wait for its own thread). Last, the stdlib's own wait covers a thread whose initializer had not run yet,
-        and raises for the caller's own thread. The errors are ranked once (`teardown.rank`)."""
+        and raises for the caller's own thread. The errors are ranked once (`teardown.rank`).
+
+        No wait cycle (review 1, R1): a caller that is a worker of this pool never waits for another worker that
+        is inside `close` too. Such a worker is itself waiting, so two of them would wait for each other for ever;
+        each is listed in `_closers` while it closes, and a closing worker polls its peer (`POLL_S`), re-reading
+        that list, instead of joining it. A caller that is no worker joins every thread: nothing waits for it. The
+        stdlib's last wait joins in one order for every caller and stops at the caller's own thread, so it cannot
+        close a cycle either."""
         outer = sys.exception()
         errors: list[BaseException] = []
+        me = threading.current_thread()
+        worker = getattr(self._local, "worker", False)
 
         def step(action: Callable[[], None]) -> None:
             try:
@@ -154,12 +167,26 @@ class BoundedPool:
             except BaseException as exc:  # noqa: BLE001 - ranked below, after every step ran
                 errors.append(exc)
 
-        step(partial(self._executor.shutdown, wait=False, cancel_futures=True))
-        if not errors:  # admission did not end: only the stdlib's own shutdown below can wake the workers
-            me = threading.current_thread()
-            for thread in list(self._threads):
-                if thread is not me:
-                    step(thread.join)
-        step(partial(self._executor.shutdown, wait=True))
+        def wait_peer(thread: threading.Thread) -> None:
+            while thread.is_alive():
+                with self._closers_lock:
+                    if thread in self._closers:
+                        return  # it waits like this caller does: its task ends after its own close
+                thread.join(POLL_S)
+
+        if worker:
+            with self._closers_lock:
+                self._closers.add(me)
+        try:
+            step(partial(self._executor.shutdown, wait=False, cancel_futures=True))
+            if not errors:  # admission did not end: only the stdlib's own shutdown below can wake the workers
+                for thread in list(self._threads):
+                    if thread is not me:
+                        step(partial(wait_peer, thread) if worker else thread.join)
+            step(partial(self._executor.shutdown, wait=True))
+        finally:
+            if worker:
+                with self._closers_lock:
+                    self._closers.discard(me)
         if errors:
             raise rank(errors, what="closing the pool failed", outer=outer)

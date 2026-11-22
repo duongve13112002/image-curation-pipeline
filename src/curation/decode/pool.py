@@ -21,6 +21,7 @@ from __future__ import annotations
 import multiprocessing
 import os
 import queue
+import subprocess
 import sys
 import threading
 import time
@@ -33,7 +34,17 @@ from multiprocessing.connection import Connection, wait
 from typing import Any, Protocol
 
 from curation import cancel
-from curation.teardown import Body, JoinedProcess, ProcessEnd, child_start, is_interrupt, rank, wait_ended
+from curation.teardown import (
+    Body,
+    JoinedProcess,
+    ProcessEnd,
+    child_start,
+    describe,
+    is_interrupt,
+    rank,
+    terminal_in,
+    wait_ended,
+)
 
 from .analyse import Analysis, analyse, configure_process, scoped_process, unknown_facts
 from .settings import DecodeSettings
@@ -167,6 +178,10 @@ class DecodePool:
         self._starting = 0  # admitted worker starts that have not returned
         self._wake_pending = False  # one wake byte is in the pipe: a second poke sends nothing
         self._started: list[Any] = []  # every worker process ever started; `close` needs an exit code of each
+        # the settlement record of each started process, by identity, kept across reaps: its exit code is read
+        # once, inside the record's own guarded attempt
+        self._ends: dict[int, ProcessEnd] = {}
+        self._reap_notes: list[str] = []  # why the last reap left a worker without an exit code
         self._manager = Body("decode-pool", self._run)
         try:
             for _ in range(self._n):
@@ -226,6 +241,7 @@ class DecodePool:
                 "decode pool unresolved: "
                 f"the manager thread {'ended' if ended else 'was not seen to end'}, {starting} worker start(s) in "
                 f"flight, worker pid(s) without an exit code: {alive or 'none'}; call close again"
+                + "".join(f"; {note}" for note in self._reap_notes)
             )
         for end in (self._wake_r, self._wake_w, *(w.conn for w in self._workers)):
             try:
@@ -478,30 +494,56 @@ class DecodePool:
 
     def _reap_started(self) -> list[int]:
         """Kill every started process without an exit code, each through a settlement record of its own
-        (`teardown.ProcessEnd` over `JoinedProcess`): every one gets its kill and its wait whatever the kill or the
-        wait of another raised, a terminal exception included, and all the waits share one `KILL_GRACE_S` deadline
-        whatever the number of workers. Returns the PIDs still without an exit code; an ordinary error stays with
-        such a worker (its PID is the answer). A terminal exception met on the way is raised after the last worker
-        was attempted (`teardown.rank`). Kill without a terminate first: a decode worker holds nothing to flush
-        (on win32 the two are one call; elsewhere it installs no SIGTERM handler). Safe beside the manager's own
-        `_reap` of one of them: a signal to an exited process is a no-op and the exit code is stored by whichever
-        wait saw it."""
+        (`teardown.ProcessEnd` over `JoinedProcess`, one per process, kept across reaps): every one gets its kill
+        and its wait whatever the kill or the wait of another raised, a terminal exception included, and all the
+        waits share one `KILL_GRACE_S` deadline whatever the number of workers.
+
+        Every kill is sent before the first status read, each in a step of its own (`ProcessEnd.signal`), and an
+        exit code is read only inside a record's guarded attempt (review 1, R2): a read that raises is an error of
+        that one record and never decides whether another worker is killed. The answer comes from the records, not
+        from a second read: the PIDs whose record holds no exit code; why (the ordinary errors of such a worker)
+        is kept in `_reap_notes` for `close`. A worker whose record holds an exit code gets no further signal; one
+        that exited by itself gets one kill, a no-op on an exited process (CPython 3.12.10
+        `multiprocessing/popen_spawn_win32.py:124-142`, `popen_fork.py:46-60`; docs/note/N208).
+
+        Of a worker that did settle, the ordinary kill errors and the wait timeouts of this reap are no failure
+        (the kill pass waits for nothing, so its record of "not exited yet" is expected) and never become a note
+        of another worker's error, unless they hide a terminal exception. A terminal exception met on the way is
+        raised after the last worker was attempted (`teardown.rank`). Kill without a terminate first: a decode
+        worker holds nothing to flush (on win32 the two are one call; elsewhere it installs no SIGTERM handler).
+        Safe beside the manager's own `_reap` of one of them: the exit code is stored by whichever wait saw it."""
         with self._lock:
             procs = list(self._started)
         outer = sys.exception()  # in flight before the reap (a failed start, a pass's error): never ours
-        ends = [ProcessEnd(JoinedProcess(p)) for p in procs if p.exitcode is None]
-        errors: list[BaseException] = []
-        for end in ends:  # every kill first, with no wait: no wait decides whether the next worker is killed
-            errors.extend(end.attempt(0.0))
+        pairs = [(p, self._ends.setdefault(id(p), ProcessEnd(JoinedProcess(p)))) for p in procs]
+        # by the record's own stored code: no read of the process before its kill
+        ends = [end for _, end in pairs if end.code is None]
+        # (record, error, passing): `passing` errors are no failure once their record holds an exit code
+        found: list[tuple[ProcessEnd, BaseException, bool]] = []
+        # every kill first: no wait and no status read decides whether the next worker is killed
+        for end in ends:
+            found.extend((end, exc, True) for exc in end.signal())
         deadline = time.monotonic() + KILL_GRACE_S
         for end in ends:
-            if end.code is None:
-                errors.extend(end.attempt(max(0.0, deadline - time.monotonic())))
+            for exc in end.attempt(max(0.0, deadline - time.monotonic())):
+                found.append((end, exc, isinstance(exc, subprocess.TimeoutExpired)))
+        errors: list[BaseException] = []
+        for end, exc, passing in found:
+            settled = passing and end.code is not None and not is_interrupt(exc)
+            if settled and terminal_in(exc, outer) is None:
+                continue
+            if all(exc is not seen for seen in errors):  # one signal error raised by both passes: ranked once
+                errors.append(exc)
+        self._reap_notes = [
+            f"pid {end.pid}: {describe(exc)}"
+            for end, exc, _ in found
+            if end.code is None and not is_interrupt(exc)
+        ]
         if errors:
             chosen = rank(errors, what="ending a decode worker failed", outer=outer)
             if is_interrupt(chosen):
                 raise chosen
-        return [p.pid for p in procs if p.exitcode is None]
+        return [p.pid for p, end in pairs if end.code is None]
 
 
 class InlinePool:

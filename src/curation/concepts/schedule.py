@@ -49,6 +49,7 @@ from curation.gpu_pass.run import (
     PassReport,
     Worker,
     check_vram_returned,
+    name_owned_probes,
     teardown,
     workers_alive_text,
     write_pass_timing,
@@ -295,6 +296,9 @@ class _Scheduler:
                     sleep=ex.sleep,
                     clock=ex.clock,
                 )
+            # a probe an earlier read left owned is named by this pass's reads too, like S2 (review 1, R5): the
+            # return check may be disabled, so the baseline is where the report gets the line
+            name_owned_probes(self.report)
             self.report.baseline = self.baseline
             self.slots = list(self.configured)
         else:

@@ -771,6 +771,10 @@ def test_e3_a_sampler_alive_after_the_final_reap_fails_score_with_its_pid(root: 
     )
     assert late.poll() == 0 and report.sampler_alive_pid is None and report.sampler_key
     assert _timing_threads() == []
+    # The failed pass above keeps its frame, and with it the store, in a reference cycle (exception, traceback,
+    # frame) until a full garbage collection: closed here, so no pool thread of this test waits for one (measured
+    # in fix round 1 of T-030PP: 6 `storage-*` threads alive at the end of a session of this test alone).
+    store.close()
 
 
 # ---- extra round 1: review 4 (F1-F3) and the design verdict (D1-D3) --------------------------------------------------
@@ -1109,6 +1113,7 @@ def test_g3_a_decode_pool_close_fails_the_pending_work_first_and_completes_only_
     pool._manager = Body("decode-pool", lambda: None)
     proc = NoExitCode()
     pool._started = [proc]
+    pool._ends, pool._reap_notes = {}, []
     waiting: Future[Any] = Future()
     task = pool_mod._Task(b"x", waiting)
     pool._admitted = {task}

@@ -55,6 +55,7 @@ def _bare_pool(proc: HeldProcess) -> pool_mod.DecodePool:
     pool._wake_r, pool._wake_w = multiprocessing.Pipe(duplex=False)
     pool._manager = Body("decode-pool", lambda: None)
     pool._started, pool._admitted = [], set()
+    pool._ends, pool._reap_notes = {}, []
     pool._target, pool._settings, pool._clock = pool_mod.worker_main, None, time.monotonic  # type: ignore[assignment]
     pool._ctx = SimpleNamespace(Pipe=multiprocessing.Pipe, Process=lambda **kw: proc)  # type: ignore[assignment]
     return pool

@@ -46,6 +46,18 @@ def shielded_entry(entry: Callable[[Any, Any, Any], None], args: Any, jobs: Any,
     entry(args, jobs, results)
 
 
+def end_of_stream(queue: Any) -> None:
+    """Close this process's own write end of a process queue, so that a reader of this process blocked inside a
+    message cut short meets the end of the stream once every other writer is gone (the workers were stopped).
+    Only for a queue this process never puts on (the result queue): it has no feeder thread that still needs the
+    write end. `multiprocessing.Queue` keeps that end as `_writer` (CPython 3.12.10 `multiprocessing/queues.py:42`)
+    and `Queue.close` leaves it open (`queues.py:140-145`); `Connection.close` is idempotent
+    (`connection.py:174-180`; docs/note/N208). A queue without one (an in-process double) has no pipe to end."""
+    writer = getattr(queue, "_writer", None)
+    if writer is not None:
+        writer.close()
+
+
 class ProcessLauncher:
     """One spawned `multiprocessing.Process` per worker. The recorded handle is the only way a process is stopped
     (by handle, never by name or command line)."""

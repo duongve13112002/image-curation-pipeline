@@ -3,8 +3,11 @@ first terminal error wins (`teardown.rank`). No backend: the pools and the clien
 
 from __future__ import annotations
 
+import subprocess
+import sys
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -125,6 +128,45 @@ def test_p1_a_pool_closed_from_its_own_worker_still_waits_for_every_other_task()
     error, finished = closing.result(timeout=60)
     assert isinstance(error, RuntimeError) and "join" in str(error)  # the caller cannot wait for itself
     assert finished == SLEEPERS  # no task was still running when the close raised
+
+
+# Runs in a child process: two workers that deadlock are executor threads nothing can release, and the
+# interpreter's exit joins them, so the child reports and leaves through `os._exit`.
+TWO_CLOSERS = """
+import os, sys, threading
+from concurrent.futures import wait
+sys.path.insert(0, sys.argv[1])
+from curation.storage.pool import BoundedPool
+
+pool = BoundedPool(2, "t030pp-r1")
+gate = threading.Barrier(2)
+
+def closer():
+    gate.wait(30)  # both workers are in their task before either closes
+    pool.close()
+
+futures = [pool.submit(closer) for _ in range(2)]
+done, pending = wait(futures, timeout=float(sys.argv[2]))
+errors = sorted(type(f.exception()).__name__ for f in done)
+print(f"done={len(done)} pending={len(pending)} errors={errors}", flush=True)
+os._exit(0)
+"""
+CLOSERS_S = 10.0  # test-only: how long the child waits for the two closes (measured before the fix: never)
+
+
+def test_r1_two_workers_that_each_close_their_own_pool_never_wait_for_each_other() -> None:
+    """Review 1, R1: each worker skipped its own thread and joined the other, which was joining it: 0 of 2 closes
+    returned. A closing worker now polls a peer and stops waiting once the peer is closing too; each close then
+    raises the stdlib's own refusal to join the current thread."""
+    src = Path(layer_mod.__file__).resolve().parents[2]
+    answer = subprocess.run(  # noqa: S603 - this interpreter, a fixed script
+        [sys.executable, "-X", "faulthandler", "-c", TWO_CLOSERS, str(src), str(CLOSERS_S)],
+        capture_output=True,
+        text=True,
+        timeout=CLOSERS_S * 6,
+        check=False,
+    )
+    assert answer.stdout.strip() == "done=2 pending=0 errors=['RuntimeError', 'RuntimeError']", answer.stderr
 
 
 def test_p1_a_pool_close_cancels_queued_tasks_and_waits_for_the_running_one() -> None:

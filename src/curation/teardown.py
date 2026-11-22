@@ -182,6 +182,10 @@ def raise_hidden(exc: BaseException, outer: BaseException | None = None) -> None
         raise chosen
 
 
+def _spent() -> None:
+    """What a `Body` holds in place of its target once the target has run."""
+
+
 class Body:
     """The completion record of one thread body. `ended` is set in the body's own `finally`, after `result` or
     `error` was stored, whatever the target did. `settled`: the body ended, or it never ran (never started, or the
@@ -208,6 +212,9 @@ class Body:
             ranked = rank([exc])
             self.terminal = ranked if is_interrupt(ranked) else None
         finally:
+            # the record keeps the outcome, never what the body referenced: a record that outlives its owner in a
+            # process-scope list (a sampler's reader in `ProcessEnd.reader`) must not keep that owner alive
+            self._target = _spent
             self.ended.set()
 
     def start(self) -> None:
@@ -304,6 +311,10 @@ class ProcessEnd:
     proc: Any  # `kill()`, `wait(timeout)` and `poll()`: a `subprocess.Popen` or a double of one
     pipes: Sequence[Any] = ()  # the parent's pipe ends, closed once the exit is confirmed
     code: int | None = None  # the confirmed exit code; None: the child was not seen to exit
+    # the completion record of a thread of this process that reads the pipes (the sampler's reader): one record
+    # owns child, reader and pipes (review 1, R3). The pipes are closed only once it reads settled (a close under
+    # a reader blocked in a read can block), and the record is not settled before
+    reader: Record | None = None
     closing: Body | None = None  # the record of the last pipe close
     _read: Body | None = field(default=None, repr=False)  # the close whose errors `attempt` has returned
     _claim: Any = field(default_factory=threading.Lock, repr=False)  # held by the one attempt in progress
@@ -326,13 +337,31 @@ class ProcessEnd:
 
     @property
     def settled(self) -> bool:
-        """The exit code is known, the pipes are closed, and no attempt holds the record: a settlement that
-        completes inside an attempt is seen by everyone else only once that attempt has returned, so completion
-        and removal stay with the claimer (R9-3)."""
-        return self.code is not None and self.pipes_closed and not self._claim.locked()
+        """The exit code is known, the reader of the pipes (if any) has ended, the pipes are closed, and no attempt
+        holds the record: a settlement that completes inside an attempt is seen by everyone else only once that
+        attempt has returned, so completion and removal stay with the claimer (R9-3)."""
+        read = self.reader is None or self.reader.settled
+        return self.code is not None and read and self.pipes_closed and not self._claim.locked()
+
+    def signal(self) -> list[BaseException]:
+        """The kill alone: no wait and no read of the exit code. For an owner that ends several children and sends
+        every kill before the first status read (`DecodePool._reap_started`), so that neither a wait nor a read
+        that raises decides whether the next child is killed. Never raises: the error of the kill is returned for
+        `rank`. Nothing when the exit code is known or another attempt holds the record."""
+        errors: list[BaseException] = []
+        if self.code is not None or not self._claim.acquire(blocking=False):
+            return errors
+        try:
+            self.proc.kill()  # a no-op on a child that has exited
+        except BaseException as exc:  # noqa: BLE001 - returned, like every error of an attempt
+            errors.append(exc)
+        finally:
+            self._claim.release()
+        return errors
 
     def attempt(self, reap_s: float, close_s: float | None = None) -> list[BaseException]:
-        """One bounded attempt: `reap_s` for the exit code, then `close_s` (default: the same) for the pipe close.
+        """One bounded attempt: `reap_s` for the exit code, then `close_s` (default: the same) for the reader of the
+        pipes to end, when the record has one, and `close_s` again for the pipe close.
         Returns every error raised inside it, in the order raised, for `rank`: the kill, the reap, the last read of
         the exit code, the start of the close, the wait for it, the close itself (R8-1: none of them leaves by
         another way, so the caller always ranks and still holds the record). A kill that raised an ordinary error is
@@ -372,6 +401,10 @@ class ProcessEnd:
                     errors.remove(kill_error)
         if self.code is None or self.pipes_closed:
             return
+        if self.reader is not None and not self.reader.settled:
+            self.reader.ended.wait(close_s)  # its completion record: a child that exited ends the stream
+            if not self.reader.settled:
+                return  # still reading: the pipes stay open and the record stays unsettled, for a later attempt
         closing = self.closing
         # no close yet, the last one was read and had failed, or its thread is known never to have run
         if closing is None or closing is self._read or not closing.started:

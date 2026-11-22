@@ -65,7 +65,95 @@ def _pool(procs: list[Proc]) -> pool_mod.DecodePool:
     """Only the state `_reap_started` uses."""
     pool = pool_mod.DecodePool.__new__(pool_mod.DecodePool)
     pool._lock, pool._started = threading.Lock(), list(procs)
+    pool._ends, pool._reap_notes = {}, []
     return pool
+
+
+class Polled(Proc):
+    """TEST DOUBLE: a process whose exit-code reads are counted and logged, and raise `OSError` on the reads the
+    test names (`fail`; None: on every read), like a native exit-code poll that fails. `slow`: the exit code
+    appears only during a wait, never at the kill."""
+
+    def __init__(
+        self,
+        pid: int,
+        log: list[str],
+        *,
+        fail: set[int] | frozenset[int] | None = frozenset(),
+        slow: bool = False,
+    ) -> None:
+        self.log, self.fail, self.slow, self.reads = log, fail, slow, 0
+        self._code: int | None = None
+        super().__init__(pid)
+
+    @property
+    def exitcode(self) -> int | None:
+        self.reads += 1
+        self.log.append(f"read {self.pid}")
+        if self.fail is None or self.reads in self.fail:
+            raise OSError(f"exit-code poll {self.reads} of pid {self.pid} failed")
+        return self._code
+
+    @exitcode.setter
+    def exitcode(self, code: int | None) -> None:
+        self._code = code
+
+    def kill(self) -> None:
+        self.log.append(f"kill {self.pid}")
+        self.calls.append("kill")
+        if not self.slow:
+            self._code = -9
+
+    def join(self, timeout: float | None = None) -> None:
+        if self.slow and timeout:
+            self._code = -9
+
+
+def test_r2_a_failed_exit_code_poll_of_one_worker_never_keeps_any_worker_from_its_kill() -> None:
+    """Review 1, R2: the first read of the first worker's exit code raises. Before the fix the reap raised it
+    with kill counts [0, 0]."""
+    log: list[str] = []
+    first, second = Polled(701, log, fail={1}), Polled(702, log)
+    assert _pool([first, second])._reap_started() == []  # the later reads answered: both have an exit code
+    assert first.calls.count("kill") >= 1 and second.calls.count("kill") >= 1
+
+
+def test_r2_every_kill_is_sent_before_the_first_status_read() -> None:
+    log: list[str] = []
+    _pool([Polled(701, log), Polled(702, log)])._reap_started()
+    first_read = next(i for i, event in enumerate(log) if event.startswith("read"))
+    assert {"kill 701", "kill 702"} <= set(log[:first_read])
+
+
+@pytest.mark.parametrize("failing", [{2}, {3}, {4}])
+def test_r2_a_one_shot_poll_failure_at_any_later_read_never_escapes(failing: set[int]) -> None:
+    log: list[str] = []
+    assert _pool([Polled(701, log, fail=failing), Polled(702, log)])._reap_started() == []
+
+
+def test_r2_a_worker_whose_exit_code_cannot_be_read_stays_named_and_is_retried() -> None:
+    log: list[str] = []
+    unreadable, other = Polled(701, log, fail=None), Polled(702, log)
+    pool = _pool([unreadable, other])
+    assert pool._reap_started() == [701]  # from the records: no second, unguarded read
+    assert other._code == -9
+    assert any("pid 701" in note and "OSError" in note for note in pool._reap_notes)
+    kills = unreadable.calls.count("kill")
+    assert pool._reap_started() == [701] and unreadable.calls.count("kill") > kills  # the same record, again
+    unreadable.fail = set()
+    assert pool._reap_started() == [] and pool._reap_notes == []
+
+
+def test_p3_a_worker_that_settled_leaves_no_timeout_note_on_another_workers_terminal_error() -> None:
+    """Gemini review 1, P3: a worker that exits a moment after its kill was first recorded as a `TimeoutExpired`
+    (the kill pass waited 0 s), and that record became a note of the `Cancelled` another worker raised."""
+    stop = Cancelled("stopped at a safe point")
+    log: list[str] = []
+    slow = Polled(81, log, slow=True)
+    with pytest.raises(Cancelled) as caught:
+        _pool([slow, Proc(82, error=stop)])._reap_started()
+    assert caught.value is stop and slow._code == -9
+    assert not any("TimeoutExpired" in note and "81" in note for note in getattr(stop, "__notes__", []))
 
 
 def test_n1_an_error_of_one_workers_signal_never_leaves_the_other_workers_running() -> None:
@@ -103,10 +191,15 @@ def test_n1_the_waits_of_all_workers_share_one_deadline() -> None:
     assert grace * 0.5 <= elapsed < grace * len(stuck)
 
 
-def test_n1_exited_workers_get_no_signal_and_nothing_is_reported() -> None:
+def test_n1_a_worker_whose_exit_code_is_recorded_gets_no_further_signal_and_is_not_reported() -> None:
+    """A worker that exited by itself gets the kill of the first reap (no status read comes before a kill; the
+    kill of an exited process is a no-op in CPython); once its record holds the exit code, no reap signals it."""
     gone = Proc(51)
     gone.exitcode = 0
-    assert _pool([gone])._reap_started() == [] and gone.calls == []
+    pool = _pool([gone])
+    assert pool._reap_started() == []
+    calls = list(gone.calls)
+    assert pool._reap_started() == [] and gone.calls == calls and "terminate" not in calls
 
 
 def test_n1_reap_closes_the_pipe_also_when_the_signal_raised() -> None:
