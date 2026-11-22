@@ -21,9 +21,11 @@ This module imports nothing of the project: every stage, `curation.teardown` and
 
 from __future__ import annotations
 
+import _thread
 import contextlib
 import errno
 import multiprocessing
+import multiprocessing.process
 import os
 import queue
 import shutil
@@ -33,6 +35,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
+from subprocess import Popen
 from types import FrameType
 from typing import Any
 
@@ -69,7 +72,8 @@ class Cancelled(KeyboardInterrupt):
 @dataclass
 class _State:
     hits: list[float] = field(default_factory=list)  # appended by the handler and by nothing else
-    requests: list[str] = field(default_factory=list)  # `request`: a stop asked by the command itself
+    requests: list[float] = field(default_factory=list)  # monotonic origins of explicit stop requests
+    teardown_timeout_s: float | None = None
     steps: list[tuple[str, threading.Event]] = field(default_factory=list)  # (stage step, its body's `ended`)
     active: bool = False  # a command owns the token (between `install` and `end`)
     forced: bool = False  # set by the supervisor only
@@ -122,6 +126,7 @@ def _clear() -> None:
     del _state.steps[:]
     _state.active, _state.forced, _state.acted, _state.cut, _state.phase = False, False, 0, None, STARTUP
     _state.sealed = None
+    _state.teardown_timeout_s = None
     children.reset()
 
 
@@ -171,7 +176,36 @@ def requested() -> bool:
 
 def request(why: str = "") -> None:
     """Ask the stages to stop at their next safe point (a stage ended with a terminal result; a test)."""
-    _state.requests.append(why)
+    with publications:
+        _state.requests.append(time.monotonic())
+        publications.notify_all()
+
+
+# Only project-owned state may be touched under this condition. Native work and callbacks run outside it.
+publications = threading.Condition()
+
+
+def first_stop() -> float | None:
+    """Monotonic time of the first request in this command, including a recorded signal."""
+    events = _state.hits[:1] + _state.requests[:1]
+    return min(events) if events else None
+
+
+def bind_teardown(seconds: float) -> None:
+    """Publish the validated command clock before storage or child admission."""
+    with publications:
+        if _state.forced or presses() >= FORCE_AT:
+            raise Cancelled("the forced exit closed profile admission")
+        children.admit_validated(seconds)
+        publications.notify_all()
+
+
+def forced_deadline() -> float:
+    """Before clock publication press three has no wait budget."""
+    start = first_stop()
+    now = time.monotonic()
+    seconds = _state.teardown_timeout_s
+    return now if seconds is None else (start if start is not None else now) + seconds
 
 
 def check(where: str) -> None:
@@ -252,28 +286,83 @@ def exit_code(handle: Any) -> int | None:
 
 @dataclass(eq=False)
 class Child:
+    """Custody of one start. The PID and process capability are captured on adoption."""
+
     kind: str
     label: str
     handle: Any = None
     state: str = IN_FLIGHT
+    pid: int | None = None
+    code: int | None = None
+    issued: float | None = None
+    entered: float | None = None
     kill_error: str = ""
+    kill_returned: bool = False
+    ticket: threading.Event = field(default_factory=threading.Event)
+    observed: threading.Event = field(default_factory=threading.Event)
+    _pidfd: int | None = None
 
-    @property
-    def pid(self) -> int | None:
-        pid: int | None = getattr(self.handle, "pid", None)
-        return pid
+    def arm(self) -> None:
+        _thread.start_new_thread(self._signal, ())
+
+    def _signal(self) -> None:
+        self.ticket.wait()
+        try:
+            if self.issued is None or self.pid is None or self.code is not None:
+                return
+            self.entered = time.monotonic()
+            if self._pidfd is not None and sys.platform == "linux":
+                signal.pidfd_send_signal(self._pidfd, signal.SIGKILL)
+            else:
+                self.handle.kill()
+        except BaseException as exc:
+            self.kill_error = f"kill failed: {type(exc).__name__}: {exc}"
+        finally:
+            if self._pidfd is not None:
+                os.close(self._pidfd)
+            with publications:
+                self.kill_returned = True
+                publications.notify_all()
+
+    def capture(self, handle: Any) -> None:
+        pid = handle.pid
+        if sys.platform == "linux" and pid is not None:
+            # Only capture a capability for a direct OS child while its starter still owns the handle.
+            native = getattr(handle, "proc", handle)
+            if isinstance(native, (Popen, multiprocessing.process.BaseProcess)):
+                self._pidfd = os.pidfd_open(pid)
+        self.pid, self.handle, self.state = pid, handle, RUNNING
+        _thread.start_new_thread(self._observe, ())
+
+    def _observe(self) -> None:
+        try:
+            if hasattr(self.handle, "wait"):
+                self.handle.wait()
+            elif hasattr(self.handle, "join"):
+                self.handle.join()
+            code = exit_code(self.handle)
+            with publications:
+                self.code = code
+                if code is not None:
+                    self.ticket.set()
+                publications.notify_all()
+        except BaseException:
+            # No successful status observation. The owner keeps the exit unknown through its cutoff.
+            pass
+        finally:
+            self.observed.set()
 
     def exit_code(self) -> int | None:
-        return None if self.handle is None else exit_code(self.handle)
+        return self.code
 
     def text(self) -> str:
         return f"{self.kind} {self.label} pid {self.pid}"
 
     def kill(self) -> None:
-        try:
-            self.handle.kill()  # a no-op on a child that has exited
-        except Exception as exc:  # noqa: BLE001 - reported with the child
-            self.kill_error = f"kill failed: {type(exc).__name__}: {exc}"
+        with publications:
+            if self.pid is not None and self.code is None and self.issued is None:
+                self.issued = time.monotonic()
+                self.ticket.set()
 
 
 class Slot:
@@ -281,6 +370,10 @@ class Slot:
 
     def __init__(self, owner: Children | None, child: Child | None) -> None:
         self._owner, self._child = owner, child
+
+    @property
+    def record(self) -> Child | None:
+        return self._child
 
     def adopt(self, handle: Any) -> None:
         if self._owner is not None and self._child is not None:
@@ -295,11 +388,24 @@ class Children:
         self._lock = threading.Lock()
         self._closed = False
         self._entries: list[Child] = []
+        self._bootstrap = False
+
+    def begin_bootstrap(self) -> None:
+        with self._lock:
+            self._bootstrap = True
+
+    def admit_validated(self, seconds: float) -> None:
+        with self._lock:
+            if self._closed or _state.forced or presses() >= FORCE_AT:
+                raise Cancelled("the forced exit closed profile admission")
+            _state.teardown_timeout_s = seconds
+            self._bootstrap = False
 
     def reset(self) -> None:
         with self._lock:
             self._closed = False
             self._entries = []
+            self._bootstrap = False
 
     def _forget_finished(self) -> None:
         """Drop the children that can no longer run (an exit code, or a start that failed), so a long command with
@@ -318,36 +424,43 @@ class Children:
                 self._entries = [c for c in self._entries if id(c) not in done]
 
     @contextlib.contextmanager
-    def starting(self, kind: str, label: str) -> Iterator[Slot]:
+    def starting(self, kind: str, label: str, *, standalone: bool = False) -> Iterator[Slot]:
         """Announce a child start. Refused with `Cancelled` once the forced exit closed admission; otherwise the
         start is listed (in flight) before the caller starts anything, so the forced exit can name it even when
         the start never returns. Outside a command nothing is tracked."""
-        if not _state.active:
+        if not _state.active and not standalone:
             yield Slot(None, None)
             return
+        if sys.platform == "linux" and not (
+            hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")
+        ):
+            raise OSError("child admission requires pidfd signalling on Linux")
         self._forget_finished()
         child = Child(kind, label)
         with self._lock:
             if self._closed:
                 raise Cancelled(f"{kind} {label} was not started: the forced exit closed child admission")
-            self._entries.append(child)
+            if self._bootstrap:
+                raise Cancelled(f"{kind} {label} was not started: profile validation is pending")
+            if _state.active:
+                self._entries.append(child)
         try:
+            child.arm()
             yield Slot(self, child)
         finally:
             with self._lock:
                 if child.handle is None:
                     child.state = START_FAILED
+                    child.ticket.set()
 
     def adopt(self, child: Child, handle: Any) -> None:
+        if child.handle is None:
+            child.capture(handle)
         with self._lock:
-            child.handle, child.state = handle, RUNNING
             closed = self._closed
         if closed:
             # admission closed while this start was in flight: the starter is the cleanup owner of its child
             child.kill()
-            deadline = time.monotonic() + FORCED_STEP_S
-            while child.exit_code() is None and time.monotonic() < deadline:
-                time.sleep(SWEEP_POLL_S)
             raise Cancelled(
                 f"{child.text()} was started while the forced exit closed child admission; killed"
             )
@@ -364,20 +477,15 @@ class Children:
         """Forced exit, after `close`: kill by handle every registered child without an exit code and poll the exit
         codes, all inside one deadline. A start still in flight is waited for inside the same deadline (its
         `adopt` kills it) and reported by its label when its handle never appears. Returns the report lines."""
-        killed: set[int] = set()
-        while True:
-            waiting = False
-            for child in self.snapshot():
-                if child.handle is None:
-                    waiting = waiting or child.state == IN_FLIGHT
-                elif child.exit_code() is None:
-                    if id(child) not in killed:
-                        killed.add(id(child))
-                        child.kill()
-                    waiting = True
-            if not waiting or time.monotonic() >= deadline:
-                break
-            time.sleep(SWEEP_POLL_S)
+        entries = self.snapshot()
+        for child in entries:
+            child.kill()
+        with publications:
+            while any(c.state == IN_FLIGHT or (c.handle is not None and c.code is None) for c in entries):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                publications.wait(remaining)
         lines: list[str] = []
         for child in self.snapshot():
             if child.handle is None:
@@ -385,7 +493,7 @@ class Children:
             elif child.exit_code() is None:
                 detail = f" ({child.kill_error})" if child.kill_error else ""
                 lines.append(f"not seen to exit: {child.text()}{detail}")
-            elif id(child) in killed:
+            elif child.issued is not None:
                 lines.append(f"killed and confirmed: {child.text()} (exit code {child.exit_code()})")
         return lines
 
@@ -628,14 +736,14 @@ class Notices:
         while self._queue.unfinished_tasks:
             if time.monotonic() >= deadline:
                 return False
-            time.sleep(SWEEP_POLL_S)
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(SWEEP_POLL_S, remaining))
         return True
 
     def close(self, deadline: float) -> bool:
         """End the writer after its queued lines; False when it had not ended at `deadline` (a blocked stream):
         the caller then keeps this object as the record of the unfinished writer."""
         self.finish()
-        while not self.wait(SWEEP_POLL_S):
-            if time.monotonic() >= deadline:
-                return False
-        return True
+        remaining = deadline - time.monotonic()
+        return self.wait(remaining) if remaining > 0 else self.settled

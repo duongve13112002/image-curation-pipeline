@@ -18,7 +18,6 @@ import argparse
 import os
 import sys
 import threading
-import time
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
@@ -89,9 +88,6 @@ def main(argv: list[str] | None = None, *, runners: Runners | None = None) -> in
 def entry() -> None:
     """The process entry (`curate`, `python -m curation`): `main` over `sys.argv`, except that a forced exit ends the
     process at once (`os._exit`) with the recorder still installed, and every child process ends with this one."""
-    note = cancel.contain_children()
-    if note:
-        print(f"warning: child containment is not active: {note}", file=sys.stderr)
     sys.exit(_main(list(sys.argv[1:]), None, hard=True))
 
 
@@ -104,11 +100,6 @@ def pending() -> Body | None:
 
 
 def _main(args_in: list[str], runners: Runners | None, *, hard: bool) -> int:
-    for stream in (sys.stdout, sys.stderr):
-        # a folder or file name in any language (R-011) must never crash the report on a console that cannot encode it
-        reconfigure = getattr(stream, "reconfigure", None)
-        if reconfigure is not None:
-            reconfigure(errors="backslashreplace")
     # The mode is decided here and nowhere else: the first argument. The parser below never sees it, so a mode word anywhere
     # else is an option value or an unrecognized argument, never a second opinion about what to run.
     mode = args_in[0] if args_in else ""
@@ -135,7 +126,7 @@ def _main(args_in: list[str], runners: Runners | None, *, hard: bool) -> int:
         )  # exits 2
     args = _parser().parse_args(args_in[1:])
     # only the run modes are supervised: help, `apply`, `fit` and `timings` keep the caller's SIGINT handler
-    return _supervise(partial(_command, mode, args, runners), hard=hard)
+    return _supervise(partial(_command, mode, args, runners, hard=hard), hard=hard)
 
 
 def _poll_hook() -> None:
@@ -161,6 +152,7 @@ def _supervise(command: Callable[[], int], *, hard: bool) -> int:
             )
         _notices = None
         restore = cancel.install()
+        cancel.children.begin_bootstrap()
         body = Body("curate-command", command)
         _pending = body
     notices = cancel.Notices()
@@ -241,9 +233,10 @@ def _force(notices: cancel.Notices, restore: Callable[[], None], body: Body, *, 
     cancel.force()
     cancel.acknowledge(cancel.presses())
     ended = body.ended.is_set()
+    deadline = cancel.forced_deadline()
     before = cancel.outstanding()
     cancel.children.close()
-    swept = cancel.children.sweep(time.monotonic() + cancel.FORCED_STEP_S)
+    swept = cancel.children.sweep(deadline)
     if ended:
         own = describe(body.error) if body.error is not None else f"exit {body.result}"
         lines = [
@@ -268,10 +261,10 @@ def _force(notices: cancel.Notices, restore: Callable[[], None], body: Body, *, 
     if late:
         lines.append(f"  {late} further interrupt(s) arrived after the forced exit began: recorded only")
     notices.put("\n".join(lines))
-    notices.drain(time.monotonic() + cancel.FORCED_STEP_S)
+    notices.drain(deadline)
     if hard:
         _exit(EXIT_FORCED)
-    settled = notices.close(time.monotonic() + cancel.FORCED_STEP_S)
+    settled = notices.close(deadline)
     restore()
     with _LOCK:
         if not settled:
@@ -283,9 +276,18 @@ def _force(notices: cancel.Notices, restore: Callable[[], None], body: Body, *, 
     return EXIT_FORCED
 
 
-def _command(mode: str, args: argparse.Namespace, runners: Runners | None) -> int:
+def _command(mode: str, args: argparse.Namespace, runners: Runners | None, *, hard: bool = False) -> int:
     """The command body: everything that can block or print. Every return path takes the result cutoff."""
     try:
+        for stream in (sys.stdout, sys.stderr):
+            # a folder or file name in any language (R-011) must never crash the report on a console that cannot encode it
+            reconfigure = getattr(stream, "reconfigure", None)
+            if reconfigure is not None:
+                reconfigure(errors="backslashreplace")
+        if hard:
+            note = cancel.contain_children()
+            if note:
+                print(f"warning: child containment is not active: {note}", file=sys.stderr)
         return _run(mode, args, runners)
     finally:
         cancel.cutoff()
@@ -306,6 +308,9 @@ def _run(mode: str, args: argparse.Namespace, runners: Runners | None) -> int:
                     problems.append(p)
         if problems:
             raise ProfileError(problems)
+        cancel.bind_teardown(config.get("runtime.teardown_timeout_s"))
+    except cancel.Cancelled:
+        return oc.EXIT_REFUSED
     except ProfileError as exc:
         return _refuse(str(exc))
     try:

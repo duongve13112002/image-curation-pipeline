@@ -32,6 +32,7 @@ def storage_values(
         "data_root": str(root / "data") if backend == "posix" else "s3://bucket-a/prefix",
         "backend": backend,
         "capabilities": "probed_at_start",
+        "map_timeout_s": 30,
         "object": {
             "endpoint_url": endpoint,
             "region": "us-east-1",

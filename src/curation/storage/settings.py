@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from curation.profile.sentinels import SENTINEL_NAMES
+from curation.profile.waits import local_interval
 
 from .errors import StorageConfigError
 
@@ -138,6 +139,7 @@ class WriteSettings:
 
 @dataclass(frozen=True, slots=True)
 class StorageSettings:
+    map_timeout_s: float
     data_root: str
     backend: str
     capabilities: str
@@ -178,6 +180,9 @@ class StorageSettings:
                 "a waiter would look at a claim less often than it can be taken over"
             )
         return cls(
+            map_timeout_s=local_interval(
+                storage.get("map_timeout_s"), "storage.map_timeout_s", StorageConfigError
+            ),
             data_root=str(_text(storage, p, "data_root")),
             backend=backend,
             capabilities="probed_at_start",

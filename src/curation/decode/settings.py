@@ -16,6 +16,7 @@ from curation.ground_truth.errors import GroundTruthConfigError
 from curation.profile.adopt import parse_adopt_list
 from curation.profile.paths import info_root_conflicts, source_root_conflicts
 from curation.profile.sentinels import Sentinel
+from curation.profile.waits import local_interval
 
 from .opencv_guard import load_opencv, opencv_pixel_limit
 
@@ -109,6 +110,7 @@ class DecodeSettings:
     min_side_px: int | None  # None while the profile holds a fit_from_* sentinel
     decode_time_limit_s: float
     worker_start_timeout_s: float
+    teardown_timeout_s: float
     max_file_bytes: int
     # features
     phash_bits: int
@@ -234,6 +236,9 @@ class DecodeSettings:
             min_side_px=min_side_px,
             decode_time_limit_s=_number(integrity, "integrity", "decode_time_limit_s"),
             worker_start_timeout_s=_number(integrity, "integrity", "worker_start_timeout_s"),
+            teardown_timeout_s=local_interval(
+                runtime.get("teardown_timeout_s"), "runtime.teardown_timeout_s", DecodeConfigError
+            ),
             max_file_bytes=_int(integrity, "integrity", "max_file_bytes", 1),
             phash_bits=grid,
             working_size_long_side=_int(features, "features", "working_size_long_side", 1),

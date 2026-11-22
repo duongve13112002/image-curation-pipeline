@@ -186,6 +186,7 @@ def gp_values(root: Path, **overrides: Any) -> dict[str, Any]:
         "runtime": {
             "gpus": [0],
             "vram_budget_gb": 8,
+            "teardown_timeout_s": 5,
             "retry_limit": 1,
             "vram_check": {
                 "before": True,

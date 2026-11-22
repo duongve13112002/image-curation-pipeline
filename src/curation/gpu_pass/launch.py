@@ -3,12 +3,14 @@ not survive a fork, and Windows has only spawn); a test may pass a labelled in-p
 
 from __future__ import annotations
 
-import multiprocessing
-from collections.abc import Callable
+import contextlib
+import threading
+from collections.abc import Callable, Iterator
 from typing import Any, Protocol
 
 from curation import cancel
 
+from . import stdio
 from .worker import process_entry
 
 
@@ -66,30 +68,37 @@ def end_of_stream(queue: Any) -> None:
     writer.close()
 
 
+_launch = threading.local()
+
+
+@contextlib.contextmanager
+def launch_slot(slot: cancel.Slot) -> Iterator[None]:
+    _launch.slot = slot
+    try:
+        yield
+    finally:
+        del _launch.slot
+
+
 class ProcessLauncher:
-    """One spawned `multiprocessing.Process` per worker. The recorded handle is the only way a process is stopped
-    (by handle, never by name or command line)."""
+    """One fresh interpreter per worker. A project-owned sender and reader own its private pipes."""
 
     def __init__(self, entry: Callable[[Any, Any, Any], None] = process_entry) -> None:
-        self._ctx = multiprocessing.get_context("spawn")
-        self._entry = (
-            entry  # the stage's worker entry; S2 by default, S3 passes its own (a module-level function)
-        )
+        self._entry = entry
 
     def new_queue(self) -> Any:
-        return self._ctx.Queue()
+        return stdio.Channel()
 
     def start(self, args: Any, jobs: Any, results: Any) -> WorkerHandle:
         name = f"gpu-pass-worker-{getattr(args, 'worker_id', 0)}"
-        target_args = (self._entry, args, jobs, results)
-        proc = self._ctx.Process(target=shielded_entry, args=target_args, name=name, daemon=True)
-        # Announced before the start and adopted the moment it returns (`curation.cancel`): the forced exit of a
-        # third Ctrl-C kills the worker by this handle even while the stage has not recorded it yet.
-        with cancel.children.starting("worker", name) as slot:
-            proc.start()
-            slot.adopt(proc)
-        return proc
+        reserved = getattr(_launch, "slot", None)
+        custody = (
+            contextlib.nullcontext(reserved)
+            if reserved is not None
+            else cancel.children.starting("worker", name, standalone=True)
+        )
+        with custody as slot:
+            return stdio.start(self._entry, args, jobs, results, slot)
 
     def close_queue(self, queue: Any) -> None:
         queue.close()
-        queue.cancel_join_thread()  # a killed worker must never make the parent wait for a feeder thread

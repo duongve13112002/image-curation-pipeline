@@ -12,10 +12,12 @@ All problems of all models are collected first, so one refusal names everything 
 
 from __future__ import annotations
 
+import _thread
 import logging
+import threading
 import time
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -116,8 +118,26 @@ def ensure_models(
         return fetch_file(spec, problem.entry, dest, cfg, token, sleep=sleep, clock=clock, wall=wall)
 
     # independent files are fetched concurrently; every one is tried, then the first failure is raised
-    with ThreadPoolExecutor(max_workers=min(cfg.parallel_files, len(to_fetch))) as pool:
-        futures = [pool.submit(one, item) for item in to_fetch]
+    futures: list[Future[FetchResult]] = [Future() for _ in to_fetch]
+    remaining = iter(zip(to_fetch, futures, strict=True))
+    claim = threading.Lock()
+
+    def fetch_files() -> None:
+        while True:
+            with claim:
+                pair = next(remaining, None)
+            if pair is None:
+                return
+            item, future = pair
+            try:
+                future.set_result(one(item))
+            except BaseException as exc:
+                future.set_exception(exc)
+
+    # A held file may outlive the pass. The stdlib executor's interpreter-exit join would
+    # make a normal hard entry wait again after the pass owner has sealed that operation.
+    for _ in range(min(cfg.parallel_files, len(to_fetch))):
+        _thread.start_new_thread(fetch_files, ())
     failures = [f.exception() for f in futures if f.exception() is not None]
     if failures:
         first = failures[0]

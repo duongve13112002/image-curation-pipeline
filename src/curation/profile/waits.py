@@ -200,7 +200,16 @@ class WaitKey:
     primitive: str = ""
 
 
+def local_interval(value: object, path: str, error: type[Exception] = ValueError) -> float:
+    """Validate a project-local notification interval without opening a pipe or process."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value <= TIMEOUT_MAX:
+        raise error(f"{path} must be a positive finite wait of at most {TIMEOUT_MAX:g} seconds")
+    return float(value)
+
+
 WAIT_KEYS: tuple[WaitKey, ...] = (
+    WaitKey("runtime.teardown_timeout_s", "wait", "local stop or close notification", primitive="lock"),
+    WaitKey("storage.map_timeout_s", "wait", "local ordered map completion notification", primitive="lock"),
     # ---- a sleep (`wait_problem(sleep=True)`, `sleep_limit_s`) or an event wait (`TIMEOUT_MAX`) --------------------
     WaitKey(
         "runtime.vram_check.poll_s",

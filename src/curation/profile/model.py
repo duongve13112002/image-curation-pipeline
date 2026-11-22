@@ -639,6 +639,7 @@ def build_profile_spec() -> Obj:
             thumb_jpeg_subsampling=text(),
         ),
         runtime=obj(
+            teardown_timeout_s=number(DEP, min=0, min_open=True),
             _optional=("adopt_stale_config",),
             gpus=Union(options=(enum("auto"), ListOf(item=integer(min=0), min_items=1, unique=True))),
             vram_budget_gb=number(DEP, min=0, min_open=True),
@@ -663,6 +664,7 @@ def build_profile_spec() -> Obj:
             adopt_stale_config=ListOf(item=text()),
         ),
         storage=obj(
+            map_timeout_s=number(DEP, min=0, min_open=True),
             data_root=Str(kind="location_data", sentinels=(DEP,)),
             backend=enum(*posix_or_object),
             object=obj(

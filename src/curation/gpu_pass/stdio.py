@@ -1,0 +1,163 @@
+"""Private worker pipes. The child receives its bootstrap only after the parent adopts the process."""
+
+from __future__ import annotations
+
+import _thread
+import os
+import pickle
+import queue
+import signal
+import subprocess
+import sys
+import threading
+from typing import IO, Any
+
+from curation import cancel
+
+
+class Channel(queue.Queue[Any]):
+    """Results arrive in a local FIFO. Each job queue instead binds to its own child's input."""
+
+    writer: IO[bytes] | None = None
+
+    def put(self, item: Any, block: bool = True, timeout: float | None = None) -> None:
+        if self.writer is None:
+            super().put(item, block, timeout)
+        else:
+            pickle.dump(item, self.writer)
+            self.writer.flush()
+
+    def close(self) -> None:
+        if self.writer is not None:
+            self.writer.close()
+
+
+class _Input:
+    def get(self) -> Any:
+        return pickle.load(sys.stdin.buffer)
+
+
+class _Output:
+    def __init__(self, stream: IO[bytes]) -> None:
+        self.stream = stream
+
+    def put(self, message: Any) -> None:
+        pickle.dump(message, self.stream)
+        self.stream.flush()
+
+
+def worker(parent: int) -> None:
+    cancel.ignore_interrupts()
+    if sys.platform == "linux":
+        import ctypes
+
+        if ctypes.CDLL(None, use_errno=True).prctl(1, int(signal.SIGKILL), 0, 0, 0) or os.getppid() != parent:
+            os._exit(cancel.PARENT_GONE_EXIT)
+    if sys.platform == "win32":
+        import _winapi
+
+        def watch_parent() -> None:
+            try:
+                _winapi.WaitForSingleObject(parent, _winapi.INFINITE)
+            finally:
+                os._exit(cancel.PARENT_GONE_EXIT)
+
+        _thread.start_new_thread(watch_parent, ())
+    # Keep the protocol stream private even when a native library writes directly to stdout.
+    with os.fdopen(os.dup(sys.stdout.fileno()), "wb") as output:
+        os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
+        paths = pickle.load(sys.stdin.buffer)
+        sys.path[:] = paths
+        entry, args = pickle.loads(pickle.load(sys.stdin.buffer))
+        entry(args, _Input(), _Output(output))
+
+
+class Process:
+    def __init__(self, proc: subprocess.Popen[bytes]) -> None:
+        self.proc = proc
+        self.pid = proc.pid
+        self.drained = threading.Event()
+
+    @property
+    def exitcode(self) -> int | None:
+        return self.proc.returncode
+
+    def is_alive(self) -> bool:
+        return self.proc.poll() is None
+
+    def join(self, timeout: float | None = None) -> None:
+        try:
+            self.proc.wait(timeout)
+        except subprocess.TimeoutExpired:
+            pass
+
+    def wait(self) -> int:
+        code = self.proc.wait()
+        self.drained.wait()
+        return code
+
+    def kill(self) -> None:
+        self.proc.kill()
+
+    terminate = kill
+
+
+def start(entry: Any, args: Any, jobs: Channel, results: Channel, slot: cancel.Slot) -> Process:
+    """Fresh interpreter, with inherited anonymous pipes and zero multiprocessing exit hooks."""
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join(s for s in sys.path if s)
+    argv = [sys.executable, "-B", os.path.abspath(__file__)]
+    if sys.platform == "win32":
+        import _winapi
+
+        # Inherit a wait-only capability for this exact parent, obtained before CreateProcess.
+        parent = _winapi.OpenProcess(0x00100000, True, os.getpid())
+        try:
+            startup = subprocess.STARTUPINFO(lpAttributeList={"handle_list": [parent]})
+            proc = subprocess.Popen(
+                [*argv, str(parent)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                env=env,
+                startupinfo=startup,
+            )
+        finally:
+            _winapi.CloseHandle(parent)
+    else:
+        proc = subprocess.Popen(
+            [*argv, str(os.getpid())], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env
+        )
+    process = Process(proc)
+    assert proc.stdin is not None and proc.stdout is not None
+    writer, reader = proc.stdin, proc.stdout
+    try:
+        slot.adopt(process)
+        jobs.writer = writer
+
+        def receive() -> None:
+            try:
+                with reader:
+                    while True:
+                        results.put(pickle.load(reader))
+            except EOFError:
+                pass
+            finally:
+                process.drained.set()
+
+        _thread.start_new_thread(receive, ())
+        pickle.dump(list(sys.path), writer)
+        pickle.dump(pickle.dumps((entry, args)), writer)
+        writer.flush()
+    except BaseException:
+        process.drained.set()
+        if slot.record is not None:
+            slot.record.kill()
+        else:
+            process.kill()
+        writer.close()
+        raise
+    return process
+
+
+if __name__ == "__main__":
+    worker(int(sys.argv[1]))

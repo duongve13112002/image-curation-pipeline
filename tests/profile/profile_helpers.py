@@ -55,6 +55,8 @@ _SAMPLING = {
     "seed": 1,
 }
 READY_VALUES: dict[str, Any] = {
+    "runtime.teardown_timeout_s": 5,
+    "storage.map_timeout_s": 30,
     "deployment.gpu_pods": "separate_jobs",
     "paths.thumb_long_side": 256,
     "paths.thumb_jpeg_quality": 85,

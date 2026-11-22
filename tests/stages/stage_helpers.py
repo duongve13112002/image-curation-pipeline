@@ -31,6 +31,7 @@ def storage_block(root: Path) -> dict[str, Any]:
         "data_root": str(root / "data"),
         "backend": "posix",
         "capabilities": "probed_at_start",
+        "map_timeout_s": 30,
         # a real wait between retries (T-P3BATCH2 item 8): Windows refuses a replace while another process holds the
         # file, and 3 retries with no wait all fall inside one such moment under load (smoke profile: 5 / 0.05)
         "posix": {"replace_retries": {"max": 6, "backoff_s": 0.02}},
@@ -85,6 +86,7 @@ def profile_values(root: Path, input_root: Path, **sources_extra: Any) -> dict[s
         },
         "runtime": {
             "cpu_workers": 2,
+            "teardown_timeout_s": 5,
             "shard_size": 4,
             "resume": True,
             "retry_limit": 1,

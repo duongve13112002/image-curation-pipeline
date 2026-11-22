@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
+from curation import cancel
 from curation.cancel import POLL_S
 from curation.storage import Storage, adopt_preflight
 from curation.teardown import (
@@ -30,6 +31,7 @@ from curation.teardown import (
     describe,
     is_genuine,
     is_interrupt,
+    observe_preflight,
     raise_hidden,
     rank,
     safe_point,
@@ -42,6 +44,8 @@ if TYPE_CHECKING:
 from . import devices
 from .adapters import AdapterFactory, default_adapter_factory
 from .adopt import adoption_of
+from .channel import ResultChannel
+from .custody import PendingWorker, WorkerLane
 from .devices import VramReading
 from .environment import check_cache_dir
 from .errors import GpuPassError
@@ -94,6 +98,7 @@ class PassReport:
     # errors of this pass that are not the one it raised (`curation.teardown`): a teardown step that failed, a VRAM
     # check that failed under another error, the pass's own error when a later interrupt outranked it
     secondary: list[str] = field(default_factory=list)
+    unsettled: tuple[PendingWorker, ...] = ()
     # T-030 timing of the shards this pass committed: one file written at the end of the pass, or why it was not
     timing_key: str = ""
     timing_note: str = ""
@@ -112,23 +117,9 @@ class Worker:
     jobs: Any
 
 
-def run_gpu_pass(
-    store: Storage,
-    settings: GpuPassSettings,
-    *,
-    run_id: str,
-    adapter_factory: AdapterFactory = default_adapter_factory,
-    launcher: WorkerLauncher | None = None,
-    probe: devices.VramProbe | None = None,
-    sleep: Callable[[float], None] = time.sleep,
-    clock: Callable[[], float] = time.monotonic,
-    reference_rules: FolderRules | None = None,
-    sampler_factory: Callable[[float, list[int]], UtilizationSampler | None] | None = None,
-) -> PassReport:
-    """Run S2 over every source. `launcher`, `probe`, `sleep` and `clock` are for tests (labelled doubles); by default
-    workers are spawned processes and the GPUs are read with `nvidia-smi`. `reference_rules` (the profile's folder-mode
-    rules, passed by the CLI) adds the reference shards' jobs (T-REFINFO B3); without it only image shards run and S3
-    refuses a source whose references have no current S2 shard."""
+def _plan_pass(
+    store: Storage, settings: GpuPassSettings, reference_rules: FolderRules | None
+) -> tuple[PassReport, list[ShardJob]]:
     stage_hash = stage_hash_of(settings)
     report = PassReport(stage_hash)
     jobs = plan_jobs(store, settings)
@@ -148,14 +139,85 @@ def run_gpu_pass(
             pending.append(job)
     if adopt is not None:
         report.adopted = {**summary.as_dict(), "ran_new": len(pending)}
+    return report, pending
+
+
+def run_gpu_pass(
+    store: Storage,
+    settings: GpuPassSettings,
+    *,
+    run_id: str,
+    adapter_factory: AdapterFactory = default_adapter_factory,
+    launcher: WorkerLauncher | None = None,
+    probe: devices.VramProbe | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+    reference_rules: FolderRules | None = None,
+    sampler_factory: Callable[[float, list[int]], UtilizationSampler | None] | None = None,
+) -> PassReport:
+    """Run S2 over every source. `launcher`, `probe`, `sleep` and `clock` are for tests (labelled doubles); by default
+    workers are spawned processes and the GPUs are read with `nvidia-smi`. `reference_rules` (the profile's folder-mode
+    rules, passed by the CLI) adds the reference shards' jobs (T-REFINFO B3); without it only image shards run and S3
+    refuses a source whose references have no current S2 shard."""
+    try:
+        return _run_gpu_pass(
+            store,
+            settings,
+            run_id=run_id,
+            adapter_factory=adapter_factory,
+            launcher=launcher,
+            probe=probe,
+            sleep=sleep,
+            clock=clock,
+            reference_rules=reference_rules,
+            sampler_factory=sampler_factory,
+        )
+    except BaseException as exc:
+        failure = exc.with_traceback(None)
+    finally:
+        del store, settings, adapter_factory, launcher, probe, sleep, clock, reference_rules, sampler_factory
+    try:
+        raise failure
+    finally:
+        del failure
+
+
+def _run_gpu_pass(
+    store: Storage,
+    settings: GpuPassSettings,
+    *,
+    run_id: str,
+    adapter_factory: AdapterFactory = default_adapter_factory,
+    launcher: WorkerLauncher | None = None,
+    probe: devices.VramProbe | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+    reference_rules: FolderRules | None = None,
+    sampler_factory: Callable[[float, list[int]], UtilizationSampler | None] | None = None,
+) -> PassReport:
+    """Run S2 over every source. `launcher`, `probe`, `sleep` and `clock` are for tests (labelled doubles); by default
+    workers are spawned processes and the GPUs are read with `nvidia-smi`. `reference_rules` (the profile's folder-mode
+    rules, passed by the CLI) adds the reference shards' jobs (T-REFINFO B3); without it only image shards run and S3
+    refuses a source whose references have no current S2 shard."""
+    report, pending = observe_preflight(
+        STAGE,
+        "plan and resume reads",
+        settings.teardown_timeout_s,
+        partial(_plan_pass, store, settings, reference_rules),
+    )
+    stage_hash = report.stage_hash
     if not pending:
         return (
             report  # nothing to do: no GPU is read, no process started, no model loaded, nothing downloaded
         )
+
     # decision 122: models are found (given folder, default folder) or downloaded here, once, before any GPU is read
     # or process started; a refusal lists everything that is wrong
-    check_cache_dir(store.project_root, settings.cache_dir)  # a cache outside the project is refused at once
-    ensure_models(store.project_root, settings, settings.models(), sleep=sleep, clock=clock)
+    def prepare_models() -> None:
+        check_cache_dir(store.project_root, settings.cache_dir)
+        ensure_models(store.project_root, settings, settings.models(), sleep=sleep, clock=clock)
+
+    observe_preflight(STAGE, "model fetch", settings.teardown_timeout_s, prepare_models)
     chosen: list[int | None]
     baseline: dict[int, VramReading] = {}
     check = settings.vram_check
@@ -186,7 +248,7 @@ def run_gpu_pass(
     else:
         chosen = [None] * min(settings.cpu_processes, len(pending))
     the_launcher = launcher or ProcessLauncher()
-    results = the_launcher.new_queue()
+    results = ResultChannel(the_launcher.new_queue(), settings.worker_stop_s, settings.teardown_timeout_s)
     workers: dict[int, Worker] = {}
     primary: BaseException | None = None
     sampler: UtilizationSampler | None = None
@@ -199,8 +261,10 @@ def run_gpu_pass(
         elif settings.profiling_sample_s is not None:
             report.sampler_note = "gpu_pass.compute is cpu: no GPU to sample"
         for wid, device in enumerate(chosen):
-            jobs_q = the_launcher.new_queue()
-            args = WorkerArgs(
+            lane = WorkerLane(run_id, STAGE, wid, the_launcher)
+            workers[wid] = Worker(lane, lane)
+            make_args = partial(
+                WorkerArgs,
                 wid,
                 settings.compute,
                 device,
@@ -211,10 +275,9 @@ def run_gpu_pass(
                 stage_hash,
                 adapter_factory,
             )
-            handle = the_launcher.start(args, jobs_q, results)
-            workers[wid] = Worker(handle, jobs_q)
-            if handle.pid is not None:
-                report.pids.append(handle.pid)
+            lane.start(make_args, results.raw, settings.teardown_timeout_s)
+            if lane.pid is not None:
+                report.pids.append(lane.pid)
         drive(
             pending,
             settings.retry_limit,
@@ -417,6 +480,9 @@ def drive(
                 attempt_failed(lost, f"worker {wid} left with the shard in progress")
 
     def drain() -> None:
+        if isinstance(results, ResultChannel):
+            results.drain_into(results.drain_deadline(), handle)
+            return
         while True:
             try:
                 handle(results.get_nowait())
@@ -437,16 +503,17 @@ def drive(
             workers[wid].jobs.put(("job", job))
         try:
             handle(results.get(timeout=QUEUE_POLL_S))
-            continue
         except queue.Empty:
             pass
         for wid in list(in_flight):
             if wid in alive and wid not in timed_out and clock() - since[wid] > shard_timeout_s:
                 timed_out.add(wid)
-                workers[
-                    wid
-                ].handle.terminate()  # a hung kernel never answers; the dead-worker path below takes over
                 workers[wid].handle.kill()
+        for wid in timed_out & alive:
+            proc = workers[wid].handle
+            if isinstance(proc, WorkerLane) and proc.retirement_expired():
+                report.unfinished = sorted({j.shard_id for j in (*pending, *in_flight.values())})
+                raise GpuPassError(f"unsettled worker {wid} after shard timeout")
         dead = [w for w in sorted(alive) if not workers[w].handle.is_alive()]
         if dead:
             drain()  # a final message may still be in the pipe
@@ -711,6 +778,10 @@ def teardown(
     join never decides whether the next worker is killed. Last, each worker is checked: one not seen dead stays in
     `report.workers_alive` (a lifecycle defect: it could still publish a shard). The first interrupt, else the first
     error, is raised after the last action."""
+    if isinstance(results, ResultChannel):
+        _settle_stage(workers, results, launcher, report)
+        return
+
     # pessimistic until the check below sees each one dead
     report.workers_alive = {wid: w.handle.pid for wid, w in workers.items()}
     deadline: list[float] = []  # one shared graceful wait, started by the first join
@@ -847,3 +918,51 @@ def teardown(
             late.terminal_notes.extend(getattr(failure, "__notes__", ()))
             raise late.terminal
         raise failure
+
+
+def _settle_stage(
+    workers: dict[int, Worker], results: ResultChannel, launcher: WorkerLauncher, report: PassReport
+) -> None:
+    """Issue every eligible signal before observing any individual outcome."""
+    now = time.monotonic()
+    origin = cancel.first_stop()
+    deadline = min(origin, now) + results.interval if origin is not None else now + results.interval
+    lanes = [w.handle for w in workers.values() if isinstance(w.handle, WorkerLane)]
+    deadline = min([deadline, *(lane.retire_at for lane in lanes if lane.retire_at is not None)])
+    graceful = min(deadline, now + results.grace)
+    for lane in lanes:
+        if lane.started and not lane.revoked:
+            lane.put_stop()
+    with cancel.publications:
+        while any(lane.started and lane.is_alive() and not lane.revoked for lane in lanes):
+            remaining = graceful - time.monotonic()
+            if remaining <= 0:
+                break
+            cancel.publications.wait(remaining)
+        for lane in lanes:
+            if lane.is_alive():
+                lane.kill()
+            else:
+                lane.release()
+        while any(not lane.ended or (lane.started and lane.is_alive()) for lane in lanes):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            cancel.publications.wait(remaining)
+        now = time.monotonic()
+        report.workers_alive = {lane.wid: lane.pid for lane in lanes if lane.started and lane.is_alive()}
+        report.unsettled = tuple(
+            lane.pending(deadline, now)
+            for lane in lanes
+            if not lane.ended or (lane.started and lane.is_alive())
+        )
+    try:
+        for message in results.drain(deadline):
+            if message[0] == "exit" and message[2]:
+                report.worker_close_errors.append(f"worker {message[1]}: {message[2]}")
+    finally:
+        idle = results.retire()
+        if idle:
+            results.release(launcher, deadline)
+    if report.unsettled:
+        raise GpuPassError(f"unsettled worker teardown: {report.unsettled}")

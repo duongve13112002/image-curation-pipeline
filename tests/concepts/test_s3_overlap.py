@@ -78,7 +78,11 @@ class _FaultyHandle:
     """TEST DOUBLE handle of a fake first worker: alive until its thread ends (`die`) or it is terminated (`hang`)."""
 
     def __init__(self, thread: threading.Thread, release: threading.Event) -> None:
-        self._thread, self._release, self.pid = thread, release, None
+        self._thread, self._release, self.pid = (
+            thread,
+            release,
+            thread.ident,
+        )  # identity of this labelled double
 
     def is_alive(self) -> bool:
         return self._thread.is_alive()
@@ -351,7 +355,12 @@ def test_cancel_stops_workers_before_the_parent_settles(
     run = NS(
         overlap=True, parent_threads=1, compute="cpu", cpu_processes=1, worker_stop_s=0.01, shard_timeout_s=60
     )
-    gpu = NS(cache_dir=".cache", retry_limit=0, vram_check=NS(after_must_match_baseline=False))
+    gpu = NS(
+        cache_dir=".cache",
+        teardown_timeout_s=5,
+        retry_limit=0,
+        vram_check=NS(after_must_match_baseline=False),
+    )
     launcher = _HoldingLauncher()
     ex = sched_mod.Execution(
         cast(Storage, NS(project_root=tmp_path, settings=None)),  # labelled double standing in for the store

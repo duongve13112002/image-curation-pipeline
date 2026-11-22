@@ -12,8 +12,8 @@ from dataclasses import dataclass, field
 from functools import partial
 from typing import Any
 
-from curation.storage import Storage, adopt_preflight
-from curation.teardown import Body, Teardown, attach, safe_point, wait_ended
+from curation.storage import ReadOnlyView, StageAdoption, Storage, adopt_preflight
+from curation.teardown import Body, Teardown, attach, observe_preflight, safe_point, wait_ended
 from curation.timing import record_pass
 
 from . import thumbs
@@ -157,11 +157,9 @@ def stage_hash_of(settings: DecodeSettings) -> str:
     return "sha256:" + hashlib.sha256(body).hexdigest()
 
 
-def run_decode_pass(
-    store: Storage, settings: DecodeSettings, *, pool: DecodeBackend | None = None
-) -> PassReport:
-    """Run S0 + S1 over every source. `pool` is for tests (a labelled double); by default a `DecodePool` of
-    `runtime.cpu_workers` processes is started and always stopped."""
+def _preflight(
+    store: Storage, settings: DecodeSettings
+) -> tuple[PassReport, dict[str, ReadOnlyView], StageAdoption | None, dict[str, tuple[str, ...]]]:
     ensure_decoders_available(settings)
     stage_hash = stage_hash_of(settings)
     report = PassReport(stage_hash)
@@ -198,6 +196,18 @@ def run_decode_pass(
                 ]
         summary = adopt_preflight(store, STAGE, items, stage_hash, adoption)
         report.adopted = {**summary.as_dict()}
+    return report, views, adoption, places
+
+
+def run_decode_pass(
+    store: Storage, settings: DecodeSettings, *, pool: DecodeBackend | None = None
+) -> PassReport:
+    """Run S0 + S1 over every source. `pool` is for tests (a labelled double); by default a `DecodePool` of
+    `runtime.cpu_workers` processes is started and always stopped."""
+    report, views, adoption, places = observe_preflight(
+        STAGE, "decode preflight reads", settings.teardown_timeout_s, partial(_preflight, store, settings)
+    )
+    stage_hash = report.stage_hash
     own_pool = pool is None
     active: DecodeBackend | None = pool
     try:  # a failure while the pool or the runner is built must still stop the workers already started

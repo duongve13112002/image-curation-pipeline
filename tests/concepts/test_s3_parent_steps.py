@@ -25,7 +25,9 @@ def _bare(start: Callable[[], list[Any]]) -> _Scheduler:
     sched.state = {ORDER: schedule._WAITING}
     sched.lock, sched.steps, sched.closed = threading.Lock(), [], False
     sched.parent_errors, sched.stop = [], False
-    sched.results = queue.Queue()
+    from curation.gpu_pass.channel import ResultChannel
+
+    sched.results = ResultChannel(queue.Queue(), 1.0, 1.0)
     return sched
 
 
@@ -74,6 +76,7 @@ def test_j4_a_failed_submit_that_nobody_claimed_withdraws_the_step_and_settles_i
     assert ran == [] and not step.claimed
     sched._collect(cast(Any, pool))
     assert sched.steps == [] and sched.parent_errors == []  # the record is dropped, with no outcome applied
+    assert sched.results.retire()
 
 
 def test_j4_a_step_claimed_before_the_submit_raised_is_waited_for_and_keeps_its_result() -> None:
@@ -97,7 +100,8 @@ def test_j4_a_step_claimed_before_the_submit_raised_is_waited_for_and_keeps_its_
         release.set()
     assert wait_ended([step], deadline=time.monotonic() + 30)
     assert cast(Any, step.tasks) == ["task"] and step.error is None  # its own end and result, with no Future
-    assert sched.results.get(timeout=30) == ("parent", None)  # the scheduler was woken
+    assert sched.results.parent_ready and sched.results.raw.empty()
+    assert sched.results.retire()
 
 
 def test_j4_a_step_error_recorded_after_the_loop_left_keeps_its_place() -> None:
@@ -114,4 +118,5 @@ def test_j4_a_step_error_recorded_after_the_loop_left_keeps_its_place() -> None:
     sched.closed = True  # teardown: a later step posts no wake-up, and its record still ends
     late = ParentStep(ORDER, "start")
     sched._call(late)
-    assert late.settled and late.error is boom and sched.results.qsize() == 1
+    assert late.settled and late.error is boom and sched.results.parent_ready and sched.results.raw.empty()
+    assert sched.results.retire()

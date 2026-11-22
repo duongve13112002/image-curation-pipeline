@@ -25,6 +25,8 @@ def write_child(root: Path, over: dict[str, Any], name: str = "run.yaml") -> Pat
         "schema_version": 1,
         "extends": "configs/curation.dev.smoke.yaml",
         "input": dict(SOURCES),
+        "runtime": {"teardown_timeout_s": 5},
+        "storage": {"map_timeout_s": 30},
     }
     for dotted, value in over.items():
         set_path(data, dotted, value)

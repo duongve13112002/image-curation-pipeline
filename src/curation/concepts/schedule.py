@@ -28,18 +28,23 @@ the only lock here guards the in-memory bookkeeping of the parent threads' outco
 
 from __future__ import annotations
 
+import _thread
 import heapq
 import itertools
 import queue
 import threading
+import time
 from collections import Counter
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any
 
+from curation import cancel
 from curation.gpu_pass import devices
 from curation.gpu_pass.adapters import AdapterFactory
+from curation.gpu_pass.channel import ResultChannel
+from curation.gpu_pass.custody import WorkerLane
 from curation.gpu_pass.devices import VramReading
 from curation.gpu_pass.environment import check_cache_dir
 from curation.gpu_pass.launch import ProcessLauncher, WorkerLauncher
@@ -55,7 +60,7 @@ from curation.gpu_pass.run import (
     write_pass_timing,
 )
 from curation.storage import Storage
-from curation.teardown import Teardown, attach, safe_point, wait_ended
+from curation.teardown import Teardown, attach, observe_preflight, safe_point, wait_ended
 
 from .errors import ConceptsError
 from .settings import ConceptsSettings
@@ -143,6 +148,38 @@ class _Queued:
         return (self.order, self.seq) < (other.order, other.seq)
 
 
+class ParentPool:
+    """Only the scheduler submits. Idle lanes exit on a sentinel and install no interpreter exit hook."""
+
+    def __init__(self, size: int) -> None:
+        self.jobs: queue.SimpleQueue[tuple[Callable[[ParentStep], None], ParentStep] | None] = (
+            queue.SimpleQueue()
+        )
+        self.count = 0
+        self.closed = False
+        try:
+            for _ in range(size):
+                _thread.start_new_thread(self._run, ())
+                self.count += 1
+        except BaseException:
+            self.close()
+            raise
+
+    def _run(self) -> None:
+        while (job := self.jobs.get()) is not None:
+            action, step = job
+            action(step)
+
+    def submit(self, action: Callable[[ParentStep], None], step: ParentStep) -> None:
+        self.jobs.put((action, step))
+
+    def close(self) -> None:
+        if not self.closed:
+            self.closed = True
+            for _ in range(self.count):
+                self.jobs.put(None)
+
+
 class _Scheduler:
     def __init__(self, ex: Execution, nodes: list[Node], *, needs_models: bool) -> None:
         self.ex = ex
@@ -164,7 +201,9 @@ class _Scheduler:
         self.stop = False
         self.report = PassReport("concepts")
         self.launcher = ex.launcher or ProcessLauncher(entry=process_entry)
-        self.results = self.launcher.new_queue()
+        self.results = ResultChannel(
+            self.launcher.new_queue(), run.worker_stop_s, ex.settings.gpu.teardown_timeout_s
+        )
         self.workers: dict[int, Worker] = {}
         self.alive: set[int] = set()
         self.idle: set[int] = set()
@@ -200,15 +239,10 @@ class _Scheduler:
     def _wake(self) -> None:
         """Tell the scheduler a record ended. Only a wake-up: the outcome is on the record, and the loop reads the
         records on every round, so a post that fails loses nothing."""
-        with self.lock:
-            if self.closed:
-                return  # teardown closed (or is closing) the results queue
-            try:
-                self.results.put(("parent", None))
-            except (OSError, ValueError):
-                pass
+        if not self.closed:
+            self.results.wake_parent()
 
-    def _submit(self, pool: ThreadPoolExecutor, order: Order, kind: str) -> None:
+    def _submit(self, pool: ParentPool, order: Order, kind: str) -> None:
         self.state[order] = _PARENT
         step = ParentStep(order, kind)
         with self.lock:
@@ -226,7 +260,7 @@ class _Scheduler:
                     step.ended.set()
             raise
 
-    def _collect(self, pool: ThreadPoolExecutor) -> None:
+    def _collect(self, pool: ParentPool) -> None:
         """Apply every ended parent step to the graph, in submission order."""
         with self.lock:
             ready = [s for s in self.steps if s.ended.is_set() and not s.handled]
@@ -248,7 +282,7 @@ class _Scheduler:
             else:
                 self.state[step.order] = _DONE
 
-    def _finish_phase(self, pool: ThreadPoolExecutor, order: Order) -> None:
+    def _finish_phase(self, pool: ParentPool, order: Order) -> None:
         if self.nodes[order].finish is None:
             self.state[order] = _DONE
         else:
@@ -257,7 +291,7 @@ class _Scheduler:
     def _active(self) -> bool:
         return any(s in (_PARENT, _TASKS) for s in self.state.values())
 
-    def _start_ready(self, pool: ThreadPoolExecutor) -> None:
+    def _start_ready(self, pool: ParentPool) -> None:
         if self.stop:
             return
         for order in sorted(o for o, s in self.state.items() if s == _WAITING):
@@ -278,7 +312,19 @@ class _Scheduler:
         if (
             self.needs_models
         ):  # decision 122: found or downloaded once, before any GPU is read or process started
-            ensure_models(ex.store.project_root, gpu, settings.models(), sleep=ex.sleep, clock=ex.clock)
+            observe_preflight(
+                SAFE_POINT,
+                "model fetch",
+                gpu.teardown_timeout_s,
+                partial(
+                    ensure_models,
+                    ex.store.project_root,
+                    gpu,
+                    settings.models(),
+                    sleep=ex.sleep,
+                    clock=ex.clock,
+                ),
+            )
         check = gpu.vram_check
         if run.compute == "gpu":
             self.the_probe = self.the_probe or devices.NvidiaSmiProbe(check.query_timeout_s)
@@ -309,8 +355,10 @@ class _Scheduler:
         ex, run = self.ex, self.ex.settings.run
         device = self.slots.pop(0)
         wid = len(self.workers)
-        jobs_q = self.launcher.new_queue()
-        args = ConceptsWorkerArgs(
+        lane = WorkerLane(ex.run_id, SAFE_POINT, wid, self.launcher)
+        self.workers[wid] = Worker(lane, lane)
+        make_args = partial(
+            ConceptsWorkerArgs,
             wid,
             run.compute,
             device,
@@ -321,13 +369,12 @@ class _Scheduler:
             ex.backend_name,
             ex.adapter_factory,
         )
-        handle = self.launcher.start(args, jobs_q, self.results)
-        self.workers[wid] = Worker(handle, jobs_q)
+        lane.start(make_args, self.results.raw, ex.settings.gpu.teardown_timeout_s)
         self.alive.add(wid)
         if device is not None:
             self.report.devices.append(device)
-        if handle.pid is not None:
-            self.report.pids.append(handle.pid)
+        if lane.pid is not None:
+            self.report.pids.append(lane.pid)
 
     def _grow(self) -> None:
         """One more worker for each waiting task that no free or starting worker will take, while slots remain."""
@@ -352,12 +399,12 @@ class _Scheduler:
     def _label(self, item: _Queued) -> str:
         return f"{self.nodes[item.order].name}/{item.task.shard_id}"
 
-    def _task_ended(self, pool: ThreadPoolExecutor, item: _Queued) -> None:
+    def _task_ended(self, pool: ParentPool, item: _Queued) -> None:
         self.outstanding[item.order] -= 1
         if self.outstanding[item.order] == 0 and self.state[item.order] == _TASKS:
             self._finish_phase(pool, item.order)
 
-    def _attempt_failed(self, pool: ThreadPoolExecutor, item: _Queued, text: str) -> None:
+    def _attempt_failed(self, pool: ParentPool, item: _Queued, text: str) -> None:
         key = (item.order, item.task.shard_id)
         self.attempts[key] += 1
         self.last_error.append(text)
@@ -370,7 +417,7 @@ class _Scheduler:
         self._task_ended(pool, item)
 
     # ---- messages -----------------------------------------------------------------------------------------------
-    def _handle(self, pool: ThreadPoolExecutor, message: tuple[Any, ...]) -> None:
+    def _handle(self, pool: ParentPool, message: tuple[Any, ...]) -> None:
         kind = message[0]
         if kind == "parent":
             return  # a wake-up only: the loop applies the ended records at the top of its next round
@@ -407,14 +454,10 @@ class _Scheduler:
             if lost is not None:
                 self._attempt_failed(pool, lost, f"worker {wid} left with the shard in progress")
 
-    def _drain(self, pool: ThreadPoolExecutor) -> None:
-        while True:
-            try:
-                self._handle(pool, self.results.get_nowait())
-            except queue.Empty:
-                return
+    def _drain(self, pool: ParentPool) -> None:
+        self.results.drain_into(self.results.drain_deadline(), partial(self._handle, pool))
 
-    def _check_workers(self, pool: ThreadPoolExecutor) -> None:
+    def _check_workers(self, pool: ParentPool) -> None:
         run = self.ex.settings.run
         for wid in list(self.in_flight):
             if (
@@ -423,10 +466,12 @@ class _Scheduler:
                 and self.ex.clock() - self.since[wid] > run.shard_timeout_s
             ):
                 self.timed_out.add(wid)
-                self.workers[
-                    wid
-                ].handle.terminate()  # a hung kernel never answers; the dead-worker path takes over
                 self.workers[wid].handle.kill()
+        for wid in self.timed_out & self.alive:
+            handle = self.workers[wid].handle
+            if isinstance(handle, WorkerLane) and handle.retirement_expired():
+                self.report.unfinished = [self._label(item) for item in self.in_flight.values()]
+                raise ConceptsError(f"unsettled worker {wid} after shard timeout")
         dead = [w for w in sorted(self.alive) if not self.workers[w].handle.is_alive()]
         if dead:
             self._drain(pool)  # a final message may still be in the pipe
@@ -468,7 +513,7 @@ class _Scheduler:
         run, gpu = settings.run, settings.gpu
         check_cache_dir(self.ex.store.project_root, gpu.cache_dir)
         primary: BaseException | None = None
-        pool = ThreadPoolExecutor(max_workers=run.parent_threads, thread_name_prefix="concepts-parent")
+        pool = ParentPool(run.parent_threads)
         try:
             while True:
                 safe_point(SAFE_POINT)  # between scheduler rounds: no shard of this thread is half written
@@ -486,7 +531,6 @@ class _Scheduler:
                     )  # a graph defect
                 try:
                     self._handle(pool, self.results.get(timeout=QUEUE_POLL_S))
-                    continue
                 except queue.Empty:
                     pass
                 self._check_workers(pool)
@@ -495,6 +539,11 @@ class _Scheduler:
             raise
         finally:
             self.stop = True
+            now = time.monotonic()
+            stop = cancel.first_stop()
+            deadline = (
+                min(now, stop) + gpu.teardown_timeout_s if stop is not None else now + gpu.teardown_timeout_s
+            )
             with self.lock:  # the loop has left: no further submit
                 pending = list(self.steps)  # the records it has not applied: submitted, running or ended late
             check = gpu.vram_check
@@ -510,7 +559,7 @@ class _Scheduler:
                 # `worker_stop_s`, never behind that wait. Steps no pool thread claimed are withdrawn (they never run:
                 # their records end here); a running one cannot be killed and is waited for below. On an idle graph
                 # (the normal end) there is nothing to withdraw.
-                pool.shutdown(wait=False, cancel_futures=True)
+                pool.close()
                 with self.lock:
                     self.closed = True
                     for step in self.steps:
@@ -529,8 +578,9 @@ class _Scheduler:
                 # caller closes the store only after this returns. The wait reads the completion records (a thread
                 # cannot be killed, and nothing is decided from a join). Unbounded by design: per request only by
                 # `storage.object.timeouts` and `request_retries` on an object store; by nothing on a local filesystem.
-                wait_ended(pending, poll_s=QUEUE_POLL_S)
-                pool.shutdown(wait=True)  # every step ended or never runs: the pool threads are leaving
+                if not wait_ended(pending, poll_s=gpu.teardown_timeout_s, deadline=deadline):
+                    outstanding = [(s.order, s.kind) for s in pending if not s.settled]
+                    raise ConceptsError(f"unsettled S3 parent steps at teardown cutoff: {outstanding}")
 
             def write_timing() -> None:
                 # T-030: the pass's only timing write, optional and last, only once every publisher has ended: the

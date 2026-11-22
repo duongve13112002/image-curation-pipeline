@@ -198,6 +198,7 @@ def storage_values(root: Path) -> dict[str, Any]:
         "data_root": str(root / "data"),
         "backend": "posix",
         "capabilities": "probed_at_start",
+        "map_timeout_s": 30,
         "posix": {"replace_retries": {"max": 3, "backoff_s": 0.0}},
         "scratch": {
             "tier": "node_local",

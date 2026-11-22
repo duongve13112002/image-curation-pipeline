@@ -112,6 +112,8 @@ _FILTER_THRESHOLDS = (
 READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("schema_version", ("CORE",)),
     ReadRule("status", ("CORE",)),
+    ReadRule("runtime.teardown_timeout_s", ("CORE",)),
+    ReadRule("storage.map_timeout_s", ("CORE",)),
     ReadRule("purpose", ("CORE",)),
     ReadRule("deployment.**", ("GUIDE",)),
     ReadRule("pvc.**", ("GUIDE",)),

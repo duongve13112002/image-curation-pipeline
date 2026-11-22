@@ -1,0 +1,172 @@
+"""Per-start custody for S2 and S3. The stage owner touches only the local record."""
+
+from __future__ import annotations
+
+import _thread
+import queue
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
+
+from curation import cancel
+
+from .errors import GpuPassError
+from .launch import WorkerLauncher, launch_slot
+
+
+@dataclass(frozen=True, slots=True)
+class PendingWorker:
+    run: str
+    stage: str
+    start_id: int
+    pid: int | None
+    resource: str
+    thread_id: int
+    phase: str
+    deadline: float
+    observed_at: float
+    issued: float | None
+    signal_entered: float | None
+    signal_error: str
+    exit_code: int | None
+
+
+class WorkerLane:
+    def __init__(self, run: str, stage: str, wid: int, launcher: WorkerLauncher) -> None:
+        self.run = run
+        self.stage = stage
+        self.wid = wid
+        self.launcher = launcher
+        self.messages: queue.SimpleQueue[tuple[Any, ...] | None] = queue.SimpleQueue()
+        self.child: cancel.Child | None = None
+        self.phase = "reservation"
+        self.started = False
+        self.ended = False
+        self.revoked = False
+        self.retire_at: float | None = None
+        self.interval = 0.0
+        self.closing = False
+        self.error: BaseException | None = None
+        self.thread_id = 0
+
+    def start(self, make_args: Callable[[], Any], results: Any, interval: float) -> None:
+        self.interval = interval
+        deadline = time.monotonic() + interval
+        self.thread_id = _thread.start_new_thread(self._serve, (make_args, results))
+        with cancel.publications:
+            while not self.started and not self.ended:
+                stop = cancel.first_stop()
+                remaining = (
+                    min(deadline, stop + interval if stop is not None else deadline) - time.monotonic()
+                )
+                if remaining <= 0:
+                    self.kill()
+                    raise GpuPassError(f"unsettled worker {self.wid} during {self.phase}")
+                cancel.publications.wait(remaining)
+            if self.error is not None:
+                raise self.error
+
+    def _serve(self, make_args: Callable[[], Any], results: Any) -> None:
+        raw_jobs: Any = None
+        try:
+            with cancel.children.starting("worker", f"{self.stage}-{self.wid}", standalone=True) as slot:
+                self.child = slot.record
+                self.phase = "create job queue"
+                raw_jobs = self.launcher.new_queue()
+                self.phase = "prepare worker arguments"
+                args = make_args()
+                with cancel.publications:
+                    if self.revoked:
+                        return
+                    self.phase = "worker start"
+                with launch_slot(slot):
+                    handle = self.launcher.start(args, raw_jobs, results)
+                slot.adopt(handle)
+                with cancel.publications:
+                    self.started = True
+                    if self.revoked:
+                        self.kill()
+                        return
+                    cancel.publications.notify_all()
+                while True:
+                    self.phase = "await job or release"
+                    message = self.messages.get()
+                    if message is None:
+                        break
+                    if self.revoked:
+                        continue
+                    self.phase = "job feeder/writer"
+                    raw_jobs.put(message)
+        except BaseException as exc:
+            self.error = exc.with_traceback(None)
+        finally:
+            if raw_jobs is not None:
+                self.phase = "release job feeder/writer"
+                try:
+                    self.launcher.close_queue(raw_jobs)
+                    join = getattr(raw_jobs, "join_thread", None)
+                    if join is not None:
+                        join()
+                except BaseException as exc:
+                    self.error = exc.with_traceback(None)
+            with cancel.publications:
+                self.phase = "ended"
+                self.ended = True
+                cancel.publications.notify_all()
+
+    def put_stop(self) -> None:
+        self.messages.put(("stop",))
+
+    def join(self, timeout: float | None = None) -> None:
+        if self.child is not None:
+            self.child.observed.wait(timeout)
+
+    def terminate(self) -> None:
+        self.kill()
+
+    def put(self, message: tuple[Any, ...]) -> None:
+        if self.error is not None:
+            raise self.error
+        self.messages.put(message)
+
+    @property
+    def pid(self) -> int | None:
+        return self.child.pid if self.child else None
+
+    def is_alive(self) -> bool:
+        return self.child is None or self.child.code is None
+
+    def kill(self) -> None:
+        if self.retire_at is None:
+            self.retire_at = time.monotonic() + self.interval
+        self.revoked = True
+        if self.child is not None:
+            self.child.kill()
+        self.release()
+
+    def retirement_expired(self) -> bool:
+        return self.retire_at is not None and time.monotonic() >= self.retire_at and self.is_alive()
+
+    def release(self) -> None:
+        if not self.closing:
+            self.closing = True
+            self.messages.put(None)
+
+    def pending(self, deadline: float, now: float) -> PendingWorker:
+        child = self.child
+        return PendingWorker(
+            self.run,
+            self.stage,
+            self.wid,
+            self.pid,
+            f"{self.stage}/{self.wid}/job-queue",
+            self.thread_id,
+            self.phase,
+            deadline,
+            now,
+            child.issued if child else None,
+            child.entered if child else None,
+            child.kill_error if child else "",
+            child.code if child else None,
+        )

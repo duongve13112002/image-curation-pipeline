@@ -44,28 +44,26 @@ def sleep_entry(args: Any, jobs: Any, results: Any) -> None:
     time.sleep(120)
 
 
-class ClosingProcess(multiprocessing.get_context("spawn").Process):  # type: ignore[misc]
-    """TEST DOUBLE (module level: the spawned child unpickles it): a real spawned process whose start returns with
-    child admission closed, as when the forced exit of a third Ctrl-C arrives while the start is in flight."""
-
-    def start(self) -> None:
-        super().start()
-        cancel.children.close()
-
-
-def test_p2_a_worker_started_while_admission_closed_is_killed_and_stays_named_by_the_registry() -> None:
-    """The one error between `proc.start()` and the return of the handle is `slot.adopt` refusing (the forced exit
-    closed child admission while the start was in flight). The caller never gets the handle, yet the worker is not
-    lost: `adopt` killed it and read its exit code, and the registry entry keeps the handle."""
+def test_p2_a_worker_started_while_admission_closed_is_killed_and_stays_named_by_the_registry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Close admission between the OS start and adoption. The reserved ticket survives refusal."""
     launcher = ProcessLauncher(entry=sleep_entry)
-    launcher._ctx = SimpleNamespace(Process=ClosingProcess)  # type: ignore[assignment]
+    popen = subprocess.Popen
+
+    def start(*args: Any, **kwargs: Any) -> subprocess.Popen[bytes]:
+        proc: subprocess.Popen[bytes] = popen(*args, **kwargs)
+        cancel.children.close()
+        return proc
+
+    monkeypatch.setattr(subprocess, "Popen", start)
     with cancel.scope():
         try:
             with pytest.raises(cancel.Cancelled, match="closed child admission; killed"):
-                launcher.start(None, None, None)
+                launcher.start(None, launcher.new_queue(), launcher.new_queue())
             entries = [c for c in cancel.children.snapshot() if c.kind == "worker"]
             assert len(entries) == 1 and entries[0].handle is not None
-            assert entries[0].exit_code() is not None  # killed and reaped by the starter, by handle
+            assert entries[0].observed.wait(WAIT_S) and entries[0].exit_code() is not None
         finally:
             for child in cancel.children.snapshot():
                 if child.handle is not None and child.exit_code() is None:
@@ -96,7 +94,9 @@ def test_p2_a_start_that_fails_after_the_os_process_exists_leaves_a_child_that_e
         monkeypatch.setattr(_winapi, "CreateProcess", recording)  # the module `popen_spawn_win32` calls
         launcher = ProcessLauncher(entry=sleep_entry)
         with pytest.raises(AttributeError, match="local object"):
-            launcher.start(lambda: None, None, None)  # a lambda cannot be pickled
+            launcher.start(
+                lambda: None, launcher.new_queue(), launcher.new_queue()
+            )  # a lambda cannot be pickled
         monkeypatch.undo()
         assert len(created) == 1  # the OS process existed when `start` raised
         pid, handle = created[0]
@@ -519,7 +519,7 @@ def test_r4_posix_a_frame_cut_short_in_a_real_process_queue_cannot_hold_the_tear
     16,385 bytes and the first payload byte (CPython 3.12.10 `multiprocessing/connection.py:416-421`), with this
     process's write end still open. The frame read waits for the other 16,384 bytes (`connection.py:390-404`)."""
     launcher = ProcessLauncher()
-    results = launcher.new_queue()
+    results: Any = multiprocessing.get_context("spawn").Queue()
     os.write(results._writer.fileno(), struct.pack("!i", 16385) + b"x")
     body, report = _teardown_on_a_thread(results, launcher)
     try:
@@ -669,7 +669,7 @@ def test_rr2_native_a_whole_frame_that_does_not_decode_keeps_its_error_type() ->
     the `UnpicklingError`. The slot is the one a `put` takes and the `get` gives back (CPython 3.12.10
     `queues.py:89,118`)."""
     launcher = ProcessLauncher()
-    results = launcher.new_queue()
+    results: Any = multiprocessing.get_context("spawn").Queue()
     writer, receive, released = results._writer, results._recv_bytes, threading.Event()
     results._sem.acquire()
     writer.send_bytes(b"!")
@@ -707,7 +707,7 @@ def test_rrr1_a_healthy_reader_that_resumes_after_the_queue_close_does_not_fail_
     the queue's closed flag; the native `ValueError("Queue ... is closed")` (CPython 3.12.10 `queues.py:99-100`)
     failed the teardown at `484a482`. The gate imposes a valid scheduling order only. Control (no gate): the read
     ends at the empty queue, 0 lines."""
-    results = ProcessLauncher().new_queue()
+    results: Any = multiprocessing.get_context("spawn").Queue()
     if feeder:
         results.put(("parent", None))  # the S3 shape: this process put on the queue, so a feeder exists
     else:
@@ -778,7 +778,7 @@ def test_rrr2_native_a_decode_error_of_a_whole_frame_is_a_line_with_its_real_typ
     exception's type and text, and the teardown does not fail."""
     make, shown = WHOLE_FRAMES[kind]
     frame = make()
-    results = ProcessLauncher().new_queue()
+    results: Any = multiprocessing.get_context("spawn").Queue()
     receive = results._recv_bytes
     received: list[bytes] = []
 
@@ -832,7 +832,7 @@ def test_d1_native_an_error_whose_text_cannot_be_rendered_is_a_type_only_line() 
     with pytest.raises(ValueError, match="integer string conversion"):
         str(OSError(10**limit))
     frame = pickle.dumps(Undecodable("OSError", "10 ** __import__('sys').get_int_max_str_digits()"))
-    results = ProcessLauncher().new_queue()
+    results: Any = multiprocessing.get_context("spawn").Queue()
     results._sem.acquire()
     results._writer.send_bytes(frame)
     assert results._reader.poll(WAIT_S)
@@ -1127,7 +1127,7 @@ def test_rr4_native_the_feeder_of_a_closed_queue_closes_both_ends_itself() -> No
     """The measurement behind the rule above, on a real spawn-context queue (both platforms): after one `put` of
     this process, `close_queue` makes the feeder thread close the read end and the write end and end."""
     launcher = ProcessLauncher()
-    results = launcher.new_queue()
+    results: Any = multiprocessing.get_context("spawn").Queue()
     results.put(("parent", None))
     assert results.get(timeout=WAIT_S) == ("parent", None)
     feeder = results._thread
@@ -1147,7 +1147,7 @@ def test_rr4_posix_a_frame_cut_short_behind_a_parent_feeder_cannot_hold_the_tear
     process put behind it. The read is inside the cut frame; the queue close makes the feeder close the write
     end, which ends the read."""
     launcher = ProcessLauncher()
-    results = launcher.new_queue()
+    results: Any = multiprocessing.get_context("spawn").Queue()
     os.write(results._writer.fileno(), struct.pack("!i", 16385) + b"x")
     results.put(("parent", None))
     feeder = results._thread

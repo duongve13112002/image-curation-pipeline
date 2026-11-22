@@ -16,6 +16,7 @@ its positive record. A process is proved ended by the exit code its OS wait stor
 
 from __future__ import annotations
 
+import _thread
 import subprocess
 import sys
 import threading
@@ -23,7 +24,7 @@ import time
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from functools import partial
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeVar
 
 from curation import cancel
 from curation.cancel import POLL_S, Cancelled
@@ -194,6 +195,74 @@ def raise_hidden(exc: BaseException, outer: BaseException | None = None) -> None
         raise chosen
 
 
+T = TypeVar("T")
+
+
+@dataclass(frozen=True, slots=True)
+class Abandoned:
+    """Value-only record. Both timestamps use time.monotonic() seconds in this process."""
+
+    stage: str
+    operation: str
+    thread_id: int
+    deadline: float
+    observed_at: float
+
+
+def observe_preflight(stage: str, operation: str, interval: float, action: Callable[[], T]) -> T:
+    """Run pre-admission work privately. A recorded stop bounds the caller even during a native read.
+
+    A completion and the final observation serialize on a local condition. An abandoned operation
+    retains its private inputs until it unwinds. Nothing it returns can publish into the pass report.
+    """
+    cancel.check(stage)
+    results: list[T] = []
+    failures: list[BaseException] = []
+    finished = False
+    sealed = False
+
+    def work() -> None:
+        nonlocal finished
+        try:
+            value = action()
+        except BaseException as exc:
+            # Drop the native stack before publication. Preflight exceptions are stage-local.
+            exc.__traceback__ = None
+            with cancel.publications:
+                if not sealed:
+                    failures.append(exc)
+                finished = True
+                cancel.publications.notify_all()
+        else:
+            with cancel.publications:
+                if not sealed:
+                    results.append(value)
+                finished = True
+                cancel.publications.notify_all()
+
+    # The native start returns its ID without Thread.start's peer-dependent bootstrap handshake.
+    thread_id = _thread.start_new_thread(work, ())
+    with cancel.publications:
+        while True:
+            start = cancel.first_stop()
+            if finished:
+                break
+            now = time.monotonic()
+            deadline = (now if start is None else start) + interval
+            remaining = deadline - now
+            if remaining <= 0:
+                sealed = True
+                row = Abandoned(stage, operation, thread_id, deadline, now)
+                error = Cancelled(f"{stage}: unsettled {operation} at teardown cutoff")
+                attach(error, row)
+                raise error
+            cancel.publications.wait(remaining)
+    if failures:
+        raise failures.pop()
+    cancel.check(stage)
+    return results.pop()
+
+
 def _spent() -> None:
     """What a `Body` holds in place of its target once the target has run."""
 
@@ -269,7 +338,9 @@ def wait_ended(bodies: Iterable[Record], *, poll_s: float = POLL_S, deadline: fl
             return True
         if deadline is not None and time.monotonic() >= deadline:
             return False
-        waiting.ended.wait(poll_s)
+        remaining = poll_s if deadline is None else min(poll_s, deadline - time.monotonic())
+        if remaining > 0:
+            waiting.ended.wait(remaining)
 
 
 def _close_pipes(pipes: Sequence[Any]) -> list[BaseException]:
