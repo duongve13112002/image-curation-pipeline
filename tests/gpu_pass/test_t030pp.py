@@ -430,6 +430,21 @@ class TornQueue:
         pass
 
 
+CUT = "OSError: got end of file during message"  # test-only: type and text of the end of file inside a frame
+
+
+def _late_notes(report: run_mod.PassReport) -> list[str]:
+    """The diagnostic lines of the late read in `report.secondary` (re-review 2)."""
+    return [line for line in report.secondary if line.startswith("late-message read")]
+
+
+def _noted(report: run_mod.PassReport, shown: str) -> bool:
+    """Exactly one diagnostic line, carrying `shown` (the exception's type and text), and nothing of the read
+    among the worker close errors."""
+    notes = _late_notes(report)
+    return len(notes) == 1 and shown in notes[0] and report.worker_close_errors == []
+
+
 def _teardown_on_a_thread(results: Any, launcher: Any) -> tuple[teardown.Body, run_mod.PassReport]:
     report = run_mod.PassReport("hash")
     body = teardown.Body("r4-teardown", lambda: run_mod.teardown({}, results, launcher, STOP_S, report))
@@ -447,7 +462,7 @@ def test_r4_a_late_message_cut_short_cannot_hold_the_queue_close() -> None:
     finally:
         results.eof.set()
     assert body.error is None and results.closed == 1
-    assert sum("cut short" in line for line in report.worker_close_errors) == 1
+    assert _noted(report, CUT)
     assert run_mod.unsettled_reads() == []
 
 
@@ -512,7 +527,7 @@ def test_r4_posix_a_frame_cut_short_in_a_real_process_queue_cannot_hold_the_tear
     finally:
         results._writer.close()  # releases the read of the unfixed code
     assert body.error is None
-    assert sum("cut short" in line for line in report.worker_close_errors) == 1
+    assert _noted(report, CUT)
     assert run_mod.unsettled_reads() == []
 
 
@@ -548,7 +563,7 @@ def test_rr1_the_read_is_waited_for_again_after_a_release_that_raised_and_its_ou
     finally:
         results.eof.set()
     assert body.error is refused  # the close error is raised, never dropped
-    assert sum("cut short" in line for line in report.worker_close_errors) == 1
+    assert _noted(report, CUT)
     assert run_mod.unsettled_reads() == []
 
 
@@ -580,9 +595,12 @@ READ_ERRORS: dict[str, Callable[[], BaseException]] = {
 
 @pytest.mark.parametrize("blocks", [False, True], ids=["inside-the-first-wait", "after-the-release"])
 @pytest.mark.parametrize("kind", sorted(READ_ERRORS))
-def test_rr2_an_error_of_the_late_read_is_raised_whenever_it_arrives(kind: str, blocks: bool) -> None:
-    """Re-review 1, RR2: before the fix an error that arrived after the first wait became the note "cut short",
-    and `ValueError` and every `OSError` ended the read like an empty queue."""
+def test_rr2_an_error_of_the_late_read_is_one_verbatim_line_whenever_it_arrives(
+    kind: str, blocks: bool
+) -> None:
+    """Re-review 1, RR2, under the diagnostic-only contract of re-review 2: an error of the read is never
+    silent and never renamed, whichever wait it arrives in; it is one `report.secondary` line with its own type
+    and text, and it does not fail the teardown (before: raised)."""
     error = READ_ERRORS[kind]()
     results = TornQueue(error=error, blocks=blocks)
     body, report = _teardown_on_a_thread(results, ProcessLauncher())
@@ -590,14 +608,33 @@ def test_rr2_an_error_of_the_late_read_is_raised_whenever_it_arrives(kind: str, 
         assert body.ended.wait(R4_S), "the teardown is still inside the late-message read"
     finally:
         results.eof.set()
-    assert body.error is error
-    assert report.worker_close_errors == [] and results.closed == 1
+    assert body.error is None
+    assert _late_notes(report) == [run_mod.late_read_note(error)]
+    assert _noted(report, f"ended by {type(error).__name__}: {error};") and results.closed == 1
     assert run_mod.unsettled_reads() == []
 
 
-def test_rr2_an_error_that_ends_the_read_between_the_two_waits_is_raised() -> None:
-    """The read ends with its error after the first wait and before `end_read` looks: before the fix a settled
-    record was left unread there."""
+@pytest.mark.parametrize("blocks", [False, True], ids=["inside-the-first-wait", "after-the-release"])
+@pytest.mark.parametrize("kind", [KeyboardInterrupt, SystemExit])
+def test_rrr_an_interrupt_the_late_read_ended_with_is_raised_never_made_a_line(
+    kind: type[BaseException], blocks: bool
+) -> None:
+    """The one outcome that is no outcome of a read: a stop of the process named by the completion record
+    (`Body.terminal`) leaves the teardown as itself."""
+    stop = kind()
+    results = TornQueue(error=stop, blocks=blocks)
+    body, report = _teardown_on_a_thread(results, ProcessLauncher())
+    try:
+        assert body.ended.wait(R4_S), "the teardown is still inside the late-message read"
+    finally:
+        results.eof.set()
+    assert body.error is stop and _late_notes(report) == [] and results.closed == 1
+    assert run_mod.unsettled_reads() == []
+
+
+def test_rr2_an_error_that_ends_the_read_between_the_two_waits_is_noted() -> None:
+    """The read ends with its error after the first wait and before `end_read` looks: a settled record is read
+    there too (re-review 1), and its error is the diagnostic line (re-review 2)."""
     error = pickle.UnpicklingError("invalid load key, '!'.")
     results = TornQueue(error=error)
 
@@ -610,27 +647,27 @@ def test_rr2_an_error_that_ends_the_read_between_the_two_waits_is_raised() -> No
                 time.sleep(0.005)
 
     body, report = _teardown_on_a_thread(results, Releasing())
-    assert body.ended.wait(R4_S) and body.error is error
-    assert report.worker_close_errors == [] and results.writer_closes == 0
+    assert body.ended.wait(R4_S) and body.error is None
+    assert _noted(report, "UnpicklingError: invalid load key, '!'.") and results.writer_closes == 0
 
 
-def test_rr2_an_end_of_file_at_a_frame_start_is_a_note_that_claims_no_cut_frame() -> None:
+def test_rr2_an_end_of_file_at_a_frame_start_is_a_line_that_claims_no_cut_frame() -> None:
     results = TornQueue(error=EOFError())
     body, report = _teardown_on_a_thread(results, ProcessLauncher())
     try:
         assert body.ended.wait(R4_S)
     finally:
         results.eof.set()
-    assert body.error is None and len(report.worker_close_errors) == 1
-    assert "end of the result queue" in report.worker_close_errors[0]
-    assert "cut short" not in report.worker_close_errors[0]
+    assert body.error is None and _noted(report, "ended by EOFError: ;")
+    assert "cut" not in _late_notes(report)[0]
 
 
-def test_rr2_native_a_whole_frame_that_does_not_decode_is_an_error_of_the_read() -> None:
+def test_rr2_native_a_whole_frame_that_does_not_decode_keeps_its_error_type() -> None:
     """Re-review 1, RR2 on a real spawn-context queue (both platforms): one complete frame, the byte `!`, is no
     pickle. The read is held after the frame was received until the write end is released, so its
-    `UnpicklingError` arrives after the first wait: before the fix nothing was raised and the note said "cut
-    short". The slot is the one a `put` takes and the `get` gives back (CPython 3.12.10 `queues.py:89,118`)."""
+    `UnpicklingError` arrives after the first wait: at `b11225c` the note said "cut short"; now the line names
+    the `UnpicklingError`. The slot is the one a `put` takes and the `get` gives back (CPython 3.12.10
+    `queues.py:89,118`)."""
     launcher = ProcessLauncher()
     results = launcher.new_queue()
     writer, receive, released = results._writer, results._recv_bytes, threading.Event()
@@ -655,8 +692,115 @@ def test_rr2_native_a_whole_frame_that_does_not_decode_is_an_error_of_the_read()
         released.set()
         writer.close()
         results._reader.close()
-    assert isinstance(body.error, pickle.UnpicklingError)
-    assert report.worker_close_errors == [] and run_mod.unsettled_reads() == []
+    assert body.error is None and _noted(report, "UnpicklingError: invalid load key, '!'.")
+    assert run_mod.unsettled_reads() == []
+
+
+# ---- re-review 2: RRR1 (a healthy close races the read), RRR2 (a decode error keeps its own type) -------------------
+@pytest.mark.parametrize("gate", [True, False], ids=["resumes-after-the-close", "control"])
+@pytest.mark.parametrize("feeder", [False, True], ids=["s2-no-parent-feeder", "s3-parent-feeder"])
+def test_rrr1_a_healthy_reader_that_resumes_after_the_queue_close_does_not_fail_the_pass(
+    feeder: bool, gate: bool
+) -> None:
+    """Re-review 2, RRR1 on a real spawn-context queue (both platforms): one whole message, no damaged frame, no
+    live producer. The reader takes it and is held before its second real `get_nowait` until the real close set
+    the queue's closed flag; the native `ValueError("Queue ... is closed")` (CPython 3.12.10 `queues.py:99-100`)
+    failed the teardown at `484a482`. The gate imposes a valid scheduling order only. Control (no gate): the read
+    ends at the empty queue, 0 lines."""
+    results = ProcessLauncher().new_queue()
+    if feeder:
+        results.put(("parent", None))  # the S3 shape: this process put on the queue, so a feeder exists
+    else:
+        results._sem.acquire()  # the slot a `put` takes (`queues.py:89`)
+        results._writer.send_bytes(pickle.dumps(("exit", 1, "")))
+    assert results._reader.poll(WAIT_S)
+    read, closed = results.get_nowait, threading.Event()
+    calls: list[int] = []
+
+    def gated() -> Any:
+        calls.append(len(calls))
+        if gate and len(calls) == 2:
+            closed.wait(WAIT_S)
+        return read()
+
+    class Closing(ProcessLauncher):  # the real close of the real queue, then the gate opens
+        def close_queue(self, queue: Any) -> None:
+            super().close_queue(queue)
+            closed.set()
+
+    results.get_nowait = gated
+    body, report = _teardown_on_a_thread(results, Closing())
+    try:
+        assert body.ended.wait(R4_S), "the teardown is still inside the late-message read"
+    finally:
+        closed.set()
+        if feeder:
+            results._thread.join(WAIT_S)
+        else:
+            results._writer.close()
+            results._reader.close()
+    assert body.error is None and len(calls) == 2 and closed.is_set()
+    if gate:
+        assert _noted(report, "ended by ValueError: Queue ") and "is closed" in _late_notes(report)[0]
+    else:
+        assert report.secondary == [] and report.worker_close_errors == []
+    assert run_mod.unsettled_reads() == []
+
+
+class Undecodable:
+    """TEST FIXTURE (trusted, stdlib only): its pickle is one whole, well-formed frame whose decode raises
+    `kind(*args)`: `pickle.loads` calls the builtin `exec` on the one statement below."""
+
+    def __init__(self, kind: str, text: str) -> None:
+        self.statement = f"raise {kind}({text})"
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return exec, (self.statement,)
+
+
+# test-only: whole frames whose decode raises what a transport end of file also raises -> the line's type and text
+WHOLE_FRAMES: dict[str, tuple[Callable[[], bytes], str]] = {
+    "exact-cut-frame-oserror": (
+        lambda: pickle.dumps(Undecodable("OSError", "'got end of file during message'")),
+        f"ended by {CUT};",
+    ),
+    "eof-error": (lambda: pickle.dumps(Undecodable("EOFError", "")), "ended by EOFError: ;"),
+    "truncated-pickle": (lambda: b"N", "ended by EOFError: Ran out of input;"),  # the opcode NONE, no STOP
+}
+
+
+@pytest.mark.parametrize("kind", sorted(WHOLE_FRAMES))
+def test_rrr2_native_a_decode_error_of_a_whole_frame_is_a_line_with_its_real_type(kind: str) -> None:
+    """Re-review 2, RRR2 on a real spawn-context queue (both platforms): the frame is received whole (the bytes
+    `_recv_bytes` returned are compared) and its decode raises the very class, and for one case the very
+    arguments, a transport end of file has. At `484a482` each became "a late worker message was cut short ... and
+    was dropped" or "met the end of the result queue". Now the read claims nothing: the line carries the
+    exception's type and text, and the teardown does not fail."""
+    make, shown = WHOLE_FRAMES[kind]
+    frame = make()
+    results = ProcessLauncher().new_queue()
+    receive = results._recv_bytes
+    received: list[bytes] = []
+
+    def recording() -> bytes:
+        received.append(receive())
+        return received[-1]
+
+    results._recv_bytes = recording
+    results._sem.acquire()
+    results._writer.send_bytes(frame)
+    assert results._reader.poll(WAIT_S)
+    body, report = _teardown_on_a_thread(results, ProcessLauncher())
+    try:
+        assert body.ended.wait(R4_S), "the teardown is still inside the late-message read"
+    finally:
+        results._writer.close()
+        results._reader.close()
+    assert received == [frame]  # the whole frame arrived: the error is the decoder's
+    assert body.error is None and _noted(report, shown)
+    line = _late_notes(report)[0]
+    assert "cut short" not in line and "end of the result queue" not in line
+    assert run_mod.unsettled_reads() == []
 
 
 # ---- re-review 1: RR4 (a queue this process put on has a feeder that owns the write end) ----------------------------
@@ -707,7 +851,8 @@ def test_rr4_posix_a_frame_cut_short_behind_a_parent_feeder_cannot_hold_the_tear
     finally:
         feeder.join(WAIT_S)
     assert body.error is None
-    assert sum("cut short" in line for line in report.worker_close_errors) == 1
+    # which exception the feeder's closes give the blocked read is the measurement: whatever it is, one line
+    assert len(_late_notes(report)) == 1 and report.worker_close_errors == []
     assert run_mod.unsettled_reads() == [] and not feeder.is_alive()
 
 

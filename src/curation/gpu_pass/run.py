@@ -617,11 +617,6 @@ def _keep_samples(
 
 # protocol-bound: the name of the thread that reads late worker messages
 LATE_READER = "gpu-pass-late-messages"
-# protocol-bound: the whole argument tuple of the plain `OSError` CPython's connection raises when the end of file
-# falls inside a frame (3.12.10 `multiprocessing/connection.py:401`; docs/note/N208). Compared whole and with the exact
-# class, never searched: every other `OSError` of the late read is an error of the read. A CPython that words it
-# differently turns a frame cut short into a raised error, never into a silent one
-FRAME_CUT = ("got end of file during message",)
 # every late-message read from before its thread starts until it ended: owned by the process, named by
 # `unsettled_reads` (listed before the start, so no error of a later teardown step leaves a running read unnamed)
 _LATE_READS: list[Body] = []
@@ -629,11 +624,22 @@ _LATE_LOCK = threading.Lock()
 
 
 def unsettled_reads() -> list[Body]:
-    """The late-message reader threads still running (each inside a message cut short, with a write end of its
-    pipe still open somewhere): owned by the process until their completion record reads ended."""
+    """The late-message reader threads still running (inside a message cut short with a write end of its pipe
+    still open somewhere, or still between two messages): owned by the process until their completion record
+    reads ended."""
     with _LATE_LOCK:
         _LATE_READS[:] = [body for body in _LATE_READS if not body.settled]
         return list(_LATE_READS)
+
+
+def late_read_note(exc: BaseException) -> str:
+    """The `report.secondary` line of a late read that `exc` ended: its type and text verbatim. Nothing is inferred
+    from them (re-review 2): one `get_nowait` covers the closed check, the transport and the decode (CPython
+    3.12.10 `multiprocessing/queues.py:98-122`; docs/note/N208), so neither tells which of the three raised."""
+    return (
+        f"late-message read (diagnostic only, never the pass status) ended by {type(exc).__name__}: {exc}; "
+        "a late worker message still unread, if any, was dropped at teardown"
+    )
 
 
 def teardown(
@@ -673,23 +679,17 @@ def teardown(
             w.handle.kill()
             w.handle.join(stop_s)
 
-    def read_late() -> BaseException | None:
-        """Read the exit messages that arrived late (they carry close errors) until the queue is empty. Returned:
-        None, or the end of file that ended the read: `EOFError` (at the first byte of a frame or of its payload)
-        or the connection's plain `OSError` with `FRAME_CUT` (inside a frame). Everything else the read raises is
-        an error of the read and leaves by the completion record, whenever it arrives (re-review 1, RR2): a frame
-        that arrived whole and does not decode, an operating-system error, a queue closed under the read."""
+    def read_late() -> None:
+        """Read the exit messages that arrived late (they carry close errors) until the queue is empty. Diagnostic
+        only (re-review 2): the one thing kept from a late message is the close-error text of an `exit`; no shard
+        state, counter or resume decision reads one. So nothing is caught or classified here but the empty queue:
+        whatever else ends the read (an end of file, a frame that does not decode, the queue closed between two
+        messages, an operating-system error) leaves by the completion record and `end_read` notes it."""
         while True:
             try:
                 message = results.get_nowait()
             except queue.Empty:
-                return None
-            except EOFError as exc:
-                return exc
-            except OSError as exc:
-                if type(exc) is OSError and exc.args == FRAME_CUT:
-                    return exc
-                raise
+                return
             if message[0] == "exit" and message[2]:
                 report.worker_close_errors.append(f"worker {message[1]}: {message[2]}")
 
@@ -713,11 +713,14 @@ def teardown(
 
     def end_read() -> None:
         """Settle the late read, whatever the steps before raised. A read not ended in its first bound is inside
-        a frame: with the queue closed and every worker stopped, releasing this process's own write end gives it
-        its end of file, and it is waited for once more whatever that release raised (RR1). Then the outcome is
-        taken from the completion record, by what it is and not by when it arrived (RR2): still running is a
-        lifecycle defect (the record stays in the process-scope list); an error of the read is raised; only an end
-        of file is a dropped message, noted. An error of the release is always ranked with it."""
+        a frame or between two messages (a timed wait cannot tell which): the queue close ends the second kind at
+        its next call, and releasing this process's own write end gives the first its end of file once every
+        worker stopped; it is waited for once more whatever that release raised (RR1). Then the completion record
+        is read once. Still running is a lifecycle defect, raised (the record stays in the process-scope list).
+        However else the read ended never decides the pass (re-review 2): its exception is one line of
+        `report.secondary`, type and text verbatim. Only an interrupt the record names (`Body.terminal`) is
+        raised: a stop of the process, never an outcome of a read. An error of the release (an owned pipe end,
+        not the read) is raised as before."""
         outer = sys.exception()  # in flight before this step: never an error of the read or of the release
         release_errors: list[BaseException] = []
         try:
@@ -738,17 +741,10 @@ def teardown(
                         f"after the queue was closed and {released}; a worker not seen stopped may hold the pipe open"
                     )
                 )
+            elif late.terminal is not None:
+                errors.append(late.terminal)
             elif late.error is not None:
-                errors.append(late.error)
-            elif isinstance(late.result, EOFError):
-                report.worker_close_errors.append(
-                    "the late-message read met the end of the result queue: a late worker message whose writer "
-                    "was stopped before its first payload byte, if any, was dropped"
-                )
-            elif late.result is not None:
-                report.worker_close_errors.append(
-                    "a late worker message was cut short by the stop of its writer and was dropped"
-                )
+                report.secondary.append(late_read_note(late.error))
             errors.extend(release_errors)
             if errors:
                 raise rank(errors, what="releasing the write end of the result queue failed", outer=outer)
