@@ -248,7 +248,7 @@ def _run_gpu_pass(
     else:
         chosen = [None] * min(settings.cpu_processes, len(pending))
     the_launcher = launcher or ProcessLauncher()
-    results = ResultChannel(the_launcher.new_queue(), settings.worker_stop_s, settings.teardown_timeout_s)
+    results = ResultChannel.open(STAGE, the_launcher, settings.worker_stop_s, settings.teardown_timeout_s)
     workers: dict[int, Worker] = {}
     primary: BaseException | None = None
     sampler: UtilizationSampler | None = None
@@ -420,6 +420,34 @@ def write_pass_timing(store: Storage, stage: str, run_id: str, report: PassRepor
 TIMING_INTERRUPTED = "the timing write was interrupted: its file exists only if the commit had completed"
 
 
+def worker_exited(worker: Worker) -> bool:
+    handle = worker.handle
+    return handle.drained_exit() if isinstance(handle, WorkerLane) else not handle.is_alive()
+
+
+def next_worker_wait(
+    interval: float,
+    workers: dict[int, Worker],
+    since: dict[int, float],
+    assigned: set[int],
+    shard_timeout_s: float,
+    clock: Callable[[], float],
+) -> float:
+    waits = [QUEUE_POLL_S, interval]
+    if assigned:
+        waits.append(min(since[wid] for wid in assigned) + shard_timeout_s - clock())
+    now = time.monotonic()
+    for worker in workers.values():
+        lane = worker.handle
+        if (
+            isinstance(lane, WorkerLane)
+            and lane.retire_at is not None
+            and (lane.is_alive() or lane.relay_pending())
+        ):
+            waits.append(lane.retire_at - now)
+    return max(0.0, min(waits))
+
+
 def drive(
     jobs: list[ShardJob],
     retry_limit: int,
@@ -502,11 +530,16 @@ def drive(
             idle.discard(wid)
             workers[wid].jobs.put(("job", job))
         try:
-            handle(results.get(timeout=QUEUE_POLL_S))
+            timeout = QUEUE_POLL_S
+            if isinstance(results, ResultChannel):
+                timeout = next_worker_wait(
+                    results.interval, workers, since, in_flight.keys() - timed_out, shard_timeout_s, clock
+                )
+            handle(results.get(timeout=timeout))
         except queue.Empty:
             pass
         for wid in list(in_flight):
-            if wid in alive and wid not in timed_out and clock() - since[wid] > shard_timeout_s:
+            if wid in alive and wid not in timed_out and clock() - since[wid] >= shard_timeout_s:
                 timed_out.add(wid)
                 workers[wid].handle.kill()
         for wid in timed_out & alive:
@@ -514,7 +547,7 @@ def drive(
             if isinstance(proc, WorkerLane) and proc.retirement_expired():
                 report.unfinished = sorted({j.shard_id for j in (*pending, *in_flight.values())})
                 raise GpuPassError(f"unsettled worker {wid} after shard timeout")
-        dead = [w for w in sorted(alive) if not workers[w].handle.is_alive()]
+        dead = [w for w in sorted(alive) if worker_exited(workers[w])]
         if dead:
             drain()  # a final message may still be in the pipe
             for wid in dead:
@@ -929,7 +962,36 @@ def _settle_stage(
     deadline = min(origin, now) + results.interval if origin is not None else now + results.interval
     lanes = [w.handle for w in workers.values() if isinstance(w.handle, WorkerLane)]
     deadline = min([deadline, *(lane.retire_at for lane in lanes if lane.retire_at is not None)])
-    graceful = min(deadline, now + results.grace)
+    with results.condition:
+        if results.settle_deadline is not None:
+            while not results.settled:
+                remaining = results.settle_deadline - time.monotonic()
+                if remaining <= 0:
+                    raise GpuPassError("worker settlement is still in progress at cutoff")
+                results.condition.wait(remaining)
+            if results.settle_failure is not None:
+                raise results.settle_failure
+            return
+        results.settle_deadline = deadline
+    try:
+        _finish_stage(lanes, results, launcher, report, deadline)
+    except BaseException as exc:
+        results.settle_failure = exc
+        raise
+    finally:
+        with results.condition:
+            results.settled = True
+            results.condition.notify_all()
+
+
+def _finish_stage(
+    lanes: list[WorkerLane],
+    results: ResultChannel,
+    launcher: WorkerLauncher,
+    report: PassReport,
+    deadline: float,
+) -> None:
+    graceful = min(deadline, time.monotonic() + results.grace)
     for lane in lanes:
         if lane.started and not lane.revoked:
             lane.put_stop()
@@ -944,25 +1006,36 @@ def _settle_stage(
                 lane.kill()
             else:
                 lane.release()
-        while any(not lane.ended or (lane.started and lane.is_alive()) for lane in lanes):
+        while any(
+            not lane.ended or lane.relay_pending() or (lane.pid is not None and lane.is_alive())
+            for lane in lanes
+        ):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
             cancel.publications.wait(remaining)
         now = time.monotonic()
-        report.workers_alive = {lane.wid: lane.pid for lane in lanes if lane.started and lane.is_alive()}
+        report.workers_alive = {
+            lane.wid: lane.pid for lane in lanes if lane.pid is not None and lane.is_alive()
+        }
         report.unsettled = tuple(
             lane.pending(deadline, now)
             for lane in lanes
-            if not lane.ended or (lane.started and lane.is_alive())
+            if not lane.ended or lane.relay_pending() or (lane.pid is not None and lane.is_alive())
         )
-    try:
-        for message in results.drain(deadline):
-            if message[0] == "exit" and message[2]:
-                report.worker_close_errors.append(f"worker {message[1]}: {message[2]}")
-    finally:
-        idle = results.retire()
-        if idle:
-            results.release(launcher, deadline)
-    if report.unsettled:
-        raise GpuPassError(f"unsettled worker teardown: {report.unsettled}")
+
+    def consume(message: tuple[Any, ...]) -> None:
+        if message[0] == "exit" and message[2]:
+            report.worker_close_errors.append(f"worker {message[1]}: {message[2]}")
+
+    primary = GpuPassError(f"unsettled worker teardown: {report.unsettled}") if report.unsettled else None
+    cleanup = Teardown(primary, report.secondary)
+    cleanup.run(
+        [
+            ("drain worker results", lambda: results.drain_into(deadline, consume)),
+            ("release worker results", lambda: results.release(launcher, deadline)),
+        ]
+    )
+    failure = cleanup.resolve()
+    if failure is not None:
+        raise failure

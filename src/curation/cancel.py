@@ -24,6 +24,8 @@ from __future__ import annotations
 import _thread
 import contextlib
 import errno
+import itertools
+import mmap
 import multiprocessing
 import multiprocessing.process
 import os
@@ -38,6 +40,8 @@ from dataclasses import dataclass, field
 from subprocess import Popen
 from types import FrameType
 from typing import Any
+
+from . import exit_record
 
 POLL_S = 0.2  # safety-bound: how often a waiting thread re-reads its predicate and the supervisor the presses
 # safety-bound: the bound of each step of the forced exit (close admission and kill, report drain), one monotonic
@@ -301,6 +305,31 @@ class Child:
     ticket: threading.Event = field(default_factory=threading.Event)
     observed: threading.Event = field(default_factory=threading.Event)
     _pidfd: int | None = None
+    revoked: bool = False
+    backing: mmap.mmap | None = None
+    owner: int = field(default_factory=threading.get_ident)
+    resource_phase: int = exit_record.RESERVED
+    exit_observed_at: float | None = None
+
+    def publish(self) -> None:
+        row = self.backing
+        if row is None or row[0]:
+            return
+        exit_record.START.pack_into(
+            row,
+            0,
+            0,
+            self.owner,
+            self.pid or 0,
+            self.code or 0,
+            self.resource_phase,
+            self.issued or 0.0,
+            self.entered or 0.0,
+            self.kill_returned and self.issued is not None,
+            bool(self.kill_error),
+            self.code is not None,
+        )
+        row[0] = 1
 
     def arm(self) -> None:
         _thread.start_new_thread(self._signal, ())
@@ -321,7 +350,7 @@ class Child:
             if self._pidfd is not None:
                 os.close(self._pidfd)
             with publications:
-                self.kill_returned = True
+                self.kill_returned = self.entered is not None
                 publications.notify_all()
 
     def capture(self, handle: Any) -> None:
@@ -332,6 +361,8 @@ class Child:
             if isinstance(native, (Popen, multiprocessing.process.BaseProcess)):
                 self._pidfd = os.pidfd_open(pid)
         self.pid, self.handle, self.state = pid, handle, RUNNING
+        if self.revoked:
+            self.kill()
         _thread.start_new_thread(self._observe, ())
 
     def _observe(self) -> None:
@@ -344,6 +375,7 @@ class Child:
             with publications:
                 self.code = code
                 if code is not None:
+                    self.exit_observed_at = time.monotonic()
                     self.ticket.set()
                 publications.notify_all()
         except BaseException:
@@ -360,6 +392,7 @@ class Child:
 
     def kill(self) -> None:
         with publications:
+            self.revoked = True
             if self.pid is not None and self.code is None and self.issued is None:
                 self.issued = time.monotonic()
                 self.ticket.set()
@@ -388,6 +421,8 @@ class Children:
         self._lock = threading.Lock()
         self._closed = False
         self._entries: list[Child] = []
+        self._ids = itertools.count(1)
+        self.report: exit_record.ExitRecord | None = None
         self._bootstrap = False
 
     def begin_bootstrap(self) -> None:
@@ -405,6 +440,7 @@ class Children:
         with self._lock:
             self._closed = False
             self._entries = []
+            self.report = None
             self._bootstrap = False
 
     def _forget_finished(self) -> None:
@@ -415,7 +451,11 @@ class Children:
         done: set[int] = set()
         for child in entries:
             try:
-                if child.state == START_FAILED or child.exit_code() is not None:
+                if child.state == START_FAILED or (
+                    child.exit_code() is not None
+                    and child.resource_phase in (exit_record.RESERVED, exit_record.RELEASED)
+                ):
+                    child.publish()
                     done.add(id(child))
             except Exception:  # noqa: BLE001, S112 - a handle that cannot be asked stays listed
                 continue
@@ -437,6 +477,9 @@ class Children:
             raise OSError("child admission requires pidfd signalling on Linux")
         self._forget_finished()
         child = Child(kind, label)
+        report = self.report
+        if report is not None:
+            child.backing = report.reserve(next(self._ids), kind, label)
         with self._lock:
             if self._closed:
                 raise Cancelled(f"{kind} {label} was not started: the forced exit closed child admission")
@@ -462,7 +505,7 @@ class Children:
             # admission closed while this start was in flight: the starter is the cleanup owner of its child
             child.kill()
             raise Cancelled(
-                f"{child.text()} was started while the forced exit closed child admission; killed"
+                f"{child.text()} was started while the forced exit closed child admission; kill requested"
             )
 
     def close(self) -> None:
@@ -481,7 +524,8 @@ class Children:
         for child in entries:
             child.kill()
         with publications:
-            while any(c.state == IN_FLIGHT or (c.handle is not None and c.code is None) for c in entries):
+            # Unknown starts have no capability to confirm. Their fenced starters own any late adoption.
+            while any(c.handle is not None and c.code is None and not c.kill_error for c in entries):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
@@ -674,7 +718,8 @@ class Notices:
 
     def __init__(self) -> None:
         self._queue: queue.Queue[str | None] = queue.Queue()
-        self._lock = threading.Lock()
+        self._lock = threading.Condition()
+        self.writer_id = 0
         # the completion record of the live writer, if one was started
         self._ended: threading.Event | None = None
         # `finish` was asked of the live writer: it ends as soon as its queue is empty. A state, not a queue item:
@@ -687,7 +732,7 @@ class Notices:
         with self._lock:
             if self._ended is None or self._ended.is_set():
                 ended = threading.Event()
-                threading.Thread(target=self._write, args=(ended,), name="curate-notice", daemon=True).start()
+                self.writer_id = _thread.start_new_thread(self._write, (ended,))
                 self._ended = ended  # only after the start returned: a start that raised leaves no record
                 self._finishing = False
             self._queue.put(text)
@@ -704,6 +749,7 @@ class Notices:
                 finally:
                     self._queue.task_done()
                 with self._lock:
+                    self._lock.notify_all()
                     # re-read after every item, a line or a wake-up: `put, finish, put` ends after both lines
                     if self._finishing and self._queue.empty():
                         ended.set()
@@ -733,13 +779,13 @@ class Notices:
 
     def drain(self, deadline: float) -> bool:
         """Wait, up to `deadline`, until every queued line was written."""
-        while self._queue.unfinished_tasks:
-            if time.monotonic() >= deadline:
-                return False
-            remaining = deadline - time.monotonic()
-            if remaining > 0:
-                time.sleep(min(SWEEP_POLL_S, remaining))
-        return True
+        with self._lock:
+            while self._queue.unfinished_tasks:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._lock.wait(remaining)
+            return True
 
     def close(self, deadline: float) -> bool:
         """End the writer after its queued lines; False when it had not ended at `deadline` (a blocked stream):

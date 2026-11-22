@@ -12,6 +12,9 @@ import pickle
 from pathlib import Path
 from typing import Any
 
+import pytest
+from gp_held_writer import check_held_job_writer
+
 from c_helpers import Project, ThreadLauncher, build_project, factory_for, idle_probe
 from curation.concepts import open_chain, read_concept_scores, read_concept_stats, run_concepts
 from curation.concepts.worker import ConceptsWorkerArgs, process_entry
@@ -47,6 +50,27 @@ def _run(p: Project, launcher: WorkerLauncher, **overrides: Any) -> Any:
         launcher=launcher,
         probe=idle_probe(),
     )
+
+
+def test_s3_returns_with_the_native_job_writer_still_blocked(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = build_project(root)
+    try:
+        check_held_job_writer(
+            monkeypatch,
+            lambda launcher: _run(
+                project,
+                launcher,
+                **{
+                    "concepts.run.cpu_processes": 1,
+                    "concepts.run.worker_stop_s": 0.1,
+                    "runtime.teardown_timeout_s": 5,
+                },
+            ),
+        )
+    finally:
+        project.store.close("run-spawn")
 
 
 def _snapshot(p: Project) -> tuple[list[Any], list[Any]]:

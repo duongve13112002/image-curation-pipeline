@@ -307,6 +307,7 @@ def test_example_profile_values_and_refused_sentinels(tmp_path: Path) -> None:
         ("working_size_long_side: fit_from_gt", "working_size_long_side: 512"),
         ("shard_size: fit_from_bench", "shard_size: 1000"),
         ("retry_limit: design_required", "retry_limit: 2"),
+        ("teardown_timeout_s: deploy_required", "teardown_timeout_s: 5"),
         (" root: deploy_required", f" root: {input_root}"),
         ("output_root: deploy_required", f"output_root: {(tmp_path / 'out').as_posix()}"),
         ("quarantine_root: deploy_required", f"quarantine_root: {(tmp_path / 'quarantine').as_posix()}"),

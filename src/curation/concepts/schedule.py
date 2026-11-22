@@ -50,12 +50,13 @@ from curation.gpu_pass.environment import check_cache_dir
 from curation.gpu_pass.launch import ProcessLauncher, WorkerLauncher
 from curation.gpu_pass.modelstore import ensure_models
 from curation.gpu_pass.run import (
-    QUEUE_POLL_S,
     PassReport,
     Worker,
     check_vram_returned,
     name_owned_probes,
+    next_worker_wait,
     teardown,
+    worker_exited,
     workers_alive_text,
     write_pass_timing,
 )
@@ -201,8 +202,14 @@ class _Scheduler:
         self.stop = False
         self.report = PassReport("concepts")
         self.launcher = ex.launcher or ProcessLauncher(entry=process_entry)
-        self.results = ResultChannel(
-            self.launcher.new_queue(), run.worker_stop_s, ex.settings.gpu.teardown_timeout_s
+        observe_preflight(
+            STAGE_SCORES,
+            "check cache directory",
+            ex.settings.gpu.teardown_timeout_s,
+            lambda: check_cache_dir(ex.store.project_root, ex.settings.gpu.cache_dir),
+        )
+        self.results = ResultChannel.open(
+            STAGE_SCORES, self.launcher, run.worker_stop_s, ex.settings.gpu.teardown_timeout_s
         )
         self.workers: dict[int, Worker] = {}
         self.alive: set[int] = set()
@@ -463,7 +470,7 @@ class _Scheduler:
             if (
                 wid in self.alive
                 and wid not in self.timed_out
-                and self.ex.clock() - self.since[wid] > run.shard_timeout_s
+                and self.ex.clock() - self.since[wid] >= run.shard_timeout_s
             ):
                 self.timed_out.add(wid)
                 self.workers[wid].handle.kill()
@@ -472,7 +479,7 @@ class _Scheduler:
             if isinstance(handle, WorkerLane) and handle.retirement_expired():
                 self.report.unfinished = [self._label(item) for item in self.in_flight.values()]
                 raise ConceptsError(f"unsettled worker {wid} after shard timeout")
-        dead = [w for w in sorted(self.alive) if not self.workers[w].handle.is_alive()]
+        dead = [w for w in sorted(self.alive) if worker_exited(self.workers[w])]
         if dead:
             self._drain(pool)  # a final message may still be in the pipe
             for wid in dead:
@@ -505,13 +512,16 @@ class _Scheduler:
         if self.ex.observe is not None:
             starting = len(self.alive) - len(self.idle) - len(self.in_flight)
             free = len(self.slots) if self.prepared else -1  # -1: not prepared yet (no device read)
-            self.ex.observe(Snapshot(len(self.heap), len(self.idle), starting, free, len(self.in_flight)))
+            observer = self.ex.observe
+            snapshot = Snapshot(len(self.heap), len(self.idle), starting, free, len(self.in_flight))
+            observe_preflight(
+                STAGE_SCORES, "scheduler observer", self.results.interval, lambda: observer(snapshot)
+            )
 
     # ---- the loop -----------------------------------------------------------------------------------------------
     def run(self) -> None:
         settings = self.ex.settings
         run, gpu = settings.run, settings.gpu
-        check_cache_dir(self.ex.store.project_root, gpu.cache_dir)
         primary: BaseException | None = None
         pool = ParentPool(run.parent_threads)
         try:
@@ -530,7 +540,15 @@ class _Scheduler:
                         f"S3 nodes {waiting} wait for a node that never runs"
                     )  # a graph defect
                 try:
-                    self._handle(pool, self.results.get(timeout=QUEUE_POLL_S))
+                    timeout = next_worker_wait(
+                        self.results.interval,
+                        self.workers,
+                        self.since,
+                        self.in_flight.keys() - self.timed_out,
+                        run.shard_timeout_s,
+                        self.ex.clock,
+                    )
+                    self._handle(pool, self.results.get(timeout=timeout))
                 except queue.Empty:
                     pass
                 self._check_workers(pool)

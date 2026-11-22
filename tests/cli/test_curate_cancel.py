@@ -6,6 +6,7 @@ hard-entry tests run the real `curation.cli.entry` in a child process (tests/cli
 
 from __future__ import annotations
 
+import json
 import os
 import signal
 import subprocess
@@ -22,7 +23,7 @@ import pytest
 import curation
 from cli_doubles import Calls, make_runners
 from cli_helpers import write_child
-from curation import cancel, teardown
+from curation import cancel, exit_record, teardown
 from curation.cli import main, pending
 from curation.cli import outcome as oc
 from curation.profile import load_profile
@@ -214,7 +215,9 @@ def test_j2_the_forced_sweep_reaches_a_registered_sibling_while_another_start_is
                             pass
                     late = child.sleeper()
                     held.adopt(late)  # the start returns after the close: its starter ends its own child
-            assert late is not None and late.poll() is not None
+            assert late is not None and held.record is not None
+            assert held.record.pid == late.pid and held.record.issued is not None
+            assert held.record.observed.wait(30) and held.record.exit_code() == late.wait(30)
         finally:
             for proc in (sibling, late):
                 if proc is not None and proc.poll() is None:
@@ -283,6 +286,45 @@ def test_j2_a_hard_exit_leaves_neither_the_sibling_nor_the_child_of_a_held_start
         for pid in pids.values():
             if _alive(pid):
                 os.kill(pid, signal.SIGTERM)  # by recorded PID only
+
+
+@pytest.mark.parametrize(("index", "status"), enumerate((0, 0, 7, 0, 1, 1, 1, 1)))
+def test_received_exit_status_at_the_hard_entry(root: Path, index: int, status: int) -> None:
+    done = _forced(f"status-{index}", root, write_child(root, {}))
+    assert done.returncode == status, (done.stdout, done.stderr)
+    assert "foreign payload formatting" not in done.stderr
+    diagnostic = "fixture exit diagnostic" if index == 6 else "non-integer SystemExit payload"
+    assert done.stderr.splitlines().count(diagnostic) == int(index >= 5)
+    (header,) = (root / ".tmp" / "teardown" / "r1").glob("*/command.bin")
+    assert exit_record.HEADER.unpack(header.read_bytes())[:5] == (1, 0, 1, 1, status)
+
+
+def test_hard_exit_seals_external_evidence_while_stderr_is_held(root: Path) -> None:
+    done = _forced("held-stderr", root, write_child(root, {"runtime.teardown_timeout_s": 2}))
+    assert done.returncode == 1 and "STDERR BLOCKED" in done.stdout, (done.stdout, done.stderr)
+    assert "LATE handler=_record presses=3 late=1" in done.stdout
+    (header,) = (root / ".tmp" / "teardown" / "r1").glob("*/command.bin")
+    sealed, forced, ended, delivered, status, deadline, observed, writer_id = exit_record.HEADER.unpack(
+        header.read_bytes()
+    )
+    assert writer_id != 0
+    assert (sealed, forced, ended, delivered, status) == (1, 1, 0, 0, 1)
+    assert 0 < deadline <= observed
+    rows = [path.read_bytes() for path in header.parent.glob("start-*.bin")]
+    (row,) = [r for r in rows if json.loads(r[exit_record.START.size :])["label"] == "unpublished"]
+    marker, owner, pid, _, phase, issued, entered, returned, failed, confirmed = (
+        exit_record.START.unpack_from(row)
+    )
+    assert owner and (marker, pid, phase, issued, entered, returned, failed, confirmed) == (
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    )
 
 
 @pytest.mark.parametrize("case", ["before", "after"])

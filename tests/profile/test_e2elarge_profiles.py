@@ -16,6 +16,7 @@ import pytest
 import yaml
 
 from curation.profile import ProfileError, load_profile, thaw
+from profile_helpers import READY_VALUES
 
 REPO = Path(__file__).resolve().parents[2]
 BASE = "curation.dev.e2elarge.yaml"
@@ -25,6 +26,7 @@ PROFILES = (BASE, CAL, SMOKE)
 MODES = ("score", "route", "decide", "review-export", "apply", "fit")
 PAID_CAP_TOTAL = 50000  # decision 364 (replaces 359's 30,000): Haiku calls in total for T-E2ELARGE
 SCRATCH = REPO / ".tmp" / "e2elarge-profile-tests"
+CLOCKS = {key: READY_VALUES[key] for key in ("runtime.teardown_timeout_s", "storage.map_timeout_s")}
 
 
 def _values(name: str) -> dict[str, Any]:
@@ -60,7 +62,7 @@ def scratch() -> Iterator[Path]:
 def _child(scratch: Path, parent: str, override: dict[str, Any], mode: str | None = "route") -> list[Any]:
     """Problems of a child profile of `configs/<parent>` with the dotted `override` applied ([] = accepted)."""
     tree: dict[str, Any] = {}
-    for dotted, value in override.items():
+    for dotted, value in (CLOCKS | override).items():
         _set(tree, dotted, value)
     rel = os.path.relpath(REPO / "configs" / parent, scratch).replace("\\", "/")
     doc = {"schema_version": 1, "extends": rel, "status": "ready", "purpose": "smoke", **tree}
@@ -75,7 +77,7 @@ def _child(scratch: Path, parent: str, override: dict[str, Any], mode: str | Non
 
 def _value_of(scratch: Path, parent: str, override: dict[str, Any], dotted: str) -> Any:
     tree: dict[str, Any] = {}
-    for key, value in override.items():
+    for key, value in (CLOCKS | override).items():
         _set(tree, key, value)
     rel = os.path.relpath(REPO / "configs" / parent, scratch).replace("\\", "/")
     path = scratch / "child.yaml"
@@ -86,8 +88,11 @@ def _value_of(scratch: Path, parent: str, override: dict[str, Any], dotted: str)
 
 @pytest.mark.parametrize("name", PROFILES)
 @pytest.mark.parametrize("mode", MODES)
-def test_each_profile_loads_in_every_run_mode(name: str, mode: str) -> None:
-    load_profile(f"configs/{name}", project_root=REPO, mode=mode)
+def test_each_profile_loads_in_every_run_mode(name: str, mode: str, scratch: Path) -> None:
+    with pytest.raises(ProfileError) as refused:
+        load_profile(f"configs/{name}", project_root=REPO, mode=mode)
+    assert {(p.path, p.code) for p in refused.value.problems} == {(key, "sentinel") for key in CLOCKS}
+    assert _child(scratch, name, {}, mode) == []
 
 
 def test_the_haiku_backend_serves_both_scoring_roles_at_1024_pixels() -> None:
@@ -215,10 +220,14 @@ def test_a_fit_overlay_that_adopts_nothing_changes_no_value(scratch: Path) -> No
             "stage": {"chunk_set": "e2e-held"},
         },
     }
+    expected = _values(BASE)
+    for key, value in CLOCKS.items():
+        _set(held, key, value)
+        _set(expected, key, value)
     (scratch / "held.yaml").write_text(yaml.safe_dump(held, sort_keys=False), encoding="utf-8")
     for mode in ("score", "route", "decide", "apply"):
         got = load_profile(scratch / "held.yaml", project_root=REPO, mode=mode)
-        assert dict(thaw(got.values)) == _values(BASE), mode
+        assert dict(thaw(got.values)) == expected, mode
 
 
 # (key, a non-default value the profile accepts, a value it refuses): the Configuration audit rows of T-E2ELARGE-cfg

@@ -42,7 +42,8 @@ def test_local_interval_override(value: float) -> None:
     assert local_interval(value, "storage.map_timeout_s") == value
 
 
-def test_failed_kill_cannot_delay_second_ticket() -> None:
+@pytest.mark.parametrize("held", [True, False])
+def test_failed_kill_cannot_delay_second_ticket(held: bool) -> None:
     release, second, entered = (threading.Event() for _ in range(3))
 
     class ChildDouble:
@@ -59,23 +60,29 @@ def test_failed_kill_cannot_delay_second_ticket() -> None:
         def kill(self) -> None:
             if self.pid == 1:
                 entered.set()
-                assert release.wait(5)
-                raise OSError("held signal failure")
+                if held:
+                    assert release.wait(5)
+                raise OSError("signal failure")
             second.set()
             self.done.set()
 
     a, b = ChildDouble(1), ChildDouble(2)
     with cancel.scope():
-        with cancel.children.starting("test", "a") as slot:
-            slot.adopt(a)
-        with cancel.children.starting("test", "b") as slot:
-            slot.adopt(b)
+        with cancel.children.starting("test", "a") as first:
+            first.adopt(a)
+        with cancel.children.starting("test", "b") as other:
+            other.adopt(b)
         try:
             cancel.children.close()
             lines = cancel.children.sweep(time.monotonic() + 0.1)
             assert entered.is_set() and second.is_set()
             assert any("not seen to exit" in line and "pid 1" in line for line in lines)
             assert not release.is_set()
+            assert first.record is not None and other.record is not None
+            assert first.record.issued is not None and other.record.issued is not None
+            assert other.record.entered is not None and other.record.code == 0
+            assert first.record.code is None and first.record.kill_returned is (not held)
+            assert any("signal failure" in line for line in lines) is (not held)
         finally:
             release.set()
             a.done.set()

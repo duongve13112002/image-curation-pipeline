@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 
 from curation.profile import ProfileError, load_profile, thaw
-from profile_helpers import load_data, problems_of, set_path
+from profile_helpers import READY_VALUES, load_data, problems_of, set_path
 
 QWEN_DEV = "configs/curation.dev.qwen3vl.example.yaml"
 
@@ -19,8 +19,17 @@ def test_the_qwen_dev_profile_switches_the_main_embedding_through_s2_and_s3(root
     from curation.concepts.settings import ConceptsSettings
     from curation.gpu_pass.settings import GpuPassSettings
 
-    siglip = load_profile("configs/curation.dev.example.yaml", project_root=root)
-    qwen = load_profile(QWEN_DEV, project_root=root)
+    def resolve_clock(parent: str) -> Path:
+        child = root / f"ready-{Path(parent).name}"
+        child.write_text(
+            f"schema_version: 1\nextends: {parent}\nstatus: ready\npurpose: smoke\n"
+            f"runtime: {{teardown_timeout_s: {READY_VALUES['runtime.teardown_timeout_s']}}}\n",
+            encoding="utf-8",
+        )
+        return child
+
+    siglip = load_profile(resolve_clock("configs/curation.dev.example.yaml"), project_root=root)
+    qwen = load_profile(resolve_clock(QWEN_DEV), project_root=root)
     values = thaw(qwen.values)
     assert values["embedding"]["main_model"]["chosen"] == "qwen3-vl-embedding-2b"
     assert values["concepts"]["text_model"] == "qwen3-vl-embedding-2b-text"

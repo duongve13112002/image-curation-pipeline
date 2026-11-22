@@ -193,7 +193,8 @@ class Recording(real_popen):
     def __init__(self, *args, **kwargs):
         started.append(args[0])
         super().__init__(*args, **kwargs)
-def command(args, runners, *, hard):  # TEST DOUBLE of the command: one production probe launch
+def command(mode, args, runners):  # below real command setup, one production probe launch
+    cancel.bind_teardown(5.0)
     try:
         devices._run([sys.executable, "-c", "import time; time.sleep(120)"], 5.0)
     except cancel.Uncontained as exc:
@@ -202,7 +203,8 @@ def command(args, runners, *, hard):  # TEST DOUBLE of the command: one producti
     return 0
 cancel._install_containment = lambda: ("injected for the test", "")
 devices.subprocess.Popen = Recording
-main_mod._main = command
+main_mod._run = command
+sys.argv = ["curate", "score", "--project-root", ".", "--profile", "fixture.yaml", "--run-id", "guard"]
 main_mod.entry()
 """
 

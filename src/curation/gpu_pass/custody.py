@@ -9,8 +9,9 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from curation import cancel
+from curation import cancel, exit_record
 
+from . import stdio
 from .errors import GpuPassError
 from .launch import WorkerLauncher, launch_slot
 
@@ -57,10 +58,10 @@ class WorkerLane:
         with cancel.publications:
             while not self.started and not self.ended:
                 stop = cancel.first_stop()
-                remaining = (
-                    min(deadline, stop + interval if stop is not None else deadline) - time.monotonic()
-                )
+                cutoff = min(deadline, stop + interval) if stop is not None else deadline
+                remaining = cutoff - time.monotonic()
                 if remaining <= 0:
+                    self.retire_at = cutoff
                     self.kill()
                     raise GpuPassError(f"unsettled worker {self.wid} during {self.phase}")
                 cancel.publications.wait(remaining)
@@ -71,9 +72,16 @@ class WorkerLane:
         raw_jobs: Any = None
         try:
             with cancel.children.starting("worker", f"{self.stage}-{self.wid}", standalone=True) as slot:
-                self.child = slot.record
+                child = slot.record
+                assert child is not None
+                self.child = child
+                if self.revoked:
+                    return
+                child.resource_phase = exit_record.STARTING
                 self.phase = "create job queue"
                 raw_jobs = self.launcher.new_queue()
+                if self.revoked:
+                    return
                 self.phase = "prepare worker arguments"
                 args = make_args()
                 with cancel.publications:
@@ -96,12 +104,15 @@ class WorkerLane:
                         break
                     if self.revoked:
                         continue
+                    child.resource_phase = exit_record.FEEDING
                     self.phase = "job feeder/writer"
                     raw_jobs.put(message)
         except BaseException as exc:
             self.error = exc.with_traceback(None)
         finally:
             if raw_jobs is not None:
+                assert self.child is not None
+                self.child.resource_phase = exit_record.RELEASING
                 self.phase = "release job feeder/writer"
                 try:
                     self.launcher.close_queue(raw_jobs)
@@ -113,6 +124,8 @@ class WorkerLane:
             with cancel.publications:
                 self.phase = "ended"
                 self.ended = True
+                if self.child is not None:
+                    self.child.resource_phase = exit_record.RELEASED
                 cancel.publications.notify_all()
 
     def put_stop(self) -> None:
@@ -137,6 +150,26 @@ class WorkerLane:
     def is_alive(self) -> bool:
         return self.child is None or self.child.code is None
 
+    def relay_pending(self) -> bool:
+        child = self.child
+        return (
+            child is not None
+            and isinstance(child.handle, stdio.Process)
+            and not child.handle.drained.is_set()
+        )
+
+    def drained_exit(self) -> bool:
+        if self.is_alive():
+            return False
+        if not self.relay_pending():
+            return True
+        assert self.child is not None and self.child.exit_observed_at is not None
+        cutoff = self.child.exit_observed_at + self.interval
+        self.retire_at = min(cutoff, self.retire_at) if self.retire_at is not None else cutoff
+        if time.monotonic() >= self.retire_at:
+            raise GpuPassError(f"unsettled result relay for worker {self.wid} pid {self.pid}")
+        return False
+
     def kill(self) -> None:
         if self.retire_at is None:
             self.retire_at = time.monotonic() + self.interval
@@ -160,7 +193,8 @@ class WorkerLane:
             self.stage,
             self.wid,
             self.pid,
-            f"{self.stage}/{self.wid}/job-queue",
+            f"{self.stage}/{self.wid}/"
+            + ("result-relay" if self.ended and self.relay_pending() else "job-queue"),
             self.thread_id,
             self.phase,
             deadline,

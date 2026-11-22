@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from gp_held_writer import check_held_job_writer
 
 from curation import cancel
 from curation.gpu_pass import modelstore, run_gpu_pass
@@ -66,6 +67,22 @@ def test_stop_during_preflight_returns_before_release(
             thread.join(10)
             assert left.wait(5) and not thread.is_alive()
             store.close("preflight")
+
+
+def test_s2_returns_with_the_native_job_writer_still_blocked(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, _, _ = build_decoded(root, 1)
+    settings = settings_of(
+        root, **{"gpu_pass.compute": "cpu", "gpu_pass.worker_stop_s": 0.1, "runtime.teardown_timeout_s": 5}
+    )
+    try:
+        check_held_job_writer(
+            monkeypatch,
+            lambda launcher: run_gpu_pass(store, settings, run_id="held-writer", launcher=launcher),
+        )
+    finally:
+        store.close("held-writer")
 
 
 def test_start_failure_releases_job_queue(root: Path) -> None:

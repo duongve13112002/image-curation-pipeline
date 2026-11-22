@@ -22,11 +22,11 @@ from collections.abc import Callable
 from functools import partial
 from pathlib import Path
 
-from curation import cancel
+from curation import cancel, exit_record
 from curation.profile import ProfileError, load_profile
 from curation.profile.paths import run_id_problem
 from curation.profile.problems import Problem
-from curation.teardown import Body, describe, first_terminal
+from curation.teardown import Body, detached_exit, first_terminal
 
 from . import outcome as oc
 from .compose import INTERRUPTED, MODES, PROFILE_MODES, RUN_KEY, Refused, Runners, default_runners, run_mode
@@ -153,9 +153,23 @@ def _supervise(command: Callable[[], int], *, hard: bool) -> int:
         _notices = None
         restore = cancel.install()
         cancel.children.begin_bootstrap()
-        body = Body("curate-command", command)
+        notices = cancel.Notices()
+
+        def run_command() -> int:
+            try:
+                return command()
+            except SystemExit as exc:
+                status, diagnostic = detached_exit(exc)
+                if diagnostic is not None:
+                    notices.put(diagnostic)
+                elif type(exc) is SystemExit:
+                    for note in getattr(exc, "__notes__", ()):
+                        if type(note) is str:
+                            notices.put(note)
+            raise SystemExit(status)
+
+        body = Body("curate-command", run_command)
         _pending = body
-    notices = cancel.Notices()
     try:
         body.start()
         while not body.ended.wait(cancel.POLL_S):
@@ -189,6 +203,11 @@ def _supervise(command: Callable[[], int], *, hard: bool) -> int:
                 _pending = None
         restore()
         raise
+    if hard and cancel.children.report is not None:
+        status = body.result if body.error is None else 1
+        if type(body.error) is SystemExit:
+            status = body.error.code or 0
+        _publish_exit(status, notices, forced=False, ended=True, delivered=True, deadline=0.0)
     cancel.end()
     with _LOCK:
         _pending = None
@@ -220,6 +239,23 @@ def pending_notices() -> cancel.Notices | None:
     return notices if notices is not None and not notices.settled else None
 
 
+def _publish_exit(
+    status: int, notices: cancel.Notices, *, forced: bool, ended: bool, delivered: bool, deadline: float
+) -> None:
+    report = cancel.children.report
+    if report is not None and not report.header[0]:
+        for child in cancel.children.snapshot():
+            child.publish()
+        report.seal(
+            status,
+            forced=forced,
+            ended=ended,
+            delivered=delivered,
+            deadline=deadline,
+            writer_id=notices.writer_id,
+        )
+
+
 def _force(notices: cancel.Notices, restore: Callable[[], None], body: Body, *, hard: bool) -> int:
     """The forced route, on the supervisor, each step inside one `cancel.FORCED_STEP_S` deadline: close child
     admission and kill every registered child without an exit code by handle; queue the report and wait for it to be
@@ -238,7 +274,7 @@ def _force(notices: cancel.Notices, restore: Callable[[], None], body: Body, *, 
     cancel.children.close()
     swept = cancel.children.sweep(deadline)
     if ended:
-        own = describe(body.error) if body.error is not None else f"exit {body.result}"
+        own = "command exception" if body.error is not None else f"exit {body.result}"
         lines = [
             "curate: third interrupt: forced exit. The command had ended and its teardown had completed; its own "
             f"result ({own}) is superseded:"
@@ -261,8 +297,9 @@ def _force(notices: cancel.Notices, restore: Callable[[], None], body: Body, *, 
     if late:
         lines.append(f"  {late} further interrupt(s) arrived after the forced exit began: recorded only")
     notices.put("\n".join(lines))
-    notices.drain(deadline)
+    delivered = notices.drain(deadline)
     if hard:
+        _publish_exit(EXIT_FORCED, notices, forced=True, ended=ended, delivered=delivered, deadline=deadline)
         _exit(EXIT_FORCED)
     settled = notices.close(deadline)
     restore()
@@ -279,6 +316,11 @@ def _force(notices: cancel.Notices, restore: Callable[[], None], body: Body, *, 
 def _command(mode: str, args: argparse.Namespace, runners: Runners | None, *, hard: bool = False) -> int:
     """The command body: everything that can block or print. Every return path takes the result cutoff."""
     try:
+        if hard:
+            try:
+                cancel.children.report = exit_record.ExitRecord(args.project_root, args.run_id)
+            except (OSError, ValueError) as exc:
+                return _refuse(f"cannot reserve the command exit record: {exc}")
         for stream in (sys.stdout, sys.stderr):
             # a folder or file name in any language (R-011) must never crash the report on a console that cannot encode it
             reconfigure = getattr(stream, "reconfigure", None)

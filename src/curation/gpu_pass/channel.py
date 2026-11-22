@@ -12,7 +12,7 @@ from dataclasses import fields
 from typing import Any
 
 from curation import cancel
-from curation.teardown import describe, is_genuine, rank
+from curation.teardown import describe, detached_exit, is_genuine, observe_preflight, rank
 
 from .errors import GpuPassError
 from .launch import WorkerLauncher, end_of_stream
@@ -43,7 +43,7 @@ class ResultChannel:
         self.raw = raw
         self.grace = grace
         self.interval = interval
-        self.condition = threading.Condition()
+        self.condition = cancel.publications
         self.items: deque[tuple[Any, ...]] = deque()
         self.error: BaseException | None = None
         self.request: tuple[str, float] | None = None
@@ -51,7 +51,20 @@ class ResultChannel:
         self.closed = False
         self.parent_ready = False
         self.drain_sequence = 0
+        self.launcher: WorkerLauncher | None = None
+        self.released = threading.Event()
+        self.release_error: str | None = None
+        self.settle_deadline: float | None = None
+        self.settled = False
+        self.settle_failure: BaseException | None = None
         self.reader_id = _thread.start_new_thread(self._reader, ())
+
+    @classmethod
+    def open(cls, stage: str, launcher: WorkerLauncher, grace: float, interval: float) -> ResultChannel:
+        raw = observe_preflight(
+            stage, "create result queue", interval, launcher.new_queue, discard=launcher.close_queue
+        )
+        return cls(raw, grace, interval)
 
     def wake_parent(self) -> None:
         with self.condition:
@@ -59,6 +72,22 @@ class ResultChannel:
             self.condition.notify_all()
 
     def _reader(self) -> None:
+        try:
+            self._receive()
+        finally:
+            try:
+                if self.launcher is not None:
+                    self.launcher.close_queue(self.raw)
+                    end_of_stream(self.raw)
+                    reader = getattr(self.raw, "_reader", None)
+                    if reader is not None:
+                        reader.close()
+            except BaseException as exc:
+                self.release_error = describe(exc)
+            finally:
+                self.released.set()
+
+    def _receive(self) -> None:
         while True:
             with self.condition:
                 while self.request is None and not self.closed:
@@ -81,26 +110,23 @@ class ResultChannel:
                         self.condition.notify_all()
                     if mode == "one":
                         break
-            except queue.Empty:
-                pass
+            except (queue.Empty, EOFError):
+                pass  # this cursor reached the end of the currently available frames
             except BaseException as exc:
                 try:
                     winner = rank([exc])
-                    detail = describe(winner)
                     failure: BaseException
                     if isinstance(winner, SystemExit):
-                        code = winner.code
-                        if type(code) is bool:
-                            code = int(code)
-                        elif code is not None and type(code) is not int:
-                            code = 1
+                        code, diagnostic = detached_exit(winner)
                         failure = SystemExit(code)
+                        if diagnostic is not None:
+                            failure.add_note(diagnostic)
                     elif is_genuine(winner):
-                        failure = KeyboardInterrupt(detail)
+                        failure = KeyboardInterrupt(describe(winner))
                     elif isinstance(winner, cancel.Cancelled):
-                        failure = cancel.Cancelled(detail)
+                        failure = cancel.Cancelled(describe(winner))
                     else:
-                        failure = GpuPassError(detail)
+                        failure = GpuPassError(describe(winner))
                 except BaseException:
                     failure = GpuPassError("worker result diagnostic unavailable")
                 with self.condition:
@@ -121,17 +147,17 @@ class ResultChannel:
     def get(self, timeout: float) -> tuple[Any, ...]:
         deadline = time.monotonic() + timeout
         with self.condition:
-            if not (self.busy or self.items or self.error or self.parent_ready):
+            if timeout > 0 and not (self.busy or self.items or self.error or self.parent_ready):
                 self._request("one", timeout)
             while self.busy and not (self.items or self.error or self.parent_ready):
                 remaining = deadline - time.monotonic()
-                if remaining <= 0:
+                if remaining <= 0 or cancel.requested():
                     break
                 self.condition.wait(remaining)
-            if self.error is not None:
-                raise self.error
             if self.items:
                 return self.items.popleft()
+            if self.error is not None:
+                raise self.error
             self.parent_ready = False
             raise queue.Empty
 
@@ -174,31 +200,16 @@ class ResultChannel:
         return min(deadline, origin + self.interval) if origin is not None else deadline
 
     def release(self, launcher: WorkerLauncher, deadline: float) -> None:
-        if time.monotonic() >= deadline:
-            raise GpuPassError("unsettled result queue at cutoff")
-        ended = threading.Event()
-        errors: list[str] = []
-
-        def close() -> None:
-            try:
-                launcher.close_queue(self.raw)
-                end_of_stream(self.raw)
-                reader = getattr(self.raw, "_reader", None)
-                if reader is not None:
-                    reader.close()
-            except BaseException as exc:
-                errors.append(describe(exc))
-            finally:
-                ended.set()
-
-        closer = _thread.start_new_thread(close, ())
+        with self.condition:
+            self.launcher = launcher
+            self.retire()
         remaining = deadline - time.monotonic()
         if remaining > 0:
-            ended.wait(remaining)
-        if not ended.is_set():
-            raise GpuPassError(f"unsettled result queue release on thread {closer}")
-        if errors:
-            raise GpuPassError(errors[0])
+            self.released.wait(remaining)
+        if not self.released.is_set():
+            raise GpuPassError(f"unsettled result queue on reader {self.reader_id}")
+        if self.release_error is not None:
+            raise GpuPassError(self.release_error)
 
     def retire(self) -> bool:
         with self.condition:

@@ -92,9 +92,7 @@ class Process:
             pass
 
     def wait(self) -> int:
-        code = self.proc.wait()
-        self.drained.wait()
-        return code
+        return self.proc.wait()
 
     def kill(self) -> None:
         self.proc.kill()
@@ -130,6 +128,7 @@ def start(entry: Any, args: Any, jobs: Channel, results: Channel, slot: cancel.S
     process = Process(proc)
     assert proc.stdin is not None and proc.stdout is not None
     writer, reader = proc.stdin, proc.stdout
+    reader_started = False
     try:
         slot.adopt(process)
         jobs.writer = writer
@@ -142,19 +141,30 @@ def start(entry: Any, args: Any, jobs: Channel, results: Channel, slot: cancel.S
             except EOFError:
                 pass
             finally:
-                process.drained.set()
+                with cancel.publications:
+                    process.drained.set()
+                    cancel.publications.notify_all()
 
         _thread.start_new_thread(receive, ())
+        reader_started = True
+        payload = pickle.dumps((entry, args))
         pickle.dump(list(sys.path), writer)
-        pickle.dump(pickle.dumps((entry, args)), writer)
+        pickle.dump(payload, writer)
         writer.flush()
     except BaseException:
-        process.drained.set()
-        if slot.record is not None:
-            slot.record.kill()
-        else:
-            process.kill()
-        writer.close()
+        if not reader_started:
+            reader.close()
+            process.drained.set()
+        try:
+            if slot.record is not None and slot.record.handle is not None:
+                slot.record.kill()
+            else:
+                process.kill()
+        finally:
+            try:
+                writer.close()
+            except BrokenPipeError:
+                pass  # the child already closed its input, preserve the bootstrap failure
         raise
     return process
 

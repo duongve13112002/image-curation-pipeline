@@ -51,6 +51,16 @@ class RecordedCancellation(RecordedInterrupt, Cancelled):
     """A recorded interrupt with cooperative priority."""
 
 
+def detached_exit(exc: SystemExit) -> tuple[int | None, str | None]:
+    """Read the built-in member, bypassing subclass accessors and payload conversion hooks."""
+    value = vars(SystemExit)["code"].__get__(exc)
+    if value is None or type(value) is int:
+        return value, None
+    if type(value) is bool:
+        return int(value), None
+    return 1, value if type(value) is str else "non-integer SystemExit payload"
+
+
 def describe(exc: BaseException) -> str:
     """`Type: message`, then the notes attached to it (`add_note`), on one line."""
     if type(exc) is RecordedInterrupt or type(exc) is RecordedCancellation:
@@ -209,7 +219,14 @@ class Abandoned:
     observed_at: float
 
 
-def observe_preflight(stage: str, operation: str, interval: float, action: Callable[[], T]) -> T:
+def observe_preflight(
+    stage: str,
+    operation: str,
+    interval: float,
+    action: Callable[[], T],
+    *,
+    discard: Callable[[T], None] | None = None,
+) -> T:
     """Run pre-admission work privately. A recorded stop bounds the caller even during a native read.
 
     A completion and the final observation serialize on a local condition. An abandoned operation
@@ -235,10 +252,13 @@ def observe_preflight(stage: str, operation: str, interval: float, action: Calla
                 cancel.publications.notify_all()
         else:
             with cancel.publications:
-                if not sealed:
+                abandoned = sealed
+                if not abandoned:
                     results.append(value)
                 finished = True
                 cancel.publications.notify_all()
+            if abandoned and discard is not None:
+                discard(value)
 
     # The native start returns its ID without Thread.start's peer-dependent bootstrap handshake.
     thread_id = _thread.start_new_thread(work, ())
@@ -259,8 +279,9 @@ def observe_preflight(stage: str, operation: str, interval: float, action: Calla
             cancel.publications.wait(remaining)
     if failures:
         raise failures.pop()
-    cancel.check(stage)
-    return results.pop()
+    if discard is None:
+        cancel.check(stage)
+    return results.pop()  # a completed acquisition transfers its cleanup obligation to the caller
 
 
 def _spent() -> None:
