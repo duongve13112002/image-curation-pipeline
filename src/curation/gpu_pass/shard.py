@@ -33,6 +33,7 @@ from .adapters import ModelAdapter
 from .adopt import adoption_of, hash_parts
 from .errors import GpuPassError, ModelContractError, VramBudgetExceeded
 from .host import ModelHost
+from .passes import EARLY_SAFE_POINT, PassSpec
 from .plan import STAGE, ShardJob
 from .preprocess import decode_thumbnail, multiple_of_size, prepare
 from .settings import DETECTOR_SIGNALS, EMBEDDING_ADAPTERS, GpuPassSettings, ModelSpec, SlotSpec
@@ -286,19 +287,33 @@ class ShardProcessor:
         host: ModelHost,
         groups: Sequence[Sequence[ModelSpec]],
         device_label: str,
+        spec: PassSpec | None = None,
     ) -> None:
+        # one record names the stage, hash, parts, adoption and slot view (`gpu_pass/passes.py`); without one this is
+        # the early pass of `settings` under the given hash, as before the parameter existed. Built once per worker:
+        # parts and adoption re-read the installed library versions, and neither changes during the pass
+        self._spec = (
+            spec
+            if spec is not None
+            else PassSpec(
+                STAGE, stage_hash, hash_parts(settings), adoption_of(settings), settings, EARLY_SAFE_POINT
+            )
+        )
         self._store = store
-        self._settings = settings
-        self._hash = stage_hash
+        self._settings = self._spec.settings
+        self._hash = self._spec.stage_hash
         self._host = host
         self._groups = groups
         self._device_label = device_label
-        # computed once per worker: both re-read the installed library versions, and neither changes during the pass
-        self._adopt = adoption_of(settings)
-        self._parts = hash_parts(settings)
+        self._adopt = self._spec.adopt
+        self._parts = self._spec.parts
 
     def run(self, job: ShardJob) -> ShardResult:
-        verdict = self._store.resume_check(STAGE, job.shard_id, self._hash, job.input_digest, self._adopt)
+        stage = self._spec.stage
+        if self._spec.selected_only and job.content_ids is None:
+            # the late pass scores named contents only: a whole-shard job is refused before any read
+            raise GpuPassError(f"shard {job.shard_id}: a whole-shard job cannot run in the {stage} pass")
+        verdict = self._store.resume_check(stage, job.shard_id, self._hash, job.input_digest, self._adopt)
         result = ShardResult(job.shard_id, job.source_id, job.position, resume_reason=verdict.reason)
         if verdict.done and verdict.state is not None:
             result.skipped = True
@@ -347,7 +362,7 @@ class ShardProcessor:
         with meter.span("write_s"):
             files = self._build_tables(order, status, outputs, labels)
         with self._store.shard_writer(
-            STAGE, job.shard_id, self._hash, job.input_digest, self._parts
+            stage, job.shard_id, self._hash, job.input_digest, self._parts
         ) as writer:
             with meter.span("write_s"):
                 for name, table in files.items():
@@ -361,7 +376,7 @@ class ShardProcessor:
         phases = {p: meter.get(p) for p in ("read_s", "decode_s", "decode_wait_s", "write_s")}
         result.timing = timing_doc(meter.now() - started, len(order), phases, models)
         try:  # housekeeping after the commit: a failure here is reported, never allowed to fail a committed shard
-            sweep = self._store.sweep_orphans(STAGE, job.shard_id)
+            sweep = self._store.sweep_orphans(stage, job.shard_id)
             result.sweep_note = (
                 f"deleted={len(sweep.deleted)} kept_young={sweep.kept_young} skipped={sweep.skipped_reason}"
             )
@@ -534,22 +549,47 @@ class ShardProcessor:
         status: dict[str, tuple[str, str | None]],
         peak: float | None,
     ) -> bytes:
-        doc = {
-            "code_version": CODE_VERSION,
-            "device": self._device_label,
-            "images": len(order),
-            "statuses": dict(Counter(s for s, _ in status.values())),
-            "peak_vram_mb": peak,
-            "slots": {
-                s.slot: {
-                    "model": s.model.model_id,
-                    "model_ref": s.model.model_ref,
-                    "precision": s.model.precision,
-                }
-                for s in self._settings.slots
-            },
-        }
-        return meta_bytes(doc)
+        return shard_meta(
+            self._spec, self._device_label, len(order), Counter(s for s, _ in status.values()), peak
+        )
+
+
+def shard_meta(
+    spec: PassSpec, device: str | None, images: int, statuses: Counter[str], peak: float | None
+) -> bytes:
+    """The meta file of one shard of a pass. `device` is None for a shard the parent committed with no model work."""
+    doc = {
+        "code_version": spec.code_version if spec.code_version is not None else CODE_VERSION,
+        "device": device,
+        "images": images,
+        "statuses": dict(statuses),
+        "peak_vram_mb": peak,
+        "slots": {
+            s.slot: {
+                "model": s.model.model_id,
+                "model_ref": s.model.model_ref,
+                "precision": s.model.precision,
+            }
+            for s in spec.settings.slots
+        },
+    }
+    return meta_bytes(doc)
+
+
+def commit_empty(store: Storage, spec: PassSpec, job: ShardJob) -> str:
+    """Commit a shard of a selecting pass whose job names no content: empty scores and index tables and the meta,
+    written by the parent, so no worker starts and no model loads for it. Returns the attempt id."""
+    if job.content_ids != ():
+        raise GpuPassError(
+            f"shard {job.shard_id}: only a job with an empty content list is committed without a model"
+        )
+    with store.shard_writer(
+        spec.stage, job.shard_id, spec.stage_hash, job.input_digest, spec.parts
+    ) as writer:
+        writer.write_parquet(tables.SCORES_FILE, tables.scores_table([], spec.stage_hash))
+        writer.write_parquet(tables.INDEX_FILE, tables.index_table([]))
+        writer.write_bytes(tables.META_FILE, shard_meta(spec, None, 0, Counter(), None))
+    return str(writer.result.attempt_id)
 
 
 def _check_output(slot: SlotSpec, spec: ModelSpec, adapter: ModelAdapter, rows: np.ndarray, n: int) -> None:

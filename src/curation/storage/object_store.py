@@ -31,7 +31,7 @@ from botocore.exceptions import ConnectionError as BotoConnectionError
 from botocore.loaders import Loader
 
 from .base import AtomicWriter, ObjectInfo, Page
-from .errors import ObjectNotFound, StorageConfigError, StorageError
+from .errors import ObjectNotFound, ReadOnlyError, StorageConfigError, StorageError
 from .keys import validate_key
 from .pool import Counters, RetryPolicy, call_with_retries
 from .scratch import ScratchCache, StagedFile
@@ -192,10 +192,15 @@ class ObjectBackend:
         scratch: ScratchCache,
         sleep: Callable[[float], None] = time.sleep,
         key_check: Callable[[str], str] | None = None,
+        *,
+        read_only: bool = False,
     ) -> None:
         """`key_check` is the key rule of a read-only input root (`validate_input_key_object`); it applies to
         `read`, `read_range`, `stat` and the listing prefix only. Writes, deletes and copies always use the
-        strict `validate_key`."""
+        strict `validate_key`. `read_only` (`Storage.open_read_only`): every call that changes the bucket
+        (`open_writer`, `upload_file`, `delete`, `copy`; `remove_empty_dir` for one rule on both backends)
+        raises `ReadOnlyError` before it stages a byte or sends a request; fixed for the life of the backend."""
+        self.read_only = read_only
         if not bucket:
             raise StorageConfigError("the object backend needs a bucket")
         self._read_check: Callable[[str], str] = key_check or validate_key
@@ -330,15 +335,23 @@ class ObjectBackend:
             if token is None:
                 return
 
+    def _writable(self, operation: str, key: str) -> None:
+        """The read-only boundary of this backend: the first statement of every call that changes the bucket."""
+        if self.read_only:
+            raise ReadOnlyError(operation, key, self.name)
+
     def delete(self, key: str) -> None:
+        self._writable("delete", key)
         validate_key(key)
         self._call("delete", lambda: self.client.delete_object(Bucket=self.bucket, Key=self._full(key)))
 
     def remove_empty_dir(self, key: str) -> None:
         """An object store has no directories: nothing to remove."""
+        self._writable("remove", key)
         return None
 
     def open_writer(self, key: str) -> AtomicWriter:
+        self._writable("write", key)
         validate_key(key)
         return _ObjectWriter(self, key, self.scratch.staging_file())
 
@@ -346,6 +359,7 @@ class ObjectBackend:
         """One atomic PUT or multipart upload (threshold and part size from the profile); the object appears
         only when the upload completes. A killed process leaves an invisible incomplete upload: see the
         lifecycle note in docs/storage-backends.md."""
+        self._writable("write", key)
         self._call(
             "put",
             lambda: self.client.upload_file(str(path), self.bucket, self._full(key), Config=self._transfer),
@@ -353,6 +367,7 @@ class ObjectBackend:
 
     def copy(self, src: str, dst: str) -> None:
         """Server-side copy (managed multipart above the profile's threshold)."""
+        self._writable("copy to", dst)
         validate_key(src)
         validate_key(dst)
         source = {"Bucket": self.bucket, "Key": self._full(src)}

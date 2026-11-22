@@ -640,6 +640,7 @@ def _values_for_property() -> dict[str, Any]:
             "cpu_processes": 1,
             "decode_threads": 1,
             "prefetch_batches": 1,
+            "schedule": {"mode": "eager"},
             "shard_timeout_s": 1,
             "worker_stop_s": 1,
             "heads": {

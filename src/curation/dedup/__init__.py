@@ -7,7 +7,7 @@ candidate pairs with both raw signals for the fit. This package imports neither 
 from .audit import AUDIT_COLUMNS, read_audit
 from .corpus import InputProvider, RawInputs, StorageInputs
 from .errors import DedupConfigError, DedupError, DedupInputError, DedupStale
-from .run import DedupSummary, PhaseResult, run_dedup
+from .run import DedupSummary, PhaseResult, current_clusters, run_dedup
 from .settings import DedupSettings
 
 __all__ = [
@@ -22,6 +22,7 @@ __all__ = [
     "PhaseResult",
     "RawInputs",
     "StorageInputs",
+    "current_clusters",
     "read_audit",
     "run_dedup",
 ]

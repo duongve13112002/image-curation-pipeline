@@ -23,6 +23,8 @@ from curation.profile.enums import (
     NUDENET_RUN_MODES,
     ONNX_ADAPTERS,
     ONNX_PROVIDERS,
+    SCHEDULE_LAZY,
+    SCHEDULE_MODES,
     TEXT_AREA_MODES,
     TEXT_DETECTOR_ADAPTERS,
     TEXT_LIMIT_TYPES,
@@ -261,8 +263,13 @@ class GpuPassSettings:
     worker_stop_s: float
     shard_timeout_s: float
     slots: tuple[SlotSpec, ...]
+    # `gpu_pass.schedule.mode` (T-030 Part 3). eager: `slots` holds every enabled slot. lazy: `slots` holds the early
+    # slots only, so the stage hash, the workers and every reader of `gpu_pass` see exactly what the early pass writes,
+    # and `late` holds the deferred heads (`curation.schedule.partition`) for the pass after the election
+    schedule_mode: str
     # `runtime.adopt_stale_config` (T-ADOPTSTALE): the stages whose committed shards survive a config-only change
     adopt_stale_config: tuple[str, ...] = ()
+    late: tuple[SlotSpec, ...] = ()  # always () in eager
 
     @classmethod
     def from_values(cls, values: Mapping[str, Any]) -> GpuPassSettings:
@@ -318,6 +325,14 @@ class GpuPassSettings:
         cache_dir = _get(_block(values, "paths"), "paths", "cache_dir")
         if not isinstance(cache_dir, str) or not cache_dir:
             raise GpuPassConfigError("paths.cache_dir must be a path")
+        mode = _enum(_block(gp, "gpu_pass", name="schedule"), "gpu_pass.schedule", "mode", SCHEDULE_MODES)
+        late: tuple[SlotSpec, ...] = ()
+        if mode == SCHEDULE_LAZY:  # eager never reads `filters`, `dedup` or `export`
+            from curation.schedule import late_slots_of
+
+            names = late_slots_of(values, slots)
+            late = tuple(s for s in slots if s.slot in names)
+        early = tuple(s for s in slots if s not in late)
         settings = cls(
             models_dir=models_dir,
             cache_dir=cache_dir,
@@ -342,8 +357,10 @@ class GpuPassSettings:
             profiling_sample_s=_sample_s(_block(gp, "gpu_pass", name="profiling")),
             worker_stop_s=_number(gp, "gpu_pass", "worker_stop_s"),
             shard_timeout_s=_number(gp, "gpu_pass", "shard_timeout_s"),
-            slots=slots,
+            slots=early,
+            schedule_mode=mode,
             adopt_stale_config=_adopt_list(runtime),
+            late=late,
         )
         for slot in slots:
             onnx = slot.model.onnx
@@ -392,6 +409,10 @@ class GpuPassSettings:
                     "min_nsfw_level": s.detector.min_nsfw_level,
                 }
             slots[s.slot] = view
+        if self.schedule_mode == SCHEDULE_LAZY:
+            # only in lazy, so every eager hash keeps its bytes (the pattern of `detector` above); a lazy shard holds
+            # the early slots only and must never be read as, or adopted into, an eager result
+            return {"slots": slots, "schedule": {"mode": self.schedule_mode}}
         return {"slots": slots}
 
 

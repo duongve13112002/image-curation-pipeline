@@ -21,6 +21,16 @@ from .errors import FlagsConfigError
 # protocol-bound: the vocabularies of the profile schema (`profile/model.py`); the profile loader refuses anything else,
 # the checks below repeat that because a caller can build the values directly.
 REPRESENTATIVE_KEYS = ("folder_mode_first", "not_rejected", "resolution", "iqa", "file_bytes")
+# protocol-bound (T-030 Part 3): the S2 score signals each election criterion reads (`flags/rep.py` `elect`). A lazy run
+# keeps the slot of such a signal in the early pass (`curation.schedule`, rule R2); `not_rejected` reads flags, which
+# rule R3 covers. A test runs `elect` on a recording mapping and fails when this table and the code disagree.
+CRITERION_SIGNALS: dict[str, tuple[str, ...]] = {
+    "folder_mode_first": (),
+    "not_rejected": (),
+    "resolution": (),
+    "iqa": ("iqa",),
+    "file_bytes": (),
+}
 LEVEL_TARGETS = NSFW_LEVEL_TARGETS  # values of `filters.nsfw.level_map`
 BLUR_SIGNALS = ("lap_fixed", "iqa")
 SOURCE_MODES = ("folder", "free_style")
@@ -193,6 +203,11 @@ def _band(dedup: Mapping[str, Any], phash_bits: int) -> PossibleBand | None:
     if not _is_number(cos) or not -1 < cos <= 1:  # -1 would put every possible edge in the band
         raise FlagsConfigError(f"{where}.sscd_cosine_min must be a number in (-1, 1], got {cos!r}")
     return PossibleBand(int(ham), float(cos))
+
+
+def filter_settings(block: Mapping[str, Any], name: str) -> FilterSettings:
+    """`filters.<name>` of a `filters` block, validated (also read by `curation.schedule` under a lazy profile)."""
+    return _filter(block, name)
 
 
 def _filter(block: Mapping[str, Any], name: str) -> FilterSettings:

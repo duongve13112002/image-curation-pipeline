@@ -23,6 +23,7 @@ from curation.gpu_pass.settings import GpuPassConfigError, GpuPassSettings
 from curation.storage import Storage
 from curation.timing import (
     Meter,
+    Schedule,
     UtilizationSampler,
     collect,
     record_pass,
@@ -32,6 +33,8 @@ from curation.timing import (
 )
 from gp_doubles import FaultPlan, factory_for
 from gp_helpers import IDLE_GPU, FixedProbe, ThreadLauncher, build_decoded, gp_values, settings_of
+
+EAGER = Schedule("eager", True)  # the schedule of the profiles these tests run (`gp_values`: eager)
 
 S2_MODEL_FIELDS = ("slots", "load_s", "forward_s", "batches", "items", "peak_vram_mb")
 
@@ -226,13 +229,14 @@ def test_committed_files_are_byte_identical_with_timing_off_and_on(root: Path, m
     assert all(r["read_wait_s"] is not None and r["decode_s"] is None for r in decode_rows)
     assert collect(store, "other-run").num_rows == 0  # every committed shard is timed by its own run
 
-    key, lines = summarize(store, RUN)
+    key, lines = summarize(store, RUN, EAGER)
     assert key == f"timings/{RUN}/timings.parquet"
     assert pq.read_table(io.BytesIO(store.backend.read(key))).num_rows == table.num_rows
     assert any(line.startswith("gpu_pass:") for line in lines)
     assert any("decode-bound share" in line for line in lines)
     assert not any(line.startswith("timing missing") for line in lines)
-    assert report_lines(table, 0.5)[-1] == "non-representative content share: 0.500"
+    assert report_lines(table, 0.5, schedule=EAGER)[-1] == "non-representative content share: 0.500"
+    assert lines[0] == "schedule mode: eager (profile), verified"
 
 
 def test_a_missing_timing_file_is_reported_missing_and_a_failed_write_is_a_note(
@@ -251,7 +255,7 @@ def test_a_missing_timing_file_is_reported_missing_and_a_failed_write_is_a_note(
     assert [(r["stage"], r["shard_id"]) for r in missing] == [("gpu_pass", g) for g in gone]
     assert all(r["wall_s"] is None for r in missing)
     assert collect(store, "other-run").to_pylist() == missing  # timed in no run: missing for every run
-    lines = summarize(store, RUN)[1]
+    lines = summarize(store, RUN, EAGER)[1][1:]  # after the schedule line
     assert lines[0] == f"timing missing for {len(gone)} committed shard(s): " + ", ".join(
         f"gpu_pass/{g}" for g in gone
     )
@@ -929,8 +933,8 @@ def test_f3_an_unreadable_timing_file_is_reported_by_key_and_the_summary_still_p
     first = _run(store, settings_of(root), log)
     monkeypatch.undo()
     assert first.timing_key == "" and first.shards
-    before = summarize(store, RUN)[1]
-    assert before[0].startswith("timing missing for ")
+    before = summarize(store, RUN, EAGER)[1]
+    assert before[0].startswith("schedule mode: ") and before[1].startswith("timing missing for ")
 
     def put(key: str, data: bytes) -> None:
         writer = store.open_writer(key)
@@ -940,7 +944,7 @@ def test_f3_an_unreadable_timing_file_is_reported_by_key_and_the_summary_still_p
     # the reviewer's file: an old per-shard sidecar of an obsolete attempt, malformed: never opened
     stale = f"timings/historical/gpu_pass/{first.shards[0].shard_id}-{'b' * 32}.parquet"
     put(stale, b"not parquet")
-    assert summarize(store, RUN)[1] == before
+    assert summarize(store, RUN, EAGER)[1] == before
     # a malformed pass file of another run and a pass file of this run with another schema: reported, by key
     torn = f"timings/historical/gpu_pass/{'c' * 32}.parquet"
     put(torn, b"not parquet")
@@ -948,11 +952,13 @@ def test_f3_an_unreadable_timing_file_is_reported_by_key_and_the_summary_still_p
     pq.write_table(pa.table({"stage": ["gpu_pass"]}), sink)
     other = f"timings/{RUN}/gpu_pass/{'d' * 32}.parquet"
     put(other, sink.getvalue())
-    key, lines = summarize(store, RUN)
+    key, lines = summarize(store, RUN, EAGER)
     head = "warning: timing file unreadable, skipped: "
     warned = [line for line in lines if line.startswith(head)]
     assert sorted(line[len(head) :].split(": ")[0] for line in warned) == sorted([torn, other])
-    assert lines[: len(warned)] == warned and lines[len(warned) :] == before  # the summary is unchanged
+    # the warnings follow the schedule line; the summary is otherwise unchanged
+    assert lines[0] == before[0] and lines[1 : 1 + len(warned)] == warned
+    assert lines[1 + len(warned) :] == before[1:]
     assert stale not in "\n".join(lines)
     rows = pq.read_table(io.BytesIO(store.backend.read(key))).to_pylist()
     assert rows and all(r["timing"] == "missing" for r in rows if r["stage"] == "gpu_pass")

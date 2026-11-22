@@ -299,6 +299,9 @@ def test_the_shared_composition_hands_the_reader_what_decide_hands_it(
     assert kwargs == {
         "chunk_set": ds.chunk_set,
         "rep_stage_hash": rep_hash(FlagsSettings.from_config(config)),
+        # T-030 Part 3: an eager profile hands no chain check and no routing binding (both are lazy only)
+        "lazy": None,
+        "routing": None,
     }
     assert adopted_states(sentinel, config, concepts) is None  # the profile lists no adopted stage
     assert decision_inputs(sentinel, config, ds, concepts, "given-hash") == "reader"

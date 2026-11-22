@@ -13,7 +13,7 @@ import shutil
 import sys
 import time
 from collections import Counter, deque
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any
@@ -27,16 +27,15 @@ if TYPE_CHECKING:
 
 from . import devices
 from .adapters import AdapterFactory, default_adapter_factory
-from .adopt import adoption_of
 from .devices import VramReading
 from .environment import check_cache_dir
 from .errors import GpuPassError
 from .launch import ProcessLauncher, WorkerHandle, WorkerLauncher
 from .modelstore import ensure_models
-from .plan import STAGE, ShardJob, plan_jobs, reference_jobs
+from .passes import EARLY_SAFE_POINT, PassSpec, early_spec, late_spec
+from .plan import STAGE, ShardJob, plan_jobs, plan_late_jobs, reference_jobs
 from .settings import GpuPassSettings
-from .shard import ShardResult
-from .stagehash import stage_hash_of
+from .shard import ShardResult, commit_empty
 from .worker import WorkerArgs
 
 QUEUE_POLL_S = 0.2  # safety-bound: how often the parent looks at its workers while waiting for a result
@@ -83,6 +82,9 @@ class PassReport:
     # T-030 timing of the shards this pass committed: one file written at the end of the pass, or why it was not
     timing_key: str = ""
     timing_note: str = ""
+    stage: str = STAGE  # the state stage this pass wrote: `gpu_pass`, or `gpu_pass_late` for the late pass
+    # late pass: shards whose job named no content, committed by the parent with empty tables and no model work
+    empty: list[str] = field(default_factory=list)
 
     @property
     def statuses(self) -> Counter[str]:
@@ -114,18 +116,82 @@ def run_gpu_pass(
     """Run S2 over every source. `launcher`, `probe`, `sleep` and `clock` are for tests (labelled doubles); by default
     workers are spawned processes and the GPUs are read with `nvidia-smi`. `reference_rules` (the profile's folder-mode
     rules, passed by the CLI) adds the reference shards' jobs (T-REFINFO B3); without it only image shards run and S3
-    refuses a source whose references have no current S2 shard."""
-    stage_hash = stage_hash_of(settings)
-    report = PassReport(stage_hash)
+    refuses a source whose references have no current S2 shard. Under `gpu_pass.schedule.mode: lazy` this is the early
+    pass (the early slots over every content); the deferred heads run in `run_late_pass` after the election."""
     jobs = plan_jobs(store, settings)
     if reference_rules is not None:
         jobs += reference_jobs(store, reference_rules, settings.source_ids)
-    adopt = adoption_of(settings)  # None unless `gpu_pass` is listed in `runtime.adopt_stale_config`
-    # a committed shard of another identity refuses the whole stage before any model, GPU or write (T-ADOPTSTALE)
-    summary = adopt_preflight(store, STAGE, [(j.shard_id, j.input_digest) for j in jobs], stage_hash, adopt)
+    return _run_pass(
+        store,
+        early_spec(settings),
+        jobs,
+        run_id=run_id,
+        adapter_factory=adapter_factory,
+        launcher=launcher,
+        probe=probe,
+        sleep=sleep,
+        clock=clock,
+        sampler_factory=sampler_factory,
+    )
+
+
+def run_late_pass(
+    store: Storage,
+    settings: GpuPassSettings,
+    wanted: Collection[str],
+    *,
+    run_id: str,
+    adapter_factory: AdapterFactory = default_adapter_factory,
+    launcher: WorkerLauncher | None = None,
+    probe: devices.VramProbe | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+    sampler_factory: Callable[[float, list[int]], UtilizationSampler | None] | None = None,
+) -> PassReport:
+    """Run the late pass of `gpu_pass.schedule.mode: lazy`: the deferred heads on the contents in `wanted` (the
+    contents of the elected representatives; the caller reads them from the election, this package never imports the
+    stage that writes it), one `gpu_pass_late` state per image shard. A shard with no wanted content is committed by
+    the parent with empty tables: no cache check, no model, no GPU and no process for it. A committed late shard is
+    kept only under the exact hash and digest (no adoption)."""
+    return _run_pass(
+        store,
+        late_spec(settings),
+        plan_late_jobs(store, settings, wanted),
+        run_id=run_id,
+        adapter_factory=adapter_factory,
+        launcher=launcher,
+        probe=probe,
+        sleep=sleep,
+        clock=clock,
+        sampler_factory=sampler_factory,
+    )
+
+
+def _run_pass(
+    store: Storage,
+    spec: PassSpec,
+    jobs: list[ShardJob],
+    *,
+    run_id: str,
+    adapter_factory: AdapterFactory,
+    launcher: WorkerLauncher | None,
+    probe: devices.VramProbe | None,
+    sleep: Callable[[float], None],
+    clock: Callable[[], float],
+    sampler_factory: Callable[[float, list[int]], UtilizationSampler | None] | None,
+) -> PassReport:
+    """The one body of both passes. Everything that tells them apart comes from `spec` (`gpu_pass/passes.py`): the
+    state stage, its hash, parts and adoption, the slot view and the safe-point name."""
+    settings, stage_hash, adopt = spec.settings, spec.stage_hash, spec.adopt
+    report = PassReport(stage_hash, stage=spec.stage)
+    # a committed shard of another identity refuses the whole stage before any model, GPU or write (T-ADOPTSTALE);
+    # `adopt` is None unless the stage is listed in `runtime.adopt_stale_config` (the late stage cannot be listed)
+    summary = adopt_preflight(
+        store, spec.stage, [(j.shard_id, j.input_digest) for j in jobs], stage_hash, adopt
+    )
     pending: list[ShardJob] = []
     for job in jobs:
-        verdict = store.resume_check(STAGE, job.shard_id, stage_hash, job.input_digest, adopt)
+        verdict = store.resume_check(spec.stage, job.shard_id, stage_hash, job.input_digest, adopt)
         if verdict.done:
             report.already_done.append(job.shard_id)
             if verdict.adopted:
@@ -134,6 +200,14 @@ def run_gpu_pass(
             pending.append(job)
     if adopt is not None:
         report.adopted = {**summary.as_dict(), "ran_new": len(pending)}
+    if spec.selected_only:
+        # a job that names no content needs no model: the parent commits it here, one shard at a time between safe
+        # points, before the cache check, the model check and any GPU read
+        for job in [j for j in pending if j.content_ids == ()]:
+            safe_point(spec.safe_point)
+            commit_empty(store, spec, job)
+            report.empty.append(job.shard_id)
+        pending = [j for j in pending if j.content_ids != ()]
     if not pending:
         return (
             report  # nothing to do: no GPU is read, no process started, no model loaded, nothing downloaded
@@ -195,6 +269,9 @@ def run_gpu_pass(
                 settings,
                 stage_hash,
                 adapter_factory,
+                # the early pass: None, so each worker builds the early record from its settings, once, as before
+                # the record existed; the late pass: the parent's record (stage, hash, parts, no adoption)
+                spec if spec.selected_only else None,
             )
             handle = the_launcher.start(args, jobs_q, results)
             workers[wid] = Worker(handle, jobs_q)
@@ -208,6 +285,7 @@ def run_gpu_pass(
             results,
             report,
             clock,
+            spec.safe_point,
         )
     except BaseException as exc:
         primary = exc
@@ -240,7 +318,7 @@ def run_gpu_pass(
                         ),
                     ),
                     ("sampler samples", lambda: _keep_samples(sampler, store, run_id, report)),
-                    ("pass timing", lambda: write_pass_timing(store, STAGE, run_id, report)),
+                    ("pass timing", lambda: write_pass_timing(store, spec.stage, run_id, report)),
                 ]
             )
             failure = seq.resolve() or _pass_failure(report)
@@ -339,6 +417,7 @@ def drive(
     results: Any,
     report: PassReport,
     clock: Callable[[], float],
+    safe_point_name: str = EARLY_SAFE_POINT,
 ) -> None:
     pending: deque[ShardJob] = deque(jobs)
     attempts: Counter[str] = Counter()
@@ -400,7 +479,7 @@ def drive(
     while pending or in_flight:
         # the safe point of the pass (T-030 extra round 2): between rounds no shard of this thread is half written;
         # a recorded Ctrl-C raises `Cancelled` here and the pass's `finally` runs the whole teardown
-        safe_point("S2 gpu_pass")
+        safe_point(safe_point_name)
         for wid in sorted(idle):
             if not pending:
                 break
@@ -567,7 +646,7 @@ def _keep_samples(
             notes.append(f"the sampler output could not be read to the end: {sampler.reader_error}")
         if sampler.bad_lines:
             notes.append(f"{sampler.bad_lines} sampler line(s) were not numeric and were skipped")
-        key = utilization_key(run_id, STAGE)
+        key = utilization_key(run_id, report.stage)
         write_table(store, key, sampler.table())
         report.sampler_key = key
     except Exception as exc:  # noqa: BLE001 - evidence only, reported

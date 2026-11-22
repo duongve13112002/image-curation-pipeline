@@ -35,6 +35,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from curation.cancel import SWEEP_POLL_S, external_argv
+from curation.profile.enums import SCHEDULE_EAGER, SCHEDULE_LAZY
 from curation.sampler_limits import MS_PER_S, SAMPLE_MS_MAX, SAMPLE_S_MAX
 from curation.storage import Storage
 from curation.teardown import (
@@ -58,6 +59,10 @@ SAMPLER_STOP_S = 5.0  # safety-bound: wait for the sampler to exit after termina
 SAMPLER_STOP_TRIES = 2
 # protocol-bound: the stages that record timing, in report order
 STAGES: tuple[str, ...] = ("decode", "gpu_pass", "concept_scores", "flags", "dedup_rep")
+# protocol-bound: the stage of the late pass of `gpu_pass.schedule.mode: lazy` (`gpu_pass.plan.LATE_STAGE`, which
+# imports this module's users; a test pins the two equal)
+LATE_STAGE = "gpu_pass_late"
+PASS_STAGES = ("gpu_pass", LATE_STAGE)  # protocol-bound: the stages whose shards carry model rows
 PHASES = ("read_s", "read_wait_s", "decode_s", "decode_wait_s", "compute_s", "write_s")  # protocol-bound
 MODEL_FIELDS = ("load_s", "forward_s", "batches", "items", "peak_vram_mb")  # protocol-bound
 STATUS_RECORDED = "recorded"  # protocol-bound: summary `timing` column
@@ -451,11 +456,33 @@ def _states(store: Storage, stage: str) -> Iterator[str]:
 Unreadable = list[tuple[str, str]]  # (key of a timing file that could not be used, why)
 
 
-def _current(store: Storage) -> dict[tuple[str, str], str]:
+@dataclass(frozen=True)
+class Schedule:
+    """The schedule of the command's validated profile (`gpu_pass.schedule.mode`) and whether the stored early S2
+    shards were made under it (`gpu_pass.reader.schedule_verified`). The report takes its stage set and its lines from
+    this, never from which rows exist (T-030 Part 3, N3 and N5: a resumed pass has no row for the new run id)."""
+
+    mode: str
+    verified: bool
+    why: str = ""  # why the stored shards are not this profile's (empty when verified)
+
+
+def stages_of(mode: str) -> tuple[str, ...]:
+    """The timed stages of a schedule mode, in report order: the late pass follows the early one under `lazy`; under
+    `eager` it is not a stage, so `gpu_pass_late` states an earlier lazy run left on the root are ignored."""
+    if mode == SCHEDULE_EAGER:
+        return STAGES
+    if mode == SCHEDULE_LAZY:
+        at = STAGES.index(PASS_STAGES[0]) + 1
+        return (*STAGES[:at], LATE_STAGE, *STAGES[at:])
+    raise ValueError(f"unknown schedule mode {mode!r}")
+
+
+def _current(store: Storage, stages: Sequence[str] = STAGES) -> dict[tuple[str, str], str]:
     """(stage, shard) -> the attempt id of its committed state, for every timed stage. The registry is the truth:
     a state that cannot be read fails the summary."""
     current: dict[tuple[str, str], str] = {}
-    for stage in STAGES:
+    for stage in stages:
         for shard in sorted(_states(store, stage)):
             state = store.read_state(stage, shard)
             if state is not None:
@@ -464,7 +491,7 @@ def _current(store: Storage) -> dict[tuple[str, str], str]:
 
 
 def _timing_rows(
-    store: Storage, current: Mapping[tuple[str, str], str]
+    store: Storage, current: Mapping[tuple[str, str], str], stages: Sequence[str] = STAGES
 ) -> tuple[dict[tuple[str, str, str], tuple[str, pa.Table]], Unreadable]:
     """(stage, shard, attempt) -> (run id, its rows) over the timing files `timings/<run>/<stage>/*.parquet` (one per
     pass), and the files that could not be used. Each file is read, parsed and cast on its own: one bad file is
@@ -476,7 +503,7 @@ def _timing_rows(
     for page in store.list_pages(TIMINGS_PREFIX):
         for entry in page.items:
             parts = entry.key.split("/")
-            if len(parts) != 4 or not parts[3].endswith(".parquet") or parts[2] not in STAGES:
+            if len(parts) != 4 or not parts[3].endswith(".parquet") or parts[2] not in stages:
                 continue  # the run summary and the sampler files sit one level up
             shard, dash, attempt = parts[3][: -len(".parquet")].rpartition("-")
             if dash and current.get((parts[2], shard)) != attempt:
@@ -497,14 +524,24 @@ def _timing_rows(
     return found, unreadable
 
 
-def read_evidence(store: Storage, run_id: str) -> tuple[pa.Table, Unreadable]:
+def read_evidence(store: Storage, run_id: str, stages: Sequence[str] = STAGES) -> tuple[pa.Table, Unreadable]:
     """The rows of every current committed shard whose timing is in a readable file under `timings/<run_id>/`, one
     `missing` row per current committed shard with timing in no readable file of any run (a crash before the pass's
     end-of-pass write, a write that failed or was interrupted before it published, an unreadable file, or a
-    pre-T-030 shard), and the unreadable files."""
-    current = _current(store)
-    files, unreadable = _timing_rows(store, current)
+    pre-T-030 shard), and the unreadable files. `stages`: the timed stages (`stages_of(mode)`)."""
+    table, unreadable, _ = _evidence(store, run_id, stages)
+    return table, unreadable
+
+
+def _evidence(
+    store: Storage, run_id: str, stages: Sequence[str]
+) -> tuple[pa.Table, Unreadable, dict[str, int]]:
+    """`read_evidence`, plus per stage the current committed shards timed by ANOTHER run: a pass that resumed them
+    wrote no row for this run id, so they are counted from the registry, never inferred from absent rows (N5)."""
+    current = _current(store, stages)
+    files, unreadable = _timing_rows(store, current, stages)
     parts: list[pa.Table] = []
+    elsewhere = dict.fromkeys(stages, 0)
     for (stage, shard), attempt in current.items():
         hit = files.get((stage, shard, attempt))
         if hit is None:
@@ -512,7 +549,9 @@ def read_evidence(store: Storage, run_id: str) -> tuple[pa.Table, Unreadable]:
             parts.append(pa.Table.from_pylist([row], schema=SUMMARY_SCHEMA))
         elif hit[0] == run_id:
             parts.append(hit[1])
-    return (pa.concat_tables(parts) if parts else SUMMARY_SCHEMA.empty_table()), unreadable
+        else:
+            elsewhere[stage] += 1
+    return (pa.concat_tables(parts) if parts else SUMMARY_SCHEMA.empty_table()), unreadable, elsewhere
 
 
 def collect(store: Storage, run_id: str) -> pa.Table:
@@ -543,58 +582,104 @@ def _sum(values: Sequence[Any]) -> float:
     return float(sum(v for v in values if v is not None))
 
 
+# protocol-bound: the bound of a root that was not made under the profile
+NOT_VERIFIED = "n/a (schedule mode not verified)"
+LAZY_RUN = "n/a (lazy run)"  # protocol-bound: a lazy run has no lazy bound, it is the lazy run
+
+
 def report_lines(
-    table: pa.Table, share: float | None, unreadable: Sequence[tuple[str, str]] = ()
+    table: pa.Table,
+    share: float | None,
+    unreadable: Sequence[tuple[str, str]] = (),
+    *,
+    schedule: Schedule,
+    resumed: Mapping[str, int] | None = None,
 ) -> list[str]:
-    """Images/s per stage (items over summed shard wall: per worker, not end to end), the S2 decode-bound share and,
-    per S2 model, the lazy bound = non-representative share x the model's share of S2 wall. The timing files that
-    could not be used come first, each by key, then the committed shards with no timing."""
-    data = table.to_pylist()
-    lines = [f"warning: timing file unreadable, skipped: {key}: {why}" for key, why in unreadable]
+    """The schedule line first (the profile's mode; `verified` when the stored early shards were made under it). Then
+    images/s per stage (items over summed shard wall: per worker, not end to end), the S2 decode-bound share and the
+    model lines. Eager: per S2 model, the lazy bound = non-representative share x the model's share of S2 wall (no
+    bound when the mode is not verified). Lazy: each pass on its own (`gpu_pass`, `gpu_pass_late`), each model's
+    share over the wall of ITS pass, no bound, and per pass the count of current committed shards timed by an earlier
+    run (`resumed`, from the registry). The timing files that could not be used and the committed shards with no
+    timing follow the schedule line."""
+    stages = stages_of(schedule.mode)
+    lazy = schedule.mode == SCHEDULE_LAZY
+    why = schedule.why or "the early S2 shards were not checked"
+    state = "verified" if schedule.verified else f"not verified: {why}"
+    lines = [f"schedule mode: {schedule.mode} (profile), {state}"]
+    data = [r for r in table.to_pylist() if r["stage"] in stages]  # a stage of the other mode is not reported
+    lines += [f"warning: timing file unreadable, skipped: {key}: {why}" for key, why in unreadable]
     missing = [f"{r['stage']}/{r['shard_id']}" for r in data if r["timing"] == STATUS_MISSING]
     if missing:
         lines.append(f"timing missing for {len(missing)} committed shard(s): {', '.join(missing)}")
     recorded = [r for r in data if r["timing"] == STATUS_RECORDED]
-    s2_wall = 0.0
-    for stage in STAGES:
+    walls = dict.fromkeys(PASS_STAGES, 0.0)
+    for stage in stages:
         shard_rows = [r for r in recorded if r["stage"] == stage and r["model_id"] is None]
-        if not shard_rows:
-            continue
-        wall = _sum([r["wall_s"] for r in shard_rows])
-        items = int(_sum([r["items"] for r in shard_rows]))
-        rate = f"{items / wall:.1f}" if wall > 0 else "n/a"
-        lines.append(
-            f"{stage}: {len(shard_rows)} shard(s), {items} item(s), {wall:.1f} s, {rate} items/s per worker"
-        )
-        if stage == "gpu_pass":
-            s2_wall = wall
-            wait = _sum([r["decode_wait_s"] for r in shard_rows])
-            if wall > 0:
-                lines.append(f"gpu_pass decode-bound share (decode_wait_s / wall_s): {wait / wall:.3f}")
-    for model_id in sorted({r["model_id"] for r in recorded if r["model_id"] is not None}):
-        fwd = _sum([r["forward_s"] for r in recorded if r["model_id"] == model_id])
-        load = _sum([r["load_s"] for r in recorded if r["model_id"] == model_id])
-        part = fwd / s2_wall if s2_wall > 0 else None
-        bound = "n/a (no dedup_rep)" if share is None or part is None else f"{share * part:.3f}"
-        part_text = "n/a" if part is None else f"{part:.3f}"
-        lines.append(
-            f"model {model_id}: forward {fwd:.1f} s ({part_text} of S2 wall), load {load:.1f} s, lazy bound {bound}"
-        )
+        if shard_rows:
+            wall = _sum([r["wall_s"] for r in shard_rows])
+            items = int(_sum([r["items"] for r in shard_rows]))
+            rate = f"{items / wall:.1f}" if wall > 0 else "n/a"
+            lines.append(
+                f"{stage}: {len(shard_rows)} shard(s), {items} item(s), {wall:.1f} s, {rate} items/s per worker"
+            )
+            if stage in walls:
+                walls[stage] = wall
+            if stage == PASS_STAGES[0]:
+                wait = _sum([r["decode_wait_s"] for r in shard_rows])
+                if wall > 0:
+                    lines.append(f"gpu_pass decode-bound share (decode_wait_s / wall_s): {wait / wall:.3f}")
+            if stage == LATE_STAGE:
+                models = [r for r in recorded if r["stage"] == stage and r["model_id"] is not None]
+                load = _sum([r["load_s"] for r in models])
+                read = _sum([r["read_s"] for r in shard_rows])
+                decode = _sum([r["decode_s"] for r in shard_rows])
+                lines.append(f"{stage} phases: load {load:.1f} s, read {read:.1f} s, decode {decode:.1f} s")
+        if lazy and stage in walls:
+            count = 0 if resumed is None else resumed.get(stage, 0)
+            lines.append(f"{stage}: resumed from an earlier run: {count}")
+    if lazy:
+        bound = LAZY_RUN if schedule.verified else NOT_VERIFIED
+        for stage in PASS_STAGES:
+            rows = [r for r in recorded if r["stage"] == stage and r["model_id"] is not None]
+            for model_id in sorted({r["model_id"] for r in rows}):
+                fwd = _sum([r["forward_s"] for r in rows if r["model_id"] == model_id])
+                load = _sum([r["load_s"] for r in rows if r["model_id"] == model_id])
+                part_text = f"{fwd / walls[stage]:.3f}" if walls[stage] > 0 else "n/a"
+                lines.append(
+                    f"model {model_id} ({stage}): forward {fwd:.1f} s ({part_text} of {stage} wall), "
+                    f"load {load:.1f} s, lazy bound {bound}"
+                )
+    else:
+        s2_wall = walls[PASS_STAGES[0]]
+        for model_id in sorted({r["model_id"] for r in recorded if r["model_id"] is not None}):
+            fwd = _sum([r["forward_s"] for r in recorded if r["model_id"] == model_id])
+            load = _sum([r["load_s"] for r in recorded if r["model_id"] == model_id])
+            part = fwd / s2_wall if s2_wall > 0 else None
+            bound = "n/a (no dedup_rep)" if share is None or part is None else f"{share * part:.3f}"
+            if not schedule.verified:
+                bound = NOT_VERIFIED
+            part_text = "n/a" if part is None else f"{part:.3f}"
+            lines.append(
+                f"model {model_id}: forward {fwd:.1f} s ({part_text} of S2 wall), load {load:.1f} s, lazy bound {bound}"
+            )
     if share is not None:
         lines.append(f"non-representative content share: {share:.3f}")
     return lines
 
 
-def summarize(store: Storage, run_id: str) -> tuple[str, list[str]]:
-    """Write `timings/<run_id>/timings.parquet` and return its key and the printed lines. An unreadable timing file
-    or `dedup_rep` table is a line, never the end of the summary (F3); the registry and the summary's own write are
-    not evidence: their failure fails the command."""
-    table, unreadable = read_evidence(store, run_id)
+def summarize(store: Storage, run_id: str, schedule: Schedule) -> tuple[str, list[str]]:
+    """Write `timings/<run_id>/timings.parquet` and return its key and the printed lines. `schedule` comes from the
+    validated profile of the command (the stage set and the lines follow it). An unreadable timing file or
+    `dedup_rep` table is a line, never the end of the summary (F3); the registry and the summary's own write are not
+    evidence: their failure fails the command."""
+    table, unreadable, resumed = _evidence(store, run_id, stages_of(schedule.mode))
     key = f"{TIMINGS_PREFIX}/{run_id}/{TIMINGS_FILE}"
     write_table(store, key, table)
     try:
         share = non_rep_share(store)
     except Exception as exc:  # noqa: BLE001 - evidence only: storage, Parquet or schema error, reported
         raise_hidden(exc)  # a terminal exception an ordinary error replaced is never a note
-        return key, [*report_lines(table, None, unreadable), f"non-representative share not read: {exc!r}"]
-    return key, report_lines(table, share, unreadable)
+        lines = report_lines(table, None, unreadable, schedule=schedule, resumed=resumed)
+        return key, [*lines, f"non-representative share not read: {exc!r}"]
+    return key, report_lines(table, share, unreadable, schedule=schedule, resumed=resumed)

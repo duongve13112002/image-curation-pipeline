@@ -30,6 +30,20 @@ class CapabilityError(StorageError):
         super().__init__(f"capability {capability!r} is {status} on backend {backend!r}{suffix}")
 
 
+class ReadOnlyError(StorageError):
+    """A write, delete or copy reached a backend opened read-only (`Storage.open_read_only`). It is refused before
+    the root is touched; no fallback exists."""
+
+    def __init__(self, operation: str, key: str, backend: str) -> None:
+        self.operation = operation
+        self.key = key
+        self.backend = backend
+        super().__init__(
+            f"cannot {operation} {key!r}: the {backend} backend of this layer is read-only (opened with "
+            "`Storage.open_read_only`); nothing was written"
+        )
+
+
 class QuotaError(StorageError):
     """The scratch limit cannot hold the files in use plus the new file."""
 
