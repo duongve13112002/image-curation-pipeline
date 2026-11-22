@@ -502,8 +502,9 @@ class DecodePool:
         exit code is read only inside a record's guarded attempt (review 1, R2): a read that raises is an error of
         that one record and never decides whether another worker is killed. The answer comes from the records, not
         from a second read: the PIDs whose record holds no exit code; why (the ordinary errors of such a worker)
-        is kept in `_reap_notes` for `close`. A worker whose record holds an exit code gets no further signal; one
-        that exited by itself gets one kill, a no-op on an exited process (CPython 3.12.10
+        is kept in `_reap_notes` for `close`. A worker whose record holds an exit code gets no further signal; every
+        other one gets exactly one kill per reap (the wait behind the kill pass is wait-only: re-review 1, RR3),
+        which on a worker that exited by itself is a no-op (CPython 3.12.10
         `multiprocessing/popen_spawn_win32.py:124-142`, `popen_fork.py:46-60`; docs/note/N208).
 
         Of a worker that did settle, the ordinary kill errors and the wait timeouts of this reap are no failure
@@ -525,7 +526,8 @@ class DecodePool:
             found.extend((end, exc, True) for exc in end.signal())
         deadline = time.monotonic() + KILL_GRACE_S
         for end in ends:
-            for exc in end.attempt(max(0.0, deadline - time.monotonic())):
+            # the wait alone: this reap's kill of the worker was sent by the pass above
+            for exc in end.attempt(max(0.0, deadline - time.monotonic()), kill=False):
                 found.append((end, exc, isinstance(exc, subprocess.TimeoutExpired)))
         errors: list[BaseException] = []
         for end, exc, passing in found:

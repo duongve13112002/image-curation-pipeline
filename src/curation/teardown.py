@@ -359,9 +359,12 @@ class ProcessEnd:
             self._claim.release()
         return errors
 
-    def attempt(self, reap_s: float, close_s: float | None = None) -> list[BaseException]:
+    def attempt(
+        self, reap_s: float, close_s: float | None = None, *, kill: bool = True
+    ) -> list[BaseException]:
         """One bounded attempt: `reap_s` for the exit code, then `close_s` (default: the same) for the reader of the
-        pipes to end, when the record has one, and `close_s` again for the pipe close.
+        pipes to end, when the record has one, and `close_s` again for the pipe close. `kill=False`: the wait
+        alone, for an owner that already sent this pass's kill through `signal` (one kill per child and pass).
         Returns every error raised inside it, in the order raised, for `rank`: the kill, the reap, the last read of
         the exit code, the start of the close, the wait for it, the close itself (R8-1: none of them leaves by
         another way, so the caller always ranks and still holds the record). A kill that raised an ordinary error is
@@ -371,19 +374,20 @@ class ProcessEnd:
         if not self._claim.acquire(blocking=False):
             return errors
         try:
-            self._attempt(errors, reap_s, reap_s if close_s is None else close_s)
+            self._attempt(errors, reap_s, reap_s if close_s is None else close_s, kill)
         except BaseException as exc:  # noqa: BLE001 - returned, like every error of the attempt
             errors.append(exc)
         finally:
             self._claim.release()
         return errors
 
-    def _attempt(self, errors: list[BaseException], reap_s: float, close_s: float) -> None:
+    def _attempt(self, errors: list[BaseException], reap_s: float, close_s: float, kill: bool) -> None:
         outer = sys.exception()  # the failure this cleanup runs after: its chain is not the kill's
         if self.code is None:
             kill_error: BaseException | None = None
             try:
-                self.proc.kill()  # a no-op on a child that has exited
+                if kill:
+                    self.proc.kill()  # a no-op on a child that has exited
             except BaseException as exc:  # noqa: BLE001 - returned
                 kill_error = exc
                 errors.append(exc)

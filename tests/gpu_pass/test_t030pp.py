@@ -5,15 +5,17 @@ labelled doubles, except the two real spawned processes of P-2."""
 
 from __future__ import annotations
 
+import errno
 import io
 import multiprocessing
 import os
+import pickle
 import struct
 import subprocess
 import sys
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from types import SimpleNamespace
 from typing import Any
 
@@ -24,7 +26,7 @@ from curation.gpu_pass import devices
 from curation.gpu_pass import run as run_mod
 from curation.gpu_pass.devices import VramReading
 from curation.gpu_pass.errors import DeviceBusy, DeviceUnavailable, GpuPassError, VramNotReturned
-from curation.gpu_pass.launch import ProcessLauncher
+from curation.gpu_pass.launch import ProcessLauncher, end_of_stream
 
 WAIT_S = 60.0  # test-only: the bound of every wait of a test
 
@@ -391,16 +393,35 @@ STOP_S = 0.05  # test-only: `worker_stop_s`
 class TornQueue:
     """TEST DOUBLE of the result queue holding a message cut short: `get_nowait` blocks like the frame read of a
     process queue until this process's write end (`_writer`) is closed, then meets the end of the stream.
-    `ends=False`: another holder keeps the pipe open (no end of stream until the test releases it)."""
+    `ends=False`: another holder keeps the pipe open (no end of stream until the test releases it).
+    `error`: what the read raises instead of the end of file inside a message; `blocks=False`: at once.
+    `close_error`: what the close of the write end raises, after its effect (the end of the stream, if `ends`)."""
 
-    def __init__(self, *, ends: bool = True) -> None:
+    def __init__(
+        self,
+        *,
+        ends: bool = True,
+        error: BaseException | None = None,
+        blocks: bool = True,
+        close_error: BaseException | None = None,
+    ) -> None:
         self.eof = threading.Event()
-        self.closed = 0
-        self._writer = SimpleNamespace(close=self.eof.set if ends else lambda: None)
+        self.closed = self.writer_closes = 0
+        self.ends, self.blocks, self.close_error = ends, blocks, close_error
+        self.error = OSError("got end of file during message") if error is None else error
+        self._writer = SimpleNamespace(close=self._close_writer)
+
+    def _close_writer(self) -> None:
+        self.writer_closes += 1
+        if self.ends:
+            self.eof.set()
+        if self.close_error is not None:
+            raise self.close_error
 
     def get_nowait(self) -> Any:
-        self.eof.wait(WAIT_S)
-        raise OSError("got end of file during message")
+        if self.blocks:
+            self.eof.wait(WAIT_S)
+        raise self.error
 
     def close(self) -> None:
         self.closed += 1
@@ -493,6 +514,201 @@ def test_r4_posix_a_frame_cut_short_in_a_real_process_queue_cannot_hold_the_tear
     assert body.error is None
     assert sum("cut short" in line for line in report.worker_close_errors) == 1
     assert run_mod.unsettled_reads() == []
+
+
+# ---- re-review 1: RR1 (the reader stays owned whatever the release raises), RR2 (an error of the read is an error) --
+def test_rr1_a_release_that_raises_leaves_the_live_reader_owned_named_and_waited_for() -> None:
+    """Re-review 1, RR1: before the fix the close error left `end_read` at once: no second wait, and the running
+    reader in no list (`owned=[]`)."""
+    refused = OSError("injected writer close error")
+    results = TornQueue(ends=False, close_error=refused)
+    body, _ = _teardown_on_a_thread(results, ProcessLauncher())
+    try:
+        assert body.ended.wait(R4_S), "the teardown is still inside the late-message read"
+        owned = run_mod.unsettled_reads()
+        assert [read.name for read in owned] == [run_mod.LATE_READER]
+        # the defect is raised and names the failed release; the close error is its evidence
+        assert isinstance(body.error, GpuPassError) and run_mod.LATE_READER in str(body.error)
+        assert "release of its write end failed" in str(body.error)
+        assert any("injected writer close error" in note for note in body.error.__notes__)
+        assert results.writer_closes == 1 and results.closed == 1
+    finally:
+        results.eof.set()
+    assert owned[0].ended.wait(WAIT_S) and run_mod.unsettled_reads() == []
+
+
+def test_rr1_the_read_is_waited_for_again_after_a_release_that_raised_and_its_outcome_is_kept() -> None:
+    """The native close can take effect and still raise (CPython clears the handle in a `finally`): the read
+    then ends inside the second wait. Before the fix that wait was skipped and the outcome of the read lost."""
+    refused = OSError("injected writer close error")
+    results = TornQueue(close_error=refused)
+    body, report = _teardown_on_a_thread(results, ProcessLauncher())
+    try:
+        assert body.ended.wait(R4_S), "the teardown is still inside the late-message read"
+    finally:
+        results.eof.set()
+    assert body.error is refused  # the close error is raised, never dropped
+    assert sum("cut short" in line for line in report.worker_close_errors) == 1
+    assert run_mod.unsettled_reads() == []
+
+
+def test_rr1_the_reader_is_listed_from_its_start_until_it_ended() -> None:
+    results = TornQueue()
+    body, _ = _teardown_on_a_thread(results, ProcessLauncher())
+    try:
+        seen: list[str] = []
+        deadline = time.monotonic() + R4_S
+        while not seen and not body.ended.is_set() and time.monotonic() < deadline:
+            seen = [read.name for read in run_mod.unsettled_reads()]
+            time.sleep(0.005)
+        assert seen == [run_mod.LATE_READER]  # owned inside the first wait, before any close
+        assert body.ended.wait(R4_S)
+    finally:
+        results.eof.set()
+    assert run_mod.unsettled_reads() == []
+
+
+# test-only: errors of a read that are no end of file, one factory each
+READ_ERRORS: dict[str, Callable[[], BaseException]] = {
+    "decode": lambda: pickle.UnpicklingError("invalid load key, '!'."),
+    "decode-value": lambda: ValueError("unsupported pickle protocol: 9"),
+    "os-error": lambda: OSError(errno.EIO, "injected input/output error"),
+    "closed-handle": lambda: OSError("handle is closed"),
+    "eof-subclass": lambda: BrokenPipeError("got end of file during message"),
+}
+
+
+@pytest.mark.parametrize("blocks", [False, True], ids=["inside-the-first-wait", "after-the-release"])
+@pytest.mark.parametrize("kind", sorted(READ_ERRORS))
+def test_rr2_an_error_of_the_late_read_is_raised_whenever_it_arrives(kind: str, blocks: bool) -> None:
+    """Re-review 1, RR2: before the fix an error that arrived after the first wait became the note "cut short",
+    and `ValueError` and every `OSError` ended the read like an empty queue."""
+    error = READ_ERRORS[kind]()
+    results = TornQueue(error=error, blocks=blocks)
+    body, report = _teardown_on_a_thread(results, ProcessLauncher())
+    try:
+        assert body.ended.wait(R4_S), "the teardown is still inside the late-message read"
+    finally:
+        results.eof.set()
+    assert body.error is error
+    assert report.worker_close_errors == [] and results.closed == 1
+    assert run_mod.unsettled_reads() == []
+
+
+def test_rr2_an_error_that_ends_the_read_between_the_two_waits_is_raised() -> None:
+    """The read ends with its error after the first wait and before `end_read` looks: before the fix a settled
+    record was left unread there."""
+    error = pickle.UnpicklingError("invalid load key, '!'.")
+    results = TornQueue(error=error)
+
+    class Releasing:  # TEST DOUBLE of the launcher: the read ends while the queue is being closed
+        def close_queue(self, q: Any) -> None:
+            q.eof.set()
+            deadline = time.monotonic() + WAIT_S
+            while any(t.name == run_mod.LATE_READER for t in threading.enumerate()):
+                assert time.monotonic() < deadline, "the late read did not end"
+                time.sleep(0.005)
+
+    body, report = _teardown_on_a_thread(results, Releasing())
+    assert body.ended.wait(R4_S) and body.error is error
+    assert report.worker_close_errors == [] and results.writer_closes == 0
+
+
+def test_rr2_an_end_of_file_at_a_frame_start_is_a_note_that_claims_no_cut_frame() -> None:
+    results = TornQueue(error=EOFError())
+    body, report = _teardown_on_a_thread(results, ProcessLauncher())
+    try:
+        assert body.ended.wait(R4_S)
+    finally:
+        results.eof.set()
+    assert body.error is None and len(report.worker_close_errors) == 1
+    assert "end of the result queue" in report.worker_close_errors[0]
+    assert "cut short" not in report.worker_close_errors[0]
+
+
+def test_rr2_native_a_whole_frame_that_does_not_decode_is_an_error_of_the_read() -> None:
+    """Re-review 1, RR2 on a real spawn-context queue (both platforms): one complete frame, the byte `!`, is no
+    pickle. The read is held after the frame was received until the write end is released, so its
+    `UnpicklingError` arrives after the first wait: before the fix nothing was raised and the note said "cut
+    short". The slot is the one a `put` takes and the `get` gives back (CPython 3.12.10 `queues.py:89,118`)."""
+    launcher = ProcessLauncher()
+    results = launcher.new_queue()
+    writer, receive, released = results._writer, results._recv_bytes, threading.Event()
+    results._sem.acquire()
+    writer.send_bytes(b"!")
+
+    def held() -> Any:
+        data = receive()
+        released.wait(WAIT_S)
+        return data
+
+    def release() -> None:
+        writer.close()
+        released.set()
+
+    results._recv_bytes = held
+    results._writer = SimpleNamespace(close=release)  # what `end_of_stream` closes
+    body, report = _teardown_on_a_thread(results, launcher)
+    try:
+        assert body.ended.wait(R4_S), "the teardown is still inside the late-message read"
+    finally:
+        released.set()
+        writer.close()
+        results._reader.close()
+    assert isinstance(body.error, pickle.UnpicklingError)
+    assert report.worker_close_errors == [] and run_mod.unsettled_reads() == []
+
+
+# ---- re-review 1: RR4 (a queue this process put on has a feeder that owns the write end) ----------------------------
+def test_rr4_the_write_end_of_a_queue_with_a_feeder_is_left_to_the_feeder() -> None:
+    """Re-review 1, RR4: the S3 parent posts wake-ups on the result queue, so a feeder thread exists; before the
+    fix `end_of_stream` closed the write end beside it (1 close)."""
+    closes: list[str] = []
+    writer = SimpleNamespace(close=lambda: closes.append("close"))
+    fed = SimpleNamespace(_writer=writer, _thread=threading.current_thread())  # TEST DOUBLE of a queue
+    end_of_stream(fed)
+    assert closes == []
+    end_of_stream(SimpleNamespace(_writer=writer, _thread=None))
+    assert closes == ["close"]
+    end_of_stream(SimpleNamespace())  # an in-process double: no pipe
+
+
+def test_rr4_native_the_feeder_of_a_closed_queue_closes_both_ends_itself() -> None:
+    """The measurement behind the rule above, on a real spawn-context queue (both platforms): after one `put` of
+    this process, `close_queue` makes the feeder thread close the read end and the write end and end."""
+    launcher = ProcessLauncher()
+    results = launcher.new_queue()
+    results.put(("parent", None))
+    assert results.get(timeout=WAIT_S) == ("parent", None)
+    feeder = results._thread
+    assert feeder is not None and feeder.is_alive()
+    launcher.close_queue(results)
+    feeder.join(WAIT_S)
+    assert not feeder.is_alive() and results._writer.closed and results._reader.closed
+    end_of_stream(results)  # nothing left to do, and no error
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="needs a byte-stream pipe: a win32 process queue is a message-mode named pipe (PipeConnection)",
+)
+def test_rr4_posix_a_frame_cut_short_behind_a_parent_feeder_cannot_hold_the_teardown() -> None:
+    """RR4 on POSIX (planned measurement, CI `ubuntu-latest`): the S3 shape, a frame cut short and a wake-up this
+    process put behind it. The read is inside the cut frame; the queue close makes the feeder close the write
+    end, which ends the read."""
+    launcher = ProcessLauncher()
+    results = launcher.new_queue()
+    os.write(results._writer.fileno(), struct.pack("!i", 16385) + b"x")
+    results.put(("parent", None))
+    feeder = results._thread
+    body, report = _teardown_on_a_thread(results, launcher)
+    try:
+        assert body.ended.wait(R4_S), "the teardown is still inside the late-message read"
+    finally:
+        feeder.join(WAIT_S)
+    assert body.error is None
+    assert sum("cut short" in line for line in report.worker_close_errors) == 1
+    assert run_mod.unsettled_reads() == [] and not feeder.is_alive()
 
 
 # ---- review 1: R5 (baseline outcomes name the probes still owned) ---------------------------------------------------

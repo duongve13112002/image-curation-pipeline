@@ -47,15 +47,23 @@ def shielded_entry(entry: Callable[[Any, Any, Any], None], args: Any, jobs: Any,
 
 
 def end_of_stream(queue: Any) -> None:
-    """Close this process's own write end of a process queue, so that a reader of this process blocked inside a
-    message cut short meets the end of the stream once every other writer is gone (the workers were stopped).
-    Only for a queue this process never puts on (the result queue): it has no feeder thread that still needs the
-    write end. `multiprocessing.Queue` keeps that end as `_writer` (CPython 3.12.10 `multiprocessing/queues.py:42`)
-    and `Queue.close` leaves it open (`queues.py:140-145`); `Connection.close` is idempotent
-    (`connection.py:174-180`; docs/note/N208). A queue without one (an in-process double) has no pipe to end."""
+    """Release this process's own write end of a process queue that was closed (`close_queue`), so that a reader
+    of this process blocked inside a message cut short meets the end of the stream once every other writer is gone
+    (the workers were stopped). `multiprocessing.Queue` keeps that end as `_writer` (CPython 3.12.10
+    `multiprocessing/queues.py:42`; docs/note/N208). Two cases, by whether this process ever put on the queue:
+
+    - never (the S2 result queue): no feeder thread exists (`_thread` is None, `queues.py:77`) and `Queue.close`
+      leaves both ends open (`queues.py:140-145`), so the write end is closed here.
+    - it did (the S3 result queue: the parent posts its wake-ups on it, `concepts/schedule.py` `_wake`): a feeder
+      thread owns the write end; `Queue.close` hands it a sentinel and it closes both ends itself
+      (`queues.py:207-212,225-229,257-260`). Nothing is closed here: `Connection.close` is not safe against a
+      second close running at the same time (`connection.py:174-180` reads the handle, closes, then clears it).
+
+    A queue without a `_writer` (an in-process double) has no pipe to end."""
     writer = getattr(queue, "_writer", None)
-    if writer is not None:
-        writer.close()
+    if writer is None or getattr(queue, "_thread", None) is not None:
+        return
+    writer.close()
 
 
 class ProcessLauncher:

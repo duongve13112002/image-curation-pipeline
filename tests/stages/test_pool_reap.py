@@ -198,8 +198,20 @@ def test_n1_a_worker_whose_exit_code_is_recorded_gets_no_further_signal_and_is_n
     gone.exitcode = 0
     pool = _pool([gone])
     assert pool._reap_started() == []
-    calls = list(gone.calls)
-    assert pool._reap_started() == [] and gone.calls == calls and "terminate" not in calls
+    assert gone.calls == ["kill"]  # re-review 1, RR3: exactly one in the first reap (before: two)
+    assert pool._reap_started() == [] and gone.calls == ["kill"]
+
+
+def test_rr3_every_worker_gets_exactly_one_kill_per_reap() -> None:
+    """Re-review 1, RR3: the wait behind the kill pass is wait-only, also for a worker that never exits and for
+    one whose kill raised; the next reap sends each of those one more."""
+    slow = Polled(54, [], slow=True)  # first: its exit code appears in a wait that still has time left
+    stuck, refused = Proc(52, dies=False), Proc(53, error=RuntimeError("signal refused"))
+    pool = _pool([slow, stuck, refused])
+    assert pool._reap_started() == [52, 53]
+    assert [p.calls for p in (slow, stuck, refused)] == [["kill"], ["kill"], ["kill"]]
+    assert pool._reap_started() == [52, 53]
+    assert [p.calls for p in (slow, stuck, refused)] == [["kill"], ["kill"] * 2, ["kill"] * 2]
 
 
 def test_n1_reap_closes_the_pipe_also_when_the_signal_raised() -> None:
