@@ -10,7 +10,7 @@
     "venv_dir": ".venv",
     "src_dir": "src",
     "package": "curation",
-    "runtime_config_module": null,
+    "runtime_config_module": "curation.profile.approval",
     "runtime_config_loader": "load_runtime_settings"
   },
   "git": {
