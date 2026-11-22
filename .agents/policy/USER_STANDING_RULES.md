@@ -40,3 +40,4 @@ S41 | Spare the SSD: data, models, worktrees read in place; scratch only changed
 S42 | Shared machine: at most 3 agents per PM (Claude, Codex, Gemini together), one pytest per project, full suite only after asking peer PMs, 8 GiB free RAM and commit before a start | decisions 297, 403 | `test_slot.py`
 S43 | Server used to capacity: no serial requests or stage barriers, decode once, back off only on overload, no accuracy loss; prove equal to the serial path | decision 296 | remembered only
 S44 | Models: never add, drop, switch or turn off a pipeline model, or pick its tier, without asking the user | decision 306 | remembered only
+S45 | Numbers or nothing: every claim, decision and report carries concrete measured numbers with their source (record path, command output); no assumption is presented as settled; an unmeasured value is labelled `unmeasured` with a planned measurement; every worker brief carries this rule | decision 424 | remembered only
