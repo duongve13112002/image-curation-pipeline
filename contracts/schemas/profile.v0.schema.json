@@ -243,6 +243,7 @@
       "type": "object",
       "additionalProperties": false,
       "required": [
+        "teardown_timeout_s",
         "gpus",
         "vram_budget_gb",
         "vram_check",
@@ -254,6 +255,7 @@
         "redo_undecided_shards"
       ],
       "properties": {
+        "teardown_timeout_s": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"enum": ["deploy_required"]}]},
         "gpus": {
           "anyOf": [
             {"enum": ["auto"]},
@@ -295,8 +297,9 @@
     "storage": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["data_root", "backend", "object", "scratch", "read", "write", "posix", "capabilities"],
+      "required": ["map_timeout_s", "data_root", "backend", "object", "scratch", "read", "write", "posix", "capabilities"],
       "properties": {
+        "map_timeout_s": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"enum": ["deploy_required"]}]},
         "data_root": {
           "anyOf": [
             {"type": "string", "minLength": 1, "x-curation-kind": "location_data"},
