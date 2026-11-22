@@ -343,6 +343,26 @@ _SIMPLE: dict[str, Callable[[FilterSettings, Inputs], list[FlagRow]]] = {
 }
 
 
+# protocol-bound (T-030 Part 3): the filters whose cut depends on the other images of the run (`lowest_fraction`), so
+# they must see every content; and, below, the S2 score signals each filter reads under a profile. `curation.schedule`
+# derives the lazy partition from these two declarations; a test runs every filter on a recording `scores` mapping and
+# fails when a filter reads a signal this table does not name.
+RUN_RELATIVE = frozenset({"blur", "compression"})
+
+
+def filter_signals(f: FilterSettings) -> tuple[str, ...]:
+    """The `scores.signal` values filter `f` reads; empty for a filter of decode-pass features or of no model."""
+    if f.name == "blur":
+        return tuple(s for s in f.signals if s == "iqa")
+    if f.name == "watermark":
+        return ("watermark_p",)
+    if f.name == "text_heavy":
+        return (f.signal,) if f.signal is not None else ()
+    if f.name == "nsfw":
+        return NSFW_SIGNALS
+    return ()
+
+
 def compute_flags(settings: FlagsSettings, x: Inputs) -> FlagsResult:
     rows: list[FlagRow] = []
     outcomes: list[FilterOutcome] = []

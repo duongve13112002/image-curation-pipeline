@@ -16,6 +16,7 @@ import pytest
 
 from curation.profile import FrozenDict, ProfileError, Sentinel, canonical_bytes, load_profile, thaw
 from curation.profile.__main__ import main
+from curation.profile.config import SCHEDULE_PATH, hashed_values
 from profile_helpers import DEV_EXAMPLE, EXAMPLE, REPO, load_data, make_root, set_path, write_profile
 
 SRC = REPO / "src"
@@ -77,7 +78,9 @@ def test_two_processes_with_different_hash_seeds_and_directories_print_the_same_
 def test_canonical_form_has_a_fixed_shape(root: Path, ready: dict[str, Any]) -> None:
     config = load_data(root, ready)
     raw = config.canonical_json()
-    assert raw == canonical_bytes(config.values)
+    # the hashed form omits `gpu_pass.schedule` in eager mode (T-030 Part 3 design D4: eager keeps its old hashes)
+    assert raw == canonical_bytes(hashed_values(config.values))
+    assert config.get(SCHEDULE_PATH) == "eager" and raw != canonical_bytes(config.values)
     parsed = json.loads(raw)
     assert list(parsed) == sorted(parsed)
     assert raw == json.dumps(parsed, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode(
@@ -131,7 +134,7 @@ def test_the_config_survives_copy_and_a_round_trip_through_plain_data(
 ) -> None:
     config = load_data(root, ready)
     assert copy.deepcopy(config).canonical_json() == config.canonical_json()
-    assert canonical_bytes(thaw(config.values)) == config.canonical_json()
+    assert canonical_bytes(hashed_values(thaw(config.values))) == config.canonical_json()
 
 
 def test_the_load_never_modifies_the_profile_files(root: Path) -> None:

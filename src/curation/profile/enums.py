@@ -173,7 +173,8 @@ ONNX_PROVIDERS: tuple[str, ...] = ("cpu", "cuda")
 # class of the artifact to one of them (`gpu_pass.heads.nudenet.class_levels`)
 DETECTOR_LEVELS: tuple[str, ...] = ("ignore", "suggestive", "explicit")
 # protocol-bound (T-008c): on which images the detector runs: every image, or those whose `nsfw_level` is high enough
-NUDENET_RUN_MODES: tuple[str, ...] = ("all", "nsfw_level_at_least")
+NUDENET_RUN_ALL = "all"  # the mode with no gate (read by `curation.schedule`, rule R4)
+NUDENET_RUN_MODES: tuple[str, ...] = (NUDENET_RUN_ALL, "nsfw_level_at_least")
 # protocol-bound: the query texts S3 can build for a concept (docs/stages/S3-concept-scores.md): its keywords joined, or
 # its keywords joined with its description.
 CONCEPT_QUERY_KINDS: tuple[str, ...] = ("name", "name_and_description")
@@ -184,6 +185,11 @@ GPU_PRECISIONS: tuple[str, ...] = ("fp16", "bf16", "fp32")
 # `multiple_of` (T-008b): no padding, each side rounded to a multiple of `input.multiple_of` (the DB detector's stride)
 GPU_RESIZES: tuple[str, ...] = ("squash", "short_side", "pad", "none", "multiple_of")
 GPU_COMPUTE: tuple[str, ...] = ("gpu", "cpu")
+# protocol-bound (T-030 Part 3, decision 425): when the S2 heads run (`gpu_pass.schedule.mode`). eager: every enabled
+# slot on every content, before S3. lazy: the slots nothing before the election reads run after it, on representatives
+SCHEDULE_EAGER = "eager"
+SCHEDULE_LAZY = "lazy"
+SCHEDULE_MODES: tuple[str, ...] = (SCHEDULE_EAGER, SCHEDULE_LAZY)
 # protocol-bound: the approximate nearest-neighbour engines S4 implements (src/curation/dedup/search.py); a new engine adds its name here
 DEDUP_INDEX_METHODS: tuple[str, ...] = ("faiss",)
 # protocol-bound: how faiss places one index on several GPUs (`GpuMultipleClonerOptions.shard` false/true, N156)

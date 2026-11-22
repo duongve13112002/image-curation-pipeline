@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from curation.profile.enums import SCHEDULE_LAZY
 from curation.storage.adopt import FORMAT_PREFIX, MODEL_PREFIX, StageAdoption, build_parts
 
 from . import stagehash
@@ -33,6 +34,10 @@ def hash_parts(settings: GpuPassSettings, versions: dict[str, str] | None = None
         if s.detector is not None:
             identity[f"{base}.class_levels"] = [list(pair) for pair in s.detector.class_levels]
             gate[s.slot] = {"run_mode": s.detector.run_mode, "min_nsfw_level": s.detector.min_nsfw_level}
+    if settings.schedule_mode == SCHEDULE_LAZY:
+        # T-030 Part 3: the mode is identity, present in lazy parts only (eager parts keep their bytes). A component on
+        # one side only counts as changed (`storage/adopt.py` `identity_changes`), so no shard is kept across a mode change
+        identity[f"{FORMAT_PREFIX}gpu_pass.schedule.mode"] = settings.schedule_mode
     return build_parts(
         config=gate,
         identity=identity,

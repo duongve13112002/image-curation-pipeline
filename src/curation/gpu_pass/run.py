@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
+from curation.profile.enums import SCHEDULE_LAZY
 from curation.storage import Storage, adopt_preflight
 from curation.teardown import Teardown, attach, describe, is_interrupt, raise_hidden, rank, safe_point
 from curation.timing import SAMPLER_STOP_TRIES, UtilizationSampler, record_pass, utilization_key, write_table
@@ -34,7 +35,7 @@ from .errors import GpuPassError
 from .launch import ProcessLauncher, WorkerHandle, WorkerLauncher
 from .modelstore import ensure_models
 from .plan import STAGE, ShardJob, plan_jobs, reference_jobs
-from .settings import GpuPassSettings
+from .settings import GpuPassConfigError, GpuPassSettings
 from .shard import ShardResult
 from .stagehash import stage_hash_of
 from .worker import WorkerArgs
@@ -115,6 +116,12 @@ def run_gpu_pass(
     workers are spawned processes and the GPUs are read with `nvidia-smi`. `reference_rules` (the profile's folder-mode
     rules, passed by the CLI) adds the reference shards' jobs (T-REFINFO B3); without it only image shards run and S3
     refuses a source whose references have no current S2 shard."""
+    if settings.schedule_mode == SCHEDULE_LAZY:
+        # UNFINISHED (T-030 Part 3, tasks/active/T-030.md): without the late pass a lazy run would never score the late
+        # heads; refused for every caller, the CLI and a library user alike, never run as eager
+        raise GpuPassConfigError(
+            "gpu_pass.schedule.mode: lazy cannot run in this version: the late pass is not built yet (T-030 Part 3)"
+        )
     stage_hash = stage_hash_of(settings)
     report = PassReport(stage_hash)
     jobs = plan_jobs(store, settings)

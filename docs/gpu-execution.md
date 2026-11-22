@@ -20,6 +20,13 @@ The executor is `src/curation/gpu_pass/run.py` ([S2](stages/S2-gpu-pass.md) for 
 - **Hung or dead worker.** A worker that holds a shard longer than `gpu_pass.shard_timeout_s` is killed; a dead worker counts as a failed attempt of its shard; a pass whose workers are all gone ends with `GpuPassError` naming the unfinished shards, and a rerun resumes.
 - **Tested** (`tests/gpu_pass`, labelled model doubles and a scripted `nvidia-smi` double, real spawned processes): normal end, crash and resume, kill after the timeout, a worker that ignores the stop message, a failed second start, two workers on one queue. **Not tested** (`not_run`, needs the install and the dev GPU): real CUDA contexts, the real `nvidia-smi`, the environment variables' effect on torch.
 
+## Head schedule (`gpu_pass.schedule.mode`, T-030 Part 3, decision 425)
+
+- Required key, `eager | lazy`; every shipped profile holds `eager`; a missing key is refused by name. `eager` is left out of every profile-derived hash input, so an eager profile keeps the `config_hash` and stage hashes it had before the key existed (`profile/config.py` `hashed_values`).
+- `lazy` defers a head slot to a pass after the representative election, on representative contents only, when no rule keeps it early (`src/curation/schedule.py`): R1 not a head; R2 its signal is an election criterion; R3 a filter reading it has a `reject` action or a run-relative cut; R4 it is either side of a `run_on` gate; R5 a filter reading it can write a flag of `export.remove.flags`; R6 a filter reading it shares a flag name with an early filter. The rules read the profile, never a list of slot names. With the shipped profiles the late slots are `watermark_p`, `text_area_ratio` and `nudenet`.
+- Under `lazy` the `gpu_pass` stage hash covers the early slots plus the mode, and the mode is an identity component of the hash parts, so no shard is read or adopted across a mode change.
+- **Status: `lazy` is accepted at the inspect level only.** `fit` refuses it for good (it reads every content's scores). Every other run mode refuses it until the late pass, the S5 split and the freshness chain of the design in `tasks/active/T-030.md` are built; nothing runs as eager in its place.
+
 ## VRAM discipline
 
 1. Before a GPU job: record per-device used VRAM and the processes holding it (`nvidia-smi --query-gpu=index,memory.used,memory.total --format=csv` and `--query-compute-apps`). Another session's process means wait and recheck (standing rule S07), never kill.

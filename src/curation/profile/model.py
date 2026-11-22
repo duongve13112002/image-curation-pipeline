@@ -40,6 +40,7 @@ from .enums import (
     REJECT_MIN_JUDGES_FLOOR,
     RELATIONS,
     SAMPLING_NAMES,
+    SCHEDULE_MODES,
     STORAGE_BACKENDS,
     TEACHER_NSFW_TARGETS,
     TEXT_AREA_MODES,
@@ -794,6 +795,8 @@ def build_profile_spec() -> Obj:
             prepared_buffer_mb=integer(min=1),  # per-worker MiB for the multi-group shared prepared shard
             # T-030: parent `nvidia-smi` utilization sampling interval; null = no sampler (timing evidence only)
             profiling=obj(sample_s=Num(min=0, min_open=True, max=SAMPLE_S_MAX, nullable=True)),
+            # T-030 Part 3 (decision 425): eager = every slot before S3; lazy = the late slots after the election
+            schedule=obj(mode=enum(*SCHEDULE_MODES)),
             shard_timeout_s=number(DES, min=0, min_open=True),  # one shard held longer kills its worker
             worker_stop_s=number(
                 DES, min=0, min_open=True
