@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import TypeVar
 
 from .base import AtomicWriter, ObjectInfo, Page
-from .errors import ObjectNotFound, StorageError
+from .errors import ObjectNotFound, ReadOnlyError, StorageError
 from .keys import local_path, validate_key
 from .pool import Counters, RetryPolicy, call_with_retries
 from .settings import PosixSettings
@@ -153,13 +153,18 @@ class PosixBackend:
         sleep: Callable[[float], None] = time.sleep,
         retry_permission: bool | None = None,
         key_check: Callable[[str], str] | None = None,
+        *,
+        read_only: bool = False,
     ) -> None:
         """`retry_permission`: None retries the replace and the reads on PermissionError on Windows only; True
         or False forces it (tests; an input root passes False because the layer never replaces its files).
         `key_check` is the key rule of a read-only input root (`validate_input_key_posix`); it applies to
         `read`, `read_range`, `stat` and the listing prefix only. Writes, deletes and copies always use the strict
-        `validate_key`."""
+        `validate_key`. `read_only` (`Storage.open_read_only`): every call that changes the root (`open_writer`,
+        `delete`, `copy`, `remove_empty_dir`) raises `ReadOnlyError` before it resolves a path; it is fixed for the
+        life of the backend, so no caller of the layer can reach a writable one."""
         self.root = root
+        self.read_only = read_only
         self.counters = counters
         self._retry_permission = retry_permission
         self._read_check: Callable[[str], str] = key_check or validate_key
@@ -304,7 +309,13 @@ class PosixBackend:
                 items, prefixes = [], []
         yield Page(tuple(items), None, tuple(prefixes))
 
+    def _writable(self, operation: str, key: str) -> None:
+        """The read-only boundary of this backend: the first statement of every call that changes the root."""
+        if self.read_only:
+            raise ReadOnlyError(operation, key, self.name)
+
     def delete(self, key: str) -> None:
+        self._writable("delete", key)
         path = self._path(key)
         try:
             st = os.lstat(path)
@@ -315,6 +326,7 @@ class PosixBackend:
         os.unlink(path)
 
     def open_writer(self, key: str, on_write: Callable[[int], None] | None = None) -> AtomicWriter:
+        self._writable("write", key)
         validate_key(key)
         return _PosixWriter(
             key,
@@ -327,6 +339,7 @@ class PosixBackend:
 
     def copy(self, src: str, dst: str) -> None:
         """A local copy through a temporary name (the posix counterpart of a server-side copy)."""
+        self._writable("copy to", dst)
         with open(self._path(src), "rb") as source, self.open_writer(dst) as writer:
             while chunk := source.read(COPY_CHUNK_BYTES):
                 writer.write(chunk)
@@ -334,6 +347,7 @@ class PosixBackend:
 
     def remove_empty_dir(self, key: str) -> None:
         """Remove a directory if it is empty (used by the orphan sweep); never a non-empty one, never a link."""
+        self._writable("remove", key)
         path = self._path(key)
         try:
             if not is_link(path):

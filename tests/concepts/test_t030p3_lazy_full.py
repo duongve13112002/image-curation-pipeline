@@ -269,6 +269,63 @@ def _harness() -> Any:
     return module
 
 
+def _decision_settings() -> Any:
+    dv = rc.values()
+    dv["input"]["sources"] = [{"id": rc.SRC, "mode": "folder"}]
+    return rc.settings(dv)
+
+
+def _arms(cr: Any, lazy: LazyRun, eager_project: Any, **kw: Any) -> tuple[Any, Any]:
+    """The (eager, lazy) arms of the harness over the two chains, each with the `route` and `decide` readers its
+    chain ran under (`cr.ArmB`; the harness composes the same ones from a profile, `compose_arm_b`). `concepts`: the
+    S3 settings of each project (the fixture's S5 values carry no `concepts` block)."""
+    e, lz = eager_project, lazy.p
+    eager_fs = rc._flags(e)  # `rc.s5_values` is the eager profile of the `both` fixture
+    eager_concepts = _eager_s3(e)
+    assert eager_fs.gpu_pass.schedule_mode == "eager"
+
+    def eager_s4() -> Any:  # LABELLED S4 CURRENCY DOUBLE, as `LazyRun.s4`
+        state = e.store.read_state(CLUSTERS_STAGE, rc.S4_SHARD)
+        assert state is not None
+        return state
+
+    eager_b = cr.ArmB(
+        # the harness binds the eager arm's routing too: an eager S6 plans the same shards, with no election hook
+        routing=CurrentRoutingReader(
+            RoutingReader(e.store, [rc.SRC]),
+            e.store,
+            lazy.rs,
+            StorageInputs(e.store, eager_concepts, rep_hash(eager_fs)),
+        ),
+        inputs=StorageDecisionInputs(
+            e.store, [rc.SRC], eager_concepts, chunk_set=None, rep_stage_hash=rep_hash(eager_fs)
+        ),
+        settings=_decision_settings(),
+        export=rc.export_settings(),
+    )
+    lazy_b = cr.ArmB(
+        routing=CurrentRoutingReader(
+            RoutingReader(lz.store, [rc.SRC]), lz.store, lazy.rs, lazy.router_inputs()
+        ),
+        inputs=lazy.decision_inputs(),
+        settings=_decision_settings(),
+        export=rc.export_settings(),
+    )
+    a = cr.Arm(
+        "eager",
+        e.store,
+        _profile("eager")(e.root),
+        s4=eager_s4,
+        concepts=eager_concepts,
+        decide=eager_b,
+        **kw,
+    )
+    b = cr.Arm(
+        "lazy", lz.store, _profile("lazy")(lz.root), s4=lazy.s4, concepts=lz.settings(), decide=lazy_b, **kw
+    )
+    return a, b
+
+
 def test_item6_arm_b_of_the_b2_harness_on_the_two_chains(both: tuple[LazyRun, Any, Any]) -> None:
     """The B2 harness (`tools/bench/compare_runs.py`) with `arm_b`: routing, decisions, the review queue and the
     manifests of the eager and the lazy chain are equal; unequal routing makes E4 inconclusive, never a pass."""
@@ -278,18 +335,8 @@ def test_item6_arm_b_of_the_b2_harness_on_the_two_chains(both: tuple[LazyRun, An
     lazy.decide()
     cr = _harness()
 
-    def eager_s4() -> Any:  # LABELLED S4 CURRENCY DOUBLE, as `LazyRun.s4`
-        state = eager_project.store.read_state(CLUSTERS_STAGE, rc.S4_SHARD)
-        assert state is not None
-        return state
-
     def arms(**kw: Any) -> tuple[Any, Any]:
-        # `concepts`: the S3 settings of each project (the fixture's S5 values carry no `concepts` block)
-        e, lz = eager_project, lazy.p
-        a = cr.Arm("eager", e.store, _profile("eager")(e.root), s4=eager_s4, concepts=_eager_s3(e), **kw)
-        return a, cr.Arm(
-            "lazy", lz.store, _profile("lazy")(lz.root), s4=lazy.s4, concepts=lz.settings(), **kw
-        )
+        return _arms(cr, lazy, eager_project, **kw)
 
     a, b = arms(run_id=rc.RUN)
     report = cr.compare(a, b, arm_b=True, examples=3)
@@ -304,14 +351,26 @@ def test_item6_arm_b_of_the_b2_harness_on_the_two_chains(both: tuple[LazyRun, An
     assert checks["E4_precondition"]["vlm_calls"]["a_keys"] == 0
     assert checks["E5b"]["a_decisions.parquet_run_id"] == 0 and checks["E5b"]["b_manifest_run_id"] == 0
     assert checks["E5b"]["a_decisions.parquet_config_hash"] == "not_run"
-    # another run id than the rows carry: E5b counts every decision row, and no manifest is found for E4c
+    # another run id than the rows carry: E5b counts every decision row, and the committed manifests are another run's
     a, b = arms(run_id="run-other")
     checks = cr.compare(a, b, arm_b=True, examples=3)["checks"]
     assert checks["E5b"]["result"] == "fail" and checks["E4c"]["result"] == "fail"
+    assert checks["E5b"]["a_decisions.parquet_run_id"] == checks["E4a"]["a_keys"] > 0
+    assert "built by run 'r1', not 'run-other'" in checks["E5b"]["b_manifest_error"]
+    # no `route` and `decide` readers: nothing is read from a listing instead, every arm B check fails
+    e, lz = eager_project, lazy.p
+    bare = [
+        cr.Arm("eager", e.store, _profile("eager")(e.root), s4=a.s4, concepts=_eager_s3(e), run_id=rc.RUN),
+        cr.Arm(
+            "lazy", lz.store, _profile("lazy")(lz.root), s4=lazy.s4, concepts=lz.settings(), run_id=rc.RUN
+        ),
+    ]
+    report = cr.compare(bare[0], bare[1], arm_b=True, examples=3)
+    assert report["verdict"] == {"score_tables": "pass", "decisions": "fail"}
+    assert all("no `route` and `decide` readers" in str(report["checks"][n]) for n in cr.ARM_B_CHECKS)
     # unequal routing (IN-MEMORY EDIT of the rows one arm read): the decision checks are inconclusive
     a, b = arms(run_id=rc.RUN)
-    real = b.stage_rows
-    b.stage_rows = lambda stage, name: real(stage, name)[1:] if name == cr.ROUTING_FILE else real(stage, name)
+    b.__dict__["routing_rows"] = b.routing_rows[1:]
     report = cr.compare(a, b, arm_b=True, examples=3)
     assert report["checks"]["E4_precondition"]["result"] == "fail"
     assert report["checks"]["E4_precondition"]["routing"]["only_a"] == 1
@@ -323,12 +382,6 @@ def test_item6_arm_b_of_the_b2_harness_on_the_two_chains(both: tuple[LazyRun, An
 
 # ---- fix round 1 after code review 1: P3C1, P3C2 (routing bound to the chain), P3C4 (harness provenance) ----------
 STALE_ROUTING = "is not committed for the current representatives"
-
-
-def _decision_settings() -> Any:
-    dv = rc.values()
-    dv["input"]["sources"] = [{"id": rc.SRC, "mode": "folder"}]
-    return rc.settings(dv)
 
 
 def _singletons(lazy: LazyRun) -> None:
@@ -350,8 +403,9 @@ def _recommit(
     with store.shard_writer(
         state.stage, state.shard, stage_hash or state.stage_hash, input_digest or state.input_digest
     ) as w:
+        # each file under its name below the attempt folder: an S9 shard holds `<source>/manifest.parquet`
         for f in state.files:
-            w.write_bytes(f.key.rpartition("/")[2], store.read_listed(state, f.key))
+            w.write_bytes(f.key.split(f"/{state.attempt_id}/", 1)[1], store.read_listed(state, f.key))
 
 
 def test_p3c1_s8_s9_and_the_s8_digest_refuse_a_routing_made_from_an_older_election(
@@ -469,6 +523,10 @@ def test_p3c4_the_harness_fails_a_stale_s3_shard_and_an_eager_s5_made_from_other
     )
     assert found["E5a"]["a"]["s3_score_shards"] == found["E5a"]["b"]["s3_score_shards"] == 2
     assert found["E0"]["tables"][cr.CONCEPT_FILE]["a_keys"] > 0
+    # S4: the rows E0 compares are those of the state the S4 currency check returns, never an empty table
+    s4_rows = len(_rows(lazy.p.store, CLUSTERS_STAGE, lazy.s4().shard, CLUSTERS_FILE))
+    s4_table = found["E0"]["tables"][CLUSTERS_FILE]
+    assert s4_table["a_keys"] == s4_table["b_keys"] == s4_rows > 0
     assert found["E5a"]["a"]["rows_with_another_stage_hash"][cr.CONCEPT_FILE] == 0
     # lazy S3: one score shard committed again under a foreign stage hash, table bytes unchanged
     old = open_chain(lazy.p.store, lazy.p.settings(), rc.SRC).scores[0]
@@ -488,3 +546,143 @@ def test_p3c4_the_harness_fails_a_stale_s3_shard_and_an_eager_s5_made_from_other
         problems = checks()[0]["E5a"]["a"]["problems"]
         assert len(problems) == 1 and "other inputs" in problems[0], problems
         _recommit(eager.store, state)  # the stored digest again, so the next stage is the only stale one
+
+
+# ---- fix round 2 after re-review 1: P3R1-1 (arm B of the harness reads through the production readers) ----------
+def _default_of(field: pa.Field) -> Any:
+    """A non-null value of the field's type (the synthetic row below needs no meaning, only the schema)."""
+    kind = field.type
+    if pa.types.is_string(kind) or pa.types.is_large_string(kind):
+        return "synthetic"
+    if pa.types.is_boolean(kind):
+        return False
+    if pa.types.is_integer(kind):
+        return 0
+    if pa.types.is_floating(kind):
+        return 0.5
+    if pa.types.is_list(kind) or pa.types.is_large_list(kind):
+        return []
+    return None
+
+
+def test_p3r1_1_arm_b_refuses_stale_s6_s8_and_s9_states_and_reads_only_the_configured_chunk_set(
+    both: tuple[LazyRun, Any, Any],
+) -> None:
+    """Re-review 1, finding P3R1-1: the three shapes the harness certified on `8d21440` (a stale S6 shard, a stale S8
+    shard, a `vlm_calls` chunk of another set), a stale S9 shard, an altered published manifest and the binding of
+    the eager arm's routing."""
+    from curation.decision.run import committed_shards
+    from curation.export.run import SHARD as EXPORT_SHARD
+    from curation.export.run import STAGE as EXPORT_STAGE
+    from curation.router.run import routing_current
+    from curation.router.tables import STAGE as ROUTER_STAGE
+    from curation.vlm.chunk_sets import chunk_shard_id
+    from curation.vlm.stage_tables import CALLS_FILE, CALLS_SCHEMA
+    from curation.vlm.stage_tables import STAGE as VLM_STAGE
+
+    lazy, eager_project, _ = both
+    p = lazy.p
+    lazy.score()
+    lazy.route()
+    lazy.decide()
+    cr = _harness()
+    ds = _decision_settings()
+
+    def report() -> tuple[dict[str, Any], dict[str, str]]:
+        a, b = _arms(cr, lazy, eager_project, run_id=rc.RUN, config_hash=ds.config_hash)
+        out = cr.compare(a, b, arm_b=True, examples=2)
+        return out["checks"], out["verdict"]
+
+    def results(checks: dict[str, Any]) -> dict[str, str]:
+        return {name: checks[name]["result"] for name in cr.ARM_B_CHECKS}
+
+    passing = dict.fromkeys(cr.ARM_B_CHECKS, "pass")
+    failing = dict.fromkeys(cr.ARM_B_CHECKS, "fail")
+    checks, verdict = report()
+    text = json.dumps({k: v for k, v in checks.items() if v["result"] != "pass"}, default=str)
+    assert verdict == {"score_tables": "pass", "decisions": "pass"}, text
+    routing = checks["E4_precondition"]["routing"]
+    assert routing["a_keys"] == routing["b_keys"] == 4
+    assert checks["E4a"]["a_keys"] == checks["E4a"]["b_keys"] == 5 and checks["E4c"]["a_keys"] == 5
+
+    # shape 1: the first validated lazy S6 shard committed again, same bytes, for other inputs
+    current = routing_current(p.store, lazy.rs, lazy.router_inputs())
+    _recommit(
+        p.store, p.store.read_state(ROUTER_STAGE, current.shards[0][1]), input_digest="sha256:stale-inputs"
+    )
+    with pytest.raises(RouterInputError, match=STALE_ROUTING):
+        CurrentRoutingReader(RoutingReader(p.store, [rc.SRC]), p.store, lazy.rs, lazy.router_inputs())()
+    checks, verdict = report()
+    # a refusal fails: it is never inconclusive
+    assert verdict == {"score_tables": "pass", "decisions": "fail"}
+    error = checks["E4_precondition"]["error"]
+    assert "RouterInputError" in error and STALE_ROUTING in error
+    assert results(checks) == failing  # S8 reads through the same routing, so E4a to E5b refuse too
+    lazy.route()
+    lazy.decide()
+    checks, verdict = report()
+    assert verdict["decisions"] == "pass" and results(checks) == passing
+
+    # shape 2: the first lazy `decisions` shard committed again, same bytes, for other inputs
+    shards = committed_shards(p.store, ds, lazy.decision_inputs())
+    assert len(shards) == 2
+    _recommit(p.store, shards[0][1], input_digest="sha256:stale-inputs")
+    with pytest.raises(DecisionNotRun, match="has no current `decisions` shard"):
+        committed_shards(p.store, ds, lazy.decision_inputs())
+    checks, verdict = report()
+    assert verdict == {"score_tables": "pass", "decisions": "fail"}
+    assert results(checks) == {**failing, "E4_precondition": "pass"}
+    assert "DecisionNotRun" in checks["E4a"]["error"] and "DecisionNotRun" in checks["E4b"]["error"]
+    assert "DecisionNotRun" in checks["E5b"]["b_decisions.parquet_error"]
+    assert "DecisionNotRun" in checks["E5b"]["b_manifest_error"]
+    assert checks["E5b"]["a_decisions.parquet_run_id"] == 0  # the other arm is still counted
+    lazy.decide()
+    checks, verdict = report()
+    assert verdict["decisions"] == "pass" and results(checks) == passing
+
+    # shape 3: one LABELLED SYNTHETIC `vlm_calls` row in chunk 0 of ANOTHER chunk set (no VLM request ran)
+    row = {field.name: _default_of(field) for field in CALLS_SCHEMA}
+    with p.store.shard_writer(VLM_STAGE, chunk_shard_id("other-set", 0), "sha256:other", "sha256:other") as w:
+        w.write_parquet(CALLS_FILE, pa.Table.from_pylist([row], schema=CALLS_SCHEMA))
+    assert lazy.decision_inputs().vlm_rows() == []  # S8 reads the unnamed set
+    checks, verdict = report()
+    assert verdict["decisions"] == "pass" and results(checks) == passing
+    calls = checks["E4_precondition"]["vlm_calls"]
+    assert calls["a_keys"] == calls["b_keys"] == 0
+
+    # S9: the committed export shard made again for other inputs, then an altered published manifest
+    export = p.store.read_state(EXPORT_STAGE, EXPORT_SHARD)
+    _recommit(p.store, export, input_digest="sha256:stale-inputs")
+    checks, verdict = report()
+    assert results(checks) == {**passing, "E4c": "fail", "E5b": "fail"} and verdict["decisions"] == "fail"
+    assert "no S9 shard is committed for the current decisions" in checks["E4c"]["error"]
+    assert checks["E5b"]["b_decisions.parquet_run_id"] == 0
+    lazy.decide()
+    checks, verdict = report()
+    assert verdict["decisions"] == "pass" and results(checks) == passing
+    manifest = p.root / "data" / "exports" / rc.RUN / rc.SRC / "manifest.parquet"
+    data = manifest.read_bytes()
+    manifest.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))  # same size, one bit changed in place
+    checks, verdict = report()
+    assert results(checks) == {**passing, "E4c": "fail", "E5b": "fail"}
+    assert "is not the manifest the committed S9 shard lists" in checks["E4c"]["error"]
+    manifest.write_bytes(data)
+    assert report()[1]["decisions"] == "pass"
+    # the S9 shard committed again for the SAME inputs (another attempt): `latest.json` still publishes the older one
+    _recommit(p.store, p.store.read_state(EXPORT_STAGE, EXPORT_SHARD))
+    checks, verdict = report()
+    assert results(checks) == {**passing, "E4c": "fail", "E5b": "fail"}
+    assert "does not publish the committed S9 shard" in checks["E4c"]["error"]
+    lazy.decide()  # S9 resumes on the new attempt and publishes it again
+    assert report()[1]["decisions"] == "pass"
+
+    # the eager arm's routing is bound too: its first routing shard committed again for other inputs is refused by
+    # the currency check (an unbound eager reader would name the index entry instead)
+    a, _ = _arms(cr, lazy, eager_project, run_id=rc.RUN)
+    e = eager_project
+    first = routing_current(e.store, lazy.rs, a.decide.routing._inputs).shards[0][1]
+    _recommit(e.store, e.store.read_state(ROUTER_STAGE, first), input_digest="sha256:stale-inputs")
+    with pytest.raises(RouterInputError, match=STALE_ROUTING):
+        _ = a.routing_rows
+    checks, verdict = report()
+    assert verdict["decisions"] == "fail" and STALE_ROUTING in checks["E4_precondition"]["error"]

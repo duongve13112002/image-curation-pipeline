@@ -155,7 +155,7 @@ class Storage:
             Path(project_root)
         )  # once: a relative root never meets a later cwd change
         counters = Counters()
-        scratch, backend = cls._backend(settings, project_root, counters, sleep, create=True)
+        scratch, backend = cls._backend(settings, project_root, counters, sleep, read_only=False)
         process_id = uuid.uuid4().hex  # processes of one run never share a probe prefix or a record
         try:
             record = probe_mod.run_probes(backend, settings.object, run_id, process_id)
@@ -193,16 +193,20 @@ class Storage:
     ) -> Storage:
         """The layer over an EXISTING data root for a reader that must leave it untouched (the B2 comparison of two
         finished runs): no probe object and no run record are written under the root, and a missing posix root is
-        refused, never created. No commit capability is recorded, so every commit is refused (`CapabilityError`).
-        Close it with `close()` (no run id: nothing is stored). The scratch directory, which is never inside the data
-        root, is still used by cached reads."""
+        refused, never created. The layer holds a read-only backend and no other (`read_only=True`, fixed at
+        construction), so every call that would change the root is refused with `ReadOnlyError` before it resolves a
+        path or sends a request: `open_writer`, `delete`, `remove_empty_dir`, the files and the state of a
+        `shard_writer`, `sweep_orphans`, `store_time` (it writes a marker) and the run record of `close(run_id)`.
+        No commit capability is recorded either (`CapabilityError` on `require`). Close it with `close()`. The
+        scratch directory, which is never inside the data root, is still used by cached reads."""
         project_root = fspath.resolve(Path(project_root))
         counters = Counters()
-        scratch, backend = cls._backend(settings, project_root, counters, sleep, create=False)
+        scratch, backend = cls._backend(settings, project_root, counters, sleep, read_only=True)
         capabilities: dict[str, probe_mod.Capability] = {}
         if settings.backend == "object":
-            # A probe needs a written object. Ranged reads are what `open_listed` gates on; an endpoint without
-            # them fails the first such read with its own error instead of this record.
+            # A probe needs a written object. Ranged reads are what `open_listed` gates on; an endpoint that
+            # ignores the Range header fails the first such read with `StorageError` (`ObjectBackend.read_range`)
+            # instead of this record, and nothing is written on that path either.
             capabilities["range_get"] = probe_mod.Capability(
                 probe_mod.SUPPORTED, "not probed: a read-only layer writes no probe object"
             )
@@ -216,10 +220,11 @@ class Storage:
         counters: Counters,
         sleep: Callable[[float], None],
         *,
-        create: bool,
+        read_only: bool,
     ) -> tuple[ScratchCache, StorageBackend]:
-        """The scratch cache and the backend the profile selects. `create` makes a missing posix data root (a run);
-        without it a missing root is a configuration error (a read-only layer creates nothing under the root)."""
+        """The scratch cache and the backend the profile selects. A run (`read_only` False) makes a missing posix
+        data root. A read-only layer gets a backend that refuses every mutation itself and creates nothing: a missing
+        root is a configuration error."""
         scratch_root = _resolve_dir(project_root, settings.scratch.path, "storage.scratch.path")
         scratch = ScratchCache(scratch_root, settings.scratch, counters, sleep=sleep)
         try:
@@ -236,13 +241,13 @@ class Storage:
                 raise StorageConfigError(
                     "storage.scratch.path and storage.data_root must not contain one another"
                 )
-            if create:
+            if not read_only:
                 root.mkdir(parents=True, exist_ok=True)
             elif not root.is_dir():
                 raise StorageConfigError(
                     f"storage.data_root {settings.data_root!r} is not an existing directory"
                 )
-            return scratch, PosixBackend(root, settings.posix, counters, sleep)
+            return scratch, PosixBackend(root, settings.posix, counters, sleep, read_only=read_only)
         if loc.kind != "uri" or settings.object is None:
             raise StorageConfigError(
                 f"storage.backend 'object' needs s3://bucket/prefix, not {settings.data_root!r}"
@@ -250,11 +255,18 @@ class Storage:
         width = max(settings.read.parallel_reads, settings.write.parallel_writes)
         client = build_client(settings.object, project_root, pool_connections=width)
         return scratch, ObjectBackend(
-            client, loc.bucket, loc.prefix, settings.object, counters, scratch, sleep
+            client, loc.bucket, loc.prefix, settings.object, counters, scratch, sleep, read_only=read_only
         )
 
+    @property
+    def read_only(self) -> bool:
+        """True for a layer of `open_read_only`: its backend refuses every call that changes the data root."""
+        return bool(getattr(self.backend, "read_only", False))
+
     def close(self, run_id: str | None = None) -> None:
-        """Store the final run record (capabilities and counters), then stop the pools and the client."""
+        """Store the final run record (capabilities and counters), then stop the pools and the client. A read-only
+        layer stores none: a run id given to it is refused by its backend (`ReadOnlyError`) after the pools and
+        the client are stopped, and nothing is written."""
         try:
             if run_id is not None:
                 write_bytes(

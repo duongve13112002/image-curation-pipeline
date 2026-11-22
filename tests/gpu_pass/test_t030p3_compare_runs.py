@@ -215,8 +215,13 @@ def test_main_writes_the_report_and_its_exit_code_follows_the_verdict(
         def close(self, run_id: str | None = None) -> None:
             closed.append(str(run_id))
 
-    def open_arm(name: str, profile: Path, root: str, run_id: str, project_root: Path) -> Any:
+    opened: list[bool] = []
+
+    def open_arm(
+        name: str, profile: Path, root: str, run_id: str, project_root: Path, *, arm_b: bool = False
+    ) -> Any:
         store, vals = roots[profile.name]  # the "profile" argument names the fixture arm
+        opened.append(arm_b)
         return cr.Arm(name, Open(store), vals, run_id=run_id, concepts=NO_S3)
 
     monkeypatch.setattr(cr, "open_arm", open_arm)
@@ -234,11 +239,16 @@ def test_main_writes_the_report_and_its_exit_code_follows_the_verdict(
     assert cr.main(argv("lazy", out)) == 2 and "never overwritten" in capsys.readouterr().err
     assert cr.main(argv("lazy", tmp_path / "n.json", "--examples", "-1")) == 2
     assert not (tmp_path / "n.json").exists()
-    # arm B without a decision table: the checks fail (nothing is reported as equal), exit 1
+    assert opened == [False, False]  # without `--arm-b` no `route` or `decide` reader is composed
+    # arm B without its readers (fix round 2, P3R1-1): no table is taken from a listing of the registry instead, so
+    # every arm B check fails (nothing is reported as equal), exit 1
     bad = tmp_path / "bad.json"
     assert cr.main(argv("lazy", bad, "--arm-b")) == 1
-    verdict = json.loads(bad.read_text(encoding="utf-8"))["verdict"]
-    assert verdict == {"score_tables": "pass", "decisions": "fail"}
+    report = json.loads(bad.read_text(encoding="utf-8"))
+    assert report["verdict"] == {"score_tables": "pass", "decisions": "fail"}
+    assert opened[2:] == [True, True]  # `--arm-b` asks `open_arm` for the readers of both arms
+    assert [report["checks"][name]["result"] for name in cr.ARM_B_CHECKS] == ["fail"] * 5
+    assert not hasattr(cr.Arm, "stage_rows") and not hasattr(cr, "_shards")
 
 
 def test_the_given_root_must_be_the_data_root_of_the_profile(
@@ -273,7 +283,7 @@ def test_p3c5_an_arm_is_opened_read_only_and_nothing_is_written_under_its_root(
     import dataclasses
 
     import curation.profile as profile_mod
-    from curation.storage import CapabilityError, Storage, StorageConfigError, StorageSettings
+    from curation.storage import CapabilityError, ReadOnlyError, Storage, StorageConfigError, StorageSettings
 
     store, vals = roots["lazy"]
     data_root = Path(store.backend.root)
@@ -294,6 +304,13 @@ def test_p3c5_an_arm_is_opened_read_only_and_nothing_is_written_under_its_root(
         assert arm.store.run_id is None and arm.store.process_id == ""
         with pytest.raises(CapabilityError):
             arm.store.require(arm.store.commit_capability)
+        # fix round 2 (P3R1-2): the arm's layer holds a read-only backend; a write is refused before the root
+        assert arm.store.read_only is True
+        with pytest.raises(ReadOnlyError):
+            arm.store.open_writer("review-probe/report.bin")
+        writer = arm.store.shard_writer("probe_stage", "shard-0", "sha256:s", "sha256:i")
+        with pytest.raises(ReadOnlyError):
+            writer.write_bytes("f.bin", b"x")
     finally:
         arm.store.close()
     assert _files(data_root) == before  # no `registry/storage` record, no `registry/probes` object

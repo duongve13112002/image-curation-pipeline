@@ -170,3 +170,40 @@ def test_r17_the_e2elarge_score_export_refuses_a_lazy_profile_and_names_the_key(
     with pytest.raises(spec_error, match="gpu_pass.schedule.mode"):
         run_score.export_run(lazy, root, None, root / "out.json", "run-1")
     assert not (root / "out.json").exists()
+
+
+def test_p3r1_1_the_b2_harness_composes_the_readers_of_route_and_decide_with_a_bound_routing_in_both_modes(
+    root: Path, ready: Path, lazy: Path
+) -> None:
+    """Fix round 2 (re-review 1, P3R1-1): `tools/bench/compare_runs.py` reads S6 to S9 through the readers the
+    commands compose; the routing reader is bound to the current S6 plan under eager too (harness evidence only:
+    the eager S8 reader stays the plain one)."""
+    import importlib.util
+    import os
+    import sys
+
+    from curation.export import ExportSettings
+
+    default = Path(__file__).resolve().parents[2] / "tools" / "bench" / "compare_runs.py"
+    spec = importlib.util.spec_from_file_location(
+        "t030_compare_runs_compose", Path(os.environ.get("T030_COMPARE_TOOL") or default)
+    )
+    assert spec is not None and spec.loader is not None
+    cr = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = cr
+    spec.loader.exec_module(cr)
+    store = object()
+    for profile, lazy_mode in ((ready, False), (lazy, True)):
+        config = load_profile(profile, project_root=root)
+        ds, concepts = compose.decision_parts(config)
+        arm_b = cr.compose_arm_b(store, config, root)
+        routing = arm_b.routing
+        assert isinstance(routing, CurrentRoutingReader) and routing._store is store
+        assert routing._reader.source_ids == tuple(concepts.gpu.source_ids)
+        s6_inputs: Any = routing._inputs
+        assert (s6_inputs._election is not None) is lazy_mode
+        assert arm_b.inputs.chunk_set == ds.chunk_set and arm_b.inputs.store is store
+        assert isinstance(arm_b.inputs._routing, CurrentRoutingReader if lazy_mode else RoutingReader)
+        assert arm_b.settings.stage_hash == ds.stage_hash
+        assert arm_b.export.stage_hash == ExportSettings.from_config(config, root).stage_hash
+        assert callable(arm_b.adopted)

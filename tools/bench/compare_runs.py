@@ -10,6 +10,12 @@ Rules (tasks/active/T-030.md, D5 of design reviews 1 to 3):
 - The deferred signals and their models come from the partition of the arm's CONFIGURED profile
   (`curation.schedule.partition_of`), never from the rows found; the rows are checked against it.
 - The image shards come from the decode index (`gpu_pass.plan.plan_jobs`), never from a listing of states.
+- No table is taken from a listing of the state registry. Every stage is read through the reader its consumer uses
+  in production, bound to the arm's profile: S4 from the state its currency check returns; S6 through
+  `router.run.CurrentRoutingReader` (both modes: the index must list the shards S6 would write now); S7 through the
+  chunk reader of the S8 inputs (the configured chunk set only); S8 decisions and review queues from
+  `decision.run.committed_shards`; the manifests from the S9 shard committed for those decisions, which the
+  published `exports/latest.json` and files must match byte for byte. A reader's refusal fails the check.
 - No tolerance exists (R-004): values are compared bit for bit, and any difference fails its check.
 
 Checks: P0 decode tables; E0 S2 vectors, S3 `concept_scores`, S4 clusters; E1 the election; E2 flags; E3a the logical
@@ -24,22 +30,27 @@ manifests, E5b run identity. A check that could not read its tables is `fail`, n
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import numbers
 import struct
 import sys
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
 from typing import Any
 
-import pyarrow as pa
-import pyarrow.parquet as pq
-
 from curation.concepts import ConceptsSettings, open_chain
+from curation.decision.run import committed_shards
+from curation.decision.tables import DECISIONS_FILE, QUEUE_FILE
 from curation.dedup import DedupSettings, current_clusters
 from curation.dedup.tables import CLUSTERS_FILE, CLUSTERS_STAGE
+from curation.export import LATEST_KEY, read_manifest
+from curation.export.run import SHARD as EXPORT_SHARD
+from curation.export.run import STAGE as EXPORT_STAGE
+from curation.export.run import aesthetic_parts, expected_latest, input_digest
 from curation.flags import FlagsSettings, chain
 from curation.flags.filters import filter_signals
 from curation.flags.run import eager_s5_current
@@ -56,13 +67,10 @@ from curation.storage import shard_id_for
 
 LAYOUT = "b2_compare.v1"  # protocol-bound: the layout name of the report
 # protocol-bound: stage and file names of the state registry (contracts/README.md), as their writers name them
-STATE_PREFIX = "registry/state"
 DECODE_STAGE = "decode"
 CONCEPT_STAGE, CONCEPT_FILE = "concept_scores", "concept_scores.parquet"
-ROUTER_STAGE, ROUTING_FILE = "router", "routing.parquet"
-VLM_STAGE, VLM_FILE = "vlm_calls", "vlm_calls.parquet"
-DECISION_STAGE, DECISIONS_FILE, QUEUE_FILE = "decisions", "decisions.parquet", "review_queue.parquet"
-EXPORTS_PREFIX, MANIFEST_STEM = "exports", "manifest."
+# protocol-bound: table names in the report and in messages (the S6 and S7 rows come from their readers)
+ROUTING_FILE, VLM_FILE = "routing.parquet", "vlm_calls.parquet"
 # protocol-bound: the columns that name a run, a profile or a stage hash (provenance; design D5, identity rule 2)
 PROVENANCE = ("stage_hash", "run_id", "config_hash")
 SHARD = "_shard"  # added to a row read from a per-shard table: the decode shard id
@@ -198,20 +206,29 @@ def _file_rows(store: Any, state: Any, name: str) -> list[Row] | None:
     return None if key is None else list(store.read_table(state, key).to_pylist())
 
 
-def _shards(store: Any, stage: str) -> list[str]:
-    found: list[str] = []
-    for page in store.list_pages(f"{STATE_PREFIX}/{stage}", shallow=True):
-        for entry in page.items:
-            name = entry.key.rpartition("/")[2]
-            if name.endswith(".json"):
-                found.append(name[: -len(".json")])
-    return sorted(found)
+@dataclass(frozen=True)
+class ArmB:
+    """The production readers of `route` and `decide` of one arm, as its profile composes them (`open_arm`).
+
+    `routing`: `router.run.CurrentRoutingReader` over the S6 inputs of the profile, in both modes: the harness reads
+    only the index that lists the routing shards S6 would write for the current election, S3 scores and profile (an
+    eager run reads its index unbound; binding it here is evidence, not a change of that run). `inputs`: the S8
+    reader (`cli.compose.decision_inputs`), whose `vlm_rows` reads the configured chunk set and whose digest decides
+    which `decisions` shards are current. `settings`, `export`: the S8 and S9 settings. `adopted`: the states S9
+    binds for `runtime.adopt_stale_config` (None when the profile lists no stage), read when the export is checked."""
+
+    routing: Callable[[], tuple[list[Any], str]]
+    inputs: Any
+    settings: Any
+    export: Any
+    adopted: Callable[[], Any] = lambda: None
 
 
 class Arm:
     """One data root and the profile mapping it was scored under. `s4` is the S4 currency check of the arm (default:
     `dedup.current_clusters`); `concepts` the S3 settings its S3 reader runs under (default: those of `values`);
-    `run_id` and `config_hash` are what E5b expects in the rows of `decide`."""
+    `run_id` and `config_hash` are what E5b expects in the rows of `decide`; `decide` holds the readers of the
+    `--arm-b` checks (without it those checks fail: nothing is read from a listing instead)."""
 
     def __init__(
         self,
@@ -223,10 +240,12 @@ class Arm:
         config_hash: str | None = None,
         s4: Callable[[], Any] | None = None,
         concepts: Any = None,
+        decide: ArmB | None = None,
     ) -> None:
         self.name, self.store, self.values = name, store, values
         self.run_id, self.config_hash = run_id, config_hash
         self._concepts = concepts
+        self._decide = decide
         self.mode = schedule_mode(values)
         if self.mode not in (SCHEDULE_EAGER, SCHEDULE_LAZY):
             raise CompareError(f"arm {name}: gpu_pass.schedule.mode is {self.mode!r}")
@@ -351,30 +370,89 @@ class Arm:
     def concept_rows(self) -> list[Row]:
         return [row for _, _, rows in self.s3 for row in rows]
 
-    def stage_rows(self, stage: str, name: str) -> list[Row]:
-        """The rows of file `name` over every committed state of `stage` (a stage whose shard ids the harness cannot
-        plan: S4, S6, S7, S8; a B2 root is fresh, so every state it holds belongs to the run)."""
+    @cached_property
+    def cluster_rows(self) -> list[Row]:
+        """The S4 clusters, from the state the arm's S4 currency check returns (never another committed state)."""
+        return _file_rows(self.store, self.s4(), CLUSTERS_FILE) or []
+
+    @property
+    def decide(self) -> ArmB:
+        if self._decide is None:
+            raise CompareError(
+                f"arm {self.name}: no `route` and `decide` readers were composed for it (arm B is not readable)"
+            )
+        return self._decide
+
+    @cached_property
+    def routing_rows(self) -> list[Row]:
+        """The routing rows S7 and S8 read: the index bound to the routing S6 would compute now, or a refusal."""
+        tables, _ = self.decide.routing()
+        return [row for table in tables for row in table.to_pylist()]
+
+    @cached_property
+    def vlm_rows(self) -> list[Row]:
+        """The `vlm_calls` rows S8 reads: chunk 0, 1, ... of the configured chunk set; no other set's chunk."""
+        return list(self.decide.inputs.vlm_rows())
+
+    @cached_property
+    def decision_shards(self) -> list[tuple[Any, Any]]:
+        """(decode shard, its `decisions` state) per decode shard, only when every one is the commit of the current
+        inputs and profile (`decision.run.committed_shards`, the reader of S9, the review export and `apply`)."""
+        return list(committed_shards(self.store, self.decide.settings, self.decide.inputs))
+
+    def _decision_table(self, name: str) -> list[Row]:
         rows: list[Row] = []
-        for shard in _shards(self.store, stage):
-            state = self.store.read_state(stage, shard)
-            if state is not None:
-                rows += _file_rows(self.store, state, name) or []
+        for _, state in self.decision_shards:
+            found = _file_rows(self.store, state, name)
+            if found is None:
+                raise CompareError(f"arm {self.name}: decisions shard {state.shard} lists no {name}")
+            rows += found
         return rows
 
     @cached_property
-    def manifests(self) -> list[Row]:
+    def decision_rows(self) -> list[Row]:
+        return self._decision_table(DECISIONS_FILE)
+
+    @cached_property
+    def queue_rows(self) -> list[Row]:
+        return self._decision_table(QUEUE_FILE)
+
+    @cached_property
+    def export_latest(self) -> dict[str, Any]:
+        """The `latest.json` document of the S9 shard committed for the current decisions (`apply` checks (c), (d)):
+        the shard must resume under the S9 input digest of `decision_shards` and the export settings, be built by the
+        arm's run id, and be the one `exports/latest.json` publishes."""
         if self.run_id is None:
             raise CompareError(f"arm {self.name}: the manifests need the run id of its `decide`")
+        b = self.decide
+        shards = self.decision_shards
+        digest = input_digest(shards, b.adopted(), aesthetic_parts(self.store, b.export, shards))
+        verdict = self.store.resume_check(EXPORT_STAGE, EXPORT_SHARD, b.export.stage_hash, digest)
+        if not verdict.done or verdict.state is None:
+            raise CompareError(
+                f"arm {self.name}: no S9 shard is committed for the current decisions and export settings "
+                f"({verdict.reason}); run `decide` again"
+            )
+        want = expected_latest(self.store, verdict.state)
+        if want["run_id"] != self.run_id:
+            raise CompareError(
+                f"arm {self.name}: the committed manifests were built by run {want['run_id']!r}, not {self.run_id!r}"
+            )
+        if self.store.stat(LATEST_KEY) is None or json.loads(self.store.backend.read(LATEST_KEY)) != want:
+            raise CompareError(f"arm {self.name}: {LATEST_KEY} does not publish the committed S9 shard")
+        return want
+
+    @cached_property
+    def manifests(self) -> list[Row]:
+        """The published manifest rows, each file checked against the size and SHA-256 of the committed S9 shard."""
+        want = self.export_latest
         rows: list[Row] = []
-        for page in self.store.list_pages(f"{EXPORTS_PREFIX}/{self.run_id}"):
-            for entry in page.items:
-                parts = entry.key.split("/")
-                if len(parts) < 2 or not parts[-1].startswith(MANIFEST_STEM):
-                    continue
-                data = pa.BufferReader(self.store.backend.read(entry.key))
-                parquet = parts[-1].endswith(".parquet")
-                table = pq.read_table(data) if parquet else pa.ipc.open_file(data).read_all()
-                rows += [{**r, SOURCE: parts[-2]} for r in table.to_pylist()]
+        for source, key in want["manifests"].items():
+            entry = want["files"][key]
+            data = self.store.backend.read(key)
+            if len(data) != entry["size"] or hashlib.sha256(data).hexdigest() != entry["sha256"]:
+                raise CompareError(f"arm {self.name}: {key} is not the manifest the committed S9 shard lists")
+            rows += [{**r, SOURCE: source} for r in read_manifest(data, name=key).to_pylist()]
         return rows
 
     def describe(self) -> dict[str, Any]:
@@ -401,8 +479,7 @@ def e0(a: Arm, b: Arm, limit: int) -> dict[str, Any]:
         ib, dup_b = _index([r for _, _, r in b.vectors[name]], VECTOR_KEY, VECTOR_PAYLOAD, f"{b.name} {name}")
         parts[name] = {**_diff(ia, ib, limit), "duplicate_keys": [dup_a, dup_b]}
     parts[CONCEPT_FILE] = {**_whole_rows(a.concept_rows, b.concept_rows, limit)}
-    clusters = [arm.stage_rows(CLUSTERS_STAGE, CLUSTERS_FILE) for arm in (a, b)]
-    parts[CLUSTERS_FILE] = {**_whole_rows(clusters[0], clusters[1], limit)}
+    parts[CLUSTERS_FILE] = {**_whole_rows(a.cluster_rows, b.cluster_rows, limit)}
     ok = all(_equal(d) and not any(d.get("duplicate_keys", ())) for d in parts.values())
     return _verdict({"tables": parts}, ok)
 
@@ -554,11 +631,11 @@ def e5a(a: Arm, b: Arm, limit: int) -> dict[str, Any]:
 
 
 def _precondition(a: Arm, b: Arm, limit: int) -> dict[str, Any]:
-    routing = _whole_rows(
-        a.stage_rows(ROUTER_STAGE, ROUTING_FILE), b.stage_rows(ROUTER_STAGE, ROUTING_FILE), limit
-    )
-    ia, dup_a = _index(a.stage_rows(VLM_STAGE, VLM_FILE), VLM_KEY, VLM_PAYLOAD, f"{a.name} {VLM_FILE}")
-    ib, dup_b = _index(b.stage_rows(VLM_STAGE, VLM_FILE), VLM_KEY, VLM_PAYLOAD, f"{b.name} {VLM_FILE}")
+    """Equal S6 and S7 inputs of `decide`, read as S7 and S8 read them. A refusal of a reader (a routing that is not
+    the one S6 would compute now) is raised: the check then fails with its error and so do the decisions."""
+    routing = _whole_rows(a.routing_rows, b.routing_rows, limit)
+    ia, dup_a = _index(a.vlm_rows, VLM_KEY, VLM_PAYLOAD, f"{a.name} {VLM_FILE}")
+    ib, dup_b = _index(b.vlm_rows, VLM_KEY, VLM_PAYLOAD, f"{b.name} {VLM_FILE}")
     # every row of a repeated key is compared
     calls = {**_diff(ia, ib, limit), "repeated_keys": [dup_a, dup_b]}
     return _verdict({"routing": routing, "vlm_calls": calls}, _equal(routing) and _equal(calls))
@@ -567,7 +644,7 @@ def _precondition(a: Arm, b: Arm, limit: int) -> dict[str, Any]:
 def e4a(a: Arm, b: Arm, limit: int) -> dict[str, Any]:
     """Decisions on the occurrence id. `flags` are compared as sets; between an eager and a lazy arm, on a content
     with no representative occurrence, the lazy set may lack flags the eager one holds (the subset rule)."""
-    rows = [arm.stage_rows(DECISION_STAGE, DECISIONS_FILE) for arm in (a, b)]
+    rows = [arm.decision_rows for arm in (a, b)]
     ia, dup_a = _index(rows[0], DECISION_KEY, DECISION_PAYLOAD, f"{a.name} {DECISIONS_FILE}")
     ib, dup_b = _index(rows[1], DECISION_KEY, DECISION_PAYLOAD, f"{b.name} {DECISIONS_FILE}")
     out = {**_diff(ia, ib, limit), "duplicate_keys": [dup_a, dup_b]}
@@ -593,12 +670,8 @@ def e4a(a: Arm, b: Arm, limit: int) -> dict[str, Any]:
 
 
 def e4b(a: Arm, b: Arm, limit: int) -> dict[str, Any]:
-    ia, dup_a = _index(
-        a.stage_rows(DECISION_STAGE, QUEUE_FILE), DECISION_KEY, QUEUE_PAYLOAD, f"{a.name} {QUEUE_FILE}"
-    )
-    ib, dup_b = _index(
-        b.stage_rows(DECISION_STAGE, QUEUE_FILE), DECISION_KEY, QUEUE_PAYLOAD, f"{b.name} {QUEUE_FILE}"
-    )
+    ia, dup_a = _index(a.queue_rows, DECISION_KEY, QUEUE_PAYLOAD, f"{a.name} {QUEUE_FILE}")
+    ib, dup_b = _index(b.queue_rows, DECISION_KEY, QUEUE_PAYLOAD, f"{b.name} {QUEUE_FILE}")
     out = {**_diff(ia, ib, limit), "repeated_keys": [dup_a, dup_b]}
     return _verdict(out, _equal(out))
 
@@ -617,13 +690,24 @@ def e4c(a: Arm, b: Arm, limit: int) -> dict[str, Any]:
 
 
 def e5b(a: Arm, b: Arm, limit: int) -> dict[str, Any]:
-    """`run_id` and `config_hash` of the decision and manifest rows equal the arm's command and profile."""
+    """`run_id` and `config_hash` of the decision and manifest rows equal the arm's command and profile. The rows are
+    those of the current `decisions` shards and of the manifests published for them; a table its reader refuses is
+    reported as `<side>_<table>_error` and fails the check (the other tables are still counted)."""
     out: dict[str, Any] = {}
     bad = 0
     for arm, side in ((a, "a"), (b, "b")):
         expected = {"run_id": arm.run_id, "config_hash": arm.config_hash}
-        tables = {DECISIONS_FILE: arm.stage_rows(DECISION_STAGE, DECISIONS_FILE), "manifest": arm.manifests}
-        for table, rows in tables.items():
+        readers: dict[str, Callable[[Arm], list[Row]]] = {
+            DECISIONS_FILE: lambda x: x.decision_rows,
+            "manifest": lambda x: x.manifests,
+        }
+        for table, read in readers.items():
+            try:
+                rows = read(arm)
+            except Exception as exc:  # noqa: BLE001 - a refused table fails the check and is reported
+                out[f"{side}_{table}_error"] = f"{type(exc).__name__}: {exc}"
+                bad += 1
+                continue
             for column, value in expected.items():
                 name = f"{side}_{table}_{column}"
                 if value is None:
@@ -662,7 +746,11 @@ def compare(a: Arm, b: Arm, *, arm_b: bool, examples: int) -> dict[str, Any]:
     else:
         for name, check in zip(ARM_B_CHECKS, (_precondition, e4a, e4b, e4c, e5b), strict=True):
             checks[name] = _run(check, a, b, examples)
-        if checks["E4_precondition"]["result"] != PASS:
+        if "error" in checks["E4_precondition"]:
+            # an S6 or S7 reader refused its arm: the arm's `route` output is not current, which is a failure of
+            # the comparison (each E4 check keeps its own result), never an inconclusive one
+            decisions = FAIL
+        elif checks["E4_precondition"]["result"] != PASS:
             # unequal S6 or S7 inputs: a difference proves nothing about S8
             for name in ("E4a", "E4b", "E4c"):
                 checks[name]["measured"] = checks[name]["result"]
@@ -706,9 +794,37 @@ def _same_root(name: str, given: str, configured: str, project_root: Path) -> No
         )
 
 
-def open_arm(name: str, profile: Path, root: str, run_id: str, project_root: Path) -> Arm:
+def compose_arm_b(store: Any, config: Any, project_root: Path) -> ArmB:
+    """The `route` and `decide` readers of a profile over `store`, composed as the commands compose them
+    (`cli.compose`: the S8 reader `decide`, the review export and `apply` share; the S6 inputs and the routing
+    binding of `route`). The routing reader is bound in both modes (`ArmB`). A profile that lacks a block these
+    stages need is refused by that stage's settings."""
+    from curation.cli import compose
+    from curation.export import ExportSettings
+    from curation.flags import FlagsSettings, rep_hash
+    from curation.router import RouterSettings, RoutingReader, StorageInputs
+
+    ds, concepts = compose.decision_parts(config)
+    rep = rep_hash(FlagsSettings.from_config(config))
+    # None under eager: S6 then reads the election by its stage hash
+    hooks = compose.lazy_hooks(store, config)
+    s6_inputs = StorageInputs(store, concepts, rep, election=None if hooks is None else hooks.election)
+    reader = RoutingReader(store, concepts.gpu.source_ids)
+    return ArmB(
+        routing=compose.current_routing(store, RouterSettings.from_config(config), s6_inputs)(reader),
+        inputs=compose.decision_inputs(store, config, ds, concepts, rep),
+        settings=ds,
+        export=ExportSettings.from_config(config, project_root),
+        adopted=lambda: compose.adopted_states(store, config, concepts),
+    )
+
+
+def open_arm(
+    name: str, profile: Path, root: str, run_id: str, project_root: Path, *, arm_b: bool = False
+) -> Arm:
     """The arm of `profile`, opened read-only through the pipeline's storage layer: no capability probe and no run
-    record are written under the compared root, and a missing root is refused, never created."""
+    record are written under the compared root, a missing root is refused, never created, and the layer's backend
+    refuses every write. `arm_b` composes the readers of `route` and `decide` (`compose_arm_b`)."""
     from curation.profile import load_profile, thaw
     from curation.storage import Storage, StorageSettings
 
@@ -718,7 +834,14 @@ def open_arm(name: str, profile: Path, root: str, run_id: str, project_root: Pat
     settings = StorageSettings.from_config(config)
     _same_root(name, root, settings.data_root, project_root)
     store = Storage.open_read_only(settings, project_root)
-    return Arm(name, store, thaw(config.values), run_id=run_id, config_hash=config.config_hash())
+    try:
+        decide = compose_arm_b(store, config, project_root) if arm_b else None
+        return Arm(
+            name, store, thaw(config.values), run_id=run_id, config_hash=config.config_hash(), decide=decide
+        )
+    except BaseException:
+        store.close()  # a refused composition leaves no open client or pool
+        raise
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -747,8 +870,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise CompareError(
                 f"{args.out} exists: choose another --out (an evidence file is never overwritten)"
             )
-        arms.append(open_arm("a", args.a_profile, args.a, args.a_run_id, root))
-        arms.append(open_arm("b", args.b_profile, args.b, args.b_run_id, root))
+        arms.append(open_arm("a", args.a_profile, args.a, args.a_run_id, root, arm_b=args.arm_b))
+        arms.append(open_arm("b", args.b_profile, args.b, args.b_run_id, root, arm_b=args.arm_b))
         report = compare(arms[0], arms[1], arm_b=args.arm_b, examples=args.examples)
         write_report(report, args.out)
     except Exception as exc:  # noqa: BLE001 - a refusal: printed, exit 2, nothing compared
