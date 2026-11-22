@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import sys
 import threading
 import time
 from collections import defaultdict
 from collections.abc import Callable, Iterable
 from concurrent.futures import FIRST_EXCEPTION, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
+from functools import partial
 from typing import TypeVar
+
+from ..teardown import rank
 
 T = TypeVar("T")
 R = TypeVar("R")
@@ -68,11 +72,13 @@ def call_with_retries(
             attempt += 1
 
 
-def _worker_marker(local: threading.local) -> Callable[[], None]:
-    """A thread initializer that marks the thread in `local` (thread identity only: no stage state, decision 92)."""
+def _worker_marker(local: threading.local, threads: list[threading.Thread]) -> Callable[[], None]:
+    """A thread initializer that marks the thread in `local` and lists it in `threads`, so `close` can wait for
+    each worker on its own (thread identity only: no stage state, decision 92)."""
 
     def mark() -> None:
         local.worker = True
+        threads.append(threading.current_thread())
 
     return mark
 
@@ -94,10 +100,12 @@ class BoundedPool:
         self._local = threading.local()
         # The initializer must not reference `self`: the executor and its worker threads hold it, so a bound method would
         # keep the pool (and the executor) reachable from its own threads and an unclosed pool would never be collected.
-        # With only the thread-local object captured, a dropped pool is collected and the stdlib wakes its idle workers
-        # (they hold the executor by weak reference), so they exit (`close` stays the prompt, deterministic path).
+        # With only the thread-local object and the thread list captured, a dropped pool is collected and the stdlib
+        # wakes its idle workers (they hold the executor by weak reference), so they exit (`close` stays the prompt,
+        # deterministic path).
+        self._threads: list[threading.Thread] = []  # every worker thread whose initializer ran
         self._executor = ThreadPoolExecutor(
-            max_workers=size, thread_name_prefix=name, initializer=_worker_marker(self._local)
+            max_workers=size, thread_name_prefix=name, initializer=_worker_marker(self._local, self._threads)
         )
 
     def submit(self, fn: Callable[..., R], *args: object) -> Future[R]:
@@ -131,4 +139,27 @@ class BoundedPool:
         wait([f for f in futures if not f.cancelled()])
 
     def close(self) -> None:
-        self._executor.shutdown(wait=True, cancel_futures=True)
+        """Stop the pool; a second close does nothing. One settlement sequence: admission ends, the queued tasks
+        are cancelled and the idle workers are woken without a wait; then every worker thread is waited for, each
+        wait on its own, so a wait that raises never leaves the tasks behind it running unwaited (the stdlib joins
+        its threads in one loop that stops at the first error: a close called from a worker of this pool cannot
+        wait for its own thread). Last, the stdlib's own wait covers a thread whose initializer had not run yet,
+        and raises for the caller's own thread. The errors are ranked once (`teardown.rank`)."""
+        outer = sys.exception()
+        errors: list[BaseException] = []
+
+        def step(action: Callable[[], None]) -> None:
+            try:
+                action()
+            except BaseException as exc:  # noqa: BLE001 - ranked below, after every step ran
+                errors.append(exc)
+
+        step(partial(self._executor.shutdown, wait=False, cancel_futures=True))
+        if not errors:  # admission did not end: only the stdlib's own shutdown below can wake the workers
+            me = threading.current_thread()
+            for thread in list(self._threads):
+                if thread is not me:
+                    step(thread.join)
+        step(partial(self._executor.shutdown, wait=True))
+        if errors:
+            raise rank(errors, what="closing the pool failed", outer=outer)

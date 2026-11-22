@@ -8,17 +8,20 @@ stops the caller with its name and the backend, and nothing falls back.
 from __future__ import annotations
 
 import hashlib
+import sys
 import time
 import uuid
 from collections import deque
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from concurrent.futures import Future
 from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 from typing import IO, Any, TypeVar
 
 from .. import fspath
 from ..profile.paths import looks_absolute, resolve_location
+from ..teardown import rank
 from . import probe as probe_mod
 from .adopt import StageAdoption
 from .base import AtomicWriter, ObjectInfo, Page, RangeReader, StorageBackend, write_bytes
@@ -210,18 +213,31 @@ class Storage:
         return layer
 
     def close(self, run_id: str | None = None) -> None:
-        """Store the final run record (capabilities and counters), then stop the pools and the client."""
-        try:
-            if run_id is not None:
-                write_bytes(
-                    self.backend,
-                    probe_mod.record_key(run_id, self.process_id),
-                    self.capabilities.to_json(self.counters.snapshot()),
-                )
-        finally:
-            self.read_pool.close()
-            self.write_pool.close()
-            self.backend.close()
+        """Store the final run record (capabilities and counters), then stop the pools and the client.
+
+        One settlement sequence: the record write, each pool and the client run in this order, each whatever an
+        earlier one raised (an ordinary error, an interrupt, a cooperative `Cancelled`), so no failed step leaves a
+        pool or the client open. The errors are ranked once (`teardown.rank`): the first genuine terminal exception
+        is raised, else the first `Cancelled`, else the first error; the others are its notes."""
+        outer = sys.exception()  # in flight before the close (a pass's own error): never mistaken for ours
+        steps: list[Callable[[], None]] = [self.read_pool.close, self.write_pool.close, self.backend.close]
+        if run_id is not None:
+            steps.insert(0, partial(self._write_record, run_id))
+        errors: list[BaseException] = []
+        for step in steps:
+            try:
+                step()
+            except BaseException as exc:  # noqa: BLE001 - ranked below, after every step ran
+                errors.append(exc)
+        if errors:
+            raise rank(errors, what="closing the storage layer failed", outer=outer)
+
+    def _write_record(self, run_id: str) -> None:
+        write_bytes(
+            self.backend,
+            probe_mod.record_key(run_id, self.process_id),
+            self.capabilities.to_json(self.counters.snapshot()),
+        )
 
     @property
     def shard_target_bytes(self) -> int:

@@ -259,6 +259,34 @@ def _close_pipes(pipes: Sequence[Any]) -> list[BaseException]:
     return errors
 
 
+class JoinedProcess:
+    """A `multiprocessing.Process` (or a double of one: `kill`, `join(timeout)`, `exitcode`, `pid`) behind the
+    surface `ProcessEnd` ends a child through. `wait` joins for the bound and returns the exit code the join
+    stored, or raises `subprocess.TimeoutExpired` when there is none yet (not seen to exit)."""
+
+    def __init__(self, proc: Any) -> None:
+        self.proc = proc
+
+    @property
+    def pid(self) -> int | None:
+        pid: int | None = getattr(self.proc, "pid", None)
+        return pid
+
+    def kill(self) -> None:
+        self.proc.kill()
+
+    def poll(self) -> int | None:
+        code = self.proc.exitcode
+        return None if code is None else int(code)
+
+    def wait(self, timeout: float | None = None) -> int:
+        self.proc.join(timeout)
+        code = self.poll()
+        if code is None:
+            raise subprocess.TimeoutExpired(f"process pid {self.pid}", 0.0 if timeout is None else timeout)
+        return code
+
+
 @dataclass(eq=False)
 class ProcessEnd:
     """The settlement record of one child process this code ends (the VRAM probe, the GPU sampler and its pipe):

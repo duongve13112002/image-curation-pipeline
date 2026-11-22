@@ -21,6 +21,7 @@ from __future__ import annotations
 import multiprocessing
 import os
 import queue
+import sys
 import threading
 import time
 from collections import deque
@@ -32,7 +33,7 @@ from multiprocessing.connection import Connection, wait
 from typing import Any, Protocol
 
 from curation import cancel
-from curation.teardown import Body, child_start, wait_ended
+from curation.teardown import Body, JoinedProcess, ProcessEnd, child_start, is_interrupt, rank, wait_ended
 
 from .analyse import Analysis, analyse, configure_process, scoped_process, unknown_facts
 from .settings import DecodeSettings
@@ -202,8 +203,8 @@ class DecodePool:
 
     def close(self) -> None:
         """Stop the pool. Order: task and replacement admission end; every admitted future fails (a thread waiting
-        on one wakes before anything here can wait); every started worker is terminated, then killed (a killed
-        worker breaks its pipe, so a manager held in a pipe write returns); the manager's completion record is
+        on one wakes before anything here can wait); every started worker is killed through its settlement record
+        (`_reap_started`; a killed worker breaks its pipe, so a manager held in a pipe write returns); the manager's completion record is
         waited for, bounded; a worker whose start returned meanwhile is reaped; the pipes are closed only once the
         manager ended. The close completes only when the manager ended and every started process has an exit code:
         otherwise it raises a `PoolError` naming what is unresolved, keeps every handle and can be called again. A
@@ -455,41 +456,51 @@ class DecodePool:
             )
         return self._spawn()
 
-    def _reap(self, w: _Worker) -> None:
-        """Terminate (then kill) and join a worker, close its pipe."""
+    @staticmethod
+    def _reap(w: _Worker) -> None:
+        """Terminate (then kill) and join a worker, close its pipe. The pipe is closed whatever the signals and
+        the joins raised: the error still propagates, and the process stays in `_started` for `close`."""
         proc = w.proc
-        if proc.is_alive():
-            proc.terminate()
-            proc.join(KILL_GRACE_S)
-            if proc.is_alive():
-                proc.kill()
-                proc.join(KILL_GRACE_S)
-        else:
-            proc.join(0)
         try:
-            w.conn.close()
-        except OSError:
-            pass
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(KILL_GRACE_S)
+                if proc.is_alive():
+                    proc.kill()
+                    proc.join(KILL_GRACE_S)
+            else:
+                proc.join(0)
+        finally:
+            try:
+                w.conn.close()
+            except OSError:
+                pass
 
     def _reap_started(self) -> list[int]:
-        """Terminate, then kill, every started process without an exit code, each round inside one `KILL_GRACE_S`
-        deadline whatever the number of workers. Returns the PIDs still without an exit code. Safe beside the
-        manager's own `_reap` of one of them: a signal to an exited process is a no-op and the exit code is stored
-        by whichever wait saw it."""
+        """Kill every started process without an exit code, each through a settlement record of its own
+        (`teardown.ProcessEnd` over `JoinedProcess`): every one gets its kill and its wait whatever the kill or the
+        wait of another raised, a terminal exception included, and all the waits share one `KILL_GRACE_S` deadline
+        whatever the number of workers. Returns the PIDs still without an exit code; an ordinary error stays with
+        such a worker (its PID is the answer). A terminal exception met on the way is raised after the last worker
+        was attempted (`teardown.rank`). Kill without a terminate first: a decode worker holds nothing to flush
+        (on win32 the two are one call; elsewhere it installs no SIGTERM handler). Safe beside the manager's own
+        `_reap` of one of them: a signal to an exited process is a no-op and the exit code is stored by whichever
+        wait saw it."""
         with self._lock:
             procs = list(self._started)
-        for action in ("terminate", "kill"):
-            live = [p for p in procs if p.exitcode is None]
-            if not live:
-                break
-            for p in live:
-                try:
-                    getattr(p, action)()
-                except OSError:
-                    pass  # it exited between the check and the signal
-            deadline = time.monotonic() + KILL_GRACE_S
-            for p in live:
-                p.join(max(0.0, deadline - time.monotonic()))
+        outer = sys.exception()  # in flight before the reap (a failed start, a pass's error): never ours
+        ends = [ProcessEnd(JoinedProcess(p)) for p in procs if p.exitcode is None]
+        errors: list[BaseException] = []
+        for end in ends:  # every kill first, with no wait: no wait decides whether the next worker is killed
+            errors.extend(end.attempt(0.0))
+        deadline = time.monotonic() + KILL_GRACE_S
+        for end in ends:
+            if end.code is None:
+                errors.extend(end.attempt(max(0.0, deadline - time.monotonic())))
+        if errors:
+            chosen = rank(errors, what="ending a decode worker failed", outer=outer)
+            if is_interrupt(chosen):
+                raise chosen
         return [p.pid for p in procs if p.exitcode is None]
 
 

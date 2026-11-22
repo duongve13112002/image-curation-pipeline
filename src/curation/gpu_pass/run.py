@@ -163,6 +163,7 @@ def run_gpu_pass(
                 sleep=sleep,
                 clock=clock,
             )
+        name_owned_probes(report)  # a probe an earlier read left owned is named by this pass's reads too
         used = configured[: len(pending)]
         report.devices = list(used)
         report.idle_devices = list(configured[len(pending) :])
@@ -296,16 +297,27 @@ def check_vram_returned(
     report: PassReport, probe: devices.VramProbe | None, baseline: dict[int, VramReading], tolerance_mb: float
 ) -> None:
     """The required VRAM return check of a pass (S2, S3). A mismatch, an error or an interrupt of the check itself
-    is recorded in `report.vram_error` before it propagates: an unverified return is never read as a clean one."""
+    is recorded in `report.vram_error` before it propagates: an unverified return is never read as a clean one.
+    Whatever the result, it names every VRAM probe still owned (`devices.unsettled`): in `vram_error` when the
+    check failed, else as a line of `report.secondary` (`name_owned_probes`)."""
     assert probe is not None
     try:
         report.after = devices.check_returned(probe, baseline, tolerance_mb)
     except GpuPassError as problem:
-        report.vram_error = str(problem)
+        report.vram_error = devices.with_unsettled(str(problem))
         raise
     except BaseException as exc:
-        report.vram_error = f"the VRAM return was not verified: {describe(exc)}"
+        report.vram_error = devices.with_unsettled(f"the VRAM return was not verified: {describe(exc)}")
         raise
+    name_owned_probes(report)
+
+
+def name_owned_probes(report: PassReport) -> None:
+    """After a VRAM read that succeeded (the baseline, the return check; S2, S3): one `report.secondary` line per
+    probe an earlier read left owned, with its PID. Named, never a failure of the pass by itself."""
+    for note in devices.unsettled_notes():
+        if note not in report.secondary:
+            report.secondary.append(note)
 
 
 def write_pass_timing(store: Storage, stage: str, run_id: str, report: PassReport) -> None:
@@ -550,6 +562,19 @@ def _stop_sampler(sampler: UtilizationSampler | None, report: PassReport) -> Non
         raise rank(distinct, what="also held while stopping the sampler", outer=outer)
 
 
+def sampler_line_notes(sampler: UtilizationSampler) -> list[str]:
+    """The two counts of sampler output that is not a full sample, kept apart: lines with no sample (skipped) and
+    values nvidia-smi did not report on a line that was kept (null in the evidence file)."""
+    notes: list[str] = []
+    if sampler.bad_lines:
+        notes.append(f"{sampler.bad_lines} sampler line(s) were not numeric and were skipped")
+    if sampler.unavailable:
+        notes.append(
+            f"{sampler.unavailable} sampler value(s) were not reported by nvidia-smi and are null in the samples"
+        )
+    return notes
+
+
 def _keep_samples(
     sampler: UtilizationSampler | None, store: Storage, run_id: str, report: PassReport
 ) -> None:
@@ -565,8 +590,7 @@ def _keep_samples(
             notes.append(f"the sampler exited before the pass ended (return code {sampler.early_exit})")
         if sampler.reader_error:
             notes.append(f"the sampler output could not be read to the end: {sampler.reader_error}")
-        if sampler.bad_lines:
-            notes.append(f"{sampler.bad_lines} sampler line(s) were not numeric and were skipped")
+        notes.extend(sampler_line_notes(sampler))
         key = utilization_key(run_id, STAGE)
         write_table(store, key, sampler.table())
         report.sampler_key = key

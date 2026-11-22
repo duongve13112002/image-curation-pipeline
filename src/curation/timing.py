@@ -132,14 +132,39 @@ def _popen(argv: list[str]) -> SamplerProcess:
     )
 
 
-# The pipe closes of exited samplers that no stop could settle: owned by the process, like the unsettled VRAM probes
-# (`gpu_pass.devices`), so the record outlives the failed pass and its sampler object (R9-1)
+def parse_sample(line: str) -> tuple[int, float | None, float | None] | None:
+    """One output line of the sampler query (`UTIL_FIELDS`): the device index, then utilization and memory used.
+    nvidia-smi answers a field it could not read with a bracketed message in the field's place while the other
+    fields of the line stay numeric (measured: docs/note/N207), so a value that is not a number is None and the
+    line is still a sample of the other value. None: the line carries no sample (another field count, no device
+    index, or no numeric value). Structure only: the message text is never matched."""
+    parts = [p.strip() for p in line.split(",")]
+    if len(parts) != len(UTIL_FIELDS.split(",")):
+        return None
+    try:
+        index = int(parts[0])
+    except ValueError:
+        return None
+    values: list[float | None] = []
+    for part in parts[1:]:
+        try:
+            values.append(float(part))
+        except ValueError:
+            values.append(None)
+    if all(value is None for value in values):
+        return None
+    return index, values[0], values[1]
+
+
+# What no stop of a sampler could settle: the kill of a child not seen to exit, and the pipe close of an exited one.
+# Owned by the process, like the unsettled VRAM probes (`gpu_pass.devices`), so the record outlives the failed pass
+# and its sampler object (R9-1) and the next sampler start tries it again
 _CLOSES = Unsettled()
 
 
 def unsettled() -> list[ProcessEnd]:
-    """The sampler pipe closes not confirmed: owned until their record reads settled; the next sampler start tries
-    each of them again."""
+    """The sampler children not seen to exit and the sampler pipe closes not confirmed: owned until their record
+    reads settled; the next sampler start tries each of them again."""
     return _CLOSES.snapshot()
 
 
@@ -157,14 +182,18 @@ class UtilizationSampler:
     devices: Sequence[int]
     popen: Popen = _popen
     clock: Callable[[], float] = time.time
-    rows: list[tuple[float, int, float, float]] = field(default_factory=list)
-    bad_lines: int = 0
+    # (time, device, utilization, memory used); a value nvidia-smi did not report on a kept line is None
+    rows: list[tuple[float, int, float | None, float | None]] = field(default_factory=list)
+    bad_lines: int = 0  # lines with no sample: skipped
+    unavailable: int = 0  # values not reported on a line that was kept (None in `rows`, null in the table)
     pid: int | None = None
     early_exit: int | None = None  # the return code when the child had exited before `stop` (never expected)
     reader_error: str = ""  # why the reader stopped before the end of the stream
     _reader_seen: bool = False  # the reader's recorded error was read (once per start)
     # the settlement record of the exited child's pipe, kept until it is closed
     _closer: ProcessEnd | None = None
+    # the settlement record of the kill of a child that did not exit on terminate (one per start)
+    _killer: ProcessEnd | None = None
     _proc: SamplerProcess | None = None
     _reader: Body | None = None  # the reader thread's completion record
     # terminate was sent: an exit seen afterwards is this code's doing, not an early one
@@ -191,8 +220,10 @@ class UtilizationSampler:
         if self._proc is not None:
             raise RuntimeError("the sampler is already started")
         argv = self.argv()
-        # a pipe close an earlier sampler could not settle: one more bounded attempt before a new child exists
-        _CLOSES.retry(0.0, SWEEP_POLL_S, "closing the pipe of the GPU utilization sampler")
+        # a child or a pipe close an earlier sampler could not settle: one more bounded attempt before a new child
+        # exists (no wait for an exit code, one poll interval for a pipe close)
+        _CLOSES.retry(0.0, SWEEP_POLL_S, "ending the GPU utilization sampler")
+        self._killer = None
         # a registered child (`curation.cancel`): announced before its start, adopted when the start returns, so the
         # forced exit of a third Ctrl-C kills it by handle. An external executable has no parent watch: where a hard
         # exit could leave it behind, `external_argv` gives it one or refuses the launch before a child exists.
@@ -230,13 +261,12 @@ class UtilizationSampler:
             return
         try:
             for line in stream:
-                parts = [p.strip() for p in line.split(",")]
-                try:
-                    index, util, mem = int(parts[0]), float(parts[1]), float(parts[2])
-                except (IndexError, ValueError):
-                    self.bad_lines += 1  # a header, a `[N/A]` or a torn line is counted, never guessed
+                sample = parse_sample(line)
+                if sample is None:
+                    self.bad_lines += 1  # a header, a torn line, no device or no value: never guessed
                     continue
-                self.rows.append((self.clock(), index, util, mem))
+                self.unavailable += sum(value is None for value in sample[1:])
+                self.rows.append((self.clock(), *sample))
         except (OSError, ValueError) as exc:  # ValueError: the stream was closed under the reader
             # a terminal exception the stream error replaced goes to the owner, never a note
             raise_hidden(exc)
@@ -262,16 +292,26 @@ class UtilizationSampler:
                 try:
                     proc.wait(SAMPLER_STOP_S)
                 except subprocess.TimeoutExpired:
-                    end = ProcessEnd(proc)
-                    errors.extend(end.attempt(SAMPLER_STOP_S))
-                    if end.code is None:  # not reaped: one more bounded kill and reap inside the same stop
-                        errors.extend(end.attempt(SAMPLER_STOP_S))
+                    errors.extend(self._kill(proc))
+                    if self._killer is not None and self._killer.code is None:
+                        # not reaped: one more bounded kill and reap inside the same stop
+                        errors.extend(self._kill(proc))
         except BaseException as exc:  # noqa: BLE001 - ranked below, after the child is killed and reaped
             # an interrupt or error in the graceful part: kill and reap all the same; a child that outlives this
             # keeps its handle (below), so a later `stop` can end it
             errors.append(exc)
-            errors.extend(ProcessEnd(proc).attempt(SAMPLER_STOP_S))
+            errors.extend(self._kill(proc))
         self._finish(proc, SAMPLER_STOP_S, errors, outer)
+
+    def _kill(self, proc: SamplerProcess) -> list[BaseException]:
+        """One bounded kill and reap of the child through its one settlement record, held by the process-scope
+        owner (`_CLOSES`) from before the attempt until the exit code is known: a child that survives every stop
+        of its pass stays listed after the pass and its sampler object are gone, `unsettled` names it, and the
+        next sampler start tries again to end it, like an unsettled VRAM probe (N-3). No pipe in this record: the
+        stream is closed by `_release`, after the reader has ended."""
+        if self._killer is None:
+            self._killer = ProcessEnd(proc)
+        return _CLOSES.attempt(self._killer, SAMPLER_STOP_S)
 
     def release(self) -> None:
         """Finish the cleanup of a child that has exited without waiting for its reader: after the bounded stops,
@@ -318,6 +358,9 @@ class UtilizationSampler:
                 errors.append(reader.terminal)
             else:
                 self.reader_error = self.reader_error or describe(reader.error)
+        if self._killer is not None and self._killer.code is None:
+            # the exit was seen here, after the kill's own bound: its record is settled
+            self._killer.code = code
         if self._closer is None:
             self._closer = ProcessEnd(proc, (proc.stdout,), code=code)
         # through the process-scope owner: a close this sampler's pass cannot settle outlives both (R9-1)

@@ -111,6 +111,13 @@ def unsettled() -> list[ProcessEnd]:
     return _PROBES.snapshot()
 
 
+def unsettled_notes() -> list[str]:
+    """One line per probe still owned, with its PID: every VRAM read result names them while they are owned, the
+    failed ones in their message (`NvidiaSmiProbe.read`) and the others in the pass report (`check_vram_returned`),
+    not only the read that left the probe behind."""
+    return [_unsettled_note(end) for end in unsettled()]
+
+
 def _unsettled_note(end: ProcessEnd) -> str:
     """Why a probe stays owned, with its PID: the text the VRAM report carries (R7-2)."""
     if end.code is None:
@@ -137,17 +144,23 @@ class NvidiaSmiProbe:
         self._exe = executable
 
     def read(self) -> dict[int, VramReading]:
+        # every failed read leaves through `_evidence`: its message names each probe still owned (`unsettled`), the
+        # one this read left and the ones earlier reads left, for as long as they are owned
         exe = self._exe or shutil.which("nvidia-smi")
-        if exe is None:
-            raise DeviceUnavailable("nvidia-smi is not on PATH: the GPU cannot be checked (compute is gpu)")
-        argv = [exe, f"--query-gpu={_QUERY_FIELDS}", "--format=csv,noheader,nounits"]
         try:
+            if exe is None:
+                raise DeviceUnavailable(
+                    "nvidia-smi is not on PATH: the GPU cannot be checked (compute is gpu)"
+                )
+            argv = [exe, f"--query-gpu={_QUERY_FIELDS}", "--format=csv,noheader,nounits"]
             return parse_nvidia_smi_csv(self._runner(argv, self._timeout))
+        except DeviceUnavailable as exc:  # no executable, the exit code or the parse
+            raise DeviceUnavailable(_evidence(str(exc), exc)) from None
         except subprocess.TimeoutExpired as exc:
             problem = _evidence(f"nvidia-smi did not answer within {self._timeout} s", exc)
             raise DeviceUnavailable(problem) from None
         except cancel.Uncontained as exc:  # refused before a child existed: the reason is the message
-            raise DeviceUnavailable(f"nvidia-smi was not run: {exc}") from None
+            raise DeviceUnavailable(_evidence(f"nvidia-smi was not run: {exc}", exc)) from None
         except OSError as exc:
             problem = _evidence(f"nvidia-smi could not run: {exc.__class__.__name__}", exc)
             raise DeviceUnavailable(problem) from None
@@ -155,8 +168,14 @@ class NvidiaSmiProbe:
 
 def _evidence(text: str, exc: BaseException) -> str:
     """`text` with the notes of the error it summarizes: what the cleanup of the probe left (a PID not seen to
-    exit, a kill that failed) reaches the VRAM report instead of ending with the replaced exception (R7-2)."""
-    return "; ".join([text, *getattr(exc, "__notes__", ())])
+    exit, a kill that failed) reaches the VRAM report instead of ending with the replaced exception (R7-2). Then
+    every probe still owned, also one an earlier read left behind, each named once."""
+    return with_unsettled("; ".join([text, *getattr(exc, "__notes__", ())]))
+
+
+def with_unsettled(text: str) -> str:
+    """`text`, then the line of every probe still owned that it does not carry yet."""
+    return "; ".join([text, *(note for note in unsettled_notes() if note not in text)])
 
 
 def resolve_devices(settings: GpuPassSettings, readings: Mapping[int, VramReading]) -> tuple[int, ...]:

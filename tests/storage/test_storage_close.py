@@ -1,0 +1,145 @@
+"""T-030PP P-1: `Storage.close` and `BoundedPool.close` run every close step whatever an earlier one raised, and the
+first terminal error wins (`teardown.rank`). No backend: the pools and the client are labelled doubles."""
+
+from __future__ import annotations
+
+import threading
+import time
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from curation.cancel import Cancelled
+from curation.storage import layer as layer_mod
+from curation.storage import probe as probe_mod
+from curation.storage.pool import BoundedPool
+
+
+class Closer:
+    """TEST DOUBLE of a pool or a backend: records its close and raises what the test gave it."""
+
+    def __init__(self, name: str, log: list[str], error: BaseException | None = None) -> None:
+        self.name, self.log, self.error = name, log, error
+
+    def close(self) -> None:
+        self.log.append(self.name)
+        if self.error is not None:
+            raise self.error
+
+
+def _layer(log: list[str], **errors: BaseException) -> layer_mod.Storage:
+    """Only the state `close` uses."""
+    layer = layer_mod.Storage.__new__(layer_mod.Storage)
+    layer.read_pool = Closer("read", log, errors.get("read"))  # type: ignore[assignment]
+    layer.write_pool = Closer("write", log, errors.get("write"))  # type: ignore[assignment]
+    layer.backend = Closer("backend", log, errors.get("backend"))  # type: ignore[assignment]
+    return layer
+
+
+def test_p1_an_error_of_the_read_pool_close_still_closes_the_write_pool_and_the_client() -> None:
+    log: list[str] = []
+    failure = OSError("read pool close failed")
+    with pytest.raises(OSError) as caught:
+        _layer(log, read=failure).close()
+    assert log == ["read", "write", "backend"] and caught.value is failure
+
+
+def test_p1_the_first_genuine_terminal_wins_and_the_other_errors_are_its_notes() -> None:
+    log: list[str] = []
+    interrupt = KeyboardInterrupt()
+    layer = _layer(log, read=OSError("read failed"), write=Cancelled("stop"), backend=interrupt)
+    with pytest.raises(KeyboardInterrupt) as caught:
+        layer.close()
+    assert log == ["read", "write", "backend"] and caught.value is interrupt
+    notes = " | ".join(getattr(interrupt, "__notes__", []))
+    assert "read failed" in notes and "Cancelled" in notes
+
+
+def test_p1_a_cooperative_stop_outranks_an_ordinary_error_raised_before_it() -> None:
+    log: list[str] = []
+    stop = Cancelled("stopped at a safe point")
+    with pytest.raises(Cancelled) as caught:
+        _layer(log, read=RuntimeError("first"), backend=stop).close()
+    assert log == ["read", "write", "backend"] and caught.value is stop
+    assert any("first" in note for note in getattr(stop, "__notes__", []))
+
+
+def test_p1_a_failed_record_write_still_closes_everything_and_is_the_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    log: list[str] = []
+    layer = _layer(log, write=OSError("write pool close failed"))
+    layer.process_id = "p"
+    layer.capabilities = SimpleNamespace(to_json=lambda counters: b"{}")  # type: ignore[assignment]
+    layer.counters = SimpleNamespace(snapshot=dict)  # type: ignore[assignment]
+    failure = RuntimeError("record write failed")
+
+    def refuse(*args: Any) -> None:
+        log.append("record")
+        raise failure
+
+    monkeypatch.setattr(layer_mod, "write_bytes", refuse)
+    monkeypatch.setattr(probe_mod, "record_key", lambda run_id, process_id: "k")
+    with pytest.raises(RuntimeError) as caught:
+        layer.close("run")
+    assert log == ["record", "read", "write", "backend"] and caught.value is failure
+    assert any("write pool close failed" in note for note in getattr(failure, "__notes__", []))
+
+
+def test_p1_a_clean_close_runs_each_step_once_and_raises_nothing() -> None:
+    log: list[str] = []
+    _layer(log).close()
+    assert log == ["read", "write", "backend"]
+
+
+SLEEPERS = 7  # test-only: tasks still running when a worker of the pool closes it
+TASK_S = 0.3  # test-only: how long each of them runs
+
+
+def test_p1_a_pool_closed_from_its_own_worker_still_waits_for_every_other_task() -> None:
+    """The stdlib joins its threads in set order and stops at the first join that raises (the caller's own thread:
+    `cannot join current thread`), so the tasks behind it were left running; every other thread is now waited for
+    before the error leaves."""
+    pool = BoundedPool(SLEEPERS + 1, "t030pp")
+    running = [threading.Event() for _ in range(SLEEPERS)]
+    done = [threading.Event() for _ in range(SLEEPERS)]
+
+    def sleeper(i: int) -> None:
+        running[i].set()
+        time.sleep(TASK_S)
+        done[i].set()
+
+    def closer() -> tuple[BaseException | None, int]:
+        assert all(event.wait(30) for event in running)
+        try:
+            pool.close()
+        except BaseException as exc:  # noqa: BLE001 - returned to the test
+            return exc, sum(event.is_set() for event in done)
+        return None, sum(event.is_set() for event in done)
+
+    # first: the stdlib's set of threads then tends to list the closer's thread early
+    closing = pool.submit(closer)
+    for i in range(SLEEPERS):
+        pool.submit(sleeper, i)
+    error, finished = closing.result(timeout=60)
+    assert isinstance(error, RuntimeError) and "join" in str(error)  # the caller cannot wait for itself
+    assert finished == SLEEPERS  # no task was still running when the close raised
+
+
+def test_p1_a_pool_close_cancels_queued_tasks_and_waits_for_the_running_one() -> None:
+    pool = BoundedPool(1, "t030pp-one")
+    release, entered = threading.Event(), threading.Event()
+
+    def held() -> str:
+        entered.set()
+        assert release.wait(30)
+        return "ran"
+
+    first = pool.submit(held)
+    queued = pool.submit(lambda: "never")
+    assert entered.wait(30)
+    threading.Timer(0.2, release.set).start()
+    pool.close()
+    assert first.result(0) == "ran" and queued.cancelled()
+    pool.close()  # a second close does nothing
