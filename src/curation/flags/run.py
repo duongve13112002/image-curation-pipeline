@@ -260,6 +260,36 @@ def _committed_flags(store: Storage, settings: FlagsSettings, digest: str) -> Sh
     return state
 
 
+def eager_rep_digest(clusters_attempt: str, flags_attempt: str) -> str:
+    """The input digest of the eager representative stage: the S4 clusters attempt and the `flags` attempt."""
+    return digest_of("dedup_rep.input.v1", clusters_attempt, flags_attempt)
+
+
+def eager_s5_current(
+    store: Storage, settings: FlagsSettings, *, provider: InputProvider | None = None
+) -> tuple[ShardState, ShardState]:
+    """The committed (`flags`, representative) states of an eager profile, only when each carries the stage hash and
+    the input digest its runner resumes on (`run_flags`, `run_dedup_rep`); else `FlagsStale`. Reads only: the check of
+    a reader that runs no stage (the B2 comparison); the lazy counterpart is `chain.validate`."""
+    _eager_only(settings, "eager_s5_current")
+    src = provider or StorageFlagInputs(store, settings)
+    flags_state = _committed_flags(store, settings, src.digest())
+    clusters_attempt = src.clusters_attempt()
+    if flags_state is None or clusters_attempt is None:
+        raise FlagsStale("the `flags` stage or the S4 clusters phase has not committed; run S4 and S5 first")
+    rep = store.read_state(REP_STAGE, rep_shard_id())
+    if (
+        rep is None
+        or rep.stage_hash != rep_hash(settings)
+        or rep.input_digest != eager_rep_digest(clusters_attempt, flags_state.attempt_id)
+    ):
+        raise FlagsStale(
+            "the committed representative table is absent or was made from other inputs or another profile; "
+            "run S5 again"
+        )
+    return flags_state, rep
+
+
 def run_dedup_rep(
     store: Storage, settings: FlagsSettings, *, provider: InputProvider | None = None
 ) -> PhaseResult:
@@ -275,7 +305,7 @@ def run_dedup_rep(
         return PhaseResult(
             "dedup_rep", "not_run", "the S4 clusters phase has not committed (its thresholds are not fitted)"
         )
-    digest = digest_of("dedup_rep.input.v1", clusters_attempt, flags_state.attempt_id)
+    digest = eager_rep_digest(clusters_attempt, flags_state.attempt_id)
     stage_hash = rep_hash(settings)
     shard = rep_shard_id()
     verdict = store.resume_check(REP_STAGE, shard, stage_hash, digest)

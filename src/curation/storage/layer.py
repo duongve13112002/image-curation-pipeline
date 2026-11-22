@@ -155,33 +155,7 @@ class Storage:
             Path(project_root)
         )  # once: a relative root never meets a later cwd change
         counters = Counters()
-        scratch_root = _resolve_dir(project_root, settings.scratch.path, "storage.scratch.path")
-        scratch = ScratchCache(scratch_root, settings.scratch, counters, sleep=sleep)
-        try:
-            loc = parse_location(settings.data_root)
-        except StorageKeyError as exc:
-            raise StorageConfigError(f"storage.data_root: {exc}") from None
-        backend: StorageBackend
-        if settings.backend == "posix":
-            if loc.kind != "path" or settings.posix is None:
-                raise StorageConfigError(
-                    f"storage.backend 'posix' needs a filesystem path, not {settings.data_root!r}"
-                )
-            root = _resolve_dir(project_root, settings.data_root, "storage.data_root")
-            if _nested(root, scratch_root):
-                raise StorageConfigError(
-                    "storage.scratch.path and storage.data_root must not contain one another"
-                )
-            root.mkdir(parents=True, exist_ok=True)
-            backend = PosixBackend(root, settings.posix, counters, sleep)
-        else:
-            if loc.kind != "uri" or settings.object is None:
-                raise StorageConfigError(
-                    f"storage.backend 'object' needs s3://bucket/prefix, not {settings.data_root!r}"
-                )
-            width = max(settings.read.parallel_reads, settings.write.parallel_writes)
-            client = build_client(settings.object, project_root, pool_connections=width)
-            backend = ObjectBackend(client, loc.bucket, loc.prefix, settings.object, counters, scratch, sleep)
+        scratch, backend = cls._backend(settings, project_root, counters, sleep, create=True)
         process_id = uuid.uuid4().hex  # processes of one run never share a probe prefix or a record
         try:
             record = probe_mod.run_probes(backend, settings.object, run_id, process_id)
@@ -208,6 +182,76 @@ class Storage:
         layer.process_id = process_id
         layer.run_id = run_id
         return layer
+
+    @classmethod
+    def open_read_only(
+        cls,
+        settings: StorageSettings,
+        project_root: Path,
+        *,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> Storage:
+        """The layer over an EXISTING data root for a reader that must leave it untouched (the B2 comparison of two
+        finished runs): no probe object and no run record are written under the root, and a missing posix root is
+        refused, never created. No commit capability is recorded, so every commit is refused (`CapabilityError`).
+        Close it with `close()` (no run id: nothing is stored). The scratch directory, which is never inside the data
+        root, is still used by cached reads."""
+        project_root = fspath.resolve(Path(project_root))
+        counters = Counters()
+        scratch, backend = cls._backend(settings, project_root, counters, sleep, create=False)
+        capabilities: dict[str, probe_mod.Capability] = {}
+        if settings.backend == "object":
+            # A probe needs a written object. Ranged reads are what `open_listed` gates on; an endpoint without
+            # them fails the first such read with its own error instead of this record.
+            capabilities["range_get"] = probe_mod.Capability(
+                probe_mod.SUPPORTED, "not probed: a read-only layer writes no probe object"
+            )
+        record = CapabilityRecord(settings.backend, "", capabilities, "")
+        return cls(settings, backend, scratch, counters, record, project_root)
+
+    @staticmethod
+    def _backend(
+        settings: StorageSettings,
+        project_root: Path,
+        counters: Counters,
+        sleep: Callable[[float], None],
+        *,
+        create: bool,
+    ) -> tuple[ScratchCache, StorageBackend]:
+        """The scratch cache and the backend the profile selects. `create` makes a missing posix data root (a run);
+        without it a missing root is a configuration error (a read-only layer creates nothing under the root)."""
+        scratch_root = _resolve_dir(project_root, settings.scratch.path, "storage.scratch.path")
+        scratch = ScratchCache(scratch_root, settings.scratch, counters, sleep=sleep)
+        try:
+            loc = parse_location(settings.data_root)
+        except StorageKeyError as exc:
+            raise StorageConfigError(f"storage.data_root: {exc}") from None
+        if settings.backend == "posix":
+            if loc.kind != "path" or settings.posix is None:
+                raise StorageConfigError(
+                    f"storage.backend 'posix' needs a filesystem path, not {settings.data_root!r}"
+                )
+            root = _resolve_dir(project_root, settings.data_root, "storage.data_root")
+            if _nested(root, scratch_root):
+                raise StorageConfigError(
+                    "storage.scratch.path and storage.data_root must not contain one another"
+                )
+            if create:
+                root.mkdir(parents=True, exist_ok=True)
+            elif not root.is_dir():
+                raise StorageConfigError(
+                    f"storage.data_root {settings.data_root!r} is not an existing directory"
+                )
+            return scratch, PosixBackend(root, settings.posix, counters, sleep)
+        if loc.kind != "uri" or settings.object is None:
+            raise StorageConfigError(
+                f"storage.backend 'object' needs s3://bucket/prefix, not {settings.data_root!r}"
+            )
+        width = max(settings.read.parallel_reads, settings.write.parallel_writes)
+        client = build_client(settings.object, project_root, pool_connections=width)
+        return scratch, ObjectBackend(
+            client, loc.bucket, loc.prefix, settings.object, counters, scratch, sleep
+        )
 
     def close(self, run_id: str | None = None) -> None:
         """Store the final run record (capabilities and counters), then stop the pools and the client."""

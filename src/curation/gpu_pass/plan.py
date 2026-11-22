@@ -4,7 +4,7 @@ committed state is the input, stage state lives on shared storage, nothing is ke
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence, Set
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -101,6 +101,8 @@ def plan_late_jobs(store: Storage, settings: GpuPassSettings, wanted: Collection
     A shard with no wanted content still gets a job (an empty list): the parent commits it with no model work, so a
     reader finds one current late state per image shard. Reference shards get none: no reader of their scores exists."""
     jobs: list[ShardJob] = []
+    # hashed once: callers pass the sorted tuple of `wanted_of`, and a scan of it per image row is quadratic
+    selected = wanted if isinstance(wanted, Set) else frozenset(wanted)
     for job in plan_jobs(store, settings):
         state = store.read_state("decode", job.shard_id)
         if state is None or state.attempt_id != job.decode_attempt_id:
@@ -108,7 +110,8 @@ def plan_late_jobs(store: Storage, settings: GpuPassSettings, wanted: Collection
         key = next(f.key for f in state.files if f.key.rpartition("/")[2] == "features.parquet")
         with store.open_parquet(state, key) as pf:
             held = pf.read(columns=["content_id"]).column("content_id").to_pylist()
-        cids = tuple(sorted({c for c in held if c in wanted}))
+        # sorted per shard: the digest binds this list
+        cids = tuple(sorted({c for c in held if c in selected}))
         thumbnail_digest = projected_digest(
             store, state, "features.parquet", ("content_id", "thumb_shard", "thumb_offset"), thumbnails=True
         )

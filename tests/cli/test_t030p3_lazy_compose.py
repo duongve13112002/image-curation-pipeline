@@ -128,10 +128,18 @@ def test_r6_r7_the_decision_reader_of_decide_review_and_apply_gets_the_hook_only
         ds, concepts = compose._decision_parts(config)
         return compose.decision_inputs(object(), config, ds, concepts)
 
-    assert reader(ready)._lazy is None
+    eager = reader(ready)
+    assert eager._lazy is None and isinstance(eager._routing, RoutingReader)
     assert compose.lazy_hooks(object(), load_profile(ready, project_root=root)) is None
-    hook = reader(lazy)._lazy
+    bound = reader(lazy)
+    hook = bound._lazy
     assert hook is not None and hook.__func__ is chain.Hooks.decided
+    # fix round 1 (P3C1): S8 reads the routing through the reader S7 uses, over S6 inputs with the election hook
+    routing = bound._routing
+    assert isinstance(routing, CurrentRoutingReader) and isinstance(routing._reader, RoutingReader)
+    assert routing._reader.source_ids == tuple(bound.source_ids)
+    s6_inputs: Any = routing._inputs
+    assert s6_inputs._election.__self__.__class__ is chain.Hooks
 
 
 def test_the_timing_schedule_is_the_mode_of_the_profile_and_not_verified_on_a_root_with_no_s2_shard(

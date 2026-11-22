@@ -375,6 +375,13 @@ def test_r6_r9_s8_reads_flags_and_the_election_only_when_the_whole_chain_is_curr
             chunk_set=None,
             rep_stage_hash=rep_hash(lz.flags_settings),
             lazy=lazy,
+            routing=lambda routing_reader: routing_reader,  # LABELLED pass-through: no routing is read here
+        )
+
+    with pytest.raises(DecisionInputError, match="given together"):
+        # a lazy reader without the current-routing binding would read any committed index (review finding P3C1)
+        StorageDecisionInputs(
+            lz.store, ["s"], cast(Any, None), chunk_set=None, rep_stage_hash="sha256:x", lazy=hooks.decided
         )
 
     snap = current(lz)

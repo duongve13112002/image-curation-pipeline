@@ -1,7 +1,8 @@
 """B2 harness (T-030 Part 3, item 6; design D5): compare the committed tables of two finished runs ("arms").
 
 An arm is one data root scored under one profile. The harness reads state files and tables through the pipeline's
-own storage layer and stage checks, runs no stage and no model, and writes one JSON report (`--out`).
+own storage layer and stage checks, runs no stage and no model, and writes one JSON report (`--out`). The roots are
+opened read-only (`Storage.open_read_only`): no probe object and no run record are written under them.
 
 Rules (tasks/active/T-030.md, D5 of design reviews 1 to 3):
 - A comparison across modes joins on the logical key; the physical stage, `stage_hash`, `run_id` and `config_hash`
@@ -36,10 +37,12 @@ from typing import Any
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from curation.concepts import ConceptsSettings, open_chain
 from curation.dedup import DedupSettings, current_clusters
 from curation.dedup.tables import CLUSTERS_FILE, CLUSTERS_STAGE
-from curation.flags import FlagsSettings, chain, flags_hash, rep_hash
+from curation.flags import FlagsSettings, chain
 from curation.flags.filters import filter_signals
+from curation.flags.run import eager_s5_current
 from curation.flags.settings import FILTER_NAMES, filter_settings
 from curation.flags.tables import ALL_SHARD, FLAGS_FILE, FLAGS_STAGE, REP_FILE, REP_STAGE, rep_shard_id
 from curation.gpu_pass.plan import LATE_STAGE, STAGE, plan_jobs, plan_late_jobs
@@ -207,7 +210,8 @@ def _shards(store: Any, stage: str) -> list[str]:
 
 class Arm:
     """One data root and the profile mapping it was scored under. `s4` is the S4 currency check of the arm (default:
-    `dedup.current_clusters`); `run_id` and `config_hash` are what E5b expects in the rows of `decide`."""
+    `dedup.current_clusters`); `concepts` the S3 settings its S3 reader runs under (default: those of `values`);
+    `run_id` and `config_hash` are what E5b expects in the rows of `decide`."""
 
     def __init__(
         self,
@@ -218,9 +222,11 @@ class Arm:
         run_id: str | None = None,
         config_hash: str | None = None,
         s4: Callable[[], Any] | None = None,
+        concepts: Any = None,
     ) -> None:
         self.name, self.store, self.values = name, store, values
         self.run_id, self.config_hash = run_id, config_hash
+        self._concepts = concepts
         self.mode = schedule_mode(values)
         if self.mode not in (SCHEDULE_EAGER, SCHEDULE_LAZY):
             raise CompareError(f"arm {name}: gpu_pass.schedule.mode is {self.mode!r}")
@@ -329,9 +335,25 @@ class Arm:
         state = self._state(FLAGS_STAGE, shard_id_for(FLAGS_STAGE, ALL_SHARD))
         return _file_rows(self.store, state, FLAGS_FILE) or []
 
+    @cached_property
+    def s3(self) -> list[tuple[str, str, list[Row]]]:
+        """(source id, stage hash of the state, its `concept_scores` rows) per S3 score shard of every folder-mode
+        source, in listing order. The states are the ones the production S3 reader pins (`concepts.open_chain`: it
+        refuses a shard of another stage hash or input digest), never a listing of what the root holds."""
+        settings = self._concepts if self._concepts is not None else ConceptsSettings.from_values(self.values)
+        out: list[tuple[str, str, list[Row]]] = []
+        for source in settings.sources:
+            for state in open_chain(self.store, settings, source.id).scores:
+                out.append((source.id, state.stage_hash, _file_rows(self.store, state, CONCEPT_FILE) or []))
+        return out
+
+    @property
+    def concept_rows(self) -> list[Row]:
+        return [row for _, _, rows in self.s3 for row in rows]
+
     def stage_rows(self, stage: str, name: str) -> list[Row]:
         """The rows of file `name` over every committed state of `stage` (a stage whose shard ids the harness cannot
-        plan: S3, S4, S6, S7, S8; a B2 root is fresh, so every state it holds belongs to the run)."""
+        plan: S4, S6, S7, S8; a B2 root is fresh, so every state it holds belongs to the run)."""
         rows: list[Row] = []
         for shard in _shards(self.store, stage):
             state = self.store.read_state(stage, shard)
@@ -378,8 +400,9 @@ def e0(a: Arm, b: Arm, limit: int) -> dict[str, Any]:
         ia, dup_a = _index([r for _, _, r in a.vectors[name]], VECTOR_KEY, VECTOR_PAYLOAD, f"{a.name} {name}")
         ib, dup_b = _index([r for _, _, r in b.vectors[name]], VECTOR_KEY, VECTOR_PAYLOAD, f"{b.name} {name}")
         parts[name] = {**_diff(ia, ib, limit), "duplicate_keys": [dup_a, dup_b]}
-    for stage, name in ((CONCEPT_STAGE, CONCEPT_FILE), (CLUSTERS_STAGE, CLUSTERS_FILE)):
-        parts[name] = {**_whole_rows(a.stage_rows(stage, name), b.stage_rows(stage, name), limit)}
+    parts[CONCEPT_FILE] = {**_whole_rows(a.concept_rows, b.concept_rows, limit)}
+    clusters = [arm.stage_rows(CLUSTERS_STAGE, CLUSTERS_FILE) for arm in (a, b)]
+    parts[CLUSTERS_FILE] = {**_whole_rows(clusters[0], clusters[1], limit)}
     ok = all(_equal(d) and not any(d.get("duplicate_keys", ())) for d in parts.values())
     return _verdict({"tables": parts}, ok)
 
@@ -490,16 +513,20 @@ def _provenance(arm: Arm) -> dict[str, Any]:
             arm.s4()
         except Exception as exc:  # noqa: BLE001 - any refusal of the S4 check is this check's verdict
             problems.append(f"{CLUSTERS_STAGE}: {exc}")
-        s5 = (
-            (REP_STAGE, rep_shard_id(), rep_hash(fs)),
-            (FLAGS_STAGE, shard_id_for(FLAGS_STAGE, ALL_SHARD), flags_hash(fs)),
+        try:
+            eager_s5_current(arm.store, fs)
+        except Exception as exc:  # noqa: BLE001 - any refusal of the S5 check is this check's verdict
+            problems.append(f"{FLAGS_STAGE}, {REP_STAGE}: {exc}")
+        out["s5_check"] = (
+            "stage hash and input digest of `flags` and the election, as the runners derive them"
         )
-        for stage, shard, expected in s5:
-            state = arm.store.read_state(stage, shard)
-            if state is None or state.stage_hash != expected:
-                problems.append(f"{stage}: {'no_state_file' if state is None else 'stage_hash_mismatch'}")
-        out["s5_check"] = "stage hash only: eager has no chain reader, the input digest is not re-derived"
-    tables = {SCORES_FILE: arm.scores, **arm.vectors}
+    s3: list[tuple[str, str, Row]] = []
+    try:
+        s3 = [(CONCEPT_STAGE, shash, row) for _, shash, rows in arm.s3 for row in rows]
+        out["s3_score_shards"] = len(arm.s3)
+    except Exception as exc:  # noqa: BLE001 - any refusal of the S3 reader is this check's verdict
+        problems.append(f"{CONCEPT_STAGE}: {exc}")
+    tables = {SCORES_FILE: arm.scores, **arm.vectors, CONCEPT_FILE: s3}
     wrong = {n: sum(1 for _, h, r in rows if r["stage_hash"] != h) for n, rows in tables.items()}
     out["rows_with_another_stage_hash"] = wrong
     problems += [
@@ -671,7 +698,8 @@ def _same_root(name: str, given: str, configured: str, project_root: Path) -> No
     if given == configured:
         return
     want = Path(configured) if Path(configured).is_absolute() else project_root / configured
-    got = Path(given) if Path(given).is_absolute() else Path.cwd() / given
+    # both sides against the project root, as the storage layer resolves the profile's value (never the cwd)
+    got = Path(given) if Path(given).is_absolute() else project_root / given
     if want.resolve() != got.resolve():
         raise CompareError(
             f"arm {name}: --{name} is {given!r} but its profile's storage.data_root is {configured!r}"
@@ -679,8 +707,8 @@ def _same_root(name: str, given: str, configured: str, project_root: Path) -> No
 
 
 def open_arm(name: str, profile: Path, root: str, run_id: str, project_root: Path) -> Arm:
-    """The arm of `profile`, opened through the pipeline's storage layer (its `open` and `close` are the only calls
-    here that are not plain reads)."""
+    """The arm of `profile`, opened read-only through the pipeline's storage layer: no capability probe and no run
+    record are written under the compared root, and a missing root is refused, never created."""
     from curation.profile import load_profile, thaw
     from curation.storage import Storage, StorageSettings
 
@@ -689,7 +717,7 @@ def open_arm(name: str, profile: Path, root: str, run_id: str, project_root: Pat
     )
     settings = StorageSettings.from_config(config)
     _same_root(name, root, settings.data_root, project_root)
-    store = Storage.open(settings, project_root, run_id)
+    store = Storage.open_read_only(settings, project_root)
     return Arm(name, store, thaw(config.values), run_id=run_id, config_hash=config.config_hash())
 
 
@@ -728,7 +756,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     finally:
         for arm in arms:
-            arm.store.close(arm.run_id)
+            arm.store.close()  # no run id: a read-only layer stores no run record
     for name, check in report["checks"].items():
         print(f"{name}: {check['result']}")
     print(f"verdict: {json.dumps(report['verdict'], sort_keys=True)}")

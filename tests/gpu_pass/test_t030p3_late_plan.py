@@ -130,6 +130,32 @@ def test_late_jobs_hold_the_wanted_contents_of_each_image_shard_and_bind_the_lis
     assert plan_late_jobs(store, lazy, wanted) == jobs  # deterministic
     # a content no shard holds selects nothing
     assert [j.content_ids for j in plan_late_jobs(store, lazy, {"sha256:absent"})] == [(), (), ()]
+    # the sorted tuple `wanted_of` returns, in any order, plans the same jobs (and digests) as the set
+    as_tuple = tuple(sorted(wanted))
+    assert plan_late_jobs(store, lazy, as_tuple) == plan_late_jobs(store, lazy, as_tuple[::-1]) == jobs
+
+
+def test_p3c3_a_wanted_tuple_is_hashed_once_and_never_scanned_per_image_row(root: Path) -> None:
+    """Fix round 1 (review finding P3C3): the callers hand the planner a tuple; a membership scan of it per image row
+    costs rows x contents comparisons. Counted here with a string type that records every `==`."""
+    store, _, _ = build_decoded(root, count=10)
+    lazy = _settings(root, "lazy")
+
+    class Counted(str):
+        checks = 0
+        __hash__ = str.__hash__
+
+        def __eq__(self, other: object) -> bool:
+            Counted.checks += 1
+            return super().__eq__(other)
+
+    counts = []
+    for size in (100, 200):
+        absent = tuple(Counted(f"sha256:{i:064x}") for i in range(size))  # contents held by no shard here
+        Counted.checks = 0
+        assert [j.content_ids for j in plan_late_jobs(store, lazy, absent)] == [(), (), ()]
+        counts.append(Counted.checks)
+    assert counts == [0, 0]  # a tuple scan makes one comparison per (image row, wanted content)
 
 
 def test_the_late_stage_cannot_be_listed_for_adoption_and_the_refusal_names_it(root: Path) -> None:

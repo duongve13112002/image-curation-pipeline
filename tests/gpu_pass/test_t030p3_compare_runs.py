@@ -12,6 +12,7 @@ import math
 import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -53,9 +54,14 @@ def roots(tmp_path_factory: pytest.TempPathFactory) -> dict[str, tuple[Any, dict
     }
 
 
+# LABELLED DOUBLE of the S3 settings: the fixture profile has no `concepts` block and no folder-mode source, so the
+# S3 reader has no shard to pin (the S3 path is covered on the full chain, `tests/concepts/test_t030p3_lazy_full.py`)
+NO_S3 = SimpleNamespace(sources=())
+
+
 def _arm(roots: dict[str, Any], name: str, **kw: Any) -> Any:
     store, vals = roots[name]
-    return cr.Arm(name, store, vals, **kw)
+    return cr.Arm(name, store, vals, concepts=NO_S3, **kw)
 
 
 def _results(report: dict[str, Any]) -> dict[str, str]:
@@ -211,7 +217,7 @@ def test_main_writes_the_report_and_its_exit_code_follows_the_verdict(
 
     def open_arm(name: str, profile: Path, root: str, run_id: str, project_root: Path) -> Any:
         store, vals = roots[profile.name]  # the "profile" argument names the fixture arm
-        return cr.Arm(name, Open(store), vals, run_id=run_id)
+        return cr.Arm(name, Open(store), vals, run_id=run_id, concepts=NO_S3)
 
     monkeypatch.setattr(cr, "open_arm", open_arm)
 
@@ -224,7 +230,7 @@ def test_main_writes_the_report_and_its_exit_code_follows_the_verdict(
     printed = capsys.readouterr().out
     assert "E3a: pass" in printed and "E4a: not_run" in printed and f"report: {out}" in printed
     assert json.loads(out.read_text(encoding="utf-8"))["verdict"]["score_tables"] == "pass"
-    assert closed == ["run-a", "run-b"]
+    assert closed == ["None", "None"]  # closed with no run id: a read-only layer stores no run record
     assert cr.main(argv("lazy", out)) == 2 and "never overwritten" in capsys.readouterr().err
     assert cr.main(argv("lazy", tmp_path / "n.json", "--examples", "-1")) == 2
     assert not (tmp_path / "n.json").exists()
@@ -235,8 +241,63 @@ def test_main_writes_the_report_and_its_exit_code_follows_the_verdict(
     assert verdict == {"score_tables": "pass", "decisions": "fail"}
 
 
-def test_the_given_root_must_be_the_data_root_of_the_profile(tmp_path: Path) -> None:
+def test_the_given_root_must_be_the_data_root_of_the_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     cr._same_root("a", "data/x", "data/x", tmp_path)
     cr._same_root("a", str(tmp_path / "data" / "x"), "data/x", tmp_path)
     with pytest.raises(cr.CompareError, match="storage.data_root is 'data/x'"):
         cr._same_root("a", str(tmp_path / "data" / "y"), "data/x", tmp_path)
+    # fix round 1 (Gemini P3): a relative `--a` is a path under the project root, whatever the working directory
+    elsewhere = tmp_path / "cwd"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    cr._same_root("a", "data/x", str(tmp_path / "data" / "x"), tmp_path)
+    with pytest.raises(cr.CompareError, match="--a is 'data/x'"):
+        cr._same_root("a", "data/x", str(elsewhere / "data" / "x"), tmp_path)
+
+
+def _files(root: Path) -> dict[str, tuple[int, int]]:
+    return {
+        p.relative_to(root).as_posix(): (p.stat().st_size, p.stat().st_mtime_ns)
+        for p in sorted(root.rglob("*"))
+        if p.is_file()
+    }
+
+
+def test_p3c5_an_arm_is_opened_read_only_and_nothing_is_written_under_its_root(
+    roots: dict[str, Any], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix round 1 (review finding P3C5): `open_arm` writes no probe object and no run record under a compared root,
+    creates no missing root, and its layer refuses a commit."""
+    import dataclasses
+
+    import curation.profile as profile_mod
+    from curation.storage import CapabilityError, Storage, StorageConfigError, StorageSettings
+
+    store, vals = roots["lazy"]
+    data_root = Path(store.backend.root)
+
+    class Loaded:  # LABELLED DOUBLE of a loaded profile: the fixture's values and the storage settings of its store
+        values = vals
+
+        def config_hash(self) -> str:
+            return "sha256:fixture"
+
+    monkeypatch.setattr(profile_mod, "load_profile", lambda path, project_root: Loaded())
+    monkeypatch.setattr(StorageSettings, "from_config", classmethod(lambda cls, config: store.settings))
+    before = _files(data_root)
+    assert len(before) > 0
+    arm = cr.open_arm("b", tmp_path / "profile.yaml", str(data_root), "run-b", store.project_root)
+    try:
+        assert len(arm.jobs) > 0 and len(arm.rep_rows) > 0  # real reads through the read-only layer
+        assert arm.store.run_id is None and arm.store.process_id == ""
+        with pytest.raises(CapabilityError):
+            arm.store.require(arm.store.commit_capability)
+    finally:
+        arm.store.close()
+    assert _files(data_root) == before  # no `registry/storage` record, no `registry/probes` object
+    absent = tmp_path / "absent"
+    with pytest.raises(StorageConfigError, match="not an existing directory"):
+        Storage.open_read_only(dataclasses.replace(store.settings, data_root=str(absent)), store.project_root)
+    assert not absent.exists()

@@ -88,6 +88,15 @@ def lazy_hooks(store: Any, config: Any) -> Any:
     return Hooks(store, flags, lambda: current_clusters(store, dedup))
 
 
+def current_routing(store: Any, router: Any, inputs: Any) -> Callable[[Any], Any]:
+    """The one routing binding of a lazy profile, for S7 and for the S8 reader (which S9, the review export and the
+    apply check share): wraps a `RoutingReader` so it reads only the index of the routing S6 would compute now from
+    `inputs` (the S6 reader, with the election hook) under the `router` settings."""
+    from curation.router.run import CurrentRoutingReader
+
+    return lambda reader: CurrentRoutingReader(reader, store, router, inputs)
+
+
 def run_aesthetic_vlm_stage(store: Any, config: Any, settings: Any, shards: Any, root: Path) -> Any:
     from curation.aesthetic.vlm_stage import run_from_profile
 
@@ -589,9 +598,7 @@ def _route(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], 
         # S7 reads the router index through one reader: it refuses an index built for other sources and pins the attempt
         reader: Any = RoutingReader(store, concepts.gpu.source_ids)
         if hooks is not None:
-            from curation.router.run import CurrentRoutingReader
-
-            reader = CurrentRoutingReader(reader, store, router, inputs)
+            reader = current_routing(store, router, inputs)(reader)
         s7_inputs = StorageStageInputs(store, stage, reader, inputs.concepts)
         from curation.router.tables import STAGE as ROUTER
         from curation.vlm.stage_answers import STAGE as VLM_ANSWERS
@@ -634,13 +641,22 @@ def decision_inputs(
     from curation.decision import StorageDecisionInputs
 
     hooks = lazy_hooks(store, config)  # None under eager: the reader is then exactly the one it was
+    rep = _rep_stage_hash(config) if rep_stage_hash is None else rep_stage_hash
+    routing = None
+    if hooks is not None:
+        # lazy: S8 reads the routing through the same current-routing reader as S7, over the S6 inputs of this profile
+        from curation.router import RouterSettings, StorageInputs
+
+        s6_inputs = StorageInputs(store, concepts, rep, election=hooks.election)
+        routing = current_routing(store, RouterSettings.from_config(config), s6_inputs)
     return StorageDecisionInputs(
         store,
         [s.id for s in ds.sources],
         concepts,
         chunk_set=ds.chunk_set,
-        rep_stage_hash=_rep_stage_hash(config) if rep_stage_hash is None else rep_stage_hash,
+        rep_stage_hash=rep,
         lazy=None if hooks is None else hooks.decided,
+        routing=routing,
     )
 
 

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -20,7 +21,7 @@ import pytest
 import test_rootfree_chain as rc
 
 import c_helpers
-from curation.decision import run_decisions
+from curation.decision import DecisionNotRun, run_decisions
 from curation.decision.inputs import StorageDecisionInputs, rebuild_queue
 from curation.dedup.tables import CLUSTERS_FILE, CLUSTERS_SCHEMA, CLUSTERS_STAGE, EDGES_FILE, EDGES_SCHEMA
 from curation.export import read_manifest, run_export
@@ -127,6 +128,8 @@ class LazyRun:
             chunk_set=None,
             rep_stage_hash=rep_hash(self.fs),
             lazy=self.hooks.decided,
+            # as `cli.compose.decision_inputs`: the reader S7 uses, over the S6 inputs of the profile
+            routing=lambda reader: CurrentRoutingReader(reader, self.p.store, self.rs, self.router_inputs()),
         )
 
     def decide(self) -> list[dict[str, Any]]:
@@ -246,8 +249,18 @@ def test_r4_r5_s6_and_s7_refuse_a_stale_election_and_stale_routing(both: tuple[L
     assert len(lazy.decide()) > 0
 
 
+def _eager_s3(eager_project: Any) -> Any:
+    """The S3 settings of the eager project: its `settings()` reads `c_helpers.gp_values` when called, which the `both`
+    fixture leaves on the lazy profile."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(c_helpers, "gp_values", _profile("eager"))
+        return eager_project.settings()
+
+
 def _harness() -> Any:
-    path = Path(__file__).resolve().parents[2] / "tools" / "bench" / "compare_runs.py"
+    # T030_COMPARE_TOOL: a scratch copy of the tool (targeted mutation runs never edit the tool in place)
+    default = Path(__file__).resolve().parents[2] / "tools" / "bench" / "compare_runs.py"
+    path = Path(os.environ.get("T030_COMPARE_TOOL") or default)
     spec = importlib.util.spec_from_file_location("t030_compare_runs_full", path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
@@ -271,8 +284,12 @@ def test_item6_arm_b_of_the_b2_harness_on_the_two_chains(both: tuple[LazyRun, An
         return state
 
     def arms(**kw: Any) -> tuple[Any, Any]:
-        a = cr.Arm("eager", eager_project.store, _profile("eager")(eager_project.root), s4=eager_s4, **kw)
-        return a, cr.Arm("lazy", lazy.p.store, _profile("lazy")(lazy.p.root), s4=lazy.s4, **kw)
+        # `concepts`: the S3 settings of each project (the fixture's S5 values carry no `concepts` block)
+        e, lz = eager_project, lazy.p
+        a = cr.Arm("eager", e.store, _profile("eager")(e.root), s4=eager_s4, concepts=_eager_s3(e), **kw)
+        return a, cr.Arm(
+            "lazy", lz.store, _profile("lazy")(lz.root), s4=lazy.s4, concepts=lz.settings(), **kw
+        )
 
     a, b = arms(run_id=rc.RUN)
     report = cr.compare(a, b, arm_b=True, examples=3)
@@ -302,3 +319,172 @@ def test_item6_arm_b_of_the_b2_harness_on_the_two_chains(both: tuple[LazyRun, An
         check = report["checks"][name]
         assert check["result"] == "inconclusive" and check["measured"] == "pass"
     assert report["verdict"]["decisions"] == "inconclusive"
+
+
+# ---- fix round 1 after code review 1: P3C1, P3C2 (routing bound to the chain), P3C4 (harness provenance) ----------
+STALE_ROUTING = "is not committed for the current representatives"
+
+
+def _decision_settings() -> Any:
+    dv = rc.values()
+    dv["input"]["sources"] = [{"id": rc.SRC, "mode": "folder"}]
+    return rc.settings(dv)
+
+
+def _singletons(lazy: LazyRun) -> None:
+    """LABELLED S4 DOUBLE: every content its own cluster (one representative more than `_merged`)."""
+    p = lazy.p
+    state = lazy.s4()
+    rows = _rows(p.store, CLUSTERS_STAGE, state.shard, CLUSTERS_FILE)
+    for row in rows:
+        row.update(cluster_id=row["content_id"], cluster_size=1)
+    with p.store.shard_writer(CLUSTERS_STAGE, state.shard, state.stage_hash, "sha256:s4-singletons") as w:
+        w.write_parquet(CLUSTERS_FILE, pa.Table.from_pylist(rows, schema=CLUSTERS_SCHEMA))
+        w.write_parquet(EDGES_FILE, EDGES_SCHEMA.empty_table())
+
+
+def _recommit(
+    store: Any, state: Any, *, stage_hash: str | None = None, input_digest: str | None = None
+) -> None:
+    """The same file bytes committed again under another stage hash or input digest (a stale state)."""
+    with store.shard_writer(
+        state.stage, state.shard, stage_hash or state.stage_hash, input_digest or state.input_digest
+    ) as w:
+        for f in state.files:
+            w.write_bytes(f.key.rpartition("/")[2], store.read_listed(state, f.key))
+
+
+def test_p3c1_s8_s9_and_the_s8_digest_refuse_a_routing_made_from_an_older_election(
+    both: tuple[LazyRun, Any, Any],
+) -> None:
+    lazy, _, _ = both
+    p = lazy.p
+    ds = _decision_settings()
+    lazy.score()
+    # S6 never ran (no calibrator, no index): the currency check cannot pass, S8 is `not_run`, nothing raises
+    assert run_decisions(p.store, ds, lazy.decision_inputs(), run_id=rc.RUN).status == "not_run"
+    lazy.route()
+    before = chain.validate(p.store, lazy.fs, lazy.s4, chain.L5)
+    _singletons(lazy)
+    run_lazy_election(p.store, lazy.fs, lazy.s4)
+    lazy.late()
+    run_lazy_flags(p.store, lazy.fs, lazy.s4)
+    # L0 to L5 are current: only the routing is older
+    now = chain.validate(p.store, lazy.fs, lazy.s4, chain.L5)
+    assert (len(before.wanted), len(now.wanted)) == (4, 5)
+    # the digest S8, the review export and the apply check bind, and the tables S8 decides on
+    for read in (lambda r: r.global_digest(), lambda r: r.routing()):
+        with pytest.raises(DecisionNotRun, match=STALE_ROUTING):
+            read(lazy.decision_inputs())
+    s8 = run_decisions(p.store, ds, lazy.decision_inputs(), run_id=rc.RUN)
+    assert s8.status == "not_run" and STALE_ROUTING in s8.detail and "python -m curation route" in s8.detail
+    s9 = run_export(p.store, rc.export_settings(), ds, lazy.decision_inputs(), run_id=rc.RUN)
+    assert s9.status == "not_run"
+    assert not list(p.root.rglob("exports/**/manifest.parquet"))
+    lazy.route()
+    assert len(lazy.decide()) == 5
+
+
+def test_p3c2_s7_and_s8_refuse_the_older_index_when_s6_stopped_before_its_index(
+    both: tuple[LazyRun, Any, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from curation.decode import DecodeSettings
+    from curation.router import run as router_run
+    from stage_helpers import profile_values, run_inline
+
+    lazy, _, _ = both
+    p = lazy.p
+    lazy.score()
+    lazy.route()
+    old = router_run.plan_routing(p.store, lazy.rs, lazy.router_inputs(), None)
+    old_rows = sum(t.num_rows for t in RoutingReader(p.store, [rc.SRC])()[0])
+    # the same contents and concepts under new paths and a shard size of 1: every image listing shard changes
+    for path in sorted((p.root / "in").rglob("*.jpg")):
+        if path.parent.name != "reference":
+            path.rename(path.with_name("renamed-" + path.name))
+    values = profile_values(p.root, p.root / "in")
+    values["runtime"]["shard_size"] = 1
+    run_inline(p.store, DecodeSettings.from_values(values))
+    plan = FaultPlan(str(p.log_dir))
+    c_helpers.run_pass(
+        p.store, p.gpu, plan, factory=c_helpers.factory_for(plan), reference_rules=p.settings().rules
+    )
+    rc.run(p)
+    _singletons(lazy)
+    run_lazy_election(p.store, lazy.fs, lazy.s4)
+    new = router_run.plan_routing(p.store, lazy.rs, lazy.router_inputs(), None)
+    assert (len(old.jobs), len(new.jobs)) == (2, 5)
+    assert not {j[2] for j in old.jobs} & {j[2] for j in new.jobs}
+
+    def no_index(*args: Any) -> None:
+        raise OSError("LABELLED FAULT: the index write fails")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(router_run, "write_index", no_index)
+        with pytest.raises(OSError, match="LABELLED FAULT"):
+            lazy.route()
+
+    def s7() -> tuple[list[pa.Table], str]:
+        return CurrentRoutingReader(
+            RoutingReader(p.store, [rc.SRC]), p.store, lazy.rs, lazy.router_inputs()
+        )()
+
+    # the 5 new shards are committed and pass the guard; the committed index still lists the 2 old ones
+    assert len(router_run.routing_current(p.store, lazy.rs, lazy.router_inputs()).shards) == 5
+    refusal = r"lists 2 routing shard\(s\) of another S6 run, not the 5 committed"
+    with pytest.raises(RouterInputError, match=refusal):
+        s7()  # S7 builds no request from the 4 rows of the older index
+    with pytest.raises(DecisionNotRun, match=refusal):
+        lazy.decision_inputs().routing()
+    lazy.route()  # resumes the 5 shards and writes the index
+    assert (old_rows, sum(t.num_rows for t in s7()[0])) == (4, 5)
+    assert sum(t.num_rows for t in lazy.decision_inputs().routing()) == 5
+
+
+def test_p3c4_the_harness_fails_a_stale_s3_shard_and_an_eager_s5_made_from_other_inputs(
+    both: tuple[LazyRun, Any, Any],
+) -> None:
+    from curation.concepts import ConceptsStale, open_chain
+
+    lazy, eager, _ = both
+    lazy.score()
+    cr = _harness()
+
+    def eager_s4() -> Any:  # LABELLED S4 CURRENCY DOUBLE, as `LazyRun.s4`
+        return eager.store.read_state(CLUSTERS_STAGE, rc.S4_SHARD)
+
+    def checks() -> tuple[dict[str, Any], str]:
+        a = cr.Arm(
+            "eager", eager.store, _profile("eager")(eager.root), s4=eager_s4, concepts=_eager_s3(eager)
+        )
+        b = cr.Arm(
+            "lazy", lazy.p.store, _profile("lazy")(lazy.p.root), s4=lazy.s4, concepts=lazy.p.settings()
+        )
+        report = cr.compare(a, b, arm_b=False, examples=2)
+        return report["checks"], report["verdict"]["score_tables"]
+
+    found, verdict = checks()
+    assert verdict == "pass", json.dumps(
+        {k: v for k, v in found.items() if v["result"] != "pass"}, default=str
+    )
+    assert found["E5a"]["a"]["s3_score_shards"] == found["E5a"]["b"]["s3_score_shards"] == 2
+    assert found["E0"]["tables"][cr.CONCEPT_FILE]["a_keys"] > 0
+    assert found["E5a"]["a"]["rows_with_another_stage_hash"][cr.CONCEPT_FILE] == 0
+    # lazy S3: one score shard committed again under a foreign stage hash, table bytes unchanged
+    old = open_chain(lazy.p.store, lazy.p.settings(), rc.SRC).scores[0]
+    _recommit(lazy.p.store, old, stage_hash="sha256:other-profile")
+    with pytest.raises(ConceptsStale):
+        open_chain(lazy.p.store, lazy.p.settings(), rc.SRC)
+    found, verdict = checks()
+    assert verdict == "fail" and found["E5a"]["a"]["result"] == "pass"
+    assert found["E0"]["result"] == "fail" and "ConceptsStale" in found["E0"]["error"]
+    problems = found["E5a"]["b"]["problems"]
+    assert found["E5a"]["b"]["result"] == "fail" and len(problems) == 1, problems
+    assert problems[0].startswith(cr.CONCEPT_STAGE)
+    # eager S5: the election, then `flags`, committed again under their own stage hash for other inputs
+    for stage, shard in ((REP_STAGE, rep_shard_id()), (FLAGS_STAGE, shard_id_for(FLAGS_STAGE, ALL_SHARD))):
+        state = eager.store.read_state(stage, shard)
+        _recommit(eager.store, state, input_digest="sha256:other-inputs")
+        problems = checks()[0]["E5a"]["a"]["problems"]
+        assert len(problems) == 1 and "other inputs" in problems[0], problems
+        _recommit(eager.store, state)  # the stored digest again, so the next stage is the only stale one
