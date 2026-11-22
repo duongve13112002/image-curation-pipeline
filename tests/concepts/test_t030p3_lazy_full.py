@@ -660,6 +660,14 @@ def test_p3r1_1_arm_b_refuses_stale_s6_s8_and_s9_states_and_reads_only_the_confi
     lazy.decide()
     checks, verdict = report()
     assert verdict["decisions"] == "pass" and results(checks) == passing
+    latest = json.loads(p.store.backend.read("exports/latest.json"))
+    published_report = p.root / "data" / latest["report"]
+    report_bytes = published_report.read_bytes()
+    published_report.write_bytes(report_bytes[:-1] + bytes([report_bytes[-1] ^ 1]))
+    checks, verdict = report()
+    assert checks["E4c"]["result"] == "fail" and verdict["decisions"] == "fail"
+    published_report.write_bytes(report_bytes)
+    assert report()[1]["decisions"] == "pass"
     manifest = p.root / "data" / "exports" / rc.RUN / rc.SRC / "manifest.parquet"
     data = manifest.read_bytes()
     manifest.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))  # same size, one bit changed in place

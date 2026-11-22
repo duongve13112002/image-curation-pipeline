@@ -50,7 +50,7 @@ from curation.dedup.tables import CLUSTERS_FILE, CLUSTERS_STAGE
 from curation.export import LATEST_KEY, read_manifest
 from curation.export.run import SHARD as EXPORT_SHARD
 from curation.export.run import STAGE as EXPORT_STAGE
-from curation.export.run import aesthetic_parts, expected_latest, input_digest
+from curation.export.run import _current_latest, aesthetic_parts, expected_latest, input_digest
 from curation.flags import FlagsSettings, chain
 from curation.flags.filters import filter_signals
 from curation.flags.run import eager_s5_current
@@ -453,6 +453,9 @@ class Arm:
             if len(data) != entry["size"] or hashlib.sha256(data).hexdigest() != entry["sha256"]:
                 raise CompareError(f"arm {self.name}: {key} is not the manifest the committed S9 shard lists")
             rows += [{**r, SOURCE: source} for r in read_manifest(data, name=key).to_pylist()]
+        state = self.store.read_state(EXPORT_STAGE, EXPORT_SHARD)
+        if state is None or _current_latest(self.store, state, want) is None:
+            raise CompareError(f"arm {self.name}: published S9 files do not match the committed shard")
         return rows
 
     def describe(self) -> dict[str, Any]:
