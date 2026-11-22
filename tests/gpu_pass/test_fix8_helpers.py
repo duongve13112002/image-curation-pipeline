@@ -7,10 +7,12 @@ pipe; e: concurrency the code creates; f: a cooperative `Cancelled` in flight) o
 
 from __future__ import annotations
 
+import gc
 import subprocess
 import sys
 import threading
 import time
+import weakref
 from collections.abc import Iterator
 from types import SimpleNamespace
 from typing import Any
@@ -35,6 +37,10 @@ STOP_TRIES = timing.SAMPLER_STOP_TRIES
 def _no_owned_probe() -> Iterator[None]:
     yield
     devices._owned.clear()
+    # absent on `a03e03b`: the review 9 tests then fail on their own
+    closes = getattr(timing, "_CLOSES", None)
+    if closes is not None:
+        closes.records.clear()
 
 
 def _end_for_real(started: list[Any]) -> None:
@@ -559,3 +565,131 @@ def test_r8_5_property_the_oldest_terminal_is_exact_over_shared_nodes(
     assert ages[id(chosen)] == max(ages[id(node)] for node in same_kind)  # exactly the oldest of its kind
     older = _ages(chosen, barred)
     assert not any(id(node) in older for node in same_kind)  # causal: none of its kind lies below it
+
+
+# ---- review 9: the sampler close has a process-scope owner, and reports read the completion record --------------------
+def _failed_pass(stream: Any) -> tuple[Any, Any]:
+    """One pass's sampler teardown in a frame of its own: its sampler is garbage once this returns."""
+    sampler, report = _exited_sampler(stream), _report()
+    run_mod._stop_sampler(sampler, report)
+    return weakref.ref(sampler), report
+
+
+def test_r9_1_an_unresolved_sampler_close_outlives_its_pass(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The review's case (c + e) at the sampler owner: the bounded stops expire with the close thread blocked,
+    the pass fails, its sampler is collected. The close record must still have an owner."""
+    monkeypatch.setattr(timing, "SAMPLER_STOP_S", 0.05)  # test-only: the bound of each stop
+    stream = HeldPipe()
+    try:
+        gone, report = _failed_pass(stream)
+        gc.collect()
+        # a03e03b: no owner outside the sampler
+        owned: list[teardown.ProcessEnd] = getattr(timing, "unsettled", list)()
+        state = (gone() is None, report.sampler_pipe_open, len(owned), stream.closes)
+    finally:
+        stream.release.set()
+    assert state == (True, True, 1, 1)
+    assert run_mod._pass_failure(report) is not None  # the bounded failure of that pass stays
+    (record,) = owned
+    assert record.closing is not None and record.closing.ended.wait(WAIT_S)
+    # confirmed: the record reads settled and leaves the owner, with no call into the dead sampler
+    assert record.settled and timing.unsettled() == [] and stream.closes == 1
+
+
+def test_r9_1_the_next_sampler_start_tries_a_close_left_by_an_earlier_pass() -> None:
+    """(a) for the close: it failed in every stop of its pass; the next sampler start closes again."""
+    stream = FailingClose()
+    _, report = _failed_pass(stream)  # the failed close keeps its traceback: collection is the test above
+    owned: list[teardown.ProcessEnd] = getattr(timing, "unsettled", list)()
+    assert (report.sampler_pipe_open, len(owned)) == (True, 1)  # a03e03b: no record
+    (record,) = owned
+    assert record.closing is not None and record.closing.ended.wait(WAIT_S)
+    record.attempt(0.0, WAIT_S)  # the last failed close is read, whatever the last bounded wait saw of it
+    before = stream.closes
+    stream.fail = False
+    later_stream = HeldPipe()
+    later_stream.release.set()
+    later = _exited_sampler(later_stream)  # its start tries the earlier close once more
+    try:
+        assert record.closing is not None and record.closing.ended.wait(WAIT_S)
+        assert stream.closes == before + 1 and record.settled and timing.unsettled() == []
+    finally:
+        later.stop()
+    assert not later.owned
+
+
+def test_r9_2_a_close_confirmed_before_the_final_classification_is_not_reported_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The review's case (c + e): the close is held through the last bounded wait and ends before the report."""
+    monkeypatch.setattr(timing, "SAMPLER_STOP_S", 0.05)  # test-only: the bound of each stop
+    stream = HeldPipe()
+    sampler, report = _exited_sampler(stream), _report()
+    real_release = sampler.release
+
+    def release() -> None:
+        real_release()  # the last bounded wait: the close is still held
+        stream.release.set()
+        closer = sampler._closer
+        assert closer is not None and closer.closing is not None and closer.closing.ended.wait(WAIT_S)
+
+    monkeypatch.setattr(sampler, "release", release)
+    try:
+        run_mod._stop_sampler(sampler, report)
+    finally:
+        stream.release.set()
+    # a03e03b: reported open from the handle still held, and the pass failed
+    assert not report.sampler_pipe_open and run_mod._pass_failure(report) is None
+    assert not sampler.owned and stream.closes == 1 and "pipe was not closed" not in report.sampler_note
+    assert getattr(timing, "unsettled", list)() == []
+
+
+def test_r9_3_a_contender_never_sees_a_claimed_record_as_settled(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The review's case (e): the first retry is paused after its close has ended, still holding its claim."""
+    pipe = HeldPipe()
+    pipe.release.set()
+    paused, resume = threading.Event(), threading.Event()
+
+    def pause_after_the_close_ended(count: int) -> None:
+        if count == 1:
+            assert starts[0].ended.wait(WAIT_S)
+            paused.set()
+            assert resume.wait(WAIT_S)
+
+    starts = _watch_close_starts(monkeypatch, pause_after_the_close_ended)
+    end = teardown.ProcessEnd(SimpleNamespace(pid=92), (pipe,), code=0)
+    devices._owned.append(end)
+    first = Body("r9-3-first-retry", devices._settle_owned)
+    first.start()
+    try:
+        assert paused.wait(WAIT_S)
+        devices._settle_owned()  # the contender
+        during = (end.settled, devices.unsettled() == [end])
+    finally:
+        resume.set()
+    assert first.ended.wait(WAIT_S) and first.error is None
+    assert during == (False, True)  # a03e03b: (True, False): the contender removed the claimer's record
+    assert end.settled and devices.unsettled() == [] and pipe.closes == 1 and len(starts) == 1
+
+
+def test_r9_4_a_raced_timeout_that_hides_a_terminal_is_kept() -> None:
+    interrupt = KeyboardInterrupt("under the timeout")
+
+    class RacedOver:
+        """TEST DOUBLE of a child: the wait raises a timeout from an interrupt, the next exit read has the code."""
+
+        pid = 93
+
+        def kill(self) -> None:
+            pass
+
+        def wait(self, timeout: float | None = None) -> int:
+            raise subprocess.TimeoutExpired("probe", timeout or 0.0) from interrupt
+
+        def poll(self) -> int:
+            return 0
+
+    end = teardown.ProcessEnd(RacedOver())
+    errors = end.attempt(0.05)
+    assert len(errors) == 1 and isinstance(errors[0], subprocess.TimeoutExpired)  # a03e03b: dropped
+    assert end.code == 0 and teardown.rank(errors) is interrupt

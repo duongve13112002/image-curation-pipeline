@@ -9,14 +9,13 @@ from __future__ import annotations
 import shutil
 import subprocess
 import sys
-import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Protocol
 
 from curation import cancel
-from curation.teardown import ProcessEnd, is_interrupt, rank
+from curation.teardown import ProcessEnd, Unsettled, rank
 
 from .errors import DeviceBusy, DeviceUnavailable, VramNotReturned
 from .settings import GpuPassSettings
@@ -91,7 +90,7 @@ def _run(argv: list[str], timeout_s: float) -> str:
         out, err = proc.communicate(timeout=timeout_s)
     except BaseException as exc:  # noqa: BLE001 - re-raised below, after the child is ended
         end = ProcessEnd(proc, (proc.stdin, proc.stdout, proc.stderr))
-        errors = _attempt_owned(end, PROBE_REAP_S)
+        errors = _PROBES.attempt(end, PROBE_REAP_S)
         failure = rank([exc, *errors], what=f"ending the VRAM probe pid {proc.pid} failed", outer=outer)
         if not end.settled:
             failure.add_note(_unsettled_note(end))
@@ -102,14 +101,14 @@ def _run(argv: list[str], timeout_s: float) -> str:
     return out
 
 
-_OWNED_LOCK = threading.Lock()  # guards `_owned` only: never held across a kill, a wait or a close
-_owned: list[ProcessEnd] = []  # probes this process started and could not settle: still its to end
+# probes this process started and could not settle: still its to end, whatever pass ran them
+_PROBES = Unsettled()
+_owned = _PROBES.records
 
 
 def unsettled() -> list[ProcessEnd]:
-    """The probes not seen to exit, or whose pipes are not closed: owned until a later attempt settles them."""
-    with _OWNED_LOCK:
-        return list(_owned)
+    """The probes not seen to exit, or whose pipes are not closed: owned until their record reads settled."""
+    return _PROBES.snapshot()
 
 
 def _unsettled_note(end: ProcessEnd) -> str:
@@ -122,34 +121,11 @@ def _unsettled_note(end: ProcessEnd) -> str:
     return f"the VRAM probe pid {end.pid} exited ({end.code}) but its pipes are not closed: they stay owned"
 
 
-def _attempt_owned(end: ProcessEnd, reap_s: float, close_s: float | None = None) -> list[BaseException]:
-    """One attempt on a probe record that is in `_owned` from before the attempt until it is seen settled (R8-1,
-    R8-3): nothing that ends the attempt early can leave a live probe or an open pipe that no list names. The
-    record serializes its own attempts (`ProcessEnd`); the registry lock is held for the list only, and a record
-    is removed only while it reads settled, by whichever caller sees that first."""
-    with _OWNED_LOCK:
-        if end not in _owned:
-            _owned.append(end)
-    try:
-        return end.attempt(reap_s, close_s)
-    finally:
-        with _OWNED_LOCK:
-            if end.settled and end in _owned:
-                _owned.remove(end)
-
-
 def _settle_owned() -> None:
-    """Before a new probe: one more attempt on every probe still owned, with no wait for an exit code and one
-    poll interval for a pipe close. An ordinary error leaves the probe owned and the new probe runs; a terminal
-    one the attempt itself raised propagates (`rank`), also with the probe still owned. The exception already in
-    flight (this runs inside a pass's teardown) is the caller's, never an error of the retry (R8-2)."""
-    outer = sys.exception()
-    for end in unsettled():
-        errors = _attempt_owned(end, 0.0, cancel.SWEEP_POLL_S)
-        if errors:
-            chosen = rank(errors, what=f"ending the VRAM probe pid {end.pid} failed", outer=outer)
-            if is_interrupt(chosen):
-                raise chosen
+    """Before a new probe: one more attempt on every probe still owned (`Unsettled.retry`), with no wait for an
+    exit code and one poll interval for a pipe close. An ordinary error leaves the probe owned and the new probe
+    runs; a terminal one the attempt itself raised propagates, also with the probe still owned."""
+    _PROBES.retry(0.0, cancel.SWEEP_POLL_S, "ending the VRAM probe")
 
 
 class NvidiaSmiProbe:

@@ -37,7 +37,16 @@ import pyarrow.parquet as pq
 from curation.cancel import SWEEP_POLL_S, external_argv
 from curation.sampler_limits import MS_PER_S, SAMPLE_MS_MAX, SAMPLE_S_MAX
 from curation.storage import Storage
-from curation.teardown import Body, ProcessEnd, child_start, describe, first_terminal, raise_hidden, rank
+from curation.teardown import (
+    Body,
+    ProcessEnd,
+    Unsettled,
+    child_start,
+    describe,
+    first_terminal,
+    raise_hidden,
+    rank,
+)
 
 TIMING_LAYOUT = "stage_timing.v3"  # protocol-bound: Parquet schema metadata `layout` of a pass timing file
 TIMINGS_PREFIX = "timings"  # protocol-bound: data_root/timings/<run_id>/... (evidence, read by no stage)
@@ -123,6 +132,17 @@ def _popen(argv: list[str]) -> SamplerProcess:
     )
 
 
+# The pipe closes of exited samplers that no stop could settle: owned by the process, like the unsettled VRAM probes
+# (`gpu_pass.devices`), so the record outlives the failed pass and its sampler object (R9-1)
+_CLOSES = Unsettled()
+
+
+def unsettled() -> list[ProcessEnd]:
+    """The sampler pipe closes not confirmed: owned until their record reads settled; the next sampler start tries
+    each of them again."""
+    return _CLOSES.snapshot()
+
+
 @dataclass
 class UtilizationSampler:
     """`nvidia-smi` in loop mode for the GPUs of one pass. `start` and `stop` belong to the pass that owns it; `stop` is
@@ -171,6 +191,8 @@ class UtilizationSampler:
         if self._proc is not None:
             raise RuntimeError("the sampler is already started")
         argv = self.argv()
+        # a pipe close an earlier sampler could not settle: one more bounded attempt before a new child exists
+        _CLOSES.retry(0.0, SWEEP_POLL_S, "closing the pipe of the GPU utilization sampler")
         # a registered child (`curation.cancel`): announced before its start, adopted when the start returns, so the
         # forced exit of a third Ctrl-C kills it by handle. An external executable has no parent watch: where a hard
         # exit could leave it behind, `external_argv` gives it one or refuses the launch before a child exists.
@@ -186,7 +208,12 @@ class UtilizationSampler:
     @property
     def owned(self) -> bool:
         """True while cleanup is not complete: the child was not seen to exit, its reader still runs, or the pipe
-        was not closed (a `stop` that could not finish or was interrupted)."""
+        was not closed (a `stop` that could not finish or was interrupted). The pipe is answered from the close's
+        completion record, read now: a close that ended after the last bounded wait is closed, and the handle
+        kept for it is released here (R9-2)."""
+        closer = self._closer
+        if closer is not None and closer.settled:
+            self._proc = self._closer = None
         return self._proc is not None
 
     @property
@@ -293,7 +320,8 @@ class UtilizationSampler:
                 self.reader_error = self.reader_error or describe(reader.error)
         if self._closer is None:
             self._closer = ProcessEnd(proc, (proc.stdout,), code=code)
-        errors.extend(self._closer.attempt(0.0, max(wait_s, SWEEP_POLL_S)))
+        # through the process-scope owner: a close this sampler's pass cannot settle outlives both (R9-1)
+        errors.extend(_CLOSES.attempt(self._closer, 0.0, max(wait_s, SWEEP_POLL_S)))
         if self._closer.settled:
             self._proc = self._closer = None
 

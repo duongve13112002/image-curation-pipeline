@@ -298,7 +298,10 @@ class ProcessEnd:
 
     @property
     def settled(self) -> bool:
-        return self.code is not None and self.pipes_closed
+        """The exit code is known, the pipes are closed, and no attempt holds the record: a settlement that
+        completes inside an attempt is seen by everyone else only once that attempt has returned, so completion
+        and removal stay with the claimer (R9-3)."""
+        return self.code is not None and self.pipes_closed and not self._claim.locked()
 
     def attempt(self, reap_s: float, close_s: float | None = None) -> list[BaseException]:
         """One bounded attempt: `reap_s` for the exit code, then `close_s` (default: the same) for the pipe close.
@@ -333,7 +336,8 @@ class ProcessEnd:
             except BaseException as exc:  # noqa: BLE001 - returned (a timeout: not seen to exit)
                 errors.append(exc)
                 self.code = cancel.exit_code(self.proc)  # the wait was cut short: one more read of the code
-                if self.code is not None and isinstance(exc, subprocess.TimeoutExpired):
+                raced = self.code is not None and isinstance(exc, subprocess.TimeoutExpired)
+                if raced and terminal_in(exc, outer) is None:  # a timeout that hides a terminal stays (R9-4)
                     errors.remove(exc)  # the exit raced the bound: the child was seen to exit after all
             if kill_error is not None and self.code is not None:
                 if not is_interrupt(kill_error) and terminal_in(kill_error, outer) is None:
@@ -349,6 +353,49 @@ class ProcessEnd:
         if closing.ended.wait(close_s):
             self._read = closing
             errors.extend([closing.error] if closing.error is not None else closing.result)
+
+
+class Unsettled:
+    """A process-scope owner of settlement records (the VRAM probes, the sampler's pipe closes): what a pass could
+    not settle stays here after the pass and its objects are gone, is attempted again by the next user of the same
+    kind, and leaves only when its record reads settled (R8-1, R8-3, R9-1). The lock guards the list only: it is
+    never held across a kill, a wait or a close."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.records: list[ProcessEnd] = []
+
+    def snapshot(self) -> list[ProcessEnd]:
+        """The records not settled. One that settled since the last look (its close ended after the bound of the
+        attempt that started it) is dropped here: the answer comes from the completion record (R9-2)."""
+        with self.lock:
+            self.records[:] = [end for end in self.records if not end.settled]
+            return list(self.records)
+
+    def attempt(self, end: ProcessEnd, reap_s: float, close_s: float | None = None) -> list[BaseException]:
+        """One `ProcessEnd.attempt` on a record that is listed from before the attempt until it reads settled:
+        nothing that ends the attempt early leaves a live child or an open pipe that no list names."""
+        with self.lock:
+            if end not in self.records:
+                self.records.append(end)
+        try:
+            return end.attempt(reap_s, close_s)
+        finally:
+            with self.lock:
+                if end.settled and end in self.records:
+                    self.records.remove(end)
+
+    def retry(self, reap_s: float, close_s: float, what: str) -> None:
+        """One more attempt on every record still listed. An ordinary error leaves the record listed and the
+        caller goes on; a terminal one the attempt itself raised propagates (`rank`), the record still listed.
+        The exception already in flight is the caller's, never an error of the retry (R8-2)."""
+        outer = sys.exception()
+        for end in self.snapshot():
+            errors = self.attempt(end, reap_s, close_s)
+            if errors:
+                chosen = rank(errors, what=f"{what} pid {end.pid} failed", outer=outer)
+                if is_interrupt(chosen):
+                    raise chosen
 
 
 @dataclass
