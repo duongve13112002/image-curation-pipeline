@@ -803,6 +803,144 @@ def test_rrr2_native_a_decode_error_of_a_whole_frame_is_a_line_with_its_real_typ
     assert run_mod.unsettled_reads() == []
 
 
+# ---- re-review 3: D1 (the text of the error that ended the late read is rendered on the reader thread) ------------
+class TextArg:
+    """TEST FIXTURE: the one argument of an exception that ends the late read. Its text conversion records the
+    thread it runs on, then calls `gate` (a wait, when given) and raises `failure` (when given)."""
+
+    def __init__(self, failure: BaseException | None = None, gate: Callable[[], Any] | None = None) -> None:
+        self.failure, self.gate = failure, gate
+        self.threads: list[str] = []
+
+    def __str__(self) -> str:
+        self.threads.append(threading.current_thread().name)
+        if self.gate is not None:
+            self.gate()
+        if self.failure is not None:
+            raise self.failure
+        return "text of the argument"
+
+
+def test_d1_native_an_error_whose_text_cannot_be_rendered_is_a_type_only_line() -> None:
+    """Re-review 3, D1 on a real spawn-context queue (both platforms): one whole frame whose decode raises the
+    builtin `OSError` over an integer one digit above the interpreter's conversion limit, so `str()` of it raises
+    `ValueError`. At `03164d5` the teardown raised that `ValueError` with 0 lines; now the read is one type-only
+    line and the teardown does not fail."""
+    limit = sys.get_int_max_str_digits()
+    if limit == 0:
+        pytest.skip("the integer string conversion limit is off in this interpreter: the text renders")
+    with pytest.raises(ValueError, match="integer string conversion"):
+        str(OSError(10**limit))
+    frame = pickle.dumps(Undecodable("OSError", "10 ** __import__('sys').get_int_max_str_digits()"))
+    results = ProcessLauncher().new_queue()
+    results._sem.acquire()
+    results._writer.send_bytes(frame)
+    assert results._reader.poll(WAIT_S)
+    body, report = _teardown_on_a_thread(results, ProcessLauncher())
+    try:
+        assert body.ended.wait(R4_S), "the teardown is still inside the late-message read"
+    finally:
+        results._writer.close()
+        results._reader.close()
+    assert body.error is None
+    assert _noted(report, "ended by OSError (text not rendered: its conversion raised ValueError);")
+    assert run_mod.unsettled_reads() == []
+
+
+@pytest.mark.parametrize("blocks", [False, True], ids=["inside-the-first-wait", "after-the-release"])
+@pytest.mark.parametrize("failure", [ValueError, KeyboardInterrupt, SystemExit])
+def test_d1_a_text_conversion_that_raises_is_a_type_only_line_whenever_the_error_arrives(
+    failure: type[BaseException], blocks: bool
+) -> None:
+    """D1 (a labelled queue double): whatever the conversion raises, an interrupt class included, is no outcome
+    of the read and no stop of the process; the line names the two types and the conversion ran once, on the
+    reader thread."""
+    arg = TextArg(failure=failure("no text"))
+    error = OSError(arg)
+    results = TornQueue(error=error, blocks=blocks)
+    body, report = _teardown_on_a_thread(results, ProcessLauncher())
+    try:
+        assert body.ended.wait(R4_S), "the teardown is still inside the late-message read"
+    finally:
+        results.eof.set()
+    assert body.error is None and results.closed == 1
+    assert _late_notes(report) == [run_mod.late_read_type_only(error, failure())]
+    assert _noted(report, f"ended by OSError (text not rendered: its conversion raised {failure.__name__});")
+    assert arg.threads == [run_mod.LATE_READER]
+    assert run_mod.unsettled_reads() == []
+
+
+def test_d1_a_renderable_error_is_rendered_once_on_the_reader_thread_never_on_the_teardown_caller() -> None:
+    arg = TextArg()
+    results = TornQueue(error=OSError(arg), blocks=False)
+    body, report = _teardown_on_a_thread(results, ProcessLauncher())
+    try:
+        assert body.ended.wait(R4_S), "the teardown is still inside the late-message read"
+    finally:
+        results.eof.set()
+    assert body.error is None and _noted(report, "ended by OSError: text of the argument;")
+    assert arg.threads == [run_mod.LATE_READER]  # at `03164d5`: the teardown caller's thread
+
+
+def test_d1_a_text_conversion_that_blocks_is_a_named_lifecycle_defect_inside_the_two_bounds() -> None:
+    """D1, the blocking shape: the conversion waits for 1 byte on a real OS pipe. At `03164d5` it ran on the
+    teardown caller after the reader had ended, outside both bounds, and the teardown never returned. Now it runs
+    on the reader thread: the teardown ends after its two bounds with the lifecycle defect of a thread still
+    running, which names what the thread is in, and the record stays owned until the conversion returns."""
+    read_end, write_end = os.pipe()
+    arg = TextArg(gate=lambda: os.read(read_end, 1))
+    results = TornQueue(error=OSError(arg), blocks=False)
+    body, report = _teardown_on_a_thread(results, ProcessLauncher())
+    try:
+        assert body.ended.wait(R4_S), "the teardown is still inside the text conversion of the read's error"
+        defect = f"the thread {run_mod.LATE_READER} still renders the error that ended its read"
+        assert isinstance(body.error, GpuPassError) and defect in str(body.error)
+        assert results.closed == 1 and results.writer_closes == 1 and _late_notes(report) == []
+        assert [read.name for read in run_mod.unsettled_reads()] == [run_mod.LATE_READER]
+        assert arg.threads == [run_mod.LATE_READER]
+    finally:
+        os.write(write_end, b"x")  # releases the conversion wherever it runs
+        body.ended.wait(WAIT_S)
+        ended = [read.ended.wait(WAIT_S) for read in run_mod.unsettled_reads()]
+        os.close(read_end)
+        os.close(write_end)
+    assert all(ended) and run_mod.unsettled_reads() == []
+
+
+def test_d1_a_release_error_is_raised_whatever_the_text_conversion_did() -> None:
+    """D1 with RR1: the error of releasing the write end is ranked and raised although the text of the read's
+    error cannot be rendered (at `03164d5` the conversion's own error left the teardown in its place)."""
+    close_error = OSError("the close of the write end failed")
+    results = TornQueue(error=OSError(TextArg(failure=ValueError("no text"))), close_error=close_error)
+    body, report = _teardown_on_a_thread(results, ProcessLauncher())
+    try:
+        assert body.ended.wait(R4_S), "the teardown is still inside the late-message read"
+    finally:
+        results.eof.set()
+    assert body.error is close_error and results.writer_closes == 1
+    assert _noted(report, "ended by OSError (text not rendered: its conversion raised ValueError);")
+    assert run_mod.unsettled_reads() == []
+
+
+def test_d1_a_reader_that_left_no_line_gets_the_type_of_its_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The reader's own handler fails (no memory for the line): the teardown caller renders nothing either, the
+    line carries the type of the error the completion record holds."""
+
+    def no_line(exc: BaseException) -> str:
+        raise MemoryError("no room for the line")
+
+    monkeypatch.setattr(run_mod, "late_read_note", no_line)
+    results = TornQueue(blocks=False)
+    body, report = _teardown_on_a_thread(results, ProcessLauncher())
+    try:
+        assert body.ended.wait(R4_S), "the teardown is still inside the late-message read"
+    finally:
+        results.eof.set()
+    assert body.error is None
+    assert _late_notes(report) == [run_mod.late_read_type_only(MemoryError())]
+    assert _noted(report, "ended by MemoryError (text not rendered);")
+
+
 # ---- re-review 1: RR4 (a queue this process put on has a feeder that owns the write end) ----------------------------
 def test_rr4_the_write_end_of_a_queue_with_a_feeder_is_left_to_the_feeder() -> None:
     """Re-review 1, RR4: the S3 parent posts wake-ups on the result queue, so a feeder thread exists; before the

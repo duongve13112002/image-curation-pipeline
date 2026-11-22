@@ -632,14 +632,33 @@ def unsettled_reads() -> list[Body]:
         return list(_LATE_READS)
 
 
+def _late_line(shown: str) -> str:
+    return (
+        f"late-message read (diagnostic only, never the pass status) ended by {shown}; "
+        "a late worker message still unread, if any, was dropped at teardown"
+    )
+
+
+def late_read_type_only(exc: BaseException, failed: BaseException | None = None) -> str:
+    """The line of a late read whose error has no rendered text (re-review 3, D1): the qualified name of its type,
+    a field of the type object, so no method and no argument of the exception runs. `failed`: what the text
+    conversion raised (its type alone, for the same reason); None: the reader thread left no line."""
+    why = "" if failed is None else f": its conversion raised {type(failed).__qualname__}"
+    return _late_line(f"{type(exc).__qualname__} (text not rendered{why})")
+
+
 def late_read_note(exc: BaseException) -> str:
     """The `report.secondary` line of a late read that `exc` ended: its type and text verbatim. Nothing is inferred
     from them (re-review 2): one `get_nowait` covers the closed check, the transport and the decode (CPython
-    3.12.10 `multiprocessing/queues.py:98-122`; docs/note/N208), so neither tells which of the three raised."""
-    return (
-        f"late-message read (diagnostic only, never the pass status) ended by {type(exc).__name__}: {exc}; "
-        "a late worker message still unread, if any, was dropped at teardown"
-    )
+    3.12.10 `multiprocessing/queues.py:98-122`; docs/note/N208), so neither tells which of the three raised.
+    Called on the reader thread only (re-review 3, D1): the text conversion runs the exception's own `__str__`
+    over arguments a decode built, so it can raise (an integer above the conversion limit) or block. Whatever it
+    raises gives the type-only line; one that blocks stays inside the reader's two bounds. The teardown caller
+    reads the finished line and converts nothing."""
+    try:
+        return _late_line(f"{type(exc).__name__}: {exc}")
+    except BaseException as failed:  # noqa: BLE001 - what the conversion raised is no outcome of the read
+        return late_read_type_only(exc, failed)
 
 
 def teardown(
@@ -684,14 +703,26 @@ def teardown(
         only (re-review 2): the one thing kept from a late message is the close-error text of an `exit`; no shard
         state, counter or resume decision reads one. So nothing is caught or classified here but the empty queue:
         whatever else ends the read (an end of file, a frame that does not decode, the queue closed between two
-        messages, an operating-system error) leaves by the completion record and `end_read` notes it."""
-        while True:
-            try:
-                message = results.get_nowait()
-            except queue.Empty:
-                return
-            if message[0] == "exit" and message[2]:
-                report.worker_close_errors.append(f"worker {message[1]}: {message[2]}")
+        messages, an operating-system error) leaves by the completion record and `end_read` notes it. The line
+        of that note is finished here, on the reader thread and inside its bounds (re-review 3, D1): the teardown
+        caller never runs the text conversion of an exception a decode built."""
+        try:
+            while True:
+                try:
+                    message = results.get_nowait()
+                except queue.Empty:
+                    return
+                if message[0] == "exit" and message[2]:
+                    report.worker_close_errors.append(f"worker {message[1]}: {message[2]}")
+        except BaseException as exc:
+            rendering.append(True)
+            note.append(late_read_note(exc))
+            raise
+
+    # written by the reader thread only: the finished line of the error that ended the read, and the flag the
+    # thread sets before it renders that line
+    note: list[str] = []
+    rendering: list[bool] = []
 
     # The read runs on a thread this teardown owns, under a bound (review 1, R4): `get_nowait` of a process queue
     # polls and then reads one whole message with no bound (CPython 3.12.10 `multiprocessing/queues.py:115-117`,
@@ -718,9 +749,11 @@ def teardown(
         worker stopped; it is waited for once more whatever that release raised (RR1). Then the completion record
         is read once. Still running is a lifecycle defect, raised (the record stays in the process-scope list).
         However else the read ended never decides the pass (re-review 2): its exception is one line of
-        `report.secondary`, type and text verbatim. Only an interrupt the record names (`Body.terminal`) is
-        raised: a stop of the process, never an outcome of a read. An error of the release (an owned pipe end,
-        not the read) is raised as before."""
+        `report.secondary`, type and text verbatim, read here as the `str` the reader thread finished (re-review
+        3, D1: nothing of the exception is converted on this caller, so a text that cannot be rendered neither
+        fails nor holds the teardown, and the release errors are ranked whatever the line is). Only an interrupt
+        the record names (`Body.terminal`) is raised: a stop of the process, never an outcome of a read. An error
+        of the release (an owned pipe end, not the read) is raised as before."""
         outer = sys.exception()  # in flight before this step: never an error of the read or of the release
         release_errors: list[BaseException] = []
         try:
@@ -735,16 +768,23 @@ def teardown(
                 released = (
                     "the release of its write end failed" if release_errors else "its write end released"
                 )
+                # what the thread is in, from the flag it set itself: nothing is read from the error
+                doing, held = (
+                    ("renders the error that ended its read", "that error's text conversion has not returned")
+                    if rendering
+                    else ("reads the result queue", "a worker not seen stopped may hold the pipe open")
+                )
                 errors.append(
                     GpuPassError(
-                        f"lifecycle defect: the thread {LATE_READER} still reads the result queue {late_s:g} s "
-                        f"after the queue was closed and {released}; a worker not seen stopped may hold the pipe open"
+                        f"lifecycle defect: the thread {LATE_READER} still {doing} {late_s:g} s "
+                        f"after the queue was closed and {released}; {held}"
                     )
                 )
             elif late.terminal is not None:
                 errors.append(late.terminal)
             elif late.error is not None:
-                report.secondary.append(late_read_note(late.error))
+                # a reader whose handler itself failed left no line: the type of the recorded error alone
+                report.secondary.append(note[0] if note else late_read_type_only(late.error))
             errors.extend(release_errors)
             if errors:
                 raise rank(errors, what="releasing the write end of the result queue failed", outer=outer)
