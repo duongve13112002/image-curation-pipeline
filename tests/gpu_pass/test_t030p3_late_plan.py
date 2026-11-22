@@ -130,3 +130,23 @@ def test_late_jobs_hold_the_wanted_contents_of_each_image_shard_and_bind_the_lis
     assert plan_late_jobs(store, lazy, wanted) == jobs  # deterministic
     # a content no shard holds selects nothing
     assert [j.content_ids for j in plan_late_jobs(store, lazy, {"sha256:absent"})] == [(), (), ()]
+
+
+def test_the_late_stage_cannot_be_listed_for_adoption_and_the_refusal_names_it(root: Path) -> None:
+    """Design D3: a late shard is current only under its exact hash, so `runtime.adopt_stale_config` refuses the
+    stage at load: in the pure validator (the profile rule calls it) and in the S2 settings."""
+    from curation.profile.adopt import ADOPTABLE_STAGES, adopt_problems, parse_adopt_list
+
+    assert STAGE in ADOPTABLE_STAGES and LATE_STAGE not in ADOPTABLE_STAGES
+    assert adopt_problems([STAGE]) == []
+    [(index, message)] = adopt_problems([STAGE, LATE_STAGE])
+    assert index == 1 and repr(LATE_STAGE) in message and "cannot have shards kept" in message
+    with pytest.raises(ValueError, match=r"adopt_stale_config\[0\]: 'gpu_pass_late' cannot have shards kept"):
+        parse_adopt_list({"adopt_stale_config": [LATE_STAGE]})
+    for mode in ("eager", "lazy"):
+        values = _values(root, mode)
+        values["runtime"]["adopt_stale_config"] = [LATE_STAGE]
+        with pytest.raises(GpuPassConfigError, match="'gpu_pass_late' cannot have shards kept"):
+            GpuPassSettings.from_values(values)
+        values["runtime"]["adopt_stale_config"] = [STAGE]  # the control: the early stage is accepted
+        assert GpuPassSettings.from_values(values).adopt_stale_config == (STAGE,)
