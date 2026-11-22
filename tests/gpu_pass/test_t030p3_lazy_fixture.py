@@ -178,7 +178,8 @@ def test_a_failed_late_pass_leaves_flags_not_run_and_the_next_run_finishes(root:
     model = lz.gpu.late[0].model.model_id
     with pytest.raises(Exception) as err:  # noqa: PT011 - the pass's own failure type is asserted below
         lz.late(plan=FaultPlan(str(root / "ev"), fail_load=(model,), fail_model=model))
-    assert getattr(err.value, "report", None) is not None and err.value.report.failed
+    report = getattr(err.value, "report", None)
+    assert report is not None and report.failed
     assert _late_attempts(lz) == {}
     summary = run_s5(lz.store, lz.flags_settings, s4=lz.s4)
     assert [(p.name, p.status) for p in summary.phases] == [("dedup_rep", "resumed"), ("flags", "not_run")]
@@ -255,7 +256,8 @@ def _late_jobs(lz: fx.Lazy, wanted: Any) -> list[Any]:
 
 def test_the_lazy_and_the_eager_profile_of_the_fixture_differ_only_in_the_schedule_mode(root: Path) -> None:
     lazy = fx.values(root, "lazy")
-    eager = fx.values(root, **{"filters.watermark.actions.watermark_obvious": fx.LATE_OVERRIDE})
+    overrides: dict[str, Any] = {"filters.watermark.actions.watermark_obvious": fx.LATE_OVERRIDE}
+    eager = fx.values(root, **overrides)
     assert lazy["gpu_pass"]["schedule"] == {"mode": "lazy"}
     assert eager["gpu_pass"]["schedule"] == {"mode": "eager"}
     lazy["gpu_pass"]["schedule"] = eager["gpu_pass"]["schedule"]

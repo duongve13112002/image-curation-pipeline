@@ -50,7 +50,7 @@ def test_an_eager_profile_hashes_no_schedule_key_and_lazy_does(root: Path, ready
 
 
 def test_hashed_values_drops_only_the_eager_block() -> None:
-    eager = {"gpu_pass": {"compute": "gpu", "schedule": {"mode": "eager"}}, "x": 1}
+    eager: dict[str, Any] = {"gpu_pass": {"compute": "gpu", "schedule": {"mode": "eager"}}, "x": 1}
     lazy = {"gpu_pass": {"compute": "gpu", "schedule": {"mode": "lazy"}}, "x": 1}
     assert hashed_values(eager) == {"gpu_pass": {"compute": "gpu"}, "x": 1}
     assert eager["gpu_pass"]["schedule"] == {"mode": "eager"}  # the input is not changed

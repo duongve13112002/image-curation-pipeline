@@ -215,8 +215,8 @@ def full_chain(root: Path, *, schedule_key: bool = True) -> Any:
     if not schedule_key:
         original = gp_helpers.gp_values
 
-        def without_key(r: Path, **overrides: Any) -> dict[str, Any]:
-            vals = original(r, **overrides)
+        def without_key(root: Path, **overrides: Any) -> dict[str, Any]:
+            vals = original(root, **overrides)
             vals["gpu_pass"].pop("schedule", None)
             return vals
 
@@ -264,7 +264,7 @@ def dump(root: Path, store: Any) -> dict[str, Any]:
         for f in state.files:
             name = f.key.rpartition("/")[2]
             raw = store.read_listed(state, f.key)
-            entry = {"bytes": _sha(raw)}
+            entry: dict[str, Any] = {"bytes": _sha(raw)}
             if name.endswith(".parquet"):
                 rows = store.read_table(state, f.key).to_pylist()
                 text = json.dumps(rows, sort_keys=True, default=repr)

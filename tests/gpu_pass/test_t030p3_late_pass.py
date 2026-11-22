@@ -39,6 +39,7 @@ def _lazy(root: Path) -> tuple[Any, GpuPassSettings, FaultPlan, list[list[str]]]
     held = []
     for job in plan_jobs(store, lazy):
         state = store.read_state("decode", job.shard_id)
+        assert state is not None
         key = next(f.key for f in state.files if f.key.endswith("/features.parquet"))
         held.append(store.read_table(state, key).column("content_id").to_pylist())
     return store, lazy, plan, held
@@ -55,7 +56,8 @@ def _attempts(store: Any, settings: GpuPassSettings, stage: str) -> dict[str, st
 def _table(store: Any, stage: str, shard: str, name: str) -> list[dict[str, Any]]:
     state = store.read_state(stage, shard)
     key = next(f.key for f in state.files if f.key.rpartition("/")[2] == name)
-    return store.read_table(state, key).to_pylist()
+    rows: list[dict[str, Any]] = store.read_table(state, key).to_pylist()
+    return rows
 
 
 def _loads(root: Path) -> list[str]:

@@ -195,9 +195,8 @@ def test_a_lazy_resume_with_early_rows_and_no_late_row_counts_the_late_shards_fr
 
 def test_an_eager_profile_on_a_lazy_root_is_not_verified_and_prints_no_bound(root: Path) -> None:
     lz = fx.Lazy(root).run_all()
-    eager = FlagsSettings.from_values(
-        fx.values(root, **{"filters.watermark.actions.watermark_obvious": fx.LATE_OVERRIDE})
-    ).gpu_pass
+    overrides: dict[str, Any] = {"filters.watermark.actions.watermark_obvious": fx.LATE_OVERRIDE}
+    eager = FlagsSettings.from_values(fx.values(root, **overrides)).gpu_pass
     verified, why = schedule_verified(lz.store, eager)
     assert not verified and "stage_hash_mismatch" in why
     lines = summarize(lz.store, RUN, Schedule("eager", verified, why))[1]
