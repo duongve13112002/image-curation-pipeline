@@ -49,27 +49,30 @@ def failed(stage: str, exc: BaseException) -> Outcome:
     """A stage's failure. When the exception carries its pass report (`.report`, attached by the pass's teardown),
     the report's evidence lines go with it: the secondary errors (a failed VRAM check, a teardown step) are shown
     even when another error is the headline."""
-    return Outcome(stage, FAILED, _first_line(exc), _report_lines(exc))
+    headline = _first_line(exc)
+    return Outcome(stage, FAILED, headline, _report_lines(exc, headline))
 
 
 def interrupted(stage: str, exc: BaseException | None, prefix: str) -> Outcome:
     """A step stopped by Ctrl-C; `exc` is the interrupt when it is known to have stopped this step. The pass report
     it carries gives the evidence lines: a sampler or worker still running, an unverified VRAM return, the error the
     interrupt outranked."""
-    lines = _report_lines(exc) if exc is not None else ()
-    return Outcome(stage, FAILED, f"{prefix}: KeyboardInterrupt", lines)
+    headline = f"{prefix}: KeyboardInterrupt"
+    lines = _report_lines(exc, headline) if exc is not None else ()
+    return Outcome(stage, FAILED, headline, lines)
 
 
-def _report_lines(exc: BaseException) -> tuple[str, ...]:
+def _report_lines(exc: BaseException, headline: str) -> tuple[str, ...]:
     """The evidence lines of the pass report an exception carries. A recorded VRAM check failure that neither the
-    exception's own text nor an evidence line shows gets one line here (G5): an unverified VRAM return is never
-    silent, whichever exception became the step's outcome."""
+    visible headline nor an evidence line shows gets one line here (G5): an unverified VRAM return is never silent,
+    whichever exception became the step's outcome. The comparison is with what is printed (`headline`), never with
+    the exception's own text, which an interrupt's fixed headline does not show (R6-8)."""
     report = getattr(exc, "report", None)
     if report is None:
         return ()
     lines = _evidence_lines(report)
     vram = " ".join(str(getattr(report, "vram_error", "") or "").split())
-    if vram and vram not in " ".join(" ".join([str(exc), *lines]).split()):
+    if vram and vram not in " ".join(" ".join([headline, *lines]).split()):
         lines = (*lines, f"error: VRAM check: {vram}")
     return lines
 

@@ -101,3 +101,23 @@ def test_j3_a_task_is_resolved_exactly_once_wherever_the_manager_holds_it() -> N
     assert pool._resolve(task, error=pool_mod.PoolError("late")) is False
     pool._retry.append(task)
     assert pool._next_task() is None  # a task `close` failed is never handed to a worker
+
+
+def test_r6_5_a_cancelled_future_is_settled_and_close_fails_the_rest_and_finishes() -> None:
+    pool = _bare_pool(HeldProcess())
+    futures: list[Future[Any]] = [Future(), Future()]
+    for future in futures:
+        pool._admitted.add(pool_mod._Task(b"x", future))
+    first = next(iter(pool._admitted)).future  # the first in the set's iteration order
+    assert first.cancel()  # the caller gave up on it before the close
+    other = next(f for f in futures if f is not first)
+    pool.close()
+    assert pool._close_done  # the teardown went on to its end
+    assert first.cancelled()
+    with pytest.raises(pool_mod.PoolError, match="closed with work pending"):
+        other.result(timeout=0)
+    # the resolver has the same guard: a future cancelled while its task was still admitted
+    late = pool_mod._Task(b"y", Future())
+    pool._admitted.add(late)
+    assert late.future.cancel()
+    assert pool._resolve(late, error=pool_mod.PoolError("late")) is True

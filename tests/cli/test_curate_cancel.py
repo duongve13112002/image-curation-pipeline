@@ -345,4 +345,4 @@ def test_g5_an_unverified_vram_return_always_has_a_line() -> None:
     assert lines == ("error: VRAM check: the VRAM return was not verified: probe failed",)
     shown = OSError("the VRAM return was not verified: probe failed")
     teardown.attach(shown, report)
-    assert oc._report_lines(shown) == ()  # already in the exception's own text: not repeated
+    assert oc.failed("S2 gpu_pass", shown).lines == ()  # already in the visible headline: not repeated

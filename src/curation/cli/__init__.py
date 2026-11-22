@@ -3,6 +3,6 @@ library at module level (the decode workers re-import the launching module). `en
 script, `python -m curation`); `main` is the in-process contract and never hard-exits; `pending` is the command body a
 forced `main` left cleaning up."""
 
-from .main import entry, main, pending
+from .main import entry, main, pending, pending_notices
 
-__all__ = ["entry", "main", "pending"]
+__all__ = ["entry", "main", "pending", "pending_notices"]

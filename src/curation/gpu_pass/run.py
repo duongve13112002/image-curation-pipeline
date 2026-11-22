@@ -19,7 +19,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from curation.storage import Storage, adopt_preflight
-from curation.teardown import Teardown, attach, describe, raise_hidden, safe_point, terminal_in
+from curation.teardown import Teardown, attach, describe, first_terminal, raise_hidden, safe_point
 from curation.timing import SAMPLER_STOP_TRIES, UtilizationSampler, record_pass, utilization_key, write_table
 
 if TYPE_CHECKING:
@@ -507,10 +507,10 @@ def _stop_sampler(sampler: UtilizationSampler | None, report: PassReport) -> Non
         try:
             action()
         except Exception as exc:  # noqa: BLE001 - reported; `owned` decides whether cleanup is complete
-            hidden = terminal_in(exc, outer)
-            if hidden is not None:
+            chosen = first_terminal(exc, outer=outer)
+            if chosen is not exc:
                 # a terminal exception an ordinary error replaced: held like a raw one (G4)
-                held.append(hidden)
+                held.append(chosen)
                 return
             notes.append(f"stopping the sampler failed: {type(exc).__name__}: {exc}")
         except BaseException as exc:  # noqa: BLE001 - held: the bounded reap finishes before it propagates
@@ -535,6 +535,11 @@ def _stop_sampler(sampler: UtilizationSampler | None, report: PassReport) -> Non
                 notes.append("the sampler ended but its pipe was not closed")
         _add_sampler_notes(report, notes)
     if held:
+        # the first held terminal is the one raised (a stop's own, then the reader's recorded one, R6-7); a later
+        # one is its note, never dropped
+        for other in held[1:]:
+            if other is not held[0]:
+                held[0].add_note(f"also held while stopping the sampler: {describe(other)}")
         raise held[0]
 
 

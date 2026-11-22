@@ -34,9 +34,10 @@ from typing import IO, Any, Protocol
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from curation.cancel import external_argv
 from curation.sampler_limits import MS_PER_S, SAMPLE_MS_MAX, SAMPLE_S_MAX
 from curation.storage import Storage
-from curation.teardown import Body, child_start, describe, raise_hidden, terminal_in
+from curation.teardown import Body, child_start, describe, first_terminal, is_interrupt, raise_hidden
 
 TIMING_LAYOUT = "stage_timing.v3"  # protocol-bound: Parquet schema metadata `layout` of a pass timing file
 TIMINGS_PREFIX = "timings"  # protocol-bound: data_root/timings/<run_id>/... (evidence, read by no stage)
@@ -141,6 +142,9 @@ class UtilizationSampler:
     pid: int | None = None
     early_exit: int | None = None  # the return code when the child had exited before `stop` (never expected)
     reader_error: str = ""  # why the reader stopped before the end of the stream
+    # the terminal exception that ended the reader, until delivered to the owner
+    reader_terminal: BaseException | None = None
+    _reader_seen: bool = False  # the reader's recorded error was read (once per start)
     _proc: SamplerProcess | None = None
     _reader: Body | None = None  # the reader thread's completion record
     # terminate was sent: an exit seen afterwards is this code's doing, not an early one
@@ -168,10 +172,12 @@ class UtilizationSampler:
             raise RuntimeError("the sampler is already started")
         argv = self.argv()
         # a registered child (`curation.cancel`): announced before its start, adopted when the start returns, so the
-        # forced exit of a third Ctrl-C kills it by handle
+        # forced exit of a third Ctrl-C kills it by handle. An external executable has no parent watch: where a hard
+        # exit could leave it behind, `external_argv` gives it one or refuses the launch before a child exists.
         with child_start("GPU utilization sampler", argv[0]) as slot:
-            self._proc = self.popen(argv)
+            self._proc = self.popen(external_argv(argv))
             slot.adopt(self._proc)
+        self._reader_seen = False
         self.pid = getattr(self._proc, "pid", None)
         # the reader owns its stream: `stop` may clear the handle before a slow reader thread first runs
         self._reader = Body("gpu-util-sampler", partial(self._read, self._proc.stdout))
@@ -205,12 +211,16 @@ class UtilizationSampler:
                     continue
                 self.rows.append((self.clock(), index, util, mem))
         except (OSError, ValueError) as exc:  # ValueError: the stream was closed under the reader
+            # a terminal exception the stream error replaced goes to the owner, never a note
+            raise_hidden(exc)
             self.reader_error = f"{type(exc).__name__}: {exc}"
 
     def stop(self) -> None:
         proc = self._proc
         if proc is None:
+            self._deliver_reader_terminal()
             return
+        outer = sys.exception()  # in flight before the stop (a pass's primary error): never mistaken for ours
         try:
             code = proc.poll()
             if code is not None:
@@ -223,17 +233,23 @@ class UtilizationSampler:
                     proc.wait(SAMPLER_STOP_S)
                 except subprocess.TimeoutExpired:
                     _kill_and_reap(proc)
-        except BaseException:
-            # an interrupt or error in the graceful wait: kill and reap, then propagate the original; a child that
-            # outlives this keeps its handle (below), so a later `stop` can end it
+        except BaseException as exc:
+            # an interrupt or error in the graceful wait: kill and reap, then propagate the first terminal of the
+            # two (else the original); a child that outlives this keeps its handle (below), so a later `stop` can
+            # end it
+            late: BaseException | None = None
             try:
                 _kill_and_reap(proc)
-            except Exception:  # noqa: BLE001, S110 - the original exception is the one that propagates
-                pass
-            raise
+            except BaseException as reap_exc:  # noqa: BLE001 - ranked below, never dropped
+                late = reap_exc
+            chosen = first_terminal(exc, late, what="killing and reaping the sampler failed", outer=outer)
+            if chosen is exc:
+                raise
+            raise chosen from None  # the reap's terminal: `exc` is already its note
         finally:
             if proc.poll() is not None:  # exited: drain the stream, then release
                 self._release(proc, SAMPLER_STOP_S)
+        self._deliver_reader_terminal()  # reached only when the stop itself raised nothing
 
     def release(self) -> None:
         """Finish the cleanup of a child that has exited without waiting: after the bounded stops, so a reader join
@@ -241,10 +257,13 @@ class UtilizationSampler:
         proc = self._proc
         if proc is not None and proc.poll() is not None:
             self._release(proc, 0.0)
+        self._deliver_reader_terminal()
 
     def _release(self, proc: SamplerProcess, wait_s: float) -> None:
         """The child exited: wait `wait_s` for the reader, and only when it has ended close the pipe and release the
-        handle (last, so an interrupt anywhere before leaves the sampler owned and this can run again)."""
+        handle (last, so an interrupt anywhere before leaves the sampler owned and this can run again). The
+        reader's recorded error is read here, once: a terminal one is kept for the owner (`reader_terminal`), any
+        other one is `reader_error`."""
         reader = self._reader
         if reader is not None and not reader.settled:
             reader.ended.wait(wait_s)  # the reader's completion record: nothing is taken from a join
@@ -253,6 +272,21 @@ class UtilizationSampler:
         if proc.stdout is not None:
             proc.stdout.close()
         self._proc = None
+        error = None if reader is None else reader.error
+        if error is not None and not self._reader_seen:
+            self._reader_seen = True
+            if is_interrupt(error):
+                self.reader_terminal = error
+            else:
+                self.reader_error = self.reader_error or describe(error)
+
+    def _deliver_reader_terminal(self) -> None:
+        """Raise, once, the terminal exception that ended the reader (R6-7): only after the child, the reader and
+        the pipe are settled, and only from a `stop` or `release` that raised nothing itself (an error of the stop
+        stays the one raised; the next call delivers this one)."""
+        if self._proc is None and self.reader_terminal is not None:
+            error, self.reader_terminal = self.reader_terminal, None
+            raise error
 
     def table(self) -> pa.Table:
         """The samples; the schema metadata names the process (`pid`) and the interval."""
@@ -293,19 +327,13 @@ def write_table(store: Storage, key: str, table: pa.Table) -> None:
         writer.commit()
         return
     except BaseException as exc:
-        raised = terminal_in(exc, outer) or exc
-        if raised is not exc:
-            raised.add_note(f"the cleanup after it failed: {describe(exc)}")
+        late: BaseException | None = None
         try:
             writer.abort()
-        except Exception as cleanup:  # noqa: BLE001 - recorded on the failure it must not replace
-            hidden = terminal_in(cleanup, raised)
-            if hidden is not None and isinstance(raised, Exception):
-                # the abort's own cleanup replaced a terminal exception: it outranks the ordinary failure (G4)
-                hidden.add_note(f"hidden by the abort of {key}, after: {describe(raised)}")
-                raised = hidden
-            else:
-                raised.add_note(f"the abort of {key} failed: {describe(cleanup)}")
+        except BaseException as cleanup:  # noqa: BLE001 - ranked below: never allowed to replace an older terminal
+            late = cleanup
+        # the first terminal of the write, the commit and the abort (direct or hidden) is the one raised (R6-6)
+        raised = first_terminal(exc, late, what=f"the abort of {key} failed", outer=outer)
     raise raised
 
 
@@ -430,6 +458,7 @@ def _timing_rows(
                 table = table.select(SUMMARY_SCHEMA.names).cast(SUMMARY_SCHEMA)
                 cols = [table.column(c).to_pylist() for c in ("stage", "shard_id", "attempt_id")]
             except Exception as exc:  # noqa: BLE001 - evidence only: storage, Parquet or schema error, reported by key
+                raise_hidden(exc)  # a terminal exception an ordinary error replaced is never a note
                 unreadable.append((entry.key, describe(exc)))
                 continue
             groups: dict[tuple[str, str, str], list[int]] = {}
@@ -538,5 +567,6 @@ def summarize(store: Storage, run_id: str) -> tuple[str, list[str]]:
     try:
         share = non_rep_share(store)
     except Exception as exc:  # noqa: BLE001 - evidence only: storage, Parquet or schema error, reported
+        raise_hidden(exc)  # a terminal exception an ordinary error replaced is never a note
         return key, [*report_lines(table, None, unreadable), f"non-representative share not read: {exc!r}"]
     return key, report_lines(table, share, unreadable)

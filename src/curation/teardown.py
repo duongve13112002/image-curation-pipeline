@@ -54,10 +54,13 @@ def attach(exc: BaseException, report: object) -> None:
         pass
 
 
-def terminal_in(exc: BaseException, outer: BaseException | None = None) -> BaseException | None:
+def terminal_in(
+    exc: BaseException, outer: BaseException | None = None, also: BaseException | None = None
+) -> BaseException | None:
     """The terminal exception `exc` hides: the oldest non-`Exception` reachable from it over `__context__` and
     `__cause__` (cycle-guarded), never through `outer`, the exception that was already in flight when the operation
-    began. None when there is none; `exc` itself is not looked at."""
+    began, nor through `also` (the operation's own error, when `exc` is the error of the cleanup after it). None
+    when there is none; `exc` itself is not looked at."""
     seen = {id(exc)}
     found: BaseException | None = None
     found_depth = 0
@@ -65,7 +68,7 @@ def terminal_in(exc: BaseException, outer: BaseException | None = None) -> BaseE
     while stack:
         node, depth = stack.pop()
         for link in (node.__context__, node.__cause__):
-            if link is None or link is outer or id(link) in seen:
+            if link is None or link is outer or link is also or id(link) in seen:
                 continue
             seen.add(id(link))
             if is_interrupt(link) and depth + 1 > found_depth:
@@ -77,13 +80,44 @@ def terminal_in(exc: BaseException, outer: BaseException | None = None) -> BaseE
 replaced_interrupt = terminal_in  # the name of extra round 1 (both chains since round 2)
 
 
+def first_terminal(
+    primary: BaseException,
+    later: BaseException | None = None,
+    *,
+    what: str = "the cleanup failed",
+    outer: BaseException | None = None,
+) -> BaseException:
+    """The one precedence rule of every cleanup and note site: the first genuine terminal exception wins and every
+    other error is secondary evidence. `primary` is the operation's error, `later` the error of the cleanup that
+    ran after it (None: it succeeded, or there was none), `outer` the exception in flight before the operation.
+    Candidates in the order they were raised: the terminal `primary` hides, `primary`, the terminal `later` hides,
+    `later`. Returned: the first terminal one that is not `Cancelled` (a real `SystemExit` or `KeyboardInterrupt`
+    outranks the vehicle of a cooperative stop), else the first `Cancelled`, else `primary`. `primary` and `later`
+    become notes of the returned one when they are not it. The caller raises the result."""
+    hidden = terminal_in(primary, outer)
+    late_hidden = None if later is None else terminal_in(later, outer, primary)
+    ordered = [c for c in (hidden, primary, late_hidden, later) if c is not None]
+    terminal = [c for c in ordered if is_interrupt(c)]
+    chosen = next((c for c in terminal if not isinstance(c, Cancelled)), None)
+    if chosen is None:
+        chosen = terminal[0] if terminal else primary
+    if chosen is hidden:
+        chosen.add_note(f"hidden by: {describe(primary)}")
+    elif chosen is not primary:
+        chosen.add_note(f"raised while cleaning up after: {describe(primary)}")
+    if later is not None and chosen is late_hidden:
+        chosen.add_note(f"hidden by: {describe(later)}")
+    elif later is not None and chosen is not later:
+        chosen.add_note(f"{what}: {describe(later)}")
+    return chosen
+
+
 def raise_hidden(exc: BaseException, outer: BaseException | None = None) -> None:
     """First statement of an `except Exception` that turns the error into a note: when `exc` hides a terminal
-    exception (`terminal_in`), raise that one, with `exc` as its note, instead of going on."""
-    hidden = terminal_in(exc, outer)
-    if hidden is not None:
-        hidden.add_note(f"hidden by: {describe(exc)}")
-        raise hidden
+    exception, raise that one, with `exc` as its note, instead of going on (`first_terminal` with no cleanup)."""
+    chosen = first_terminal(exc, outer=outer)
+    if chosen is not exc:
+        raise chosen
 
 
 class Body:

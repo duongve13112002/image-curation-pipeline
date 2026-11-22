@@ -25,7 +25,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, InvalidStateError, ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from multiprocessing.connection import Connection, wait
@@ -113,6 +113,22 @@ class _Worker:
     started: float = 0.0  # clock time at spawn: bounds the wait for `ready`
     spawn_failures: int = field(default=0)
     start_error: str | None = None  # the cause a worker reported before exiting during start
+
+
+def _settle(
+    future: Future[Analysis], *, result: Analysis | None = None, error: BaseException | None = None
+) -> None:
+    """Complete a future a caller may have cancelled, also while this runs (R6-5): a cancelled future is settled
+    already, so its `InvalidStateError` is the expected answer and the rest of the teardown goes on."""
+    try:
+        if error is not None:
+            future.set_exception(error)
+        else:
+            assert result is not None
+            future.set_result(result)
+    except InvalidStateError:
+        if not future.done():  # not a cancel: a second completion is a defect and stays loud
+            raise
 
 
 class DecodePool:
@@ -282,11 +298,7 @@ class DecodePool:
             if task not in self._admitted:
                 return False
             self._admitted.discard(task)
-        if error is not None:
-            task.future.set_exception(error)
-        else:
-            assert result is not None
-            task.future.set_result(result)
+        _settle(task.future, result=result, error=error)
         return True
 
     def _fail_admitted(self, error: PoolError) -> None:
@@ -294,7 +306,7 @@ class DecodePool:
         with self._lock:
             tasks, self._admitted = self._admitted, set()
         for task in tasks:
-            task.future.set_exception(self._failed or error)
+            _settle(task.future, error=self._failed or error)
 
     def _next_task(self) -> _Task | None:
         while True:

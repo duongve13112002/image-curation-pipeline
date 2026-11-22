@@ -27,7 +27,7 @@ from curation import cancel
 from curation.profile import ProfileError, load_profile
 from curation.profile.paths import run_id_problem
 from curation.profile.problems import Problem
-from curation.teardown import Body, describe
+from curation.teardown import Body, describe, first_terminal
 
 from . import outcome as oc
 from .compose import INTERRUPTED, MODES, PROFILE_MODES, RUN_KEY, Refused, Runners, default_runners, run_mode
@@ -36,6 +36,8 @@ EXIT_FORCED = oc.EXIT_REFUSED  # protocol-bound: the forced exit of a third Ctrl
 _exit = os._exit  # the hard exit of the process entry (a labelled test seam wraps it)
 _LOCK = threading.Lock()
 _pending: Body | None = None  # the command body of the last supervised `main()`, while it has not ended
+# the notice writer a forced in-process return left blocked on its stream
+_notices: cancel.Notices | None = None
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -145,13 +147,19 @@ def _supervise(command: Callable[[], int], *, hard: bool) -> int:
     writes to a stream: it polls the body's completion record every `cancel.POLL_S`, queues notices and, at the third
     handled press, runs the forced route. The caller's handler is restored on every return and raised result; at
     the hard process entry the forced route never returns."""
-    global _pending
+    global _pending, _notices
     with _LOCK:
         if _pending is not None and not _pending.ended.is_set():
             return _refuse(
                 "an earlier `curate` command of this process returned through the forced exit and is still "
                 "cleaning up (curation.cli.pending())"
             )
+        if _notices is not None and not _notices.settled:
+            return _refuse(
+                "the notice writer of an earlier `curate` command of this process is still blocked on its stream "
+                "(curation.cli.pending_notices())"
+            )
+        _notices = None
         restore = cancel.install()
         body = Body("curate-command", command)
         _pending = body
@@ -162,19 +170,31 @@ def _supervise(command: Callable[[], int], *, hard: bool) -> int:
             _poll_hook()
             count = cancel.presses()
             if count >= cancel.FORCE_AT:
-                return _force(notices, restore, hard=hard)
+                return _force(notices, restore, body, hard=hard)
             _notify(count, notices)
             cancel.acknowledge(count)
+        # The body ended: its result was decided against the recorder at its own cutoff (`cancel.cutoff`), the
+        # same list this loop reads. Completion is accepted only once the notice writer has ended too (R6-2):
+        # a blocked stream is waited for, and a third press still forces the exit meanwhile.
+        notices.finish()
+        while not notices.wait(cancel.POLL_S):
+            _poll_hook()
+            if cancel.presses() >= cancel.FORCE_AT:
+                return _force(notices, restore, body, hard=hard)
+        if not hard:
+            restore()  # in process: from here a press belongs to the caller's handler
+        # The last read of the recorder, after the body and the notices ended and before the completion is
+        # accepted: a third press recorded while the body was ending (the wake-up its end caused never read the
+        # presses) still forces the exit (R6-1). At the hard entry the recorder stays installed: a later press is
+        # recorded and changes nothing.
+        if cancel.presses() >= cancel.FORCE_AT:
+            return _force(notices, restore, body, hard=hard)
     except BaseException:
         if not body.started:  # the thread never ran: nothing is pending
             with _LOCK:
                 _pending = None
         restore()
         raise
-    # The body ended: its result was decided against the recorder at its own cutoff (`cancel.cutoff`), the same
-    # list this loop reads, so a press recorded before the cutoff is in the result whether or not it was seen here.
-    notices.close(time.monotonic() + cancel.FORCED_STEP_S)
-    restore()
     cancel.end()
     with _LOCK:
         _pending = None
@@ -197,31 +217,62 @@ def _notify(count: int, notices: cancel.Notices) -> None:
         notices.put("\n".join(["curate: second interrupt; still running:", *lines, tail]))
 
 
-def _force(notices: cancel.Notices, restore: Callable[[], None], *, hard: bool) -> int:
+def pending_notices() -> cancel.Notices | None:
+    """The notice writer of a `main()` that returned through the forced exit while its stream was blocked, else
+    None. This record is its cleanup owner: a caller waits on it (`wait`, `settled`), and a new command is refused
+    until it has ended."""
+    with _LOCK:
+        notices = _notices
+    return notices if notices is not None and not notices.settled else None
+
+
+def _force(notices: cancel.Notices, restore: Callable[[], None], body: Body, *, hard: bool) -> int:
     """The forced route, on the supervisor, each step inside one `cancel.FORCED_STEP_S` deadline: close child
     admission and kill every registered child without an exit code by handle; queue the report and wait for it to be
     written. Then the hard exit (the recorder stays installed through it: a further press is only recorded), or, in
-    process, the caller's handler is restored and 1 is returned while the command body stays the cleanup owner."""
+    process, the caller's handler is restored and 1 is returned while the command body stays the cleanup owner and
+    a notice writer that has not ended stays recorded (`pending_notices`). A body that had ended when the third
+    press was read changes the report, never the result: three recorded presses are never a success."""
+    global _pending, _notices
     cancel.force()
     cancel.acknowledge(cancel.presses())
+    ended = body.ended.is_set()
     before = cancel.outstanding()
     cancel.children.close()
     swept = cancel.children.sweep(time.monotonic() + cancel.FORCED_STEP_S)
-    lines = ["curate: third interrupt: forced exit, teardown not completed. Still running at that moment:"]
-    lines += [f"  {line}" for line in before]
-    if cancel.phase() == cancel.CLOSING:
-        lines.append("  the storage close had started and was not seen to finish")
-    lines += [f"  {line}" for line in swept]
-    lines.append(
-        "  storage not closed, VRAM return not verified; committed shards stay and a rerun resumes "
-        f"(exit {EXIT_FORCED})"
-    )
+    if ended:
+        own = describe(body.error) if body.error is not None else f"exit {body.result}"
+        lines = [
+            "curate: third interrupt: forced exit. The command had ended and its teardown had completed; its own "
+            f"result ({own}) is superseded:"
+        ]
+        lines += [f"  {line}" for line in swept]
+        lines.append(f"  committed shards stay and a rerun resumes (exit {EXIT_FORCED})")
+    else:
+        lines = [
+            "curate: third interrupt: forced exit, teardown not completed. Still running at that moment:"
+        ]
+        lines += [f"  {line}" for line in before]
+        if cancel.phase() == cancel.CLOSING:
+            lines.append("  the storage close had started and was not seen to finish")
+        lines += [f"  {line}" for line in swept]
+        lines.append(
+            "  storage not closed, VRAM return not verified; committed shards stay and a rerun resumes "
+            f"(exit {EXIT_FORCED})"
+        )
     notices.put("\n".join(lines))
     notices.drain(time.monotonic() + cancel.FORCED_STEP_S)
     if hard:
         _exit(EXIT_FORCED)
-    notices.close(time.monotonic() + cancel.FORCED_STEP_S)
+    settled = notices.close(time.monotonic() + cancel.FORCED_STEP_S)
     restore()
+    with _LOCK:
+        if not settled:
+            _notices = notices  # a blocked stream: the writer stays owned by this record
+        if ended:
+            _pending = None
+    if ended:
+        cancel.end()
     return EXIT_FORCED
 
 
@@ -286,15 +337,20 @@ def _timings(args: argparse.Namespace) -> int:
         store = Storage.open(StorageSettings.from_config(config), root, args.run_id)
     except (ProfileError, StorageError) as exc:
         return _refuse(str(exc))
+    failure: BaseException | None = None
     try:
         key, lines = summarize(store, args.run_id)
-    except BaseException as exc:
-        # the summary's own error (an interrupt included) stays the one raised: a close that fails too is its note
+    except BaseException as exc:  # noqa: BLE001 - raised below, after the close
+        late: BaseException | None = None
         try:
             store.close(args.run_id)
-        except Exception as close_exc:  # noqa: BLE001 - recorded on the error it must not replace
-            exc.add_note(f"the storage close failed: {describe(close_exc)}")
-        raise
+        except BaseException as close_exc:  # noqa: BLE001 - ranked below, never dropped
+            late = close_exc
+        # the first terminal of the summary and the close (direct or hidden) is the one raised (R6-6); with none,
+        # the summary's own error, and the other one is its note
+        failure = first_terminal(exc, late, what="the storage close failed")
+    if failure is not None:
+        raise failure
     store.close(args.run_id)
     for line in lines:
         print(line)

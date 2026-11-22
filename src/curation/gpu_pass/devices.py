@@ -8,17 +8,20 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import sys
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Protocol
 
 from curation import cancel
+from curation.teardown import first_terminal
 
 from .errors import DeviceBusy, DeviceUnavailable, VramNotReturned
 from .settings import GpuPassSettings
 
 MIB_PER_GIB = 1024  # protocol-bound: the unit nvidia-smi reports in (MiB) against the profile's GiB budget
+PROBE_REAP_S = cancel.FORCED_STEP_S  # safety-bound: wait for the exit code of a probe this code killed
 _QUERY_FIELDS = "index,memory.used,memory.total"  # protocol-bound: nvidia-smi --query-gpu field names
 
 
@@ -66,21 +69,51 @@ Runner = Callable[[list[str], float], str]
 
 def _run(argv: list[str], timeout_s: float) -> str:
     """Run the probe as a registered child (`curation.cancel`): announced before its start, adopted when the start
-    returns, killed and reaped on the timeout, and killed by handle by the forced exit of a third Ctrl-C."""
+    returns, and killed by handle by the forced exit of a third Ctrl-C. An external executable has no parent watch:
+    where a hard exit could leave it behind, `external_argv` gives it one or refuses the launch before a child
+    exists. Whatever ends the exchange early (the timeout, a pipe error, an interrupt), the child is killed, its
+    exit code is waited for and its pipes are closed before the cause propagates (R6-4), as `subprocess.run` did."""
     with cancel.children.starting("VRAM probe", argv[0]) as slot:
         proc = subprocess.Popen(  # noqa: S603 - fixed argv, no shell
-            argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+            cancel.external_argv(argv), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
         )
         slot.adopt(proc)
+    failure: BaseException | None = None
+    # in flight before the probe (the check runs in a teardown): never mistaken for ours
+    outer = sys.exception()
     try:
         out, err = proc.communicate(timeout=timeout_s)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.communicate()  # reaps the child and closes its pipes
-        raise
+    except BaseException as exc:  # noqa: BLE001 - re-raised below, after the child is ended
+        what = f"ending the VRAM probe pid {proc.pid} failed"
+        failure = first_terminal(exc, _end(proc), what=what, outer=outer)
+        if proc.poll() is None:
+            failure.add_note(f"the VRAM probe pid {proc.pid} was not seen to exit after the kill")
+    if failure is not None:
+        raise failure
     if proc.returncode != 0:
         raise DeviceUnavailable(f"nvidia-smi exited with {proc.returncode}: {err.strip()[:200]}")
     return out
+
+
+def _end(proc: subprocess.Popen[str]) -> BaseException | None:
+    """Kill the probe by handle, wait `PROBE_REAP_S` for its exit code and close its pipes. Never raises: returns
+    what went wrong (ranked by the caller below the error it cleans up after), or None."""
+    late: BaseException | None = None
+    try:
+        proc.kill()  # a no-op on a child that has exited
+    except BaseException as exc:  # noqa: BLE001 - returned
+        late = exc
+    try:
+        proc.wait(timeout=PROBE_REAP_S)
+    except BaseException as exc:  # noqa: BLE001 - returned
+        late = late or exc
+    for stream in (proc.stdin, proc.stdout, proc.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass  # a broken pipe is closed as far as this process is concerned
+    return late
 
 
 class NvidiaSmiProbe:
@@ -100,6 +133,8 @@ class NvidiaSmiProbe:
             return parse_nvidia_smi_csv(self._runner(argv, self._timeout))
         except subprocess.TimeoutExpired:
             raise DeviceUnavailable(f"nvidia-smi did not answer within {self._timeout} s") from None
+        except cancel.Uncontained as exc:  # refused before a child existed: the reason is the message
+            raise DeviceUnavailable(f"nvidia-smi was not run: {exc}") from None
         except OSError as exc:
             raise DeviceUnavailable(f"nvidia-smi could not run: {exc.__class__.__name__}") from None
 

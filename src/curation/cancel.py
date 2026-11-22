@@ -14,21 +14,24 @@ Children: every child process a stage starts is announced before its start (`chi
 the start returns. The registry lock is held only for list updates, never across a start, a kill or a wait, so a
 start that hangs cannot hide the children already registered. A worker entry calls `shield` (it ignores SIGINT:
 the parent decides; and it ends itself when its parent disappears), and the hard process entry calls
-`contain_children`, so a child whose handle was never published still ends with the command.
+`contain_children`, so a child whose handle was never published still ends with the command; an external executable
+is started through `external_argv`, which refuses the launch where nothing would end it after a hard exit.
 
 This module imports nothing of the project: every stage, `curation.teardown` and the CLI can import it."""
 
 from __future__ import annotations
 
 import contextlib
+import errno
 import multiprocessing
 import os
 import queue
+import shutil
 import signal
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from types import FrameType
 from typing import Any
@@ -395,18 +398,88 @@ def shield() -> None:
 
 _KILL_ON_JOB_CLOSE = 0x2000  # protocol-bound (Win32): JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
 _EXTENDED_LIMIT_INFORMATION = 9  # protocol-bound (Win32): JobObjectExtendedLimitInformation
+# protocol-bound (Linux): the prctl option naming the signal a child gets when its parent thread ends
+_PR_SET_PDEATHSIG = 1
+# protocol-bound: exit code of the Linux guard when it could not arm, or its parent is gone
+_GUARD_REFUSED_EXIT = 127
 _job: Any = None  # the Job Object handle, kept for the life of the process: closing it ends the job
+
+# protocol-bound: how an external child (an executable with no parent watch of its own) ends with this process
+NO_HARD_EXIT, JOB, PDEATHSIG = "", "job object", "parent death signal"
+# NO_HARD_EXIT: not the hard process entry, nothing can leave a child behind (in process the starter thread lives on
+# and ends its own child). Otherwise JOB, PDEATHSIG, or the reason no containment is available (launch refused).
+_containment = NO_HARD_EXIT
+
+# Linux guard: a fresh single-threaded interpreter arms the parent death signal, checks that the parent it was given
+# is still its parent (a parent that died before the arming) and replaces itself with the executable: same PID, so
+# the caller's handle, kill and wait apply to the executable itself.
+_PDEATHSIG_GUARD = (
+    "import ctypes, os, signal, sys\n"
+    f"armed = ctypes.CDLL(None, use_errno=True).prctl({_PR_SET_PDEATHSIG}, int(signal.SIGKILL), 0, 0, 0) == 0\n"
+    f"if not armed or os.getppid() != int(sys.argv[1]):\n    sys.exit({_GUARD_REFUSED_EXIT})\n"
+    "os.execv(sys.argv[2], sys.argv[2:])\n"
+)
+
+
+class Uncontained(OSError):
+    """An external executable was not started: after a hard exit nothing would end it (R6-3)."""
+
+
+def external_argv(argv: Sequence[str]) -> list[str]:
+    """The argv to start an external executable with (the GPU sampler, the VRAM probe: no parent watch of their
+    own), so that a hard exit cannot leave it behind in the interval before its handle is adopted. Not at the hard
+    entry, or under the win32 Job Object: `argv` as given. Linux: the same executable behind a guard that arms the
+    parent death signal first (the signal follows the starting thread: both callers end their child on the thread
+    that started it). Anywhere else, or when the containment could not be installed: `Uncontained`, raised before
+    any process exists. A name that is not an executable raises `FileNotFoundError`, as the direct start would."""
+    mode = _containment
+    if mode in (NO_HARD_EXIT, JOB):
+        return list(argv)
+    if mode != PDEATHSIG:
+        raise Uncontained(
+            f"{argv[0]} was not started: child containment is not active ({mode}), so a forced exit could leave "
+            "it running"
+        )
+    exe = shutil.which(argv[0])
+    if exe is None:
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), argv[0])
+    return [sys.executable, "-I", "-S", "-c", _PDEATHSIG_GUARD, str(os.getpid()), exe, *argv[1:]]
 
 
 def contain_children() -> str:
     """Only at the hard process entry: make every child process end with this process, also a child whose handle
-    was never published and an external executable that has no parent watch. win32: this process joins a Job Object
-    with kill-on-close, which every child inherits at creation; the last handle closes when this process exits.
-    Elsewhere nothing is installed: workers end by `shield`, and a child that writes to a pipe of this process ends
-    on its next write (SIGPIPE). Returns "" or why the containment is not active."""
+    was never published. win32: this process joins a Job Object with kill-on-close, which every child inherits at
+    creation; the last handle closes when this process exits. Linux: workers end by `shield` and external
+    executables are started behind the parent-death guard (`external_argv`). Anywhere else, or when the install
+    fails, external launches are refused (`Uncontained`) and workers still end by `shield`. Returns "" or why the
+    containment is not active."""
+    global _containment
+    note, mode = _install_containment()
+    _containment = mode if not note else note
+    return note
+
+
+def _install_containment() -> tuple[str, str]:
+    """(why not, mode): exactly one is non-empty."""
+    if sys.platform.startswith("linux"):
+        import ctypes
+
+        try:
+            ctypes.CDLL(None).prctl  # noqa: B018 - the symbol must resolve here, in the parent, before any launch
+        except (OSError, AttributeError) as exc:
+            return f"prctl is not available ({type(exc).__name__}: {exc})", ""
+        return "", PDEATHSIG
+    if sys.platform != "win32":
+        return f"no parent-death containment is implemented for {sys.platform}", ""
+    why = _join_job()
+    return (why, "") if why else ("", JOB)
+
+
+def _join_job() -> str:
+    """win32: join a kill-on-close Job Object. Returns "" or why it failed."""
     global _job
     if sys.platform != "win32":
-        return ""
+        return "the Job Object is a win32 facility"
     import ctypes
     from ctypes import wintypes
 
@@ -463,33 +536,61 @@ def contain_children() -> str:
 # ---- notices --------------------------------------------------------------------------------------------------------
 class Notices:
     """Lines for stderr. The supervisor never writes to a stream: it queues text, and the daemon thread
-    `curate-notice` (started with the first line) writes it, so a blocked stream delays text, never the polling."""
+    `curate-notice` (started with the first line) writes it, so a blocked stream delays text, never the polling.
+    The writer has a completion record (`settled`, `wait`): a command is complete only when it has ended (R6-2).
+    `_lock` guards the queue-and-writer pair only (a `put` and the writer's decision to end), never a write."""
 
     def __init__(self) -> None:
         self._queue: queue.Queue[str | None] = queue.Queue()
-        self._started = False
-        self._ended = threading.Event()
+        self._lock = threading.Lock()
+        # the completion record of the live writer, if one was started
+        self._ended: threading.Event | None = None
 
     def put(self, text: str) -> None:
-        if not self._started:
-            self._started = True
-            threading.Thread(target=self._write, name="curate-notice", daemon=True).start()
-        self._queue.put(text)
+        """Queue a line; start a writer when none is live (the first line, or a line after `finish`)."""
+        with self._lock:
+            if self._ended is None or self._ended.is_set():
+                ended = threading.Event()
+                threading.Thread(target=self._write, args=(ended,), name="curate-notice", daemon=True).start()
+                self._ended = ended  # only after the start returned: a start that raised leaves no record
+            self._queue.put(text)
 
-    def _write(self) -> None:
+    def _write(self, ended: threading.Event) -> None:
         try:
             while True:
                 text = self._queue.get()
                 try:
-                    if text is None:
-                        return
-                    print(text, file=sys.stderr, flush=True)
+                    if text is not None:
+                        print(text, file=sys.stderr, flush=True)
                 except Exception:  # noqa: BLE001, S110 - a closed or broken stream must not end the writer
                     pass
                 finally:
                     self._queue.task_done()
+                if text is None:
+                    with self._lock:
+                        if self._queue.empty():  # a line queued after the end marker is still written
+                            ended.set()
+                            return
         finally:
-            self._ended.set()
+            ended.set()  # also after a terminal exception in a write
+
+    @property
+    def settled(self) -> bool:
+        """No writer was started, or the one started has ended."""
+        with self._lock:
+            return self._ended is None or self._ended.is_set()
+
+    def wait(self, timeout: float) -> bool:
+        """Wait up to `timeout` for the writer's completion record; True when settled."""
+        with self._lock:
+            ended = self._ended
+        return ended is None or ended.wait(timeout)
+
+    def finish(self) -> None:
+        """Ask the live writer to end after its queued lines. Never blocks; a later `put` starts a new writer."""
+        with self._lock:
+            if self._ended is not None and not self._ended.is_set():
+                self._queue.put(None)
 
     def drain(self, deadline: float) -> bool:
         """Wait, up to `deadline`, until every queued line was written."""
@@ -500,11 +601,10 @@ class Notices:
         return True
 
     def close(self, deadline: float) -> bool:
-        """End the writer after its queued lines; False when it had not ended at `deadline` (a blocked stream)."""
-        if not self._started:
-            return True
-        self._queue.put(None)
-        while not self._ended.wait(SWEEP_POLL_S):
+        """End the writer after its queued lines; False when it had not ended at `deadline` (a blocked stream):
+        the caller then keeps this object as the record of the unfinished writer."""
+        self.finish()
+        while not self.wait(SWEEP_POLL_S):
             if time.monotonic() >= deadline:
                 return False
         return True

@@ -46,6 +46,7 @@ from .tables import (
 # v3: per-mark metadata flags change the S5 output; v4 (T-ROOTFREE, decision 307): a root file of a folder-mode source
 # ranks as free-style in `folder_mode_first`, which can change the elected representative
 CODE_VERSION = "flags.v4"
+SAFE_POINT = "S5 flags"  # protocol-bound: the stage named by a cooperative stop
 
 
 @dataclass(frozen=True, slots=True)
@@ -286,6 +287,3 @@ def run_s5(store: Storage, settings: FlagsSettings, *, provider: InputProvider |
     flags = run_flags(store, settings, provider=src)
     safe_point(SAFE_POINT)  # between the phases: `flags` is committed, a rerun resumes it
     return S5Summary([flags, run_dedup_rep(store, settings, provider=src)])
-
-
-SAFE_POINT = "S5 flags"  # protocol-bound: the stage named by a cooperative stop
