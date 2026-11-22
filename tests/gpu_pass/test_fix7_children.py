@@ -7,15 +7,13 @@ and `Body`."""
 
 from __future__ import annotations
 
-import multiprocessing
-import queue
 import subprocess
 import sys
 import threading
 import time
-from collections import deque
 from collections.abc import Iterator
 from concurrent.futures import Future, InvalidStateError
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -483,28 +481,27 @@ def test_r7_4_premortem_a_marker_held_first_never_outranks_a_genuine_terminal_he
 
 
 # ---- R7-5 -----------------------------------------------------------------------------------------------------------
-def test_r7_4_a_terminal_hidden_in_the_pool_manager_record_is_raised_by_close() -> None:
-    """The sibling record read of the class audit: `DecodePool.close` read the manager record with a type test, so
-    a terminal behind an ordinary error was dropped. No worker process: only the state `close` uses."""
-    terminal = KeyboardInterrupt("behind the manager's own error")
-    wrapper = _wrapped(terminal, RuntimeError)
+def test_r7_4_a_terminal_hidden_in_the_pool_manager_record_is_raised_by_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from decode_lifecycle_doubles import Handle, open_pool
 
-    def fail() -> None:
+    raw = KeyboardInterrupt("behind the manager error")
+    wrapper = _wrapped(raw, RuntimeError)
+    instance = open_pool(monkeypatch, [Handle(734)], tmp_path)
+
+    def fail(_: Any) -> float:
         raise wrapper
 
-    bare = pool.DecodePool.__new__(pool.DecodePool)
-    bare._lock, bare._closed, bare._close_done = threading.Lock(), False, False
-    bare._stop, bare._workers, bare._retry = threading.Event(), [], deque()
-    bare._queue, bare._failed, bare._starting, bare._wake_pending = queue.Queue(), None, 0, False
-    bare._wake_r, bare._wake_w = multiprocessing.Pipe(duplex=False)
-    bare._started, bare._admitted = [], set()
-    bare._manager = Body("decode-pool", fail)
-    bare._manager.start()
-    assert bare._manager.ended.wait(WAIT_S)
-    with pytest.raises(KeyboardInterrupt) as caught:  # ca9023a: the close returned and the terminal was lost
-        bare.close()
-    assert caught.value is terminal and bare._close_done
-    bare.close()  # a finished close is a no-op
+    monkeypatch.setattr(instance, "_scan", fail)
+    with cancel.publications:
+        cancel.publications.notify_all()
+        assert cancel.publications.wait_for(lambda: instance._manager_done, WAIT_S)
+    with pytest.raises(KeyboardInterrupt) as caught:
+        instance.close()
+    assert type(caught.value) is KeyboardInterrupt and caught.value is not raw
+    with pytest.raises(KeyboardInterrupt):
+        instance.close()
 
 
 def test_r7_5_a_second_completion_of_a_finished_future_stays_loud() -> None:

@@ -7,8 +7,9 @@ stops the caller with its name and the backend, and nothing falls back.
 
 from __future__ import annotations
 
+import _thread
 import hashlib
-import sys
+import threading
 import time
 import uuid
 from collections import deque
@@ -19,11 +20,12 @@ from functools import partial
 from pathlib import Path
 from typing import IO, Any, TypeVar
 
-from .. import fspath
+from .. import cancel, fspath
 from ..profile.paths import looks_absolute, resolve_location
 from ..teardown import rank
 from . import probe as probe_mod
 from .adopt import StageAdoption
+from .authority import WriteAuthority
 from .base import AtomicWriter, ObjectInfo, Page, RangeReader, StorageBackend, write_bytes
 from .errors import NotListedError, StorageConfigError, StorageError, StorageKeyError
 from .keys import (
@@ -38,7 +40,7 @@ from .keys import (
     validate_prefix,
 )
 from .object_store import ObjectBackend, build_client
-from .pool import BoundedPool, Counters
+from .pool import BoundedPool, Counters, Unsettled, detached_failure
 from .posix import PosixBackend
 from .probe import CapabilityRecord
 from .scratch import ScratchCache, entry_name, mark_progress
@@ -54,7 +56,7 @@ from .shards import (
     sweep_orphans,
     verify_shard,
 )
-from .state import FileEntry, ShardState
+from .state import FileEntry, ShardState, state_key
 
 T = TypeVar("T")
 R = TypeVar("R")
@@ -127,8 +129,12 @@ class Storage:
         counters: Counters,
         record: CapabilityRecord,
         project_root: Path,
+        authority: WriteAuthority | None = None,
     ) -> None:
         self.settings = settings
+        self.authority = authority or WriteAuthority(
+            backend, uuid.uuid4().hex, project_root, settings.map_timeout_s
+        )
         self.backend = backend
         self.scratch = scratch
         self.counters = counters
@@ -139,8 +145,24 @@ class Storage:
         self.process_id = ""  # random per Storage object; names this process's probe prefix and record
         # the run that opened the layer (T-030): stamped into evidence-only timing meta files, never into a hash
         self.run_id: str | None = None
-        self.read_pool = BoundedPool(settings.read.parallel_reads, "storage-read")
-        self.write_pool = BoundedPool(settings.write.parallel_writes, "storage-write")
+        self.read_pool = BoundedPool(
+            settings.read.parallel_reads,
+            "storage-read",
+            map_timeout_s=settings.map_timeout_s,
+            teardown_timeout_s=settings.teardown_timeout_s,
+            writer_gate=self.authority.gate,
+        )
+        self.write_pool = BoundedPool(
+            settings.write.parallel_writes,
+            "storage-write",
+            map_timeout_s=settings.map_timeout_s,
+            teardown_timeout_s=settings.teardown_timeout_s,
+            writer_gate=self.authority.gate,
+        )
+        self._close_deadline: float | None = None
+        self._leases = 0
+        self._close_done = threading.Event()
+        self._close_error: BaseException | None = None
 
     # ---- construction ----------------------------------------------------------------------------------
     @classmethod
@@ -151,6 +173,8 @@ class Storage:
         run_id: str,
         *,
         sleep: Callable[[float], None] = time.sleep,
+        worker_session: str | None = None,
+        worker_fence: str | None = None,
     ) -> Storage:
         """Build the backend the profile selects, probe it, store the probe record and return the layer."""
         validate_component(run_id, what="run id")
@@ -187,6 +211,11 @@ class Storage:
             backend = ObjectBackend(client, loc.bucket, loc.prefix, settings.object, counters, scratch, sleep)
         process_id = uuid.uuid4().hex  # processes of one run never share a probe prefix or a record
         try:
+            authority = WriteAuthority(
+                backend, worker_session or process_id, project_root, settings.map_timeout_s, worker_fence
+            )
+            authority.admit()
+            authority.register_worker()
             record = probe_mod.run_probes(backend, settings.object, run_id, process_id)
             record.extra = {"scratch_tier": settings.scratch.tier}
             if settings.object is not None:
@@ -204,33 +233,86 @@ class Storage:
                     f"{type(exc).__name__}: {exc}"  # the probe already says why; commits will stop on it
                 )
         except BaseException:
+            if "authority" in locals():
+                authority.close()
             backend.close()  # the client (and its pools) must not outlive a failed open
             raise
-        layer = cls(settings, backend, scratch, counters, record, project_root)
+        layer = cls(settings, backend, scratch, counters, record, project_root, authority)
         layer.record_error = record_error
         layer.process_id = process_id
         layer.run_id = run_id
         return layer
 
     def close(self, run_id: str | None = None) -> None:
-        """Store the final run record (capabilities and counters), then stop the pools and the client.
+        """Fence admission once. The private closer retains the client until its last borrower returns."""
+        with cancel.publications:
+            if self._close_deadline is None:
+                now = time.monotonic()
+                self._close_deadline = min(now, cancel.first_stop() or now) + self.settings.teardown_timeout_s
+                self.authority.fenced = True
+                for pool in (self.read_pool, self.write_pool):
+                    pool.fence(self._close_deadline)
+                _thread.start_new_thread(self._finish_close, (run_id,))
+            while not self._close_done.is_set():
+                remaining = self._close_deadline - time.monotonic()
+                if remaining <= 0:
+                    self.authority.abandon()
+                    if self._close_error is None:
+                        self._close_error = Unsettled(
+                            f"unsettled storage close at cutoff {self._close_deadline}"
+                        )
+                    break
+                cancel.publications.wait(remaining)
+            if self._close_error is not None:
+                raise self._close_error
 
-        One settlement sequence: the record write, each pool and the client run in this order, each whatever an
-        earlier one raised (an ordinary error, an interrupt, a cooperative `Cancelled`), so no failed step leaves a
-        pool or the client open. The errors are ranked once (`teardown.rank`): the first genuine terminal exception
-        is raised, else the first `Cancelled`, else the first error; the others are its notes."""
-        outer = sys.exception()  # in flight before the close (a pass's own error): never mistaken for ours
-        steps: list[Callable[[], None]] = [self.read_pool.close, self.write_pool.close, self.backend.close]
-        if run_id is not None:
-            steps.insert(0, partial(self._write_record, run_id))
+    @contextmanager
+    def lease(self) -> Iterator[None]:
+        with cancel.publications:
+            if self._close_deadline is not None:
+                raise StorageError("storage close has fenced new borrowers")
+            self._leases += 1
+        try:
+            yield
+        finally:
+            with cancel.publications:
+                self._leases -= 1
+                cancel.publications.notify_all()
+
+    def _release_backend(self) -> None:
+        with cancel.publications:
+            while self._leases:
+                cancel.publications.wait()
+        self.authority.close()
+        self.backend.close()
+
+    def _finish_close(self, run_id: str | None) -> None:
         errors: list[BaseException] = []
-        for step in steps:
-            try:
-                step()
-            except BaseException as exc:  # noqa: BLE001 - ranked below, after every step ran
-                errors.append(exc)
-        if errors:
-            raise rank(errors, what="closing the storage layer failed", outer=outer)
+        steps: list[Callable[[], None]] = []
+        if (
+            run_id is not None
+            and self._close_deadline is not None
+            and time.monotonic() < self._close_deadline
+        ):
+            steps.append(partial(self._write_record, run_id))
+        for pool in (self.read_pool, self.write_pool):
+            steps.extend((pool.close, pool.wait_released))
+        steps.append(self._release_backend)
+        failure: BaseException | None = None
+        try:
+            for step in steps:
+                try:
+                    step()
+                except BaseException as exc:
+                    errors.append(exc)
+            if errors:
+                failure = rank(errors, what="closing the storage layer failed")
+        finally:
+            with cancel.publications:
+                if self._close_error is None:
+                    self._close_error = failure
+                self._close_done.set()
+                cancel.publications.notify_all()
 
     def _write_record(self, run_id: str) -> None:
         write_bytes(
@@ -284,7 +366,8 @@ class Storage:
         return verify_shard(self, state)
 
     def sweep_orphans(self, stage: str, shard: str) -> SweepReport:
-        return sweep_orphans(self, stage, shard)
+        with self.lease(), self.authority.claim("sweep", state_key(stage, shard), uuid.uuid4().hex):
+            return sweep_orphans(self, stage, shard)
 
     def store_time(self) -> float:
         """Now on the store's clock (a marker's modification time); the sweep ages everything with it."""
@@ -379,41 +462,99 @@ class Storage:
             return read_table(handle, name=f"key {key!r}")
 
     def prefetch(self, items: Sequence[T], load: Callable[[T], R]) -> Generator[R, None, None]:
-        """Yield `load(item)` in order while keeping `storage.read.prefetch_shards` loads in flight on the read
-        pool. The consumer closes what `load` returns (for example a scratch lease)."""
+        """Transfer results in order. Only the producing lane releases values the caller never received."""
+        deadline = time.monotonic() + self.settings.map_timeout_s
         depth = self.settings.read.prefetch_shards
-        pending: deque[Future[R]] = deque()
-        source = iter(items)
+        ready: deque[R] = deque()
+        stopped = False
+        ended = False
+        error: BaseException | None = None
 
-        def top_up() -> None:
-            while len(pending) < depth:
-                try:
-                    item = next(source)
-                except StopIteration:
-                    return
-                pending.append(self.read_pool.submit(load, item))
+        def produce() -> None:
+            nonlocal ended, error
+            pending: deque[Future[R]] = deque()
+            try:
+                with self.lease():
+                    try:
+                        source = iter(items)
+                        exhausted = False
+                        while not stopped:
+                            while not exhausted and not stopped and len(pending) + len(ready) < depth:
+                                try:
+                                    item = next(source)
+                                except StopIteration:
+                                    exhausted = True
+                                else:
+                                    if not stopped:
+                                        pending.append(self.read_pool.submit(load, item))
+                            if pending:
+                                result = pending.popleft().result()
+                                with cancel.publications:
+                                    ready.append(result)
+                                    cancel.publications.notify_all()
+                            elif exhausted:
+                                break
+                            else:
+                                with cancel.publications:
+                                    while not stopped and len(ready) >= depth:
+                                        cancel.publications.wait()
+                    except BaseException as exc:
+                        error = detached_failure(exc)
+                    finally:
+                        orphans: list[R] = []
+                        for future in pending:
+                            future.cancel()
+                        for future in pending:
+                            if not future.cancelled():
+                                try:
+                                    orphans.append(future.result())
+                                except BaseException:
+                                    continue  # an undelivered failed load owns no value
+                        with cancel.publications:
+                            while ready and not stopped:
+                                cancel.publications.notify_all()
+                                cancel.publications.wait()
+                            orphans.extend(ready)
+                            ready.clear()
+                        for orphan in orphans:
+                            close = getattr(orphan, "close", None)
+                            if callable(close):
+                                close()
+            except BaseException as exc:
+                error = detached_failure(exc)
+            finally:
+                with cancel.publications:
+                    ended = True
+                    cancel.publications.notify_all()
 
+        _thread.start_new_thread(produce, ())
         try:
-            top_up()
-            while pending:
-                result = pending.popleft().result()
-                top_up()
+            while True:
+                with cancel.publications:
+                    while not ready and not ended:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            self.authority.abandon()
+                            raise Unsettled(f"unsettled prefetch at cutoff {deadline}")
+                        cancel.publications.wait(remaining)
+                    if not ready:
+                        if error is not None:
+                            raise error
+                        return
+                    result = ready.popleft()
+                    cancel.publications.notify_all()
                 yield result
         finally:
-            # An early exit or a failed load: nothing may keep running or keep a lease held. Cancel what has not
-            # started, wait for what runs, and close the results nobody will receive.
-            for f in pending:
-                f.cancel()
-            for f in pending:
-                if f.cancelled():
-                    continue
-                try:
-                    orphan = f.result()
-                except Exception:
-                    continue  # the load failed: it holds nothing
-                close = getattr(orphan, "close", None)
-                if callable(close):
-                    close()
+            with cancel.publications:
+                stopped = True
+                cancel.publications.notify_all()
+                cutoff = min(deadline, time.monotonic() + self.settings.teardown_timeout_s)
+                while not ended:
+                    remaining = cutoff - time.monotonic()
+                    if remaining <= 0:
+                        self.authority.abandon()
+                        raise Unsettled(f"unsettled prefetch release at cutoff {cutoff}")
+                    cancel.publications.wait(remaining)
 
     # ---- input roots -----------------------------------------------------------------------------------
     def input_view(self, location: str, *, what: str = "input root") -> ReadOnlyView:

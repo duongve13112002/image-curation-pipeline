@@ -1079,53 +1079,25 @@ def test_d1_a_reader_still_running_after_its_join_stays_owned_and_fails_the_pass
     assert not samplers[0].owned and stream.closed and _timing_threads() == []
 
 
-class NoExitCode:
-    """test-only: a started worker process that has no exit code until the test gives it one."""
-
-    pid = 4242
-    exitcode: int | None = None
-
-    def terminate(self) -> None:
-        pass
-
-    def kill(self) -> None:
-        pass
-
-    def join(self, timeout: float | None = None) -> None:
-        pass
-
-
-def test_g3_a_decode_pool_close_fails_the_pending_work_first_and_completes_only_on_exit_codes() -> None:
-    import multiprocessing
-    import queue as queue_mod
-    from collections import deque
-    from concurrent.futures import Future
+def test_g3_a_decode_pool_close_fails_the_pending_work_first_and_completes_only_on_exit_codes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from decode_lifecycle_doubles import Handle, open_pool
 
     from curation.decode import pool as pool_mod
-    from curation.teardown import Body
 
-    # test-only: only the state `close` uses; the worker is `NoExitCode`, the manager body never started (settled)
-    pool = pool_mod.DecodePool.__new__(pool_mod.DecodePool)
-    pool._lock, pool._closed, pool._close_done = threading.Lock(), False, False
-    pool._stop, pool._workers, pool._retry = threading.Event(), [], deque()
-    pool._queue, pool._failed, pool._starting, pool._wake_pending = queue_mod.Queue(), None, 0, False
-    pool._wake_r, pool._wake_w = multiprocessing.Pipe(duplex=False)
-    pool._manager = Body("decode-pool", lambda: None)
-    proc = NoExitCode()
-    pool._started = [proc]
-    pool._ends, pool._reap_notes = {}, []
-    waiting: Future[Any] = Future()
-    task = pool_mod._Task(b"x", waiting)
-    pool._admitted = {task}
-    pool._queue.put(task)
-    with pytest.raises(pool_mod.PoolError, match=r"decode pool unresolved.*\[4242\]"):
-        pool.close()  # terminate and kill were sent, no exit code was seen: not a completed close
-    assert isinstance(waiting.exception(timeout=0), pool_mod.PoolError)  # a waiting thread woke up first
-    assert not pool._close_done and not pool._wake_r.closed  # every handle is kept: close can be called again
-    proc.exitcode = 0
-    pool.close()  # now every started process has an exit code and the manager's record is settled
-    assert pool._close_done and pool._wake_r.closed
-    pool.close()  # finished: a no-op
+    child = Handle(4242, unknown=True)
+    pool = open_pool(monkeypatch, [child], tmp_path)
+    waiting = pool.submit(b"x")
+    with pytest.raises(pool_mod.PoolError, match="4242"):
+        pool.close()
+    assert isinstance(waiting.exception(timeout=0), pool_mod.PoolError)
+    (row,) = pool.unsettled
+    assert row.pid == 4242 and row.exit_code is None
+    child.unknown = False
+    with pytest.raises(pool_mod.PoolError):
+        pool.close()
+    assert pool.unsettled == (row,) and child.kills == 1
 
 
 def _publish_then_interrupt(writer: Any) -> None:

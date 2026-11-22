@@ -14,7 +14,7 @@ import numpy as np
 import pyarrow as pa
 
 from curation.gpu_pass.errors import ModelContractError, VramBudgetExceeded
-from curation.storage import Storage, StorageError
+from curation.storage import Storage
 from curation.timing import Meter, timing_doc
 
 from .adopt import adoption_of, hash_parts
@@ -83,12 +83,7 @@ def commit_shard(
             writer.write_parquet(name, table)
         for name, data in (blobs or {}).items():
             writer.write_bytes(name, data)
-    note = ""
-    try:
-        sweep = store.sweep_orphans(stage, shard)
-        note = f"deleted={len(sweep.deleted)} kept_young={sweep.kept_young} skipped={sweep.skipped_reason}"
-    except (OSError, StorageError) as exc:
-        note = f"sweep failed: {exc!r}"
+    note = "skipped=coordinator housekeeping"
     return writer.result.attempt_id, note
 
 

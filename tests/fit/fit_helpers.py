@@ -158,4 +158,6 @@ def fit_storage_values(root: Path) -> dict[str, Any]:
 
 def fit_open_store(root: Path, run_id: str = "run-1") -> Storage:
     # the layer's real sleep (T-P3BATCH2 F5): a no-op sleep made the replace backoff void
-    return Storage.open(StorageSettings.from_values(fit_storage_values(root), resume=True), root, run_id)
+    return Storage.open(
+        StorageSettings.from_values(fit_storage_values(root), teardown_timeout_s=5, resume=True), root, run_id
+    )

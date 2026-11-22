@@ -18,7 +18,7 @@ import re
 import time
 import uuid
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -80,6 +80,25 @@ class ShardWriter:
         self._results: dict[str, WriteResult] = {}
         self._last_landed: float | None = None  # monotonic time of the newest landed file of this attempt
         self.state: ShardState | None = None
+        self._custody: ExitStack | None = None
+        self._submitted = False
+
+    def _begin(self) -> None:
+        if self._submitted or self.state is not None:
+            raise CommitError("attempt already submitted its state")
+        self._store.authority.check()
+        if self._custody is None:
+            with ExitStack() as stack:
+                stack.enter_context(self._store.lease())
+                stack.enter_context(
+                    self._store.authority.claim("prepare", state_key(self.stage, self.shard), self.attempt_id)
+                )
+                self._custody = stack.pop_all()
+
+    def _end(self) -> None:
+        if self._custody is not None:
+            self._custody.close()
+            self._custody = None
 
     @property
     def result(self) -> ShardState:
@@ -94,6 +113,7 @@ class ShardWriter:
     @contextmanager
     def open(self, name: str) -> Iterator[AtomicWriter]:
         """A sink for one data file; committed when the block ends normally."""
+        self._begin()
         key = self.key_of(name)
         writer = self._store.backend.open_writer(key)
         try:
@@ -130,7 +150,15 @@ class ShardWriter:
             write_arrow(writer, table)
 
     def commit(self) -> ShardState:
-        """Check every file landed, then write the state file last."""
+        """Exclude a competing manifest or sweep throughout the landed checks and final publication."""
+        try:
+            self._begin()
+            with self._store.authority.claim("publish", state_key(self.stage, self.shard), self.attempt_id):
+                return self._publish()
+        finally:
+            self._end()
+
+    def _publish(self) -> ShardState:
         store = self._store
         store.require(store.commit_capability)
         results = dict(self._results)
@@ -163,6 +191,8 @@ class ShardWriter:
         )
         with store.backend.open_writer(state_key(self.stage, self.shard)) as writer:
             writer.write(dumps(state))  # the commit point: one atomic replace or PUT
+            store.authority.check()
+            self._submitted = True
             writer.commit()
         self._note_landing()  # the gap between the last file and the state write counts too
         store.counters.inc("shards.committed")
@@ -171,6 +201,14 @@ class ShardWriter:
 
     def abort(self) -> None:
         """Delete the files this attempt wrote (best effort; the sweep removes what remains)."""
+        if self._submitted:
+            return  # an issued manifest may already reference every file in this attempt
+        try:
+            self._discard_unpublished()
+        finally:
+            self._end()
+
+    def _discard_unpublished(self) -> None:
         for key in list(self._results):
             try:
                 self._store.backend.delete(key)
@@ -184,8 +222,10 @@ class ShardWriter:
     def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
         if exc_type is None:
             self.commit()
-        elif isinstance(exc, Exception):  # a kill (BaseException) runs no cleanup, by design
+        elif isinstance(exc, Exception):
             self.abort()
+        else:
+            self._end()
 
 
 # ---- reading state and resuming -------------------------------------------------------------------------

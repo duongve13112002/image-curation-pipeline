@@ -20,7 +20,12 @@ def main() -> None:
     root, inp, die_at = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
     block = h.storage_block(root)
     block["read"]["prefetch_shards"] = 1
-    store = Storage.open(StorageSettings.from_values(block, resume=True), root, "child", sleep=lambda s: None)
+    store = Storage.open(
+        StorageSettings.from_values(block, teardown_timeout_s=5, resume=True),
+        root,
+        "child",
+        sleep=lambda s: None,
+    )
     settings = h.settings_of(h.profile_values(root, inp))
     real = read_and_hash
 

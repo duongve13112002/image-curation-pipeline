@@ -274,6 +274,7 @@ def _run_gpu_pass(
                 settings,
                 stage_hash,
                 adapter_factory,
+                store.authority.session,
             )
             lane.start(make_args, results.raw, settings.teardown_timeout_s)
             if lane.pid is not None:

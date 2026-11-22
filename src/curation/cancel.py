@@ -301,11 +301,14 @@ class Child:
     issued: float | None = None
     entered: float | None = None
     kill_error: str = ""
+    signal_failure: BaseException | None = None
     kill_returned: bool = False
     ticket: threading.Event = field(default_factory=threading.Event)
     observed: threading.Event = field(default_factory=threading.Event)
     _pidfd: int | None = None
     revoked: bool = False
+    writer_fence: mmap.mmap | None = None
+    fence_path: str | None = None
     backing: mmap.mmap | None = None
     owner: int = field(default_factory=threading.get_ident)
     resource_phase: int = exit_record.RESERVED
@@ -331,6 +334,17 @@ class Child:
         )
         row[0] = 1
 
+    def release_fence(self) -> None:
+        with publications:
+            gate, self.writer_fence = self.writer_fence, None
+        if gate is not None:
+            gate.close()
+            if self.fence_path is not None:
+                try:
+                    os.unlink(self.fence_path)
+                except (FileNotFoundError, PermissionError):
+                    pass  # a late borrower may still own its mapping; the closed gate remains fenced
+
     def arm(self) -> None:
         _thread.start_new_thread(self._signal, ())
 
@@ -345,6 +359,19 @@ class Child:
             else:
                 self.handle.kill()
         except BaseException as exc:
+            from .teardown import detached_exit, terminal_in
+
+            hidden = terminal_in(exc)
+            winner = exc if hidden is None else hidden
+            if isinstance(winner, SystemExit):
+                code, note = detached_exit(winner)
+                self.signal_failure = SystemExit(code)
+                if note is not None:
+                    self.signal_failure.add_note(note)
+            elif isinstance(winner, Cancelled):
+                self.signal_failure = Cancelled("cancelled while signalling child")
+            elif not isinstance(winner, Exception):
+                self.signal_failure = KeyboardInterrupt()
             self.kill_error = f"kill failed: {type(exc).__name__}: {exc}"
         finally:
             if self._pidfd is not None:
@@ -382,6 +409,8 @@ class Child:
             # No successful status observation. The owner keeps the exit unknown through its cutoff.
             pass
         finally:
+            if self.code is not None:
+                self.release_fence()
             self.observed.set()
 
     def exit_code(self) -> int | None:
@@ -393,6 +422,8 @@ class Child:
     def kill(self) -> None:
         with publications:
             self.revoked = True
+            if self.writer_fence is not None:
+                self.writer_fence[0] = 1
             if self.pid is not None and self.code is None and self.issued is None:
                 self.issued = time.monotonic()
                 self.ticket.set()
@@ -495,6 +526,8 @@ class Children:
                 if child.handle is None:
                     child.state = START_FAILED
                     child.ticket.set()
+            if child.handle is None:
+                child.release_fence()
 
     def adopt(self, child: Child, handle: Any) -> None:
         if child.handle is None:

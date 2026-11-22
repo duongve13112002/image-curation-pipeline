@@ -230,13 +230,7 @@ class ShardRunner:
         # consumer's wait for it is `decode_wait_s`.
         phases = {p: meter.get(p) for p in ("read_s", "read_wait_s", "decode_wait_s", "write_s")}
         report.timing = timing_doc(meter.now() - started, n, {**phases, "decode_s": None})
-        try:  # housekeeping after the commit: a failure here is reported, never allowed to fail a committed shard
-            sweep = self._store.sweep_orphans(STAGE, plan.shard_id)
-            report.sweep_note = (
-                f"deleted={sweep.deleted} kept_young={sweep.kept_young} skipped={sweep.skipped_reason}"
-            )
-        except (OSError, StorageError) as exc:
-            report.sweep_note = f"sweep failed: {exc!r}"
+        report.sweep_note = "skipped=coordinator housekeeping"
         return report
 
 

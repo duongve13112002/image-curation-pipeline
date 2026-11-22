@@ -122,7 +122,9 @@ def settings_of(values: dict[str, Any]) -> DecodeSettings:
 
 def open_store(root: Path, *, resume: bool = True, run_id: str = "run-1") -> Storage:
     # the layer's real sleep: a no-op sleep made the backoff above void (every retry ran at once)
-    return Storage.open(StorageSettings.from_values(storage_block(root), resume=resume), root, run_id)
+    return Storage.open(
+        StorageSettings.from_values(storage_block(root), teardown_timeout_s=5, resume=resume), root, run_id
+    )
 
 
 def write_tree(base: Path, files: dict[str, bytes]) -> None:

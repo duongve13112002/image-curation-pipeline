@@ -1,0 +1,285 @@
+"""Write-ahead admission records under the backend root. Each claimant only removes its own unique key."""
+
+from __future__ import annotations
+
+import hashlib
+import math
+import mmap
+import os
+import sys
+import time
+import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
+from pathlib import Path
+
+from curation import cancel
+
+from .base import StorageBackend, write_bytes
+from .errors import CommitError, ObjectNotFound
+from .keys import ATTEMPT_ID
+from .pool import borrow, check_publication
+from .state import MAX_STATE_BYTES
+
+DIRECTORY = "registry/custody"
+
+
+def _node() -> str:
+    if sys.platform == "win32":
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Cryptography") as key:
+            identity = str(winreg.QueryValueEx(key, "MachineGuid")[0])
+    else:
+        identity = Path("/proc/sys/kernel/random/boot_id").read_text("ascii") + os.readlink(
+            "/proc/self/ns/pid"
+        )
+    return hashlib.sha256(identity.encode()).hexdigest()
+
+
+def _gone(pid: int) -> bool:
+    if sys.platform == "win32":
+        import _winapi
+
+        try:
+            handle = _winapi.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE, wait only
+        except OSError as exc:
+            return exc.winerror == 87  # ERROR_INVALID_PARAMETER for a nonexistent process
+        try:
+            return _winapi.WaitForSingleObject(handle, 0) == _winapi.WAIT_OBJECT_0
+        finally:
+            _winapi.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)  # existence query for the recorded PID
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        pass
+    return False
+
+
+@dataclass(frozen=True)
+class Claim:
+    node: str
+    pid: int
+    session: str
+    kind: str
+    target: str
+    attempt: str
+    gate: str
+    deadline: float
+    turn: int = 0
+
+    def encode(self) -> bytes:
+        return "\n".join(
+            (
+                "1",
+                self.node,
+                str(self.pid),
+                self.session,
+                self.kind,
+                self.target,
+                self.attempt,
+                self.gate,
+                repr(self.deadline),
+                str(self.turn),
+            )
+        ).encode()
+
+    @classmethod
+    def decode(cls, raw: bytes) -> Claim:
+        try:
+            version, node, pid, session, kind, target, attempt, gate, limit, ticket = raw.decode().split("\n")
+            number = int(pid)
+            deadline, turn = float(limit), int(ticket)
+            if (
+                not math.isfinite(deadline)
+                or deadline < 0
+                or turn < 0
+                or not ATTEMPT_ID.fullmatch(gate)
+                or version != "1"
+                or not 0 < number < 2**32
+                or not ATTEMPT_ID.fullmatch(session)
+                or kind not in ("worker", "prepare", "publish", "sweep")
+                or not target
+                or not attempt
+            ):
+                raise ValueError
+        except (ValueError, UnicodeError):
+            raise CommitError("invalid writer custody record; data root admission refused") from None
+        return cls(node, number, session, kind, target, attempt, gate, deadline, turn)
+
+
+class WriteAuthority:
+    def __init__(
+        self, backend: StorageBackend, session: str, project: Path, interval: float, gate: str | None = None
+    ) -> None:
+        self.backend = backend
+        self.session = session
+        self.node = _node()
+        self.fenced = False
+        self.abandoned = False
+        self.project = project.resolve()
+        self.interval = interval
+        self.owns_gate = gate is None
+        if gate is None:
+            folder = (self.project / ".tmp" / "writer-fences").resolve()
+            if not folder.is_relative_to(self.project):
+                raise CommitError("writer fence directory escapes the project")
+            folder.mkdir(parents=True, exist_ok=True)
+            path = folder / uuid.uuid4().hex
+            with path.open("xb") as out:
+                out.write(bytes(1) + os.getpid().to_bytes(4, "little"))
+            gate = str(path)
+        self.path = Path(gate)
+        self.worker_key: str | None = None
+        self.gate_id = self.path.name
+        with self.path.open("r+b") as src:
+            self.gate = mmap.mmap(src.fileno(), 1)
+
+    def close(self) -> None:
+        if self.gate is not None:
+            try:
+                if self.worker_key is not None and not self.gate[0] and not self.abandoned:
+                    self.backend.delete(self.worker_key)
+            finally:
+                self.gate.close()
+                if self.owns_gate:
+                    self.path.unlink(missing_ok=True)
+
+    def abandon(self) -> None:
+        self.abandoned = self.fenced = True
+        if not self.gate.closed:
+            self.gate[0] = 1
+
+    def _healthy(self, row: Claim) -> bool:
+        if row.node != self.node or _gone(row.pid) or (row.deadline and time.monotonic() >= row.deadline):
+            return False
+        base = (self.project / ".tmp" / "writer-fences").resolve()
+        gate = (base / row.gate).resolve()
+        if not base.is_relative_to(self.project) or gate.parent != base:
+            return False
+        try:
+            with gate.open("rb") as stream:
+                if os.fstat(stream.fileno()).st_size != 5:
+                    return False
+                with mmap.mmap(stream.fileno(), 5, access=mmap.ACCESS_READ) as view:
+                    return view[0] == 0 and not _gone(int.from_bytes(view[1:], "little"))
+        except OSError:
+            return False
+
+    def claims(self) -> Iterator[tuple[str, Claim]]:
+        for page in self.backend.list_pages(DIRECTORY):
+            for info in page.items:
+                name = info.key.removeprefix(DIRECTORY + "/")
+                if not ATTEMPT_ID.fullmatch(name):
+                    parts = name.split(".")
+                    if (
+                        len(parts) == 3
+                        and parts[-1] == "tmp"
+                        and all(ATTEMPT_ID.fullmatch(p) for p in parts[:2])
+                    ):
+                        continue  # an atomic reservation still being prepared cannot authorize a mutation
+                    raise CommitError(f"unrecognized writer custody key {info.key}")
+                if info.size > MAX_STATE_BYTES:
+                    raise CommitError(f"oversize writer custody record {info.key}")
+                try:
+                    row = Claim.decode(self.backend.read(info.key))
+                except ObjectNotFound:
+                    continue
+                if (
+                    row.node == self.node
+                    and _gone(row.pid)
+                    and (self.backend.name == "posix" or row.kind == "worker")
+                ):
+                    # This unique transaction can never be taken over by another issuer. A recorded
+                    # local filesystem operation cannot still execute in an exited issuer.
+                    self.backend.delete(info.key)
+                    continue
+                if row.kind == "worker" and self._healthy(row):
+                    continue
+                yield info.key, row
+
+    def admit(self) -> None:
+        for key, row in self.claims():
+            if not self._healthy(row) or (
+                row.session != self.session and self.backend.name == "object" and row.kind == "publish"
+            ):
+                raise CommitError(
+                    f"unsettled writer pid {row.pid}, {row.kind} {row.target} ({key}); data root refused"
+                )
+
+    def register_worker(self) -> None:
+        if not self.owns_gate:
+            self.check()
+            self.worker_key = f"{DIRECTORY}/{uuid.uuid4().hex}"
+            row = Claim(
+                self.node, os.getpid(), self.session, "worker", self.gate_id, self.session, self.gate_id, 0.0
+            )
+            write_bytes(self.backend, self.worker_key, row.encode())
+            self.check()
+
+    def check(self) -> None:
+        check_publication()
+        if self.fenced or (self.gate is not None and self.gate[0]):
+            raise CommitError("writer admission was fenced")
+
+    @contextmanager
+    def claim(self, kind: str, target: str, attempt: str) -> Iterator[None]:
+        self.check()
+        key = f"{DIRECTORY}/{uuid.uuid4().hex}"
+        scope = borrow.get()
+        limit = scope.deadline if scope is not None else 0.0
+        owner = Claim(self.node, os.getpid(), self.session, kind, target, attempt, self.gate_id, limit)
+        admission = min(limit or math.inf, time.monotonic() + self.interval)
+        write_bytes(self.backend, key, owner.encode())
+        issued = False
+        completed = False
+        try:
+            if kind == "publish":
+                # Announce choosing before reading peers. Equal numbers are ordered by unique record key.
+                turn = (
+                    max(
+                        (r.turn for _, r in self.claims() if r.target == target and r.kind == kind), default=0
+                    )
+                    + 1
+                )
+                owner = replace(owner, turn=turn)
+                write_bytes(self.backend, key, owner.encode())
+            while True:
+                for other, row in self.claims():
+                    if other == key:
+                        continue
+                    if not self._healthy(row):
+                        raise CommitError(f"unsettled writer pid {row.pid} holds {row.kind} of {row.target}")
+                    if row.target != target:
+                        continue
+                    if kind == "sweep":
+                        raise CommitError(f"housekeeping deferred while {row.kind} owns {target}")
+                    if row.kind == "sweep" or (
+                        row.kind == kind == "publish" and (row.turn, other) < (owner.turn, key)
+                    ):
+                        remaining = admission - time.monotonic()
+                        if remaining <= 0:
+                            raise CommitError(f"unsettled {row.kind} of {target} at admission cutoff")
+                        with cancel.publications:
+                            cancel.publications.wait(min(remaining, cancel.POLL_S))
+                        break
+                else:
+                    break
+            self.check()
+            issued = True
+            yield
+            completed = True
+        finally:
+            scope = borrow.get()
+            abandoned = (
+                self.abandoned
+                or bool(self.gate is not None and self.gate[0])
+                or (scope is not None and (scope.revoked or time.monotonic() >= scope.deadline))
+            )
+            if not issued or (
+                not abandoned and (completed or kind != "publish" or self.backend.name == "posix")
+            ):
+                self.backend.delete(key)

@@ -375,6 +375,7 @@ class _Scheduler:
             ex.settings,
             ex.backend_name,
             ex.adapter_factory,
+            ex.store.authority.session,
         )
         lane.start(make_args, self.results.raw, ex.settings.gpu.teardown_timeout_s)
         self.alive.add(wid)

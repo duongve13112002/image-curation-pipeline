@@ -19,7 +19,9 @@ def main() -> None:
     root, attempts, budget = Path(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
     block = int(sys.argv[4]) if len(sys.argv) > 4 else None
     values = json.loads((root / "values.json").read_text(encoding="utf-8"))
-    store = Storage.open(StorageSettings.from_values(values, resume=True), root, f"child-{id(values)}")
+    store = Storage.open(
+        StorageSettings.from_values(values, teardown_timeout_s=5, resume=True), root, f"child-{id(values)}"
+    )
     backend = BackendSettings(
         name="main",
         provider="openai_compatible",

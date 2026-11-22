@@ -123,7 +123,7 @@ def test_the_real_pass_runs_on_the_gpu_and_the_vram_returns_to_the_baseline() ->
     decode_values["paths"]["thumb_long_side"] = 256  # larger than the unit-test thumbnails; still a smoke
     decode_values["runtime"]["shard_size"] = 4
     store: Storage = Storage.open(
-        StorageSettings.from_values(storage_block(work), resume=True), REPO, "run-smoke"
+        StorageSettings.from_values(storage_block(work), teardown_timeout_s=5, resume=True), REPO, "run-smoke"
     )
     try:
         from stage_helpers import run_inline

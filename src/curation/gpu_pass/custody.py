@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import _thread
+import mmap
+import os
 import queue
 import time
+import uuid
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any
 
 from curation import cancel, exit_record
@@ -84,6 +88,17 @@ class WorkerLane:
                     return
                 self.phase = "prepare worker arguments"
                 args = make_args()
+                if getattr(args, "writer_session", None) is not None:
+                    folder = (Path(args.project_root) / ".tmp" / "writer-fences").resolve()
+                    if not folder.is_relative_to(Path(args.project_root).resolve()):
+                        raise ValueError("writer fence directory escapes the project")
+                    folder.mkdir(parents=True, exist_ok=True)
+                    with (folder / uuid.uuid4().hex).open("x+b") as gate:
+                        gate.write(bytes(1) + os.getpid().to_bytes(4, "little"))
+                        gate.flush()
+                        child.fence_path = gate.name
+                        child.writer_fence = mmap.mmap(gate.fileno(), 1)
+                        args = replace(args, writer_fence=gate.name)
                 with cancel.publications:
                     if self.revoked:
                         return

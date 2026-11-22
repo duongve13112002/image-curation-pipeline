@@ -77,7 +77,7 @@ def override(values: dict[str, Any], dotted: str, value: Any) -> dict[str, Any]:
 
 
 def settings_of(values: dict[str, Any], *, resume: bool = True) -> StorageSettings:
-    return StorageSettings.from_values(values, resume=resume)
+    return StorageSettings.from_values(values, teardown_timeout_s=5, resume=resume)
 
 
 def write_key_file(root: Path, access: str = "dummy-access", secret: str = "dummy-secret") -> Path:

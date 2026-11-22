@@ -2,18 +2,22 @@
 
 from __future__ import annotations
 
-import sys
+import _thread
+import mmap
 import threading
 import time
-from collections import defaultdict
+import weakref
+from collections import defaultdict, deque
 from collections.abc import Callable, Iterable
-from concurrent.futures import FIRST_EXCEPTION, Future, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_EXCEPTION, Future, wait
+from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field
 from functools import partial
-from typing import TypeVar
+from typing import Any, TypeVar
 
-from ..cancel import POLL_S
-from ..teardown import rank
+from .. import cancel
+from ..teardown import detached_exit
+from .errors import StorageError
 
 T = TypeVar("T")
 R = TypeVar("R")
@@ -73,120 +77,270 @@ def call_with_retries(
             attempt += 1
 
 
-def _worker_marker(local: threading.local, threads: list[threading.Thread]) -> Callable[[], None]:
-    """A thread initializer that marks the thread in `local` and lists it in `threads`, so `close` can wait for
-    each worker on its own (thread identity only: no stage state, decision 92)."""
+class Unsettled(StorageError):
+    """A registered operation had not completed when its owner observed the cutoff."""
 
-    def mark() -> None:
-        local.worker = True
-        threads.append(threading.current_thread())
 
-    return mark
+@dataclass(eq=False)
+class Borrow:
+    name: str
+    deadline: float
+    parent: Borrow | None
+    revoked: bool = False
+
+    def check(self) -> None:
+        if self.revoked or time.monotonic() >= self.deadline:
+            raise Unsettled(f"unsettled {self.name} at cutoff {self.deadline}")
+        if self.parent is not None:
+            self.parent.check()
+
+
+borrow: ContextVar[Borrow | None] = ContextVar("storage_borrow", default=None)
+
+
+def check_publication() -> None:
+    current = borrow.get()
+    if current is not None:
+        current.check()
+
+
+def detached_failure(exc: BaseException) -> BaseException:
+    if isinstance(exc, SystemExit):
+        code, note = detached_exit(exc)
+        result = SystemExit(code)
+        if note is not None:
+            result.add_note(note)
+        return result
+    if isinstance(exc, cancel.Cancelled):
+        return cancel.Cancelled("storage operation cancelled")
+    if isinstance(exc, KeyboardInterrupt):
+        return KeyboardInterrupt()
+    try:
+        text = str(exc)
+    except BaseException:
+        text = "storage operation failed (diagnostic unavailable)"
+    for kind in (ValueError, RuntimeError, OSError, TypeError, Unsettled):
+        if type(exc) is kind:
+            return kind(text)
+    return StorageError(text)
+
+
+class _Workers:
+    """No executor exit hook. A dropped pool wakes its idle daemons through the weakref finalizer."""
+
+    def __init__(self, size: int, name: str) -> None:
+        self.size, self.name = size, name
+        self.local = threading.local()
+        self.condition = cancel.publications
+        self.jobs: deque[tuple[Future[Any], Callable[[], Any]]] = deque()
+        self.running = 0
+        self.count = 0
+        self.serial = 0
+        self.closers = 0
+        self.stopped = False
+        self.borrows: set[Borrow] = set()
+        self.close_deadline: float | None = None
+
+    def stop(self) -> None:
+        with self.condition:
+            self.stopped = True
+            self.condition.notify_all()
+
+    def serve(self) -> None:
+        self.local.worker = True
+        try:
+            while True:
+                with self.condition:
+                    while not self.stopped and not self.jobs:
+                        self.condition.wait()
+                    if not self.jobs:
+                        return
+                    future, action = self.jobs.popleft()
+                    stopped = self.stopped
+                    self.running += 1
+                try:
+                    if stopped:
+                        future.cancel()
+                        future.set_running_or_notify_cancel()
+                    elif future.set_running_or_notify_cancel():
+                        try:
+                            value = action()
+                        except BaseException as exc:
+                            future.set_exception(exc)
+                        else:
+                            future.set_result(value)
+                            del value
+                finally:
+                    del action, future
+                    with self.condition:
+                        self.running -= 1
+                        self.condition.notify_all()
+        finally:
+            with self.condition:
+                self.count -= 1
+                self.condition.notify_all()
+
+    def submit(self, action: Callable[[], R]) -> Future[R]:
+        future: Future[R] = Future()
+        context = copy_context()
+        with self.condition:
+            if self.stopped:
+                raise RuntimeError("cannot schedule new futures after shutdown")
+            if self.count < self.size and len(self.jobs) >= self.count - self.running:
+                self.serial += 1
+                self.count += 1
+                thread = threading.Thread(target=self.serve, daemon=True, name=f"{self.name}_{self.serial}")
+                try:
+                    _thread.start_new_thread(thread.start, ())
+                except BaseException:
+                    self.count -= 1
+                    raise
+            self.jobs.append((future, partial(context.run, action)))
+            self.condition.notify_all()
+        return future
 
 
 class BoundedPool:
-    """A thread pool of a fixed size.
-
-    `map` returns results in input order. When a task fails (or the calling thread is interrupted) it cancels the
-    tasks that have not started, **waits for every task that is running**, and then raises the failure of the
-    lowest input index: when `map` returns or raises, no task of it is still running. A task that never returns
-    therefore blocks `map` (a thread cannot be killed). `submit` hands back the future and the caller waits for it.
-
-    A `map` called from a worker of this same pool runs its items one after another in that worker: queueing them
-    behind busy workers that wait for them would deadlock the pool (a prefetch load that downloads blocks).
-    """
-
-    def __init__(self, size: int, name: str) -> None:
+    def __init__(
+        self,
+        size: int,
+        name: str,
+        *,
+        map_timeout_s: float,
+        teardown_timeout_s: float,
+        writer_gate: mmap.mmap | None = None,
+    ) -> None:
         self.size = size
-        self._local = threading.local()
-        # The initializer must not reference `self`: the executor and its worker threads hold it, so a bound method would
-        # keep the pool (and the executor) reachable from its own threads and an unclosed pool would never be collected.
-        # With only the thread-local object and the thread list captured, a dropped pool is collected and the stdlib
-        # wakes its idle workers (they hold the executor by weak reference), so they exit (`close` stays the prompt,
-        # deterministic path).
-        self._threads: list[threading.Thread] = []  # every worker thread whose initializer ran
-        # the workers of this pool that are inside `close` now: a closing worker never waits for one of them
-        self._closers: set[threading.Thread] = set()
-        self._closers_lock = threading.Lock()
-        self._executor = ThreadPoolExecutor(
-            max_workers=size, thread_name_prefix=name, initializer=_worker_marker(self._local, self._threads)
-        )
+        self.writer_gate = writer_gate
+        self.map_timeout_s = map_timeout_s
+        self.teardown_timeout_s = teardown_timeout_s
+        self._state = _Workers(size, name)
+        weakref.finalize(self, self._state.stop)
 
     def submit(self, fn: Callable[..., R], *args: object) -> Future[R]:
-        return self._executor.submit(fn, *args)
+        return self._state.submit(partial(fn, *args))
 
     def map(self, fn: Callable[[T], R], items: Iterable[T]) -> list[R]:
-        if getattr(self._local, "worker", False):
-            return [fn(item) for item in items]
-        futures: list[Future[R]] = []
         try:
-            # Inside the guard: an iterable that raises midway must not leave submitted tasks running.
-            for item in items:
-                futures.append(self._executor.submit(fn, item))
-            done, _ = wait(futures, return_when=FIRST_EXCEPTION)
-            if not any(f.exception() is not None for f in done):
-                return [f.result() for f in futures]
-        except BaseException:
-            self._settle(futures)
-            raise
-        self._settle(futures)
-        for f in futures:  # the lowest input index, so the same failure on every run
-            if not f.cancelled() and (exc := f.exception()) is not None:
-                raise exc
-        raise AssertionError("a failed map found no failed task")  # pragma: no cover
+            return self._map(fn, items)
+        except BaseException as exc:
+            failure = exc.with_traceback(None)
+        finally:
+            del self, fn, items
+        try:
+            raise failure
+        finally:
+            del failure
+
+    def _map(self, fn: Callable[[T], R], items: Iterable[T]) -> list[R]:
+        state = self._state
+        parent = borrow.get()
+        now = time.monotonic()
+        deadline = now + self.map_timeout_s
+        if parent is not None:
+            deadline = min(parent.deadline, deadline)
+        scope = Borrow(f"{state.name} map", deadline, parent)
+        if getattr(state.local, "worker", False):
+            token = borrow.set(scope)
+            try:
+                return [self._item(scope, fn, item) for item in items]
+            finally:
+                borrow.reset(token)
+
+        values: list[R] = []
+        errors: list[BaseException] = []
+        done = False
+
+        def produce() -> None:
+            nonlocal done
+            token = borrow.set(scope)
+            futures: list[Future[R]] = []
+            try:
+                for item in items:
+                    scope.check()
+                    futures.append(state.submit(partial(self._item, scope, fn, item)))
+                finished, _ = wait(futures, return_when=FIRST_EXCEPTION)
+                if any(f.exception() is not None for f in finished if not f.cancelled()):
+                    for f in futures:
+                        f.cancel()
+                for f in futures:
+                    if not f.cancelled():
+                        values.append(f.result())
+            except BaseException as exc:
+                for f in futures:
+                    f.cancel()
+                wait([f for f in futures if not f.cancelled()])
+                errors.append(detached_failure(exc))
+            finally:
+                borrow.reset(token)
+                with state.condition:
+                    state.borrows.discard(scope)
+                    done = True
+                    state.condition.notify_all()
+
+        with state.condition:
+            if state.stopped:
+                raise RuntimeError("cannot schedule new futures after shutdown")
+            state.borrows.add(scope)
+            try:
+                _thread.start_new_thread(produce, ())
+            except BaseException:
+                state.borrows.discard(scope)
+                raise
+            while not done:
+                cutoff = min(deadline, state.close_deadline or deadline)
+                stop = cancel.first_stop()
+                if stop is not None:
+                    cutoff = min(cutoff, stop + self.teardown_timeout_s)
+                remaining = cutoff - time.monotonic()
+                if remaining <= 0:
+                    scope.revoked = True
+                    if self.writer_gate is not None:
+                        self.writer_gate[0] = 1
+                    raise Unsettled(f"unsettled {scope.name} at cutoff {cutoff}")
+                state.condition.wait(remaining)
+        if errors:
+            raise errors[0]
+        return values
 
     @staticmethod
-    def _settle(futures: list[Future[R]]) -> None:
-        """Cancel what has not started and wait for what is running."""
-        for f in futures:
-            f.cancel()
-        wait([f for f in futures if not f.cancelled()])
+    def _item(scope: Borrow, fn: Callable[[T], R], item: T) -> R:
+        scope.check()
+        return fn(item)
+
+    def fence(self, deadline: float) -> None:
+        state = self._state
+        with state.condition:
+            state.close_deadline = min(state.close_deadline or deadline, deadline)
+            state.stop()
 
     def close(self) -> None:
-        """Stop the pool; a second close does nothing. One settlement sequence: admission ends, the queued tasks
-        are cancelled and the idle workers are woken without a wait; then every worker thread is waited for, each
-        wait on its own, so a wait that raises never leaves the tasks behind it running unwaited (the stdlib joins
-        its threads in one loop that stops at the first error: a close called from a worker of this pool cannot
-        wait for its own thread). Last, the stdlib's own wait covers a thread whose initializer had not run yet,
-        and raises for the caller's own thread. The errors are ranked once (`teardown.rank`).
-
-        No wait cycle (review 1, R1): a caller that is a worker of this pool never waits for another worker that
-        is inside `close` too. Such a worker is itself waiting, so two of them would wait for each other for ever;
-        each is listed in `_closers` while it closes, and a closing worker polls its peer (`POLL_S`), re-reading
-        that list, instead of joining it. A caller that is no worker joins every thread: nothing waits for it. The
-        stdlib's last wait joins in one order for every caller and stops at the caller's own thread, so it cannot
-        close a cycle either."""
-        outer = sys.exception()
-        errors: list[BaseException] = []
-        me = threading.current_thread()
-        worker = getattr(self._local, "worker", False)
-
-        def step(action: Callable[[], None]) -> None:
-            try:
-                action()
-            except BaseException as exc:  # noqa: BLE001 - ranked below, after every step ran
-                errors.append(exc)
-
-        def wait_peer(thread: threading.Thread) -> None:
-            while thread.is_alive():
-                with self._closers_lock:
-                    if thread in self._closers:
-                        return  # it waits like this caller does: its task ends after its own close
-                thread.join(POLL_S)
-
-        if worker:
-            with self._closers_lock:
-                self._closers.add(me)
-        try:
-            step(partial(self._executor.shutdown, wait=False, cancel_futures=True))
-            if not errors:  # admission did not end: only the stdlib's own shutdown below can wake the workers
-                for thread in list(self._threads):
-                    if thread is not me:
-                        step(partial(wait_peer, thread) if worker else thread.join)
-            step(partial(self._executor.shutdown, wait=True))
-        finally:
+        state = self._state
+        worker = getattr(state.local, "worker", False)
+        with state.condition:
+            if state.close_deadline is None:
+                now = time.monotonic()
+                state.close_deadline = min(now, cancel.first_stop() or now) + self.teardown_timeout_s
+            state.stop()
             if worker:
-                with self._closers_lock:
-                    self._closers.discard(me)
-        if errors:
-            raise rank(errors, what="closing the pool failed", outer=outer)
+                state.closers += 1
+            try:
+                while state.count > (state.closers if worker else 0) or (not worker and state.borrows):
+                    remaining = state.close_deadline - time.monotonic()
+                    if remaining <= 0:
+                        for scope in state.borrows:
+                            scope.revoked = True
+                        raise Unsettled(f"unsettled {state.name} close at cutoff {state.close_deadline}")
+                    state.condition.wait(remaining)
+                if worker:
+                    raise RuntimeError("cannot join current thread")
+            finally:
+                if worker:
+                    state.closers -= 1
+                    state.condition.notify_all()
+
+    def wait_released(self) -> None:
+        """Private resource owner, called only after close has fenced new submissions."""
+        with self._state.condition:
+            while self._state.count or self._state.borrows:
+                self._state.condition.wait()

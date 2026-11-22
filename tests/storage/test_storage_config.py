@@ -153,7 +153,7 @@ def test_a_wrong_or_unfitted_value_is_refused_with_its_key_path(root: Path, key:
 @pytest.mark.parametrize("resume", ["yes", 1, None, "fit_from_bench"])
 def test_resume_must_be_a_boolean(root: Path, resume: Any) -> None:
     with pytest.raises(StorageConfigError, match="runtime.resume"):
-        StorageSettings.from_values(storage_values(root), resume=resume)
+        StorageSettings.from_values(storage_values(root), teardown_timeout_s=5, resume=resume)
 
 
 def _all_keys(root: Path) -> list[str]:

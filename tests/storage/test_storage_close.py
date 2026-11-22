@@ -25,6 +25,12 @@ class Closer:
     def __init__(self, name: str, log: list[str], error: BaseException | None = None) -> None:
         self.name, self.log, self.error = name, log, error
 
+    def fence(self, deadline: float) -> None:
+        pass
+
+    def wait_released(self) -> None:
+        pass
+
     def close(self) -> None:
         self.log.append(self.name)
         if self.error is not None:
@@ -34,6 +40,12 @@ class Closer:
 def _layer(log: list[str], **errors: BaseException) -> layer_mod.Storage:
     """Only the state `close` uses."""
     layer = layer_mod.Storage.__new__(layer_mod.Storage)
+    layer.settings = SimpleNamespace(teardown_timeout_s=5)  # type: ignore[assignment]
+    layer.authority = SimpleNamespace(close=lambda: None)  # type: ignore[assignment]
+    layer._close_deadline = None
+    layer._close_error = None
+    layer._close_done = threading.Event()
+    layer._leases = 0
     layer.read_pool = Closer("read", log, errors.get("read"))  # type: ignore[assignment]
     layer.write_pool = Closer("write", log, errors.get("write"))  # type: ignore[assignment]
     layer.backend = Closer("backend", log, errors.get("backend"))  # type: ignore[assignment]
@@ -104,7 +116,7 @@ def test_p1_a_pool_closed_from_its_own_worker_still_waits_for_every_other_task()
     """The stdlib joins its threads in set order and stops at the first join that raises (the caller's own thread:
     `cannot join current thread`), so the tasks behind it were left running; every other thread is now waited for
     before the error leaves."""
-    pool = BoundedPool(SLEEPERS + 1, "t030pp")
+    pool = BoundedPool(SLEEPERS + 1, "t030pp", map_timeout_s=30, teardown_timeout_s=5)
     running = [threading.Event() for _ in range(SLEEPERS)]
     done = [threading.Event() for _ in range(SLEEPERS)]
 
@@ -138,7 +150,7 @@ from concurrent.futures import wait
 sys.path.insert(0, sys.argv[1])
 from curation.storage.pool import BoundedPool
 
-pool = BoundedPool(2, "t030pp-r1")
+pool = BoundedPool(2, "t030pp-r1", map_timeout_s=30, teardown_timeout_s=5)
 gate = threading.Barrier(2)
 
 def closer():
@@ -170,7 +182,7 @@ def test_r1_two_workers_that_each_close_their_own_pool_never_wait_for_each_other
 
 
 def test_p1_a_pool_close_cancels_queued_tasks_and_waits_for_the_running_one() -> None:
-    pool = BoundedPool(1, "t030pp-one")
+    pool = BoundedPool(1, "t030pp-one", map_timeout_s=30, teardown_timeout_s=5)
     release, entered = threading.Event(), threading.Event()
 
     def held() -> str:
