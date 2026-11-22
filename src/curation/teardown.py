@@ -21,6 +21,7 @@ import threading
 import time
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any, Protocol
 
 from curation import cancel
@@ -54,30 +55,78 @@ def attach(exc: BaseException, report: object) -> None:
         pass
 
 
-def terminal_in(
-    exc: BaseException, outer: BaseException | None = None, also: BaseException | None = None
-) -> BaseException | None:
-    """The terminal exception `exc` hides: the oldest non-`Exception` reachable from it over `__context__` and
-    `__cause__` (cycle-guarded), never through `outer`, the exception that was already in flight when the operation
-    began, nor through `also` (the operation's own error, when `exc` is the error of the cleanup after it). None
-    when there is none; `exc` itself is not looked at."""
+def is_genuine(exc: BaseException) -> bool:
+    """A real terminal exception (`SystemExit`, `KeyboardInterrupt`): never the vehicle of a cooperative stop."""
+    return is_interrupt(exc) and not isinstance(exc, Cancelled)
+
+
+def _oldest_terminal(exc: BaseException, skip: Sequence[BaseException | None]) -> BaseException | None:
+    """Walk every `__context__` and `__cause__` link below `exc` (cycle-guarded, never through an exception of
+    `skip`) and return the oldest (deepest) genuine terminal exception; a cooperative marker (`Cancelled`) only when
+    the whole walk met no genuine one (R7-3: a marker deeper in a chain never outranks a real interrupt above it)."""
+    barred = {id(s) for s in skip if s is not None}
     seen = {id(exc)}
-    found: BaseException | None = None
-    found_depth = 0
+    genuine: BaseException | None = None
+    marker: BaseException | None = None
+    genuine_depth = marker_depth = 0
     stack: list[tuple[BaseException, int]] = [(exc, 0)]
     while stack:
         node, depth = stack.pop()
         for link in (node.__context__, node.__cause__):
-            if link is None or link is outer or link is also or id(link) in seen:
+            if link is None or id(link) in barred or id(link) in seen:
                 continue
             seen.add(id(link))
-            if is_interrupt(link) and depth + 1 > found_depth:
-                found, found_depth = link, depth + 1
+            if is_genuine(link):
+                if depth + 1 > genuine_depth:
+                    genuine, genuine_depth = link, depth + 1
+            elif is_interrupt(link) and depth + 1 > marker_depth:
+                marker, marker_depth = link, depth + 1
             stack.append((link, depth + 1))
-    return found
+    return genuine if genuine is not None else marker
+
+
+def terminal_in(
+    exc: BaseException, outer: BaseException | None = None, also: BaseException | None = None
+) -> BaseException | None:
+    """The terminal exception `exc` hides: the oldest genuine non-`Exception` reachable from it over `__context__`
+    and `__cause__` (cycle-guarded), else the oldest cooperative marker; never through `outer`, the exception that
+    was already in flight when the operation began, nor through `also` (the operation's own error, when `exc` is the
+    error of the cleanup after it). None when there is none; `exc` itself is not looked at."""
+    return _oldest_terminal(exc, (outer, also))
 
 
 replaced_interrupt = terminal_in  # the name of extra round 1 (both chains since round 2)
+
+
+def rank(
+    errors: Sequence[BaseException],
+    *,
+    what: str = "the cleanup failed",
+    outer: BaseException | None = None,
+) -> BaseException:
+    """The one precedence rule of every cleanup, record and note site: the first genuine terminal exception wins
+    and every other error is secondary evidence. `errors` (not empty) are the errors of one operation in the order
+    they were raised: its own, then those of the cleanup steps after it; `outer` is the exception in flight before
+    the operation. Candidates in time order, for each error: the terminal it hides (its whole chain is walked, never
+    through `outer` or an earlier error of the list), then the error itself. Returned: the first genuine terminal
+    (a real `SystemExit` or `KeyboardInterrupt` outranks the vehicle of a cooperative stop wherever either sits),
+    else the first `Cancelled`, else the first error. Every error of the list that is not the returned one becomes
+    its note. The caller raises the result."""
+    hidden = [_oldest_terminal(exc, (outer, *errors[:i])) for i, exc in enumerate(errors)]
+    ordered = [c for pair in zip(hidden, errors, strict=True) for c in pair if c is not None]
+    chosen = next((c for c in ordered if is_genuine(c)), None)
+    if chosen is None:
+        chosen = next((c for c in ordered if is_interrupt(c)), errors[0])
+    for i, exc in enumerate(errors):
+        if chosen is exc:
+            continue
+        if chosen is hidden[i]:
+            chosen.add_note(f"hidden by: {describe(exc)}")
+        elif i == 0:
+            chosen.add_note(f"raised while cleaning up after: {describe(exc)}")
+        else:
+            chosen.add_note(f"{what}: {describe(exc)}")
+    return chosen
 
 
 def first_terminal(
@@ -87,35 +136,15 @@ def first_terminal(
     what: str = "the cleanup failed",
     outer: BaseException | None = None,
 ) -> BaseException:
-    """The one precedence rule of every cleanup and note site: the first genuine terminal exception wins and every
-    other error is secondary evidence. `primary` is the operation's error, `later` the error of the cleanup that
-    ran after it (None: it succeeded, or there was none), `outer` the exception in flight before the operation.
-    Candidates in the order they were raised: the terminal `primary` hides, `primary`, the terminal `later` hides,
-    `later`. Returned: the first terminal one that is not `Cancelled` (a real `SystemExit` or `KeyboardInterrupt`
-    outranks the vehicle of a cooperative stop), else the first `Cancelled`, else `primary`. `primary` and `later`
-    become notes of the returned one when they are not it. The caller raises the result."""
-    hidden = terminal_in(primary, outer)
-    late_hidden = None if later is None else terminal_in(later, outer, primary)
-    ordered = [c for c in (hidden, primary, late_hidden, later) if c is not None]
-    terminal = [c for c in ordered if is_interrupt(c)]
-    chosen = next((c for c in terminal if not isinstance(c, Cancelled)), None)
-    if chosen is None:
-        chosen = terminal[0] if terminal else primary
-    if chosen is hidden:
-        chosen.add_note(f"hidden by: {describe(primary)}")
-    elif chosen is not primary:
-        chosen.add_note(f"raised while cleaning up after: {describe(primary)}")
-    if later is not None and chosen is late_hidden:
-        chosen.add_note(f"hidden by: {describe(later)}")
-    elif later is not None and chosen is not later:
-        chosen.add_note(f"{what}: {describe(later)}")
-    return chosen
+    """`rank` for one operation and at most one cleanup: `primary` is the operation's error, `later` the error of
+    the cleanup that ran after it (None: it succeeded, or there was none)."""
+    return rank([primary] if later is None else [primary, later], what=what, outer=outer)
 
 
 def raise_hidden(exc: BaseException, outer: BaseException | None = None) -> None:
     """First statement of an `except Exception` that turns the error into a note: when `exc` hides a terminal
-    exception, raise that one, with `exc` as its note, instead of going on (`first_terminal` with no cleanup)."""
-    chosen = first_terminal(exc, outer=outer)
+    exception, raise that one, with `exc` as its note, instead of going on (`rank` with no cleanup)."""
+    chosen = rank([exc], outer=outer)
     if chosen is not exc:
         raise chosen
 
@@ -123,7 +152,8 @@ def raise_hidden(exc: BaseException, outer: BaseException | None = None) -> None
 class Body:
     """The completion record of one thread body. `ended` is set in the body's own `finally`, after `result` or
     `error` was stored, whatever the target did. `settled`: the body ended, or it never ran (never started, or the
-    thread start raised an `Exception`); any other body is unsettled until `ended`. There is no revoke."""
+    thread start raised an `Exception`); any other body is unsettled until `ended`. There is no revoke. The record
+    keeps the exception object, never its text, and names the terminal exception it is or hides (`terminal`)."""
 
     def __init__(self, name: str, target: Callable[[], Any]) -> None:
         self.name = name
@@ -132,6 +162,9 @@ class Body:
         self.started = False
         self.result: Any = None
         self.error: BaseException | None = None
+        # the terminal exception the body ended with: `error` itself or the one it hides (`rank`, applied once,
+        # when the error is recorded); an owner reads it before `error` becomes text (R7-4)
+        self.terminal: BaseException | None = None
         self.thread: threading.Thread | None = None
 
     def run(self) -> None:
@@ -139,6 +172,8 @@ class Body:
             self.result = self._target()
         except BaseException as exc:  # noqa: BLE001 - recorded; the owner of the record decides what it means
             self.error = exc
+            ranked = rank([exc])
+            self.terminal = ranked if is_interrupt(ranked) else None
         finally:
             self.ended.set()
 
@@ -178,6 +213,92 @@ def wait_ended(bodies: Iterable[Record], *, poll_s: float = POLL_S, deadline: fl
         if deadline is not None and time.monotonic() >= deadline:
             return False
         waiting.ended.wait(poll_s)
+
+
+def _close_pipes(pipes: Sequence[Any]) -> list[BaseException]:
+    """Close every pipe; the errors, in order (a terminal one included: the caller of `attempt` ranks it)."""
+    errors: list[BaseException] = []
+    for stream in pipes:
+        try:
+            stream.close()
+        except BaseException as exc:  # noqa: BLE001 - returned through the settlement record
+            errors.append(exc)
+    return errors
+
+
+@dataclass
+class ProcessEnd:
+    """The settlement record of one child process this code ends (the VRAM probe, the GPU sampler): kill by handle,
+    a bounded wait for the exit code, then the pipes. A pipe is closed only after the exit code is known, and on a
+    thread of its own under the same bound: a close can wait behind a reader blocked in a read (the reader threads
+    of CPython's `communicate` on win32), so neither a child that survived its kill nor a blocked reader stalls the
+    caller (R7-2). `attempt` never raises and can be called again: while `settled` is False the caller still owns
+    the process and its pipes."""
+
+    proc: Any  # `kill()`, `wait(timeout)` and `poll()`: a `subprocess.Popen` or a double of one
+    pipes: Sequence[Any] = ()  # the parent's pipe ends, closed once the exit is confirmed
+    code: int | None = None  # the confirmed exit code; None: the child was not seen to exit
+    closing: Body | None = None  # the record of the last pipe close
+    _read: Body | None = field(default=None, repr=False)  # the close whose errors `attempt` has returned
+
+    def __post_init__(self) -> None:
+        self.pipes = [p for p in self.pipes if p is not None]
+
+    @property
+    def pid(self) -> int | None:
+        pid: int | None = getattr(self.proc, "pid", None)
+        return pid
+
+    @property
+    def pipes_closed(self) -> bool:
+        """No pipe, or the last close of all of them returned without an error."""
+        if not self.pipes:
+            return True
+        last = self.closing
+        return last is not None and last.ended.is_set() and last.error is None and not last.result
+
+    @property
+    def settled(self) -> bool:
+        return self.code is not None and self.pipes_closed
+
+    def attempt(self, reap_s: float, close_s: float | None = None) -> list[BaseException]:
+        """One bounded attempt: `reap_s` for the exit code, then `close_s` (default: the same) for the pipe close.
+        Returns every kill, reap and close error in the order raised, for `rank`. A kill that raised an ordinary
+        error is no failure once the exit code is known (the child had exited)."""
+        errors: list[BaseException] = []
+        outer = sys.exception()  # the failure this cleanup runs after: its chain is not the kill's
+        if self.code is None:
+            kill_error: BaseException | None = None
+            try:
+                self.proc.kill()  # a no-op on a child that has exited
+            except BaseException as exc:  # noqa: BLE001 - returned
+                kill_error = exc
+                errors.append(exc)
+            try:
+                code = self.proc.wait(reap_s)
+                self.code = None if code is None else int(code)
+            except BaseException as exc:  # noqa: BLE001 - returned (a timeout: not seen to exit)
+                errors.append(exc)
+                self.code = cancel.exit_code(self.proc)  # the wait was cut short: one more read of the code
+            if kill_error is not None and self.code is not None:
+                if not is_interrupt(kill_error) and terminal_in(kill_error, outer) is None:
+                    errors.remove(kill_error)
+        if self.code is None or self.pipes_closed:
+            return errors
+        closing = self.closing
+        if closing is None or closing is self._read:  # no close yet, or the last one was read and had failed
+            closing = Body(f"pipe-close-{self.pid}", partial(_close_pipes, self.pipes))
+            try:
+                closing.start()
+            except BaseException as exc:  # noqa: BLE001 - returned: the pipes stay owned
+                errors.append(exc)
+                return errors
+            self.closing = closing
+        # not ended at the bound: the close is still behind a blocked reader, and a later attempt reads its record
+        if closing.ended.wait(reap_s if close_s is None else close_s):
+            self._read = closing
+            errors.extend([closing.error] if closing.error is not None else closing.result)
+        return errors
 
 
 @dataclass

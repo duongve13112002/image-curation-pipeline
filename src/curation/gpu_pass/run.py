@@ -19,7 +19,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from curation.storage import Storage, adopt_preflight
-from curation.teardown import Teardown, attach, describe, first_terminal, raise_hidden, safe_point
+from curation.teardown import Teardown, attach, describe, is_interrupt, raise_hidden, rank, safe_point
 from curation.timing import SAMPLER_STOP_TRIES, UtilizationSampler, record_pass, utilization_key, write_table
 
 if TYPE_CHECKING:
@@ -506,15 +506,14 @@ def _stop_sampler(sampler: UtilizationSampler | None, report: PassReport) -> Non
     def attempt(action: Callable[[], None]) -> None:
         try:
             action()
-        except Exception as exc:  # noqa: BLE001 - reported; `owned` decides whether cleanup is complete
-            chosen = first_terminal(exc, outer=outer)
-            if chosen is not exc:
-                # a terminal exception an ordinary error replaced: held like a raw one (G4)
+        except BaseException as exc:  # noqa: BLE001 - held or reported; `owned` decides whether cleanup is complete
+            # one rule for a raw terminal and for an error that hides one (G4, R7-4): the oldest genuine terminal
+            # of the chain is held until the bounded reap finished; only an error that hides none is a note
+            chosen = rank([exc], outer=outer)
+            if is_interrupt(chosen):
                 held.append(chosen)
                 return
             notes.append(f"stopping the sampler failed: {type(exc).__name__}: {exc}")
-        except BaseException as exc:  # noqa: BLE001 - held: the bounded reap finishes before it propagates
-            held.append(exc)
 
     try:
         # a stop whose kill was not reaped, whose reader had not ended, or that was interrupted keeps the sampler
@@ -535,12 +534,11 @@ def _stop_sampler(sampler: UtilizationSampler | None, report: PassReport) -> Non
                 notes.append("the sampler ended but its pipe was not closed")
         _add_sampler_notes(report, notes)
     if held:
-        # the first held terminal is the one raised (a stop's own, then the reader's recorded one, R6-7); a later
+        # the held terminals in the order raised (a stop's own, then the reader's recorded one, R6-7), ranked by the
+        # one rule: the first genuine one is raised, a cooperative marker only when there is no other; every other
         # one is its note, never dropped
-        for other in held[1:]:
-            if other is not held[0]:
-                held[0].add_note(f"also held while stopping the sampler: {describe(other)}")
-        raise held[0]
+        distinct = [exc for i, exc in enumerate(held) if all(exc is not seen for seen in held[:i])]
+        raise rank(distinct, what="also held while stopping the sampler", outer=outer)
 
 
 def _keep_samples(

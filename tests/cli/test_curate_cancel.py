@@ -243,8 +243,9 @@ def _check_forced(done: subprocess.CompletedProcess[str]) -> None:
     assert "Traceback" not in done.stderr and "KeyboardInterrupt" not in done.stderr, done.stderr
     assert "third interrupt: forced exit, teardown not completed" in done.stderr, done.stderr
     assert "exit 0" not in done.stdout
-    # J1: a fourth delivery at the final boundary met the recorder, still installed through `os._exit`
-    assert "LATE handler=_record presses=4" in done.stdout, done.stdout
+    # J1: a fourth delivery at the final boundary met the recorder, still installed through `os._exit`; R7-1: the
+    # forced route sealed the count at 3, so that delivery is evidence after the seal, never a fourth press
+    assert "LATE handler=_record presses=3 late=1" in done.stdout, done.stdout
 
 
 def _alive(pid: int) -> bool:

@@ -85,7 +85,7 @@ def exit_after_a_late_press(code: int) -> None:
     installed handler, so nothing is raised and the promised exit code stands."""
     signal.raise_signal(signal.SIGINT)
     handler = getattr(signal.getsignal(signal.SIGINT), "__name__", "?")
-    say(f"LATE handler={handler} presses={cancel.presses()}")
+    say(f"LATE handler={handler} presses={cancel.presses()} late={cancel.late_presses()}")
     os._exit(code)
 
 

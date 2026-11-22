@@ -32,7 +32,7 @@ from multiprocessing.connection import Connection, wait
 from typing import Any, Protocol
 
 from curation import cancel
-from curation.teardown import Body, child_start, is_interrupt, wait_ended
+from curation.teardown import Body, child_start, wait_ended
 
 from .analyse import Analysis, analyse, configure_process, scoped_process, unknown_facts
 from .settings import DecodeSettings
@@ -119,7 +119,9 @@ def _settle(
     future: Future[Analysis], *, result: Analysis | None = None, error: BaseException | None = None
 ) -> None:
     """Complete a future a caller may have cancelled, also while this runs (R6-5): a cancelled future is settled
-    already, so its `InvalidStateError` is the expected answer and the rest of the teardown goes on."""
+    already, so its `InvalidStateError` is the expected answer and the rest of the teardown goes on. Any other
+    refusal (a future that already has a result or an error: a second completion) is a defect and stays loud
+    (R7-5: `done()` is true for both, so the guard reads `cancelled()`)."""
     try:
         if error is not None:
             future.set_exception(error)
@@ -127,7 +129,7 @@ def _settle(
             assert result is not None
             future.set_result(result)
     except InvalidStateError:
-        if not future.done():  # not a cancel: a second completion is a defect and stays loud
+        if not future.cancelled():
             raise
 
 
@@ -231,8 +233,8 @@ class DecodePool:
                 pass
         with self._lock:
             self._close_done = True
-        cause = self._manager.error
-        if cause is not None and is_interrupt(cause):
+        cause = self._manager.terminal  # the record's own terminal, also one hidden behind an ordinary error
+        if cause is not None:
             raise cause
 
     def __enter__(self) -> DecodePool:

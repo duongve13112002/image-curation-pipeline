@@ -75,6 +75,8 @@ class _State:
     forced: bool = False  # set by the supervisor only
     acted: int = 0  # the presses the supervisor has acted on (tests acknowledge deliveries through it)
     cut: bool | None = None  # the result cutoff: whether a stop was recorded when the command read it
+    # the completion boundary (`seal`): how many deliveries belong to the command; None while it is open
+    sealed: int | None = None
     phase: str = STARTUP
 
 
@@ -82,7 +84,8 @@ _state = _State()
 
 
 def _record(signum: int, frame: FrameType | None) -> None:
-    """The SIGINT handler: one lock-free append. It never prints, locks, sets an Event or raises."""
+    """The SIGINT handler: one lock-free append. It never prints, locks, sets an Event or raises, before the seal
+    and after it (at the hard entry it stays installed until the process ends)."""
     _state.hits.append(time.monotonic())
 
 
@@ -118,6 +121,7 @@ def _clear() -> None:
     del _state.requests[:]
     del _state.steps[:]
     _state.active, _state.forced, _state.acted, _state.cut, _state.phase = False, False, 0, None, STARTUP
+    _state.sealed = None
     children.reset()
 
 
@@ -137,13 +141,32 @@ def active() -> bool:
 
 
 def presses() -> int:
-    """Handled SIGINT deliveries of this command."""
-    return len(_state.hits)
+    """Handled SIGINT deliveries of this command: every delivery so far, or, once the command is sealed, the
+    sealed count (a later delivery is `late_presses`)."""
+    sealed = _state.sealed
+    return len(_state.hits) if sealed is None else sealed
+
+
+def seal() -> int:
+    """The one completion boundary of a command (R7-1): take the final count of deliveries, once. The count is one
+    read of the handler's list, so a delivery is either inside it or after it, whatever thread runs the handler;
+    the first call decides and every later call returns the same number. The handler stays installed and keeps
+    appending without raising: a delivery after the seal is evidence (`late_presses`) and changes neither
+    `presses`, `requested` nor a result. Completion and the forced route read the sealed count only."""
+    if _state.sealed is None:
+        _state.sealed = len(_state.hits)
+    return _state.sealed
+
+
+def late_presses() -> int:
+    """Deliveries recorded after the seal: reported, never acted on. 0 while the command is not sealed."""
+    sealed = _state.sealed
+    return 0 if sealed is None else len(_state.hits) - sealed
 
 
 def requested() -> bool:
     """A stop was recorded: a press, or `request`."""
-    return bool(_state.hits) or bool(_state.requests)
+    return presses() > 0 or bool(_state.requests)
 
 
 def request(why: str = "") -> None:
@@ -538,21 +561,27 @@ class Notices:
     """Lines for stderr. The supervisor never writes to a stream: it queues text, and the daemon thread
     `curate-notice` (started with the first line) writes it, so a blocked stream delays text, never the polling.
     The writer has a completion record (`settled`, `wait`): a command is complete only when it has ended (R6-2).
-    `_lock` guards the queue-and-writer pair only (a `put` and the writer's decision to end), never a write."""
+    `_lock` guards the queue-and-writer pair only (a `put`, `finish` and the writer's decision to end), never a
+    write."""
 
     def __init__(self) -> None:
         self._queue: queue.Queue[str | None] = queue.Queue()
         self._lock = threading.Lock()
         # the completion record of the live writer, if one was started
         self._ended: threading.Event | None = None
+        # `finish` was asked of the live writer: it ends as soon as its queue is empty. A state, not a queue item:
+        # the queued `None` only wakes the writer, so a line queued behind it cannot strand the writer in `get`
+        self._finishing = False
 
     def put(self, text: str) -> None:
-        """Queue a line; start a writer when none is live (the first line, or a line after `finish`)."""
+        """Queue a line; start a writer when none is live (the first line, or a line after the writer ended). A
+        line queued after `finish` while the writer is live is written by it, and the writer then ends."""
         with self._lock:
             if self._ended is None or self._ended.is_set():
                 ended = threading.Event()
                 threading.Thread(target=self._write, args=(ended,), name="curate-notice", daemon=True).start()
                 self._ended = ended  # only after the start returned: a start that raised leaves no record
+                self._finishing = False
             self._queue.put(text)
 
     def _write(self, ended: threading.Event) -> None:
@@ -566,11 +595,11 @@ class Notices:
                     pass
                 finally:
                     self._queue.task_done()
-                if text is None:
-                    with self._lock:
-                        if self._queue.empty():  # a line queued after the end marker is still written
-                            ended.set()
-                            return
+                with self._lock:
+                    # re-read after every item, a line or a wake-up: `put, finish, put` ends after both lines
+                    if self._finishing and self._queue.empty():
+                        ended.set()
+                        return
         finally:
             ended.set()  # also after a terminal exception in a write
 
@@ -587,10 +616,12 @@ class Notices:
         return ended is None or ended.wait(timeout)
 
     def finish(self) -> None:
-        """Ask the live writer to end after its queued lines. Never blocks; a later `put` starts a new writer."""
+        """Ask the live writer to end after its queued lines, those queued later included. Never blocks; a `put`
+        after the writer ended starts a new one."""
         with self._lock:
             if self._ended is not None and not self._ended.is_set():
-                self._queue.put(None)
+                self._finishing = True
+                self._queue.put(None)  # wakes a writer waiting in `get`
 
     def drain(self, deadline: float) -> bool:
         """Wait, up to `deadline`, until every queued line was written."""

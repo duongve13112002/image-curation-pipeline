@@ -183,11 +183,13 @@ def _supervise(command: Callable[[], int], *, hard: bool) -> int:
                 return _force(notices, restore, body, hard=hard)
         if not hard:
             restore()  # in process: from here a press belongs to the caller's handler
-        # The last read of the recorder, after the body and the notices ended and before the completion is
-        # accepted: a third press recorded while the body was ending (the wake-up its end caused never read the
-        # presses) still forces the exit (R6-1). At the hard entry the recorder stays installed: a later press is
-        # recorded and changes nothing.
-        if cancel.presses() >= cancel.FORCE_AT:
+        # The completion boundary (R6-1, R7-1): after the body and the notices ended, the recorder is sealed, and
+        # the completion is decided on the sealed count alone. A third press delivered before the seal (also one
+        # the wake-up of the body's end never read) forces the exit; a delivery after it is evidence
+        # (`cancel.late_presses`) that no later read can turn into a result. At the hard entry the recorder stays
+        # installed and non-raising until the process ends. Nothing is written to a stream after the seal: a line
+        # would need a second settlement of the notice writer and reopen the boundary.
+        if cancel.seal() >= cancel.FORCE_AT:
             return _force(notices, restore, body, hard=hard)
     except BaseException:
         if not body.started:  # the thread never ran: nothing is pending
@@ -232,8 +234,10 @@ def _force(notices: cancel.Notices, restore: Callable[[], None], body: Body, *, 
     written. Then the hard exit (the recorder stays installed through it: a further press is only recorded), or, in
     process, the caller's handler is restored and 1 is returned while the command body stays the cleanup owner and
     a notice writer that has not ended stays recorded (`pending_notices`). A body that had ended when the third
-    press was read changes the report, never the result: three recorded presses are never a success."""
+    press was read changes the report, never the result: three recorded presses are never a success. The route
+    seals the recorder first: a press delivered while it runs is counted in the report and changes nothing."""
     global _pending, _notices
+    cancel.seal()
     cancel.force()
     cancel.acknowledge(cancel.presses())
     ended = body.ended.is_set()
@@ -260,6 +264,9 @@ def _force(notices: cancel.Notices, restore: Callable[[], None], body: Body, *, 
             "  storage not closed, VRAM return not verified; committed shards stay and a rerun resumes "
             f"(exit {EXIT_FORCED})"
         )
+    late = cancel.late_presses()
+    if late:
+        lines.append(f"  {late} further interrupt(s) arrived after the forced exit began: recorded only")
     notices.put("\n".join(lines))
     notices.drain(time.monotonic() + cancel.FORCED_STEP_S)
     if hard:

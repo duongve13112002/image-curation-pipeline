@@ -37,7 +37,7 @@ import pyarrow.parquet as pq
 from curation.cancel import external_argv
 from curation.sampler_limits import MS_PER_S, SAMPLE_MS_MAX, SAMPLE_S_MAX
 from curation.storage import Storage
-from curation.teardown import Body, child_start, describe, first_terminal, is_interrupt, raise_hidden
+from curation.teardown import Body, ProcessEnd, child_start, describe, first_terminal, raise_hidden, rank
 
 TIMING_LAYOUT = "stage_timing.v3"  # protocol-bound: Parquet schema metadata `layout` of a pass timing file
 TIMINGS_PREFIX = "timings"  # protocol-bound: data_root/timings/<run_id>/... (evidence, read by no stage)
@@ -221,6 +221,9 @@ class UtilizationSampler:
             self._deliver_reader_terminal()
             return
         outer = sys.exception()  # in flight before the stop (a pass's primary error): never mistaken for ours
+        # every error of this stop in the order raised: the graceful part, the kill and reap, the release. They are
+        # ranked once (`rank`): the first genuine terminal is raised and no later step can replace it (R7-4)
+        errors: list[BaseException] = []
         try:
             code = proc.poll()
             if code is not None:
@@ -232,23 +235,22 @@ class UtilizationSampler:
                 try:
                     proc.wait(SAMPLER_STOP_S)
                 except subprocess.TimeoutExpired:
-                    _kill_and_reap(proc)
-        except BaseException as exc:
-            # an interrupt or error in the graceful wait: kill and reap, then propagate the first terminal of the
-            # two (else the original); a child that outlives this keeps its handle (below), so a later `stop` can
-            # end it
-            late: BaseException | None = None
-            try:
-                _kill_and_reap(proc)
-            except BaseException as reap_exc:  # noqa: BLE001 - ranked below, never dropped
-                late = reap_exc
-            chosen = first_terminal(exc, late, what="killing and reaping the sampler failed", outer=outer)
-            if chosen is exc:
-                raise
-            raise chosen from None  # the reap's terminal: `exc` is already its note
-        finally:
+                    end = ProcessEnd(proc)
+                    errors.extend(end.attempt(SAMPLER_STOP_S))
+                    if end.code is None:  # not reaped: one more bounded kill and reap inside the same stop
+                        errors.extend(end.attempt(SAMPLER_STOP_S))
+        except BaseException as exc:  # noqa: BLE001 - ranked below, after the child is killed and reaped
+            # an interrupt or error in the graceful part: kill and reap all the same; a child that outlives this
+            # keeps its handle (below), so a later `stop` can end it
+            errors.append(exc)
+            errors.extend(ProcessEnd(proc).attempt(SAMPLER_STOP_S))
+        try:
             if proc.poll() is not None:  # exited: drain the stream, then release
                 self._release(proc, SAMPLER_STOP_S)
+        except BaseException as exc:  # noqa: BLE001 - ranked with the errors before it; the sampler stays owned
+            errors.append(exc)
+        if errors:
+            raise rank(errors, what="cleaning up the sampler failed", outer=outer)
         self._deliver_reader_terminal()  # reached only when the stop itself raised nothing
 
     def release(self) -> None:
@@ -261,9 +263,10 @@ class UtilizationSampler:
 
     def _release(self, proc: SamplerProcess, wait_s: float) -> None:
         """The child exited: wait `wait_s` for the reader, and only when it has ended close the pipe and release the
-        handle (last, so an interrupt anywhere before leaves the sampler owned and this can run again). The
-        reader's recorded error is read here, once: a terminal one is kept for the owner (`reader_terminal`), any
-        other one is `reader_error`."""
+        handle (last, so an interrupt or a failed close anywhere before leaves the sampler owned and this can run
+        again). The reader's record is read here, once, as an exception object: the terminal exception it is or
+        hides, behind any wrapper (`Body.terminal`), is kept for the owner (`reader_terminal`); only an error that
+        hides none becomes the text `reader_error` (R7-4)."""
         reader = self._reader
         if reader is not None and not reader.settled:
             reader.ended.wait(wait_s)  # the reader's completion record: nothing is taken from a join
@@ -273,10 +276,10 @@ class UtilizationSampler:
             proc.stdout.close()
         self._proc = None
         error = None if reader is None else reader.error
-        if error is not None and not self._reader_seen:
+        if reader is not None and error is not None and not self._reader_seen:
             self._reader_seen = True
-            if is_interrupt(error):
-                self.reader_terminal = error
+            if reader.terminal is not None:
+                self.reader_terminal = reader.terminal
             else:
                 self.reader_error = self.reader_error or describe(error)
 
@@ -300,15 +303,6 @@ class UtilizationSampler:
             },
             metadata={"pid": str(self.pid), "interval_s": repr(self.interval_s)},
         )
-
-
-def _kill_and_reap(proc: SamplerProcess) -> None:
-    """Kill by handle and wait `SAMPLER_STOP_S` for the exit. A child already gone is not an error."""
-    try:
-        proc.kill()
-    except OSError:
-        pass  # it exited between the check and the kill
-    proc.wait(SAMPLER_STOP_S)
 
 
 def write_table(store: Storage, key: str, table: pa.Table) -> None:
