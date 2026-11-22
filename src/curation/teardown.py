@@ -16,6 +16,7 @@ its positive record. A process is proved ended by the exit code its OS wait stor
 
 from __future__ import annotations
 
+import subprocess
 import sys
 import threading
 import time
@@ -61,27 +62,58 @@ def is_genuine(exc: BaseException) -> bool:
 
 
 def _oldest_terminal(exc: BaseException, skip: Sequence[BaseException | None]) -> BaseException | None:
-    """Walk every `__context__` and `__cause__` link below `exc` (cycle-guarded, never through an exception of
-    `skip`) and return the oldest (deepest) genuine terminal exception; a cooperative marker (`Cancelled`) only when
-    the whole walk met no genuine one (R7-3: a marker deeper in a chain never outranks a real interrupt above it)."""
-    barred = {id(s) for s in skip if s is not None}
-    seen = {id(exc)}
+    """Walk every `__context__` and `__cause__` link below `exc` and return the oldest genuine terminal exception;
+    a cooperative marker (`Cancelled`) only when the whole walk met no genuine one (R7-3: a marker deeper in a chain
+    never outranks a real interrupt above it).
+
+    Never through an exception of `skip`, nor through the exception being handled when this is called
+    (`sys.exception()`): an error raised inside a handler, or inside a `finally` an exception is passing through,
+    takes that exception as its implicit context, and it is the caller's exception still in flight, never a
+    terminal the error hides (R8-2).
+
+    Oldest is causal (R8-5): a link points at an older exception, so the age of a node is its longest path from
+    `exc`, and a terminal that a younger one links to is always the older of the two, also when a shorter path
+    reaches it first. Cycles (only assigned links make one): the walk is depth-first, `__context__` before
+    `__cause__`, and a link back to a node still on the current path is dropped. Equal age: the first one met."""
+    barred = {id(s) for s in (*skip, sys.exception()) if s is not None}
+
+    def links(node: BaseException) -> list[BaseException]:
+        return [n for n in (node.__context__, node.__cause__) if n is not None and id(n) not in barred]
+
+    # the links of each node met, without the link that closes a cycle
+    kept: dict[int, list[BaseException]] = {id(exc): []}
+    on_path = {id(exc)}
+    met: list[BaseException] = [exc]  # in the order first met
+    finished: list[BaseException] = []  # in the order the walk left them
+    walk: list[tuple[BaseException, list[BaseException]]] = [(exc, links(exc))]
+    while walk:
+        node, todo = walk[-1]
+        if not todo:
+            walk.pop()
+            on_path.discard(id(node))
+            finished.append(node)
+            continue
+        link = todo.pop(0)
+        if id(link) in on_path:
+            continue
+        kept[id(node)].append(link)
+        if id(link) not in kept:
+            kept[id(link)] = []
+            on_path.add(id(link))
+            met.append(link)
+            walk.append((link, links(link)))
+    age = {id(exc): 0}
+    for node in reversed(finished):  # every node after all the nodes that link to it
+        for link in kept[id(node)]:
+            age[id(link)] = max(age.get(id(link), 0), age[id(node)] + 1)
     genuine: BaseException | None = None
     marker: BaseException | None = None
-    genuine_depth = marker_depth = 0
-    stack: list[tuple[BaseException, int]] = [(exc, 0)]
-    while stack:
-        node, depth = stack.pop()
-        for link in (node.__context__, node.__cause__):
-            if link is None or id(link) in barred or id(link) in seen:
-                continue
-            seen.add(id(link))
-            if is_genuine(link):
-                if depth + 1 > genuine_depth:
-                    genuine, genuine_depth = link, depth + 1
-            elif is_interrupt(link) and depth + 1 > marker_depth:
-                marker, marker_depth = link, depth + 1
-            stack.append((link, depth + 1))
+    for node in met[1:]:
+        if is_genuine(node):
+            if genuine is None or age[id(node)] > age[id(genuine)]:
+                genuine = node
+        elif is_interrupt(node) and (marker is None or age[id(node)] > age[id(marker)]):
+            marker = node
     return genuine if genuine is not None else marker
 
 
@@ -108,7 +140,8 @@ def rank(
     and every other error is secondary evidence. `errors` (not empty) are the errors of one operation in the order
     they were raised: its own, then those of the cleanup steps after it; `outer` is the exception in flight before
     the operation. Candidates in time order, for each error: the terminal it hides (its whole chain is walked, never
-    through `outer` or an earlier error of the list), then the error itself. Returned: the first genuine terminal
+    through `outer`, the exception being handled by the caller, or an earlier error of the list), then the error
+    itself. Returned: the first genuine terminal
     (a real `SystemExit` or `KeyboardInterrupt` outranks the vehicle of a cooperative stop wherever either sits),
     else the first `Cancelled`, else the first error. Every error of the list that is not the returned one becomes
     its note. The caller raises the result."""
@@ -226,20 +259,26 @@ def _close_pipes(pipes: Sequence[Any]) -> list[BaseException]:
     return errors
 
 
-@dataclass
+@dataclass(eq=False)
 class ProcessEnd:
-    """The settlement record of one child process this code ends (the VRAM probe, the GPU sampler): kill by handle,
-    a bounded wait for the exit code, then the pipes. A pipe is closed only after the exit code is known, and on a
-    thread of its own under the same bound: a close can wait behind a reader blocked in a read (the reader threads
-    of CPython's `communicate` on win32), so neither a child that survived its kill nor a blocked reader stalls the
-    caller (R7-2). `attempt` never raises and can be called again: while `settled` is False the caller still owns
-    the process and its pipes."""
+    """The settlement record of one child process this code ends (the VRAM probe, the GPU sampler and its pipe):
+    kill by handle, a bounded wait for the exit code, then the pipes. A pipe is closed only after the exit code is
+    known, and on a thread of its own under the same bound: a close can wait behind a reader blocked in a read (the
+    reader threads of CPython's `communicate` on win32), so neither a child that survived its kill nor a blocked
+    reader stalls the caller (R7-2). `attempt` never raises and can be called again: while `settled` is False the
+    caller still owns the process and its pipes.
+
+    One owner at a time (R8-3): an attempt claims the record; a concurrent attempt returns at once with nothing
+    (the record stays unsettled for it). The close record is published (`closing`) before its thread is started, so
+    no start, interrupted or not, leaves a close running that the record does not name: a close whose start is not
+    known to have failed is waited for, never started a second time."""
 
     proc: Any  # `kill()`, `wait(timeout)` and `poll()`: a `subprocess.Popen` or a double of one
     pipes: Sequence[Any] = ()  # the parent's pipe ends, closed once the exit is confirmed
     code: int | None = None  # the confirmed exit code; None: the child was not seen to exit
     closing: Body | None = None  # the record of the last pipe close
     _read: Body | None = field(default=None, repr=False)  # the close whose errors `attempt` has returned
+    _claim: Any = field(default_factory=threading.Lock, repr=False)  # held by the one attempt in progress
 
     def __post_init__(self) -> None:
         self.pipes = [p for p in self.pipes if p is not None]
@@ -263,9 +302,23 @@ class ProcessEnd:
 
     def attempt(self, reap_s: float, close_s: float | None = None) -> list[BaseException]:
         """One bounded attempt: `reap_s` for the exit code, then `close_s` (default: the same) for the pipe close.
-        Returns every kill, reap and close error in the order raised, for `rank`. A kill that raised an ordinary
-        error is no failure once the exit code is known (the child had exited)."""
+        Returns every error raised inside it, in the order raised, for `rank`: the kill, the reap, the last read of
+        the exit code, the start of the close, the wait for it, the close itself (R8-1: none of them leaves by
+        another way, so the caller always ranks and still holds the record). A kill that raised an ordinary error is
+        no failure once the exit code is known (the child had exited), nor is a reap timeout the exit raced. Empty
+        when another attempt holds the record."""
         errors: list[BaseException] = []
+        if not self._claim.acquire(blocking=False):
+            return errors
+        try:
+            self._attempt(errors, reap_s, reap_s if close_s is None else close_s)
+        except BaseException as exc:  # noqa: BLE001 - returned, like every error of the attempt
+            errors.append(exc)
+        finally:
+            self._claim.release()
+        return errors
+
+    def _attempt(self, errors: list[BaseException], reap_s: float, close_s: float) -> None:
         outer = sys.exception()  # the failure this cleanup runs after: its chain is not the kill's
         if self.code is None:
             kill_error: BaseException | None = None
@@ -280,25 +333,22 @@ class ProcessEnd:
             except BaseException as exc:  # noqa: BLE001 - returned (a timeout: not seen to exit)
                 errors.append(exc)
                 self.code = cancel.exit_code(self.proc)  # the wait was cut short: one more read of the code
+                if self.code is not None and isinstance(exc, subprocess.TimeoutExpired):
+                    errors.remove(exc)  # the exit raced the bound: the child was seen to exit after all
             if kill_error is not None and self.code is not None:
                 if not is_interrupt(kill_error) and terminal_in(kill_error, outer) is None:
                     errors.remove(kill_error)
         if self.code is None or self.pipes_closed:
-            return errors
+            return
         closing = self.closing
-        if closing is None or closing is self._read:  # no close yet, or the last one was read and had failed
-            closing = Body(f"pipe-close-{self.pid}", partial(_close_pipes, self.pipes))
-            try:
-                closing.start()
-            except BaseException as exc:  # noqa: BLE001 - returned: the pipes stay owned
-                errors.append(exc)
-                return errors
-            self.closing = closing
+        # no close yet, the last one was read and had failed, or its thread is known never to have run
+        if closing is None or closing is self._read or not closing.started:
+            closing = self.closing = Body(f"pipe-close-{self.pid}", partial(_close_pipes, self.pipes))
+            closing.start()  # published first: whatever the start raises, the record names this close
         # not ended at the bound: the close is still behind a blocked reader, and a later attempt reads its record
-        if closing.ended.wait(reap_s if close_s is None else close_s):
+        if closing.ended.wait(close_s):
             self._read = closing
             errors.extend([closing.error] if closing.error is not None else closing.result)
-        return errors
 
 
 @dataclass

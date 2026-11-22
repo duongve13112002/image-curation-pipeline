@@ -34,7 +34,7 @@ from typing import IO, Any, Protocol
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from curation.cancel import external_argv
+from curation.cancel import SWEEP_POLL_S, external_argv
 from curation.sampler_limits import MS_PER_S, SAMPLE_MS_MAX, SAMPLE_S_MAX
 from curation.storage import Storage
 from curation.teardown import Body, ProcessEnd, child_start, describe, first_terminal, raise_hidden, rank
@@ -142,9 +142,9 @@ class UtilizationSampler:
     pid: int | None = None
     early_exit: int | None = None  # the return code when the child had exited before `stop` (never expected)
     reader_error: str = ""  # why the reader stopped before the end of the stream
-    # the terminal exception that ended the reader, until delivered to the owner
-    reader_terminal: BaseException | None = None
     _reader_seen: bool = False  # the reader's recorded error was read (once per start)
+    # the settlement record of the exited child's pipe, kept until it is closed
+    _closer: ProcessEnd | None = None
     _proc: SamplerProcess | None = None
     _reader: Body | None = None  # the reader thread's completion record
     # terminate was sent: an exit seen afterwards is this code's doing, not an early one
@@ -218,11 +218,11 @@ class UtilizationSampler:
     def stop(self) -> None:
         proc = self._proc
         if proc is None:
-            self._deliver_reader_terminal()
             return
         outer = sys.exception()  # in flight before the stop (a pass's primary error): never mistaken for ours
-        # every error of this stop in the order raised: the graceful part, the kill and reap, the release. They are
-        # ranked once (`rank`): the first genuine terminal is raised and no later step can replace it (R7-4)
+        # every error of this stop in the order raised: the graceful part, the kill and reap, the terminal exception
+        # the reader's record holds, the pipe close. They are ranked once (`rank`): the first genuine terminal is
+        # raised and no later step can replace it (R7-4, R8-4)
         errors: list[BaseException] = []
         try:
             code = proc.poll()
@@ -244,52 +244,58 @@ class UtilizationSampler:
             # keeps its handle (below), so a later `stop` can end it
             errors.append(exc)
             errors.extend(ProcessEnd(proc).attempt(SAMPLER_STOP_S))
+        self._finish(proc, SAMPLER_STOP_S, errors, outer)
+
+    def release(self) -> None:
+        """Finish the cleanup of a child that has exited without waiting for its reader: after the bounded stops,
+        so a reader join that was interrupted does not leave a finished sampler owned. A live child or reader, or
+        a pipe that is not closed, stays owned."""
+        proc = self._proc
+        if proc is not None:
+            self._finish(proc, 0.0, [], sys.exception())
+
+    def _finish(
+        self, proc: SamplerProcess, wait_s: float, errors: list[BaseException], outer: BaseException | None
+    ) -> None:
+        """The last part of `stop` and of `release`: when the child has exited, the reader's record and the pipe
+        (`_release`); then the one exception of the call (`rank` over `errors`, in the order raised)."""
         try:
-            if proc.poll() is not None:  # exited: drain the stream, then release
-                self._release(proc, SAMPLER_STOP_S)
+            code = proc.poll()
+            if code is not None:  # exited: drain the stream, then release
+                self._release(proc, code, wait_s, errors)
         except BaseException as exc:  # noqa: BLE001 - ranked with the errors before it; the sampler stays owned
             errors.append(exc)
         if errors:
             raise rank(errors, what="cleaning up the sampler failed", outer=outer)
-        self._deliver_reader_terminal()  # reached only when the stop itself raised nothing
 
-    def release(self) -> None:
-        """Finish the cleanup of a child that has exited without waiting: after the bounded stops, so a reader join
-        that was interrupted does not leave a finished sampler owned. A live child or reader stays owned."""
-        proc = self._proc
-        if proc is not None and proc.poll() is not None:
-            self._release(proc, 0.0)
-        self._deliver_reader_terminal()
+    def _release(self, proc: SamplerProcess, code: int, wait_s: float, errors: list[BaseException]) -> None:
+        """The child exited: wait `wait_s` for the reader; once it has ended, read its record, then close the pipe
+        and release the handle. Appended to `errors` (the caller's list, so nothing read here can be lost on the
+        way back), for `rank`, in time order: the terminal exception the reader's record is or hides, behind any
+        wrapper (`Body.terminal`), then the errors of the pipe close.
 
-    def _release(self, proc: SamplerProcess, wait_s: float) -> None:
-        """The child exited: wait `wait_s` for the reader, and only when it has ended close the pipe and release the
-        handle (last, so an interrupt or a failed close anywhere before leaves the sampler owned and this can run
-        again). The reader's record is read here, once, as an exception object: the terminal exception it is or
-        hides, behind any wrapper (`Body.terminal`), is kept for the owner (`reader_terminal`); only an error that
-        hides none becomes the text `reader_error` (R7-4)."""
+        The record is read once, as an exception object, as soon as the reader is settled and whatever the close
+        does next: a close that keeps failing never withholds a known terminal (R8-4); only an error that hides
+        none becomes the text `reader_error` (R7-4). The pipe is closed through the sampler's settlement record
+        (`ProcessEnd`: on a thread of its own, bounded, one owner, kept across calls); the handle is released
+        last and only when that record is settled, so a failed or unfinished close leaves the sampler owned and
+        this can run again."""
         reader = self._reader
         if reader is not None and not reader.settled:
             reader.ended.wait(wait_s)  # the reader's completion record: nothing is taken from a join
             if not reader.settled:
                 return  # still reading: closing the pipe under it could block; the owner reports it
-        if proc.stdout is not None:
-            proc.stdout.close()
-        self._proc = None
-        error = None if reader is None else reader.error
-        if reader is not None and error is not None and not self._reader_seen:
+        if reader is not None and reader.error is not None and not self._reader_seen:
             self._reader_seen = True
             if reader.terminal is not None:
-                self.reader_terminal = reader.terminal
+                errors.append(reader.terminal)
             else:
-                self.reader_error = self.reader_error or describe(error)
-
-    def _deliver_reader_terminal(self) -> None:
-        """Raise, once, the terminal exception that ended the reader (R6-7): only after the child, the reader and
-        the pipe are settled, and only from a `stop` or `release` that raised nothing itself (an error of the stop
-        stays the one raised; the next call delivers this one)."""
-        if self._proc is None and self.reader_terminal is not None:
-            error, self.reader_terminal = self.reader_terminal, None
-            raise error
+                self.reader_error = self.reader_error or describe(reader.error)
+        if self._closer is None:
+            self._closer = ProcessEnd(proc, (proc.stdout,), code=code)
+        errors.extend(self._closer.attempt(0.0, max(wait_s, SWEEP_POLL_S)))
+        if self._closer.settled:
+            self._proc = self._closer = None
 
     def table(self) -> pa.Table:
         """The samples; the schema metadata names the process (`pid`) and the interval."""

@@ -91,11 +91,9 @@ def _run(argv: list[str], timeout_s: float) -> str:
         out, err = proc.communicate(timeout=timeout_s)
     except BaseException as exc:  # noqa: BLE001 - re-raised below, after the child is ended
         end = ProcessEnd(proc, (proc.stdin, proc.stdout, proc.stderr))
-        errors = end.attempt(PROBE_REAP_S)
+        errors = _attempt_owned(end, PROBE_REAP_S)
         failure = rank([exc, *errors], what=f"ending the VRAM probe pid {proc.pid} failed", outer=outer)
         if not end.settled:
-            with _OWNED_LOCK:
-                _owned.append(end)
             failure.add_note(_unsettled_note(end))
     if failure is not None:
         raise failure
@@ -124,18 +122,32 @@ def _unsettled_note(end: ProcessEnd) -> str:
     return f"the VRAM probe pid {end.pid} exited ({end.code}) but its pipes are not closed: they stay owned"
 
 
+def _attempt_owned(end: ProcessEnd, reap_s: float, close_s: float | None = None) -> list[BaseException]:
+    """One attempt on a probe record that is in `_owned` from before the attempt until it is seen settled (R8-1,
+    R8-3): nothing that ends the attempt early can leave a live probe or an open pipe that no list names. The
+    record serializes its own attempts (`ProcessEnd`); the registry lock is held for the list only, and a record
+    is removed only while it reads settled, by whichever caller sees that first."""
+    with _OWNED_LOCK:
+        if end not in _owned:
+            _owned.append(end)
+    try:
+        return end.attempt(reap_s, close_s)
+    finally:
+        with _OWNED_LOCK:
+            if end.settled and end in _owned:
+                _owned.remove(end)
+
+
 def _settle_owned() -> None:
     """Before a new probe: one more attempt on every probe still owned, with no wait for an exit code and one
-    poll interval for a pipe close. An ordinary error leaves the probe owned; a terminal one propagates (`rank`),
-    also with the probe still owned."""
+    poll interval for a pipe close. An ordinary error leaves the probe owned and the new probe runs; a terminal
+    one the attempt itself raised propagates (`rank`), also with the probe still owned. The exception already in
+    flight (this runs inside a pass's teardown) is the caller's, never an error of the retry (R8-2)."""
+    outer = sys.exception()
     for end in unsettled():
-        errors = end.attempt(0.0, cancel.SWEEP_POLL_S)
-        if end.settled:
-            with _OWNED_LOCK:
-                if end in _owned:
-                    _owned.remove(end)
+        errors = _attempt_owned(end, 0.0, cancel.SWEEP_POLL_S)
         if errors:
-            chosen = rank(errors, what=f"ending the VRAM probe pid {end.pid} failed")
+            chosen = rank(errors, what=f"ending the VRAM probe pid {end.pid} failed", outer=outer)
             if is_interrupt(chosen):
                 raise chosen
 

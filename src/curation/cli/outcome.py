@@ -167,6 +167,8 @@ def _evidence_lines(report: Any) -> tuple[str, ...]:
         lines.append(
             "error: the reader thread of the GPU utilization sampler is still running (its child exited)"
         )
+    if getattr(report, "sampler_pipe_open", False):
+        lines.append("error: the pipe of the GPU utilization sampler was not closed (its child exited)")
     for wid, worker_pid in sorted(getattr(report, "workers_alive", {}).items()):
         lines.append(f"error: worker {wid} (pid {worker_pid}) is still running: stop it by that PID")
     # what did not become the headline: a VRAM check or teardown step that failed under another error, the pass's

@@ -70,6 +70,9 @@ class PassReport:
     sampler_alive_pid: int | None = None
     # lifecycle defect: the sampler's child exited but its reader thread still ran after the bounded joins
     sampler_reader_alive: bool = False
+    # lifecycle defect: the sampler's child exited and its reader ended, but its pipe was not closed after the
+    # bounded stops (R8-4): the sampler stays owned and the pass fails
+    sampler_pipe_open: bool = False
     # lifecycle defect: worker id -> pid of every worker not seen dead after `teardown` (it could still publish a
     # shard); filled before the first stop action and emptied only by the liveness check, so an interrupted
     # teardown never reads as settled
@@ -268,6 +271,11 @@ def _pass_failure(report: PassReport) -> GpuPassError | None:
         return GpuPassError(
             "lifecycle defect: the reader thread of the GPU utilization sampler "
             f"(pid {report.sampler_pid}, exited) still runs after {SAMPLER_STOP_TRIES} bounded stops"
+        )
+    if report.sampler_pipe_open:
+        return GpuPassError(
+            "lifecycle defect: the pipe of the GPU utilization sampler "
+            f"(pid {report.sampler_pid}, exited) was not closed after {SAMPLER_STOP_TRIES} bounded stops"
         )
     return None
 
@@ -531,6 +539,7 @@ def _stop_sampler(sampler: UtilizationSampler | None, report: PassReport) -> Non
             elif sampler.reader_alive:
                 report.sampler_reader_alive = True
             else:
+                report.sampler_pipe_open = True  # fails the pass, also when no stop raised (R8-4)
                 notes.append("the sampler ended but its pipe was not closed")
         _add_sampler_notes(report, notes)
     if held:
