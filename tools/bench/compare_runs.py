@@ -594,7 +594,7 @@ def _provenance(arm: Arm) -> dict[str, Any]:
         except Exception as exc:  # noqa: BLE001 - any refusal of the S4 check is this check's verdict
             problems.append(f"{CLUSTERS_STAGE}: {exc}")
         try:
-            eager_s5_current(arm.store, fs)
+            eager_s5_current(arm.store, fs, s4=arm.s4)
         except Exception as exc:  # noqa: BLE001 - any refusal of the S5 check is this check's verdict
             problems.append(f"{FLAGS_STAGE}, {REP_STAGE}: {exc}")
         out["s5_check"] = (

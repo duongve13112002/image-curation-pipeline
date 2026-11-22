@@ -66,6 +66,7 @@ def test_score_passes_each_stage_its_own_settings_and_the_run_id(
     assert gpu_kwargs["run_id"] == "my-run"
     assert gpu_kwargs["reference_rules"].folder_mode.reference.enabled is True
     assert next(k for n, _, k in calls.log if n == "concepts") == {"run_id": "my-run"}
+    assert callable(next(k["s4"] for n, _, k in calls.log if n == "flags"))
     assert store.project_root == root.resolve()
 
 

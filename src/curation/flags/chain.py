@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -35,6 +35,7 @@ from curation.profile.enums import SCHEDULE_LAZY
 from curation.storage import ShardState, Storage, StorageError, shard_id_for
 
 from .errors import FlagsInputError
+from .inputs import S4Check as S4Check
 from .inputs import StorageFlagInputs, _file, _pooled, _put, inputs_digest
 from .settings import FlagsSettings
 from .tables import ALL_SHARD, FLAGS_STAGE, REP_FILE, REP_STAGE, rep_shard_id
@@ -59,7 +60,6 @@ LINK_STEPS = {
 ELECTION_TAG = "dedup_rep.input.lazy.v1"  # protocol-bound: digest tag of the lazy election's input
 FLAGS_TAG = "flags.input.lazy.v1"  # protocol-bound: digest tag of the lazy `flags` input
 
-S4Check = Callable[[], ShardState]  # the pinned `dedup_clusters` state when S4 is current, else an error
 Pin = tuple[ShardJob, ShardState]
 
 

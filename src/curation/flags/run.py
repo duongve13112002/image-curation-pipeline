@@ -179,11 +179,15 @@ def _record(
 
 
 def run_flags(
-    store: Storage, settings: FlagsSettings, *, provider: InputProvider | None = None
+    store: Storage,
+    settings: FlagsSettings,
+    *,
+    provider: InputProvider | None = None,
+    s4: chain.S4Check | None = None,
 ) -> PhaseResult:
     """S5: compute the `flags` table, or report it `resumed` when the committed one is still valid."""
     _eager_only(settings, "run_flags")
-    src = provider or StorageFlagInputs(store, settings)
+    src = provider or StorageFlagInputs(store, settings, s4=s4)
     digest = src.digest()
     stage_hash = flags_hash(settings)
     shard = shard_id_for(FLAGS_STAGE, ALL_SHARD)
@@ -266,13 +270,17 @@ def eager_rep_digest(clusters_attempt: str, flags_attempt: str) -> str:
 
 
 def eager_s5_current(
-    store: Storage, settings: FlagsSettings, *, provider: InputProvider | None = None
+    store: Storage,
+    settings: FlagsSettings,
+    *,
+    provider: InputProvider | None = None,
+    s4: chain.S4Check | None = None,
 ) -> tuple[ShardState, ShardState]:
     """The committed (`flags`, representative) states of an eager profile, only when each carries the stage hash and
     the input digest its runner resumes on (`run_flags`, `run_dedup_rep`); else `FlagsStale`. Reads only: the check of
     a reader that runs no stage (the B2 comparison); the lazy counterpart is `chain.validate`."""
     _eager_only(settings, "eager_s5_current")
-    src = provider or StorageFlagInputs(store, settings)
+    src = provider or StorageFlagInputs(store, settings, s4=s4)
     flags_state = _committed_flags(store, settings, src.digest())
     clusters_attempt = src.clusters_attempt()
     if flags_state is None or clusters_attempt is None:
@@ -291,11 +299,15 @@ def eager_s5_current(
 
 
 def run_dedup_rep(
-    store: Storage, settings: FlagsSettings, *, provider: InputProvider | None = None
+    store: Storage,
+    settings: FlagsSettings,
+    *,
+    provider: InputProvider | None = None,
+    s4: chain.S4Check | None = None,
 ) -> PhaseResult:
     """The representative stage: one occurrence per S4 cluster in `clusters_rep.parquet`."""
     _eager_only(settings, "run_dedup_rep")
-    src = provider or StorageFlagInputs(store, settings)
+    src = provider or StorageFlagInputs(store, settings, s4=s4)
     inputs_digest = src.digest()
     flags_state = _committed_flags(store, settings, inputs_digest)
     if flags_state is None:
@@ -457,7 +469,8 @@ def run_s5(
 ) -> S5Summary:
     """S5 `flags`, then the representative stage on its result. Under `gpu_pass.schedule.mode: lazy` the order is the
     election, then `flags`: `flags` is `not_run`, naming the late pass, while the late shards are not committed. `s4`
-    (lazy only, required there) reports the current `dedup_clusters` state (`curation.dedup.current_clusters`)."""
+    reports the current `dedup_clusters` state (`curation.dedup.current_clusters`). Stored inputs require it
+    whenever S4 clusters are committed. Lazy mode always requires it."""
     if _lazy(settings):
         if s4 is None or provider is not None:
             raise FlagsInputError(
@@ -476,7 +489,7 @@ def run_s5(
                 "flags", "not_run", f"the late pass has not committed ({exc.why}); run S2 gpu_pass_late first"
             )
         return S5Summary([election, flags])
-    src = provider or StorageFlagInputs(store, settings)
+    src = provider or StorageFlagInputs(store, settings, s4=s4)
     safe_point(SAFE_POINT)  # before the first phase
     flags = run_flags(store, settings, provider=src)
     safe_point(SAFE_POINT)  # between the phases: `flags` is committed, a rerun resumes it
