@@ -70,7 +70,10 @@ python -m curation score --profile configs/curation.server.local.yaml --project-
 python -m curation fit --profile configs/curation.server.local.yaml --project-root . --run-id fit-001 --overlay configs/curation.dev.fitted.yaml --scenario <scenario id>
 python -m curation route --profile configs/curation.server.local.yaml --project-root . --run-id run-001
 python -m curation decide --profile configs/curation.server.local.yaml --project-root . --run-id run-001
+python -m curation timings --profile configs/curation.server.local.yaml --project-root . --run-id run-001
 ```
+
+`timings` runs no stage: it reads the timing files the passes of run `run-001` wrote at their end, one per pass (listing committed shards with no timing as missing), writes `data_root/timings/run-001/timings.parquet` and prints items/s, the S2 decode-bound share and the lazy-scoring bound per model ([gpu-execution](gpu-execution.md)).
 
 `route` reads the concept tree as absent (the tree has no mode yet): candidates stay unfiltered, which costs calls, never a concept (the router prints the `relations_absent` warning).
 

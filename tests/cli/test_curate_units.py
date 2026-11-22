@@ -48,7 +48,8 @@ def test_every_profile_mode_named_by_a_command_mode_exists_in_the_profile_table(
     for mode, profile_modes in PROFILE_MODES.items():
         # `context-export` reads no profile-mode table: it is gated by `create_context.enabled` (T-CTXGEN)
         assert (profile_modes or mode == "context-export") and set(profile_modes) <= set(MODES), mode
-    assert compose.MODES == (*PROFILE_MODES, "fit") and "apply" not in compose.MODES
+    # `timings` (T-030) runs no stage and reads no profile-mode table
+    assert compose.MODES == (*PROFILE_MODES, "fit", "timings") and "apply" not in compose.MODES
 
 
 # ---- executor -----------------------------------------------------------------------------------------------------------

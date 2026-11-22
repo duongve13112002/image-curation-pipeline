@@ -11,6 +11,7 @@ from typing import Any, cast
 
 from curation.components import component_problem
 from curation.review_paths import is_review_artifact_stem
+from curation.sampler_limits import SAMPLE_S_MAX
 from curation.source_mode import ROOT_LEVEL_IMAGES_RETIRED
 
 from .enums import (
@@ -791,6 +792,8 @@ def build_profile_spec() -> Obj:
             decode_threads=integer(min=1),  # thumbnail decode threads inside one worker
             prefetch_batches=integer(min=1),  # decoded batches queued ahead of the model
             prepared_buffer_mb=integer(min=1),  # per-worker MiB for the multi-group shared prepared shard
+            # T-030: parent `nvidia-smi` utilization sampling interval; null = no sampler (timing evidence only)
+            profiling=obj(sample_s=Num(min=0, min_open=True, max=SAMPLE_S_MAX, nullable=True)),
             shard_timeout_s=number(DES, min=0, min_open=True),  # one shard held longer kills its worker
             worker_stop_s=number(
                 DES, min=0, min_open=True

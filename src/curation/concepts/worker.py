@@ -255,6 +255,7 @@ def worker_main(args: ConceptsWorkerArgs, jobs: Any, results: Any) -> None:
             try:
                 result = _handle(task, args, store, backend, host, cache)
                 result.worker_id = wid
+                # T-030: `result.timing` carries the scoring shard's timing numbers; the parent writes the timing file
                 results.put(("done", wid, result))
             except FATAL_ERRORS as exc:
                 results.put(("error", wid, task.shard_id, _text(exc), True))

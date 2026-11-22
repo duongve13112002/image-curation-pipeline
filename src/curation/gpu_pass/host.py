@@ -8,6 +8,7 @@ group), frees it when another group is requested and when the process ends."""
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -68,6 +69,9 @@ class ModelHost:
         self._loaded: dict[str, ModelAdapter] = {}
         self._verified: VerifyCache = {}  # files whose SHA-256 this process already checked (artifacts.VerifyCache)
         self.loads = 0  # how many adapters this process loaded (reported; a test asserts it)
+        self.last_load_s: dict[
+            str, float
+        ] = {}  # seconds per model loaded by the last `use` (none when reused)
 
     @property
     def loaded_ids(self) -> tuple[str, ...]:
@@ -77,11 +81,13 @@ class ModelHost:
         """The adapters of `group`, loaded. The same group asked again reuses what is loaded; another group frees the
         old one first."""
         wanted = [s.model_id for s in group]
+        self.last_load_s = {}
         if list(self._loaded) == wanted:
             return dict(self._loaded)
         self.close()
         try:
             for spec in group:
+                started = time.perf_counter()
                 files = resolve_files(self._root, self._models_dir, spec)
                 if self._verify:
                     verify_files(spec, files, self._verified)
@@ -99,6 +105,8 @@ class ModelHost:
                     ) from exc
                 self._loaded[spec.model_id] = adapter
                 self.loads += 1
+                # file resolution, hash check (first load only) and load; evidence only (T-030)
+                self.last_load_s[spec.model_id] = time.perf_counter() - started
         except BaseException:
             self.close()
             raise

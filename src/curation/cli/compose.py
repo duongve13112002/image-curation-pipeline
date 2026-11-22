@@ -10,13 +10,15 @@ launching module, and a model library imported at the top of the entry would be 
 
 from __future__ import annotations
 
-import sys
 import time
 from collections.abc import Callable, Sequence
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from typing import Any
+
+from curation import cancel
+from curation.teardown import Body, attach, describe, terminal_in, wait_ended
 
 from . import outcome as oc
 from . import rows as rows_mod
@@ -36,7 +38,7 @@ PROFILE_MODES: dict[str, tuple[str, ...]] = {
     # refuse what they read, so no mode's sentinels are refused (a `score` refusal of an unfitted S5 key would block it)
     "context-export": (),
 }
-MODES: tuple[str, ...] = (*PROFILE_MODES, "fit")
+MODES: tuple[str, ...] = (*PROFILE_MODES, "fit", "timings")  # `timings` runs no stage (T-030 summary)
 
 
 class Refused(Exception):
@@ -145,8 +147,13 @@ RUN_KEY = "run"  # protocol-bound: the stage label of an outcome that belongs to
 def execute(
     steps: Sequence[Step], *, parallel: bool, timings: dict[str, float] | None = None
 ) -> list[Outcome]:
-    """Run the steps and return every outcome in step order (see `run_steps`)."""
-    return flatten(steps, run_steps(steps, parallel=parallel, timings=timings))
+    """Run the steps and return every outcome in step order (see `run_steps`). A stage's terminal result that is not
+    an interrupt (a `SystemExit`) is raised once every stage body has ended."""
+    terminals: list[BaseException] = []
+    by_name = run_steps(steps, parallel=parallel, timings=timings, terminals=terminals)
+    if terminals:
+        raise terminals[0]
+    return flatten(steps, by_name)
 
 
 def flatten(steps: Sequence[Step], by_name: dict[str, list[Outcome]]) -> list[Outcome]:
@@ -155,56 +162,55 @@ def flatten(steps: Sequence[Step], by_name: dict[str, list[Outcome]]) -> list[Ou
 
 
 def run_steps(
-    steps: Sequence[Step], *, parallel: bool, timings: dict[str, float] | None = None
+    steps: Sequence[Step],
+    *,
+    parallel: bool,
+    timings: dict[str, float] | None = None,
+    terminals: list[BaseException] | None = None,
+    bodies: list[Body] | None = None,
 ) -> dict[str, list[Outcome]]:
-    """Run the steps in waves: every step whose needs finished runs in the wave, concurrently when `parallel`. A step whose
-    need failed or was skipped is `skipped`; an exception of a stage is a `failed` outcome, never propagated.
+    """Run the steps in waves: every step whose needs finished runs in the wave, concurrently when `parallel`, else one
+    at a time. A step whose need failed or was skipped is `skipped`; an exception of a stage is a `failed` outcome,
+    never propagated.
 
-    A `KeyboardInterrupt` stops the run, never the report: no further wave starts, a step that was running in this thread is
-    `failed: interrupted`, a step not started is `skipped: interrupted`, and the result always holds a `failed` outcome so the
-    exit code is non-zero. Stage threads of a parallel wave cannot be aborted (a stage has no cancel hook): the first Ctrl-C
-    waits for them (each shard commit is atomic, R-031), a second one stops waiting, prints the summary and reports them `failed: interrupted` (the process
-    still ends only when those threads have stopped).
-    `timings` receives the seconds each step ran in this invocation (`time.monotonic()`)."""
+    Every step body runs on its own daemon thread (`_run_wave`); the calling thread only polls the bodies' completion
+    records, so this function returns only when every body it started has ended. A stop (a recorded Ctrl-C read at
+    the gap between two waves, or a stage that ended with a terminal result) stops the run, never the report: no
+    further wave starts, a stage that left through its safe point is `failed: interrupted`, a step not started is
+    `skipped: interrupted`, and the result always holds a `failed` outcome so the exit code is non-zero.
+    `timings` receives the seconds each step ran in this invocation (`time.monotonic()`); `terminals` the terminal
+    results that are not interrupts (the caller raises the first after its own cleanup); `bodies` every started body."""
     by_name: dict[str, list[Outcome]] = {}
     clock = timings if timings is not None else {}
+    found = terminals if terminals is not None else []
+    started = bodies if bodies is not None else []
     pending = list(steps)
-    running: list[Step] = []
-    try:
-        while pending:
-            while (
-                True
-            ):  # skipping a step can block the steps that need it: repeat until nothing new is blocked
-                blocked = [s for s in pending if any(n in by_name and _bad(by_name[n]) for n in s.needs)]
-                if not blocked:
-                    break
-                for s in blocked:
-                    culprit = next(n for n in s.needs if n in by_name and _bad(by_name[n]))
-                    by_name[s.name] = [Outcome(s.name, oc.SKIPPED, f"{culprit} did not finish")]
-                pending = [s for s in pending if s not in blocked]
-            ready = [s for s in pending if all(n in by_name for n in s.needs)]
-            if (
-                not ready and pending
-            ):  # a need that names no step of the chain: a defect of the plan, reported, not looped on
-                for s in pending:
-                    by_name[s.name] = [
-                        Outcome(s.name, oc.FAILED, f"needs {s.needs}, which this chain does not have")
-                    ]
+    stopped = False
+    while pending and not stopped:
+        # skipping a step can block the steps that need it: repeat until nothing new is blocked
+        while True:
+            blocked = [s for s in pending if any(n in by_name and _bad(by_name[n]) for n in s.needs)]
+            if not blocked:
                 break
-            running = list(ready)
-            if parallel and len(ready) > 1:
-                _wave(ready, by_name, clock)
-            else:
-                for s in ready:
-                    # only the step in progress is interrupted; the rest of the wave never started
-                    running = [s]
-                    by_name[s.name] = _guarded(s, clock)
-            running = []
-            pending = [s for s in pending if s not in ready]
-    except KeyboardInterrupt:
-        for s in running:
-            if s.name not in by_name:
-                by_name[s.name] = [Outcome(s.name, oc.FAILED, f"{INTERRUPTED}: KeyboardInterrupt")]
+            for s in blocked:
+                culprit = next(n for n in s.needs if n in by_name and _bad(by_name[n]))
+                by_name[s.name] = [Outcome(s.name, oc.SKIPPED, f"{culprit} did not finish")]
+            pending = [s for s in pending if s not in blocked]
+        ready = [s for s in pending if all(n in by_name for n in s.needs)]
+        if not ready and pending:
+            # a need that names no step of the chain: a defect of the plan, reported, not looped on
+            for s in pending:
+                by_name[s.name] = [
+                    Outcome(s.name, oc.FAILED, f"needs {s.needs}, which this chain does not have")
+                ]
+            break
+        for group in [ready] if parallel else [[s] for s in ready]:
+            # safe point (the command body's thread): the gap between two waves
+            if cancel.requested() or _run_wave(group, by_name, clock, found, started):
+                stopped = True
+                break
+        pending = [s for s in pending if s not in ready]
+    if stopped:
         for s in steps:
             if s.name not in by_name:
                 by_name[s.name] = [Outcome(s.name, oc.SKIPPED, f"{INTERRUPTED}: the run was stopped")]
@@ -212,49 +218,93 @@ def run_steps(
             by_name[RUN_KEY] = [
                 Outcome(RUN_KEY, oc.FAILED, f"{INTERRUPTED}: Ctrl-C received before the run finished")
             ]
+    if terminals is None and found:
+        raise found[0]  # no caller collects them: every body has ended, so the terminal result leaves here
     return by_name
 
 
-def _wave(ready: list[Step], by_name: dict[str, list[Outcome]], clock: dict[str, float]) -> None:
-    """One parallel wave. The first Ctrl-C waits for the running stage threads; the second stops waiting
-    and lets the summary print (the process still ends only when those threads have stopped)."""
-    pool = ThreadPoolExecutor(max_workers=len(ready), thread_name_prefix="curate-stage")
-    futures = {s.name: pool.submit(_guarded, s, clock) for s in ready}
-    interrupted = False
-    try:
-        for s in ready:
-            try:
-                by_name[s.name] = futures[s.name].result()
-            except KeyboardInterrupt:
-                if interrupted:
-                    raise
-                interrupted = True
-                print(
-                    "curate: interrupt received; waiting for the running stages to commit their shard "
-                    "(Ctrl-C again prints the summary now; the process ends when the running stages have stopped)",
-                    file=sys.stderr,
-                )
-                by_name[s.name] = futures[s.name].result()
-        if interrupted:
-            raise KeyboardInterrupt  # the wave finished; the run stops before the next one
-    finally:
-        # Starts nothing more. The stage threads are non-daemon and `concurrent.futures` joins them at interpreter exit, so
-        # after a second Ctrl-C the summary is printed at once but the process ends only when the running stages have
-        # stopped (their own teardown runs; a daemon thread could skip it).
-        pool.shutdown(wait=False, cancel_futures=True)
+def _run_wave(
+    group: list[Step],
+    by_name: dict[str, list[Outcome]],
+    clock: dict[str, float],
+    terminals: list[BaseException],
+    started: list[Body],
+) -> bool:
+    """One wave: each step of `group` on its own daemon thread `curate-stage-<step>`, with its completion record
+    (`teardown.Body`) created before the first start. The caller's thread only polls the records, so nothing here
+    can be interrupted and no join decides anything. True when the run must stop: a stage ended with a terminal
+    result (the cooperative `Cancelled` of a safe point, an interrupt it raised itself, a `SystemExit`); the other
+    stages of the wave are then asked to stop at their safe points and are waited for all the same."""
+    records = [(s, Body(f"curate-stage-{s.name}", partial(_guarded, s, clock))) for s in group]
+    for s, body in records:
+        if cancel.active():
+            cancel.track_step(s.name, body.ended)
+        try:
+            body.start()
+            started.append(body)
+        except Exception as exc:  # noqa: BLE001  the thread never ran: the step failed, nothing is unsettled
+            by_name[s.name] = [oc.failed(s.name, exc)]
+    asked = False
+    while True:
+        if not asked and any(b.ended.is_set() and b.error is not None for _, b in records):
+            asked = True
+            if cancel.active():
+                cancel.request("a stage ended with a terminal result")
+        if wait_ended([b for _, b in records], deadline=time.monotonic() + cancel.POLL_S):
+            break
+    stop = False
+    for s, body in records:
+        if s.name in by_name:
+            continue
+        error = body.error
+        if error is None:
+            by_name[s.name] = body.result
+        elif isinstance(error, KeyboardInterrupt):
+            # a cooperative stop or an interrupt the stage raised: the step keeps its pass report (T-030: a sampler
+            # or worker still running, the VRAM result, the error the interrupt outranked)
+            stop = True
+            by_name[s.name] = [oc.interrupted(s.name, error, INTERRUPTED)]
+        else:
+            # `SystemExit` and the like: the caller raises it once the store is closed; the line is for `execute`
+            stop = True
+            terminals.append(error)
+            by_name[s.name] = [oc.failed(s.name, error)]
+    return stop
 
 
 def _bad(outcomes: list[Outcome]) -> bool:
     return any(o.status in (oc.FAILED, oc.SKIPPED) for o in outcomes)
 
 
+def _gpu_pass_step(r: Runners, store: Any, gpu: Any, run_id: str, rules: Any) -> list[Outcome]:
+    """S2 in `score`. A raised failure that carries its pass report (`GpuPassError.report`) becomes a failed outcome
+    with the report's evidence lines (T-030 sampler pid, samples key, notes); `_guarded` would keep only the message.
+    A terminal exception is not caught, and an `Exception` that hides one (`terminal_in`) is left to `_guarded`."""
+    try:
+        report = r.gpu_pass(store, gpu, run_id=run_id, reference_rules=rules)
+    except Exception as exc:  # noqa: BLE001 - a stage's failure is an outcome, as in `_guarded`
+        if getattr(exc, "report", None) is None or terminal_in(exc) is not None:
+            raise  # `_guarded` reports it
+        return [oc.from_gpu_pass_error(exc)]
+    return [oc.from_gpu_pass(report)]
+
+
 def _guarded(step: Step, clock: dict[str, float]) -> list[Outcome]:
-    """A stage's failure is an outcome. Only `Exception` is caught: a `KeyboardInterrupt` belongs to `run_steps`."""
+    """A stage's failure is an outcome. Only `Exception` is caught; an `Exception` that hides a terminal exception
+    on its `__context__` or `__cause__` chain is routed as that terminal one, with the step's report and the hiding
+    error as a note (H4): the run stops instead of going on. A terminal exception passes to the body's record."""
     started = time.monotonic()
     try:
         return step.run()
     except Exception as exc:  # noqa: BLE001  a stage's failure is an outcome; the rest of the chain decides what to skip
-        return [oc.failed(step.name, exc)]
+        hidden = terminal_in(exc)
+        if hidden is None:
+            return [oc.failed(step.name, exc)]
+        report = getattr(exc, "report", None)
+        if getattr(hidden, "report", None) is None and report is not None:
+            attach(hidden, report)
+        hidden.add_note(f"hidden by: {describe(exc)}")
+        raise hidden from None
     finally:
         clock[step.name] = time.monotonic() - started
 
@@ -274,30 +324,51 @@ def build(mode: str, config: Any, root: Path, run_id: str, r: Runners) -> Plan:
         raise Refused(f"{type(exc).__name__}: {exc}") from exc
 
 
+class NotStarted(Refused):
+    """A stop was recorded before any stage started; nothing was opened."""
+
+
 def run_mode(mode: str, config: Any, root: Path, run_id: str, r: Runners) -> list[Outcome]:
+    """Open the store, run the chain, add the facts, close the store. It runs on the command body's thread, which
+    receives no asynchronous exception (`curation.cancel`): the one `store.close` runs after every started stage
+    body has ended, on every path. A stage's terminal result that is not an interrupt is raised after the close."""
     from curation.storage import Storage, StorageError
 
     plan = build(mode, config, root, run_id, r)
+    if cancel.requested():  # safe point: after startup, before anything is opened
+        raise NotStarted(f"{INTERRUPTED} before any stage started; nothing was opened")
+    cancel.set_phase(cancel.OPENING)
     try:
         store = Storage.open(plan.storage, root, run_id)
     except (StorageError, OSError) as exc:
         raise Refused(f"storage: {type(exc).__name__}: {exc}") from exc
     close_error: Exception | None = None
+    terminals: list[BaseException] = []
+    bodies: list[Body] = []
     try:
         try:
             steps = plan.steps(store)
         except Exception as exc:  # noqa: BLE001  building inputs reads nothing; a failure here is a refusal
             raise Refused(f"{type(exc).__name__}: {exc}") from exc
         timings: dict[str, float] = {}
-        by_name = run_steps(steps, parallel=plan.parallel, timings=timings)
+        cancel.set_phase(cancel.STAGES)
+        by_name = run_steps(
+            steps, parallel=plan.parallel, timings=timings, terminals=terminals, bodies=bodies
+        )
+        cancel.set_phase(cancel.FACTS)
         outcomes = flatten(steps, _with_facts(store, steps, by_name, timings))
     finally:
+        # `run_steps` returns with every body ended; a defect there must not close under one
+        wait_ended(bodies)
+        cancel.set_phase(cancel.CLOSING)
         try:
             store.close(run_id)
         except Exception as exc:  # noqa: BLE001  reported below; it must not hide the outcomes of the run
             close_error = exc
     if close_error is not None:
         outcomes.append(oc.failed("storage close", close_error))
+    if terminals:
+        raise terminals[0]
     return outcomes
 
 
@@ -370,9 +441,7 @@ def _score(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], 
             Step("S0/S1 decode", lambda: [oc.from_decode(r.decode(store, decode))], stages=(DECODE,)),
             Step(
                 "S2 gpu_pass",
-                lambda: [
-                    oc.from_gpu_pass(r.gpu_pass(store, gpu, run_id=run_id, reference_rules=concepts.rules))
-                ],
+                lambda: _gpu_pass_step(r, store, gpu, run_id, concepts.rules),
                 ("S0/S1 decode",),
                 (GPU_PASS,),
                 reference_sources=gpu.source_ids,

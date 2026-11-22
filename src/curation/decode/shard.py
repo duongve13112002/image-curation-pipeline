@@ -13,8 +13,10 @@ import threading
 from collections import Counter
 from concurrent.futures import Future
 from dataclasses import dataclass, field, replace
+from typing import Any
 
 from curation.storage import ReadOnlyView, ShardState, StageAdoption, Storage, StorageError
+from curation.timing import Meter, timing_doc
 
 from . import tables, thumbs
 from .analyse import Analysis, unknown_facts
@@ -43,6 +45,8 @@ class ShardReport:
     attempt_id: str | None = None
     resume_reason: str = ""
     sweep_note: str = ""
+    # T-030: the shard's timing, kept in memory; the pass writes it at its end (None: skipped)
+    timing: dict[str, Any] | None = None
     thumbnails: int = 0
     position: int = 0  # order of the shard in its source's listing
     input_digest: str = ""
@@ -126,8 +130,12 @@ class ShardRunner:
         shared: dict[str, Future[Analysis]] = {}
         lock = threading.Lock()
 
+        meter = Meter()  # T-030: evidence only, a timing file after the commit (never in decode_meta.json)
+        started = meter.now()
+
         def read_task(entry: Entry) -> tuple[ReadResult, Future[Analysis] | None]:
-            res = read_and_hash(view, entry, self._settings, self._chunk)
+            with meter.span("read_s"):
+                res = read_and_hash(view, entry, self._settings, self._chunk)
             if res.data is None or res.content_id is None:
                 return res, None
             with lock:  # first reader of a content_id in this shard submits the one decode
@@ -153,13 +161,15 @@ class ShardRunner:
                             submitted += 1
                         pending = reads[i]
                         assert pending is not None
-                        res, fut = pending.result()
+                        with meter.span("read_wait_s"):
+                            res, fut = pending.result()
                         reads[i] = None
                         if fut is None:
                             analysis = None
                             facts = unknown_facts(UNPROCESSED, res.problem or "read_failed")
                         else:
-                            analysis = fut.result()
+                            with meter.span("decode_wait_s"):
+                                analysis = fut.result()
                             facts = analysis.facts
                         files_rows.append(
                             tables.FilesRow(
@@ -184,7 +194,8 @@ class ShardRunner:
                             and res.size is not None
                         ):
                             member = cid.split(":", 1)[1] + ".jpg"
-                            tar_name, offset = tar.add(member, analysis.thumbnail)
+                            with meter.span("write_s"):
+                                tar_name, offset = tar.add(member, analysis.thumbnail)
                             features_rows.append(
                                 tables.FeaturesRow(
                                     cid,
@@ -202,9 +213,10 @@ class ShardRunner:
                             slim.set_result(Analysis(analysis.facts, None, None, analysis.decode_calls))
                             with lock:  # later duplicates need the facts only; free the thumbnail bytes now
                                 shared[cid] = slim
-                writer.write_parquet("files.parquet", tables.files_table(files_rows))
-                writer.write_parquet("features.parquet", tables.features_table(features_rows))
-                writer.write_bytes(META_FILE, self._meta)
+                with meter.span("write_s"):
+                    writer.write_parquet("files.parquet", tables.files_table(files_rows))
+                    writer.write_parquet("features.parquet", tables.features_table(features_rows))
+                    writer.write_bytes(META_FILE, self._meta)
         except BaseException:
             for pending_read in reads:
                 if pending_read is not None:
@@ -213,6 +225,11 @@ class ShardRunner:
         report.statuses.update(r.facts.status for r in files_rows)
         report.thumbnails = len(features_rows)
         report.attempt_id = writer.result.attempt_id
+        # T-030: evidence only, kept in the report; `run_decode_pass` writes every shard's timing once, at its end
+        # (the tar finish and the commit are inside `wall_s`, outside `write_s`). Decode runs in the decode pool (threads or processes): its time is not summed here, the
+        # consumer's wait for it is `decode_wait_s`.
+        phases = {p: meter.get(p) for p in ("read_s", "read_wait_s", "decode_wait_s", "write_s")}
+        report.timing = timing_doc(meter.now() - started, n, {**phases, "decode_s": None})
         try:  # housekeeping after the commit: a failure here is reported, never allowed to fail a committed shard
             sweep = self._store.sweep_orphans(STAGE, plan.shard_id)
             report.sweep_note = (

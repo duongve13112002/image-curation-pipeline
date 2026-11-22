@@ -9,13 +9,18 @@ nothing left to do touches no GPU."""
 from __future__ import annotations
 
 import queue
+import shutil
+import sys
 import time
 from collections import Counter, deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from curation.storage import Storage, adopt_preflight
+from curation.teardown import Teardown, attach, describe, is_interrupt, raise_hidden, rank, safe_point
+from curation.timing import SAMPLER_STOP_TRIES, UtilizationSampler, record_pass, utilization_key, write_table
 
 if TYPE_CHECKING:
     from curation.concepts.discover import FolderRules
@@ -56,6 +61,28 @@ class PassReport:
     )  # `already_done` shards kept under another config hash
     # counts of a listed stage (`current`, `kept_stale`, `no_parts`, `redo`, `ran_new`); empty when not listed
     adopted: dict[str, int] = field(default_factory=dict)
+    # T-030 utilization sampler (`gpu_pass.profiling.sample_s`): its pid, the evidence file, or why there is none
+    sampler_pid: int | None = None
+    sampler_key: str = ""
+    sampler_note: str = ""
+    # lifecycle defect: the sampler's pid when it still ran after `SAMPLER_STOP_TRIES` stops (terminate, kill, bounded
+    # waits); the pass fails with it (never left silently), and the PID is the one to stop
+    sampler_alive_pid: int | None = None
+    # lifecycle defect: the sampler's child exited but its reader thread still ran after the bounded joins
+    sampler_reader_alive: bool = False
+    # lifecycle defect: the sampler's child exited and its reader ended, but its pipe was not closed after the
+    # bounded stops (R8-4): the sampler stays owned and the pass fails
+    sampler_pipe_open: bool = False
+    # lifecycle defect: worker id -> pid of every worker not seen dead after `teardown` (it could still publish a
+    # shard); filled before the first stop action and emptied only by the liveness check, so an interrupted
+    # teardown never reads as settled
+    workers_alive: dict[int, int | None] = field(default_factory=dict)
+    # errors of this pass that are not the one it raised (`curation.teardown`): a teardown step that failed, a VRAM
+    # check that failed under another error, the pass's own error when a later interrupt outranked it
+    secondary: list[str] = field(default_factory=list)
+    # T-030 timing of the shards this pass committed: one file written at the end of the pass, or why it was not
+    timing_key: str = ""
+    timing_note: str = ""
 
     @property
     def statuses(self) -> Counter[str]:
@@ -82,6 +109,7 @@ def run_gpu_pass(
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
     reference_rules: FolderRules | None = None,
+    sampler_factory: Callable[[float, list[int]], UtilizationSampler | None] | None = None,
 ) -> PassReport:
     """Run S2 over every source. `launcher`, `probe`, `sleep` and `clock` are for tests (labelled doubles); by default
     workers are spawned processes and the GPUs are read with `nvidia-smi`. `reference_rules` (the profile's folder-mode
@@ -146,7 +174,15 @@ def run_gpu_pass(
     results = the_launcher.new_queue()
     workers: dict[int, Worker] = {}
     primary: BaseException | None = None
+    sampler: UtilizationSampler | None = None
     try:
+        if settings.profiling_sample_s is not None and settings.compute == "gpu":
+            # ownership first: `sampler` is set before `start`, so the `finally` below stops whatever started
+            sampler = _make_sampler(sampler_factory or _nvidia_smi_sampler, settings, chosen, report)
+            if sampler is not None and not _start_sampler(sampler, report):
+                sampler = None
+        elif settings.profiling_sample_s is not None:
+            report.sampler_note = "gpu_pass.compute is cpu: no GPU to sample"
         for wid, device in enumerate(chosen):
             jobs_q = the_launcher.new_queue()
             args = WorkerArgs(
@@ -164,34 +200,135 @@ def run_gpu_pass(
             workers[wid] = Worker(handle, jobs_q)
             if handle.pid is not None:
                 report.pids.append(handle.pid)
-        drive(pending, settings.retry_limit, settings.shard_timeout_s, workers, results, report, clock)
+        drive(
+            pending,
+            settings.retry_limit,
+            settings.shard_timeout_s,
+            workers,
+            results,
+            report,
+            clock,
+        )
     except BaseException as exc:
         primary = exc
         raise
     finally:
-        teardown(workers, results, the_launcher, settings.worker_stop_s, report)
-        if (
+        # One teardown sequence (`curation.teardown`): required steps first, in this order, then the optional
+        # evidence writes; each runs whatever an earlier one did, and one exception is chosen at the end. The two
+        # writes are synchronous storage calls with no end-to-end bound, so nothing required sits behind them.
+        vram = (
             settings.compute == "gpu"
             and check.after_must_match_baseline
-            and baseline
+            and bool(baseline)
             and the_probe is not None
-        ):
-            try:
-                report.after = devices.check_returned(the_probe, baseline, check.tolerance_mb)
-            except GpuPassError as problem:
-                report.vram_error = str(problem)
-                if primary is None:
-                    raise
-        if isinstance(primary, GpuPassError):
-            primary.report = report  # type: ignore[attr-defined]
+        )
+        seq = Teardown(primary, report.secondary)
+        try:
+            seq.run(
+                [
+                    (
+                        "stop workers",
+                        lambda: teardown(workers, results, the_launcher, settings.worker_stop_s, report),
+                    ),
+                    ("stop sampler", lambda: _stop_sampler(sampler, report)),
+                    (
+                        "VRAM check",
+                        lambda: (
+                            check_vram_returned(report, the_probe, baseline, check.tolerance_mb)
+                            if vram
+                            else None
+                        ),
+                    ),
+                    ("sampler samples", lambda: _keep_samples(sampler, store, run_id, report)),
+                    ("pass timing", lambda: write_pass_timing(store, STAGE, run_id, report)),
+                ]
+            )
+            failure = seq.resolve() or _pass_failure(report)
+        except BaseException as raw:
+            # an interrupt between two steps: the later steps still ran (`Teardown.run`); it leaves with the report
+            attach(raw, report)
+            raise
+        if failure is not None:
+            attach(failure, report)  # any type: `score` keeps the evidence lines on every path
+            if failure is not primary:
+                raise failure
+    return report
+
+
+def _pass_failure(report: PassReport) -> GpuPassError | None:
+    """What fails a pass whose body and teardown steps raised nothing: shards that did not finish, then the
+    lifecycle defects (a worker, the sampler or its reader still running): never a silent return."""
     if report.failed or report.unfinished:
-        err = GpuPassError(
+        return GpuPassError(
             f"{len(report.failed)} shard(s) failed and {len(report.unfinished)} were not taken; committed shards "
             f"stay and a rerun resumes: {next(iter(report.failed.items()), ('', ''))}"
         )
-        err.report = report  # type: ignore[attr-defined]
-        raise err
-    return report
+    if report.workers_alive:
+        return GpuPassError(workers_alive_text(report.workers_alive))
+    if report.sampler_alive_pid is not None:
+        return GpuPassError(sampler_alive_text(report.sampler_alive_pid))
+    if report.sampler_reader_alive:
+        return GpuPassError(
+            "lifecycle defect: the reader thread of the GPU utilization sampler "
+            f"(pid {report.sampler_pid}, exited) still runs after {SAMPLER_STOP_TRIES} bounded stops"
+        )
+    if report.sampler_pipe_open:
+        return GpuPassError(
+            "lifecycle defect: the pipe of the GPU utilization sampler "
+            f"(pid {report.sampler_pid}, exited) was not closed after {SAMPLER_STOP_TRIES} bounded stops"
+        )
+    return None
+
+
+def workers_alive_text(alive: dict[int, int | None]) -> str:
+    listed = ", ".join(f"worker {wid} (pid {pid})" for wid, pid in sorted(alive.items()))
+    return f"lifecycle defect: not seen stopped after ask, terminate and kill: {listed}; stop them by PID"
+
+
+def sampler_alive_text(pid: int | None) -> str:
+    return (
+        f"lifecycle defect: the GPU utilization sampler (pid {pid}) still runs after terminate, kill and "
+        f"{SAMPLER_STOP_TRIES} bounded stops; stop that process by its PID"
+    )
+
+
+def check_vram_returned(
+    report: PassReport, probe: devices.VramProbe | None, baseline: dict[int, VramReading], tolerance_mb: float
+) -> None:
+    """The required VRAM return check of a pass (S2, S3). A mismatch, an error or an interrupt of the check itself
+    is recorded in `report.vram_error` before it propagates: an unverified return is never read as a clean one."""
+    assert probe is not None
+    try:
+        report.after = devices.check_returned(probe, baseline, tolerance_mb)
+    except GpuPassError as problem:
+        report.vram_error = str(problem)
+        raise
+    except BaseException as exc:
+        report.vram_error = f"the VRAM return was not verified: {describe(exc)}"
+        raise
+
+
+def write_pass_timing(store: Storage, stage: str, run_id: str, report: PassReport) -> None:
+    """The pass's only timing write (S2, S3): optional evidence, last in the teardown. Never while a worker could
+    still publish a shard. `record_pass` turns every `Exception` into the note; an interrupt propagates, and the
+    file then exists only if its commit had completed (`timings` reads it if so)."""
+    if report.workers_alive:
+        alive = len(report.workers_alive)
+        report.timing_note = (
+            f"timing not recorded: {alive} worker(s) not seen stopped could still publish a shard"
+        )
+        return
+    try:
+        report.timing_key, report.timing_note = record_pass(
+            store, stage, ((s.shard_id, s.attempt_id, s.timing) for s in report.shards), run_id
+        )
+    except BaseException:
+        report.timing_note = TIMING_INTERRUPTED
+        raise
+
+
+# protocol-bound: evidence text of an interrupted end-of-pass timing write
+TIMING_INTERRUPTED = "the timing write was interrupted: its file exists only if the commit had completed"
 
 
 def drive(
@@ -226,7 +363,9 @@ def drive(
             if wid in alive:
                 idle.add(wid)
         elif kind == "done":
-            in_flight.pop(wid, None)
+            in_flight.pop(wid, None)  # committed: the shard clock stops here (T-030)
+            # T-030: the shard's timing stays in memory in its result; the pass writes it once, at its end, so no
+            # timing I/O runs between a `done` and the next dispatch or deadline check
             report.shards.append(message[2])
             if wid in alive:
                 idle.add(wid)
@@ -259,6 +398,9 @@ def drive(
                 return
 
     while pending or in_flight:
+        # the safe point of the pass (T-030 extra round 2): between rounds no shard of this thread is half written;
+        # a recorded Ctrl-C raises `Cancelled` here and the pass's `finally` runs the whole teardown
+        safe_point("S2 gpu_pass")
         for wid in sorted(idle):
             if not pending:
                 break
@@ -304,6 +446,140 @@ def drive(
             return
 
 
+def _nvidia_smi_sampler(interval_s: float, gpus: list[int]) -> UtilizationSampler | None:
+    exe = shutil.which("nvidia-smi")
+    return None if exe is None else UtilizationSampler(exe, interval_s, gpus)
+
+
+def _make_sampler(
+    make: Callable[[float, list[int]], UtilizationSampler | None],
+    settings: GpuPassSettings,
+    chosen: list[int | None],
+    report: PassReport,
+) -> UtilizationSampler | None:
+    """Build (never start) the optional sampler. Evidence only: any `Exception` is a `sampler_note`, no samples."""
+    assert settings.profiling_sample_s is not None
+    outer = sys.exception()
+    try:
+        sampler = make(settings.profiling_sample_s, [d for d in chosen if d is not None])
+    except Exception as exc:  # noqa: BLE001 - evidence only, reported
+        raise_hidden(exc, outer)  # a terminal exception an ordinary error replaced is never a note (G4)
+        report.sampler_note = f"the sampler did not start: {type(exc).__name__}: {exc}"
+        return None
+    if sampler is None:
+        report.sampler_note = "gpu_pass.profiling.sample_s is set but nvidia-smi was not found: no samples"
+    return sampler
+
+
+def _start_sampler(sampler: UtilizationSampler, report: PassReport) -> bool:
+    """Start a sampler the pass already owns (its `finally` stops it, so an interrupt anywhere in a start, after the
+    spawn included, still reaps the child). Evidence only: an `Exception` (a refused interval, a failed spawn) is a
+    `sampler_note`, the started part is stopped here and False tells the pass to drop the sampler. The pass keeps a
+    sampler whose stop returned without finishing the cleanup (`owned`: a child or a reader is left), so its
+    `finally` stops it again and reports what remains (H2)."""
+    outer = sys.exception()
+    try:
+        sampler.start()
+        report.sampler_pid = sampler.pid
+        return True
+    except Exception as exc:  # noqa: BLE001 - evidence only, reported
+        raise_hidden(exc, outer)  # the pass's `finally` owns the sampler and stops it
+        report.sampler_note = f"the sampler did not start: {type(exc).__name__}: {exc}"
+        try:
+            sampler.stop()
+        except Exception as stop_exc:  # noqa: BLE001 - reported with the start failure
+            raise_hidden(stop_exc, outer)
+            report.sampler_note += f"; stopping it failed: {type(stop_exc).__name__}: {stop_exc}"
+            return True  # a child that may outlive this stays owned: the pass's `finally` stops it again
+        return sampler.owned
+
+
+def _add_sampler_notes(report: PassReport, notes: list[str]) -> None:
+    report.sampler_note = "; ".join([n for n in (report.sampler_note, *notes) if n])
+
+
+def _stop_sampler(sampler: UtilizationSampler | None, report: PassReport) -> None:
+    """Required teardown step: stop the sampler on every outcome. All `SAMPLER_STOP_TRIES` bounded stops are spent
+    while the sampler is owned; an interrupt inside a stop is held until then (F1), an `Exception` is a note. The
+    report then says what is really left: a live child (`sampler_alive_pid`), a live reader of an exited child
+    (`sampler_reader_alive`); both fail the pass. The first held interrupt is raised last."""
+    if sampler is None:
+        return
+    if report.sampler_pid is None and sampler.pid is not None:
+        report.sampler_pid = sampler.pid  # spawned, but the start was interrupted before it returned
+    notes: list[str] = []
+    held: list[BaseException] = []
+    outer = sys.exception()
+
+    def attempt(action: Callable[[], None]) -> None:
+        try:
+            action()
+        except BaseException as exc:  # noqa: BLE001 - held or reported; `owned` decides whether cleanup is complete
+            # one rule for a raw terminal and for an error that hides one (G4, R7-4): the oldest genuine terminal
+            # of the chain is held until the bounded reap finished; only an error that hides none is a note
+            chosen = rank([exc], outer=outer)
+            if is_interrupt(chosen):
+                held.append(chosen)
+                return
+            notes.append(f"stopping the sampler failed: {type(exc).__name__}: {exc}")
+
+    try:
+        # a stop whose kill was not reaped, whose reader had not ended, or that was interrupted keeps the sampler
+        # owned: stop again, bounded; then one release without a wait, so an interrupted last join cannot leave a
+        # sampler that did end reported as running
+        for _ in range(SAMPLER_STOP_TRIES):
+            attempt(sampler.stop)
+            if not sampler.owned:
+                break
+        attempt(sampler.release)
+    finally:
+        if sampler.owned:
+            if sampler.child_alive:
+                report.sampler_alive_pid = sampler.pid
+            elif sampler.reader_alive:
+                report.sampler_reader_alive = True
+            else:
+                report.sampler_pipe_open = True  # fails the pass, also when no stop raised (R8-4)
+                notes.append("the sampler ended but its pipe was not closed")
+        _add_sampler_notes(report, notes)
+    if held:
+        # the held terminals in the order raised (a stop's own, then the reader's recorded one, R6-7), ranked by the
+        # one rule: the first genuine one is raised, a cooperative marker only when there is no other; every other
+        # one is its note, never dropped
+        distinct = [exc for i, exc in enumerate(held) if all(exc is not seen for seen in held[:i])]
+        raise rank(distinct, what="also held while stopping the sampler", outer=outer)
+
+
+def _keep_samples(
+    sampler: UtilizationSampler | None, store: Storage, run_id: str, report: PassReport
+) -> None:
+    """Optional teardown step, after the VRAM check: keep the sampler's rows as run evidence. Only when the sampler
+    is fully stopped (child exited, reader ended: nothing appends rows any more). Evidence only: an `Exception` is a
+    `sampler_note`; an interrupt propagates, and the file then exists only if its commit had completed."""
+    if sampler is None or sampler.owned or sampler.reader_alive:
+        return  # no evidence file from a sampler still running (the report names what is left)
+    notes: list[str] = []
+    outer = sys.exception()
+    try:
+        if sampler.early_exit is not None:
+            notes.append(f"the sampler exited before the pass ended (return code {sampler.early_exit})")
+        if sampler.reader_error:
+            notes.append(f"the sampler output could not be read to the end: {sampler.reader_error}")
+        if sampler.bad_lines:
+            notes.append(f"{sampler.bad_lines} sampler line(s) were not numeric and were skipped")
+        key = utilization_key(run_id, STAGE)
+        write_table(store, key, sampler.table())
+        report.sampler_key = key
+    except Exception as exc:  # noqa: BLE001 - evidence only, reported
+        raise_hidden(exc, outer)
+        notes.append(f"sampler evidence not kept: {type(exc).__name__}: {exc}")
+    except BaseException:
+        notes.append("the samples write was interrupted: its file exists only if the commit had completed")
+        raise
+    finally:
+        _add_sampler_notes(report, notes)
+
+
 def teardown(
     workers: dict[int, Worker],
     results: Any,
@@ -311,30 +587,67 @@ def teardown(
     stop_s: float,
     report: PassReport,
 ) -> None:
-    """Stop every worker this run started: ask, wait `worker_stop_s`, then terminate and kill by handle."""
-    for w in workers.values():
+    """Stop every worker this run started (S2, S3): ask, wait `worker_stop_s`, then terminate and kill by handle.
+    Every action on every worker runs even when another raised or was interrupted (`Teardown.run`), so one worker's
+    join never decides whether the next worker is killed. Last, each worker is checked: one not seen dead stays in
+    `report.workers_alive` (a lifecycle defect: it could still publish a shard). The first interrupt, else the first
+    error, is raised after the last action."""
+    # pessimistic until the check below sees each one dead
+    report.workers_alive = {wid: w.handle.pid for wid, w in workers.items()}
+    deadline: list[float] = []  # one shared graceful wait, started by the first join
+
+    def ask(w: Worker) -> None:
         try:
             w.jobs.put(("stop",))
         except Exception:  # noqa: BLE001 - a closed queue means the worker is gone
             pass
-    deadline = time.monotonic() + stop_s
-    for w in workers.values():
-        w.handle.join(max(0.0, deadline - time.monotonic()))
-    for w in workers.values():
+
+    def wait(w: Worker) -> None:
+        if not deadline:
+            deadline.append(time.monotonic() + stop_s)
+        w.handle.join(max(0.0, deadline[0] - time.monotonic()))
+
+    def terminate(w: Worker) -> None:
         if w.handle.is_alive():
             w.handle.terminate()
             w.handle.join(stop_s)
+
+    def kill(w: Worker) -> None:
         if w.handle.is_alive():
             w.handle.kill()
             w.handle.join(stop_s)
-    for w in workers.values():
-        launcher.close_queue(w.jobs)
-    # exit messages that arrived late carry close errors; read them before the queue is closed
-    while True:
-        try:
-            message = results.get_nowait()
-        except (queue.Empty, OSError, ValueError):
-            break
-        if message[0] == "exit" and message[2]:
-            report.worker_close_errors.append(f"worker {message[1]}: {message[2]}")
-    launcher.close_queue(results)
+
+    def drain() -> None:
+        # exit messages that arrived late carry close errors; read them before the queue is closed
+        while True:
+            try:
+                message = results.get_nowait()
+            except (queue.Empty, OSError, ValueError):
+                break
+            if message[0] == "exit" and message[2]:
+                report.worker_close_errors.append(f"worker {message[1]}: {message[2]}")
+
+    def check() -> None:
+        for wid, w in workers.items():
+            if not w.handle.is_alive():
+                report.workers_alive.pop(wid, None)
+
+    def each(name: str, action: Callable[[Worker], None]) -> list[tuple[str, Callable[[], None]]]:
+        return [(f"{name} worker {wid}", partial(action, w)) for wid, w in workers.items()]
+
+    seq = Teardown()
+    seq.run(
+        [
+            *each("ask", ask),
+            *each("wait for", wait),
+            *each("terminate", terminate),
+            *each("kill", kill),
+            *each("close the queue of", lambda w: launcher.close_queue(w.jobs)),
+            ("read late messages", drain),
+            ("close the result queue", lambda: launcher.close_queue(results)),
+            ("check the workers", check),
+        ]
+    )
+    failure = seq.resolve()
+    if failure is not None:
+        raise failure

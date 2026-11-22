@@ -134,6 +134,8 @@ class Storage:
         self.project_root = fspath.resolve(Path(project_root))
         self.record_error: str | None = None  # set when the run record could not be stored at open
         self.process_id = ""  # random per Storage object; names this process's probe prefix and record
+        # the run that opened the layer (T-030): stamped into evidence-only timing meta files, never into a hash
+        self.run_id: str | None = None
         self.read_pool = BoundedPool(settings.read.parallel_reads, "storage-read")
         self.write_pool = BoundedPool(settings.write.parallel_writes, "storage-write")
 
@@ -204,6 +206,7 @@ class Storage:
         layer = cls(settings, backend, scratch, counters, record, project_root)
         layer.record_error = record_error
         layer.process_id = process_id
+        layer.run_id = run_id
         return layer
 
     def close(self, run_id: str | None = None) -> None:

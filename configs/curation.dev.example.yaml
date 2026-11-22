@@ -56,6 +56,7 @@ model_store:
 
 gpu_pass:
   prepared_buffer_mb: 4096               # per-worker MiB for multi-group prepared inputs, refused before load if insufficient
+  profiling: {sample_s: 0.5}             # T-030: nvidia-smi utilization sampling for the B0 benchmark (example value, evidence only)
   shard_timeout_s: 900                 # smoke-run resource bound
   worker_stop_s: 30                      # smoke-run resource bound
   heads:

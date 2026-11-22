@@ -4,6 +4,9 @@ functions are the labelled doubles of `cli_doubles.py`; the storage is the real 
 
 from __future__ import annotations
 
+import signal
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +18,7 @@ from hypothesis import strategies as st
 import curation.cli.compose as compose
 from cli_doubles import Calls, make_runners
 from cli_helpers import write_child
+from curation import cancel
 from curation.cli import main
 from curation.cli import outcome as oc
 from curation.cli import rows as rows_mod
@@ -167,45 +171,26 @@ def test_ctrl_c_in_a_parallel_wave_ends_the_run_and_reports_every_step(
     assert "exit 3" in out
 
 
-class _Future:
-    """TEST DOUBLE of a future whose first `result()` is interrupted by Ctrl-C in the main thread, as a real wait is."""
-
-    interrupted_once = False  # one Ctrl-C per test, in the first wait
-
-    def __init__(self, value: Any) -> None:
-        self.value, self.first = value, not _Future.interrupted_once
-        _Future.interrupted_once = True
-
-    def result(self) -> Any:
-        if self.first:
-            self.first = False
-            raise KeyboardInterrupt
-        return self.value
-
-
-class _Pool:
-    """TEST DOUBLE of `ThreadPoolExecutor`: runs the stage inline; its futures are `_Future`."""
-
-    def __init__(self, *a: Any, **k: Any) -> None:
-        pass
-
-    def submit(self, fn: Any, *args: Any) -> _Future:
-        return _Future(fn(*args))
-
-    def shutdown(self, **k: Any) -> None:
-        pass
-
-
 def test_the_first_ctrl_c_in_a_parallel_wave_waits_for_the_stages_then_stops_with_a_failed_outcome(
-    root: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    root: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setattr(compose, "ThreadPoolExecutor", _Pool)
-    monkeypatch.setattr(_Future, "interrupted_once", False)
     profile = write_child(root, {"runtime.parallel_stages": True})
     calls = Calls()
-    assert main(argv(root, profile), runners=make_runners(calls)) == 3
+    plain = make_runners(calls)
+
+    def concepts(*a: Any, **k: Any) -> Any:
+        # a real, handled SIGINT while the S3/S4 wave runs (T-030 extra round 2: the handler only records it); this
+        # double has no safe point, so the stage runs to its end and the stop is read between the waves
+        signal.raise_signal(signal.SIGINT)
+        deadline = time.monotonic() + 30
+        # acknowledged: the supervisor saw the press
+        while cancel.acted() < 1 and time.monotonic() < deadline:
+            threading.Event().wait(0.01)
+        return plain.concepts(*a, **k)
+
+    assert main(argv(root, profile), runners=make_runners(calls, concepts=concepts)) == 3
     captured = capsys.readouterr()
-    assert "waiting for the running stages" in captured.err
+    assert "interrupt received; the running stages stop at their next safe point" in captured.err
     # the stages of the wave finished (their real outcome stays), the next wave did not start, the exit is non-zero
     assert "S3 concepts: done" in captured.out, captured.out
     assert "S4 center: done" in captured.out, captured.out

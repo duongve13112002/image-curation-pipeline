@@ -23,6 +23,8 @@ import pyarrow as pa
 
 from curation.dedup.stagehash import canonical, library_versions
 from curation.storage import ShardState, Storage, shard_id_for
+from curation.teardown import safe_point
+from curation.timing import Meter, record_pass, timing_doc
 
 from .errors import FlagsInputError, FlagsStale
 from .filters import FilterOutcome, FlagsResult, compute_flags
@@ -44,6 +46,7 @@ from .tables import (
 # v3: per-mark metadata flags change the S5 output; v4 (T-ROOTFREE, decision 307): a root file of a folder-mode source
 # ranks as free-style in `folder_mode_first`, which can change the elected representative
 CODE_VERSION = "flags.v4"
+SAFE_POINT = "S5 flags"  # protocol-bound: the stage named by a cooperative stop
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,6 +136,17 @@ def _json(obj: Any) -> bytes:
     return json.dumps(obj, sort_keys=True, indent=1).encode("ascii")
 
 
+def _record(
+    store: Storage, stage: str, state: ShardState, meter: Meter, started: float, items: int
+) -> tuple[str, ...]:
+    """T-030: write the timing of the phase's one committed shard (evidence only), at the end of the phase as every
+    pass does (`timing.record_pass`); () or the one-line reason it was not."""
+    phases = {p: meter.get(p) for p in ("read_s", "compute_s", "write_s")}
+    doc = timing_doc(meter.now() - started, items, phases)
+    _, note = record_pass(store, stage, [(state.shard, state.attempt_id, doc)])
+    return (note,) if note else ()
+
+
 def run_flags(
     store: Storage, settings: FlagsSettings, *, provider: InputProvider | None = None
 ) -> PhaseResult:
@@ -145,13 +159,20 @@ def run_flags(
     if verdict.done and verdict.state is not None:
         report = json.loads(store.read_listed(verdict.state, _key(verdict.state, FLAGS_REPORT_FILE)))
         return PhaseResult("flags", "resumed", lines=_lines(report, resumed=True), counts=report["counts"])
-    x = src.load()
-    result = compute_flags(settings, x)
-    report = _flags_report(result, len(x.content_ids), x.content_ids)
-    with store.shard_writer(FLAGS_STAGE, shard, stage_hash, digest) as w:
-        w.write_parquet(FLAGS_FILE, _flags_table(result, x.content_ids))
+    meter = Meter()  # T-030: evidence only, a timing file after the commit, read by no stage
+    started = meter.now()
+    with meter.span("read_s"):
+        x = src.load()
+    with meter.span("compute_s"):
+        result = compute_flags(settings, x)
+        report = _flags_report(result, len(x.content_ids), x.content_ids)
+        table = _flags_table(result, x.content_ids)
+    safe_point(SAFE_POINT)  # immediately before the writer opens; never inside the compute or the writer (J5)
+    with meter.span("write_s"), store.shard_writer(FLAGS_STAGE, shard, stage_hash, digest) as w:
+        w.write_parquet(FLAGS_FILE, table)
         w.write_bytes(FLAGS_REPORT_FILE, _json(report))
-    return PhaseResult("flags", "done", lines=_lines(report), counts=report["counts"])
+    note = _record(store, FLAGS_STAGE, w.result, meter, started, len(x.content_ids))
+    return PhaseResult("flags", "done", lines=(*_lines(report), *note), counts=report["counts"])
 
 
 def _flags_table(result: FlagsResult, content_ids: list[str]) -> pa.Table:
@@ -228,8 +249,12 @@ def run_dedup_rep(
     if verdict.done and verdict.state is not None:
         report = json.loads(store.read_listed(verdict.state, _key(verdict.state, REP_REPORT_FILE)))
         return PhaseResult("dedup_rep", "resumed", counts=report["counts"])
-    x = src.load()
-    flags = store.read_table(flags_state, _key(flags_state, FLAGS_FILE))
+    meter = Meter()  # T-030: evidence only, a timing file after the commit, read by no stage
+    started = meter.now()
+    with meter.span("read_s"):
+        x = src.load()
+        flags = store.read_table(flags_state, _key(flags_state, FLAGS_FILE))
+    compute_started = meter.now()
     node_of = {cid: i for i, cid in enumerate(x.content_ids)}
     rejected = np.zeros(len(x.content_ids), dtype=bool)
     for cid, action in zip(
@@ -246,13 +271,19 @@ def run_dedup_rep(
         "rejected_representatives": result.rejected_representatives,
     }
     report = {"counts": counts, "representative_order": list(settings.representative_order)}
-    with store.shard_writer(REP_STAGE, shard, stage_hash, digest) as w:
+    meter.add("compute_s", meter.now() - compute_started)
+    safe_point(SAFE_POINT)  # immediately before the writer opens (J5)
+    with meter.span("write_s"), store.shard_writer(REP_STAGE, shard, stage_hash, digest) as w:
         w.write_parquet(REP_FILE, result.table)
         w.write_bytes(REP_REPORT_FILE, _json(report))
-    return PhaseResult("dedup_rep", "done", counts=counts)
+    note = _record(store, REP_STAGE, w.result, meter, started, result.occurrences)
+    return PhaseResult("dedup_rep", "done", lines=note, counts=counts)
 
 
 def run_s5(store: Storage, settings: FlagsSettings, *, provider: InputProvider | None = None) -> S5Summary:
     """S5 `flags`, then the representative stage on its result."""
     src = provider or StorageFlagInputs(store, settings)
-    return S5Summary([run_flags(store, settings, provider=src), run_dedup_rep(store, settings, provider=src)])
+    safe_point(SAFE_POINT)  # before the first phase
+    flags = run_flags(store, settings, provider=src)
+    safe_point(SAFE_POINT)  # between the phases: `flags` is committed, a rerun resumes it
+    return S5Summary([flags, run_dedup_rep(store, settings, provider=src)])

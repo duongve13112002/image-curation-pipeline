@@ -42,14 +42,23 @@ from curation.gpu_pass import devices
 from curation.gpu_pass.adapters import AdapterFactory
 from curation.gpu_pass.devices import VramReading
 from curation.gpu_pass.environment import check_cache_dir
-from curation.gpu_pass.errors import GpuPassError
 from curation.gpu_pass.launch import ProcessLauncher, WorkerLauncher
 from curation.gpu_pass.modelstore import ensure_models
-from curation.gpu_pass.run import QUEUE_POLL_S, PassReport, Worker, teardown
+from curation.gpu_pass.run import (
+    QUEUE_POLL_S,
+    PassReport,
+    Worker,
+    check_vram_returned,
+    teardown,
+    workers_alive_text,
+    write_pass_timing,
+)
 from curation.storage import Storage
+from curation.teardown import Teardown, attach, safe_point, wait_ended
 
 from .errors import ConceptsError
 from .settings import ConceptsSettings
+from .tables import STAGE_SCORES
 from .worker import ConceptsWorkerArgs, Task, process_entry
 
 Order = tuple[int, int]  # (source index, phase index): the canonical order, a topological order of the graph
@@ -98,6 +107,29 @@ class Execution:
 
 
 _WAITING, _PARENT, _TASKS, _DONE, _FAILED = range(5)
+SAFE_POINT = "S3 concepts"  # protocol-bound: the stage named by a cooperative stop
+
+
+@dataclass(eq=False)
+class ParentStep:
+    """The completion record of one parent step, created and listed before the step is submitted (T-030 extra
+    round 2, J4). Under the scheduler's lock exactly one of two things happens to it: the pool thread claims it (the
+    step runs to its end and sets `ended` in its own `finally`, with `tasks` or `error` stored first), or it is
+    withdrawn (a failed submit, or teardown: the step can never run, and the record is ended at once). So a record is
+    never stranded, whether a failed submit left it unclaimed or a pool thread had already picked it up."""
+
+    order: Order
+    kind: str
+    ended: threading.Event = field(default_factory=threading.Event)
+    claimed: bool = False
+    withdrawn: bool = False
+    handled: bool = False  # the scheduler applied the outcome to the graph
+    tasks: list[Task] | None = None
+    error: BaseException | None = None
+
+    @property
+    def settled(self) -> bool:
+        return self.ended.is_set()
 
 
 @dataclass
@@ -125,9 +157,8 @@ class _Scheduler:
         self.seq = itertools.count()
         self.attempts: Counter[tuple[Order, str]] = Counter()
         self.parent_errors: list[BaseException] = []
-        self.outcomes: dict[int, tuple[Order, str, list[Task] | None, BaseException | None]] = {}
-        self.lock = threading.Lock()  # the parent threads' outcome table (memory only, never storage)
-        self.event_ids = itertools.count()
+        self.steps: list[ParentStep] = []  # every parent step's record not yet applied to the graph
+        self.lock = threading.Lock()  # the parent steps' records and `closed` (memory only, never storage)
         self.closed = False  # set under `lock` before teardown closes `results` (no late parent post)
         self.stop = False
         self.report = PassReport("concepts")
@@ -147,27 +178,74 @@ class _Scheduler:
         self.the_probe = ex.probe
 
     # ---- the parent pool ----------------------------------------------------------------------------------------
-    def _call(self, order: Order, kind: str) -> None:
-        node = self.nodes[order]
-        tasks: list[Task] | None = None
-        error: BaseException | None = None
+    def _call(self, step: ParentStep) -> None:
+        with self.lock:
+            if step.withdrawn:
+                return  # a failed submit or teardown withdrew it: the step never runs (its record is ended)
+            step.claimed = True
         try:
-            if kind == "start":
-                tasks = list(node.start())
-            elif node.finish is not None:
-                node.finish()
-        except BaseException as exc:  # noqa: BLE001 - handed to the scheduler, which stops and re-raises it
-            error = exc
-        event = next(self.event_ids)
+            node = self.nodes[step.order]
+            try:
+                if step.kind == "start":
+                    step.tasks = list(node.start())
+                elif node.finish is not None:
+                    node.finish()
+            except BaseException as exc:  # noqa: BLE001 - kept on the record; the scheduler stops and re-raises it
+                step.error = exc
+        finally:
+            step.ended.set()
+            self._wake()
+
+    def _wake(self) -> None:
+        """Tell the scheduler a record ended. Only a wake-up: the outcome is on the record, and the loop reads the
+        records on every round, so a post that fails loses nothing."""
         with self.lock:
             if self.closed:
-                return  # an exceptional exit closed the results queue: nobody reads this outcome
-            self.outcomes[event] = (order, kind, tasks, error)
-            self.results.put(("parent", event))
+                return  # teardown closed (or is closing) the results queue
+            try:
+                self.results.put(("parent", None))
+            except (OSError, ValueError):
+                pass
 
     def _submit(self, pool: ThreadPoolExecutor, order: Order, kind: str) -> None:
         self.state[order] = _PARENT
-        pool.submit(self._call, order, kind)
+        step = ParentStep(order, kind)
+        with self.lock:
+            # recorded before the submit: teardown waits for it whatever the submit does
+            self.steps.append(step)
+        try:
+            pool.submit(self._call, step)
+        except BaseException:
+            # The submit failed, possibly after the pool queued the work (a pool thread that could not be started).
+            # Unclaimed: withdrawn here, so the step can never run and its record ends now. Already claimed by a
+            # pool thread: it runs to its own end, teardown waits for it and its error keeps its place.
+            with self.lock:
+                if not step.claimed:
+                    step.withdrawn = step.handled = True
+                    step.ended.set()
+            raise
+
+    def _collect(self, pool: ThreadPoolExecutor) -> None:
+        """Apply every ended parent step to the graph, in submission order."""
+        with self.lock:
+            ready = [s for s in self.steps if s.ended.is_set() and not s.handled]
+            for step in ready:
+                step.handled = True
+            self.steps = [s for s in self.steps if not s.handled]
+        for step in ready:
+            if step.error is not None:
+                self.parent_errors.append(step.error)
+                self.state[step.order] = _FAILED
+                self.stop = True
+            elif step.kind == "start" and step.tasks:
+                self.state[step.order] = _TASKS
+                self.outstanding[step.order] = len(step.tasks)
+                for task in step.tasks:
+                    heapq.heappush(self.heap, _Queued(step.order, next(self.seq), task))
+            elif step.kind == "start":
+                self._finish_phase(pool, step.order)
+            else:
+                self.state[step.order] = _DONE
 
     def _finish_phase(self, pool: ThreadPoolExecutor, order: Order) -> None:
         if self.nodes[order].finish is None:
@@ -291,28 +369,14 @@ class _Scheduler:
     def _handle(self, pool: ThreadPoolExecutor, message: tuple[Any, ...]) -> None:
         kind = message[0]
         if kind == "parent":
-            with self.lock:
-                order, step, tasks, error = self.outcomes.pop(message[1])
-            if error is not None:
-                self.parent_errors.append(error)
-                self.state[order] = _FAILED
-                self.stop = True
-            elif step == "start" and tasks:
-                self.state[order] = _TASKS
-                self.outstanding[order] = len(tasks)
-                for task in tasks:
-                    heapq.heappush(self.heap, _Queued(order, next(self.seq), task))
-            elif step == "start":
-                self._finish_phase(pool, order)
-            else:
-                self.state[order] = _DONE
-            return
+            return  # a wake-up only: the loop applies the ended records at the top of its next round
         wid = message[1]
         if kind == "ready":
             if wid in self.alive:
                 self.idle.add(wid)
         elif kind == "done":
-            item = self.in_flight.pop(wid, None)
+            item = self.in_flight.pop(wid, None)  # committed: the shard clock stops here (T-030)
+            # T-030: a scoring shard's timing stays in memory in its result; `run` writes it once, at the pass's end
             self.report.shards.append(message[2])
             if item is not None:
                 self._task_ended(pool, item)
@@ -403,6 +467,8 @@ class _Scheduler:
         pool = ThreadPoolExecutor(max_workers=run.parent_threads, thread_name_prefix="concepts-parent")
         try:
             while True:
+                safe_point(SAFE_POINT)  # between scheduler rounds: no shard of this thread is half written
+                self._collect(pool)
                 self._start_ready(pool)
                 self._grow()
                 self._hand_out()
@@ -425,48 +491,95 @@ class _Scheduler:
             raise
         finally:
             self.stop = True
-            if primary is None:
-                # the loop ended on an idle graph: no parent step runs, so this returns at once
-                pool.shutdown(wait=True)
-            else:
-                # Fix round 1 (RC1): a parent step can block (storage I/O), so on an exception, KeyboardInterrupt or
-                # cancellation the workers stop first, within `worker_stop_s`, never behind that wait. Parent steps
-                # not started are cancelled; a running one cannot be killed and is waited for last (below).
+            with self.lock:  # the loop has left: no further submit
+                pending = list(self.steps)  # the records it has not applied: submitted, running or ended late
+            check = gpu.vram_check
+            vram = (
+                run.compute == "gpu"
+                and check.after_must_match_baseline
+                and bool(self.baseline)
+                and self.the_probe is not None
+            )
+
+            def stop_parents() -> None:
+                # Fix round 1 (RC1): a parent step can block (storage I/O), so the workers stop first, within
+                # `worker_stop_s`, never behind that wait. Steps no pool thread claimed are withdrawn (they never run:
+                # their records end here); a running one cannot be killed and is waited for below. On an idle graph
+                # (the normal end) there is nothing to withdraw.
                 pool.shutdown(wait=False, cancel_futures=True)
-            with self.lock:
-                self.closed = True
-            try:
-                teardown(self.workers, self.results, self.launcher, run.worker_stop_s, self.report)
-                self.report.idle_devices = [d for d in self.configured if d not in self.report.devices]
-                check = gpu.vram_check
-                if (
-                    run.compute == "gpu"
-                    and check.after_must_match_baseline
-                    and self.baseline
-                    and self.the_probe is not None
-                ):
-                    try:
-                        self.report.after = devices.check_returned(
-                            self.the_probe, self.baseline, check.tolerance_mb
-                        )
-                    except GpuPassError as problem:
-                        self.report.vram_error = str(problem)
-                        if primary is None and not self.parent_errors:
-                            raise
-            finally:
+                with self.lock:
+                    self.closed = True
+                    for step in self.steps:
+                        if not step.claimed:
+                            step.withdrawn = True
+                            step.ended.set()
+
+            def stop_workers() -> None:
+                try:
+                    teardown(self.workers, self.results, self.launcher, run.worker_stop_s, self.report)
+                finally:
+                    self.report.idle_devices = [d for d in self.configured if d not in self.report.devices]
+
+            def wait_parents() -> None:
                 # A running parent step's shard commit lands or never does (one writer per shard, decision 92); the
-                # caller closes the store only after this returns. Unbounded by design: per request only by
+                # caller closes the store only after this returns. The wait reads the completion records (a thread
+                # cannot be killed, and nothing is decided from a join). Unbounded by design: per request only by
                 # `storage.object.timeouts` and `request_retries` on an object store; by nothing on a local filesystem.
-                pool.shutdown(wait=True)
-        if self.parent_errors:
-            raise self.parent_errors[0]
+                wait_ended(pending, poll_s=QUEUE_POLL_S)
+                pool.shutdown(wait=True)  # every step ended or never runs: the pool threads are leaving
+
+            def write_timing() -> None:
+                # T-030: the pass's only timing write, optional and last, only once every publisher has ended: the
+                # workers (`write_pass_timing`) and the parent steps
+                if not all(step.settled for step in pending):
+                    self.report.timing_note = "timing not recorded: a parent step was not seen to end"
+                    return
+                write_pass_timing(self.ex.store, STAGE_SCORES, self.ex.run_id, self.report)
+
+            # One teardown sequence (`curation.teardown`), as in S2: required steps in order, the optional write last
+            seq = Teardown(primary, self.report.secondary)
+            try:
+                seq.run(
+                    [
+                        ("stop parent steps", stop_parents),
+                        ("stop workers", stop_workers),
+                        (
+                            "VRAM check",
+                            lambda: (
+                                check_vram_returned(
+                                    self.report, self.the_probe, self.baseline, check.tolerance_mb
+                                )
+                                if vram
+                                else None
+                            ),
+                        ),
+                        ("wait for parent steps", wait_parents),
+                        ("pass timing", write_timing),
+                    ]
+                )
+                # a parent step's error keeps its place ahead of a teardown failure (D3)
+                late = [step.error for step in pending if step.error is not None]  # ended after the loop left
+                failure = seq.resolve([*self.parent_errors, *late]) or self._pass_failure()
+            except BaseException as raw:
+                attach(raw, self.report)  # an interrupt between two steps: the later steps still ran
+                raise
+            if failure is not None:
+                # `score` shows the VRAM and teardown diagnostics of a failed S3 too
+                attach(failure, self.report)
+                if failure is not primary:
+                    raise failure
+
+    def _pass_failure(self) -> ConceptsError | None:
+        """What fails a pass whose body, parent steps and teardown raised nothing: unfinished tasks, then a worker
+        still running (a lifecycle defect)."""
         if self.report.failed or self.report.unfinished:
-            err = ConceptsError(
+            return ConceptsError(
                 f"{len(self.report.failed)} task(s) failed and {len(self.report.unfinished)} were not taken; "
                 f"committed shards stay and a rerun resumes: {next(iter(self.report.failed.items()), ('', ''))}"
             )
-            err.report = self.report  # type: ignore[attr-defined]
-            raise err
+        if self.report.workers_alive:
+            return ConceptsError(workers_alive_text(self.report.workers_alive))
+        return None
 
 
 def run_nodes(ex: Execution, nodes: list[Node], *, needs_models: bool) -> None:

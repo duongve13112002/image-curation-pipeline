@@ -46,7 +46,35 @@ def _first_line(exc: BaseException) -> str:
 
 
 def failed(stage: str, exc: BaseException) -> Outcome:
-    return Outcome(stage, FAILED, _first_line(exc))
+    """A stage's failure. When the exception carries its pass report (`.report`, attached by the pass's teardown),
+    the report's evidence lines go with it: the secondary errors (a failed VRAM check, a teardown step) are shown
+    even when another error is the headline."""
+    headline = _first_line(exc)
+    return Outcome(stage, FAILED, headline, _report_lines(exc, headline))
+
+
+def interrupted(stage: str, exc: BaseException | None, prefix: str) -> Outcome:
+    """A step stopped by Ctrl-C; `exc` is the interrupt when it is known to have stopped this step. The pass report
+    it carries gives the evidence lines: a sampler or worker still running, an unverified VRAM return, the error the
+    interrupt outranked."""
+    headline = f"{prefix}: KeyboardInterrupt"
+    lines = _report_lines(exc, headline) if exc is not None else ()
+    return Outcome(stage, FAILED, headline, lines)
+
+
+def _report_lines(exc: BaseException, headline: str) -> tuple[str, ...]:
+    """The evidence lines of the pass report an exception carries. A recorded VRAM check failure that neither the
+    visible headline nor an evidence line shows gets one line here (G5): an unverified VRAM return is never silent,
+    whichever exception became the step's outcome. The comparison is with what is printed (`headline`), never with
+    the exception's own text, which an interrupt's fixed headline does not show (R6-8)."""
+    report = getattr(exc, "report", None)
+    if report is None:
+        return ()
+    lines = _evidence_lines(report)
+    vram = " ".join(str(getattr(report, "vram_error", "") or "").split())
+    if vram and vram not in " ".join(" ".join([headline, *lines]).split()):
+        lines = (*lines, f"error: VRAM check: {vram}")
+    return lines
 
 
 def _done_or_resumed(total: int, skipped: int) -> str:
@@ -79,6 +107,7 @@ def from_decode(report: Any) -> Outcome:
         )
     for where, note in sorted(getattr(report, "index_problems", {}).items()):
         lines.append(f"{where}: warning: pass index housekeeping failed ({note}); the pass itself finished")
+    lines.extend(_timing_lines(report))
     return Outcome(
         "S0/S1 decode",
         _done_or_resumed(total, report.skipped),
@@ -96,11 +125,64 @@ def from_gpu_pass(report: Any) -> Outcome:
             "S2 gpu_pass",
             FAILED,
             f"{len(report.failed)} shard(s) failed, {len(report.unfinished)} not taken ({', '.join(shards)}); {reasons}",
+            _evidence_lines(report),
         )
     if report.vram_error:
-        return Outcome("S2 gpu_pass", FAILED, f"VRAM check: {report.vram_error}")
+        return Outcome("S2 gpu_pass", FAILED, f"VRAM check: {report.vram_error}", _evidence_lines(report))
+    alive = getattr(report, "sampler_alive_pid", None)  # `run_gpu_pass` raises on it; a report can carry it
+    if alive is not None:
+        detail = f"lifecycle defect: the GPU utilization sampler (pid {alive}) is still running"
+        return Outcome("S2 gpu_pass", FAILED, detail, _evidence_lines(report))
     status = RESUMED if n_done == 0 and n_before > 0 else DONE
-    return Outcome("S2 gpu_pass", status, f"{n_done} shard(s) written, {n_before} already committed")
+    return Outcome(
+        "S2 gpu_pass",
+        status,
+        f"{n_done} shard(s) written, {n_before} already committed",
+        _evidence_lines(report),
+    )
+
+
+def from_gpu_pass_error(exc: Exception) -> Outcome:
+    """A raised S2 failure: its message, plus the evidence lines of the pass report it carries (`GpuPassError.report`:
+    a failed shard, a VRAM check, an error after the sampler started), so a failed `score` keeps them too."""
+    report = getattr(exc, "report", None)
+    lines = _evidence_lines(report) if report is not None else ()
+    return Outcome("S2 gpu_pass", FAILED, _first_line(exc), lines)
+
+
+def _evidence_lines(report: Any) -> tuple[str, ...]:
+    """T-030 evidence of a pass (S2; the shared fields of S3 and S0/S1): the sampler's PID, its Parquet key and note,
+    what was left running (sampler, its reader, a worker: lifecycle defects, which fail the pass), the secondary
+    errors, and the pass's timing note. Duck-typed: a report without a field shows no line for it."""
+    lines: list[str] = []
+    pid, key, note = (getattr(report, k, None) for k in ("sampler_pid", "sampler_key", "sampler_note"))
+    if pid is not None:
+        lines.append(f"GPU utilization sampler pid {pid}: samples in {key or '(not kept)'}")
+    if note:
+        lines.append(f"warning: GPU utilization sampler: {note}")
+    alive = getattr(report, "sampler_alive_pid", None)
+    if alive is not None:
+        lines.append(f"error: GPU utilization sampler pid {alive} is still running: stop it by that PID")
+    if getattr(report, "sampler_reader_alive", False):
+        lines.append(
+            "error: the reader thread of the GPU utilization sampler is still running (its child exited)"
+        )
+    if getattr(report, "sampler_pipe_open", False):
+        lines.append("error: the pipe of the GPU utilization sampler was not closed (its child exited)")
+    for wid, worker_pid in sorted(getattr(report, "workers_alive", {}).items()):
+        lines.append(f"error: worker {wid} (pid {worker_pid}) is still running: stop it by that PID")
+    # what did not become the headline: a VRAM check or teardown step that failed under another error, the pass's
+    # own error when an interrupt outranked it
+    lines.extend(f"error: {text}" for text in getattr(report, "secondary", ()))
+    lines.extend(_timing_lines(report))
+    return tuple(lines)
+
+
+def _timing_lines(report: Any) -> list[str]:
+    """T-030: why a pass's end-of-pass timing file was not written (its shards stay committed; `timings` lists them
+    as missing). Evidence only."""
+    note = getattr(report, "timing_note", "")
+    return [f"warning: {note}; the shards are committed"] if note else []
 
 
 def _reference_lines(sid: str, section: dict[str, Any]) -> list[str]:
@@ -143,6 +225,8 @@ def from_concepts(report: Any) -> Outcome:
             lines.append(f"{sid}: keywords from " + ", ".join(f"{k} {v}" for k, v in sorted(sources.items())))
         lines.extend(f"{sid}: {n}" for n in getattr(r, "notes", ()))
         lines.extend(_reference_lines(sid, getattr(r, "references", None) or {}))
+    for execution in getattr(report, "executions", ()):
+        lines.extend(_timing_lines(execution))
     return Outcome("S3 concepts", status, detail, tuple(lines))
 
 

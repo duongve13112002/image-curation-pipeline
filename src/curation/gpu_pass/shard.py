@@ -8,10 +8,10 @@ shard, admitted before loading models. Scores only (R-002): no decision is taken
 from __future__ import annotations
 
 import io
-import json
 import queue
 import tarfile
 import threading
+import time
 from collections import Counter
 from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -26,6 +26,7 @@ from curation.decode import STAGE as DECODE_STAGE
 from curation.decode import IndexStale
 from curation.decode.thumbs import read_member
 from curation.storage import ShardState, Storage, StorageError
+from curation.timing import Meter, meta_bytes, timing_doc
 
 from . import tables
 from .adapters import ModelAdapter
@@ -54,6 +55,8 @@ class ShardResult:
     statuses: Counter[str] = field(default_factory=Counter)
     peak_vram_mb: float | None = None
     sweep_note: str = ""
+    # T-030: the shard's timing, kept in memory; the pass parent writes it at the end of the pass (None: skipped)
+    timing: dict[str, Any] | None = None
     worker_id: int = -1
     process_loads: int = 0  # adapters the worker process had loaded when the shard finished
     adopted: bool = False  # skipped because a config-only stale shard was kept (T-ADOPTSTALE)
@@ -192,7 +195,11 @@ class Prefetcher:
         chunk: int,
         threads: int,
         depth: int,
+        meter: Meter | None = None,
     ) -> None:
+        self._meter = (
+            meter  # T-030: decode_s (thread-summed) and decode_wait_s (consumer blocked); evidence only
+        )
         self._items = items
         self._models = models
         self._chunk = chunk
@@ -202,6 +209,12 @@ class Prefetcher:
         self._thread = threading.Thread(target=self._produce, name="gpu-pass-prefetch", daemon=True)
 
     def _prep(self, item: tuple[str, bytes]) -> dict[str, np.ndarray] | None:
+        if self._meter is None:
+            return self._prep_one(item)
+        with self._meter.span("decode_s"):
+            return self._prep_one(item)
+
+    def _prep_one(self, item: tuple[str, bytes]) -> dict[str, np.ndarray] | None:
         try:
             img = decode_thumbnail(item[1])
         except (OSError, ValueError):
@@ -246,12 +259,17 @@ class Prefetcher:
 
     def __iter__(self) -> Iterator[Chunk]:
         while True:
+            waited = self._meter.now() if self._meter is not None else 0.0
             try:
                 kind, payload = self._out.get(timeout=QUEUE_POLL_S)
             except queue.Empty:
+                if self._meter is not None:
+                    self._meter.add("decode_wait_s", self._meter.now() - waited)
                 if not self._thread.is_alive() and self._out.empty():
                     raise RuntimeError("the prefetch thread ended without a result") from None
                 continue
+            if self._meter is not None:
+                self._meter.add("decode_wait_s", self._meter.now() - waited)
             if kind == "end":
                 return
             if kind == "error":
@@ -287,7 +305,11 @@ class ShardProcessor:
             result.adopted = verdict.adopted
             result.attempt_id = verdict.state.attempt_id
             return result
-        refs = read_thumbnails(self._store, job)
+        meter = Meter()
+        started = meter.now()
+        models: dict[str, dict[str, Any]] = {}
+        with meter.span("read_s"):
+            refs = read_thumbnails(self._store, job)
         status: dict[str, tuple[str, str | None]] = {}
         order: list[str] = []
         readable: list[tuple[str, bytes]] = []
@@ -300,10 +322,18 @@ class ShardProcessor:
                 readable.append((ref.content_id, ref.data))
         outputs: dict[str, dict[str, np.ndarray]] = {s.slot: {} for s in self._settings.slots}
         labels: dict[str, tuple[str, ...]] = {}
-        prepared = self._shared_inputs(job, readable) if len(self._groups) > 1 else None
+        prepared = self._shared_inputs(job, readable, meter) if len(self._groups) > 1 else None
         for group in self._groups:
             adapters = self._host.use(group)
-            self._run_group(group, adapters, readable, status, outputs, labels, prepared)
+            for spec in group:
+                models[spec.model_id] = self._model_entry(
+                    spec, self._host.last_load_s.get(spec.model_id, 0.0)
+                )
+            self._run_group(group, adapters, readable, status, outputs, labels, prepared, meter, models)
+            for (
+                spec
+            ) in group:  # the process peak when this model's group ended (max_memory_reserved is per device)
+                models[spec.model_id]["peak_vram_mb"] = adapters[spec.model_id].peak_vram_mb()
         del prepared
         peak = self._host.peak_vram_mb()
         if self._settings.compute == "gpu" and peak is not None:
@@ -314,16 +344,22 @@ class ShardProcessor:
                     f"({budget_mb:.0f} MiB); correct the models' vram_gb"
                 )
         result.peak_vram_mb = peak
-        files = self._build_tables(order, status, outputs, labels)
-        meta = self._meta(order, status, peak)
+        with meter.span("write_s"):
+            files = self._build_tables(order, status, outputs, labels)
         with self._store.shard_writer(
             STAGE, job.shard_id, self._hash, job.input_digest, self._parts
         ) as writer:
-            for name, table in files.items():
-                writer.write_parquet(name, table)
-            writer.write_bytes(tables.META_FILE, meta)
+            with meter.span("write_s"):
+                for name, table in files.items():
+                    writer.write_parquet(name, table)
+                writer.write_bytes(tables.META_FILE, self._meta(order, status, peak))
+            commit_started = meter.now()
+        meter.add("write_s", meter.now() - commit_started)  # the state commit (leaving the block)
         result.attempt_id = writer.result.attempt_id
         result.statuses.update(s for s, _ in status.values())
+        # T-030: evidence only, sent with the result; the parent writes every shard's timing once, at the pass's end
+        phases = {p: meter.get(p) for p in ("read_s", "decode_s", "decode_wait_s", "write_s")}
+        result.timing = timing_doc(meter.now() - started, len(order), phases, models)
         try:  # housekeeping after the commit: a failure here is reported, never allowed to fail a committed shard
             sweep = self._store.sweep_orphans(STAGE, job.shard_id)
             result.sweep_note = (
@@ -333,7 +369,9 @@ class ShardProcessor:
             result.sweep_note = f"sweep failed: {exc!r}"
         return result
 
-    def _shared_inputs(self, job: ShardJob, readable: list[tuple[str, bytes]]) -> Chunk:
+    def _shared_inputs(
+        self, job: ShardJob, readable: list[tuple[str, bytes]], meter: Meter | None = None
+    ) -> Chunk:
         models = self._settings.models()
         needed = prepared_buffer_bytes(readable, models, self._settings.decode_threads)
         budget = self._settings.prepared_buffer_mb * MIB
@@ -350,6 +388,7 @@ class ShardProcessor:
             max(m.batch_size for m in models),
             self._settings.decode_threads,
             self._settings.prefetch_batches,
+            meter,
         ) as chunks:
             for chunk in chunks:
                 prepared.ids.extend(chunk.ids)
@@ -367,6 +406,8 @@ class ShardProcessor:
         outputs: dict[str, dict[str, np.ndarray]],
         labels: dict[str, tuple[str, ...]],
         prepared: Chunk | None = None,
+        meter: Meter | None = None,
+        models: dict[str, dict[str, Any]] | None = None,
     ) -> None:
         if not readable:
             return
@@ -385,7 +426,12 @@ class ShardProcessor:
                         gates[spec.model_id] = slot.detector.min_nsfw_level
         with (
             Prefetcher(
-                readable, group, chunk_size, self._settings.decode_threads, self._settings.prefetch_batches
+                readable,
+                group,
+                chunk_size,
+                self._settings.decode_threads,
+                self._settings.prefetch_batches,
+                meter,
             )
             if prepared is None
             else nullcontext(cached_chunks(prepared, group, chunk_size))
@@ -407,7 +453,8 @@ class ShardProcessor:
                         if not ok:
                             continue
                     adapter = adapters[spec.model_id]
-                    rows = self._run_batches(spec, adapter, [arrays[i] for i in ok])  # type: ignore[misc]
+                    stats = None if models is None else models[spec.model_id]
+                    rows = self._run_batches(spec, adapter, [arrays[i] for i in ok], stats)  # type: ignore[misc]
                     for slot in slots_of.get(spec.model_id, ()):
                         _check_output(slot, spec, adapter, rows, len(ok))
                         if adapter.labels is not None:
@@ -416,12 +463,31 @@ class ShardProcessor:
                             outputs[slot.slot][chunk.ids[i]] = rows[k]
 
     @staticmethod
-    def _run_batches(spec: ModelSpec, adapter: ModelAdapter, arrays: list[np.ndarray]) -> np.ndarray:
-        parts = [
-            np.asarray(adapter.run(arrays[i : i + spec.batch_size]), dtype=np.float32)
-            for i in range(0, len(arrays), spec.batch_size)
-        ]
+    def _run_batches(
+        spec: ModelSpec, adapter: ModelAdapter, arrays: list[np.ndarray], stats: dict[str, Any] | None = None
+    ) -> np.ndarray:
+        """`stats` (T-030, evidence only) gets `forward_s`, `batches` and `items`. Every adapter returns host memory
+        (`.cpu().numpy()` or onnxruntime's numpy outputs), so the clock pair covers the device work without a sync."""
+        parts = []
+        for i in range(0, len(arrays), spec.batch_size):
+            batch = arrays[i : i + spec.batch_size]
+            start = time.perf_counter()
+            parts.append(np.asarray(adapter.run(batch), dtype=np.float32))
+            if stats is not None:
+                stats["forward_s"] += time.perf_counter() - start
+                stats["batches"] += 1
+                stats["items"] += len(batch)
         return np.concatenate(parts, axis=0)
+
+    def _model_entry(self, spec: ModelSpec, load_s: float) -> dict[str, Any]:
+        return {
+            "slots": [s.slot for s in self._settings.slots if s.model.model_id == spec.model_id],
+            "load_s": load_s,
+            "forward_s": 0.0,
+            "batches": 0,
+            "items": 0,
+            "peak_vram_mb": None,
+        }
 
     # ---- tables -----------------------------------------------------------------------------------------
     def _build_tables(
@@ -462,7 +528,12 @@ class ShardProcessor:
         files[tables.INDEX_FILE] = tables.index_table([(c, *status[c]) for c in order])
         return files
 
-    def _meta(self, order: list[str], status: dict[str, tuple[str, str | None]], peak: float | None) -> bytes:
+    def _meta(
+        self,
+        order: list[str],
+        status: dict[str, tuple[str, str | None]],
+        peak: float | None,
+    ) -> bytes:
         doc = {
             "code_version": CODE_VERSION,
             "device": self._device_label,
@@ -478,7 +549,7 @@ class ShardProcessor:
                 for s in self._settings.slots
             },
         }
-        return json.dumps(doc, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return meta_bytes(doc)
 
 
 def _check_output(slot: SlotSpec, spec: ModelSpec, adapter: ModelAdapter, rows: np.ndarray, n: int) -> None:

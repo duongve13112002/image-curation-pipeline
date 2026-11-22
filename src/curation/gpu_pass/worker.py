@@ -84,6 +84,7 @@ def worker_main(args: WorkerArgs, jobs: Any, results: Any) -> None:
                 result = processor.run(job)
                 result.worker_id = wid
                 result.process_loads = host.loads
+                # T-030: `result.timing` carries the shard's timing numbers; the parent writes the timing file
                 results.put(("done", wid, result))
             except FATAL_ERRORS as exc:
                 results.put(("error", wid, job.shard_id, _text(exc), True))

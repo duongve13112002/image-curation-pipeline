@@ -347,6 +347,11 @@ WAIT_KEYS: tuple[WaitKey, ...] = (
     ),
     WaitKey("gpu_pass.shard_timeout_s", "none", "compared with `clock() - since` (gpu_pass/run.py)"),
     WaitKey(
+        "gpu_pass.profiling.sample_s",
+        "none",
+        "the `-lms` milliseconds of the `nvidia-smi` sampler's own loop; this process only reads its output (timing.py)",
+    ),
+    WaitKey(
         "concepts.run.shard_timeout_s", "none", "compared with `clock() - since` (gpu_pass/run.py drive)"
     ),
     WaitKey("storage.write.orphan_min_age_s", "none", "compared with a file's age (storage/shards.py)"),

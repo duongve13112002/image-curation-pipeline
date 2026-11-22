@@ -7,6 +7,8 @@ import multiprocessing
 from collections.abc import Callable
 from typing import Any, Protocol
 
+from curation import cancel
+
 from .worker import process_entry
 
 
@@ -35,6 +37,15 @@ class WorkerLauncher(Protocol):
     def close_queue(self, queue: Any) -> None: ...
 
 
+def shielded_entry(entry: Callable[[Any, Any, Any], None], args: Any, jobs: Any, results: Any) -> None:
+    """The target of every spawned worker process (S2, S3): the shield first (`curation.cancel.shield`: SIGINT is
+    ignored, because a console Ctrl-C reaches every process and the parent decides when a worker stops; the worker
+    ends itself when its parent disappears, so a hard exit of the command leaves none behind), then the stage's
+    entry."""
+    cancel.shield()
+    entry(args, jobs, results)
+
+
 class ProcessLauncher:
     """One spawned `multiprocessing.Process` per worker. The recorded handle is the only way a process is stopped
     (by handle, never by name or command line)."""
@@ -49,13 +60,14 @@ class ProcessLauncher:
         return self._ctx.Queue()
 
     def start(self, args: Any, jobs: Any, results: Any) -> WorkerHandle:
-        proc = self._ctx.Process(
-            target=self._entry,
-            args=(args, jobs, results),
-            name=f"gpu-pass-worker-{getattr(args, 'worker_id', 0)}",
-            daemon=True,
-        )
-        proc.start()
+        name = f"gpu-pass-worker-{getattr(args, 'worker_id', 0)}"
+        target_args = (self._entry, args, jobs, results)
+        proc = self._ctx.Process(target=shielded_entry, args=target_args, name=name, daemon=True)
+        # Announced before the start and adopted the moment it returns (`curation.cancel`): the forced exit of a
+        # third Ctrl-C kills the worker by this handle even while the stage has not recorded it yet.
+        with cancel.children.starting("worker", name) as slot:
+            proc.start()
+            slot.adopt(proc)
         return proc
 
     def close_queue(self, queue: Any) -> None:
