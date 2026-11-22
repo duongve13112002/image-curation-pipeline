@@ -7,6 +7,7 @@ uses a GPU, spawn or a 3.12-only call."""
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -18,13 +19,24 @@ from curation.dedup.tables import CLUSTERS_FILE, CLUSTERS_SCHEMA, CLUSTERS_STAGE
 from curation.flags import FlagsInputError, StorageFlagInputs, run_s5
 from curation.flags.tables import FLAGS_FILE, FLAGS_STAGE, REP_FILE, REP_STAGE
 from curation.gpu_pass import GpuPassSettings
-from curation.storage import Storage, shard_id_for
+from curation.storage import ShardState, Storage, shard_id_for
 from gp_doubles import FaultPlan
 from gp_helpers import gp_values, run_pass
 from s5_helpers import s5_settings, s5_store
 from stage_helpers import jpeg, profile_values, run_inline, write_tree
 
 CLUSTER_SHARD = shard_id_for(CLUSTERS_STAGE, "all")
+
+
+def s4_double(store: Storage) -> Callable[[], ShardState]:
+    """Currency check double for the synthetic S4 commit written by this test."""
+
+    def checked() -> ShardState:
+        state = store.read_state(CLUSTERS_STAGE, CLUSTER_SHARD)
+        assert state is not None
+        return state
+
+    return checked
 
 
 def prepared(root: Path) -> tuple[Storage, GpuPassSettings]:
@@ -100,7 +112,7 @@ def test_s5_reads_the_decode_gpu_pass_and_s4_tables_and_writes_flags_and_the_rep
 ) -> None:
     store, _ = prepared(root)
     write_s4(store, content_ids(store))
-    summary = run_s5(store, settings_for(root))
+    summary = run_s5(store, settings_for(root), s4=s4_double(store))
     assert [(p.name, p.status) for p in summary.phases] == [("flags", "done"), ("dedup_rep", "done")]
     ran = {line.split()[0]: line.split()[1].rstrip(":") for line in summary.phases[0].lines}
     assert ran["min_side"] == "ran" and ran["blur"] == "ran" and ran["possible_dup"] == "ran"
@@ -121,7 +133,7 @@ def test_s5_reads_the_decode_gpu_pass_and_s4_tables_and_writes_flags_and_the_rep
         r for r in reps if r["content_id"] == ids[0] and r["occurrence_id"]["relative_path"] == "c1/img0.jpg"
     )
     assert first["cluster_id"] == ids[0] and first["rep_occurrence_id"]["source_id"] == "main"
-    again = run_s5(s5_store(root), settings_for(root))
+    again = run_s5(store, settings_for(root), s4=s4_double(store))
     assert [p.status for p in again.phases] == ["resumed", "resumed"]
 
 
@@ -129,15 +141,15 @@ def test_s5_a_recommitted_gpu_pass_changes_the_input_digest_and_reruns_both_stag
     store, gpu = prepared(root)
     write_s4(store, content_ids(store))
     settings = settings_for(root)
-    first = StorageFlagInputs(store, settings).digest()
-    run_s5(store, settings)
+    first = StorageFlagInputs(store, settings, s4=s4_double(store)).digest()
+    run_s5(store, settings, s4=s4_double(store))
     log = root / "ev2"
     log.mkdir()
     run_pass(
         s5_store(root, resume=False), gpu, FaultPlan(str(log))
     )  # same inputs, new attempts on every shard
-    assert StorageFlagInputs(s5_store(root), settings).digest() != first
-    assert [p.status for p in run_s5(s5_store(root), settings).phases] == ["done", "done"]
+    assert StorageFlagInputs(store, settings, s4=s4_double(store)).digest() != first
+    assert [p.status for p in run_s5(store, settings, s4=s4_double(store)).phases] == ["done", "done"]
 
 
 def test_s5_a_new_s4_commit_reruns_the_stages(root: Path) -> None:
@@ -145,9 +157,9 @@ def test_s5_a_new_s4_commit_reruns_the_stages(root: Path) -> None:
     ids = content_ids(store)
     write_s4(store, ids)
     settings = settings_for(root)
-    run_s5(store, settings)
+    run_s5(store, settings, s4=s4_double(store))
     write_s4(s5_store(root), ids)  # S4 committed again: a new attempt, the same content
-    assert [p.status for p in run_s5(s5_store(root), settings).phases] == ["done", "done"]
+    assert [p.status for p in run_s5(store, settings, s4=s4_double(store)).phases] == ["done", "done"]
 
 
 def test_s5_without_s4_flags_commits_and_the_representative_stage_is_not_run(root: Path) -> None:
@@ -161,7 +173,7 @@ def test_s5_s4_clusters_that_do_not_cover_the_images_are_refused(root: Path) -> 
     store, _ = prepared(root)
     write_s4(store, content_ids(store), drop=1)
     with pytest.raises(FlagsInputError, match="run S4 again"):
-        run_s5(store, settings_for(root))
+        run_s5(store, settings_for(root), s4=s4_double(store))
 
 
 def test_s5_a_missing_gpu_pass_or_decode_pass_is_refused_with_the_stage_to_run_first(root: Path) -> None:

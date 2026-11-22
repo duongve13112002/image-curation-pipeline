@@ -415,6 +415,7 @@ def export_run(
     chunks and the answer store (S7) and the ledger objects. NOT RUN in this task (no pipeline run exists yet): only the
     scorers above are tested, on synthetic tables."""
     from curation.concepts.inputs import read_listed_table
+    from curation.dedup import DedupSettings, current_clusters
     from curation.fit.cal_inputs import _vlm_calls
     from curation.flags.inputs import StorageFlagInputs
     from curation.flags.settings import FlagsSettings
@@ -432,7 +433,10 @@ def export_run(
     store = open_store(profile_storage(profile, project_root), project_root, run_id)
     out.mkdir(parents=True, exist_ok=True)
     try:
-        inputs = StorageFlagInputs(store, FlagsSettings.from_config(config)).load()
+        dedup = DedupSettings.from_config(config)
+        inputs = StorageFlagInputs(
+            store, FlagsSettings.from_config(config), s4=lambda: current_clusters(store, dedup)
+        ).load()
         node_signals: dict[str, dict[int, float]] = {
             "blur_lap": dict(enumerate(inputs.blur_lap.tolist())),
             "bytes_per_pixel": dict(enumerate(inputs.bytes_per_pixel.tolist())),

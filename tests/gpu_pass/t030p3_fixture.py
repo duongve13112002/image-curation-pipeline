@@ -185,14 +185,15 @@ class Lazy:
 
 def eager_twin(root: Path, **overrides: Any) -> Any:
     """The eager `score` chain on the same tree with the lazy fixture's filter values; returns (store, values)."""
-    from curation.dedup import DedupSettings, run_dedup
+    from curation.dedup import DedupSettings, current_clusters, run_dedup
     from curation.flags import FlagsSettings, run_s5
 
     both = {"filters.watermark.actions.watermark_obvious": LATE_OVERRIDE, **overrides}
     vals = values(root, **both)
     store = decode_and_early(root, vals)
-    run_dedup(store, DedupSettings.from_values(vals))
-    run_s5(store, FlagsSettings.from_values(vals))
+    dedup = DedupSettings.from_values(vals)
+    run_dedup(store, dedup)
+    run_s5(store, FlagsSettings.from_values(vals), s4=lambda: current_clusters(store, dedup))
     return store, vals
 
 
@@ -203,8 +204,15 @@ def score_chain(root: Path, *, schedule_key: bool = True) -> Any:
 
     vals = values(root, schedule_key=schedule_key)
     store = decode_and_early(root, vals)
-    run_dedup(store, DedupSettings.from_values(vals))
-    run_s5(store, FlagsSettings.from_values(vals))
+    dedup = DedupSettings.from_values(vals)
+    run_dedup(store, dedup)
+    flags = FlagsSettings.from_values(vals)
+    if schedule_key:
+        from curation.dedup import current_clusters
+
+        run_s5(store, flags, s4=lambda: current_clusters(store, dedup))
+    else:
+        run_s5(store, flags)  # the pre-schedule baseline has no S4 reader or s4 keyword
     return store
 
 
@@ -226,7 +234,7 @@ def full_chain(root: Path, *, schedule_key: bool = True) -> Any:
     from c_helpers import build_project
 
     project = build_project(root, _nested())
-    _chain(project)
+    _chain(project, baseline=not schedule_key)
     return project.store
 
 

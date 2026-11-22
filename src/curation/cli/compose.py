@@ -476,6 +476,7 @@ def _score(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], 
         from curation.concepts import tables as ct
         from curation.concepts.context import STAGE_CONTEXT
         from curation.decode.shard import STAGE as DECODE
+        from curation.dedup import current_clusters
         from curation.dedup import tables as dt
         from curation.flags import tables as ft
         from curation.gpu_pass.plan import STAGE as GPU_PASS
@@ -497,10 +498,14 @@ def _score(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], 
                 )
             ]
             s3_needs = ("S2 gpu_pass", CONTEXT_STEP)
+
+        def s4() -> Any:
+            return current_clusters(store, dedup)
+
         s5: list[Step] = [
             Step(
                 "S5 flags",
-                lambda: oc.from_phases("S5", r.flags(store, flags)),
+                lambda: oc.from_phases("S5", r.flags(store, flags, s4=s4)),
                 ("S4 dedup",),
                 (ft.FLAGS_STAGE, ft.REP_STAGE),
             )
@@ -508,15 +513,11 @@ def _score(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], 
         if lazy:
             # T-030 Part 3: the election from the early flags, the late pass on its representatives, then `flags`.
             # The late pass waits for S3 as well: both hold a GPU
-            from curation.dedup import current_clusters
             from curation.flags import S5Summary
             from curation.gpu_pass.plan import LATE_STAGE
 
             assert r.election is not None and r.lazy_flags is not None
             election, lazy_flags = r.election, r.lazy_flags
-
-            def s4() -> Any:
-                return current_clusters(store, dedup)
 
             s5 = [
                 Step(

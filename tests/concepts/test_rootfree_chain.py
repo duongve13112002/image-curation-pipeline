@@ -44,7 +44,7 @@ from curation.router import run_router  # noqa: E402
 from curation.router.artifact import body_sha256  # noqa: E402
 from curation.router.inputs import StorageInputs  # noqa: E402
 from curation.router.run import read_routing  # noqa: E402
-from curation.storage import shard_id_for  # noqa: E402
+from curation.storage import ShardState, shard_id_for  # noqa: E402
 from s5_helpers import s5_values  # noqa: E402
 
 SRC = "main"
@@ -124,13 +124,19 @@ def _calibrator(p: Project, rs: Any) -> None:
     s6_write_json(p.store, "router_calibrator.json", doc)
 
 
-def _chain(p: Project) -> Chain:
+def _chain(p: Project, *, baseline: bool = False) -> Chain:
     """S3 -> S4 double -> S5 -> S6 -> S7 queue -> S8 -> S9 on the project's store, every stage over the real readers."""
     mode = _mode(p)
     s3 = run(p)
     fs = _flags(p)
     _singletons(p, fs)
-    s5 = run_s5(p.store, fs)
+
+    def s4_double() -> ShardState:
+        state = p.store.read_state(CLUSTERS_STAGE, S4_SHARD)
+        assert state is not None
+        return state
+
+    s5 = run_s5(p.store, fs) if baseline else run_s5(p.store, fs, s4=s4_double)
     rs = s6_settings(**{"input.sources": [{"id": SRC, "mode": mode}]})
     _calibrator(p, rs)
     s6 = run_router(p.store, rs, StorageInputs(p.store, p.settings(), rep_hash(fs)), relations=None)
