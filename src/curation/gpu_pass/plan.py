@@ -35,13 +35,23 @@ class ShardJob:
     content_ids: tuple[str, ...] | None = None
 
 
-def input_digest_of(shard_id: str, thumbnail_digest: str, content_ids: Sequence[str] | None = None) -> str:
-    """Bind a shard to its ordered thumbnail mapping and the referenced tar contents; a reference job also to the
-    contents it selects (an image job's digest is unchanged)."""
+LATE_STAGE = "gpu_pass_late"  # the state stage of the late pass of lazy mode (T-030 Part 3)
+REFERENCE_TAG = "gpu_pass.reference.v1"  # protocol-bound: digest tag of a reference job's content list
+LATE_TAG = "gpu_pass.late.v1"  # protocol-bound: digest tag of a late job's content list (never equal to a reference's)
+
+
+def input_digest_of(
+    shard_id: str,
+    thumbnail_digest: str,
+    content_ids: Sequence[str] | None = None,
+    selection_tag: str = REFERENCE_TAG,
+) -> str:
+    """Bind a shard to its ordered thumbnail mapping and the referenced tar contents; a job that selects contents (a
+    reference job, a late job) also to that list under its own tag (an image job's digest is unchanged)."""
     h = hashlib.sha256()
     parts = ["gpu_pass.input.v2", shard_id, thumbnail_digest]
     if content_ids is not None:
-        parts += ["gpu_pass.reference.v1", str(len(content_ids)), *content_ids]
+        parts += [selection_tag, str(len(content_ids)), *content_ids]
     for part in parts:
         raw = part.encode("utf-8", errors="surrogatepass")
         h.update(len(raw).to_bytes(8, "big"))
@@ -81,6 +91,38 @@ def plan_jobs(
                     input_digest_of(e.shard_id, thumbnail_digest),
                 )
             )
+    return jobs
+
+
+def plan_late_jobs(store: Storage, settings: GpuPassSettings, wanted: Collection[str]) -> list[ShardJob]:
+    """The jobs of the late pass (`gpu_pass.schedule.mode: lazy`): one per image decode shard, in the order of
+    `plan_jobs`, holding the sorted content ids of that shard that are in `wanted` (the contents of the elected
+    representatives). The digest binds the list, so a moved representative reruns only the shards whose list changed.
+    A shard with no wanted content still gets a job (an empty list): the parent commits it with no model work, so a
+    reader finds one current late state per image shard. Reference shards get none: no reader of their scores exists."""
+    jobs: list[ShardJob] = []
+    for job in plan_jobs(store, settings):
+        state = store.read_state("decode", job.shard_id)
+        if state is None or state.attempt_id != job.decode_attempt_id:
+            raise IndexStale(f"decode shard {job.shard_id} is not the attempt the index lists")
+        key = next(f.key for f in state.files if f.key.rpartition("/")[2] == "features.parquet")
+        with store.open_parquet(state, key) as pf:
+            held = pf.read(columns=["content_id"]).column("content_id").to_pylist()
+        cids = tuple(sorted({c for c in held if c in wanted}))
+        thumbnail_digest = projected_digest(
+            store, state, "features.parquet", ("content_id", "thumb_shard", "thumb_offset"), thumbnails=True
+        )
+        jobs.append(
+            ShardJob(
+                job.source_id,
+                job.position,
+                job.shard_id,
+                job.decode_attempt_id,
+                job.decode_input_digest,
+                input_digest_of(job.shard_id, thumbnail_digest, cids, LATE_TAG),
+                cids,
+            )
+        )
     return jobs
 
 

@@ -23,8 +23,12 @@ from .settings import GpuPassSettings
 STAGE = "gpu_pass"  # protocol-bound: the state stage name (`gpu_pass.plan.STAGE`; a test keeps them equal)
 
 
-def hash_parts(settings: GpuPassSettings, versions: dict[str, str] | None = None) -> dict[str, str]:
-    """Components of the S2 stage hash. Every value of `GpuPassSettings.hash_view()` lands in exactly one of them."""
+def hash_parts(
+    settings: GpuPassSettings, versions: dict[str, str] | None = None, *, code: str | None = None
+) -> dict[str, str]:
+    """Components of the S2 stage hash. Every value of `GpuPassSettings.hash_view()` lands in exactly one of them.
+    `code` is the code version of the pass: None reads `stagehash.CODE_VERSION` at call time, as before the parameter
+    existed; the late pass of lazy mode passes its own (`gpu_pass/passes.py`)."""
     gate: dict[str, Any] = {}
     identity: dict[str, Any] = {}
     for s in settings.slots:
@@ -42,7 +46,7 @@ def hash_parts(settings: GpuPassSettings, versions: dict[str, str] | None = None
         config=gate,
         identity=identity,
         libraries=versions if versions is not None else stagehash.library_versions(settings),
-        code=stagehash.CODE_VERSION,
+        code=code if code is not None else stagehash.CODE_VERSION,
     )
 
 
