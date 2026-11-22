@@ -77,12 +77,36 @@ def values(root: Path, mode: str = "eager", *, schedule_key: bool = True, **over
     return v
 
 
+def early_pass(store: Any, settings: Any, plan: Any, *, launcher: Any = None) -> Any:
+    """The early pass of a lazy profile (or the one pass of an eager one) with thread workers and the model doubles."""
+    from gp_helpers import run_pass
+
+    return run_pass(store, settings, plan, launcher=launcher)
+
+
+def late_pass(store: Any, settings: Any, wanted: Any, plan: Any, *, launcher: Any = None) -> Any:
+    """The late pass of a lazy profile over the contents in `wanted`, with thread workers and the model doubles."""
+    from curation.gpu_pass.run import run_late_pass
+    from gp_doubles import factory_for
+    from gp_helpers import IDLE_GPU, FixedProbe, ThreadLauncher
+
+    return run_late_pass(
+        store,
+        settings,
+        wanted,
+        run_id="run-g",
+        adapter_factory=factory_for(plan),
+        launcher=launcher if launcher is not None else ThreadLauncher(),
+        probe=FixedProbe(IDLE_GPU),
+        sleep=lambda s: None,
+    )
+
+
 def decode_and_early(root: Path, vals: dict[str, Any]) -> Any:
     """S0/S1 and the (early) GPU pass on a fresh root; returns the store."""
     from curation.decode import DecodeSettings
     from curation.gpu_pass import GpuPassSettings
     from gp_doubles import FaultPlan
-    from gp_helpers import run_pass
     from s5_helpers import s5_store
     from stage_helpers import profile_values, run_inline, write_tree
 
@@ -91,8 +115,85 @@ def decode_and_early(root: Path, vals: dict[str, Any]) -> Any:
     run_inline(store, DecodeSettings.from_values(profile_values(root, root / "in")))
     log = root / "ev"
     log.mkdir(exist_ok=True)
-    run_pass(store, GpuPassSettings.from_values(vals), FaultPlan(str(log)))
+    early_pass(store, GpuPassSettings.from_values(vals), FaultPlan(str(log)))
     return store
+
+
+class Lazy:
+    """One root under a lazy profile, driven step by step through the real stages (model doubles, thread workers):
+    `decode_early`, `dedup`, `election`, `late`, `flags`; `run_all` does them in order. `eager_twin(root)` builds the
+    same tree under the eager profile with the same filter values, for comparison."""
+
+    def __init__(self, root: Path, **overrides: Any) -> None:
+        from curation.dedup import DedupSettings
+        from curation.flags import FlagsSettings
+        from curation.gpu_pass import GpuPassSettings
+        from gp_doubles import FaultPlan
+
+        self.root = root
+        self.vals = values(root, "lazy", **overrides)
+        self.gpu = GpuPassSettings.from_values(self.vals)
+        self.dedup_settings = DedupSettings.from_values(self.vals)
+        self.flags_settings = FlagsSettings.from_values(self.vals)
+        (root / "ev").mkdir(parents=True, exist_ok=True)
+        self.plan = FaultPlan(str(root / "ev"))
+        self.store: Any = None
+
+    def s4(self) -> Any:
+        from curation.dedup import current_clusters
+
+        return current_clusters(self.store, self.dedup_settings)
+
+    def decode_early(self) -> Any:
+        self.store = decode_and_early(self.root, self.vals)
+        return self.store
+
+    def dedup(self) -> Any:
+        from curation.dedup import run_dedup
+
+        return run_dedup(self.store, self.dedup_settings)
+
+    def election(self) -> Any:
+        from curation.flags import run_lazy_election
+
+        return run_lazy_election(self.store, self.flags_settings, self.s4)
+
+    def late(self, *, launcher: Any = None, plan: Any = None) -> Any:
+        from curation.flags.chain import late_wanted
+
+        wanted = late_wanted(self.store, self.flags_settings, self.s4)
+        return late_pass(self.store, self.gpu, wanted, plan or self.plan, launcher=launcher)
+
+    def flags(self) -> Any:
+        from curation.flags import run_lazy_flags
+
+        return run_lazy_flags(self.store, self.flags_settings, self.s4)
+
+    def run_all(self) -> Lazy:
+        self.decode_early()
+        self.dedup()
+        self.election()
+        self.late()
+        self.flags()
+        return self
+
+    def table(self, stage: str, shard: str, name: str) -> list[dict[str, Any]]:
+        state = self.store.read_state(stage, shard)
+        key = next(f.key for f in state.files if f.key.rpartition("/")[2] == name)
+        return list(self.store.read_table(state, key).to_pylist())
+
+
+def eager_twin(root: Path, **overrides: Any) -> Any:
+    """The eager `score` chain on the same tree with the lazy fixture's filter values; returns (store, values)."""
+    from curation.dedup import DedupSettings, run_dedup
+    from curation.flags import FlagsSettings, run_s5
+
+    both = {"filters.watermark.actions.watermark_obvious": LATE_OVERRIDE, **overrides}
+    vals = values(root, **both)
+    store = decode_and_early(root, vals)
+    run_dedup(store, DedupSettings.from_values(vals))
+    run_s5(store, FlagsSettings.from_values(vals))
+    return store, vals
 
 
 def score_chain(root: Path, *, schedule_key: bool = True) -> Any:

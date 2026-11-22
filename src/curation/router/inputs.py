@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import hashlib
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any, Protocol
 
 import pyarrow as pa
@@ -24,6 +24,7 @@ from curation.concepts.reader import (
     read_keyword_stats,
 )
 from curation.decode import read_current_rows
+from curation.flags.errors import FlagsError
 from curation.flags.tables import REP_FILE as REP_FILE  # re-exported by `curation.router`
 from curation.flags.tables import REP_STAGE as REP_STAGE
 from curation.flags.tables import rep_shard_id
@@ -127,12 +128,21 @@ class StorageInputs:
     """The real reader. `settings` is the S3 settings built from the same profile (the S3 chain is found again from them:
     a shard written under another stage hash or for other inputs raises `ConceptsStale`, never a mixed read)."""
 
-    def __init__(self, store: Storage, settings: ConceptsSettings, rep_stage_hash: str | None) -> None:
+    def __init__(
+        self,
+        store: Storage,
+        settings: ConceptsSettings,
+        rep_stage_hash: str | None,
+        election: Callable[[], ShardState] | None = None,
+    ) -> None:
         """`rep_stage_hash` is the stage hash S5 commits the representative table under for THIS profile (`rep_hash`,
         `flags/run.py`): the table is read only when its state carries that hash, since the table is data-root wide and
         another run's sources or S5 profile would otherwise be trusted after the digest check alone. `None` = unchecked,
-        for the read-only fit collectors that route nothing."""
+        for the read-only fit collectors that route nothing. `election` (`gpu_pass.schedule.mode: lazy` only, T-030
+        Part 3): returns the election state when the lazy chain is current through it, or raises; the table is then
+        read only when the committed attempt is that one."""
         self.store, self.settings, self.rep_stage_hash = store, settings, rep_stage_hash
+        self._election = election
         self._chains: dict[str, Any] = {}
         self._reps: pa.Table | None = None
         self._rep_pinned: ShardState | None = None
@@ -176,6 +186,17 @@ class StorageInputs:
                 f"the representative table changed during this run (attempt {pinned.attempt_id} was read first, "
                 f"{state.attempt_id} is committed now); run S6 again"
             )
+        if self._election is not None:
+            # lazy schedule: the election must be the one the chain finds current (early shards, S4, election)
+            try:
+                current = self._election()
+            except FlagsError as exc:
+                raise RouterInputError(str(exc)) from exc
+            if current.attempt_id != state.attempt_id:
+                raise RouterInputError(
+                    f"the representative table changed while it was checked (attempt {current.attempt_id} is "
+                    f"current, {state.attempt_id} was read); run S6 again"
+                )
         self._rep_pinned = state
         return state
 

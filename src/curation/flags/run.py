@@ -22,13 +22,15 @@ import numpy as np
 import pyarrow as pa
 
 from curation.dedup.stagehash import canonical, library_versions
+from curation.profile.enums import SCHEDULE_LAZY
 from curation.storage import ShardState, Storage, shard_id_for
 from curation.teardown import safe_point
 from curation.timing import Meter, record_pass, timing_doc
 
+from . import chain
 from .errors import FlagsInputError, FlagsStale
-from .filters import FilterOutcome, FlagsResult, compute_flags
-from .inputs import InputProvider, StorageFlagInputs
+from .filters import FilterOutcome, FlagsResult, compute_flags, filter_signals
+from .inputs import InputProvider, Inputs, StorageFlagInputs
 from .rep import elect
 from .settings import FilterSettings, FlagsSettings
 from .tables import (
@@ -98,24 +100,53 @@ def _filter_keys(f: FilterSettings) -> dict[str, Any]:
     }
 
 
-def flags_hash(s: FlagsSettings) -> str:
-    """Stage hash of `flags`: the values of the keys it reads (a changed cut point, action or band changes it)."""
-    band = (
+def _band(s: FlagsSettings) -> list[Any] | None:
+    return (
         None
         if s.possible_band is None
         else [s.possible_band.phash_hamming_max, s.possible_band.sscd_cosine_min]
     )
-    keys = {
+
+
+def _lazy(s: FlagsSettings) -> bool:
+    return s.gpu_pass.schedule_mode == SCHEDULE_LAZY
+
+
+def early_filters(s: FlagsSettings) -> tuple[str, ...]:
+    """The filters the lazy election runs: enabled, and reading no signal of a late slot (T-030 Part 3). Under eager
+    no slot is late, so this is every enabled filter."""
+    late = chain.late_signals(s.gpu_pass)
+    return tuple(name for name, f in s.filters.items() if f.enabled and not late & set(filter_signals(f)))
+
+
+def flags_hash(s: FlagsSettings) -> str:
+    """Stage hash of `flags`: the values of the keys it reads (a changed cut point, action or band changes it). Under
+    `gpu_pass.schedule.mode: lazy` the mode is part of it (a key present in lazy only: every eager hash keeps its
+    bytes), so a lazy table is never taken for an eager one."""
+    keys: dict[str, Any] = {
         "filters": {name: _filter_keys(f) for name, f in s.filters.items()},
-        "possible_dup_band": band,
+        "possible_dup_band": _band(s),
         "possible_dup_action": s.possible_action,
         "phash_bits": s.phash_bits,  # bounds the band's hash distance (`flags/settings.py` `_band`)
     }
+    if _lazy(s):
+        keys["schedule"] = {"mode": s.gpu_pass.schedule_mode}
     return _hash(FLAGS_STAGE, keys)
 
 
 def rep_hash(s: FlagsSettings) -> str:
-    keys = {"representative_order": list(s.representative_order), "source_modes": s.source_modes}
+    """Stage hash of `dedup_rep`. Under lazy the election computes the early flags itself, so everything they read
+    is part of its hash: the early filters' keys and the possible-duplicate band (keys present in lazy only)."""
+    keys: dict[str, Any] = {
+        "representative_order": list(s.representative_order),
+        "source_modes": s.source_modes,
+    }
+    if _lazy(s):
+        filters = {name: _filter_keys(s.filters[name]) for name in early_filters(s)}
+        keys["schedule"] = {"mode": s.gpu_pass.schedule_mode, "early_filters": filters}
+        keys["possible_dup_band"] = _band(s)
+        keys["possible_dup_action"] = s.possible_action
+        keys["phash_bits"] = s.phash_bits
     return _hash(REP_STAGE, keys)
 
 
@@ -151,6 +182,7 @@ def run_flags(
     store: Storage, settings: FlagsSettings, *, provider: InputProvider | None = None
 ) -> PhaseResult:
     """S5: compute the `flags` table, or report it `resumed` when the committed one is still valid."""
+    _eager_only(settings, "run_flags")
     src = provider or StorageFlagInputs(store, settings)
     digest = src.digest()
     stage_hash = flags_hash(settings)
@@ -232,6 +264,7 @@ def run_dedup_rep(
     store: Storage, settings: FlagsSettings, *, provider: InputProvider | None = None
 ) -> PhaseResult:
     """The representative stage: one occurrence per S4 cluster in `clusters_rep.parquet`."""
+    _eager_only(settings, "run_dedup_rep")
     src = provider or StorageFlagInputs(store, settings)
     inputs_digest = src.digest()
     flags_state = _committed_flags(store, settings, inputs_digest)
@@ -280,8 +313,139 @@ def run_dedup_rep(
     return PhaseResult("dedup_rep", "done", lines=note, counts=counts)
 
 
-def run_s5(store: Storage, settings: FlagsSettings, *, provider: InputProvider | None = None) -> S5Summary:
-    """S5 `flags`, then the representative stage on its result."""
+def _eager_only(settings: FlagsSettings, what: str) -> None:
+    if _lazy(settings):
+        raise FlagsInputError(
+            f"{what} is the eager S5; under gpu_pass.schedule.mode: lazy the election runs first, then the late pass, "
+            "then `flags` (`run_lazy_election`, `run_lazy_flags`, or `python -m curation score`)"
+        )
+
+
+def _rejected(result: FlagsResult, nodes: int) -> np.ndarray:
+    """Per node, True when a row of `result` carries the action `reject` (the election's `not_rejected` criterion)."""
+    rejected = np.zeros(nodes, dtype=bool)
+    for row in result.rows:
+        if row.action == "reject":
+            rejected[row.node] = True
+    return rejected
+
+
+def _unchanged(
+    store: Storage, settings: FlagsSettings, s4: chain.S4Check, before: chain.Snapshot, through: int
+) -> None:
+    """Validate the chain again after the reads: a state replaced since `before` is a refusal, nothing is written."""
+    if not chain.validate(store, settings, s4, through).same_attempts(before):
+        raise FlagsInputError(
+            "an input state was replaced while this stage read it; nothing was written; run "
+            "`python -m curation score` again"
+        )
+
+
+def run_lazy_election(store: Storage, settings: FlagsSettings, s4: chain.S4Check) -> PhaseResult:
+    """The election of `gpu_pass.schedule.mode: lazy` (T-030 Part 3): the representative of every cluster from the
+    EARLY flags only, computed here and not stored (the `flags` table is written later, with the late scores). The
+    partition (`curation.schedule`) keeps every filter that can reject, and every election signal, in the early pass,
+    so the table equals the eager one. `s4` reports the current `dedup_clusters` state or raises."""
+    snapshot = chain.validate(store, settings, s4, chain.L2)
+    digest = chain.election_digest(snapshot.early_digest)
+    stage_hash = rep_hash(settings)
+    shard = rep_shard_id()
+    verdict = store.resume_check(REP_STAGE, shard, stage_hash, digest)
+    if verdict.done and verdict.state is not None:
+        report = json.loads(store.read_listed(verdict.state, _key(verdict.state, REP_REPORT_FILE)))
+        return PhaseResult("dedup_rep", "resumed", counts=report["counts"])
+    meter = Meter()  # T-030: evidence only, a timing file after the commit, read by no stage
+    started = meter.now()
+    with meter.span("read_s"):
+        x = chain.PinnedInputs(store, settings, snapshot).load()
+    with meter.span("compute_s"):
+        early = compute_flags(settings, x, only=early_filters(settings))
+        result = elect(settings, x, _rejected(early, len(x.content_ids)))
+        counts = {
+            "clusters": result.clusters,
+            "occurrences": result.occurrences,
+            "rejected_representatives": result.rejected_representatives,
+        }
+        report = {"counts": counts, "representative_order": list(settings.representative_order)}
+    _unchanged(store, settings, s4, snapshot, chain.L2)
+    safe_point(SAFE_POINT)  # immediately before the writer opens (J5)
+    with meter.span("write_s"), store.shard_writer(REP_STAGE, shard, stage_hash, digest) as w:
+        w.write_parquet(REP_FILE, result.table)
+        w.write_bytes(REP_REPORT_FILE, _json(report))
+    note = _record(store, REP_STAGE, w.result, meter, started, result.occurrences)
+    return PhaseResult("dedup_rep", "done", lines=note, counts=counts)
+
+
+def run_lazy_flags(store: Storage, settings: FlagsSettings, s4: chain.S4Check) -> PhaseResult:
+    """The `flags` stage of lazy mode: every filter on the early scores of every content and the late scores of the
+    representatives' contents. `ChainStale` (link L4) while the late pass has not committed. A late filter must not
+    change the reject set the election used: that would be a partition defect, and it is refused, never written."""
+    snapshot = chain.validate(store, settings, s4, chain.L4)
+    digest = chain.flags_digest(snapshot)
+    stage_hash = flags_hash(settings)
+    shard = shard_id_for(FLAGS_STAGE, ALL_SHARD)
+    verdict = store.resume_check(FLAGS_STAGE, shard, stage_hash, digest)
+    if verdict.done and verdict.state is not None:
+        report = json.loads(store.read_listed(verdict.state, _key(verdict.state, FLAGS_REPORT_FILE)))
+        return PhaseResult("flags", "resumed", lines=_lines(report, resumed=True), counts=report["counts"])
+    meter = Meter()  # T-030: evidence only, a timing file after the commit, read by no stage
+    started = meter.now()
+    with meter.span("read_s"):
+        x = chain.PinnedInputs(store, settings, snapshot, with_late=True).load()
+    with meter.span("compute_s"):
+        result = compute_flags(settings, x)
+        _same_reject_set(settings, x, result)
+        report = _flags_report(result, len(x.content_ids), x.content_ids)
+        table = _flags_table(result, x.content_ids)
+    _unchanged(store, settings, s4, snapshot, chain.L4)
+    safe_point(SAFE_POINT)  # immediately before the writer opens; never inside the compute or the writer (J5)
+    with meter.span("write_s"), store.shard_writer(FLAGS_STAGE, shard, stage_hash, digest) as w:
+        w.write_parquet(FLAGS_FILE, table)
+        w.write_bytes(FLAGS_REPORT_FILE, _json(report))
+    note = _record(store, FLAGS_STAGE, w.result, meter, started, len(x.content_ids))
+    return PhaseResult("flags", "done", lines=(*_lines(report), *note), counts=report["counts"])
+
+
+def _same_reject_set(settings: FlagsSettings, x: Inputs, full: FlagsResult) -> None:
+    nodes = len(x.content_ids)
+    early = _rejected(compute_flags(settings, x, only=early_filters(settings)), nodes)
+    differs = np.flatnonzero(early != _rejected(full, nodes))
+    if differs.size:
+        raise FlagsInputError(
+            f"{differs.size} image(s) are rejected by the full flags but not by the early flags the election used "
+            f"(or the reverse), e.g. {x.content_ids[int(differs[0])]}: a filter of a late slot changed the reject set, "
+            "which the lazy partition must prevent (curation.schedule, rule R3); nothing was written"
+        )
+
+
+def run_s5(
+    store: Storage,
+    settings: FlagsSettings,
+    *,
+    provider: InputProvider | None = None,
+    s4: chain.S4Check | None = None,
+) -> S5Summary:
+    """S5 `flags`, then the representative stage on its result. Under `gpu_pass.schedule.mode: lazy` the order is the
+    election, then `flags`: `flags` is `not_run`, naming the late pass, while the late shards are not committed. `s4`
+    (lazy only, required there) reports the current `dedup_clusters` state (`curation.dedup.current_clusters`)."""
+    if _lazy(settings):
+        if s4 is None or provider is not None:
+            raise FlagsInputError(
+                "under gpu_pass.schedule.mode: lazy S5 reads the stored chain: pass `s4` (the S4 currency check) "
+                "and no input provider"
+            )
+        safe_point(SAFE_POINT)  # before the first phase
+        election = run_lazy_election(store, settings, s4)
+        safe_point(SAFE_POINT)  # between the phases: the election is committed, a rerun resumes it
+        try:
+            flags = run_lazy_flags(store, settings, s4)
+        except chain.ChainStale as exc:
+            if exc.link != chain.L4:
+                raise
+            flags = PhaseResult(
+                "flags", "not_run", f"the late pass has not committed ({exc.why}); run S2 gpu_pass_late first"
+            )
+        return S5Summary([election, flags])
     src = provider or StorageFlagInputs(store, settings)
     safe_point(SAFE_POINT)  # before the first phase
     flags = run_flags(store, settings, provider=src)

@@ -64,6 +64,28 @@ class Runners:
     # T-AESSCORE B2: (store, config, export settings, committed decision shards, project root) -> StageSummary; the stage of
     # `aesthetic.source: vlm`, run between S8 and S9 only when the profile selects it
     aesthetic_vlm: Callable[..., Any] | None = None
+    # T-030 Part 3 (`gpu_pass.schedule.mode: lazy` only; an eager chain never calls them):
+    # (store, flags settings, s4 check) -> PhaseResult, the election from the early flags
+    election: Callable[..., Any] | None = None
+    # (store, gpu settings, wanted contents, *, run_id) -> PassReport, the deferred heads on the representatives
+    gpu_pass_late: Callable[..., Any] | None = None
+    # (store, flags settings, s4 check) -> PhaseResult, `flags` from the early and the late scores
+    lazy_flags: Callable[..., Any] | None = None
+
+
+def lazy_hooks(store: Any, config: Any) -> Any:
+    """The freshness chain of a lazy profile as S6, S7, S8 and the review export read it (`flags/chain.py` `Hooks`);
+    None under `gpu_pass.schedule.mode: eager`, whose readers keep their own checks unchanged."""
+    from curation.dedup import DedupSettings, current_clusters
+    from curation.flags import FlagsSettings
+    from curation.flags.chain import Hooks
+    from curation.profile.enums import SCHEDULE_LAZY
+
+    flags = FlagsSettings.from_config(config)
+    if flags.gpu_pass.schedule_mode != SCHEDULE_LAZY:
+        return None
+    dedup = DedupSettings.from_config(config)
+    return Hooks(store, flags, lambda: current_clusters(store, dedup))
 
 
 def run_aesthetic_vlm_stage(store: Any, config: Any, settings: Any, shards: Any, root: Path) -> Any:
@@ -91,8 +113,9 @@ def default_runners() -> Runners:
     from curation.decode import run_decode_pass
     from curation.dedup import run_dedup
     from curation.export import run_export
-    from curation.flags import run_s5
+    from curation.flags import run_lazy_election, run_lazy_flags, run_s5
     from curation.gpu_pass import run_gpu_pass
+    from curation.gpu_pass.run import run_late_pass
     from curation.review import export_review, import_verdicts, run_review
     from curation.router import run_router
     from curation.vlm.stage import run_adjudication
@@ -113,6 +136,9 @@ def default_runners() -> Runners:
         concept_context=run_context_stage,
         context_export=export_concept_context,
         aesthetic_vlm=run_aesthetic_vlm_stage,
+        election=run_lazy_election,
+        gpu_pass_late=run_late_pass,
+        lazy_flags=run_lazy_flags,
     )
 
 
@@ -289,6 +315,28 @@ def _gpu_pass_step(r: Runners, store: Any, gpu: Any, run_id: str, rules: Any) ->
     return [oc.from_gpu_pass(report)]
 
 
+LATE_STEP = "S2 gpu_pass_late"  # protocol-bound: the step and outcome name of the late pass of a lazy profile
+ELECTION_STEP = "S5 election"  # protocol-bound: the lazy step that commits `dedup_rep` before the late pass
+
+
+def _gpu_pass_late_step(r: Runners, store: Any, gpu: Any, flags: Any, s4: Any, run_id: str) -> list[Outcome]:
+    """The late pass of a lazy `score`: the chain is validated through the election first (a stale or missing election
+    is a refusal before any model loads), then the deferred heads run on the representatives' contents."""
+    from curation.flags.chain import late_wanted
+
+    assert r.gpu_pass_late is not None
+    wanted = late_wanted(store, flags, s4)
+    try:
+        report = r.gpu_pass_late(store, gpu, wanted, run_id=run_id)
+    except Exception as exc:  # noqa: BLE001 - a stage's failure is an outcome, as in `_gpu_pass_step`
+        if getattr(exc, "report", None) is None or terminal_in(exc) is not None:
+            raise
+        return [replace(oc.from_gpu_pass_error(exc), stage=LATE_STEP)]
+    out = oc.from_gpu_pass(report)
+    note = f"{len(wanted)} representative content(s) wanted; {len(report.empty)} shard(s) committed empty, no model"
+    return [replace(out, stage=LATE_STEP, lines=(*out.lines, note))]
+
+
 def _guarded(step: Step, clock: dict[str, float]) -> list[Outcome]:
     """A stage's failure is an outcome. Only `Exception` is caught; an `Exception` that hides a terminal exception
     on its `__context__` or `__cause__` chain is routed as that terminal one, with the step's report and the hiding
@@ -398,10 +446,13 @@ def _score(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], 
     from curation.dedup import DedupSettings
     from curation.flags import FlagsSettings
     from curation.gpu_pass import GpuPassSettings
+    from curation.profile.enums import SCHEDULE_LAZY
 
     decode, gpu = DecodeSettings.from_config(config), GpuPassSettings.from_config(config)
     concepts, dedup = ConceptsSettings.from_config(config), DedupSettings.from_config(config)
     flags = FlagsSettings.from_config(config)
+    # T-030 Part 3: the schedule is the profile's value, never inferred from the data
+    lazy = gpu.schedule_mode == SCHEDULE_LAZY
     # T-CTXGEN: the `concept_context` step runs only when enabled; its client settings are built here, so a bad role or
     # backend is refused before any data is written
     ctx = concepts.create_context
@@ -437,6 +488,47 @@ def _score(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], 
                 )
             ]
             s3_needs = ("S2 gpu_pass", CONTEXT_STEP)
+        s5: list[Step] = [
+            Step(
+                "S5 flags",
+                lambda: oc.from_phases("S5", r.flags(store, flags)),
+                ("S4 dedup",),
+                (ft.FLAGS_STAGE, ft.REP_STAGE),
+            )
+        ]
+        if lazy:
+            # T-030 Part 3: the election from the early flags, the late pass on its representatives, then `flags`.
+            # The late pass waits for S3 as well: both hold a GPU
+            from curation.dedup import current_clusters
+            from curation.flags import S5Summary
+            from curation.gpu_pass.plan import LATE_STAGE
+
+            assert r.election is not None and r.lazy_flags is not None
+            election, lazy_flags = r.election, r.lazy_flags
+
+            def s4() -> Any:
+                return current_clusters(store, dedup)
+
+            s5 = [
+                Step(
+                    ELECTION_STEP,
+                    lambda: oc.from_phases("S5", S5Summary([election(store, flags, s4)])),
+                    ("S4 dedup",),
+                    (ft.REP_STAGE,),
+                ),
+                Step(
+                    LATE_STEP,
+                    lambda: _gpu_pass_late_step(r, store, gpu, flags, s4, run_id),
+                    (ELECTION_STEP, "S3 concepts"),
+                    (LATE_STAGE,),
+                ),
+                Step(
+                    "S5 flags",
+                    lambda: oc.from_phases("S5", S5Summary([lazy_flags(store, flags, s4)])),
+                    (LATE_STEP,),
+                    (ft.FLAGS_STAGE,),
+                ),
+            ]
         return [
             Step("S0/S1 decode", lambda: [oc.from_decode(r.decode(store, decode))], stages=(DECODE,)),
             Step(
@@ -469,12 +561,7 @@ def _score(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], 
                 ("S2 gpu_pass",),
                 (dt.CENTER_STAGE, dt.PAIRS_STAGE, dt.RECALL_STAGE, dt.CLUSTERS_STAGE),
             ),
-            Step(
-                "S5 flags",
-                lambda: oc.from_phases("S5", r.flags(store, flags)),
-                ("S4 dedup",),
-                (ft.FLAGS_STAGE, ft.REP_STAGE),
-            ),
+            *s5,
         ]
 
     return steps
@@ -493,11 +580,19 @@ def _route(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], 
 
     def steps(store: Any) -> list[Step]:
         # `relations` stays None: the concept tree has no mode yet
-        inputs = StorageInputs(store, concepts, rep_stage_hash)
-        # S7 reads the router index through one reader: it refuses an index built for other sources and pins the attempt
-        s7_inputs = StorageStageInputs(
-            store, stage, RoutingReader(store, concepts.gpu.source_ids), inputs.concepts
+        # lazy schedule (T-030 Part 3): S6 reads the election only when the chain is current through it, and S7 the
+        # routing only when it is what S6 would compute now; None under eager, whose readers are unchanged
+        hooks = lazy_hooks(store, config)
+        inputs = StorageInputs(
+            store, concepts, rep_stage_hash, election=None if hooks is None else hooks.election
         )
+        # S7 reads the router index through one reader: it refuses an index built for other sources and pins the attempt
+        reader: Any = RoutingReader(store, concepts.gpu.source_ids)
+        if hooks is not None:
+            from curation.router.run import CurrentRoutingReader
+
+            reader = CurrentRoutingReader(reader, store, router, inputs)
+        s7_inputs = StorageStageInputs(store, stage, reader, inputs.concepts)
         from curation.router.tables import STAGE as ROUTER
         from curation.vlm.stage_answers import STAGE as VLM_ANSWERS
         from curation.vlm.stage_tables import STAGE as VLM_CALLS
@@ -538,12 +633,14 @@ def decision_inputs(
     caller that passes none (the apply command) gets it computed here."""
     from curation.decision import StorageDecisionInputs
 
+    hooks = lazy_hooks(store, config)  # None under eager: the reader is then exactly the one it was
     return StorageDecisionInputs(
         store,
         [s.id for s in ds.sources],
         concepts,
         chunk_set=ds.chunk_set,
         rep_stage_hash=_rep_stage_hash(config) if rep_stage_hash is None else rep_stage_hash,
+        lazy=None if hooks is None else hooks.decided,
     )
 
 

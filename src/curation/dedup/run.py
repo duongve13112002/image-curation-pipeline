@@ -155,6 +155,15 @@ def run_dedup(
     return DedupSummary([run.center(), run.pairs(), run.clusters()])
 
 
+def current_clusters(
+    store: Storage, settings: DedupSettings, provider: InputProvider | None = None
+) -> ShardState:
+    """The committed `dedup_clusters` state, only when S4 is current end to end for `settings` and the stored inputs
+    (T-030 Part 3: links L1 and L2 of the lazy freshness chain). Read-only: no corpus is loaded, nothing is written.
+    `DedupStale` names the first phase that is not current; a stale S2 input is the provider's own error."""
+    return _Run(store, settings, provider or StorageInputs(store, settings), make_searcher).current_clusters()
+
+
 class _Run:
     def __init__(
         self, store: Storage, s: DedupSettings, provider: InputProvider, factory: SearcherFactory
@@ -274,8 +283,10 @@ class _Run:
         ok = state is not None and state.stage_hash == stage_hash and state.input_digest == digest
         return state if ok else None
 
-    def pairs(self) -> PhaseResult:
-        s, store = self.s, self.store
+    def _pair_plan(self) -> tuple[str, int, Callable[[int], str], Callable[[int], str], bool]:
+        """The identity of the pair blocks of the committed centering: (stage hash, block count, shard id of a block,
+        input digest of a block, approximate search). One rule for the phase and for `current_clusters`."""
+        s = self.s
         assert self.center_state is not None
         attempt = self.center_state.attempt_id
         approximate = is_approximate(self.searchable, s)
@@ -287,6 +298,54 @@ class _Run:
 
         def digest(b: int) -> str:
             return digest_of("dedup_pairs.input.v1", attempt, b, s.block_rows, self.nodes)
+
+        return stage_hash, blocks, shard, digest, approximate
+
+    def _clusters_digest(self) -> str:
+        """The input digest of the clusters phase: the centering and every pair block it reads."""
+        assert self.center_state is not None
+        return digest_of(
+            "dedup_clusters.input.v1",
+            self.center_state.attempt_id,
+            *[st.attempt_id for st in self.pair_states],
+        )
+
+    def current_clusters(self) -> ShardState:
+        """The committed `dedup_clusters` state when the whole S4 chain is current for these settings and inputs:
+        the centering, every pair block and the clusters, each under the predicate its own phase resumes on. Anything
+        else, unfitted thresholds included, is `DedupStale`; nothing is computed or written."""
+        s = self.s
+        unfitted = s.unfitted()
+        if unfitted:
+            raise DedupStale("S4 clusters cannot be current: thresholds unfitted: " + ", ".join(unfitted))
+        center = self._current(CENTER_STAGE, self.center_shard, center_hash(s), self.input_digest)
+        if center is None:
+            raise DedupStale("dedup_center is not committed under the current hash and inputs; run S4 dedup")
+        self.center_state = center
+        self._read_center(center)
+        stage_hash, blocks, shard, digest, _ = self._pair_plan()
+        self.pair_states = []
+        for b in range(blocks):
+            state = self._current(PAIRS_STAGE, shard(b), stage_hash, digest(b))
+            if state is None:
+                raise DedupStale(
+                    f"pairs block {b} is not committed under the current hash and inputs; run S4 dedup"
+                )
+            self.pair_states.append(state)
+        clusters = self._current(
+            CLUSTERS_STAGE, shard_id_for(CLUSTERS_STAGE, "all"), clusters_hash(s), self._clusters_digest()
+        )
+        if clusters is None:
+            raise DedupStale(
+                "dedup_clusters is not committed under the current hash and inputs; run S4 dedup"
+            )
+        return clusters
+
+    def pairs(self) -> PhaseResult:
+        s, store = self.s, self.store
+        stage_hash, blocks, shard, digest, approximate = self._pair_plan()
+        assert self.center_state is not None
+        attempt = self.center_state.attempt_id
 
         todo = [
             b
@@ -413,11 +472,7 @@ class _Run:
         unfitted = s.unfitted()
         if unfitted:
             return PhaseResult("clusters", "not_run", "thresholds unfitted: " + ", ".join(unfitted))
-        digest = digest_of(
-            "dedup_clusters.input.v1",
-            self.center_state.attempt_id,
-            *[st.attempt_id for st in self.pair_states],
-        )
+        digest = self._clusters_digest()
         stage_hash = clusters_hash(s)
         verdict = store.resume_check(CLUSTERS_STAGE, shard_id_for(CLUSTERS_STAGE, "all"), stage_hash, digest)
         if verdict.done and verdict.state is not None:

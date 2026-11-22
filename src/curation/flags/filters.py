@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from fractions import Fraction
 from typing import Any
@@ -363,10 +363,14 @@ def filter_signals(f: FilterSettings) -> tuple[str, ...]:
     return ()
 
 
-def compute_flags(settings: FlagsSettings, x: Inputs) -> FlagsResult:
+def compute_flags(settings: FlagsSettings, x: Inputs, only: Collection[str] | None = None) -> FlagsResult:
+    """Every enabled filter, then `possible_dup`. `only` (the lazy election, T-030 Part 3): the filters outside it
+    are skipped without an outcome; `possible_dup` always runs. None runs them all."""
     rows: list[FlagRow] = []
     outcomes: list[FilterOutcome] = []
     for name, f in settings.filters.items():
+        if only is not None and name not in only:
+            continue
         if not f.enabled:
             outcomes.append(FilterOutcome(name, "disabled"))
             continue

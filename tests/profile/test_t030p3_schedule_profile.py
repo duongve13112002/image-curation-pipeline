@@ -84,9 +84,8 @@ def test_lazy_is_refused_in_fit_mode_and_names_the_key(root: Path, ready: dict[s
 
 
 @pytest.mark.parametrize("mode", ["score", "route", "decide"])
-def test_lazy_cannot_run_until_the_late_pass_exists(root: Path, ready: dict[str, Any], mode: str) -> None:
-    """UNFINISHED work of the T-030 Part 3 code turn: remove with the guard in `Config.check_mode` when the late pass,
-    the S5 split and the freshness chain are built. Until then a lazy run is refused, never run as eager."""
+def test_lazy_is_accepted_in_score_route_and_decide(root: Path, ready: dict[str, Any], mode: str) -> None:
+    """The late pass, the S5 split and the freshness chain exist: only `fit` refuses the lazy schedule."""
     set_path(ready, SCHEDULE_PATH, "lazy")
-    found = [p for p in problems_of(root, ready, mode) if p.path == SCHEDULE_PATH]
-    assert found and "late pass is not built" in found[0].message
+    assert not has_problem(problems_of(root, ready, mode), SCHEDULE_PATH)
+    assert not problems_of(root, ready, mode)  # nothing else of the ready profile depends on the mode

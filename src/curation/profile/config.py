@@ -194,19 +194,6 @@ class Config:
                     _mark(self.origins.get(SCHEDULE_PATH)),
                 )
             )
-        elif schedule_mode(self.values) == SCHEDULE_LAZY:
-            # UNFINISHED (T-030 Part 3 code turn, reported in tasks/active/T-030.md): the key, the partition and the lazy
-            # early hashes exist; the late pass, the S5 split and the freshness chain do not. A lazy run would skip the
-            # late heads, so it is refused here and in `gpu_pass.run.run_pass`, never run as eager.
-            problems.append(
-                Problem(
-                    "schedule",
-                    SCHEDULE_PATH,
-                    f"{SCHEDULE_PATH}: '{SCHEDULE_LAZY}' cannot run mode '{mode}' in this version: the late pass is not "
-                    f"built yet (T-030 Part 3); use {SCHEDULE_EAGER}",
-                    _mark(self.origins.get(SCHEDULE_PATH)),
-                )
-            )
         for ref in reads.refusals(self.values, mode):
             hint = SENTINEL_HINTS[ref.sentinel]
             note = f" [{ref.pending}]" if ref.pending else ""

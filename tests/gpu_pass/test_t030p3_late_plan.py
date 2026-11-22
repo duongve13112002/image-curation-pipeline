@@ -1,7 +1,7 @@
 """T-030 Part 3 (decision 425), code turn 2: the late planner and the pass spec of `gpu_pass.schedule.mode: lazy`.
 
 Covered here: the digest tags, `plan_late_jobs` over a really decoded synthetic tree, and the identity of the early
-and the late pass. The shared pass body and the late run are not built yet (tasks/active/T-030.md, turn 2).
+and the late pass. The shared pass body and the late run are tested in `test_t030p3_late_pass.py`.
 
 Platform note (Linux and Python 3.11): the decode pass runs inline in this process; no GPU, spawn or OS-specific call."""
 

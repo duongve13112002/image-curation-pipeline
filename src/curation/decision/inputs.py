@@ -23,6 +23,7 @@ from curation.concepts.tree.relations import Decision
 from curation.decode import IndexStale
 from curation.decode.index import index_digest, read_index
 from curation.decode.shard import STAGE as DECODE_STAGE
+from curation.flags.errors import FlagsError
 from curation.flags.tables import ALL_SHARD as S5_ALL_SHARD
 from curation.flags.tables import FLAGS_FILE as S5_FLAGS_FILE
 from curation.flags.tables import FLAGS_STAGE as S5_FLAGS_STAGE
@@ -187,10 +188,14 @@ class StorageDecisionInputs:
         *,
         chunk_set: str | None,
         rep_stage_hash: str,
+        lazy: Callable[[], tuple[ShardState, ShardState]] | None = None,
     ) -> None:
         """`rep_stage_hash` is the stage hash S5 commits the representative table under for THIS profile (`rep_hash`,
-        `flags/run.py`); the table is data-root wide, so it is read only when its state carries that hash (R-031)."""
+        `flags/run.py`); the table is data-root wide, so it is read only when its state carries that hash (R-031).
+        `lazy` (`gpu_pass.schedule.mode: lazy` only, T-030 Part 3): returns the (election, `flags`) states when the
+        whole lazy chain is current, or raises; the two tables are then read only from those attempts."""
         self.store, self.source_ids, self.concepts = store, tuple(source_ids), concepts
+        self._lazy = lazy
         self.chunk_set = chunk_set  # `vlm.stage.chunk_set`: required (no default), None is the unnamed layout
         self.rep_stage_hash = rep_stage_hash
         self._relations = relations
@@ -214,7 +219,24 @@ class StorageDecisionInputs:
         state = self.store.read_state(stage, shard_id_for(stage, shard))  # the id the writing stage used
         if state is None:
             raise DecisionNotRun(f"the {what} stage has not committed")
+        if stage == FLAGS_STAGE:
+            self._lazy_check(state, 1, "`flags`")
         return state
+
+    def _lazy_check(self, state: ShardState, which: int, what: str) -> None:
+        """Lazy schedule: the committed state must be the one the freshness chain finds current now (election: 0,
+        `flags`: 1), so a `flags` table made from an older election is never decided on. Nothing under eager."""
+        if self._lazy is None:
+            return
+        try:
+            current = self._lazy()[which]
+        except FlagsError as exc:
+            raise DecisionNotRun(str(exc)) from exc
+        if current.attempt_id != state.attempt_id:
+            raise DecisionInputError(
+                f"the {what} table changed while it was checked (attempt {current.attempt_id} is current, "
+                f"{state.attempt_id} was read); run the stage again"
+            )
 
     def _rep_state(self) -> ShardState:
         """The representative state of this run: the first call reads the committed state, refuses it unless it was built
@@ -233,6 +255,7 @@ class StorageDecisionInputs:
                 f"the representative table changed during this run (attempt {pinned.attempt_id} was read first, "
                 f"{state.attempt_id} is committed now); run the stage again"
             )
+        self._lazy_check(state, 0, "representative")
         self._rep_pinned = state
         return state
 

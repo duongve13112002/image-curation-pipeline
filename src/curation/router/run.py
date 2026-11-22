@@ -180,16 +180,32 @@ def source_ctx(inputs: RouterInputs, source_id: str) -> SourceCtx:
     )
 
 
-def run_router(
+@dataclass
+class RoutingPlan:
+    """What S6 will write for the current inputs: the stage hash and one job per routing shard (the orphan shard, known
+    only after the routing, is not in it). One rule for the run and for `routing_current`."""
+
+    ctxs: dict[str, SourceCtx]
+    cal: Calibrator | None
+    refcal: ReferenceCalibrator | None
+    shash: str
+    base_digest: str
+    reps: pa.Table | None
+    reps_by_source: dict[str, list[dict[str, Any]]]
+    related: dict[str, Any]
+    warnings: list[str]
+    jobs: list[tuple[str, str | None, str, str]]  # (source, S3 shard or None, route shard id, input digest)
+
+
+def plan_routing(
     store: Storage,
     settings: RouterSettings,
     inputs: RouterInputs,
-    *,
-    relations: Relations | None = None,
-) -> RouterSummary:
-    """Route every cluster. `relations(source_id)` returns the concept-ordinal pairs whose relation drops a candidate
-    (the concept tree, T-010); `None` means no relations exist yet: candidates stay unfiltered (more calls, never a lost
-    concept) and the summary carries the `RELATIONS_ABSENT` warning."""
+    relations: Relations | None,
+    read_representatives: bool = True,
+) -> RoutingPlan:
+    """The identity of the routing of the current inputs. `read_representatives=False` (the currency check) reads no
+    representative row: the jobs' digests need only the input attempts."""
     ctxs: dict[str, SourceCtx] = {
         s.id: source_ctx(inputs, s.id) for s in settings.sources if s.mode == FOLDER
     }
@@ -203,9 +219,9 @@ def run_router(
             refcal = load_reference_calibrator(store, settings, model_id=inputs.model_id())
     shash = stage_hash(settings, cal, refcal)
     base_digest = inputs.digest()
-    reps = inputs.representatives()
+    reps = inputs.representatives() if read_representatives else None
     reps_by_source: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for row in reps.to_pylist():
+    for row in reps.to_pylist() if reps is not None else []:
         reps_by_source[row["source_id"]].append(row)
     related = {sid: relations(sid) for sid in folder_sources} if relations is not None else {}
     warnings = [RELATIONS_ABSENT] if relations is None and folder_sources else []
@@ -234,6 +250,66 @@ def run_router(
                 jobs.append((src.id, shard, route_shard_id(src.id, shard), digest_parts(*parts)))
         else:
             jobs.append((src.id, None, free_shard_id(src.id), digest_parts(base_digest, src.id, "free")))
+    return RoutingPlan(
+        ctxs, cal, refcal, shash, base_digest, reps, dict(reps_by_source), related, warnings, jobs
+    )
+
+
+def routing_current(
+    store: Storage,
+    settings: RouterSettings,
+    inputs: RouterInputs,
+    *,
+    relations: Relations | None = None,
+) -> None:
+    """Refuse (`RouterInputError`) unless every routing shard S6 would write for the current inputs is committed under
+    the hash and digest S6 would give it (T-030 Part 3: S7 under `gpu_pass.schedule.mode: lazy` routes nothing made
+    from an older election). Reads states and the calibrators; computes and writes nothing. The orphan shard is covered
+    by the index check of `RoutingReader`: the index lists the attempts of one finished run."""
+    plan = plan_routing(store, settings, inputs, relations, read_representatives=False)
+    for _, _, shard_id, digest in plan.jobs:
+        state = store.read_state(STAGE, shard_id)
+        if state is None or state.stage_hash != plan.shash or state.input_digest != digest:
+            raise RouterInputError(
+                f"routing shard {shard_id} is not committed for the current representatives, S3 scores and profile; "
+                "run stage S6 again (`python -m curation route`)"
+            )
+
+
+class CurrentRoutingReader:
+    """The S7 routing reader of a lazy profile: `routing_current` first, then the wrapped `RoutingReader`."""
+
+    def __init__(
+        self,
+        reader: Callable[[], tuple[list[pa.Table], str]],
+        store: Storage,
+        settings: RouterSettings,
+        inputs: RouterInputs,
+        relations: Relations | None = None,
+    ) -> None:
+        self._reader, self._store, self._settings = reader, store, settings
+        self._inputs, self._relations = inputs, relations
+
+    def __call__(self) -> tuple[list[pa.Table], str]:
+        routing_current(self._store, self._settings, self._inputs, relations=self._relations)
+        return self._reader()
+
+
+def run_router(
+    store: Storage,
+    settings: RouterSettings,
+    inputs: RouterInputs,
+    *,
+    relations: Relations | None = None,
+) -> RouterSummary:
+    """Route every cluster. `relations(source_id)` returns the concept-ordinal pairs whose relation drops a candidate
+    (the concept tree, T-010); `None` means no relations exist yet: candidates stay unfiltered (more calls, never a lost
+    concept) and the summary carries the `RELATIONS_ABSENT` warning."""
+    plan = plan_routing(store, settings, inputs, relations)
+    ctxs, cal, refcal, shash, base_digest = plan.ctxs, plan.cal, plan.refcal, plan.shash, plan.base_digest
+    reps_by_source, related, warnings, jobs = plan.reps_by_source, plan.related, plan.warnings, plan.jobs
+    assert plan.reps is not None
+    reps = plan.reps
 
     def work(job: tuple[str, str | None, str, str]) -> ShardResult:
         sid, s3_shard, shard_id, digest = job

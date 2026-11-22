@@ -38,6 +38,8 @@ class PassSpec:
     safe_point: str
     # the late pass: every job must name its contents, so a whole-shard image job can never reach it
     selected_only: bool = False
+    # the code version written in a shard's meta; None: the early pass's, as before the field existed
+    code_version: str | None = None
 
 
 def early_spec(settings: GpuPassSettings) -> PassSpec:
@@ -90,4 +92,5 @@ def late_spec(settings: GpuPassSettings) -> PassSpec:
         view,
         LATE_SAFE_POINT,
         selected_only=True,
+        code_version=LATE_CODE_VERSION,
     )
