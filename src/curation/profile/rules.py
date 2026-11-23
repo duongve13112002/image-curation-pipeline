@@ -22,8 +22,10 @@ from .adopt import adopt_problems
 from .enums import (
     CONTEXT_PROMPT_ID,
     CONTEXT_SCHEMA_ID,
+    DEDUP_FITTED_PREFIXES,
     EMBEDDING_FITTED_PREFIXES,
     EMBEDDING_TEXT_PAIRS,
+    FIT_START_INPUTS,
     GPU_PROMPTED_ADAPTERS,
     GPU_VECTOR_ADAPTERS,
     ONNX_ADAPTERS,
@@ -868,6 +870,11 @@ def _fitted_record_problems(
     )
     if problem is not None:
         problems.append(problem)
+    problem = _dedup_binding_problem(
+        v, record, sorted(k for k in bound if k.startswith(DEDUP_FITTED_PREFIXES))
+    )
+    if problem is not None:
+        problems.append(problem)
     return problems
 
 
@@ -928,6 +935,46 @@ def _embedding_binding_problem(v: dict[str, Any], record: dict[str, Any], depend
         return (
             f"{dependent} were fitted on embedding model {fitted[0]!r} ({fitted[1]}@{fitted[2]}), but this profile's "
             f"embedding.main_model.chosen is {shown}: refit them on the chosen model (R-004)"
+        )
+    return None
+
+
+def copy_descriptor_identity(values: Mapping[str, Any]) -> dict[str, Any] | None:
+    """T-RESID (P5): the copy descriptor (SSCD) a profile names, as the fit record writes it: `model` (the key of `models`),
+    `repository`, `revision` and `files` ({path: sha256}); None when the profile names none. One definition for the fit
+    writer (`curation.fit.inputs`) and the loader check below."""
+    section = values.get("embedding")
+    descriptor = section.get("copy_descriptor") if isinstance(section, Mapping) else None
+    key = descriptor.get("model") if isinstance(descriptor, Mapping) else None
+    registry = values.get("models")
+    entry = registry.get(key) if isinstance(registry, Mapping) and isinstance(key, str) else None
+    if not isinstance(entry, Mapping):
+        return None
+    files = entry.get("files")
+    held = {
+        str(f["path"]): str(f["sha256"])
+        for f in (files if isinstance(files, Sequence) and not isinstance(files, str) else ())
+        if isinstance(f, Mapping) and "path" in f and "sha256" in f
+    }
+    return {
+        "model": key,
+        "repository": entry.get("repository"),
+        "revision": entry.get("revision"),
+        "files": held,
+    }
+
+
+def _dedup_binding_problem(v: dict[str, Any], record: dict[str, Any], dependent: list[str]) -> str | None:
+    """T-RESID (P5): values fitted on the copy descriptor's scores hold for that model file only. A record that names it
+    (`dedup_model`) must equal the profile's descriptor; a record without the field is an older record and stays readable."""
+    named = record.get("dedup_model")
+    if not dependent or named is None:
+        return None
+    current = copy_descriptor_identity(v)
+    if named != current:
+        return (
+            f"{dependent} were fitted on copy descriptor {named!r}, but this profile's embedding.copy_descriptor is "
+            f"{current!r}: refit them on the configured descriptor (R-004)"
         )
     return None
 
@@ -1033,6 +1080,37 @@ def _fitted(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
     for i, rel in enumerate(block.get("evidence") or []):
         for problem in _evidence_problems(v, origin, keys, root, rel, None, ctx.inherited):
             _err(ctx, "cross", f"fitted.evidence[{i}]", problem)
+
+
+@rule(
+    "fit_value_provenance",
+    "a purpose-production profile types no value for a key its chain root holds as a fit-written sentinel (fit_from_gt, fit_from_audit) unless the key is listed in `fitted.keys` (so its fit record is checked) or is an operating point; the fit's start inputs (enums.FIT_START_INPUTS) are the user's and stay typeable (T-RESID, T-DEVPROV Q3, R-004)",
+)
+def _fit_value_provenance(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
+    named = ctx.root_fit_sentinels
+    if not named or v.get("purpose") != "production":
+        return
+    block, fit = v.get("fitted"), v.get("fit")
+    listed = block.get("keys") if isinstance(block, dict) else None
+    points = fit.get("operating_points") if isinstance(fit, dict) else None
+    bound = {k for k in listed if isinstance(k, str)} if isinstance(listed, list) else set()
+    for entry in points if isinstance(points, list) else []:
+        keys = entry.get("keys") if isinstance(entry, dict) else None
+        if isinstance(keys, list):
+            bound.update(k for k in keys if isinstance(k, str))
+    for key, sentinel in sorted(named.items()):
+        if key in bound or key in FIT_START_INPUTS:
+            continue
+        exists, got = _value_at(v, key)
+        if exists and got is not INVALID and not isinstance(got, Sentinel):
+            _err(
+                ctx,
+                "cross",
+                key,
+                f"a purpose-production profile types {got!r} for a key the root profile leaves to the fit ({sentinel}): "
+                "bind it with `fitted` (a fit record checked by the loader) or name it in `fit.operating_points`, never "
+                "copy a fitted value by hand (R-004)",
+            )
 
 
 # protocol-bound: a bounded parser limit for the dev-fitted overlay a `production_use` block names (a small YAML file)

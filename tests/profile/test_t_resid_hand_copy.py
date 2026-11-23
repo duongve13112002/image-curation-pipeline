@@ -1,0 +1,135 @@
+"""T-RESID item 1 (T-DEVPROV Q3, R-004): a purpose-production profile types no value for a key its chain root leaves to the fit,
+unless `fitted.keys` binds it or it is an operating point; the fit's start inputs stay typeable. Real loader, a root file
+and a child built by `ready_data`."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from curation.profile import ProfileError, load_profile
+from curation.profile.enums import FIT_START_INPUTS
+from profile_helpers import ready_data, set_path, write_profile
+
+FITTED_KEY = "filters.aspect.flag_above"
+TYPED = 3.0
+MESSAGE = r"types 3\.0 for a key the root profile leaves to the fit \(fit_from_gt\)"
+
+
+def child_of_root(
+    root: Path,
+    *,
+    sentinel: str = "fit_from_gt",
+    purpose: str = "production",
+    key: str = FITTED_KEY,
+    value: Any = TYPED,
+) -> dict[str, Any]:
+    """A root file holding `key` as a fit-written sentinel, and a child (purpose `purpose`) that types a value for it."""
+    base = ready_data(root)
+    set_path(base, key, sentinel)
+    write_profile(root, base, "base.yaml")
+    child: dict[str, Any] = {
+        "schema_version": base["schema_version"],
+        "extends": "base.yaml",
+        "status": "ready",
+    }
+    child["purpose"] = purpose
+    set_path(child, key, value)
+    return child
+
+
+def load(root: Path, child: dict[str, Any], name: str = "child.yaml") -> Any:
+    return load_profile(write_profile(root, child, name), project_root=root)
+
+
+def test_a_typed_value_over_a_root_sentinel_is_refused_in_a_production_profile(root: Path) -> None:
+    with pytest.raises(ProfileError, match=MESSAGE) as caught:
+        load(root, child_of_root(root))
+    assert [p.path for p in caught.value.problems] == [FITTED_KEY]
+
+
+def test_the_audit_sentinel_is_refused_too(root: Path) -> None:
+    key = "dedup.near_dup.phash_hamming_max"
+    with pytest.raises(
+        ProfileError, match=r"types 6 for a key the root profile leaves to the fit \(fit_from_audit\)"
+    ):
+        load(root, child_of_root(root, sentinel="fit_from_audit", key=key, value=6))
+
+
+def test_a_smoke_profile_may_type_it(root: Path) -> None:
+    config = load(root, child_of_root(root, purpose="smoke"))
+    assert config.get(FITTED_KEY) == TYPED
+
+
+def test_a_bench_sentinel_is_not_a_fit_written_one(root: Path) -> None:
+    """Other producers (`fit_from_bench`) keep their own provenance; only the fit mode's sentinels are guarded."""
+    base = ready_data(root)
+    set_path(base, FITTED_KEY, "fit_from_bench")
+    write_profile(root, base, "base.yaml")
+    child: dict[str, Any] = {
+        "schema_version": base["schema_version"],
+        "extends": "base.yaml",
+        "status": "ready",
+    }
+    set_path(child, FITTED_KEY, TYPED)
+    assert load(root, child).get(FITTED_KEY) == TYPED
+
+
+def test_a_one_file_profile_has_no_root_apart_from_itself(root: Path) -> None:
+    data = ready_data(root)
+    data["purpose"] = "production"
+    assert load(root, data, "single.yaml").get(FITTED_KEY) is not None
+
+
+def test_a_fitted_key_list_binds_the_value_to_its_record(root: Path) -> None:
+    """Listing the key sends it to the fit-record rule: with no record the profile is refused by that rule, not this one."""
+    child = child_of_root(root)
+    child["fitted"] = {
+        "origin": "dev",
+        "evidence": ["evidence/fit/none/fit_evidence.md"],
+        "keys": [FITTED_KEY],
+    }
+    with pytest.raises(ProfileError) as caught:
+        load(root, child)
+    assert not any("leaves to the fit" in p.message for p in caught.value.problems)
+    assert any(p.path.startswith("fitted.") for p in caught.value.problems)
+
+
+def test_an_operating_point_may_be_typed(root: Path) -> None:
+    key = "concepts.health.min_coherence"
+    child = child_of_root(root, key=key)
+    child["fit"] = {
+        "operating_points": [{"keys": [key], "decision": 245, "source": "evidence/fit/x/fit_evidence.md"}]
+    }
+    set_path(child, key, 0.9)
+    config = load(root, child)
+    assert config.get(key) == 0.9
+
+
+@pytest.mark.parametrize("key", FIT_START_INPUTS)
+def test_the_start_inputs_stay_typeable(root: Path, key: str) -> None:
+    """Non-default override for the exemption: each start input typed in a production child loads."""
+    child = child_of_root(root, key=key)
+    value = get_current(ready_data(root), key)
+    set_path(child, key, value)
+    assert load(root, child).get(key) == value
+
+
+def get_current(data: dict[str, Any], dotted: str) -> Any:
+    cur: Any = data
+    for part in dotted.split("."):
+        cur = cur[part]
+    return cur
+
+
+def test_the_shipped_production_profiles_load() -> None:
+    """The repository's own production chain (proposal, fitted, deploy example) keeps loading under the rule."""
+    repo = Path(__file__).resolve().parents[2]
+    for name in (
+        "configs/curation.server.proposal.yaml",
+        "configs/curation.server.fitted.yaml",
+        "configs/curation.server.deploy.example.yaml",
+    ):
+        load_profile(repo / name, project_root=repo)

@@ -20,6 +20,7 @@ from typing import Any
 
 from curation.ground_truth import LoadedScenario, load_scenario
 from curation.ground_truth.hooks import concept_reference_rows
+from curation.profile.rules import copy_descriptor_identity
 from curation.source_mode import ROOT_FOLDER
 
 from .dedup import DupData, DupGroup, DupPair
@@ -485,4 +486,6 @@ def load_inputs(
         kinds[sid] == KIND_NEAR_DUP for sid in live
     ):  # live holds near-dup scenarios only for the dedup family
         dup = dup_data(rows, _read_audit(store, config), _group_cosines(store, config))
+        # T-RESID (P5): the record names the copy descriptor the audit's cosines came from (the loader compares it)
+        info["dedup_model"] = copy_descriptor_identity(config.values)
     return FitInputs(images, items, dup, info)
