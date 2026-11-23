@@ -1,0 +1,74 @@
+# T-CIFIX6: Linux-only CI failures on `986c46d` (run 45247214671)
+
+Kind: code. R-IDs: R-031, R-040. Decisions 75, 76, 429, 432, 456. Base: main `99166e7`.
+
+## Observed (CI run 45247214671, ubuntu-latest, Python 3.11 and 3.12 identical; both windows-latest jobs passed)
+
+Source: `gh run view 45247214671 --log-failed`, PM copy `.tmp/pm-state/ci-45247214671-failed.log` in the main checkout.
+
+| # | Job | Test | Failure |
+|---|---|---|---|
+| F1 | data | `tests/gpu_pass/test_fix7_children.py::test_r7_2_the_vram_report_names_the_probe_not_seen_to_exit` | `assert -9 is None`, where `-9 = FaultPopen.poll()` (the probe was really killed) |
+| F2 | data | `tests/gpu_pass/test_fix7_children.py::test_r7_2_a_terminal_in_the_reap_is_ranked_and_never_dropped_behind_the_kill_error` | `'PermissionError: probe kill refused'` missing from the record (`raised while cleaning up after: OSError: OSError: probe pipe failed ... exit unknown, signal settled, stdout=closed ..., stderr=closed ...`) |
+| F3 | data | `tests/gpu_pass/test_fix8_helpers.py::test_r8_1_a_terminal_in_the_last_exit_read_is_ranked_and_the_probe_stays_owned` | `'SystemExit: 9'` and `'PermissionError: probe kill refused'` missing (`ending the VRAM probe failed: KeyboardInterrupt: ...`) |
+| F4 | pipeline | `tests/stages/test_index_and_resume.py::test_no_index_is_written_when_a_shard_fails` | xdist `[gw0] node down: keyboard-interrupt`, "worker 'gw0' crashed" |
+
+Data job totals: 3 failed, 924 passed, 19 skipped. Pipeline job: 1 failed, 241 passed (3.12) and 245 passed (3.11).
+
+PM lead (assumption, not verified): on Linux the kill goes through `signal.pidfd_send_signal` (`src/curation/cancel.py:438-439`), so a test that injects a fault on `Popen.kill`/`poll` may never see it there, while Windows takes the `Popen` path. F4 shows a real `KeyboardInterrupt` reaching the pytest worker process on Linux: check whether any teardown or cancel path signals the own process, its group or the main thread (`cancel.py:109-129`, `:753`, `review/process.py:284,338`).
+
+## Local test record (Windows, `986c46d`)
+
+Group suite: 11,385 passed, 39 skipped, 1 failed (`experiments/aesthetic/test_head_binding.py` flake), 1 error (moto `storage-` leak). These four tests pass on Windows.
+
+## Worker sections
+
+(root cause per failure, fix, tests, audit, handoff labels: written by the worker below)
+
+### Root cause (written before any fix; source of `99166e7`, CI log `.tmp/pm-state/ci-45247214671-failed.log`)
+
+**F1-F3: the test fault models only the win32 kill path (test defect, not product).** Source-verified:
+- The VRAM probe is a standalone custody child: `src/curation/external.py:149-167` (`children.starting(..., standalone=True)`, `slot.adopt(proc)`) -> `cancel.Child.capture` (`src/curation/cancel.py:474-478`) opens a pidfd on Linux for any `Popen` instance, `FaultPopen` included.
+- `Child._signal` (`cancel.py:438-441`) then kills with `signal.pidfd_send_signal(self._pidfd, SIGKILL)` on Linux and calls `self.handle.kill()` only elsewhere. The tests inject `PermissionError("probe kill refused")` on `FaultPopen.kill`, which Linux never calls: the kill really succeeds.
+- Log evidence: F1 `assert -9 is None`, `-9 = FaultPopen.poll()` (log line 80): the child died of SIGKILL. F2/F3: the notes hold the pipe and terminal diagnostics but no `PermissionError` (lines 112, 167); F3's pytest explanation shows both operands of the `and`, so `SystemExit: 9` was present and only the kill error was missing. One cause for all three.
+- Product on Linux records a kill error the same way (`cancel.py:442-459` catches `BaseException` from either branch): no dropped error. Stdlib check (installed 3.12.10 `Lib/subprocess.py:2176-2216`): POSIX `Popen.kill` -> `send_signal` -> `os.kill(pid, sig)`, never `pidfd_send_signal`, so a test patch of `signal.pidfd_send_signal` cannot affect the test cleanup `REAL_POPEN.kill`.
+- Sibling: `test_r7_2_a_probe_that_survives_its_kill_never_stalls_the_caller_behind_a_pipe_close` (fix7:81) has the same fault and passes on Linux only through its `"signal pending" or ...` branch, without exercising the refused kill.
+
+**F4: a pass-internal stop is reported as a cooperative cancellation, which is a `KeyboardInterrupt` (product defect, P1).** Source-verified; no signal is involved:
+- `cancel.Cancelled` subclasses `KeyboardInterrupt` (`cancel.py:68`). pytest re-raises a `KeyboardInterrupt` from a test call and ends the session as interrupted; xdist reports exit status 2 as `node down: keyboard-interrupt` (log line 523, 687). This is the only thing that reaches the worker: no `os.kill`/`killpg`/`raise_signal`/`interrupt_main` exists on the decode path (grep of `src/`), and no test under `tests/stages` sends SIGINT.
+- Path: consumer A's `read_and_hash` raises `RuntimeError("disk on fire")` -> `fail` (`src/curation/decode/run.py:285-290`) stops the pass `StopClock` first. Consumer B, waiting in `Completion._wait(consuming=True)` (`src/curation/storage/completion.py:84-86`), sees `clock.cutoff is not None` and raises `Cancelled("stopped while waiting for ...")`, although no stop was recorded (`cancel.first_stop()` is None). `Teardown.resolve` (`teardown.py:775-778`) ranks the first terminal above every error, so the pass raises `Cancelled` instead of the `RuntimeError`: the test's `pytest.raises(RuntimeError)` lets it through.
+- Linux-only by timing, not by a platform branch: it needs B to be inside a consuming wait when A stops the clock (two consumers, `prefetch_shards`). The Windows runs finished B's wait first; both Linux jobs hit it. Also `fail` appends after stopping, so B's error can even precede A's in `errors`.
+- Same class audited: `vlm/stage.py:1000` stops its clock only on `close` (cleanup, no competing error ranking change needed). `review/process.py:284,338` kill a child's own process group (`os.killpg(self._pgid|pid, SIGKILL)`, the child's group from `start_new_session`), never group 0 or the own pid. `cancel.py:753` only ignores SIGINT. No self-signalling found.
+
+### Fix
+
+- **F4 (product)** `src/curation/storage/completion.py` `_wait`: a consuming wait raises `Cancelled` only for a recorded stop (`cancel.first_stop()`); a stop of the owner's `StopClock` alone raises `Unsettled("<name> abandoned: its owner stopped after a failure")` (an ordinary `StorageError`), still after `discard()`. `src/curation/decode/run.py` `fail`: the projected error is appended before the clock and `stop` are set (in `finally`), so an error the stop induces in another thread always lists after its cause and `Teardown.resolve` (no terminal) picks the cause. Behaviour under a real stop (press or `cancel.request`) is unchanged.
+- **F1-F3 and sibling (test)** `tests/gpu_pass/probe_fixture.py` `refuse_custody_kill(monkeypatch, error)`: on Linux it patches `signal.pidfd_send_signal` (the arm `Child._signal` takes) to raise the same error; no-op elsewhere. Called next to the `kill` fault in fix7 `test_r7_2_a_probe_that_survives_its_kill_...`, `test_r7_2_the_vram_report_names_...`, `test_r7_2_a_terminal_in_the_reap_...` and fix8 `test_r8_1_a_terminal_in_the_last_exit_read_...`. No assertion changed, no skip.
+- New `tests/storage/test_cifix6_completion.py`: a clock-only stop raises `Unsettled` (not a `KeyboardInterrupt`), discards the completion and loses to the cause in `Teardown.resolve`; a recorded stop still raises `Cancelled`.
+
+### Checks (Windows, worktree bytes)
+
+- Memory before tests: free RAM 14.8 GB, free commit 22.9 GB. Import origin: worktree `src/curation`.
+- Suites once (`-n 2`, through `test_slot.py`): `tests/storage` 671 passed, 4 skipped; `tests/stages` 362 passed, 1 skipped (a first run failed 4 tests only because my basetemp made a 260-char path: `StorageKeyError ... over the Windows limit of 259`; rerun with a short basetemp green); fix7 12 passed; fix8 15 passed; `tests/vlm` 922 passed, 1 skipped.
+- 10x loop (`.tmp/cifix6/run.sh`), each CI tree its own session: gpu_pass 27 passed x10; storage+stages 26 passed x10.
+- Mutants (`.tmp/cifix6/mutants.py`, scratch copy of `src/`, `-o pythonpath=` override): M1 clock stop raises `Cancelled` again (the base behaviour) KILLED; M2 clock-only branch dropped KILLED; M3 recorded stop not `Cancelled` KILLED; M4 abandon without discard KILLED (after adding the discard assertion; it survived first).
+- `ruff check`: `All checks passed!`; `ruff format --check`: `6 files already formatted` (and `1 file already formatted` after the last edit); `mypy --platform win32` and `--platform linux`: `Success: no issues found in 6 source files`.
+- `not_run`: config sweep and `test_config_key_effect.py` (no `configs/` key changed); digest-pin suites (no pinned digest input changed); a mutant of the `fail` ordering in `decode/run.py` (no deterministic test orders two consumer failures; covered only by reasoning and the Linux CI test).
+
+**Only Linux CI can prove:** the `refuse_custody_kill` arm in the four gpu_pass tests above (no pidfd on win32), and `tests/stages/test_index_and_resume.py::test_no_index_is_written_when_a_shard_fails` under the Linux timing that exposed F4.
+
+### Configuration audit
+
+No profile value, `configs/` key or default added or changed. Retained literals in the changed path: the `Unsettled` message text (`protocol-bound`: diagnostic wording); `INTERVAL_S`, `WAIT_S` in the new test (`test-only`). No row is missing.
+
+### Noticed, not done
+
+- With gpu_pass and stages test files in one `-n 2` session, `test_fix8_helpers.py::test_r8_3_contending_observers_do_not_dispatch_another_close` failed every time (`(row,) = timing.unsettled()`: more than one row, a cross-test leak of the process-global `timing` registry). Not CI's grouping (each tree is its own session), passes serially and per tree; not shown to come from this change (whose Windows test edits are no-ops). Not bisected.
+- Scratch removed: the deleted basetemps held directory links that `tests/storage/test_storage_owned_names.py` creates (`alias`, `view`); their targets are siblings inside the same basetemp root.
+
+### Handoff
+
+- **Current status:** fixes and tests written, all local checks green; not committed; Linux arms unproven until CI.
+- **What was already done:** root cause F1-F4 with source and log lines; product fix for F4, test fix for F1-F3 plus one sibling; new F4 unit tests; suites, 10x loop, 4 mutants, ruff, format, mypy (both platforms).
+- **What the next agent must do:** review the delta; the PM commits and runs CI on both platforms to prove the Linux arms; decide whether the `timing.unsettled` cross-test leak needs a task.
+- **What must not be repeated:** do not re-derive the root cause; do not run mutants without `-o pythonpath=<scratch src>` (pyproject `pythonpath = ["src"]` wins over `PYTHONPATH`); keep basetemps short on Windows (259-char limit).

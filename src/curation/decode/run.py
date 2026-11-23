@@ -283,11 +283,14 @@ def _run_pass(store: Storage, settings: DecodeSettings, *, pool: DecodeBackend |
     lock = threading.Lock()
 
     def fail(exc: BaseException) -> None:
-        stop_clock.stop()
-        stop.set()
-        projected = _decode_failure(exc)
-        with lock:
-            errors.append(projected)
+        # recorded before the stop, so the error a stop induces in another thread always lists after its cause
+        try:
+            projected = _decode_failure(exc)
+            with lock:
+                errors.append(projected)
+        finally:
+            stop_clock.stop()
+            stop.set()
 
     def produce(source_id: str, spec_index: int, place: str) -> None:
         try:
