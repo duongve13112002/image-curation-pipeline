@@ -232,7 +232,7 @@ def _verify(s: UnsafeBenchSettings, store: Storage, project_root: Path) -> list[
             raise BuildError(f"unsafebench: the {side} file does not match its recorded size and SHA-256")
         return side, path, size, digest
 
-    return store.map_reads(check, items)
+    return store.map_reads(check, items, preserve=(BuildError,))
 
 
 def _scan(

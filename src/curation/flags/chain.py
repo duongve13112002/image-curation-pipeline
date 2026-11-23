@@ -316,9 +316,11 @@ class PinnedInputs(StorageFlagInputs):
 
     def _score_tables(self, source: str) -> list[Any]:
         early = next(s.early for s in self.snapshot.sources if s.source_id == source)
-        tables = _pooled(self.settings.workers, lambda pin: self._read_scores(pin, False), early)
+        tables = _pooled(self.store, self.settings.workers, lambda pin: self._read_scores(pin, False), early)
         if self.with_late:
             assert self.snapshot.late is not None
             late = [pin for pin in self.snapshot.late if pin[0].source_id == source]
-            tables += _pooled(self.settings.workers, lambda pin: self._read_scores(pin, True), late)
+            tables += _pooled(
+                self.store, self.settings.workers, lambda pin: self._read_scores(pin, True), late
+            )
         return tables

@@ -34,7 +34,7 @@ def cal_storage(spec: Any) -> StorageSettings:
         "data_root": "r/c",
     }  # short names: the Windows path limit counts the whole key
     values["scratch"] = {**spec["storage"]["scratch"], "path": "r/s"}
-    return StorageSettings.from_values(values, resume=True)
+    return spec.storage_settings(values)
 
 
 @pytest.fixture(scope="module")

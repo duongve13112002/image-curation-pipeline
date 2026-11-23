@@ -32,6 +32,7 @@ def storage_values(
         "data_root": str(root / "data") if backend == "posix" else "s3://bucket-a/prefix",
         "backend": backend,
         "capabilities": "probed_at_start",
+        "map_timeout_s": 30,
         "object": {
             "endpoint_url": endpoint,
             "region": "us-east-1",
@@ -76,7 +77,7 @@ def override(values: dict[str, Any], dotted: str, value: Any) -> dict[str, Any]:
 
 
 def settings_of(values: dict[str, Any], *, resume: bool = True) -> StorageSettings:
-    return StorageSettings.from_values(values, resume=resume)
+    return StorageSettings.from_values(values, teardown_timeout_s=5, resume=resume)
 
 
 def write_key_file(root: Path, access: str = "dummy-access", secret: str = "dummy-secret") -> Path:

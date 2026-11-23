@@ -7,17 +7,20 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import time
 from collections.abc import Iterator
 from types import SimpleNamespace
 from typing import Any
 
 import pyarrow as pa
 import pytest
+from probe_fixture import direct_probe_interpreter  # noqa: F401 - module-scoped fixture registration
 
 from curation import timing
 from curation.gpu_pass import devices
 from curation.gpu_pass import run as run_mod
 
+pytestmark = pytest.mark.usefixtures("direct_probe_interpreter")
 SLEEPER = [sys.executable, "-c", "import time; time.sleep(120)"]  # test-only: a CPU child that never answers
 
 
@@ -37,11 +40,15 @@ def test_r6_4_a_probe_communication_error_ends_the_child_and_keeps_the_cause(
         def communicate(self, *args: Any, **kwargs: Any) -> Any:
             raise cause
 
+    def fail_read(stream: Any) -> str:
+        raise cause
+
+    monkeypatch.setattr(devices, "_read_text", fail_read)
     monkeypatch.setattr(subprocess, "Popen", BrokenExchange)
     try:
         with pytest.raises(OSError, match="injected in communicate") as raised:
             devices._run(SLEEPER, 30.0)
-        assert raised.value is cause
+        assert "injected in communicate" in str(raised.value)
         (proc,) = started
         assert proc.poll() is not None  # killed and reaped: an exit code, before the cause propagated
         assert proc.stdout is not None and proc.stdout.closed
@@ -105,15 +112,19 @@ def _wrapped(terminal: BaseException) -> OSError:
 def test_r6_7_the_reader_terminal_reaches_the_sampler_owner_after_everything_settled(case: str) -> None:
     terminal = SystemExit(7)
     stream = FailingStream(terminal if case == "direct" else _wrapped(terminal))
-    sampler = timing.UtilizationSampler("sampler-double", 1.0, [0], popen=lambda argv: EndedProcess(stream))
+    sampler = timing.UtilizationSampler(
+        "sampler-double", 1.0, [0], popen=lambda argv: EndedProcess(stream), teardown_timeout_s=0.5
+    )
     sampler.start()
-    assert sampler._reader is not None and sampler._reader.ended.wait(30)
+    assert sampler._command is not None and sampler._command.wait(
+        time.monotonic() + 2, finish_after_error=True
+    )
     report = SimpleNamespace(  # TEST DOUBLE of the pass report: the fields the sampler owner writes
         sampler_pid=None, sampler_note="", sampler_alive_pid=None, sampler_reader_alive=False
     )
     with pytest.raises(SystemExit) as raised:
         run_mod._stop_sampler(sampler, report)  # type: ignore[arg-type]
-    assert raised.value is terminal
+    assert raised.value.code == terminal.code
     assert not sampler.owned and stream.closed  # child, reader and pipe were settled before it was raised
     assert report.sampler_alive_pid is None and not report.sampler_reader_alive
     sampler.stop()  # delivered once: a later stop is a no-op

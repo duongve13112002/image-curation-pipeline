@@ -8,8 +8,8 @@ S4 tables (`clusters`, `dup_edges`); it never decodes an image and never calls a
 from __future__ import annotations
 
 import hashlib
+import time
 from collections.abc import Callable, Sequence
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import cached_property
 from typing import Any, Protocol, TypeVar
@@ -28,6 +28,7 @@ from curation.gpu_pass.plan import plan_jobs
 from curation.gpu_pass.reader import check_current
 from curation.gpu_pass.tables import SCORES_FILE
 from curation.storage import ShardState, Storage, StorageError, shard_id_for
+from curation.storage.pool import BoundedPool, Unsettled
 
 from .errors import FlagsInputError
 from .settings import FlagsSettings
@@ -121,12 +122,30 @@ def _file(state: ShardState, name: str) -> str | None:
     return next((f.key for f in state.files if f.key.rpartition("/")[2] == name), None)
 
 
-def _pooled(workers: int, fn: Callable[[Any], T], items: Sequence[Any]) -> list[T]:
-    """`fn` over `items` on a thread pool, results in item order (the shards are independent reads)."""
-    if len(items) <= 1 or workers <= 1:
-        return [fn(i) for i in items]
-    with ThreadPoolExecutor(max_workers=min(workers, len(items))) as pool:
-        return list(pool.map(fn, items))
+def _pooled(store: Storage, workers: int, fn: Callable[[Any], T], items: Sequence[Any]) -> list[T]:
+    pool = BoundedPool(
+        workers,
+        "flags-input",
+        map_timeout_s=store.settings.map_timeout_s,
+        teardown_timeout_s=store.settings.teardown_timeout_s,
+        writer_gate=store.read_pool.writer_gate,
+    )
+    try:
+
+        def load(item: Any) -> T:
+            with store.lease():
+                return fn(item)
+
+        return pool.map(load, items, preserve=(FlagsInputError,))
+    except Unsettled:
+        raise
+    except StorageError as exc:
+        failure = FlagsInputError(str(exc))
+        for note in getattr(exc, "__notes__", ()):
+            failure.add_note(note)
+        raise failure from None
+    finally:
+        pool.fence(time.monotonic())  # map owns the last observation; cleanup cannot replenish its clock
 
 
 class StorageFlagInputs:
@@ -204,7 +223,7 @@ class StorageFlagInputs:
                 raise FlagsInputError(f"source {source!r}: shard {entry.shard_id} lists no {name}.parquet")
             return self.store.read_table(state, key)
 
-        return _pooled(self.settings.workers, one, entries)
+        return _pooled(self.store, self.settings.workers, one, entries)
 
     def _score_tables(self, source: str) -> list[Any]:
         s = self.settings
@@ -221,7 +240,7 @@ class StorageFlagInputs:
                 raise FlagsInputError(f"source {source!r}: shard {job.shard_id} has no {SCORES_FILE}")
             return self.store.read_table(state, key)
 
-        return _pooled(s.workers, one, jobs)
+        return _pooled(self.store, s.workers, one, jobs)
 
     def load(self) -> Inputs:
         s = self.settings

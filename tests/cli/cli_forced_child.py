@@ -20,6 +20,7 @@ from typing import Any
 import curation.cli  # noqa: F401  (loads `curation.cli.main`, the module; the package exports the function `main`)
 from cli_doubles import Calls, make_runners
 from curation import cancel
+from curation.gpu_pass.channel import ResultChannel
 from curation.storage import Storage, shard_id_for
 
 STAGE, FILE, DATA = "t030_forced", "payload.bin", b"forced exit evidence\n"
@@ -54,10 +55,46 @@ def sleeper() -> subprocess.Popen[bytes]:
     return subprocess.Popen([sys.executable, "-c", SLEEPER])
 
 
+def received_exit(index: int) -> None:
+    class Integer(int):
+        pass
+
+    class Hostile:
+        def __str__(self) -> str:
+            raise AssertionError("foreign payload formatting")
+
+    class RawExit:
+        def get_nowait(self) -> Any:
+            payloads = [None, 0, 7, False, True, Integer(7), "fixture exit diagnostic", Hostile()]
+            raise SystemExit(payloads[index])
+
+    channel = ResultChannel(RawExit(), 5, 5)
+    try:
+        channel.drain(time.monotonic() + 5)
+    finally:
+        channel.retire()
+
+
 def stage(case: str, plain: Any) -> Callable[..., Any]:
     def concepts(*a: Any, **k: Any) -> Any:
         store = next(x for x in (*a, *k.values()) if isinstance(x, Storage))
         shard = shard_id_for(STAGE, "all")
+        if case.startswith("status-"):
+            received_exit(int(case.removeprefix("status-")))
+        if case == "held-stderr":
+
+            class BlockedStderr:
+                def write(self, text: str) -> int:
+                    say("STDERR BLOCKED")
+                    threading.Event().wait()
+                    return len(text)
+
+                def flush(self) -> None:
+                    pass
+
+            sys.stderr = BlockedStderr()
+            with cancel.children.starting("worker", "unpublished"):
+                press_three_times_and_never_return()
         if case == "before":
             writer = store.shard_writer(STAGE, shard, STAGE_HASH, DIGEST)
             writer.__enter__()

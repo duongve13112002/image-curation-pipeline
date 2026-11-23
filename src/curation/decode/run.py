@@ -3,6 +3,7 @@ decode pool, resume at the first unfinished shard. Stops every thread and worker
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import queue
@@ -12,8 +13,13 @@ from dataclasses import dataclass, field
 from functools import partial
 from typing import Any
 
-from curation.storage import Storage, adopt_preflight
-from curation.teardown import Body, Teardown, attach, safe_point, wait_ended
+from curation import cancel
+from curation.storage import ReadOnlyView, StageAdoption, Storage, StorageError, adopt_preflight
+from curation.storage.adopt import AdoptRefused
+from curation.storage.completion import StopClock
+from curation.storage.errors import StorageConfigError, StorageKeyError
+from curation.storage.pool import detached_failure
+from curation.teardown import Body, Teardown, attach, observe_preflight, safe_point, wait_ended
 from curation.timing import record_pass
 
 from . import thumbs
@@ -30,8 +36,14 @@ from .listing import (
     view_key,
 )
 from .opencv_guard import load_opencv, opencv_pixel_limit
-from .pool import DecodeBackend, DecodePool
-from .settings import DecodeSettings, check_info_roots, check_source_roots, ensure_decoders_available
+from .pool import DecodeBackend, DecodePool, PoolError
+from .settings import (
+    DecodeConfigError,
+    DecodeSettings,
+    check_info_roots,
+    check_source_roots,
+    ensure_decoders_available,
+)
 from .shard import STAGE, ShardReport, ShardRunner
 
 CODE_VERSION = (
@@ -157,11 +169,9 @@ def stage_hash_of(settings: DecodeSettings) -> str:
     return "sha256:" + hashlib.sha256(body).hexdigest()
 
 
-def run_decode_pass(
-    store: Storage, settings: DecodeSettings, *, pool: DecodeBackend | None = None
-) -> PassReport:
-    """Run S0 + S1 over every source. `pool` is for tests (a labelled double); by default a `DecodePool` of
-    `runtime.cpu_workers` processes is started and always stopped."""
+def _preflight(
+    store: Storage, settings: DecodeSettings
+) -> tuple[PassReport, dict[str, ReadOnlyView], StageAdoption | None, dict[str, tuple[str, ...]]]:
     ensure_decoders_available(settings)
     stage_hash = stage_hash_of(settings)
     report = PassReport(stage_hash)
@@ -198,12 +208,56 @@ def run_decode_pass(
                 ]
         summary = adopt_preflight(store, STAGE, items, stage_hash, adoption)
         report.adopted = {**summary.as_dict()}
+    return report, views, adoption, places
+
+
+def run_decode_pass(
+    store: Storage, settings: DecodeSettings, *, pool: DecodeBackend | None = None
+) -> PassReport:
+    """Run S0 + S1 over every source. `pool` is for tests (a labelled double); by default a `DecodePool` of
+    `runtime.cpu_workers` processes is started and always stopped."""
+    try:
+        return _run_pass(store, settings, pool=pool)
+    except BaseException as exc:
+        failure = exc.with_traceback(None)
+    finally:
+        del store, settings, pool
+    try:
+        raise failure
+    finally:
+        del failure
+
+
+def _decode_failure(exc: BaseException) -> BaseException:
+    return detached_failure(
+        exc, (PoolError, DecodeConfigError, StorageConfigError, StorageKeyError, AdoptRefused)
+    )
+
+
+def _run_pass(store: Storage, settings: DecodeSettings, *, pool: DecodeBackend | None) -> PassReport:
+    def preflight() -> tuple[
+        PassReport, dict[str, ReadOnlyView], StageAdoption | None, dict[str, tuple[str, ...]]
+    ]:
+        with store.lease():
+            return _preflight(store, settings)
+
+    report, views, adoption, places = observe_preflight(
+        STAGE, "decode preflight reads", settings.teardown_timeout_s, preflight, project_error=_decode_failure
+    )
+    stage_hash = report.stage_hash
+    stop_clock = StopClock(settings.teardown_timeout_s)
     own_pool = pool is None
     active: DecodeBackend | None = pool
     try:  # a failure while the pool or the runner is built must still stop the workers already started
         if active is None:
-            active = DecodePool(settings)
-        meta_doc = meta_document(settings)
+            active = DecodePool(settings, scratch=store.scratch.root)
+        meta_doc = observe_preflight(
+            STAGE,
+            "decode metadata",
+            settings.teardown_timeout_s,
+            partial(meta_document, settings),
+            project_error=_decode_failure,
+        )
         meta = canonical(meta_doc)
         runner = ShardRunner(
             store,
@@ -213,6 +267,7 @@ def run_decode_pass(
             stage_hash,
             meta,
             window=store.settings.read.parallel_reads + settings.cpu_workers,
+            stop_clock=stop_clock,
             adoption=adoption,
             hash_parts=hash_parts(settings, meta_doc),
         )
@@ -228,9 +283,11 @@ def run_decode_pass(
     lock = threading.Lock()
 
     def fail(exc: BaseException) -> None:
-        with lock:
-            errors.append(exc)
+        stop_clock.stop()
         stop.set()
+        projected = _decode_failure(exc)
+        with lock:
+            errors.append(projected)
 
     def produce(source_id: str, spec_index: int, place: str) -> None:
         try:
@@ -271,35 +328,62 @@ def run_decode_pass(
                 fail(exc)
                 return
             with lock:
-                report.shards.append(shard_report)
+                if not stop.is_set():
+                    report.shards.append(shard_report)
 
     # every thread body has its completion record (`teardown.Body`) before the first start
+    def leased_produce(source_id: str, spec_index: int, place: str) -> None:
+        try:
+            with store.lease():
+                produce(source_id, spec_index, place)
+        except BaseException as exc:
+            fail(exc)
+
     producers = [
-        Body(f"decode-list-{n}-{place}", partial(produce, spec.id, n, place))
+        Body(f"decode-list-{n}-{place}", partial(leased_produce, spec.id, n, place))
         for n, spec in enumerate(settings.sources)
         for place in places[spec.id]
     ]
-    consumers = [Body(f"decode-shard-{n}", consume) for n in range(consumers_n)]
+
+    def leased_consume() -> None:
+        try:
+            with store.lease():
+                consume()
+        except BaseException as exc:
+            fail(exc)
+
+    consumers = [Body(f"decode-shard-{n}", leased_consume) for n in range(consumers_n)]
     try:
         for body in (*consumers, *producers):
-            body.start()
-        _pace(producers, stop)
+            body.start_disposable()
+        poll_s = min(QUEUE_POLL_S, settings.teardown_timeout_s)
+        _pace(producers, stop, poll_s)
         for _ in consumers:  # one end marker per consumer, after every plan
             while not stop.is_set():
                 safe_point(SAFE_POINT)
                 try:
-                    plans.put(None, timeout=QUEUE_POLL_S)
+                    plans.put_nowait(None)
                     break
-                except queue.Full:
-                    continue
-        _pace(consumers, stop)
+                except queue.Full:  # a consumer frees a slot; a stop wakes this wait at once
+                    with cancel.publications:
+                        if not cancel.requested():
+                            cancel.wait_due(cancel.publications, None, heartbeat=poll_s)
+        _pace(consumers, stop, poll_s)
         if not errors and not stop.is_set():  # every shard of every source has committed
-            _write_indexes(store, places, stage_hash, report)
+
+            def publish_indexes(_: None) -> PassReport:
+                with store.lease():
+                    finished = copy.deepcopy(report)
+                    _write_indexes(store, places, stage_hash, finished)
+                    return finished
+
+            (report,) = store.map_writes(publish_indexes, [None])
     except BaseException as exc:
         primary = exc
         raise
     finally:
         stop.set()
+        deadline = stop_clock.stop()
 
         def close_pool() -> None:
             # first: pending decodes fail, so a thread waiting on one wakes up and exits. One close: it confirms by
@@ -311,7 +395,9 @@ def run_decode_pass(
         def wait_threads() -> None:
             # every producer and consumer, to its recorded end: they publish shards on the caller's store. No join
             # and no deadline: a thread cannot be killed, and the store is closed only after this pass returned
-            wait_ended((*producers, *consumers), poll_s=QUEUE_POLL_S)
+            if not wait_ended((*producers, *consumers), poll_s=QUEUE_POLL_S, deadline=deadline):
+                store.authority.abandon()
+                raise PoolError("unsettled decode producers or shard writers at teardown cutoff")
 
         def write_timing() -> None:
             # T-030: the pass's only timing write, optional and last, only once no thread can publish a shard (every
@@ -373,6 +459,14 @@ def _write_indexes(
         (sid, place): [] for sid, kinds in places.items() for place in kinds
     }
     for r in report.shards:
+        if not r.skipped:
+            try:
+                swept = store.sweep_orphans(STAGE, r.shard_id)
+                r.sweep_note = (
+                    f"deleted={swept.deleted} kept_young={swept.kept_young} skipped={swept.skipped_reason}"
+                )
+            except (OSError, StorageError) as exc:
+                r.sweep_note = f"sweep failed: {exc!r}"
         if r.attempt_id is None:
             raise RuntimeError(f"shard {r.shard_id} finished without a committed attempt id")
         by_place[(r.source_id, r.place)].append(
@@ -393,14 +487,15 @@ def _write_indexes(
 SAFE_POINT = "S0/S1 decode"  # protocol-bound: the stage named by a cooperative stop
 
 
-def _pace(bodies: list[Body], stop: threading.Event) -> None:
+def _pace(bodies: list[Body], stop: threading.Event, poll_s: float = QUEUE_POLL_S) -> None:
     """The coordinator's pacing wait and its safe point: poll the completion records until every body is settled or
     `stop` is set (the caller's `finally` then waits for them all). A recorded stop raises `Cancelled` here; `stop`
     is then set, producers stop at their `plans.put` poll and consumers at their `plans.get` poll (a shard
     boundary). The wait only observes: nothing is decided from a join or from `is_alive()`."""
     while not stop.is_set():
         safe_point(SAFE_POINT)
-        waiting = next((body for body in bodies if not body.settled), None)
-        if waiting is None:
-            return
-        waiting.ended.wait(QUEUE_POLL_S)
+        with cancel.publications:  # a stop and every body end notify it; `poll_s` is the heartbeat for `stop`
+            if all(body.settled for body in bodies):
+                return
+            if not cancel.requested():
+                cancel.wait_due(cancel.publications, None, heartbeat=poll_s)

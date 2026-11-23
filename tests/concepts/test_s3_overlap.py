@@ -12,7 +12,7 @@ import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace as NS
-from typing import Any, cast
+from typing import Any
 
 import pytest
 
@@ -25,7 +25,6 @@ from curation.concepts.run import ConceptsReport, run_concepts
 from curation.concepts.schedule import Snapshot
 from curation.concepts.tables import STAGE_HEALTH, STAGE_REF_SCORES
 from curation.gpu_pass.launch import WorkerHandle
-from curation.storage import Storage
 from curation.timing import collect
 from gp_doubles import FaultPlan
 from gp_helpers import FixedProbe
@@ -78,7 +77,11 @@ class _FaultyHandle:
     """TEST DOUBLE handle of a fake first worker: alive until its thread ends (`die`) or it is terminated (`hang`)."""
 
     def __init__(self, thread: threading.Thread, release: threading.Event) -> None:
-        self._thread, self._release, self.pid = thread, release, None
+        self._thread, self._release, self.pid = (
+            thread,
+            release,
+            thread.ident,
+        )  # identity of this labelled double
 
     def is_alive(self) -> bool:
         return self._thread.is_alive()
@@ -289,9 +292,9 @@ class _ClosableQueue(queue.Queue[Any]):
 
 
 class _StopHandle:
-    """LABELLED DOUBLE of a worker process that holds its job until it is stopped (teardown's join)."""
+    """A registered synthetic worker. Observation never ends it; only its kill ticket does."""
 
-    pid = None
+    pid = 1  # test identity only; the double has no OS process
 
     def __init__(self) -> None:
         self.stopped = threading.Event()
@@ -300,9 +303,12 @@ class _StopHandle:
         return not self.stopped.is_set()
 
     def join(self, timeout: float | None = None) -> None:
+        self.stopped.wait(timeout)
+
+    def kill(self) -> None:
         self.stopped.set()
 
-    terminate = kill = join
+    terminate = kill
 
 
 class _HoldingLauncher:
@@ -351,10 +357,18 @@ def test_cancel_stops_workers_before_the_parent_settles(
     run = NS(
         overlap=True, parent_threads=1, compute="cpu", cpu_processes=1, worker_stop_s=0.01, shard_timeout_s=60
     )
-    gpu = NS(cache_dir=".cache", retry_limit=0, vram_check=NS(after_must_match_baseline=False))
+    gpu = NS(
+        cache_dir=".cache",
+        teardown_timeout_s=5,
+        retry_limit=0,
+        vram_check=NS(after_must_match_baseline=False),
+    )
+    from stage_helpers import open_store
+
     launcher = _HoldingLauncher()
+    store = open_store(tmp_path)
     ex = sched_mod.Execution(
-        cast(Storage, NS(project_root=tmp_path, settings=None)),  # labelled double standing in for the store
+        store,
         NS(run=run, gpu=gpu),  # type: ignore[arg-type]
         "rc1",
         None,  # type: ignore[arg-type]
@@ -387,6 +401,7 @@ def test_cancel_stops_workers_before_the_parent_settles(
     finally:
         release.set()
         thread.join(20)
+        store.close()
     assert not thread.is_alive()
     assert [type(e) for e in errors] == [KeyboardInterrupt]
     assert ran == ["blocked"]  # `late` was cancelled before it started

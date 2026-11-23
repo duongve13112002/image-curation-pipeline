@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 import stat
+import sys
 import time
 import uuid
 from collections.abc import Callable, Iterator
@@ -32,6 +33,21 @@ LIST_PAGE_KEYS = 1000
 TEMP_SUFFIX_CHARS = len(".") + 32 + len(".tmp")  # ".<32 hex>.tmp"
 # Buffer of the local copy: a read size with no effect on behaviour (any size copies the same bytes).
 COPY_CHUNK_BYTES = 1024 * 1024
+
+
+if sys.platform == "win32":
+    import _winapi
+    import msvcrt
+
+    def _open_snapshot(path: str, flags: int) -> int:
+        # FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE. A snapshot
+        # reader may finish using its handle after the key is replaced or removed.
+        handle = _winapi.CreateFile(path, _winapi.GENERIC_READ, 7, 0, _winapi.OPEN_EXISTING, 0, 0)
+        try:
+            return msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+        except BaseException:
+            _winapi.CloseHandle(handle)
+            raise
 
 
 def is_link(path: Path | os.DirEntry[str]) -> bool:
@@ -189,10 +205,13 @@ class PosixBackend:
         )
 
     def read(self, key: str) -> bytes:
-        path = self._read_path(key)
-
         def attempt() -> bytes:
-            with open(path, "rb") as f:
+            path = local_path(self.root, key, check=self._read_check, existing=True)
+            if sys.platform == "win32":
+                opener = _open_snapshot
+            else:
+                opener = None
+            with open(path, "rb", opener=opener) as f:
                 return f.read()
 
         try:
@@ -314,16 +333,28 @@ class PosixBackend:
         if self.read_only:
             raise ReadOnlyError(operation, key, self.name)
 
-    def delete(self, key: str) -> None:
+    def retire_record(self, key: str) -> None:
+        """Remove a record's public name before NTFS puts its last snapshot into delete-pending state."""
         self._writable("delete", key)
-        path = self._path(key)
         try:
-            st = os.lstat(path)
+            path = local_path(self.root, key, reserve=TEMP_SUFFIX_CHARS, existing=True)
+            if stat.S_ISDIR(path.lstat().st_mode):
+                raise StorageError(f"{key!r} is a directory, not a record")
+            retired = path.with_name(temp_name(path.name))
+            path.rename(retired)
         except FileNotFoundError:
             return
-        if stat.S_ISDIR(st.st_mode):
-            raise StorageError(f"{key!r} is a directory, not an object")
-        os.unlink(path)
+        retired.unlink(missing_ok=True)
+
+    def delete(self, key: str) -> None:
+        self._writable("delete", key)
+        try:
+            path = local_path(self.root, key, existing=True)
+            if stat.S_ISDIR(os.lstat(path).st_mode):
+                raise StorageError(f"{key!r} is a directory, not an object")
+            os.unlink(path)
+        except FileNotFoundError:
+            return
 
     def open_writer(self, key: str, on_write: Callable[[int], None] | None = None) -> AtomicWriter:
         self._writable("write", key)

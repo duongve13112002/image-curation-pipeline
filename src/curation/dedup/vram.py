@@ -15,9 +15,11 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 
+from curation import cancel
 from curation.gpu_pass import devices
 from curation.gpu_pass.devices import VramProbe, VramReading
 from curation.gpu_pass.errors import GpuPassError
+from curation.teardown import OperationCutoff
 
 from .errors import DedupError
 from .settings import DedupSettings
@@ -63,18 +65,11 @@ def vram_guard(
     if settings.compute != "gpu" or not check.before:
         yield record
         return
-    the_probe = probe or devices.NvidiaSmiProbe(check.query_timeout_s)
+    the_probe = probe or devices.NvidiaSmiProbe(
+        check.query_timeout_s, teardown_s=settings.gpu_pass.teardown_timeout_s
+    )
     try:
-        configured = devices.resolve_devices(gpu, the_probe.read())
-        record.baseline = devices.wait_for_free(
-            the_probe,
-            configured,
-            gpu.vram_budget_gb,
-            check.wait_timeout_s,
-            check.poll_s,
-            sleep=sleep,
-            clock=clock,
-        )
+        _, record.baseline = devices.device_baseline(gpu, the_probe, sleep=sleep, clock=clock)
     except GpuPassError as problem:
         raise DedupError(f"before the GPU search: {problem}") from problem
     primary: BaseException | None = None
@@ -87,8 +82,19 @@ def vram_guard(
         if check.after_must_match_baseline:
             gc.collect()  # a searcher in a reference cycle would otherwise still hold its device memory
             try:
-                record.after = devices.check_returned(the_probe, record.baseline, check.tolerance_mb)
-            except GpuPassError as problem:
+                now = time.monotonic()
+                stop = cancel.first_stop()
+                deadline = (min(now, stop) if stop is not None else now) + gpu.teardown_timeout_s
+                record.after = devices.observe_probe(
+                    "dedup",
+                    "VRAM return query",
+                    gpu.teardown_timeout_s,
+                    lambda: devices.check_returned(
+                        the_probe, record.baseline, check.tolerance_mb, deadline=deadline
+                    ),
+                    close_deadline=deadline,
+                )
+            except (GpuPassError, OperationCutoff) as problem:
                 record.error = str(problem)
                 if primary is None:
                     raise DedupError(f"after the GPU search: {problem}") from problem

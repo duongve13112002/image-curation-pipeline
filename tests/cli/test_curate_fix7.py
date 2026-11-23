@@ -112,7 +112,6 @@ def test_r7_1_premortem_a_delivery_before_the_seal_forces_the_exit(monkeypatch: 
     monkeypatch.setattr(cancel, "seal", seal)
     monkeypatch.setattr(cancel, "Notices", notices)
     monkeypatch.setattr(main_mod, "_exit", hard_exit)
-    monkeypatch.setattr(cancel, "FORCED_STEP_S", 0.2)  # test-only: the bound of each forced step
     try:
         with pytest.raises(Exited):
             main_mod._supervise(_held_body(release), hard=True)
@@ -182,6 +181,8 @@ def test_r7_1_a_press_during_the_forced_route_is_counted_in_its_report_and_chang
         release.set()
     body = main_mod._pending
     assert body is not None and body.ended.wait(WAIT_S)
+    notices = main_mod.pending_notices()
+    assert notices is None or notices.wait(WAIT_S)
     assert any("1 further interrupt(s) arrived after the forced exit began" in text for text in written)
 
 
@@ -194,9 +195,8 @@ class HeldStream:
         self.written: list[str] = []
 
     def write(self, text: str) -> int:
-        if threading.current_thread().name == "curate-notice":
-            self.entered.set()
-            assert self.release.wait(WAIT_S)
+        self.entered.set()
+        assert self.release.wait(WAIT_S)
         self.written.append(text)
         return len(text)
 

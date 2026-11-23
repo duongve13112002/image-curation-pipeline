@@ -34,16 +34,15 @@ from typing import IO, Any, Protocol
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from curation.cancel import SWEEP_POLL_S, external_argv
+from curation import cancel
+from curation.cancel import external_argv
+from curation.external import ExternalCommand, ExternalSnapshot
 from curation.profile.enums import SCHEDULE_EAGER, SCHEDULE_LAZY
 from curation.sampler_limits import MS_PER_S, SAMPLE_MS_MAX, SAMPLE_S_MAX
 from curation.storage import Storage
 from curation.teardown import (
-    Body,
-    ProcessEnd,
-    Unsettled,
-    child_start,
     describe,
+    detached_describe,
     first_terminal,
     raise_hidden,
     rank,
@@ -54,9 +53,7 @@ TIMINGS_PREFIX = "timings"  # protocol-bound: data_root/timings/<run_id>/... (ev
 TIMINGS_FILE = "timings.parquet"  # protocol-bound
 UTIL_PREFIX = "gpu_util-"  # protocol-bound: one sampler file per GPU pass invocation
 UTIL_FIELDS = "index,utilization.gpu,memory.used"  # protocol-bound: nvidia-smi --query-gpu field names
-SAMPLER_STOP_S = 5.0  # safety-bound: wait for the sampler to exit after terminate, then kill
-# safety-bound: `stop` calls by the pass's final reap before a still-running sampler is a lifecycle defect
-SAMPLER_STOP_TRIES = 2
+
 # protocol-bound: the stages that record timing, in report order
 STAGES: tuple[str, ...] = ("decode", "gpu_pass", "concept_scores", "flags", "dedup_rep")
 # protocol-bound: the stage of the late pass of `gpu_pass.schedule.mode: lazy` (`gpu_pass.plan.LATE_STAGE`, which
@@ -137,43 +134,113 @@ def _popen(argv: list[str]) -> SamplerProcess:
     )
 
 
-# The pipe closes of exited samplers that no stop could settle: owned by the process, like the unsettled VRAM probes
-# (`gpu_pass.devices`), so the record outlives the failed pass and its sampler object (R9-1)
-_CLOSES = Unsettled()
+def parse_sample(line: str) -> tuple[int, float | None, float | None] | None:
+    """One output line of the sampler query (`UTIL_FIELDS`): the device index, then utilization and memory used.
+    nvidia-smi answers a field it could not read with a bracketed message in the field's place while the other
+    fields of the line stay numeric (measured: docs/note/N207), so a value that is not a number is None and the
+    line is still a sample of the other value. None: the line carries no sample (another field count, no device
+    index, or no numeric value). Structure only: the message text is never matched."""
+    parts = [p.strip() for p in line.split(",")]
+    if len(parts) != len(UTIL_FIELDS.split(",")):
+        return None
+    try:
+        index = int(parts[0])
+    except ValueError:
+        return None
+    values: list[float | None] = []
+    for part in parts[1:]:
+        try:
+            values.append(float(part))
+        except ValueError:
+            values.append(None)
+    if all(value is None for value in values):
+        return None
+    return index, values[0], values[1]
 
 
-def unsettled() -> list[ProcessEnd]:
-    """The sampler pipe closes not confirmed: owned until their record reads settled; the next sampler start tries
-    each of them again."""
-    return _CLOSES.snapshot()
+# What no stop of a sampler could settle. One record per sampler start owns the child, the reader thread and the
+# pipe until all three are done (review 1, R3): a child not seen to exit, a reader still reading, a pipe not closed.
+# Later runs can quote a sealed observation while the private operation retains resources.
+_abandoned: list[tuple[ExternalCommand, ExternalSnapshot]] = []
+
+
+def unsettled() -> list[ExternalSnapshot]:
+    with cancel.publications:
+        _abandoned[:] = [(end, row) for end, row in _abandoned if not end.settled]
+        return [row for _, row in _abandoned]
+
+
+@dataclass
+class _Samples:
+    # (time, device, utilization, memory used); a value nvidia-smi did not report on a kept line is None
+    rows: list[tuple[float, int, float | None, float | None]] = field(default_factory=list)
+    bad_lines: int = 0  # lines with no sample: skipped
+    unavailable: int = 0  # values not reported on a line that was kept (None in `rows`, null in the table)
+    reader_error: str = ""
+
+    def read(self, clock: Callable[[], float], stream: IO[str]) -> str:
+        try:
+            for line in stream:
+                sample = parse_sample(line)
+                if sample is None:
+                    self.bad_lines += 1  # a header, a torn line, no device or no value: never guessed
+                    continue
+                self.unavailable += sum(value is None for value in sample[1:])
+                self.rows.append((clock(), *sample))
+        except (OSError, ValueError) as exc:  # ValueError: the stream was closed under the reader
+            # a terminal exception the stream error replaced goes to the owner, never a note
+            raise_hidden(exc)
+            self.reader_error = f"{type(exc).__name__}: {exc}"
+
+        return ""
 
 
 @dataclass
 class UtilizationSampler:
-    """`nvidia-smi` in loop mode for the GPUs of one pass. `start` and `stop` belong to the pass that owns it; `stop` is
-    idempotent and ends the process by handle only: terminate, then kill after `SAMPLER_STOP_S`; an interrupt during
-    the graceful wait kills and reaps before it propagates. Process, reader thread and pipe stay owned until the
-    child has exited **and** the reader has ended (a timed join can return with the reader still reading); only then
-    is the pipe closed and the handle released, so a `stop` that could not finish, or was interrupted, can be
-    called again."""
+    """One recorded sampler process and its independent stdout reader."""
 
     exe: str
     interval_s: float
     devices: Sequence[int]
     popen: Popen = _popen
     clock: Callable[[], float] = time.time
-    rows: list[tuple[float, int, float, float]] = field(default_factory=list)
-    bad_lines: int = 0
+    _samples: _Samples = field(default_factory=lambda: _Samples(), init=False)
     pid: int | None = None
     early_exit: int | None = None  # the return code when the child had exited before `stop` (never expected)
-    reader_error: str = ""  # why the reader stopped before the end of the stream
-    _reader_seen: bool = False  # the reader's recorded error was read (once per start)
-    # the settlement record of the exited child's pipe, kept until it is closed
-    _closer: ProcessEnd | None = None
-    _proc: SamplerProcess | None = None
-    _reader: Body | None = None  # the reader thread's completion record
-    # terminate was sent: an exit seen afterwards is this code's doing, not an early one
-    _signalled: bool = False
+
+    teardown_timeout_s: float | None = None
+    _command: ExternalCommand | None = None
+    _sealed: ExternalSnapshot | None = None
+    _stop_deadline: float | None = None
+
+    @property
+    def abandoned(self) -> ExternalSnapshot | None:
+        return (
+            self._sealed
+            if self._sealed is not None
+            and (
+                self._sealed.code is None
+                or (self._sealed.signal_at is not None and not self._sealed.signal_finished)
+                or any(phase != "closed" for _, _, phase in self._sealed.streams)
+            )
+            else None
+        )
+
+    @property
+    def rows(self) -> list[tuple[float, int, float | None, float | None]]:
+        return self._samples.rows
+
+    @property
+    def reader_error(self) -> str:
+        return self._samples.reader_error
+
+    @property
+    def bad_lines(self) -> int:
+        return self._samples.bad_lines
+
+    @property
+    def unavailable(self) -> int:
+        return self._samples.unavailable
 
     def argv(self) -> list[str]:
         # refused at load; a hand-built setting fails here, before any process exists. The seconds are checked
@@ -193,142 +260,76 @@ class UtilizationSampler:
         ]
 
     def start(self) -> None:
-        if self._proc is not None:
+        if self._command is not None:
             raise RuntimeError("the sampler is already started")
+        if self.teardown_timeout_s is None:
+            raise ValueError("runtime.teardown_timeout_s must be supplied before sampler start")
         argv = self.argv()
-        # a pipe close an earlier sampler could not settle: one more bounded attempt before a new child exists
-        _CLOSES.retry(0.0, SWEEP_POLL_S, "closing the pipe of the GPU utilization sampler")
-        # a registered child (`curation.cancel`): announced before its start, adopted when the start returns, so the
-        # forced exit of a third Ctrl-C kills it by handle. An external executable has no parent watch: where a hard
-        # exit could leave it behind, `external_argv` gives it one or refuses the launch before a child exists.
-        with child_start("GPU utilization sampler", argv[0]) as slot:
-            self._proc = self.popen(external_argv(argv))
-            slot.adopt(self._proc)
-        self._reader_seen = False
-        self.pid = getattr(self._proc, "pid", None)
-        # the reader owns its stream: `stop` may clear the handle before a slow reader thread first runs
-        self._reader = Body("gpu-util-sampler", partial(self._read, self._proc.stdout))
-        self._reader.start()
+        command = ExternalCommand(
+            "GPU utilization sampler", {"stdout": partial(self._samples.read, self.clock)}
+        )
+        self._command = command
+        popen = self.popen
+        command.start(argv[0], lambda: popen(external_argv(argv)))
+        command.wait_started(self.teardown_timeout_s)
+        self.pid = command.snapshot(0.0).pid
 
     @property
     def owned(self) -> bool:
-        """True while cleanup is not complete: the child was not seen to exit, its reader still runs, or the pipe
-        was not closed (a `stop` that could not finish or was interrupted). The pipe is answered from the close's
-        completion record, read now: a close that ended after the last bounded wait is closed, and the handle
-        kept for it is released here (R9-2)."""
-        closer = self._closer
-        if closer is not None and closer.settled:
-            self._proc = self._closer = None
-        return self._proc is not None
+        with cancel.publications:
+            return self._command is not None and not self._command.settled
 
     @property
     def child_alive(self) -> bool:
-        return self._proc is not None and self._proc.poll() is None
+        command = self._command
+        return command is not None and not command.start_failed and command.snapshot(0.0).code is None
 
     @property
     def reader_alive(self) -> bool:
-        return self._reader is not None and not self._reader.settled  # the record, never `is_alive()`
+        command = self._command
+        return command is not None and command.snapshot(0.0).streams[0][2] == "reading"
 
-    def _read(self, stream: IO[str] | None) -> None:
-        if stream is None:
-            self.reader_error = "the sampler process has no stdout"
+    def stop(self, *, deadline: float | None = None) -> None:
+        command = self._command
+        if command is None or self._sealed is not None:
             return
-        try:
-            for line in stream:
-                parts = [p.strip() for p in line.split(",")]
-                try:
-                    index, util, mem = int(parts[0]), float(parts[1]), float(parts[2])
-                except (IndexError, ValueError):
-                    self.bad_lines += 1  # a header, a `[N/A]` or a torn line is counted, never guessed
-                    continue
-                self.rows.append((self.clock(), index, util, mem))
-        except (OSError, ValueError) as exc:  # ValueError: the stream was closed under the reader
-            # a terminal exception the stream error replaced goes to the owner, never a note
-            raise_hidden(exc)
-            self.reader_error = f"{type(exc).__name__}: {exc}"
-
-    def stop(self) -> None:
-        proc = self._proc
-        if proc is None:
-            return
-        outer = sys.exception()  # in flight before the stop (a pass's primary error): never mistaken for ours
-        # every error of this stop in the order raised: the graceful part, the kill and reap, the terminal exception
-        # the reader's record holds, the pipe close. They are ranked once (`rank`): the first genuine terminal is
-        # raised and no later step can replace it (R7-4, R8-4)
-        errors: list[BaseException] = []
-        try:
-            code = proc.poll()
-            if code is not None:
-                if not self._signalled:
-                    self.early_exit = code
-            else:
-                self._signalled = True
-                proc.terminate()
-                try:
-                    proc.wait(SAMPLER_STOP_S)
-                except subprocess.TimeoutExpired:
-                    end = ProcessEnd(proc)
-                    errors.extend(end.attempt(SAMPLER_STOP_S))
-                    if end.code is None:  # not reaped: one more bounded kill and reap inside the same stop
-                        errors.extend(end.attempt(SAMPLER_STOP_S))
-        except BaseException as exc:  # noqa: BLE001 - ranked below, after the child is killed and reaped
-            # an interrupt or error in the graceful part: kill and reap all the same; a child that outlives this
-            # keeps its handle (below), so a later `stop` can end it
-            errors.append(exc)
-            errors.extend(ProcessEnd(proc).attempt(SAMPLER_STOP_S))
-        self._finish(proc, SAMPLER_STOP_S, errors, outer)
+        if deadline is None:
+            assert self.teardown_timeout_s is not None
+            now = time.monotonic()
+            stop = cancel.first_stop()
+            deadline = min(now, stop if stop is not None else now) + self.teardown_timeout_s
+        with cancel.publications:
+            if self._stop_deadline is None:
+                self._stop_deadline = deadline
+                self.early_exit = command.child.code if command.child is not None else None
+                command.limit_status(deadline)
+                command.kill()
+            deadline = self._stop_deadline
+        command.wait(deadline, finish_after_error=True, stop_interval=self.teardown_timeout_s)
+        with cancel.publications:
+            if self._sealed is not None:
+                return
+            self._sealed = command.seal(command.deadline if command.deadline is not None else deadline)
+            self.pid = self._sealed.pid
+            if not command.settled:
+                _abandoned.append((command, self._sealed))
+            errors = command.failures()
+        if errors:
+            try:
+                raise rank(
+                    errors,
+                    what="ending the GPU utilization sampler failed",
+                    outer=sys.exception(),
+                    describe_error=detached_describe,  # an owner (class b): records only
+                )
+            finally:
+                del errors
 
     def release(self) -> None:
-        """Finish the cleanup of a child that has exited without waiting for its reader: after the bounded stops,
-        so a reader join that was interrupted does not leave a finished sampler owned. A live child or reader, or
-        a pipe that is not closed, stays owned."""
-        proc = self._proc
-        if proc is not None:
-            self._finish(proc, 0.0, [], sys.exception())
-
-    def _finish(
-        self, proc: SamplerProcess, wait_s: float, errors: list[BaseException], outer: BaseException | None
-    ) -> None:
-        """The last part of `stop` and of `release`: when the child has exited, the reader's record and the pipe
-        (`_release`); then the one exception of the call (`rank` over `errors`, in the order raised)."""
-        try:
-            code = proc.poll()
-            if code is not None:  # exited: drain the stream, then release
-                self._release(proc, code, wait_s, errors)
-        except BaseException as exc:  # noqa: BLE001 - ranked with the errors before it; the sampler stays owned
-            errors.append(exc)
-        if errors:
-            raise rank(errors, what="cleaning up the sampler failed", outer=outer)
-
-    def _release(self, proc: SamplerProcess, code: int, wait_s: float, errors: list[BaseException]) -> None:
-        """The child exited: wait `wait_s` for the reader; once it has ended, read its record, then close the pipe
-        and release the handle. Appended to `errors` (the caller's list, so nothing read here can be lost on the
-        way back), for `rank`, in time order: the terminal exception the reader's record is or hides, behind any
-        wrapper (`Body.terminal`), then the errors of the pipe close.
-
-        The record is read once, as an exception object, as soon as the reader is settled and whatever the close
-        does next: a close that keeps failing never withholds a known terminal (R8-4); only an error that hides
-        none becomes the text `reader_error` (R7-4). The pipe is closed through the sampler's settlement record
-        (`ProcessEnd`: on a thread of its own, bounded, one owner, kept across calls); the handle is released
-        last and only when that record is settled, so a failed or unfinished close leaves the sampler owned and
-        this can run again."""
-        reader = self._reader
-        if reader is not None and not reader.settled:
-            reader.ended.wait(wait_s)  # the reader's completion record: nothing is taken from a join
-            if not reader.settled:
-                return  # still reading: closing the pipe under it could block; the owner reports it
-        if reader is not None and reader.error is not None and not self._reader_seen:
-            self._reader_seen = True
-            if reader.terminal is not None:
-                errors.append(reader.terminal)
-            else:
-                self.reader_error = self.reader_error or describe(reader.error)
-        if self._closer is None:
-            self._closer = ProcessEnd(proc, (proc.stdout,), code=code)
-        # through the process-scope owner: a close this sampler's pass cannot settle outlives both (R9-1)
-        errors.extend(_CLOSES.attempt(self._closer, 0.0, max(wait_s, SWEEP_POLL_S)))
-        if self._closer.settled:
-            self._proc = self._closer = None
+        """Drop a completed command without interacting with its native handles."""
+        with cancel.publications:
+            if self._command is not None and self._command.settled:
+                self._command = None
 
     def table(self) -> pa.Table:
         """The samples; the schema metadata names the process (`pid`) and the interval."""

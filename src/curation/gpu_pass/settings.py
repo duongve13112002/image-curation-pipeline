@@ -31,6 +31,7 @@ from curation.profile.enums import (
 )
 from curation.profile.paths import secret_may_travel
 from curation.profile.sentinels import Sentinel
+from curation.profile.waits import local_interval
 
 # protocol-bound: the slots of this task (docs/stages/S2-gpu-pass.md) and what each one writes. `signal` is the
 # `scores.signal` value of a head (contracts/README.md); the main embedding and the copy descriptor have their own tables.
@@ -260,6 +261,7 @@ class GpuPassSettings:
     prepared_buffer_mb: int
     # T-030: seconds between `nvidia-smi` utilization samples of the parent; None = no sampler (evidence only)
     profiling_sample_s: float | None
+    teardown_timeout_s: float
     worker_stop_s: float
     shard_timeout_s: float
     slots: tuple[SlotSpec, ...]
@@ -355,6 +357,9 @@ class GpuPassSettings:
             prefetch_batches=_int(gp, "gpu_pass", "prefetch_batches", 1),
             prepared_buffer_mb=_int(gp, "gpu_pass", "prepared_buffer_mb", 1),
             profiling_sample_s=_sample_s(_block(gp, "gpu_pass", name="profiling")),
+            teardown_timeout_s=local_interval(
+                runtime.get("teardown_timeout_s"), "runtime.teardown_timeout_s", GpuPassConfigError
+            ),
             worker_stop_s=_number(gp, "gpu_pass", "worker_stop_s"),
             shard_timeout_s=_number(gp, "gpu_pass", "shard_timeout_s"),
             slots=early,

@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import os
 import time
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -18,7 +17,7 @@ from curation.storage import CommitError, StateFileError, Storage, shard_id_for
 from curation.storage import shards as shards_module
 from curation.storage.base import write_bytes
 from curation.storage.state import state_key
-from storage_helpers import files_v, sweep_at
+from storage_helpers import SimulatedKill, files_v, sweep_at
 
 STAGE = "s1"
 AGE = 60  # `write.orphan_min_age_s` of the test profile (storage_helpers.storage_values)
@@ -31,35 +30,14 @@ def commit(store: Storage, shard: str, stage_hash: str = "h") -> Any:
     return writer.result
 
 
-def hook_first_listing(store: Storage, action: Callable[[], None]) -> Callable[[], None]:
-    """Run `action` once, inside the first listing under `shards/`; returns the function that undoes the hook."""
-    original = store.backend.list_pages
-    fired: list[int] = []
-
-    def hooked(prefix: str, *, shallow: bool = False) -> Any:
-        if not fired and prefix.startswith("shards/"):
-            fired.append(1)
-            action()
-        return original(prefix, shallow=shallow)
-
-    store.backend.list_pages = hooked  # type: ignore[method-assign]
-    return lambda: store.backend.__dict__.pop("list_pages", None) and None
-
-
 def test_a_commit_between_the_sweeps_state_read_and_its_listing_is_never_swept(store: Storage) -> None:
     shard = shard_id_for("p1")
-    commit(store, shard)  # attempt B is named
-    slow = store.shard_writer(STAGE, shard, "h2", "d")  # attempt A is being written
-    slow.write_bytes("x.bin", b"a slow attempt")
-
-    def commit_slow() -> None:
-        slow.commit()
-
-    undo = hook_first_listing(store, commit_slow)  # A commits after the sweep read the state, before it lists
-    try:
-        sweep_at(store, STAGE, shard, AGE)
-    finally:
-        undo()
+    commit(store, shard)
+    with store.shard_writer(STAGE, shard, "h2", "d") as slow:
+        slow.write_bytes("x.bin", b"a slow attempt")
+        with pytest.raises(CommitError, match="housekeeping deferred while prepare owns"):
+            sweep_at(store, STAGE, shard, AGE)
+    sweep_at(store, STAGE, shard, 2 * AGE)
     state = store.read_state(STAGE, shard)
     assert state is not None and state.attempt_id == slow.attempt_id
     assert store.resume_check(STAGE, shard, "h2", "d").done
@@ -69,14 +47,18 @@ def test_a_commit_between_the_sweeps_state_read_and_its_listing_is_never_swept(s
 def test_an_attempt_is_aged_as_a_whole_by_its_newest_file(posix_store: Storage) -> None:
     store = posix_store
     shard = shard_id_for("slow-writer")
-    writer = store.shard_writer(STAGE, shard, "h", "d")
-    writer.write_bytes("first.bin", b"written long ago")
-    old = time.time() - 5 * AGE  # the writer is slower than the age: its first file is far older than it
-    os.utime(store.stat_path(writer.key_of("first.bin")), (old, old))
-    writer.write_bytes("second.bin", b"written just now")
+    with pytest.raises(SimulatedKill), store.shard_writer(STAGE, shard, "h", "d") as writer:
+        writer.write_bytes("first.bin", b"written long ago")
+        old = time.time() - 5 * AGE
+        os.utime(store.stat_path(writer.key_of("first.bin")), (old, old))
+        writer.write_bytes("second.bin", b"written just now")
+        with pytest.raises(CommitError, match="housekeeping deferred"):
+            sweep_at(store, STAGE, shard, AGE // 6)
+        raise SimulatedKill
     report = sweep_at(store, STAGE, shard, AGE // 6)
-    assert report.deleted == [] and report.kept_young == 2  # the old first file did not condemn the attempt
-    writer.commit()  # nothing was removed from under it
+    assert report.deleted == [] and report.kept_young == 2
+    assert len(sweep_at(store, STAGE, shard, 2 * AGE).deleted) == 2
+    commit(store, shard)
     assert store.resume_check(STAGE, shard, "h", "d").done
     once_idle = sweep_at(store, STAGE, shard, 2 * AGE)  # committed: named, never removed
     assert once_idle.deleted == []
@@ -108,15 +90,16 @@ def test_a_machine_whose_clock_runs_far_ahead_does_not_age_a_young_attempt(
 ) -> None:
     shard = shard_id_for("skew")
     commit(store, shard)
-    young = store.shard_writer(STAGE, shard, "h2", "d")
-    young.write_bytes("x.bin", b"just written")
+    with pytest.raises(SimulatedKill), store.shard_writer(STAGE, shard, "h2", "d") as young:
+        young.write_bytes("x.bin", b"just written")
+        raise SimulatedKill
     real = time.time
     monkeypatch.setattr(time, "time", lambda: real() + 10 * AGE)  # this machine's clock is ten ages ahead
     report = store.sweep_orphans(STAGE, shard)
     monkeypatch.undo()
     assert report.deleted == [] and report.kept_young > 0
-    young.commit()
-    assert store.resume_check(STAGE, shard, "h2", "d").done
+    assert store.backend.stat(young.key_of("x.bin")) is not None
+    assert store.resume_check(STAGE, shard, "h", "d").done
 
 
 def test_the_store_clock_is_a_marker_written_and_read_back_and_leaves_nothing(store: Storage) -> None:

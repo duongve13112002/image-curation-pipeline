@@ -43,6 +43,8 @@ class WorkerArgs:
     adapter_factory: AdapterFactory
     # None: the early pass of `settings` under `stage_hash`, as before the field existed (`gpu_pass/passes.py`)
     spec: PassSpec | None = None
+    writer_session: str | None = None
+    writer_fence: str | None = None
 
 
 def device_string(args: WorkerArgs) -> str:
@@ -70,7 +72,13 @@ def worker_main(args: WorkerArgs, jobs: Any, results: Any) -> None:
     close_error: str | None = None
     try:
         root = Path(args.project_root)
-        store = Storage.open(args.storage_settings, root, args.run_id)
+        store = Storage.open(
+            args.storage_settings,
+            root,
+            args.run_id,
+            worker_session=args.writer_session,
+            worker_fence=args.writer_fence,
+        )
         settings = args.settings
         host = ModelHost(args.adapter_factory, root, settings.models_dir, device_string(args))
         budget = settings.vram_budget_gb if args.compute == "gpu" else float("inf")

@@ -41,17 +41,20 @@ cr = _load()
 
 
 @pytest.fixture(scope="module")
-def roots(tmp_path_factory: pytest.TempPathFactory) -> dict[str, tuple[Any, dict[str, Any]]]:
+def roots(
+    tmp_path_factory: pytest.TempPathFactory, request: pytest.FixtureRequest
+) -> dict[str, tuple[Any, dict[str, Any]]]:
     """name -> (store, profile values): one lazy root and two eager roots of the same tree."""
     base = tmp_path_factory.mktemp("b2")
     for name in ("l", "e", "e2"):
         (base / name).mkdir()
     lz = fx.Lazy(base / "l").run_all()
-    return {
-        "lazy": (lz.store, lz.vals),
-        "eager": fx.eager_twin(base / "e"),
-        "eager2": fx.eager_twin(base / "e2"),
-    }
+    request.addfinalizer(lz.store.close)
+    arms = {"lazy": (lz.store, lz.vals)}
+    for name, folder in (("eager", "e"), ("eager2", "e2")):
+        arms[name] = fx.eager_twin(base / folder)
+        request.addfinalizer(arms[name][0].close)
+    return arms
 
 
 # LABELLED DOUBLE of the S3 settings: the fixture profile has no `concepts` block and no folder-mode source, so the

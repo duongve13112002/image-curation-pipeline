@@ -20,15 +20,16 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from typing import Any
 
-from curation import cancel
+from curation import cancel, exit_record
 from curation.profile import ProfileError, load_profile
 from curation.profile.paths import run_id_problem
 from curation.profile.problems import Problem
-from curation.teardown import Body, describe, first_terminal
+from curation.teardown import Body, detached_exit, first_terminal
 
 from . import outcome as oc
 from .compose import INTERRUPTED, MODES, PROFILE_MODES, RUN_KEY, Refused, Runners, default_runners, run_mode
@@ -80,6 +81,16 @@ def _refuse(message: str) -> int:
     return oc.EXIT_REFUSED
 
 
+def _refuse_pending(message: str) -> int:
+    """Called under _LOCK. A refusal shares the recorded writer, including one blocked in stderr."""
+    global _notices
+    if _notices is None:
+        _notices = cancel.Notices()
+    _notices.put(f"refused: {message}")
+    _notices.finish()
+    return oc.EXIT_REFUSED
+
+
 def main(argv: list[str] | None = None, *, runners: Runners | None = None) -> int:
     """The in-process contract: returns the exit code and never hard-exits, also after a forced exit (the command
     body then finishes its cleanup on its own thread; `pending()` is its record). `runners` replaces the stage run
@@ -90,26 +101,27 @@ def main(argv: list[str] | None = None, *, runners: Runners | None = None) -> in
 def entry() -> None:
     """The process entry (`curate`, `python -m curation`): `main` over `sys.argv`, except that a forced exit ends the
     process at once (`os._exit`) with the recorder still installed, and every child process ends with this one."""
-    note = cancel.contain_children()
-    if note:
-        print(f"warning: child containment is not active: {note}", file=sys.stderr)
     sys.exit(_main(list(sys.argv[1:]), None, hard=True))
 
 
-def pending() -> Body | None:
+@dataclass(frozen=True, slots=True)
+class PendingCommand:
+    ended: cancel.Completion
+
+
+def pending() -> PendingCommand | None:
     """The command body of a `main()` that returned through the forced exit and has not finished its cleanup (it
     closes the store once every stage body has ended), else None. A caller waits on its `ended`."""
     with _LOCK:
         body = _pending
-    return body if body is not None and not body.ended.is_set() else None
+    return (
+        PendingCommand(cancel.Completion(body.ended))
+        if body is not None and not body.ended.is_set()
+        else None
+    )
 
 
 def _main(args_in: list[str], runners: Runners | None, *, hard: bool) -> int:
-    for stream in (sys.stdout, sys.stderr):
-        # a folder or file name in any language (R-011) must never crash the report on a console that cannot encode it
-        reconfigure = getattr(stream, "reconfigure", None)
-        if reconfigure is not None:
-            reconfigure(errors="backslashreplace")
     # The mode is decided here and nowhere else: the first argument. The parser below never sees it, so a mode word anywhere
     # else is an option value or an unrecognized argument, never a second opinion about what to run.
     mode = args_in[0] if args_in else ""
@@ -136,38 +148,64 @@ def _main(args_in: list[str], runners: Runners | None, *, hard: bool) -> int:
         )  # exits 2
     args = _parser().parse_args(args_in[1:])
     # only the run modes are supervised: help, `apply`, `fit` and `timings` keep the caller's SIGINT handler
-    return _supervise(partial(_command, mode, args, runners), hard=hard)
+    return _supervise(partial(_command, mode, args, runners, hard=hard), hard=hard)
 
 
 def _poll_hook() -> None:
     """Called once per supervisor poll, before the presses are read. A labelled test seam; in production: nothing."""
 
 
+def _await(done: Callable[[], bool]) -> bool:
+    """One supervisor observation: True when `done`; otherwise wait for the next publication (a press, a body or
+    notice-writer end) or the `cancel.POLL_S` heartbeat, then False so the caller reads the presses."""
+    with cancel.publications:  # held from the check to the wait: no publication between them is lost
+        if not done():
+            cancel.wait_due(cancel.publications, None, heartbeat=cancel.POLL_S)
+        return done()
+
+
 def _supervise(command: Callable[[], int], *, hard: bool) -> int:
     """Run `command` as the command body and observe the presses. This thread never opens, closes, joins, imports or
-    writes to a stream: it polls the body's completion record every `cancel.POLL_S`, queues notices and, at the third
+    writes to a stream: it waits for the body's completion record or a press (`_await`), queues notices and, at the third
     handled press, runs the forced route. The caller's handler is restored on every return and raised result; at
     the hard process entry the forced route never returns."""
     global _pending, _notices
     with _LOCK:
         if _pending is not None and not _pending.ended.is_set():
-            return _refuse(
+            return _refuse_pending(
                 "an earlier `curate` command of this process returned through the forced exit and is still "
                 "cleaning up (curation.cli.pending())"
             )
         if _notices is not None and not _notices.settled:
-            return _refuse(
+            return _refuse_pending(
                 "the notice writer of an earlier `curate` command of this process is still blocked on its stream "
                 "(curation.cli.pending_notices())"
             )
         _notices = None
         restore = cancel.install()
-        body = Body("curate-command", command)
+        cancel.children.begin_bootstrap()
+        notices = cancel.Notices()
+
+        def run_command() -> int:
+            try:
+                return command()
+            except SystemExit as exc:
+                status, diagnostic = detached_exit(exc)
+                if diagnostic is not None:
+                    notices.put(diagnostic)
+                elif type(exc) is SystemExit:
+                    for note in getattr(exc, "__notes__", ()):
+                        if type(note) is str:
+                            notices.put(note)
+            raise SystemExit(status)
+
+        body = Body("curate-command", run_command)
         _pending = body
-    notices = cancel.Notices()
     try:
-        body.start()
-        while not body.ended.wait(cancel.POLL_S):
+        body.start_disposable()
+        # The press relay, the body end and the notice writer end all notify `cancel.publications`: a third press
+        # is acted on at its wake, not at the next heartbeat (fix round 3, class a).
+        while not _await(body.ended.is_set):
             _poll_hook()
             count = cancel.presses()
             if count >= cancel.FORCE_AT:
@@ -178,7 +216,7 @@ def _supervise(command: Callable[[], int], *, hard: bool) -> int:
         # same list this loop reads. Completion is accepted only once the notice writer has ended too (R6-2):
         # a blocked stream is waited for, and a third press still forces the exit meanwhile.
         notices.finish()
-        while not notices.wait(cancel.POLL_S):
+        while not _await(lambda: notices.settled):
             _poll_hook()
             if cancel.presses() >= cancel.FORCE_AT:
                 return _force(notices, restore, body, hard=hard)
@@ -198,6 +236,23 @@ def _supervise(command: Callable[[], int], *, hard: bool) -> int:
                 _pending = None
         restore()
         raise
+    if hard and cancel.children.report is not None:
+        status = body.result if body.error is None else 1
+        if type(body.error) is SystemExit:
+            status = body.error.code or 0
+        _publish_exit(
+            status, notices, forced=False, ended=True, delivered=notices.drain(time.monotonic()), deadline=0.0
+        )
+        if any(
+            child.state != cancel.START_FAILED
+            and (
+                child.code is None
+                or child.signal_pending
+                or child.resource_phase not in (exit_record.RESERVED, exit_record.RELEASED)
+            )
+            for child in cancel.children.snapshot()
+        ):
+            _exit(status)
     cancel.end()
     with _LOCK:
         _pending = None
@@ -220,18 +275,38 @@ def _notify(count: int, notices: cancel.Notices) -> None:
         notices.put("\n".join(["curate: second interrupt; still running:", *lines, tail]))
 
 
-def pending_notices() -> cancel.Notices | None:
+def pending_notices() -> cancel.Completion | None:
     """The notice writer of a `main()` that returned through the forced exit while its stream was blocked, else
     None. This record is its cleanup owner: a caller waits on it (`wait`, `settled`), and a new command is refused
     until it has ended."""
     with _LOCK:
         notices = _notices
-    return notices if notices is not None and not notices.settled else None
+    return notices.completion() if notices is not None and not notices.settled else None
+
+
+def _publish_exit(
+    status: int, notices: cancel.Notices, *, forced: bool, ended: bool, delivered: bool, deadline: float
+) -> None:
+    with cancel.publications:
+        report = cancel.children.report
+        if report is not None and not report.header[0]:
+            report.freeze()  # RR4-3: the published artifact set is fixed before the rows are sealed
+            for child in cancel.children.snapshot():
+                child.publish()
+            report.seal(
+                status,
+                forced=forced,
+                ended=ended,
+                delivered=delivered,
+                deadline=deadline,
+                writer_id=notices.writer_id,
+            )
 
 
 def _force(notices: cancel.Notices, restore: Callable[[], None], body: Body, *, hard: bool) -> int:
-    """The forced route, on the supervisor, each step inside one `cancel.FORCED_STEP_S` deadline: close child
-    admission and kill every registered child without an exit code by handle; queue the report and wait for it to be
+    """The forced route, on the supervisor, every step inside the one forced cutoff `cancel.forced_deadline()` (the
+    first stop plus `runtime.teardown_timeout_s`; immediate before the clock is published): close child admission
+    and kill every registered child without an exit code by handle; queue the report and wait for it to be
     written. Then the hard exit (the recorder stays installed through it: a further press is only recorded), or, in
     process, the caller's handler is restored and 1 is returned while the command body stays the cleanup owner and
     a notice writer that has not ended stays recorded (`pending_notices`). A body that had ended when the third
@@ -242,11 +317,12 @@ def _force(notices: cancel.Notices, restore: Callable[[], None], body: Body, *, 
     cancel.force()
     cancel.acknowledge(cancel.presses())
     ended = body.ended.is_set()
+    deadline = cancel.forced_deadline()
     before = cancel.outstanding()
     cancel.children.close()
-    swept = cancel.children.sweep(time.monotonic() + cancel.FORCED_STEP_S)
+    swept = cancel.children.sweep(deadline)
     if ended:
-        own = describe(body.error) if body.error is not None else f"exit {body.result}"
+        own = "command exception" if body.error is not None else f"exit {body.result}"
         lines = [
             "curate: third interrupt: forced exit. The command had ended and its teardown had completed; its own "
             f"result ({own}) is superseded:"
@@ -269,10 +345,11 @@ def _force(notices: cancel.Notices, restore: Callable[[], None], body: Body, *, 
     if late:
         lines.append(f"  {late} further interrupt(s) arrived after the forced exit began: recorded only")
     notices.put("\n".join(lines))
-    notices.drain(time.monotonic() + cancel.FORCED_STEP_S)
+    delivered = notices.drain(deadline)
     if hard:
+        _publish_exit(EXIT_FORCED, notices, forced=True, ended=ended, delivered=delivered, deadline=deadline)
         _exit(EXIT_FORCED)
-    settled = notices.close(time.monotonic() + cancel.FORCED_STEP_S)
+    settled = notices.close(deadline)
     restore()
     with _LOCK:
         if not settled:
@@ -284,9 +361,23 @@ def _force(notices: cancel.Notices, restore: Callable[[], None], body: Body, *, 
     return EXIT_FORCED
 
 
-def _command(mode: str, args: argparse.Namespace, runners: Runners | None) -> int:
+def _command(mode: str, args: argparse.Namespace, runners: Runners | None, *, hard: bool = False) -> int:
     """The command body: everything that can block or print. Every return path takes the result cutoff."""
     try:
+        if hard:
+            try:
+                cancel.children.report = exit_record.ExitRecord(args.project_root, args.run_id)
+            except (OSError, ValueError) as exc:
+                return _refuse(f"cannot reserve the command exit record: {exc}")
+        for stream in (sys.stdout, sys.stderr):
+            # a folder or file name in any language (R-011) must never crash the report on a console that cannot encode it
+            reconfigure = getattr(stream, "reconfigure", None)
+            if reconfigure is not None:
+                reconfigure(errors="backslashreplace")
+        if hard:
+            note = cancel.contain_children()
+            if note:
+                print(f"warning: child containment is not active: {note}", file=sys.stderr)
         return _run(mode, args, runners)
     finally:
         cancel.cutoff()
@@ -307,6 +398,9 @@ def _run(mode: str, args: argparse.Namespace, runners: Runners | None) -> int:
                     problems.append(p)
         if problems:
             raise ProfileError(problems)
+        cancel.bind_teardown(config.get("runtime.teardown_timeout_s"))
+    except cancel.Cancelled:
+        return oc.EXIT_REFUSED
     except ProfileError as exc:
         return _refuse(str(exc))
     try:

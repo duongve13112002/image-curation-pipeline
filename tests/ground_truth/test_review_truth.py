@@ -544,7 +544,7 @@ def test_the_cli_commits_then_resumes_and_refuses_without_verdicts_or_a_decode_i
     values = {"review": {"truth": {"min_agent_judges": 1}}}
     monkeypatch.setattr(review_truth_cli, "load_profile", lambda *_a, **_k: SimpleNamespace(values=values))
     monkeypatch.setattr(review_truth_cli, "thaw", lambda x: x)
-    settings = StorageSettings.from_values(storage_values(project), resume=True)
+    settings = StorageSettings.from_values(storage_values(project), teardown_timeout_s=5, resume=True)
     monkeypatch.setattr(StorageSettings, "from_config", staticmethod(lambda _c: settings))
     profile = str(project / "p.yaml")
     args = ["review-truth", "--profile", profile, "--project-root", str(project), "--run-id", "rt-1"]

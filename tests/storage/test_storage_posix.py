@@ -14,7 +14,15 @@ from curation.storage import ObjectNotFound, Storage, StorageConfigError, Storag
 from curation.storage.base import write_bytes
 from curation.storage.pool import Counters, RetryPolicy
 from curation.storage.posix import PosixBackend, replace_with_retries
-from storage_helpers import make_dir_link, make_file_link, override, settings_of, storage_values, sweep_at
+from storage_helpers import (
+    SimulatedKill,
+    make_dir_link,
+    make_file_link,
+    override,
+    settings_of,
+    storage_values,
+    sweep_at,
+)
 
 STAGE = "s1"
 
@@ -212,9 +220,10 @@ def committed_plus_orphans(store: Storage, name: str) -> tuple[str, Any, Any, Pa
     shard = shard_id_for("sweep", name)
     with store.shard_writer(STAGE, shard, "h", "d") as good:
         good.write_bytes("keep.bin", b"kept")
-    orphan = store.shard_writer(STAGE, shard, "h", "d")
-    orphan.write_bytes("lost.bin", b"orphan")
-    orphan.write_bytes("sub/lost2.bin", b"orphan")
+    with pytest.raises(SimulatedKill), store.shard_writer(STAGE, shard, "h", "d") as orphan:
+        orphan.write_bytes("lost.bin", b"orphan")
+        orphan.write_bytes("sub/lost2.bin", b"orphan")
+        raise SimulatedKill
     shard_path = store.stat_path(f"shards/{shard}/{STAGE}/x").parent
     return shard, good.state, orphan, shard_path
 

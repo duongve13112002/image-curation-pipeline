@@ -15,11 +15,9 @@ from __future__ import annotations
 
 import hashlib
 import json
-import threading
 import uuid
 from collections import Counter
 from collections.abc import Callable, Mapping
-from concurrent.futures import wait
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -28,6 +26,7 @@ from curation.fspath import is_nested, is_under, resolve
 from curation.storage import Storage, shard_id_for
 from curation.storage.errors import StorageError
 from curation.storage.keys import OWNED_ROOTS, check_case_collisions, is_owned_key, validate_key
+from curation.storage.pool import Unsettled, check_publication
 from curation.storage.state import ShardState, state_key
 
 from .config import BASELINE, REFERENCE_IMAGES, GroundTruthSettings, ScenarioSettings
@@ -191,11 +190,12 @@ def sweep_crawls(store: Storage, prefix: str, scenario_id: str, keep_root: str |
             if head.startswith(CRAWL_PREFIX) and f"{base}/{head}" != keep_root:
                 by_attempt.setdefault(head, []).append(info)
     deleted = 0
-    for infos in by_attempt.values():
+    for head, infos in by_attempt.items():
         if now - max(i.modified for i in infos) < min_age:
             continue
-        _delete_keys(store, base, [i.key for i in infos])
-        deleted += len(infos)
+        with store.authority.claim("sweep", f"{base}/{head}", head):
+            _delete_keys(store, base, [i.key for i in infos])
+            deleted += len(infos)
     return deleted
 
 
@@ -220,33 +220,20 @@ def _realise(store: Storage, plan: Plan, crawl: str | None) -> list[tuple[str, i
     """Read (or take) the bytes of every entry, hash them and, in copies mode, write them. Parallel on the write
     pool; a gold file that changed since the listing raises `GoldChangedError`. On a failure the other writers are
     told to stop and awaited, so that the caller's cleanup never races a file that is still being written."""
-    stop = threading.Event()
 
     def work(index: int) -> tuple[str, int]:
-        if stop.is_set():
-            raise _Stopped
-        try:
-            entry = plan.entries[index]
-            data = entry.data if entry.data is not None else read_verified(_source(entry))
-            if crawl is not None:
+        entry = plan.entries[index]
+        data = entry.data if entry.data is not None else read_verified(_source(entry))
+        if crawl is not None:
+            check_publication()
+            with store.authority.claim("prepare", crawl, crawl.rsplit("/", 1)[-1]):
                 with store.open_writer(f"{crawl}/{entry.dest}") as writer:
                     writer.write(data)
+                    check_publication()
                     writer.commit()
-            return hashlib.sha256(data).hexdigest(), len(data)
-        except BaseException:
-            stop.set()
-            raise
+        return hashlib.sha256(data).hexdigest(), len(data)
 
-    futures = [store.write_pool.submit(work, i) for i in range(len(plan.entries))]
-    wait(futures)
-    for future in futures:  # the first real failure, not the stop signal it caused
-        if not future.cancelled() and not isinstance(future.exception(), (_Stopped, type(None))):
-            raise future.exception()  # type: ignore[misc]
-    return [f.result() for f in futures]
-
-
-class _Stopped(Exception):
-    """Internal: a writer that had not started when another one failed."""
+    return store.write_pool.map(work, range(len(plan.entries)), preserve=(BuildError, GoldChangedError))
 
 
 def _source(entry: Any) -> Any:
@@ -441,6 +428,8 @@ def build_instance(
             writer.write_bytes(
                 REPORT_FILE, json.dumps(report, ensure_ascii=False, sort_keys=True, indent=1).encode("utf-8")
             )
+    except Unsettled:
+        raise  # an already issued write still owns this unique crawl prefix
     except Exception:  # a kill (BaseException) cleans nothing by design; the next run sweeps by age
         if crawl is not None:
             _delete_prefix(store, crawl)

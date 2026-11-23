@@ -128,6 +128,8 @@ def test_a_kill_needs_the_creation_time_that_was_recorded() -> None:
         created = own_start(proc.pid)
         assert created is not None and is_same_process(proc.pid, created)
         assert not is_same_process(proc.pid, created + 500)  # another process that has this PID
+        if WINDOWS:
+            assert not is_same_process(proc.pid, created + 1)  # exact FILETIME on the same kernel
         assert not is_same_process(proc.pid, None)  # nothing recorded: never ours
         assert kill_tree(proc.pid, created + 500, 10) is False and proc.poll() is None
         assert kill_tree(proc.pid, None, 10) is False and proc.poll() is None

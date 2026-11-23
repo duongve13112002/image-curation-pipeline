@@ -445,7 +445,7 @@ def built() -> dict[str, Any]:
 def settings_for(spec: Any, name: str) -> StorageSettings:
     values = {**spec["storage"], "data_root": f"run/{name}"}
     values["scratch"] = {**spec["storage"]["scratch"], "path": f"scratch/{name}"}
-    return StorageSettings.from_values(values, resume=True)
+    return spec.storage_settings(values)
 
 
 def test_filtered_key_keeps_every_test_row_and_only_the_revealed_dev_rows(built: dict[str, Any]) -> None:

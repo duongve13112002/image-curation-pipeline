@@ -727,8 +727,9 @@ def test_a_failed_first_run_keeps_its_report_as_evidence_of_the_failure(
 LOCAL = """schema_version: 1
 extends: {parent}
 status: ready
-runtime: {{retry_limit: 1}}
+runtime: {{retry_limit: 1, teardown_timeout_s: 5}}
 storage:
+  map_timeout_s: 30
   data_root: data
   backend: posix
   posix: {{replace_retries: {{max: 3, backoff_s: 0.0}}}}

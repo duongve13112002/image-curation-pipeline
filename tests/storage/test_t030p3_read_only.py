@@ -58,7 +58,8 @@ def finished(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Any, Shard
 
 
 def _shard_file(store: Storage) -> None:
-    store.shard_writer(STAGE, "shard-1", "sha256:stage", "sha256:inputs").write_bytes("staged.bin", b"staged")
+    with store.shard_writer(STAGE, "shard-1", "sha256:stage", "sha256:inputs") as writer:
+        writer.write_bytes("staged.bin", b"staged")
 
 
 def _shard_block(store: Storage) -> None:
@@ -187,6 +188,11 @@ class StubClient:
         self.body = body
         self.calls: list[str] = []
 
+    def list_objects_v2(self, **request: Any) -> dict[str, Any]:
+        assert request["Prefix"].endswith("registry/custody/")
+        self.calls.append("list_objects_v2")
+        return {"Contents": []}
+
     def get_object(self, **request: Any) -> dict[str, Any]:
         import io
 
@@ -250,4 +256,4 @@ def test_p3r1_2_a_read_only_object_layer_sends_no_write_and_fails_an_unsupported
             store.close()
     assert staged == []  # no byte was staged for an upload
     assert [c for c in stub.calls if c in StubClient.WRITES] == []
-    assert set(stub.calls) == {"get_object", "close"}
+    assert set(stub.calls) == {"list_objects_v2", "get_object", "close"}

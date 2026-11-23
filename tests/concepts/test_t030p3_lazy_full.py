@@ -153,7 +153,7 @@ def _rows(store: Any, stage: str, shard: str, name: str) -> list[dict[str, Any]]
 
 @pytest.fixture
 def both(
-    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
 ) -> tuple[LazyRun, Any, Any]:
     """(the lazy run after S9 with its manifest, the eager project, the eager chain) on the same tree."""
     monkeypatch.setattr(rc, "_singletons", _merged)
@@ -162,10 +162,13 @@ def both(
     monkeypatch.setattr(rc, "s5_values", _profile("eager"))
     (base / "e").mkdir()
     eager_project = c_helpers.build_project(base / "e", rc._nested())
+    request.addfinalizer(eager_project.store.close)
     eager = rc._chain(eager_project)
     monkeypatch.setattr(c_helpers, "gp_values", _profile("lazy"))
     (base / "l").mkdir()
-    lazy = LazyRun(c_helpers.build_project(base / "l", rc._nested()))
+    lazy_project = c_helpers.build_project(base / "l", rc._nested())
+    request.addfinalizer(lazy_project.store.close)
+    lazy = LazyRun(lazy_project)
     return lazy, eager_project, eager
 
 

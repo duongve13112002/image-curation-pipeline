@@ -142,6 +142,8 @@ class ConceptsWorkerArgs:
     settings: ConceptsSettings
     backend_name: str  # "torch" or "numpy" (`kernels.make_backend`)
     adapter_factory: AdapterFactory
+    writer_session: str | None = None
+    writer_fence: str | None = None
 
 
 def device_string(args: ConceptsWorkerArgs) -> str:
@@ -242,7 +244,13 @@ def worker_main(args: ConceptsWorkerArgs, jobs: Any, results: Any) -> None:
     close_error: str | None = None
     try:
         root = Path(args.project_root)
-        store = Storage.open(args.storage_settings, root, args.run_id)
+        store = Storage.open(
+            args.storage_settings,
+            root,
+            args.run_id,
+            worker_session=args.writer_session,
+            worker_fence=args.writer_fence,
+        )
         host = ModelHost(args.adapter_factory, root, args.settings.gpu.models_dir, device_string(args))
         backend = make_backend(args.backend_name, device_string(args))
         cache = _Cache()

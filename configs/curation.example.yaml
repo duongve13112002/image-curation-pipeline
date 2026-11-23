@@ -39,6 +39,7 @@ paths:
   thumb_jpeg_subsampling: "4:2:0"        # JPEG chroma subsampling of the thumbnail: "4:4:4" | "4:2:2" | "4:2:0" (quoted: YAML would read 4:2:0 as a number); an experiment variable of A8
 
 runtime:                                 # R-033: no fixed hardware
+  teardown_timeout_s: deploy_required    # one monotonic budget from the first stop or close
   gpus: auto                             # auto, or a list of GPU ids
   vram_budget_gb: deploy_required        # per GPU
   vram_check: {before: true, after_must_match_baseline: true, tolerance_mb: design_required, wait_timeout_s: design_required, poll_s: design_required, query_timeout_s: design_required}   # before: record the VRAM baseline and wait while a GPU has less than vram_budget_gb free; after: used VRAM may grow by at most tolerance_mb over the baseline
@@ -51,6 +52,7 @@ runtime:                                 # R-033: no fixed hardware
   redo_undecided_shards: true            # a resume redoes a decode shard that holds an unprocessed row with problem read_failed, worker_crash or decode_timeout; false keeps such a shard as committed (PM decision pending review)
 
 storage:                                 # decision 60, docs/storage-backends.md
+  map_timeout_s: deploy_required         # whole ordered map, including input iteration
   data_root: data                        # decision 56: inside the repository (Git-ignored) by default; any path or s3:// URI
   backend: posix                         # posix | object; capabilities probed at start
   object:

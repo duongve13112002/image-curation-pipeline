@@ -198,6 +198,7 @@ def storage_values(root: Path) -> dict[str, Any]:
         "data_root": str(root / "data"),
         "backend": "posix",
         "capabilities": "probed_at_start",
+        "map_timeout_s": 30,
         "posix": {"replace_retries": {"max": 3, "backoff_s": 0.0}},
         "scratch": {
             "tier": "node_local",
@@ -221,7 +222,7 @@ def storage_values(root: Path) -> dict[str, Any]:
 
 def open_store(root: Path, values: dict[str, Any] | None = None) -> Storage:
     return Storage.open(
-        StorageSettings.from_values(values or storage_values(root), resume=True),
+        StorageSettings.from_values(values or storage_values(root), teardown_timeout_s=5, resume=True),
         root,
         "run-1",
         sleep=lambda s: None,

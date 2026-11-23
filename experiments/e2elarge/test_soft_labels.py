@@ -170,7 +170,7 @@ def world() -> dict[str, Any]:
 def storage(spec: CorpusSpec, data_root: str) -> StorageSettings:
     values = {**spec["storage"], "data_root": data_root}
     values["scratch"] = {**spec["storage"]["scratch"], "path": "r/s"}
-    return StorageSettings.from_values(values, resume=True)
+    return spec.storage_settings(values)
 
 
 def test_the_scenario_is_written_listed_and_has_both_splits(world: dict[str, Any]) -> None:

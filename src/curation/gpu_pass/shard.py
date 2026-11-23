@@ -375,13 +375,7 @@ class ShardProcessor:
         # T-030: evidence only, sent with the result; the parent writes every shard's timing once, at the pass's end
         phases = {p: meter.get(p) for p in ("read_s", "decode_s", "decode_wait_s", "write_s")}
         result.timing = timing_doc(meter.now() - started, len(order), phases, models)
-        try:  # housekeeping after the commit: a failure here is reported, never allowed to fail a committed shard
-            sweep = self._store.sweep_orphans(stage, job.shard_id)
-            result.sweep_note = (
-                f"deleted={len(sweep.deleted)} kept_young={sweep.kept_young} skipped={sweep.skipped_reason}"
-            )
-        except (OSError, StorageError) as exc:
-            result.sweep_note = f"sweep failed: {exc!r}"
+        result.sweep_note = "skipped=coordinator housekeeping"
         return result
 
     def _shared_inputs(

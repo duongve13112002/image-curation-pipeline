@@ -7,22 +7,28 @@ stops the caller with its name and the backend, and nothing falls back.
 
 from __future__ import annotations
 
+import _thread
 import hashlib
+import threading
 import time
 import uuid
 from collections import deque
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from concurrent.futures import Future
 from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 from typing import IO, Any, TypeVar
 
-from .. import fspath
+from .. import cancel, fspath
 from ..profile.paths import looks_absolute, resolve_location
+from ..teardown import copy_diagnostic, detached_describe, rank, trusted_failure
 from . import probe as probe_mod
 from .adopt import StageAdoption
+from .authority import CustodyRegistry, WriteAuthority
 from .base import AtomicWriter, ObjectInfo, Page, RangeReader, StorageBackend, write_bytes
-from .errors import NotListedError, StorageConfigError, StorageError, StorageKeyError
+from .completion import Completion, StopClock
+from .errors import NotListedError, ReadOnlyError, StorageConfigError, StorageError, StorageKeyError
 from .keys import (
     OWNED_ROOTS,
     is_owned_key,
@@ -35,7 +41,7 @@ from .keys import (
     validate_prefix,
 )
 from .object_store import ObjectBackend, build_client
-from .pool import BoundedPool, Counters
+from .pool import BoundedPool, Counters, Unsettled, detached_failure
 from .posix import PosixBackend
 from .probe import CapabilityRecord
 from .scratch import ScratchCache, entry_name, mark_progress
@@ -51,7 +57,7 @@ from .shards import (
     sweep_orphans,
     verify_shard,
 )
-from .state import FileEntry, ShardState
+from .state import FileEntry, ShardState, state_key
 
 T = TypeVar("T")
 R = TypeVar("R")
@@ -115,6 +121,10 @@ class ReadOnlyView:
         return RangeReader(lambda off, n: self._backend.read_range(key, off, n), info.size, self._block)
 
 
+def scratch_directory(project_root: Path, settings: StorageSettings) -> Path:
+    return _resolve_dir(project_root, settings.scratch.path, "storage.scratch.path")
+
+
 class Storage:
     def __init__(
         self,
@@ -124,8 +134,22 @@ class Storage:
         counters: Counters,
         record: CapabilityRecord,
         project_root: Path,
+        authority: WriteAuthority | None = None,
+        *,
+        read_only: bool = False,
     ) -> None:
         self.settings = settings
+        self._authority = authority
+        if read_only:
+            registry = CustodyRegistry(
+                backend, uuid.uuid4().hex, project_root, scratch_directory(project_root, settings)
+            )
+            registry.admit(reclaim=False)
+        elif self._authority is None:
+            self._authority = WriteAuthority(
+                backend, uuid.uuid4().hex, project_root, scratch.root, settings.map_timeout_s
+            )
+        writer_gate = self._authority.gate if self._authority is not None else None
         self.backend = backend
         self.scratch = scratch
         self.counters = counters
@@ -136,8 +160,34 @@ class Storage:
         self.process_id = ""  # random per Storage object; names this process's probe prefix and record
         # the run that opened the layer (T-030): stamped into evidence-only timing meta files, never into a hash
         self.run_id: str | None = None
-        self.read_pool = BoundedPool(settings.read.parallel_reads, "storage-read")
-        self.write_pool = BoundedPool(settings.write.parallel_writes, "storage-write")
+        self.read_pool = BoundedPool(
+            settings.read.parallel_reads,
+            "storage-read",
+            map_timeout_s=settings.map_timeout_s,
+            teardown_timeout_s=settings.teardown_timeout_s,
+            writer_gate=writer_gate,
+        )
+        self.write_pool = BoundedPool(
+            settings.write.parallel_writes,
+            "storage-write",
+            map_timeout_s=settings.map_timeout_s,
+            teardown_timeout_s=settings.teardown_timeout_s,
+            writer_gate=writer_gate,
+        )
+        self._close_deadline: float | None = None
+        self._leases = 0
+        self._close_done = threading.Event()
+        self._close_error: BaseException | None = None
+
+    @property
+    def authority(self) -> WriteAuthority:
+        if self._authority is None:
+            raise StorageError("read-only storage has no writer authority")
+        return self._authority
+
+    def _abandon(self) -> None:
+        if self._authority is not None:
+            self._authority.abandon()
 
     # ---- construction ----------------------------------------------------------------------------------
     @classmethod
@@ -148,6 +198,8 @@ class Storage:
         run_id: str,
         *,
         sleep: Callable[[float], None] = time.sleep,
+        worker_session: str | None = None,
+        worker_fence: str | None = None,
     ) -> Storage:
         """Build the backend the profile selects, probe it, store the probe record and return the layer."""
         validate_component(run_id, what="run id")
@@ -158,6 +210,16 @@ class Storage:
         scratch, backend = cls._backend(settings, project_root, counters, sleep, read_only=False)
         process_id = uuid.uuid4().hex  # processes of one run never share a probe prefix or a record
         try:
+            authority = WriteAuthority(
+                backend,
+                worker_session or process_id,
+                project_root,
+                scratch.root,
+                settings.map_timeout_s,
+                worker_fence,
+            )
+            authority.admit()
+            authority.register_worker()
             record = probe_mod.run_probes(backend, settings.object, run_id, process_id)
             record.extra = {"scratch_tier": settings.scratch.tier}
             if settings.object is not None:
@@ -175,9 +237,11 @@ class Storage:
                     f"{type(exc).__name__}: {exc}"  # the probe already says why; commits will stop on it
                 )
         except BaseException:
+            if "authority" in locals():
+                authority.close()
             backend.close()  # the client (and its pools) must not outlive a failed open
             raise
-        layer = cls(settings, backend, scratch, counters, record, project_root)
+        layer = cls(settings, backend, scratch, counters, record, project_root, authority)
         layer.record_error = record_error
         layer.process_id = process_id
         layer.run_id = run_id
@@ -211,7 +275,11 @@ class Storage:
                 probe_mod.SUPPORTED, "not probed: a read-only layer writes no probe object"
             )
         record = CapabilityRecord(settings.backend, "", capabilities, "")
-        return cls(settings, backend, scratch, counters, record, project_root)
+        try:
+            return cls(settings, backend, scratch, counters, record, project_root, read_only=True)
+        except BaseException:
+            backend.close()
+            raise
 
     @staticmethod
     def _backend(
@@ -225,7 +293,7 @@ class Storage:
         """The scratch cache and the backend the profile selects. A run (`read_only` False) makes a missing posix
         data root. A read-only layer gets a backend that refuses every mutation itself and creates nothing: a missing
         root is a configuration error."""
-        scratch_root = _resolve_dir(project_root, settings.scratch.path, "storage.scratch.path")
+        scratch_root = scratch_directory(project_root, settings)
         scratch = ScratchCache(scratch_root, settings.scratch, counters, sleep=sleep)
         try:
             loc = parse_location(settings.data_root)
@@ -264,20 +332,88 @@ class Storage:
         return bool(getattr(self.backend, "read_only", False))
 
     def close(self, run_id: str | None = None) -> None:
-        """Store the final run record (capabilities and counters), then stop the pools and the client. A read-only
-        layer stores none: a run id given to it is refused by its backend (`ReadOnlyError`) after the pools and
-        the client are stopped, and nothing is written."""
+        """Fence admission once. The private closer retains the client until its last borrower returns."""
+        with cancel.publications:
+            if self._close_deadline is None:
+                now = time.monotonic()
+                self._close_deadline = min(now, cancel.first_stop() or now) + self.settings.teardown_timeout_s
+                if self._authority is not None:
+                    self._authority.fenced = True
+                for pool in (self.read_pool, self.write_pool):
+                    pool.fence(self._close_deadline)
+                _thread.start_new_thread(self._finish_close, (run_id,))
+            while not self._close_done.is_set():
+                if not cancel.wait_due(cancel.publications, self._close_deadline):
+                    self._abandon()
+                    if self._close_error is None:
+                        self._close_error = Unsettled(
+                            f"unsettled storage close at cutoff {self._close_deadline}"
+                        )
+                    break
+            if self._close_error is not None:
+                raise copy_diagnostic(self._close_error)  # a repeated close never shares the sealed instance
+
+    @contextmanager
+    def lease(self) -> Iterator[None]:
+        with cancel.publications:
+            if self._close_deadline is not None:
+                raise StorageError("storage close has fenced new borrowers")
+            self._leases += 1
         try:
-            if run_id is not None:
-                write_bytes(
-                    self.backend,
-                    probe_mod.record_key(run_id, self.process_id),
-                    self.capabilities.to_json(self.counters.snapshot()),
-                )
+            yield
         finally:
-            self.read_pool.close()
-            self.write_pool.close()
-            self.backend.close()
+            with cancel.publications:
+                self._leases -= 1
+                cancel.publications.notify_all()
+
+    def _release_backend(self) -> None:
+        with cancel.publications:
+            while self._leases:
+                cancel.publications.wait()
+        if self._authority is not None:
+            self._authority.close()
+        self.backend.close()
+
+    def _finish_close(self, run_id: str | None) -> None:
+        errors: list[BaseException] = []
+        steps: list[Callable[[], None]] = []
+        if (
+            run_id is not None
+            and self._close_deadline is not None
+            and time.monotonic() < self._close_deadline
+        ):
+            steps.append(partial(self._write_record, run_id))
+        for pool in (self.read_pool, self.write_pool):
+            steps.extend((pool.close, pool.wait_released))
+        steps.append(self._release_backend)
+        failure: BaseException | None = None
+        try:
+            for step in steps:
+                try:
+                    step()
+                except BaseException as exc:
+                    errors.append(exc)
+            if errors:
+                # a trusted failure of the classified rank first (RR4-2): a ranking or projection that fails
+                # can never turn a failed close into a success; a successful projection replaces it
+                failure = trusted_failure(errors, "closing the storage layer failed")
+                try:  # normalized on the disposable closer, after ranking (RR3-2): custody keeps a detached copy
+                    failure = copy_diagnostic(rank(errors, what="closing the storage layer failed"))
+                except BaseException:  # noqa: BLE001, S110 - received code failed to rank: the trusted failure stands
+                    pass
+        finally:
+            with cancel.publications:
+                if self._close_error is None:
+                    self._close_error = failure
+                self._close_done.set()
+                cancel.publications.notify_all()
+
+    def _write_record(self, run_id: str) -> None:
+        write_bytes(
+            self.backend,
+            probe_mod.record_key(run_id, self.process_id),
+            self.capabilities.to_json(self.counters.snapshot()),
+        )
 
     @property
     def shard_target_bytes(self) -> int:
@@ -324,7 +460,10 @@ class Storage:
         return verify_shard(self, state)
 
     def sweep_orphans(self, stage: str, shard: str) -> SweepReport:
-        return sweep_orphans(self, stage, shard)
+        if self.read_only:
+            raise ReadOnlyError("write", state_key(stage, shard), self.backend.name)
+        with self.lease(), self.authority.claim("sweep", state_key(stage, shard), uuid.uuid4().hex):
+            return sweep_orphans(self, stage, shard)
 
     def store_time(self) -> float:
         """Now on the store's clock (a marker's modification time); the sweep ages everything with it."""
@@ -419,41 +558,104 @@ class Storage:
             return read_table(handle, name=f"key {key!r}")
 
     def prefetch(self, items: Sequence[T], load: Callable[[T], R]) -> Generator[R, None, None]:
-        """Yield `load(item)` in order while keeping `storage.read.prefetch_shards` loads in flight on the read
-        pool. The consumer closes what `load` returns (for example a scratch lease)."""
+        """Transfer results in order. Only the producing lane releases values the caller never received."""
+        deadline = time.monotonic() + self.settings.map_timeout_s
         depth = self.settings.read.prefetch_shards
-        pending: deque[Future[R]] = deque()
-        source = iter(items)
+        ready: deque[R] = deque()
+        stopped = False
+        ended = False
+        error: BaseException | None = None
+        release_errors: list[BaseException] = []
 
-        def top_up() -> None:
-            while len(pending) < depth:
-                try:
-                    item = next(source)
-                except StopIteration:
-                    return
-                pending.append(self.read_pool.submit(load, item))
+        def produce() -> None:
+            nonlocal ended, error
+            pending: deque[Future[R]] = deque()
+            try:
+                with self.lease():
+                    try:
+                        source = iter(items)
+                        exhausted = False
+                        while not stopped:
+                            while not exhausted and not stopped and len(pending) + len(ready) < depth:
+                                try:
+                                    item = next(source)
+                                except StopIteration:
+                                    exhausted = True
+                                else:
+                                    if not stopped:
+                                        pending.append(self.read_pool.submit(load, item))
+                            if pending:
+                                result = pending.popleft().result()
+                                with cancel.publications:
+                                    ready.append(result)
+                                    cancel.publications.notify_all()
+                            elif exhausted:
+                                break
+                            else:
+                                with cancel.publications:
+                                    while not stopped and len(ready) >= depth:
+                                        cancel.publications.wait()
+                    except BaseException as exc:
+                        error = detached_failure(exc)
+                    finally:
+                        orphans: list[R] = []
+                        for future in pending:
+                            future.cancel()
+                        for future in pending:
+                            if not future.cancelled():
+                                try:
+                                    orphans.append(future.result())
+                                except BaseException:
+                                    continue  # an undelivered failed load owns no value
+                        with cancel.publications:
+                            while ready and not stopped:
+                                cancel.publications.notify_all()
+                                cancel.publications.wait()
+                            orphans.extend(ready)
+                            ready.clear()
+                        for orphan in orphans:
+                            try:
+                                close = getattr(orphan, "close", None)
+                                if callable(close):
+                                    close()
+                            except BaseException as exc:
+                                release_errors.append(detached_failure(exc))
+            except BaseException as exc:
+                error = detached_failure(exc)
+            finally:
+                with cancel.publications:
+                    ended = True
+                    cancel.publications.notify_all()
 
+        _thread.start_new_thread(produce, ())
         try:
-            top_up()
-            while pending:
-                result = pending.popleft().result()
-                top_up()
+            while True:
+                with cancel.publications:
+                    while not ready and not ended:
+                        if not cancel.wait_due(cancel.publications, deadline):
+                            self._abandon()
+                            raise Unsettled(f"unsettled prefetch at cutoff {deadline}")
+                    if not ready:
+                        return
+                    result = ready.popleft()
+                    cancel.publications.notify_all()
                 yield result
         finally:
-            # An early exit or a failed load: nothing may keep running or keep a lease held. Cancel what has not
-            # started, wait for what runs, and close the results nobody will receive.
-            for f in pending:
-                f.cancel()
-            for f in pending:
-                if f.cancelled():
-                    continue
-                try:
-                    orphan = f.result()
-                except Exception:
-                    continue  # the load failed: it holds nothing
-                close = getattr(orphan, "close", None)
-                if callable(close):
-                    close()
+            with cancel.publications:
+                stopped = True
+                cancel.publications.notify_all()
+                cutoff = min(deadline, time.monotonic() + self.settings.teardown_timeout_s)
+                while not ended:
+                    if not cancel.wait_due(cancel.publications, cutoff):
+                        self._abandon()
+                        raise Unsettled(f"unsettled prefetch release at cutoff {cutoff}")
+            failures = ([error] if error is not None else []) + release_errors
+            if failures:
+                raise rank(  # an owner (class b): ranked and described from records only
+                    [copy_diagnostic(f) for f in failures],
+                    what="releasing prefetched values failed",
+                    describe_error=detached_describe,
+                )
 
     # ---- input roots -----------------------------------------------------------------------------------
     def input_view(self, location: str, *, what: str = "input root") -> ReadOnlyView:
@@ -509,8 +711,25 @@ class Storage:
             )
         return ReadOnlyView(backend, block)
 
-    def map_reads(self, fn: Callable[[T], R], items: Sequence[T]) -> list[R]:
-        return self.read_pool.map(fn, items)
+    def read_ahead(self, name: str, action: Callable[[], R], clock: StopClock) -> Completion[R]:
+        record: Completion[R] = Completion(name, clock, time.monotonic() + self.settings.map_timeout_s)
+
+        def leased() -> R:
+            with self.lease():
+                return action()
+
+        def cancelled(future: Future[None]) -> None:
+            if future.cancelled():
+                record.discard()
+
+        future = self.read_pool.submit(record.run, leased)
+        future.add_done_callback(cancelled)
+        return record
+
+    def map_reads(
+        self, fn: Callable[[T], R], items: Sequence[T], *, preserve: tuple[type[Exception], ...] = ()
+    ) -> list[R]:
+        return self.read_pool.map(fn, items, preserve=preserve)
 
     def map_writes(self, fn: Callable[[T], R], items: Sequence[T]) -> list[R]:
         return self.write_pool.map(fn, items)

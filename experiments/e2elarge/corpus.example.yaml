@@ -130,7 +130,10 @@ key_scenarios:                       # the `kind` of each source's key table (fi
   root: free_style_mix
   gold_copy: wrong_folder            # `composed_crawl` is no kind the router and Haiku fits read (fit/cal_inputs.py CAL_KINDS); the kind selects the reader, the labels describe the final tree
 
+runtime:
+  teardown_timeout_s: deploy_required
 storage:                             # the `storage` block of a profile; data_root and scratch.path are set per key store
+  map_timeout_s: deploy_required
   backend: posix
   capabilities: probed_at_start
   posix: {replace_retries: {max: 3, backoff_s: 0.0}}

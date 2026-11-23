@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from curation.profile.sentinels import SENTINEL_NAMES
+from curation.profile.waits import local_interval
 
 from .errors import StorageConfigError
 
@@ -138,6 +139,8 @@ class WriteSettings:
 
 @dataclass(frozen=True, slots=True)
 class StorageSettings:
+    map_timeout_s: float
+    teardown_timeout_s: float
     data_root: str
     backend: str
     capabilities: str
@@ -149,7 +152,9 @@ class StorageSettings:
     resume: bool
 
     @classmethod
-    def from_values(cls, storage: Mapping[str, Any], *, resume: Any) -> StorageSettings:
+    def from_values(
+        cls, storage: Mapping[str, Any], *, resume: Any, teardown_timeout_s: Any = None
+    ) -> StorageSettings:
         """Validate the `storage` mapping and the `runtime.resume` value; raise on the first problem."""
         p = "storage"
         backend = _enum(storage, p, "backend", BACKENDS)
@@ -178,6 +183,12 @@ class StorageSettings:
                 "a waiter would look at a claim less often than it can be taken over"
             )
         return cls(
+            teardown_timeout_s=local_interval(
+                teardown_timeout_s, "runtime.teardown_timeout_s", StorageConfigError
+            ),
+            map_timeout_s=local_interval(
+                storage.get("map_timeout_s"), "storage.map_timeout_s", StorageConfigError
+            ),
             data_root=str(_text(storage, p, "data_root")),
             backend=backend,
             capabilities="probed_at_start",
@@ -215,7 +226,11 @@ class StorageSettings:
             thaw,
         )  # local import: the profile package stays optional for plain-dict use
 
-        return cls.from_values(thaw(config.get("storage")), resume=config.get("runtime.resume"))
+        return cls.from_values(
+            thaw(config.get("storage")),
+            resume=config.get("runtime.resume"),
+            teardown_timeout_s=config.get("runtime.teardown_timeout_s"),
+        )
 
 
 def _posix(block: Mapping[str, Any]) -> PosixSettings:

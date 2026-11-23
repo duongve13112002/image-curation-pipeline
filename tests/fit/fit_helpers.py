@@ -134,6 +134,7 @@ def fit_storage_values(root: Path) -> dict[str, Any]:
         "data_root": str(root / "data"),
         "backend": "posix",
         "capabilities": "probed_at_start",
+        "map_timeout_s": 30,
         "posix": {"replace_retries": {"max": 6, "backoff_s": 0.02}},  # item 8 values
         "scratch": {
             "tier": "node_local",
@@ -157,4 +158,6 @@ def fit_storage_values(root: Path) -> dict[str, Any]:
 
 def fit_open_store(root: Path, run_id: str = "run-1") -> Storage:
     # the layer's real sleep (T-P3BATCH2 F5): a no-op sleep made the replace backoff void
-    return Storage.open(StorageSettings.from_values(fit_storage_values(root), resume=True), root, run_id)
+    return Storage.open(
+        StorageSettings.from_values(fit_storage_values(root), teardown_timeout_s=5, resume=True), root, run_id
+    )

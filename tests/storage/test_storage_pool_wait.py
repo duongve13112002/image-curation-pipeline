@@ -6,13 +6,11 @@ from __future__ import annotations
 import os
 import threading
 import time
-from concurrent.futures import wait as futures_wait
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-import curation.storage.pool as pool_module
 from curation.storage import Storage, shard_id_for
 from curation.storage.pool import BoundedPool
 from storage_helpers import override, settings_of
@@ -21,7 +19,7 @@ from storage_helpers import override, settings_of
 # ---- G6: a failed map leaves no task running ----------------------------------------------------------------------
 @pytest.mark.parametrize("failing_index", [0, 1])
 def test_map_waits_for_running_tasks_before_it_raises(failing_index: int) -> None:
-    pool = BoundedPool(2, "test-wait")
+    pool = BoundedPool(2, "test-wait", map_timeout_s=30, teardown_timeout_s=5)
     finished, slow_started = threading.Event(), threading.Event()
 
     def work(i: int) -> int:
@@ -44,7 +42,7 @@ def test_map_waits_for_running_tasks_before_it_raises(failing_index: int) -> Non
 
 
 def test_map_raises_the_failure_of_the_lowest_index() -> None:
-    pool = BoundedPool(3, "test-lowest")
+    pool = BoundedPool(3, "test-lowest", map_timeout_s=30, teardown_timeout_s=5)
 
     def work(i: int) -> int:
         if i == 0:
@@ -61,7 +59,7 @@ def test_map_raises_the_failure_of_the_lowest_index() -> None:
 
 
 def test_map_cancels_tasks_that_have_not_started_and_returns_results_in_order() -> None:
-    pool = BoundedPool(1, "test-cancel")
+    pool = BoundedPool(1, "test-cancel", map_timeout_s=30, teardown_timeout_s=5)
     started: list[int] = []
 
     def work(i: int) -> int:
@@ -84,7 +82,7 @@ def test_map_cancels_tasks_that_have_not_started_and_returns_results_in_order() 
 
 def test_an_iterable_that_raises_midway_leaves_no_task_running_or_queued() -> None:
     """The submit loop is inside the guarded block: items already submitted are cancelled or awaited."""
-    pool = BoundedPool(1, "test-iter")
+    pool = BoundedPool(1, "test-iter", map_timeout_s=30, teardown_timeout_s=5)
     started, finished = threading.Event(), threading.Event()
     ran: list[int] = []
 
@@ -113,23 +111,29 @@ def test_an_iterable_that_raises_midway_leaves_no_task_running_or_queued() -> No
 
 
 def test_an_interrupt_of_the_caller_waits_for_the_running_tasks(monkeypatch: pytest.MonkeyPatch) -> None:
-    pool = BoundedPool(2, "test-interrupt")
+    pool = BoundedPool(2, "test-interrupt", map_timeout_s=30, teardown_timeout_s=5)
     finished = threading.Event()
-    real_wait = futures_wait
+    entered = threading.Event()
+    condition = pool._state.condition
+    real_wait = condition.wait
+    owner = threading.get_ident()
     calls: list[int] = []
 
     def interrupted(*args: Any, **kwargs: Any) -> Any:
-        calls.append(1)
-        if len(calls) == 1:
+        if threading.get_ident() == owner and not calls:
+            while not entered.is_set():
+                real_wait(0.01)
+            calls.append(1)
             raise KeyboardInterrupt  # the first wait (for the results) is interrupted
         return real_wait(*args, **kwargs)
 
     def work(i: int) -> int:
+        entered.set()
         time.sleep(0.3)
         finished.set()
         return i
 
-    monkeypatch.setattr(pool_module, "wait", interrupted)
+    monkeypatch.setattr(condition, "wait", interrupted)
     try:
         with pytest.raises(KeyboardInterrupt):
             pool.map(work, [0, 1])
@@ -161,7 +165,7 @@ def run_bounded(fn: Any, seconds: float = 20) -> Any:
 
 @pytest.mark.parametrize(("size", "outer"), [(1, 1), (2, 2), (2, 1)])
 def test_a_map_inside_a_task_of_the_same_pool_does_not_deadlock(size: int, outer: int) -> None:
-    pool = BoundedPool(size, "test-nested")
+    pool = BoundedPool(size, "test-nested", map_timeout_s=30, teardown_timeout_s=5)
 
     def inner(x: int) -> int:
         return x + 1
@@ -174,7 +178,7 @@ def test_a_map_inside_a_task_of_the_same_pool_does_not_deadlock(size: int, outer
 
 
 def test_a_failure_inside_a_nested_map_reaches_the_outer_call() -> None:
-    pool = BoundedPool(1, "test-nested-fail")
+    pool = BoundedPool(1, "test-nested-fail", map_timeout_s=30, teardown_timeout_s=5)
 
     def inner(x: int) -> int:
         raise RuntimeError(f"inner {x}")

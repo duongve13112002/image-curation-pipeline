@@ -11,11 +11,12 @@ from __future__ import annotations
 
 import threading
 from collections import Counter
-from concurrent.futures import Future
 from dataclasses import dataclass, field, replace
+from functools import partial
 from typing import Any
 
 from curation.storage import ReadOnlyView, ShardState, StageAdoption, Storage, StorageError
+from curation.storage.completion import Completion, StopClock
 from curation.timing import Meter, timing_doc
 
 from . import tables, thumbs
@@ -65,6 +66,7 @@ class ShardRunner:
         meta_json: bytes,
         *,
         window: int,
+        stop_clock: StopClock | None = None,
         adoption: StageAdoption | None = None,
         hash_parts: dict[str, str] | None = None,
     ) -> None:
@@ -75,6 +77,7 @@ class ShardRunner:
             hash_parts  # always written (storage_state.v2), so a later adoption can classify the shard
         )
         self._pool = pool
+        self._clock = stop_clock or StopClock(settings.teardown_timeout_s)
         self._views = views
         self._stage_hash = stage_hash
         self._meta = meta_json
@@ -127,25 +130,31 @@ class ShardRunner:
         entries = plan.entries
         n = len(entries)
         view = self._views[view_key(plan.source_id, plan.place)]  # an info-tree shard reads the info tree
-        shared: dict[str, Future[Analysis]] = {}
+        shared: dict[str, Completion[Analysis]] = {}
         lock = threading.Lock()
 
         meter = Meter()  # T-030: evidence only, a timing file after the commit (never in decode_meta.json)
         started = meter.now()
 
-        def read_task(entry: Entry) -> tuple[ReadResult, Future[Analysis] | None]:
+        def read_task(entry: Entry) -> tuple[ReadResult, Completion[Analysis] | None]:
             with meter.span("read_s"):
                 res = read_and_hash(view, entry, self._settings, self._chunk)
             if res.data is None or res.content_id is None:
                 return res, None
-            with lock:  # first reader of a content_id in this shard submits the one decode
+            with lock:
                 fut = shared.get(res.content_id)
+                first = fut is None
                 if fut is None:
-                    fut = self._pool.submit(res.data)
+                    fut = Completion(f"decode {res.content_id}", self._clock)
                     shared[res.content_id] = fut
+            if first:
+                try:
+                    self._pool.submit(res.data).add_done_callback(fut.receive)
+                except BaseException as exc:
+                    fut.fail(exc)
             return replace(res, data=None), fut  # the buffer now lives only in the decode task
 
-        reads: list[Future[tuple[ReadResult, Future[Analysis] | None]] | None] = [None] * n
+        reads: list[Completion[tuple[ReadResult, Completion[Analysis] | None]] | None] = [None] * n
         submitted = 0
         files_rows: list[tables.FilesRow] = []
         features_rows: list[tables.FeaturesRow] = []
@@ -157,19 +166,23 @@ class ShardRunner:
                 with thumbs.TarShardWriter(writer.open, THUMB_PREFIX, self._store.shard_target_bytes) as tar:
                     for i, entry in enumerate(entries):
                         while submitted < min(n, i + self._window):
-                            reads[submitted] = self._store.read_pool.submit(read_task, entries[submitted])
+                            reads[submitted] = self._store.read_ahead(
+                                f"decode read {plan.shard_id}/{submitted}",
+                                partial(read_task, entries[submitted]),
+                                self._clock,
+                            )
                             submitted += 1
                         pending = reads[i]
                         assert pending is not None
                         with meter.span("read_wait_s"):
-                            res, fut = pending.result()
+                            res, fut = pending.value()
                         reads[i] = None
                         if fut is None:
                             analysis = None
                             facts = unknown_facts(UNPROCESSED, res.problem or "read_failed")
                         else:
                             with meter.span("decode_wait_s"):
-                                analysis = fut.result()
+                                analysis = fut.value()
                             facts = analysis.facts
                         files_rows.append(
                             tables.FilesRow(
@@ -209,8 +222,8 @@ class ShardRunner:
                                 )
                             )
                             emitted.add(cid)
-                            slim: Future[Analysis] = Future()
-                            slim.set_result(Analysis(analysis.facts, None, None, analysis.decode_calls))
+                            slim: Completion[Analysis] = Completion("decoded duplicate", self._clock)
+                            slim.publish(Analysis(analysis.facts, None, None, analysis.decode_calls))
                             with lock:  # later duplicates need the facts only; free the thumbnail bytes now
                                 shared[cid] = slim
                 with meter.span("write_s"):
@@ -220,7 +233,7 @@ class ShardRunner:
         except BaseException:
             for pending_read in reads:
                 if pending_read is not None:
-                    pending_read.cancel()
+                    pending_read.discard()
             raise
         report.statuses.update(r.facts.status for r in files_rows)
         report.thumbnails = len(features_rows)
@@ -230,13 +243,7 @@ class ShardRunner:
         # consumer's wait for it is `decode_wait_s`.
         phases = {p: meter.get(p) for p in ("read_s", "read_wait_s", "decode_wait_s", "write_s")}
         report.timing = timing_doc(meter.now() - started, n, {**phases, "decode_s": None})
-        try:  # housekeeping after the commit: a failure here is reported, never allowed to fail a committed shard
-            sweep = self._store.sweep_orphans(STAGE, plan.shard_id)
-            report.sweep_note = (
-                f"deleted={sweep.deleted} kept_young={sweep.kept_young} skipped={sweep.skipped_reason}"
-            )
-        except (OSError, StorageError) as exc:
-            report.sweep_note = f"sweep failed: {exc!r}"
+        report.sweep_note = "skipped=coordinator housekeeping"
         return report
 
 

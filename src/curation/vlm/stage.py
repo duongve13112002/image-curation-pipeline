@@ -20,9 +20,8 @@ import hashlib
 import logging
 from collections import defaultdict, deque
 from collections.abc import Callable, Iterator, Mapping
-from concurrent.futures import Future
-from concurrent.futures import wait as futures_wait
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any, Protocol
 
 import pyarrow as pa
@@ -30,6 +29,7 @@ import pyarrow as pa
 from curation.router.artifact import canonical
 from curation.router.inputs import digest_parts
 from curation.storage import ShardState, Storage
+from curation.storage.completion import Completion, StopClock
 
 from .answer_modes import expected_modes_of
 from .chunk_sets import chunk_marker_shard, chunk_shard_id
@@ -890,7 +890,7 @@ class _Chunk:
 
 @dataclass(slots=True)
 class _Read:
-    future: Future[tuple[bytes | None, str | None]]
+    completion: Completion[tuple[bytes | None, str | None]]
     refs: int
 
 
@@ -935,6 +935,7 @@ class _Feeder:
         leaders: list[tuple[str, QueueItem]],
     ) -> None:
         self._store, self._settings, self._inputs, self._infos = store, settings, inputs, infos
+        self._clock = StopClock(store.settings.teardown_timeout_s)
         self._leaders = leaders
         self._next = 0
         self._window: deque[tuple[int, tuple[str, str]]] = deque()
@@ -956,7 +957,9 @@ class _Feeder:
             path = (item.source_id, item.relative_path)
             read = self._reads.get(path)
             if read is None:
-                self._reads[path] = _Read(self._store.read_pool.submit(self._fetch, path), 1)
+                self._reads[path] = _Read(
+                    self._store.read_ahead("VLM image read", partial(self._fetch, path), self._clock), 1
+                )
             else:
                 read.refs += 1
             self._window.append((self._next, path))
@@ -969,7 +972,7 @@ class _Feeder:
                 return
             index, path = self._window.popleft()
             read = self._reads[path]
-            data, _problem = read.future.result()
+            data, _problem = read.completion.value()
             read.refs -= 1
             if read.refs == 0:
                 del self._reads[path]
@@ -994,12 +997,14 @@ class _Feeder:
 
     def close(self) -> None:
         """Cancel the reads not started and wait for the running ones: nothing of this run is left on the pool."""
-        futures = [r.future for r in self._reads.values()]
+        self._clock.stop()
+        records = [r.completion for r in self._reads.values()]
         self._reads.clear()
         self._window.clear()
-        running = [f for f in futures if not f.cancel()]
-        if running:
-            futures_wait(running)
+        for record in records:
+            record.discard()
+        for record in records:
+            record.wait_release()
 
 
 class _Run:

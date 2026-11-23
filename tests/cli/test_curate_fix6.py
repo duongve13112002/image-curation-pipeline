@@ -83,9 +83,10 @@ class HeldStream:
     def __init__(self) -> None:
         self.entered, self.release = threading.Event(), threading.Event()
         self.written: list[str] = []
+        self.supervisor_id = threading.get_ident()
 
     def write(self, text: str) -> int:
-        if threading.current_thread().name == "curate-notice":
+        if threading.get_ident() != self.supervisor_id:
             self.entered.set()
             assert self.release.wait(WAIT_S)
         self.written.append(text)
@@ -95,10 +96,44 @@ class HeldStream:
         pass
 
 
+def test_pending_command_refuses_while_all_stderr_writes_are_held(monkeypatch: pytest.MonkeyPatch) -> None:
+    entered, release, returned = (threading.Event() for _ in range(3))
+    statuses: list[int] = []
+
+    class Blocked:
+        def write(self, text: str) -> int:
+            entered.set()
+            assert release.wait(5)
+            return len(text)
+
+        def flush(self) -> None:
+            pass
+
+    def refuse() -> None:
+        statuses.append(main_mod._supervise(lambda: 0, hard=False))
+        returned.set()
+
+    monkeypatch.setattr(sys, "stderr", Blocked())
+    monkeypatch.setattr(main_mod, "_pending", teardown.Body("prior", lambda: None))
+    caller = threading.Thread(target=refuse)
+    caller.start()
+    try:
+        assert entered.wait(2)
+        assert returned.wait(1) and statuses == [oc.EXIT_REFUSED]
+        notices = main_mod.pending_notices()
+        assert notices is not None and not notices.settled
+    finally:
+        release.set()
+        caller.join(5)
+    assert notices.wait(5)
+
+
 def test_r6_2_a_cooperative_return_waits_for_the_notice_writer(monkeypatch: pytest.MonkeyPatch) -> None:
     stream = HeldStream()
     body_done = threading.Event()
     polls_after_end: list[int] = []
+    notices = cancel.Notices()
+    monkeypatch.setattr(cancel, "Notices", lambda: notices)
 
     def command() -> int:
         signal.raise_signal(signal.SIGINT)
@@ -125,7 +160,7 @@ def test_r6_2_a_cooperative_return_waits_for_the_notice_writer(monkeypatch: pyte
     assert released_by_supervisor_polls
     assert any("interrupt received" in text for text in stream.written)
     assert main_mod.pending_notices() is None
-    _until(lambda: not any(t.name == "curate-notice" for t in threading.enumerate()))
+    assert notices.settled
 
 
 def test_r6_2_a_forced_in_process_return_keeps_the_blocked_writer_under_a_record(
@@ -143,7 +178,6 @@ def test_r6_2_a_forced_in_process_return_keeps_the_blocked_writer_under_a_record
         return oc.EXIT_FAILED
 
     monkeypatch.setattr(sys, "stderr", stream)
-    monkeypatch.setattr(cancel, "FORCED_STEP_S", 0.2)  # test-only: the bound of each forced step
     try:
         code = main_mod._supervise(command, hard=False)
         assert code == main_mod.EXIT_FORCED
@@ -155,11 +189,12 @@ def test_r6_2_a_forced_in_process_return_keeps_the_blocked_writer_under_a_record
         assert body is not None and body.ended.wait(WAIT_S)
         # the body ended, the writer has not: a new command is refused for the writer alone
         assert main_mod._supervise(lambda: 0, hard=False) == oc.EXIT_REFUSED
-        assert any("notice writer" in text for text in stream.written)
+        assert not record.settled
     finally:
         stream.release.set()
         release_body.set()
     assert record.wait(WAIT_S)
+    assert any("notice writer" in text for text in stream.written)
     assert main_mod.pending_notices() is None
     assert main_mod._supervise(lambda: 0, hard=False) == oc.EXIT_OK  # settled: the next command runs
 
@@ -193,7 +228,8 @@ class Recording(real_popen):
     def __init__(self, *args, **kwargs):
         started.append(args[0])
         super().__init__(*args, **kwargs)
-def command(args, runners, *, hard):  # TEST DOUBLE of the command: one production probe launch
+def command(mode, args, runners):  # below real command setup, one production probe launch
+    cancel.bind_teardown(5.0)
     try:
         devices._run([sys.executable, "-c", "import time; time.sleep(120)"], 5.0)
     except cancel.Uncontained as exc:
@@ -202,7 +238,8 @@ def command(args, runners, *, hard):  # TEST DOUBLE of the command: one producti
     return 0
 cancel._install_containment = lambda: ("injected for the test", "")
 devices.subprocess.Popen = Recording
-main_mod._main = command
+main_mod._run = command
+sys.argv = ["curate", "score", "--project-root", ".", "--profile", "fixture.yaml", "--run-id", "guard"]
 main_mod.entry()
 """
 

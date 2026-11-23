@@ -190,7 +190,10 @@ def test_rerun_skips_finished_shards_and_tables_are_byte_identical(
     root2.mkdir()
     block = h.storage_block(root2)
     store2 = Storage.open(
-        StorageSettings.from_values(block, resume=True), root2, "run-2", sleep=lambda s: None
+        StorageSettings.from_values(block, teardown_timeout_s=5, resume=True),
+        root2,
+        "run-2",
+        sleep=lambda s: None,
     )
     try:
         third = h.run_inline(store2, settings)
@@ -241,7 +244,10 @@ def test_prefetch_and_read_pool_sizes_do_not_change_the_result(root: Path, inp: 
         block = h.storage_block(root2)
         block["read"].update({"prefetch_shards": prefetch, "parallel_reads": reads})
         other = Storage.open(
-            StorageSettings.from_values(block, resume=True), root2, "run-x", sleep=lambda s: None
+            StorageSettings.from_values(block, teardown_timeout_s=5, resume=True),
+            root2,
+            "run-x",
+            sleep=lambda s: None,
         )
         try:
             assert h.committed_bytes(other, h.run_inline(other, settings)) == reference
@@ -283,7 +289,7 @@ def test_killed_shard_leaves_nothing_finished_and_a_rerun_completes(root: Path, 
         root2 = root.parent / "ref"
         root2.mkdir()
         ref_store = Storage.open(
-            StorageSettings.from_values(h.storage_block(root2), resume=True),
+            StorageSettings.from_values(h.storage_block(root2), teardown_timeout_s=5, resume=True),
             root2,
             "ref",
             sleep=lambda s: None,
@@ -398,7 +404,10 @@ def test_two_writers_of_one_shard_end_with_one_committed_result(root: Path, inp:
         "backoff_s": 0.01,
     }  # Windows refuses a replace while another handle is open
     stores = [
-        Storage.open(StorageSettings.from_values(block, resume=False), root, f"writer-{n}") for n in (1, 2)
+        Storage.open(
+            StorageSettings.from_values(block, teardown_timeout_s=5, resume=False), root, f"writer-{n}"
+        )
+        for n in (1, 2)
     ]
     gate = threading.Barrier(2)
     reports: list[Any] = [None, None]
@@ -427,7 +436,7 @@ def test_two_writers_of_one_shard_end_with_one_committed_result(root: Path, inp:
         root2 = root.parent / "ref"
         root2.mkdir()
         ref = Storage.open(
-            StorageSettings.from_values(h.storage_block(root2), resume=True),
+            StorageSettings.from_values(h.storage_block(root2), teardown_timeout_s=5, resume=True),
             root2,
             "ref",
             sleep=lambda s: None,
@@ -451,7 +460,12 @@ def test_storage_write_shard_target_cuts_the_thumbnail_archives(root: Path, inp:
     values = h.override(values, "integrity.max_image_pixels", 10_000_000)  # 800 x 800 stays decodable
     block = h.storage_block(root)
     block["write"]["shard_target_mb"] = 1
-    store = Storage.open(StorageSettings.from_values(block, resume=True), root, "run-t", sleep=lambda s: None)
+    store = Storage.open(
+        StorageSettings.from_values(block, teardown_timeout_s=5, resume=True),
+        root,
+        "run-t",
+        sleep=lambda s: None,
+    )
     try:
         # a real pool: the limit differs from the one the OpenCV guard holds in this process, and a spawned worker reads
         # its own (platform independent: spawn is used on Linux too)

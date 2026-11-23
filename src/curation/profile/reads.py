@@ -112,6 +112,8 @@ _FILTER_THRESHOLDS = (
 READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("schema_version", ("CORE",)),
     ReadRule("status", ("CORE",)),
+    ReadRule("runtime.teardown_timeout_s", ("CORE",)),
+    ReadRule("storage.map_timeout_s", ("CORE",)),
     ReadRule("purpose", ("CORE",)),
     ReadRule("deployment.**", ("GUIDE",)),
     ReadRule("pvc.**", ("GUIDE",)),
@@ -565,15 +567,22 @@ def _stages_of(rule: ReadRule, path: str, values: Mapping[str, Any]) -> set[str]
     return _bound_stages(normalize(path), values) if rule.bound else set(rule.stages)
 
 
+def _hash_leaves(values: Mapping[str, Any]) -> Iterator[tuple[str, Any]]:
+    # These clocks control execution and readiness. Neither changes any produced artifact.
+    for path, leaf in iter_leaves(values):
+        if path not in ("runtime.teardown_timeout_s", "storage.map_timeout_s"):
+            yield path, leaf
+
+
 def stage_view(values: Mapping[str, Any], stage: str) -> dict[str, Any]:
     """The keys a stage reads, as {path: value}: exactly what `docs/execution.md#stage-hash` hashes."""
-    return {path: leaf for path, leaf in iter_leaves(values) if stage in readers(path, values)}
+    return {path: leaf for path, leaf in _hash_leaves(values) if stage in readers(path, values)}
 
 
 def stage_views(values: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
     """`stage_view` of every stage in one pass over the keys."""
     out: dict[str, dict[str, Any]] = {stage: {} for stage in ALL_STAGES}
-    for path, leaf in iter_leaves(values):
+    for path, leaf in _hash_leaves(values):
         for stage in readers(path, values):
             out.setdefault(stage, {})[path] = leaf
     return out

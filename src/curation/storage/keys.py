@@ -190,7 +190,14 @@ def check_windows_length(path_text: str, reserve: int, key: str) -> None:
         )
 
 
-def local_path(root: Path, key: str, *, reserve: int = 0, check: Callable[[str], str] = validate_key) -> Path:
+def local_path(
+    root: Path,
+    key: str,
+    *,
+    reserve: int = 0,
+    check: Callable[[str], str] = validate_key,
+    existing: bool = False,
+) -> Path:
     """The file a key maps to under `root`, links resolved and containment checked.
 
     `reserve` is the length of a suffix the caller will add (a temporary name); it counts toward the Windows
@@ -201,7 +208,12 @@ def local_path(root: Path, key: str, *, reserve: int = 0, check: Callable[[str],
     check(key)
     path = root.joinpath(*key.split("/"))
     resolved = fspath.resolve(path)  # one plain form on both sides: a sibling may create the parent now
-    if not fspath.is_under(resolved, fspath.resolve(root)):
+    root_location = fspath.resolve(root)
+    if not fspath.is_under(resolved, root_location):
+        if existing and os.name == "nt" and fspath.is_under(fspath.resolve(path.parent), root_location):
+            # NTFS can resolve an unlinked file to its delete-pending name. Only a
+            # missing directory entry is benign. An extant link still fails containment.
+            path.lstat()
         raise StorageKeyError(f"key {key!r} resolves (links included) outside the storage root")
     if os.name == "nt":
         check_windows_length(str(resolved), reserve, key)

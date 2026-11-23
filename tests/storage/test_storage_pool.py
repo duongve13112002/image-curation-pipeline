@@ -70,7 +70,7 @@ def test_an_error_that_is_not_retryable_is_raised_at_once() -> None:
 
 @pytest.mark.parametrize("size", [1, 2, 5])
 def test_the_pool_never_runs_more_than_its_size_at_once(size: int) -> None:
-    pool = BoundedPool(size, "test-pool")
+    pool = BoundedPool(size, "test-pool", map_timeout_s=30, teardown_timeout_s=5)
     lock = threading.Lock()
     running = peak = 0
 
@@ -94,7 +94,7 @@ def test_the_pool_never_runs_more_than_its_size_at_once(size: int) -> None:
 
 
 def test_a_failure_in_the_pool_is_raised_and_pending_work_is_cancelled() -> None:
-    pool = BoundedPool(1, "test-pool")
+    pool = BoundedPool(1, "test-pool", map_timeout_s=30, teardown_timeout_s=5)
     started: list[int] = []
 
     def work(i: int) -> int:
@@ -126,8 +126,14 @@ def _ended(threads: list[threading.Thread]) -> bool:
 def test_an_unreferenced_pool_ends_its_threads_without_close() -> None:
     """The worker initializer held the pool, so a pool nobody closed kept its threads for the life of the process."""
     before = set(threading.enumerate())
-    pool = BoundedPool(3, "unclosed-pool")
-    assert pool.map(lambda i: i + 1, range(6)) == [1, 2, 3, 4, 5, 6]
+    pool = BoundedPool(3, "unclosed-pool", map_timeout_s=30, teardown_timeout_s=5)
+    started = threading.Barrier(3, timeout=10)
+
+    def work(item: int) -> int:
+        started.wait()
+        return item + 1
+
+    assert pool.map(work, range(6)) == [1, 2, 3, 4, 5, 6]
     threads = _new_threads(before, "unclosed-pool")
     assert threads and all(t.is_alive() for t in threads)  # the workers exist and wait for work
     del pool
@@ -155,7 +161,7 @@ def test_an_unclosed_storage_ends_its_pool_threads(tmp_path: Path) -> None:
 def test_a_map_from_a_worker_of_the_same_pool_still_runs_inline() -> None:
     """The thread mark survives the initializer that no longer references the pool. A second worker is free here, so a lost
     mark shows as inner items run on another thread (a one-worker pool would deadlock the test instead of failing it)."""
-    pool = BoundedPool(2, "nested-pool")
+    pool = BoundedPool(2, "nested-pool", map_timeout_s=30, teardown_timeout_s=5)
     try:
 
         def outer(i: int) -> tuple[str, list[str]]:

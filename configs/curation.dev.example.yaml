@@ -17,6 +17,8 @@ deployment:
   where: local
 
 runtime:
+  # Decision 445: Win32 CPU peak plus one observed range, rounded up to 0.1 s (.tmp/T-030PP/t3-durations.json).
+  teardown_timeout_s: 0.3
   gpus: [0]
   vram_budget_gb: 7                      # the user's dev GPU (decision 12) reports 8151 MiB in total (nvidia-smi); the budget must fit under that, and the desktop uses some; a profile value, change it per machine
   vram_check: {before: true, after_must_match_baseline: true, tolerance_mb: 64, wait_timeout_s: 600, poll_s: 10, query_timeout_s: 30}   # smoke-run resource bounds, not thresholds of a decision
@@ -125,6 +127,8 @@ fit:
       source: "tasks/active/T-014-RCA.md line 71; runs/fit/rebuild-cal-router-v1-1/curve_concepts.health.parquet"
 
 storage:
+  # Decision 445: Win32 CPU peak plus one observed range, rounded up to 0.1 s (.tmp/T-030PP/t3-durations.json).
+  map_timeout_s: 1.7
   data_root: data
   backend: posix
 

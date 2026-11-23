@@ -555,11 +555,34 @@ def run_concepts(
 ) -> ConceptsReport:
     """Run S3 over every folder-mode source. `backend_name` defaults to `torch` on a GPU and `numpy` on the CPU;
     `launcher`, `probe`, `sleep`, `clock`, `adapter_factory` and `observe` are for tests (labelled doubles)."""
-    report = ConceptsReport()
-    backend = backend_name or ("torch" if settings.run.compute == "gpu" else "numpy")
-    ex = Execution(
-        store, settings, run_id, adapter_factory, backend, launcher, probe, sleep, clock, report, observe
-    )
+    try:
+        return _run_sources(
+            Execution(
+                store,
+                settings,
+                run_id,
+                adapter_factory,
+                backend_name or ("torch" if settings.run.compute == "gpu" else "numpy"),
+                launcher,
+                probe,
+                sleep,
+                clock,
+                ConceptsReport(),
+                observe,
+            )
+        )
+    except BaseException as exc:
+        failure = exc.with_traceback(None)
+    finally:
+        del store, settings, adapter_factory, launcher, probe, sleep, clock, observe
+    try:
+        raise failure
+    finally:
+        del failure
+
+
+def _run_sources(ex: Execution) -> ConceptsReport:
+    store, settings = ex.store, ex.settings
     prepared = [
         prepare_source(store, settings, s) for s in settings.sources
     ]  # refusals come before any GPU work
@@ -569,6 +592,7 @@ def run_concepts(
     # decision 122: the text tower is checked once, before the first worker, when any source still has text to encode
     needs_models = any(prep.queries and not _text_done(store, prep) for prep in prepared)
     run_nodes(ex, nodes, needs_models=needs_models)
+    report: ConceptsReport = ex.report
     return report
 
 

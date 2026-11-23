@@ -8,6 +8,8 @@ Platform note (Linux and Python 3.11): no OS-specific call; the workers are thre
 from __future__ import annotations
 
 import json
+import threading
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +17,7 @@ import pytest
 from t030p3_fixture import early_pass, late_pass
 from test_t030p3_late_plan import _settings
 
+from curation import cancel
 from curation.gpu_pass import GpuPassError, GpuPassSettings, plan_jobs
 from curation.gpu_pass import run as gpu_run
 from curation.gpu_pass.passes import LATE_CODE_VERSION, LATE_SAFE_POINT, early_spec, late_spec
@@ -43,6 +46,55 @@ def _lazy(root: Path) -> tuple[Any, GpuPassSettings, FaultPlan, list[list[str]]]
         key = next(f.key for f in state.files if f.key.endswith("/features.parquet"))
         held.append(store.read_table(state, key).column("content_id").to_pylist())
     return store, lazy, plan, held
+
+
+@pytest.mark.parametrize("operation", ["plan_late_jobs", "commit_empty"])
+def test_late_cutoff_returns_while_dependency_is_held(
+    root: Path, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    from curation.storage.pool import Unsettled
+
+    store, settings, plan, _ = _lazy(root)
+    jobs = plan_jobs(store, settings)
+    entered, release, left, returned = (threading.Event() for _ in range(4))
+    errors: list[BaseException] = []
+    original = getattr(gpu_run, operation)
+
+    def held(*args: Any) -> Any:
+        entered.set()
+        try:
+            assert release.wait(20)
+            return original(*args)
+        finally:
+            left.set()
+
+    def run() -> None:
+        try:
+            late_pass(store, replace(settings, teardown_timeout_s=0.1), (), plan)
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            returned.set()
+
+    monkeypatch.setattr(gpu_run, operation, held)
+    try:
+        with cancel.scope():
+            thread = threading.Thread(target=run, daemon=True)
+            thread.start()
+            try:
+                assert entered.wait(10), errors
+                cancel.request("held late pass")
+                assert returned.wait(store.settings.teardown_timeout_s + 2)
+                assert not left.is_set()
+                assert len(errors) == 1
+                assert isinstance(errors[0], cancel.Cancelled if operation == "plan_late_jobs" else Unsettled)
+            finally:
+                release.set()
+                thread.join(20)
+                assert left.wait(10) and not thread.is_alive()
+        assert all(store.read_state(LATE_STAGE, job.shard_id) is None for job in jobs)
+    finally:
+        store.close()
 
 
 def _attempts(store: Any, settings: GpuPassSettings, stage: str) -> dict[str, str | None]:

@@ -66,10 +66,12 @@ def _late_attempts(lz: fx.Lazy) -> dict[str, str]:
 
 
 @pytest.fixture
-def pair(root: Path) -> tuple[fx.Lazy, Any]:
+def pair(root: Path, request: pytest.FixtureRequest) -> tuple[fx.Lazy, Any]:
     """The lazy root and the store of its eager twin."""
     lz = fx.Lazy(root / "l").run_all()
+    request.addfinalizer(lz.store.close)
     eager, _ = fx.eager_twin(root / "e")
+    request.addfinalizer(eager.close)
     return lz, eager
 
 
