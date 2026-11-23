@@ -10,7 +10,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from conftest import REPO_ROOT, Env
+from ci_helpers import REPO_ROOT, Env
 
 HOOK = REPO_ROOT / "tools" / "agent-workflow" / "hooks" / "ci_visibility.py"
 Make = Callable[..., Env]

@@ -6,7 +6,7 @@ refuses (deleting nothing) when the base temp is not a plain path below the proj
 shows the changed fixtures leave nothing behind, and that without the sweep the very same tests do leave protected names
 (so the check is not vacuous). These tests are labelled doubles where they replace the guard's `_remove`.
 
-Platform note (Linux and Windows): junctions and symlinks both through `conftest.make_link`."""
+Platform note (Linux and Windows): junctions and symlinks both through `aw_helpers.make_link`."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from conftest import _load_protected_names, make_link
+from aw_helpers import _load_protected_names, make_link
 
 pn = _load_protected_names()
 REPO: Path = pn.REPO

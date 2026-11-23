@@ -16,7 +16,7 @@ import guard_config as gc
 import pytest
 import shell_targets as st
 import tool_guard as tg
-from conftest import GITATTRIBUTES, git
+from aw_helpers import GITATTRIBUTES, git
 from hypothesis import given
 from hypothesis import strategies as s
 

@@ -413,7 +413,7 @@ def test_git_guard_pm(guard_repo: Path, case: str, command: str, expect: str) ->
 
 
 def test_pm_pushing_alias_is_blocked(guard_repo: Path, tmp_path: Path) -> None:
-    from conftest import git
+    from aw_helpers import git
 
     repo = tmp_path / "alias-repo"
     repo.mkdir()

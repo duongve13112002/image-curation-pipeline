@@ -10,7 +10,7 @@ from pathlib import Path
 from types import ModuleType
 
 import pytest
-from conftest import patch_module_sleep
+from aw_helpers import patch_module_sleep
 
 HOOKS = Path(__file__).resolve().parents[1] / "hooks"
 NON_ASCII = "D:/Projekte/Đức/Müller"

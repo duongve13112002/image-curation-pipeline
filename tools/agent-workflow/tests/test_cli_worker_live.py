@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 import pytest
-from conftest import patch_module_sleep
+from aw_helpers import patch_module_sleep
 
 SCRIPT = Path(__file__).resolve().parents[1] / "cli_worker.py"
 spec = importlib.util.spec_from_file_location("cli_worker_live", SCRIPT)

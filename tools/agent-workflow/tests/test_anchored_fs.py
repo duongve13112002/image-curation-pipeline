@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from conftest import make_link
+from aw_helpers import make_link
 
 TOOLS = Path(__file__).resolve().parents[1]
 if "anchored_fs" in sys.modules:

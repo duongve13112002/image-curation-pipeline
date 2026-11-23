@@ -14,7 +14,7 @@ from types import SimpleNamespace
 
 import codex_guard as guard
 import pytest
-from conftest import make_link
+from aw_helpers import make_link
 from hypothesis import given
 from hypothesis import strategies as st
 from test_cli_worker_codex import THREAD_A, TOOLS, World, cb, cw, worker_dict

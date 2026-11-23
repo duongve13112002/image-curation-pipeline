@@ -14,7 +14,7 @@ from typing import Any, cast
 from unittest import mock
 
 import pytest
-from conftest import patch_module_sleep
+from aw_helpers import patch_module_sleep
 from hypothesis import given
 from hypothesis import strategies as st
 

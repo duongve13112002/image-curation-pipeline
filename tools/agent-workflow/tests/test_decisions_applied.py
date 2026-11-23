@@ -8,7 +8,7 @@ from pathlib import Path
 from types import ModuleType
 
 import pytest
-from conftest import git
+from aw_helpers import git
 
 TOOLS = Path(__file__).resolve().parents[1]
 

@@ -17,7 +17,7 @@ from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import pytest
-from conftest import make_link
+from aw_helpers import make_link
 
 TOOLS = Path(__file__).resolve().parents[1]
 JUNCTION_NAMES = {"isjunction", "is_junction"}  # Python 3.12+ only

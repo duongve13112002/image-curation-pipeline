@@ -19,7 +19,7 @@ from typing import Any
 import guard_config as gc
 import pytest
 import tool_guard as tg
-from conftest import git
+from aw_helpers import git
 from hypothesis import given
 from hypothesis import strategies as st
 

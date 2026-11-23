@@ -12,7 +12,7 @@ from pathlib import Path
 from types import ModuleType
 
 import pytest
-from conftest import make_link, patch_module_sleep
+from aw_helpers import make_link, patch_module_sleep
 from hypothesis import given
 from hypothesis import strategies as st
 

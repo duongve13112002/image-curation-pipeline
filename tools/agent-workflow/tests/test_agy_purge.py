@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 import pytest
-from conftest import make_link
+from aw_helpers import make_link
 from hypothesis import HealthCheck, assume, given, settings
 from hypothesis import strategies as st
 from test_anchored_fs import NO_LINK, swap_for_link
