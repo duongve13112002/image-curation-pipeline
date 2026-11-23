@@ -8,6 +8,7 @@ Platform note (Linux and Python 3.11): pure data validation of YAML text; no OS 
 from __future__ import annotations
 
 import hashlib
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -26,13 +27,33 @@ PINNED = {
 }
 
 
-# Same eager profile identity at 48c4789, after the two T-030PP operational clocks were declared.
+# Full profile identity includes the deployment clocks. Decision 445 sets only the dev family.
 WITH_CLOCKS = {
     "configs/curation.example.yaml": "sha256:1a99591cc426f6b626aa1da73201eede2a9795485ea250e888bfd5ed6d7f9071",
-    "configs/curation.dev.example.yaml": "sha256:165496adf53e8b11f259b991dffe35e94a4ba0d5089a5421c92c4f8af8840b1a",
+    "configs/curation.dev.example.yaml": "sha256:46c25604d2459124bc657faa56b9479c91e7ce5eb1f48439857a9b9bd9c0dfa2",
     "configs/curation.server.proposal.yaml": "sha256:8416c23f28ff1cc50fba1c0595f61ee38068b31e675290e34163f38e10f7668b",
-    "configs/curation.dev.e2elarge.yaml": "sha256:4c568c1a8f544699ab64e15dd21003adb1fbfa05fbc3cccbab02ff1547e9ed9c",
+    "configs/curation.dev.e2elarge.yaml": "sha256:7695f8023efbeca51d903c500073512901554b0b70747c35d2fde34f055d811d",
 }
+
+
+@pytest.mark.parametrize("name", sorted(PINNED))
+def test_deployment_clocks_apply_only_to_the_dev_profile_family(name: str) -> None:
+    values = load_profile(REPO / name, project_root=REPO)
+    clocks = ("runtime.teardown_timeout_s", "storage.map_timeout_s")
+    if "curation.dev." in name:
+        assert tuple(values.get(key) for key in clocks) == (0.3, 1.7)
+    else:
+        assert all(values.get(key).name == "deploy_required" for key in clocks)
+    different = thaw(values.values)
+    for key in clocks:
+        set_path(different, key, 2.25)
+    other = replace(values, values=different)
+    assert values.config_hash() != other.config_hash()
+    assert values.stage_hash_inputs() == other.stage_hash_inputs()
+    assert all(
+        values.stage_hash_input(stage) == other.stage_hash_input(stage)
+        for stage in values.stage_hash_inputs()
+    )
 
 
 @pytest.mark.parametrize("name", sorted(PINNED))

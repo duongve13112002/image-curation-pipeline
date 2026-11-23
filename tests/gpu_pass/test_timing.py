@@ -47,6 +47,7 @@ class FakeSmi:
         self.pid = 4242
         self.calls: list[str] = []
         self._alive = True
+        self._exited = threading.Event()
         self._hang = hang
 
     def poll(self) -> int | None:
@@ -56,14 +57,16 @@ class FakeSmi:
         self.calls.append("terminate")
         if not self._hang:
             self._alive = False
+            self._exited.set()
 
     def kill(self) -> None:
         self.calls.append("kill")
         self._alive = False
+        self._exited.set()
 
     def wait(self, timeout: float | None = None) -> int:
         self.calls.append("wait")
-        if self._alive:
+        if not self._exited.wait(timeout):
             raise subprocess.TimeoutExpired("nvidia-smi", timeout or 0)
         return 0
 
@@ -136,7 +139,9 @@ def test_meter_sums_across_threads_and_timing_doc_refuses_an_unknown_phase() -> 
 
 def test_sampler_parses_lines_counts_bad_ones_and_stops_by_handle() -> None:
     proc = FakeSmi(["0, 87, 1024\n", "[N/A], 1, 2\n", "1, 12, 2048\n"])
-    sampler = UtilizationSampler("nvidia-smi", 0.25, [0, 1], popen=lambda argv: proc, clock=lambda: 7.0)
+    sampler = UtilizationSampler(
+        "nvidia-smi", 0.25, [0, 1], popen=lambda argv: proc, clock=lambda: 7.0, teardown_timeout_s=0.5
+    )
     assert sampler.argv()[1:] == [
         "--query-gpu=index,utilization.gpu,memory.used",
         "--format=csv,noheader,nounits",
@@ -147,17 +152,17 @@ def test_sampler_parses_lines_counts_bad_ones_and_stops_by_handle() -> None:
     assert sampler.pid == 4242
     sampler.stop()
     sampler.stop()  # idempotent
-    assert proc.calls == ["terminate", "wait"]
+    assert sorted(proc.calls) == ["kill", "wait"]
     assert sampler.rows == [(7.0, 0, 87.0, 1024.0), (7.0, 1, 12.0, 2048.0)] and sampler.bad_lines == 1
     assert sampler.table().num_rows == 2
 
 
 def test_sampler_that_ignores_terminate_is_killed() -> None:
     proc = FakeSmi([], hang=True)
-    sampler = UtilizationSampler("nvidia-smi", 1.0, [0], popen=lambda argv: proc)
+    sampler = UtilizationSampler("nvidia-smi", 1.0, [0], popen=lambda argv: proc, teardown_timeout_s=0.5)
     sampler.start()
     sampler.stop()
-    assert proc.calls == ["terminate", "wait", "kill", "wait"]
+    assert sorted(proc.calls) == ["kill", "wait"]
 
 
 def test_profiling_sample_s_override_null_and_refusals(root: Path) -> None:
@@ -197,7 +202,13 @@ def test_committed_files_are_byte_identical_with_timing_off_and_on(root: Path, m
 
     def factory(interval: float, gpus: list[int]) -> UtilizationSampler:
         made.append(
-            UtilizationSampler("nvidia-smi", interval, gpus, popen=lambda argv: FakeSmi(["0, 50, 10\n"]))
+            UtilizationSampler(
+                "nvidia-smi",
+                interval,
+                gpus,
+                popen=lambda argv: FakeSmi(["0, 50, 10\n"]),
+                teardown_timeout_s=0.5,
+            )
         )
         return made[-1]
 
@@ -287,7 +298,9 @@ def test_sampler_is_stopped_when_the_pass_fails(root: Path, monkeypatch: Any) ->
 
     def factory(interval: float, gpus: list[int]) -> UtilizationSampler:
         procs.append(FakeSmi([]))
-        return UtilizationSampler("nvidia-smi", interval, gpus, popen=lambda argv: procs[-1])
+        return UtilizationSampler(
+            "nvidia-smi", interval, gpus, popen=lambda argv: procs[-1], teardown_timeout_s=0.5
+        )
 
     def boom(*_: Any, **__: Any) -> None:
         raise RuntimeError("drive failed")
@@ -433,7 +446,7 @@ def test_d3_an_interrupted_sampler_start_still_reaps_the_child(root: Path) -> No
     on = settings_of(root, **{"gpu_pass.profiling.sample_s": 0.5})
 
     def make(interval_s: float, gpus: list[int]) -> UtilizationSampler:
-        return UtilizationSampler("smi", interval_s, gpus, popen=lambda a: proc)
+        return UtilizationSampler("smi", interval_s, gpus, popen=lambda a: proc, teardown_timeout_s=0.5)
 
     with pytest.raises(KeyboardInterrupt):
         _run(store, on, log, sampler_factory=make)
@@ -452,7 +465,7 @@ def test_d3_a_reader_that_cannot_start_leaves_a_stoppable_sampler(monkeypatch: A
     # T-030 extra round 2: the reader is a completion record (`teardown.Body`); a start that raised an `Exception`
     # leaves it settled (the thread never ran), so the stop releases the sampler without waiting for a reader
     proc = FakeSmi([])
-    sampler = UtilizationSampler("nvidia-smi", 1.0, [0], popen=lambda argv: proc)
+    sampler = UtilizationSampler("nvidia-smi", 1.0, [0], popen=lambda argv: proc, teardown_timeout_s=0.5)
     monkeypatch.setattr("curation.timing.threading.Thread", UnstartableThread)
     with pytest.raises(RuntimeError, match="can't start new thread"):
         sampler.start()
@@ -487,7 +500,7 @@ def test_d4_a_failed_score_keeps_the_sampler_evidence(root: Path) -> None:
             launcher=ThreadLauncher(),
             probe=FixedProbe(IDLE_GPU),
             sleep=lambda s: None,
-            sampler_factory=lambda i, g: UtilizationSampler("smi", i, g, popen=spawn),
+            sampler_factory=lambda i, g: UtilizationSampler("smi", i, g, popen=spawn, teardown_timeout_s=0.5),
         )
 
     # test-only: the one runner `_gpu_pass_step` calls
@@ -516,7 +529,7 @@ class InterruptedSmi(FakeSmi):
 
 def test_r3_an_interrupt_in_the_graceful_wait_kills_and_reaps_then_propagates() -> None:
     proc = InterruptedSmi([])
-    sampler = UtilizationSampler("nvidia-smi", 1.0, [0], popen=lambda argv: proc)
+    sampler = UtilizationSampler("nvidia-smi", 1.0, [0], popen=lambda argv: proc, teardown_timeout_s=0.5)
     sampler.start()
     with pytest.raises(KeyboardInterrupt):
         sampler.stop()
@@ -525,7 +538,7 @@ def test_r3_an_interrupt_in_the_graceful_wait_kills_and_reaps_then_propagates() 
 
     alive = InterruptedSmi([])
     alive.kill = lambda: alive.calls.append("kill")  # type: ignore[method-assign]  # test-only: survives a kill
-    keeper = UtilizationSampler("nvidia-smi", 1.0, [0], popen=lambda argv: alive)
+    keeper = UtilizationSampler("nvidia-smi", 1.0, [0], popen=lambda argv: alive, teardown_timeout_s=0.5)
     keeper.start()
     with pytest.raises(KeyboardInterrupt):
         keeper.stop()
@@ -543,7 +556,9 @@ def test_r4_the_score_outcome_shows_the_sampler_pid_key_and_notes(root: Path) ->
         store,
         on,
         log,
-        sampler_factory=lambda i, g: UtilizationSampler("smi", i, g, popen=lambda a: FakeSmi([])),
+        sampler_factory=lambda i, g: UtilizationSampler(
+            "smi", i, g, popen=lambda a: FakeSmi([]), teardown_timeout_s=0.5
+        ),
     )
     lines = oc.from_gpu_pass(report).lines
     assert f"GPU utilization sampler pid 4242: samples in {report.sampler_key}" in lines
@@ -563,7 +578,9 @@ def test_r5_an_interval_beyond_the_millisecond_range_is_refused_and_a_bad_launch
     assert (
         settings_of(root, **{"gpu_pass.profiling.sample_s": SAMPLE_S_MAX}).profiling_sample_s == SAMPLE_S_MAX
     )
-    assert UtilizationSampler("smi", SAMPLE_S_MAX, [0]).argv()[-1] == "-lms=2147483647"
+    assert (
+        UtilizationSampler("smi", SAMPLE_S_MAX, [0], teardown_timeout_s=0.5).argv()[-1] == "-lms=2147483647"
+    )
     for bad in (SAMPLE_S_MAX + 0.001, 1e307):
         with pytest.raises(GpuPassConfigError, match="gpu_pass.profiling.sample_s must be <="):
             settings_of(root, **{"gpu_pass.profiling.sample_s": bad})
@@ -573,7 +590,7 @@ def test_r5_an_interval_beyond_the_millisecond_range_is_refused_and_a_bad_launch
         spawned.append(argv)
         return FakeSmi([])
 
-    huge = UtilizationSampler("smi", 1e307, [0], popen=spawn)
+    huge = UtilizationSampler("smi", 1e307, [0], popen=spawn, teardown_timeout_s=0.5)
     with pytest.raises(ValueError, match="is above"):
         huge.start()
     assert spawned == []  # refused before any process exists
@@ -607,7 +624,9 @@ def test_r6_a_fast_stop_keeps_the_samples_and_an_early_exit_is_reported(root: Pa
         LateThread.gate.set()  # only now does the reader first run: `stop` waits for its completion record
 
     proc.terminate = terminate  # type: ignore[method-assign]
-    sampler = UtilizationSampler("nvidia-smi", 1.0, [0], popen=lambda argv: proc, clock=lambda: 1.0)
+    sampler = UtilizationSampler(
+        "nvidia-smi", 1.0, [0], popen=lambda argv: proc, clock=lambda: 1.0, teardown_timeout_s=0.5
+    )
     sampler.start()
     sampler.stop()
     monkeypatch.undo()
@@ -619,7 +638,7 @@ def test_r6_a_fast_stop_keeps_the_samples_and_an_early_exit_is_reported(root: Pa
     store, _, _ = build_decoded(root, 2)
     log = root / "events"
     log.mkdir()
-    early = UtilizationSampler("nvidia-smi", 1.0, [0], popen=lambda argv: gone)
+    early = UtilizationSampler("nvidia-smi", 1.0, [0], popen=lambda argv: gone, teardown_timeout_s=0.5)
     report = _run(
         store,
         settings_of(root, **{"gpu_pass.profiling.sample_s": 1}),
@@ -694,7 +713,7 @@ def _score_step(
             launcher=launcher or ThreadLauncher(),
             probe=probe,
             sleep=lambda s: None,
-            sampler_factory=lambda i, g: UtilizationSampler("smi", i, g, popen=popen),
+            sampler_factory=lambda i, g: UtilizationSampler("smi", i, g, popen=popen, teardown_timeout_s=0.5),
         )
 
     on = settings_of(root, **{"gpu_pass.profiling.sample_s": 0.5})
@@ -762,7 +781,10 @@ def test_e3_a_sampler_alive_after_the_final_reap_fails_score_with_its_pid(root: 
     _redo(store)  # the pass itself raises, carrying the PID in its report
     on = settings_of(root, **{"gpu_pass.profiling.sample_s": 0.5})
     again = UnkillableSmi(None)
-    stuck_factory = lambda i, g: UtilizationSampler("smi", i, g, popen=lambda a: again)  # noqa: E731
+
+    def stuck_factory(i: float, g: list[int]) -> UtilizationSampler:
+        return UtilizationSampler("smi", i, g, popen=lambda a: again, teardown_timeout_s=0.5)
+
     with pytest.raises(GpuPassError, match="lifecycle defect") as info:
         _run(store, on, log, sampler_factory=stuck_factory)
     assert info.value.report.sampler_alive_pid == 4242  # type: ignore[attr-defined]
@@ -771,7 +793,12 @@ def test_e3_a_sampler_alive_after_the_final_reap_fails_score_with_its_pid(root: 
     _redo(store)
     late = UnkillableSmi(2)
     report = _run(
-        store, on, log, sampler_factory=lambda i, g: UtilizationSampler("smi", i, g, popen=lambda argv: late)
+        store,
+        on,
+        log,
+        sampler_factory=lambda i, g: UtilizationSampler(
+            "smi", i, g, popen=lambda argv: late, teardown_timeout_s=0.5
+        ),
     )
     assert late.poll() == 0 and report.sampler_alive_pid is None and report.sampler_key
     assert _timing_threads() == []
@@ -905,7 +932,12 @@ def test_f2_an_interrupted_evidence_write_never_skips_the_vram_check(
     on = settings_of(root, **{"gpu_pass.profiling.sample_s": 0.5})
     popen = lambda argv: smi  # noqa: E731
     with pytest.raises(KeyboardInterrupt) as info:
-        _run(store, on, log, sampler_factory=lambda i, g: UtilizationSampler("smi", i, g, popen=popen))
+        _run(
+            store,
+            on,
+            log,
+            sampler_factory=lambda i, g: UtilizationSampler("smi", i, g, popen=popen, teardown_timeout_s=0.5),
+        )
     report = info.value.report  # type: ignore[attr-defined]
     assert checks == [1] and len(keys) == 1  # the configured check ran, before the optional write
     assert report.after and report.vram_error == "" and smi.poll() == 0 and _timing_threads() == []
@@ -1027,7 +1059,7 @@ def test_d1_an_interrupted_worker_join_never_skips_another_worker_and_a_live_wor
 def test_d1_an_interrupt_in_the_sampler_stop_still_finishes_the_cleanup() -> None:
     # T-030 extra round 2: the reader is waited for on its completion record, so there is no join left to interrupt
     proc = InterruptedSmi([])  # a terminal exception in the graceful wait of the first stop
-    sampler = UtilizationSampler("smi", 0.5, [0], popen=lambda argv: proc)
+    sampler = UtilizationSampler("smi", 0.5, [0], popen=lambda argv: proc, teardown_timeout_s=0.5)
     sampler.start()
     report = gp_run.PassReport("h")
     with pytest.raises(KeyboardInterrupt):
@@ -1067,7 +1099,9 @@ def test_d1_a_reader_still_running_after_its_join_stays_owned_and_fails_the_pass
     samplers: list[UtilizationSampler] = []
 
     def factory(interval: float, gpus: list[int]) -> UtilizationSampler:
-        samplers.append(UtilizationSampler("smi", interval, gpus, popen=lambda argv: smi))
+        samplers.append(
+            UtilizationSampler("smi", interval, gpus, popen=lambda argv: smi, teardown_timeout_s=0.5)
+        )
         return samplers[0]
 
     on = settings_of(root, **{"gpu_pass.profiling.sample_s": 0.5})

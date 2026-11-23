@@ -20,6 +20,7 @@ from typing import Any
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
+from probe_fixture import direct_probe_interpreter  # noqa: F401 - module-scoped fixture registration
 
 from curation import cancel, teardown, timing
 from curation.decode import pool
@@ -28,6 +29,7 @@ from curation.gpu_pass import run as run_mod
 from curation.teardown import Body, first_terminal
 
 REAL_POPEN = subprocess.Popen
+pytestmark = pytest.mark.usefixtures("direct_probe_interpreter")
 SLEEPER = [sys.executable, "-c", "import time; time.sleep(120)"]  # test-only: a CPU child that never answers
 WAIT_S = 60.0  # test-only: the bound of every wait of a test
 
@@ -370,7 +372,11 @@ class SamplerProcess:
 
 def _owner(stream: Any, primary: BaseException | None = None) -> tuple[timing.UtilizationSampler, Any]:
     sampler = timing.UtilizationSampler(
-        "sampler-double", 1.0, [0], popen=lambda argv: SamplerProcess(stream, primary)
+        "sampler-double",
+        1.0,
+        [0],
+        popen=lambda argv: SamplerProcess(stream, primary),
+        teardown_timeout_s=0.5,
     )
     report = SimpleNamespace(  # TEST DOUBLE of the pass report: the fields the sampler owner writes
         sampler_pid=None, sampler_note="", sampler_alive_pid=None, sampler_reader_alive=False
@@ -467,7 +473,11 @@ def test_r7_4_premortem_a_marker_held_first_never_outranks_a_genuine_terminal_he
     marker, terminal = cancel.Cancelled("stopped at a safe point"), SystemExit(7)
     stream = FailingStream(terminal)
     sampler = timing.UtilizationSampler(
-        "sampler-double", 1.0, [0], popen=lambda argv: SamplerProcess(stream, marker)
+        "sampler-double",
+        1.0,
+        [0],
+        popen=lambda argv: SamplerProcess(stream, marker),
+        teardown_timeout_s=0.5,
     )
     report: Any = SimpleNamespace(  # TEST DOUBLE of the pass report
         sampler_pid=None, sampler_note="", sampler_alive_pid=None, sampler_reader_alive=False

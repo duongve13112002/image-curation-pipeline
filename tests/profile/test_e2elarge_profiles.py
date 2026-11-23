@@ -89,10 +89,10 @@ def _value_of(scratch: Path, parent: str, override: dict[str, Any], dotted: str)
 @pytest.mark.parametrize("name", PROFILES)
 @pytest.mark.parametrize("mode", MODES)
 def test_each_profile_loads_in_every_run_mode(name: str, mode: str, scratch: Path) -> None:
-    with pytest.raises(ProfileError) as refused:
-        load_profile(f"configs/{name}", project_root=REPO, mode=mode)
-    assert {(p.path, p.code) for p in refused.value.problems} == {(key, "sentinel") for key in CLOCKS}
-    assert _child(scratch, name, {}, mode) == []
+    config = load_profile(f"configs/{name}", project_root=REPO, mode=mode)
+    assert (config.get("runtime.teardown_timeout_s"), config.get("storage.map_timeout_s")) == (0.3, 1.7)
+    refused = _child(scratch, name, dict.fromkeys(CLOCKS, "deploy_required"), mode)
+    assert {(p.path, p.code) for p in refused} == {(key, "sentinel") for key in CLOCKS}
 
 
 def test_the_haiku_backend_serves_both_scoring_roles_at_1024_pixels() -> None:

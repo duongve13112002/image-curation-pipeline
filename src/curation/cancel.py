@@ -29,12 +29,12 @@ import mmap
 import multiprocessing
 import multiprocessing.process
 import os
-import queue
 import shutil
 import signal
 import sys
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from subprocess import Popen
@@ -742,6 +742,23 @@ def _join_job() -> str:
 
 
 # ---- notices --------------------------------------------------------------------------------------------------------
+@dataclass(frozen=True, slots=True)
+class Completion:
+    """Read-only observation of one operation's completion."""
+
+    _event: threading.Event
+
+    def is_set(self) -> bool:
+        return self._event.is_set()
+
+    @property
+    def settled(self) -> bool:
+        return self.is_set()
+
+    def wait(self, timeout: float) -> bool:
+        return self._event.wait(timeout)
+
+
 class Notices:
     """Lines for stderr. The supervisor never writes to a stream: it queues text, and the daemon thread
     `curate-notice` (started with the first line) writes it, so a blocked stream delays text, never the polling.
@@ -750,45 +767,50 @@ class Notices:
     write."""
 
     def __init__(self) -> None:
-        self._queue: queue.Queue[str | None] = queue.Queue()
+        self._lines: deque[str] = deque()
+        self._writing = False
         self._lock = threading.Condition()
         self.writer_id = 0
-        # the completion record of the live writer, if one was started
         self._ended: threading.Event | None = None
-        # `finish` was asked of the live writer: it ends as soon as its queue is empty. A state, not a queue item:
-        # the queued `None` only wakes the writer, so a line queued behind it cannot strand the writer in `get`
         self._finishing = False
 
     def put(self, text: str) -> None:
-        """Queue a line; start a writer when none is live (the first line, or a line after the writer ended). A
-        line queued after `finish` while the writer is live is written by it, and the writer then ends."""
         with self._lock:
             if self._ended is None or self._ended.is_set():
                 ended = threading.Event()
                 self.writer_id = _thread.start_new_thread(self._write, (ended,))
-                self._ended = ended  # only after the start returned: a start that raised leaves no record
+                self._ended = ended
                 self._finishing = False
-            self._queue.put(text)
+            self._lines.append(text)
+            self._lock.notify_all()
 
     def _write(self, ended: threading.Event) -> None:
         try:
             while True:
-                text = self._queue.get()
+                with self._lock:
+                    while not self._lines:
+                        if self._finishing:
+                            ended.set()
+                            return
+                        self._lock.wait()
+                    text = self._lines.popleft()
+                    self._writing = True
                 try:
-                    if text is not None:
-                        print(text, file=sys.stderr, flush=True)
-                except Exception:  # noqa: BLE001, S110 - a closed or broken stream must not end the writer
+                    print(text, file=sys.stderr, flush=True)
+                except Exception:  # noqa: BLE001, S110 - a broken stream cannot block the remaining notices
                     pass
                 finally:
-                    self._queue.task_done()
-                with self._lock:
-                    self._lock.notify_all()
-                    # re-read after every item, a line or a wake-up: `put, finish, put` ends after both lines
-                    if self._finishing and self._queue.empty():
-                        ended.set()
-                        return
+                    with self._lock:
+                        self._writing = False
+                        self._lock.notify_all()
         finally:
-            ended.set()  # also after a terminal exception in a write
+            with self._lock:
+                ended.set()
+                self._lock.notify_all()
+
+    def completion(self) -> Completion | None:
+        with self._lock:
+            return Completion(self._ended) if self._ended is not None else None
 
     @property
     def settled(self) -> bool:
@@ -808,12 +830,12 @@ class Notices:
         with self._lock:
             if self._ended is not None and not self._ended.is_set():
                 self._finishing = True
-                self._queue.put(None)  # wakes a writer waiting in `get`
+                self._lock.notify_all()
 
     def drain(self, deadline: float) -> bool:
         """Wait, up to `deadline`, until every queued line was written."""
         with self._lock:
-            while self._queue.unfinished_tasks:
+            while self._lines or self._writing:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return False

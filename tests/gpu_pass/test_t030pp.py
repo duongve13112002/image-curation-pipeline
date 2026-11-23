@@ -35,7 +35,7 @@ WAIT_S = 60.0  # test-only: the bound of every wait of a test
 def _nothing_owned() -> Iterator[None]:
     yield
     devices._owned.clear()
-    timing._CLOSES.records.clear()
+    timing._abandoned.clear()
 
 
 # ---- P-2 ----------------------------------------------------------------------------------------------------------
@@ -218,7 +218,9 @@ class Smi:
 
 
 def _sampler(proc: Smi) -> timing.UtilizationSampler:
-    return timing.UtilizationSampler("nvidia-smi", 0.25, [0], popen=lambda argv: proc, clock=lambda: 7.0)
+    return timing.UtilizationSampler(
+        "nvidia-smi", 0.25, [0], popen=lambda argv: proc, clock=lambda: 7.0, teardown_timeout_s=0.5
+    )
 
 
 def test_n3_a_sampler_child_that_survives_its_kill_stays_owned_by_the_process_and_is_retried() -> None:

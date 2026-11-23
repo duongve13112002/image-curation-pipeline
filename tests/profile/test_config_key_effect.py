@@ -169,7 +169,12 @@ def test_changing_a_key_changes_its_owner_stage_input_and_no_other_stage(variant
     assert set(STAGES) <= set(baseline)
     failures: list[str] = []
     for path, value in leaves:
-        owners = reads.readers(path, variant.values)
+        # Operational clocks are validated by CORE and change only the full profile identity.
+        owners = (
+            set()
+            if path in ("runtime.teardown_timeout_s", "storage.map_timeout_s")
+            else reads.readers(path, variant.values)
+        )
         after = _with_leaf(variant, path, _changed(value)).stage_hash_inputs()
         for stage in STAGES:
             moved = after[stage] != baseline[stage]

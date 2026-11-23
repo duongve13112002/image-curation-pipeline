@@ -20,6 +20,7 @@ from typing import Any
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
+from probe_fixture import direct_probe_interpreter  # noqa: F401 - module-scoped fixture registration
 
 from curation import cancel, teardown, timing
 from curation.gpu_pass import devices
@@ -27,6 +28,7 @@ from curation.gpu_pass import run as run_mod
 from curation.teardown import Body
 
 REAL_POPEN = subprocess.Popen
+pytestmark = pytest.mark.usefixtures("direct_probe_interpreter")
 SLEEPER = [sys.executable, "-c", "import time; time.sleep(120)"]  # test-only: a CPU child that never answers
 ANSWER = [sys.executable, "-c", "print('0, 10, 100')"]  # test-only: a CPU child that answers like the probe
 WAIT_S = 60.0  # test-only: the bound of every wait of a test
@@ -37,10 +39,7 @@ STOP_TRIES = timing.SAMPLER_STOP_TRIES
 def _no_owned_probe() -> Iterator[None]:
     yield
     devices._owned.clear()
-    # absent on `a03e03b`: the review 9 tests then fail on their own
-    closes = getattr(timing, "_CLOSES", None)
-    if closes is not None:
-        closes.records.clear()
+    timing._abandoned.clear()
 
 
 def _end_for_real(started: list[Any]) -> None:
@@ -418,7 +417,9 @@ def _report() -> Any:
 
 
 def _exited_sampler(stream: Any) -> timing.UtilizationSampler:
-    sampler = timing.UtilizationSampler("sampler-double", 1.0, [0], popen=lambda argv: ExitedSampler(stream))
+    sampler = timing.UtilizationSampler(
+        "sampler-double", 1.0, [0], popen=lambda argv: ExitedSampler(stream), teardown_timeout_s=0.5
+    )
     sampler.start()
     assert sampler._reader is not None and sampler._reader.ended.wait(WAIT_S)
     return sampler

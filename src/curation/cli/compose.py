@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from curation import cancel
-from curation.teardown import Body, attach, describe, terminal_in, wait_ended
+from curation.teardown import Body, attach, describe, detached_exit, terminal_in, wait_ended
 
 from . import outcome as oc
 from . import rows as rows_mod
@@ -203,6 +203,7 @@ def run_steps(
     timings: dict[str, float] | None = None,
     terminals: list[BaseException] | None = None,
     bodies: list[Body] | None = None,
+    teardown_s: float | None = None,
 ) -> dict[str, list[Outcome]]:
     """Run the steps in waves: every step whose needs finished runs in the wave, concurrently when `parallel`, else one
     at a time. A step whose need failed or was skipped is `skipped`; an exception of a stage is a `failed` outcome,
@@ -241,7 +242,7 @@ def run_steps(
             break
         for group in [ready] if parallel else [[s] for s in ready]:
             # safe point (the command body's thread): the gap between two waves
-            if cancel.requested() or _run_wave(group, by_name, clock, found, started):
+            if cancel.requested() or _run_wave(group, by_name, clock, found, started, teardown_s):
                 stopped = True
                 break
         pending = [s for s in pending if s not in ready]
@@ -258,53 +259,88 @@ def run_steps(
     return by_name
 
 
+@dataclass(frozen=True, slots=True)
+class _StageResult:
+    outcomes: tuple[Outcome, ...]
+    stopped: bool = False
+    exit_error: BaseException | None = None
+
+
+def _stage_result(step: Step, clock: dict[str, float]) -> _StageResult:
+    try:
+        return _StageResult(tuple(_guarded(step, clock)))
+    except KeyboardInterrupt as exc:
+        return _StageResult((oc.interrupted(step.name, exc, INTERRUPTED),), True)
+    except SystemExit as exc:
+        code, note = detached_exit(exc)
+        exit_error = SystemExit(code)
+        if note is not None:
+            exit_error.add_note(note)
+        for line in getattr(exc, "__notes__", ()):
+            if type(line) is str:
+                exit_error.add_note(line)
+        return _StageResult((oc.failed(step.name, exit_error),), True, exit_error)
+    except BaseException as exc:
+        outcome = oc.failed(step.name, exc)
+        return _StageResult((outcome,), True, BaseException(outcome.detail))
+
+
 def _run_wave(
     group: list[Step],
     by_name: dict[str, list[Outcome]],
     clock: dict[str, float],
     terminals: list[BaseException],
     started: list[Body],
+    teardown_s: float | None,
 ) -> bool:
     """One wave: each step of `group` on its own daemon thread `curate-stage-<step>`, with its completion record
     (`teardown.Body`) created before the first start. The caller's thread only polls the records, so nothing here
     can be interrupted and no join decides anything. True when the run must stop: a stage ended with a terminal
     result (the cooperative `Cancelled` of a safe point, an interrupt it raised itself, a `SystemExit`); the other
     stages of the wave are then asked to stop at their safe points and are waited for all the same."""
-    records = [(s, Body(f"curate-stage-{s.name}", partial(_guarded, s, clock))) for s in group]
+    records = [(s, Body(f"curate-stage-{s.name}", partial(_stage_result, s, clock))) for s in group]
     for s, body in records:
         if cancel.active():
             cancel.track_step(s.name, body.ended)
         try:
-            body.start()
+            body.start_disposable()
             started.append(body)
         except Exception as exc:  # noqa: BLE001  the thread never ran: the step failed, nothing is unsettled
             by_name[s.name] = [oc.failed(s.name, exc)]
     asked = False
     while True:
-        if not asked and any(b.ended.is_set() and b.error is not None for _, b in records):
+        if not asked and any(
+            b.ended.is_set() and (b.error is not None or b.result.stopped) for _, b in records
+        ):
             asked = True
             if cancel.active():
                 cancel.request("a stage ended with a terminal result")
-        if wait_ended([b for _, b in records], deadline=time.monotonic() + cancel.POLL_S):
+        now = time.monotonic()
+        stop_at = cancel.first_stop()
+        next_check = now + cancel.POLL_S
+        if stop_at is not None and teardown_s is not None:
+            next_check = min(next_check, stop_at + teardown_s)
+            if now >= next_check:
+                break
+        if wait_ended([b for _, b in records], deadline=next_check):
             break
-    stop = False
-    for s, body in records:
-        if s.name in by_name:
+    stopped = False
+    for step, body in records:
+        if step.name in by_name:
             continue
-        error = body.error
-        if error is None:
-            by_name[s.name] = body.result
-        elif isinstance(error, KeyboardInterrupt):
-            # a cooperative stop or an interrupt the stage raised: the step keeps its pass report (T-030: a sampler
-            # or worker still running, the VRAM result, the error the interrupt outranked)
-            stop = True
-            by_name[s.name] = [oc.interrupted(s.name, error, INTERRUPTED)]
+        if not body.ended.is_set():
+            by_name[step.name] = [Outcome(step.name, oc.FAILED, "stage still running at teardown cutoff")]
+            stopped = True
+        elif body.error is not None:
+            by_name[step.name] = [Outcome(step.name, oc.FAILED, "stage outcome projection failed")]
+            stopped = True
         else:
-            # `SystemExit` and the like: the caller raises it once the store is closed; the line is for `execute`
-            stop = True
-            terminals.append(error)
-            by_name[s.name] = [oc.failed(s.name, error)]
-    return stop
+            projected: _StageResult = body.result
+            by_name[step.name] = list(projected.outcomes)
+            stopped |= projected.stopped
+            if projected.exit_error is not None:
+                terminals.append(projected.exit_error)
+    return stopped
 
 
 def _bad(outcomes: list[Outcome]) -> bool:
@@ -352,7 +388,7 @@ def _guarded(step: Step, clock: dict[str, float]) -> list[Outcome]:
     error as a note (H4): the run stops instead of going on. A terminal exception passes to the body's record."""
     started = time.monotonic()
     try:
-        return step.run()
+        return [Outcome.detached(value) for value in step.run()]
     except Exception as exc:  # noqa: BLE001  a stage's failure is an outcome; the rest of the chain decides what to skip
         hidden = terminal_in(exc)
         if hidden is None:
@@ -404,19 +440,30 @@ def run_mode(mode: str, config: Any, root: Path, run_id: str, r: Runners) -> lis
     bodies: list[Body] = []
     try:
         try:
-            steps = plan.steps(store)
+
+            def with_lease(stage: Step) -> list[Outcome]:
+                with store.lease():
+                    return stage.run()
+
+            steps = [replace(s, run=partial(with_lease, s)) for s in plan.steps(store)]
         except Exception as exc:  # noqa: BLE001  building inputs reads nothing; a failure here is a refusal
             raise Refused(f"{type(exc).__name__}: {exc}") from exc
         timings: dict[str, float] = {}
         cancel.set_phase(cancel.STAGES)
         by_name = run_steps(
-            steps, parallel=plan.parallel, timings=timings, terminals=terminals, bodies=bodies
+            steps,
+            parallel=plan.parallel,
+            timings=timings,
+            terminals=terminals,
+            bodies=bodies,
+            teardown_s=plan.storage.teardown_timeout_s,
         )
         cancel.set_phase(cancel.FACTS)
-        outcomes = flatten(steps, _with_facts(store, steps, by_name, timings))
+        if all(body.settled for body in bodies):
+            by_name = _with_facts(store, steps, by_name, timings)
+        outcomes = flatten(steps, by_name)
     finally:
-        # `run_steps` returns with every body ended; a defect there must not close under one
-        wait_ended(bodies)
+        # Each unfinished stage owns a lease. The store's private closer retains the backend.
         cancel.set_phase(cancel.CLOSING)
         try:
             store.close(run_id)

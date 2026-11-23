@@ -27,6 +27,16 @@ class Outcome:
         0  # `not_run` items inside a stage that itself finished (filters without a fitted threshold)
     )
 
+    def detached(self) -> Outcome:
+        """Copy every field on the producing stage thread, including its detail and sub-result lines."""
+        return Outcome(
+            str.__str__(str(self.stage)),
+            str.__str__(str(self.status)),
+            str.__str__(str(self.detail)),
+            tuple(str.__str__(str(line)) for line in self.lines),
+            int(self.sub_not_run),
+        )
+
     def text(self) -> str:
         head = f"{self.stage}: {self.status}" + (f": {self.detail}" if self.detail else "")
         return "\n".join([head, *(f"  {line}" for line in self.lines)])
@@ -42,7 +52,8 @@ def exit_code(outcomes: Iterable[Outcome]) -> int:
 
 
 def _first_line(exc: BaseException) -> str:
-    return f"{type(exc).__name__}: {str(exc).splitlines()[0] if str(exc) else ''}".rstrip(": ")
+    message = str(exc)
+    return f"{type(exc).__name__}: {message.splitlines()[0] if message else ''}".rstrip(": ")
 
 
 def failed(stage: str, exc: BaseException) -> Outcome:

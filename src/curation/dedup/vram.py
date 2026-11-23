@@ -63,7 +63,9 @@ def vram_guard(
     if settings.compute != "gpu" or not check.before:
         yield record
         return
-    the_probe = probe or devices.NvidiaSmiProbe(check.query_timeout_s)
+    the_probe = probe or devices.NvidiaSmiProbe(
+        check.query_timeout_s, teardown_s=settings.gpu_pass.teardown_timeout_s
+    )
     try:
         configured = devices.resolve_devices(gpu, the_probe.read())
         record.baseline = devices.wait_for_free(

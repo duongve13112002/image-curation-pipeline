@@ -219,6 +219,10 @@ class Abandoned:
     observed_at: float
 
 
+class OperationCutoff(TimeoutError):
+    """An operation did not publish a result within the caller's close budget."""
+
+
 def observe_preflight(
     stage: str,
     operation: str,
@@ -227,20 +231,24 @@ def observe_preflight(
     *,
     discard: Callable[[T], None] | None = None,
     project_error: Callable[[BaseException], BaseException] | None = None,
+    close_deadline: float | None = None,
 ) -> T:
     """Run pre-admission work privately. A recorded stop bounds the caller even during a native read.
 
     A completion and the final observation serialize on a local condition. An abandoned operation
     retains its private inputs until it unwinds. Nothing it returns can publish into the pass report.
     """
-    cancel.check(stage)
+    if close_deadline is None:
+        cancel.check(stage)
+    elif time.monotonic() >= close_deadline:
+        raise OperationCutoff(f"{stage}: {operation} was not started before the teardown cutoff")
     results: list[T] = []
     failures: list[BaseException] = []
-    finished = False
+    finished_at: float | None = None
     sealed = False
 
     def work() -> None:
-        nonlocal finished
+        nonlocal finished_at
         try:
             value = action()
         except BaseException as exc:
@@ -250,14 +258,14 @@ def observe_preflight(
             with cancel.publications:
                 if not sealed:
                     failures.append(error)
-                finished = True
+                finished_at = time.monotonic()
                 cancel.publications.notify_all()
         else:
             with cancel.publications:
                 abandoned = sealed
                 if not abandoned:
                     results.append(value)
-                finished = True
+                finished_at = time.monotonic()
                 cancel.publications.notify_all()
             if abandoned and discard is not None:
                 discard(value)
@@ -267,13 +275,19 @@ def observe_preflight(
     with cancel.publications:
         while True:
             start = cancel.first_stop()
-            if finished:
-                break
             now = time.monotonic()
-            deadline = (now if start is None else start) + interval
+            deadline = (
+                (now if start is None else start) + interval if close_deadline is None else close_deadline
+            )
+            if finished_at is not None and (close_deadline is None or finished_at <= deadline):
+                break
             remaining = deadline - now
             if remaining <= 0:
                 sealed = True
+                if close_deadline is not None:
+                    raise OperationCutoff(
+                        f"{stage}: unsettled {operation} on thread {thread_id} at teardown cutoff"
+                    )
                 row = Abandoned(stage, operation, thread_id, deadline, now)
                 error = Cancelled(f"{stage}: unsettled {operation} at teardown cutoff")
                 attach(error, row)
@@ -281,7 +295,7 @@ def observe_preflight(
             cancel.publications.wait(remaining)
     if failures:
         raise failures.pop()
-    if discard is None:
+    if discard is None and close_deadline is None:
         cancel.check(stage)
     return results.pop()  # a completed acquisition transfers its cleanup obligation to the caller
 

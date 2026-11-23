@@ -334,7 +334,9 @@ class _Scheduler:
             )
         check = gpu.vram_check
         if run.compute == "gpu":
-            self.the_probe = self.the_probe or devices.NvidiaSmiProbe(check.query_timeout_s)
+            self.the_probe = self.the_probe or devices.NvidiaSmiProbe(
+                check.query_timeout_s, teardown_s=gpu.teardown_timeout_s
+            )
             if gpu.gpus is None or check.before:
                 self.configured = list(devices.resolve_devices(gpu, self.the_probe.read()))
             else:
@@ -607,7 +609,7 @@ class _Scheduler:
                 if not all(step.settled for step in pending):
                     self.report.timing_note = "timing not recorded: a parent step was not seen to end"
                     return
-                write_pass_timing(self.ex.store, STAGE_SCORES, self.ex.run_id, self.report)
+                write_pass_timing(self.ex.store, STAGE_SCORES, self.ex.run_id, self.report, deadline=deadline)
 
             # One teardown sequence (`curation.teardown`), as in S2: required steps in order, the optional write last
             seq = Teardown(primary, self.report.secondary)
@@ -620,7 +622,11 @@ class _Scheduler:
                             "VRAM check",
                             lambda: (
                                 check_vram_returned(
-                                    self.report, self.the_probe, self.baseline, check.tolerance_mb
+                                    self.report,
+                                    self.the_probe,
+                                    self.baseline,
+                                    check.tolerance_mb,
+                                    deadline=deadline,
                                 )
                                 if vram
                                 else None

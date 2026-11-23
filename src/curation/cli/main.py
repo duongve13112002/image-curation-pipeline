@@ -19,6 +19,7 @@ import os
 import sys
 import threading
 from collections.abc import Callable
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -102,12 +103,21 @@ def entry() -> None:
     sys.exit(_main(list(sys.argv[1:]), None, hard=True))
 
 
-def pending() -> Body | None:
+@dataclass(frozen=True, slots=True)
+class PendingCommand:
+    ended: cancel.Completion
+
+
+def pending() -> PendingCommand | None:
     """The command body of a `main()` that returned through the forced exit and has not finished its cleanup (it
     closes the store once every stage body has ended), else None. A caller waits on its `ended`."""
     with _LOCK:
         body = _pending
-    return body if body is not None and not body.ended.is_set() else None
+    return (
+        PendingCommand(cancel.Completion(body.ended))
+        if body is not None and not body.ended.is_set()
+        else None
+    )
 
 
 def _main(args_in: list[str], runners: Runners | None, *, hard: bool) -> int:
@@ -182,7 +192,7 @@ def _supervise(command: Callable[[], int], *, hard: bool) -> int:
         body = Body("curate-command", run_command)
         _pending = body
     try:
-        body.start()
+        body.start_disposable()
         while not body.ended.wait(cancel.POLL_S):
             _poll_hook()
             count = cancel.presses()
@@ -219,6 +229,14 @@ def _supervise(command: Callable[[], int], *, hard: bool) -> int:
         if type(body.error) is SystemExit:
             status = body.error.code or 0
         _publish_exit(status, notices, forced=False, ended=True, delivered=True, deadline=0.0)
+        if any(
+            child.state != cancel.START_FAILED
+            and (
+                child.code is None or child.resource_phase not in (exit_record.RESERVED, exit_record.RELEASED)
+            )
+            for child in cancel.children.snapshot()
+        ):
+            _exit(status)
     cancel.end()
     with _LOCK:
         _pending = None
@@ -241,13 +259,13 @@ def _notify(count: int, notices: cancel.Notices) -> None:
         notices.put("\n".join(["curate: second interrupt; still running:", *lines, tail]))
 
 
-def pending_notices() -> cancel.Notices | None:
+def pending_notices() -> cancel.Completion | None:
     """The notice writer of a `main()` that returned through the forced exit while its stream was blocked, else
     None. This record is its cleanup owner: a caller waits on it (`wait`, `settled`), and a new command is refused
     until it has ended."""
     with _LOCK:
         notices = _notices
-    return notices if notices is not None and not notices.settled else None
+    return notices.completion() if notices is not None and not notices.settled else None
 
 
 def _publish_exit(

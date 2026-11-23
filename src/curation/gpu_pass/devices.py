@@ -8,20 +8,21 @@ from __future__ import annotations
 
 import shutil
 import subprocess
-import sys
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Protocol
+from functools import partial
+from typing import IO, Protocol
 
 from curation import cancel
-from curation.teardown import ProcessEnd, Unsettled, rank
+from curation.external import ExternalCommand, ExternalSnapshot
+from curation.teardown import rank
 
 from .errors import DeviceBusy, DeviceUnavailable, VramNotReturned
 from .settings import GpuPassSettings
 
 MIB_PER_GIB = 1024  # protocol-bound: the unit nvidia-smi reports in (MiB) against the profile's GiB budget
-PROBE_REAP_S = cancel.FORCED_STEP_S  # safety-bound: wait for the exit code of a probe this code killed
+
 _QUERY_FIELDS = "index,memory.used,memory.total"  # protocol-bound: nvidia-smi --query-gpu field names
 
 
@@ -67,83 +68,82 @@ def parse_nvidia_smi_csv(text: str) -> dict[int, VramReading]:
 Runner = Callable[[list[str], float], str]
 
 
-def _run(argv: list[str], timeout_s: float) -> str:
-    """Run the probe as a registered child (`curation.cancel`): announced before its start, adopted when the start
-    returns, and killed by handle by the forced exit of a third Ctrl-C. An external executable has no parent watch:
-    where a hard exit could leave it behind, `external_argv` gives it one or refuses the launch before a child
-    exists. Whatever ends the exchange early (the timeout, a pipe error, an interrupt), the child is ended through
-    its settlement record (`ProcessEnd`: kill, a bounded wait for the exit code, the pipes closed only once the exit
-    is known and under their own bound) before the cause propagates (R6-4, R7-2). Every error of that cleanup is
-    ranked with the cause (`rank`: the first genuine terminal is raised, the others are its notes). A probe not
-    seen to exit, or whose pipes are not closed, stays owned (`unsettled`): the raised error names its PID, and the
-    next probe tries again to end it."""
-    _settle_owned()
-    with cancel.children.starting("VRAM probe", argv[0]) as slot:
-        proc = subprocess.Popen(  # noqa: S603 - fixed argv, no shell
+def _read_text(stream: IO[str]) -> str:
+    return stream.read()
+
+
+def _run(argv: list[str], timeout_s: float, *, teardown_s: float | None = None) -> str:
+    """Run the query with independent status, stdout, stderr and signal lanes."""
+    end = ExternalCommand("VRAM probe", {"stdout": _read_text, "stderr": _read_text})
+    deadline = time.monotonic() + timeout_s
+
+    def spawn() -> subprocess.Popen[str]:
+        return subprocess.Popen(  # noqa: S603 - fixed argv, no shell
             cancel.external_argv(argv), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
         )
-        slot.adopt(proc)
-    failure: BaseException | None = None
-    # in flight before the probe (the check runs in a teardown): never mistaken for ours
-    outer = sys.exception()
-    try:
-        out, err = proc.communicate(timeout=timeout_s)
-    except BaseException as exc:  # noqa: BLE001 - re-raised below, after the child is ended
-        end = ProcessEnd(proc, (proc.stdin, proc.stdout, proc.stderr))
-        errors = _PROBES.attempt(end, PROBE_REAP_S)
-        failure = rank([exc, *errors], what=f"ending the VRAM probe pid {proc.pid} failed", outer=outer)
-        if not end.settled:
-            failure.add_note(_unsettled_note(end))
-    if failure is not None:
+
+    end.start(argv[0], spawn)
+    if not end.wait(deadline):
+        end.kill()
+        with cancel.publications:
+            failures = list(end.errors)
+        if not failures:
+            failures.append(subprocess.TimeoutExpired(argv, timeout_s))
+        # The query deadline bounds both pipe readers. A failure before expiry can settle in its
+        # remaining budget. A separately configured teardown clock may only shorten that window.
+        if teardown_s is not None:
+            deadline = min(deadline, time.monotonic() + teardown_s)
+        end.wait(deadline, finish_after_error=True)
+        snapshot = end.snapshot(deadline)
+        with cancel.publications:
+            if not end.settled:
+                _owned.append((end, snapshot))
+            if end.child is not None and end.child.signal_failure is not None:
+                failures.append(end.child.signal_failure)
+        failure = rank(failures, what="ending the VRAM probe failed")
+        failure.add_note(snapshot.text())
         raise failure
-    if proc.returncode != 0:
-        raise DeviceUnavailable(f"nvidia-smi exited with {proc.returncode}: {err.strip()[:200]}")
-    return out
+    snapshot = end.snapshot(deadline)
+    if snapshot.code != 0:
+        raise DeviceUnavailable(
+            f"nvidia-smi exited with {snapshot.code}: {end.output['stderr'].strip()[:200]}"
+        )
+    return end.output["stdout"]
 
 
-# probes this process started and could not settle: still its to end, whatever pass ran them
-_PROBES = Unsettled()
-_owned = _PROBES.records
+_owned: list[tuple[ExternalCommand, ExternalSnapshot]] = []
 
 
-def unsettled() -> list[ProcessEnd]:
-    """The probes not seen to exit, or whose pipes are not closed: owned until their record reads settled."""
-    return _PROBES.snapshot()
+def unsettled() -> list[ExternalSnapshot]:
+    """Return the original cutoff observations while their private owners still hold resources."""
+    with cancel.publications:
+        _owned[:] = [(command, row) for command, row in _owned if not command.settled]
+        return [row for _, row in _owned]
 
 
 def unsettled_notes() -> list[str]:
-    """One line per probe still owned, with its PID: every VRAM read result names them while they are owned, the
-    failed ones in their message (`NvidiaSmiProbe.read`) and the others in the pass report (`check_vram_returned`),
-    not only the read that left the probe behind."""
-    return [_unsettled_note(end) for end in unsettled()]
-
-
-def _unsettled_note(end: ProcessEnd) -> str:
-    """Why a probe stays owned, with its PID: the text the VRAM report carries (R7-2)."""
-    if end.code is None:
-        return (
-            f"the VRAM probe pid {end.pid} was not seen to exit after the kill: the process and its pipes stay "
-            "owned"
-        )
-    return f"the VRAM probe pid {end.pid} exited ({end.code}) but its pipes are not closed: they stay owned"
-
-
-def _settle_owned() -> None:
-    """Before a new probe: one more attempt on every probe still owned (`Unsettled.retry`), with no wait for an
-    exit code and one poll interval for a pipe close. An ordinary error leaves the probe owned and the new probe
-    runs; a terminal one the attempt itself raised propagates, also with the probe still owned."""
-    _PROBES.retry(0.0, cancel.SWEEP_POLL_S, "ending the VRAM probe")
+    return [row.text() for row in unsettled()]
 
 
 class NvidiaSmiProbe:
     """The real probe. `runner` is for tests (a labelled double that returns canned output)."""
 
-    def __init__(self, timeout_s: float, runner: Runner | None = None, executable: str | None = None) -> None:
+    def __init__(
+        self,
+        timeout_s: float,
+        runner: Runner | None = None,
+        executable: str | None = None,
+        *,
+        teardown_s: float | None = None,
+    ) -> None:
         self._timeout = timeout_s
-        self._runner = runner or _run
+        self._runner = runner or partial(_run, teardown_s=teardown_s)
         self._exe = executable
 
     def read(self) -> dict[int, VramReading]:
+        return self.read_until(None)
+
+    def read_until(self, deadline: float | None) -> dict[int, VramReading]:
         # every failed read leaves through `_evidence`: its message names each probe still owned (`unsettled`), the
         # one this read left and the ones earlier reads left, for as long as they are owned
         exe = self._exe or shutil.which("nvidia-smi")
@@ -153,7 +153,10 @@ class NvidiaSmiProbe:
                     "nvidia-smi is not on PATH: the GPU cannot be checked (compute is gpu)"
                 )
             argv = [exe, f"--query-gpu={_QUERY_FIELDS}", "--format=csv,noheader,nounits"]
-            return parse_nvidia_smi_csv(self._runner(argv, self._timeout))
+            budget = self._timeout if deadline is None else min(self._timeout, deadline - time.monotonic())
+            if budget <= 0:
+                raise DeviceUnavailable("VRAM query was not started before the teardown cutoff")
+            return parse_nvidia_smi_csv(self._runner(argv, budget))
         except DeviceUnavailable as exc:  # no executable, the exit code or the parse
             raise DeviceUnavailable(_evidence(str(exc), exc)) from None
         except subprocess.TimeoutExpired as exc:
@@ -221,20 +224,25 @@ def wait_for_free(
         busy = {d: readings[d].free_mb for d in devices if readings[d].free_mb < need_mb}
         if not busy:
             return {d: readings[d] for d in devices}
-        if clock() >= deadline:
+        remaining = deadline - clock()
+        if remaining <= 0:
             detail = ", ".join(f"GPU {d}: {free:.0f} MiB free" for d, free in sorted(busy.items()))
             raise DeviceBusy(
                 with_unsettled(f"{detail}; the budget is {need_mb:.0f} MiB (waited {timeout_s} s)")
             )
-        sleep(poll_s)
+        sleep(min(poll_s, remaining))
 
 
 def check_returned(
-    probe: VramProbe, baseline: Mapping[int, VramReading], tolerance_mb: float
+    probe: VramProbe,
+    baseline: Mapping[int, VramReading],
+    tolerance_mb: float,
+    *,
+    deadline: float | None = None,
 ) -> dict[int, VramReading]:
     """After the pass: used VRAM may exceed the baseline by at most `tolerance_mb`, else `VramNotReturned`. Less
     than the baseline is fine (another session may have freed memory). Returns the readings."""
-    after = probe.read()
+    after = probe.read_until(deadline) if isinstance(probe, NvidiaSmiProbe) else probe.read()
     grown = {
         d: after[d].used_mb - base.used_mb
         for d, base in baseline.items()
