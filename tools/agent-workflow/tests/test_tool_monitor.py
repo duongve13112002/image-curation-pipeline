@@ -20,7 +20,7 @@ import pytest
 import tool_guard as tg
 import tool_health as th
 import tool_monitor as tm
-from conftest import GITATTRIBUTES, git
+from aw_helpers import GITATTRIBUTES, git
 
 CFG = gc.load()
 HOOKS = Path(tm.__file__).resolve().parent

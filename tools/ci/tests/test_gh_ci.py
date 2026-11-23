@@ -10,10 +10,10 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
+from ci_helpers import HEAD, OTHER, Env
 
 import ci_config
 import gh_ci
-from conftest import HEAD, OTHER, Env
 
 Make = Callable[..., Env]
 

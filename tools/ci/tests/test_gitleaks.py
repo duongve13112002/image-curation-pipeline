@@ -11,12 +11,12 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from ci_helpers import base_config
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
 import ci_config
 import gh_ci
-from conftest import base_config
 
 
 @pytest.fixture

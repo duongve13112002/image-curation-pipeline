@@ -14,8 +14,7 @@ from typing import Any
 
 import pytest
 import yaml
-
-from conftest import CI_DIR, REPO_ROOT
+from ci_helpers import CI_DIR, REPO_ROOT
 
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 # Research evidence rows of tasks/active/T-CI-github-actions.md (re-read before changing a pin or label).

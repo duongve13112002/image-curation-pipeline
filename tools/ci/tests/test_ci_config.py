@@ -7,11 +7,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from ci_helpers import CI_DIR, base_config
 from hypothesis import given
 from hypothesis import strategies as st
 
 import ci_config
-from conftest import CI_DIR, base_config
 
 NUMERIC = [
     "command_timeout_seconds",

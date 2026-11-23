@@ -10,7 +10,7 @@ from typing import Any
 import guard_config as gc
 import pytest
 import worker_progress as wp
-from conftest import git
+from aw_helpers import git
 
 CFG = gc.load()
 HEADING = CFG["worker_progress"]["heading"]

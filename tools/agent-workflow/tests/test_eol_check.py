@@ -8,7 +8,7 @@ import stat
 from pathlib import Path
 
 import pytest
-from conftest import GITATTRIBUTES, git
+from aw_helpers import GITATTRIBUTES, git
 
 SCRIPT = Path(__file__).resolve().parents[1] / "eol_check.py"
 spec = importlib.util.spec_from_file_location("eol_check_tests", SCRIPT)
