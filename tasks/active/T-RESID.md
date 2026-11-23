@@ -53,6 +53,13 @@ Measured (`du -sm`): `data/datasets/voc2012/data` 1231 MB (`ground_truth` 820, `
 - ruff check: `All checks passed!` on the 16 changed and new `.py` files; `ruff format --check`: `16 files already formatted`; `eol_check`: clean.
 - Mutants (8, scratch copy under `.tmp/tresid/mut`, each through test_slot; log kept as `.tmp/mutants-tresid.log`): M1 purpose guard inverted, M2 start inputs not exempt, M3 operating points not bound, M4 audit sentinel dropped, M5 descriptor compare inverted, M6 older record refused, M7 claims check inverted, M8 empty text keeps no body: 8 of 8 killed. (An earlier harness run reported them all as survived because it read the wrong output line; fixed and rerun; two scratch-setup errors were fixed first. Each run also shows one scratch teardown error: unrelated to the verdict.)
 
+## Validator sets (QA feedback, PM revision `a83fb77`, `HEAD` confirmed `a83fb770`, clean tree)
+
+- `tests/profile` + `tests/fit/test_devprov_profile.py` + `tests/fit/test_fit_profile.py` (`-n 2`, test_slot, `--basetemp .tmp/tresid2/bt`): **2486 passed, 3 skipped, 0 failed**, 688 s. This includes the configs sweep (`test_examples_and_modes.py`, 81 tests), `test_config_key_effect.py` (27 tests), `test_devprov_profile.py` (17 tests, loads the server chain), `test_t_resid_hand_copy.py` (11 tests, loads proposal, fitted and deploy example).
+- Changed experiment tests `test_head_binding.py` + `test_qjudger_anthropic.py`: **170 passed, 1 skipped**, 106 s (the skip is a parametrized claim that already holds).
+- Direct sweep, `python -m curation.profile <file> --project-root .` on all 13 files (12 under `configs/`, 1 under `configs/overlays/`): 13 of 13 exit 0, so `fit_value_provenance` refuses no shipped profile; nothing to classify and no fix made.
+- `tests/fit/test_fit_run.py` writer tests were run before (1317 passed + 2 passed); not rerun here.
+
 ## Noticed, not done
 
 - A one-file production profile (no chain root) still types any fitted value (no root to compare); the hand-copy limit remains for it and for forged records.
