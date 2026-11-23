@@ -171,6 +171,7 @@ def reserved_failure(exc: BaseException, preserve: tuple[type[Exception], ...] =
     except Exception:  # noqa: BLE001 - a record that cannot be built keeps its rank only
         return trusted_failure([chosen], "diagnostic unavailable")
     result: BaseException
+    fields = {key: value for key, value in record.attrs if type(value) is str}  # exact-`str` primitive fields
     if record.kind == "exit":
         result = SystemExit(record.exit_code)
         note = detached_exit(chosen)[1]  # type: ignore[arg-type]
@@ -182,6 +183,11 @@ def reserved_failure(exc: BaseException, preserve: tuple[type[Exception], ...] =
         result = KeyboardInterrupt()
     elif record.kind == "base":
         result = RecordedInterrupt(record.text())
+    elif record.cls is ReadOnlyError and {"operation", "key", "backend"} <= fields.keys():
+        # RV5: `detached_failure`'s structured case, from the primitive fields the snapshot kept
+        result = ReadOnlyError(str(fields["operation"]), str(fields["key"]), str(fields["backend"]))
+        for text in record.notes:
+            add_note(result, text)
     else:
         kinds = (
             *preserve,
@@ -210,6 +216,18 @@ def reserved_failure(exc: BaseException, preserve: tuple[type[Exception], ...] =
             link for link in (_cause(node), _context(node)) if link is not None and id(link) not in seen
         ]
     return result
+
+
+def same_record(projected: BaseException, reserved: BaseException) -> bool:
+    """A projection agrees with its reservation (T-CIFIX6 RV4): the same exact type and, for an exit, the same exit
+    code. Both are built by this module from built-in or project types, so `type()` and the built-in `SystemExit`
+    descriptor read them without running received code. The reservation decides; an agreeing projection only
+    brings its text."""
+    if type(projected) is not type(reserved):
+        return False
+    if type(reserved) is SystemExit:
+        return detached_exit(projected)[0] == detached_exit(reserved)[0]  # type: ignore[arg-type]
+    return True
 
 
 class _Workers:

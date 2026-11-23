@@ -15,6 +15,8 @@ import pytest
 
 import stage_helpers as h
 from curation.storage import Storage, StorageError
+from curation.storage.errors import ReadOnlyError
+from curation.storage.pool import detached_failure, reserved_failure, same_record
 from curation.teardown import Body, describe
 
 TEARDOWN_S = 0.5  # test-only: the profile's `runtime.teardown_timeout_s` for this pass
@@ -130,3 +132,52 @@ def test_a_failed_projection_leaves_the_named_record_and_no_second_failure(
     assert text.startswith("StorageError: BrokenClassError: open failed")
     assert "projection failed: OSError: class accessor failed" in text and UNSETTLED not in text
     assert "stage: " not in text  # no second collected failure: the projection error is this record's note
+
+
+def test_an_exit_raised_by_the_rendering_never_becomes_the_outcome(
+    root: Path, inp: Path, store: Storage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class ExitDiagnostic(RuntimeError):  # TEST DOUBLE: `isinstance` on it raises `SystemExit(0)`
+        @property  # type: ignore[misc]
+        def __class__(self) -> type:
+            entered.set()
+            raise SystemExit(0)
+
+    returned, error = _pass_failing_with(
+        root, inp, store, monkeypatch, lambda: ExitDiagnostic("storage write failed")
+    )
+    assert returned
+    assert (
+        type(error) is StorageError
+    )  # 5efe9cb: `SystemExit(0)`, a diagnostic access ended the pass "cleanly"
+    text = describe(error)
+    assert text.startswith("StorageError: ExitDiagnostic: storage write failed")
+    assert "projection failed: SystemExit" in text and "stage: " not in text
+
+
+def test_a_rendering_that_impersonates_an_interrupt_never_replaces_the_reserved_failure(
+    root: Path, inp: Path, store: Storage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class ImpersonatingDiagnostic(RuntimeError):  # TEST DOUBLE: its `__class__` claims `KeyboardInterrupt`
+        @property  # type: ignore[misc]
+        def __class__(self) -> type:
+            entered.set()
+            return KeyboardInterrupt
+
+    returned, error = _pass_failing_with(
+        root, inp, store, monkeypatch, lambda: ImpersonatingDiagnostic("storage write failed")
+    )
+    assert returned
+    assert type(error) is StorageError  # 5efe9cb: a manufactured `KeyboardInterrupt()` replaced it
+    text = describe(error)
+    assert text.startswith("StorageError: ImpersonatingDiagnostic: storage write failed")
+    assert "projection disagreed: KeyboardInterrupt" in text and "stage: " not in text
+
+
+def test_the_reservation_keeps_a_read_only_error_like_the_projection() -> None:
+    error = ReadOnlyError("write", "shards/example", "local")
+    reserved, projected = reserved_failure(error), detached_failure(error)
+    assert type(reserved) is ReadOnlyError and type(projected) is ReadOnlyError  # 5efe9cb: `StorageError`
+    fields = ("operation", "key", "backend")
+    assert [getattr(reserved, f) for f in fields] == [getattr(projected, f) for f in fields]
+    assert str(reserved) == str(projected) and same_record(projected, reserved)

@@ -18,14 +18,13 @@ from curation.storage import ReadOnlyView, StageAdoption, Storage, StorageError,
 from curation.storage.adopt import AdoptRefused
 from curation.storage.completion import StopClock
 from curation.storage.errors import StorageConfigError, StorageKeyError
-from curation.storage.pool import detached_failure, reserved_failure
+from curation.storage.pool import detached_failure, reserved_failure, same_record
 from curation.teardown import (
     Body,
     Teardown,
     add_note,
     attach,
     detached_describe,
-    is_genuine,
     observe_preflight,
     safe_point,
     wait_ended,
@@ -297,29 +296,36 @@ def _run_pass(store: Storage, settings: DecodeSettings, *, pool: DecodeBackend |
 
     def fail(exc: BaseException) -> None:
         # The slot is reserved before the stop, so an error the stop induces in another thread lists after its cause.
-        # The reservation runs no code of the received classes and keeps the chain's terminal rank, the exact type
-        # and the linked types (`reserved_failure`, T-CIFIX6 RV1, RV3). The projection renders the exception (`str`,
-        # `isinstance`), which may block or fail, so it runs after the stop, inside the bounded teardown, and then
-        # replaces the reservation; a failed projection leaves the reservation with a note, never a second failure.
+        # The reservation runs no code of the received classes and is the only authority for the slot's rank,
+        # terminal identity, exit code and type (`reserved_failure`, T-CIFIX6 RV1, RV3, RV4). The projection renders
+        # the exception (`str`, `isinstance` through an overridable `__class__`), which may block, fail or lie, so it
+        # runs after the stop, inside the bounded teardown, and only enriches the text: it replaces the reservation
+        # when it is the same record kind, else it, or whatever it raised, is a note on this slot, never a new slot.
         try:
             with lock:
                 slot = len(errors)
-                errors.append(reserved_failure(exc, _PRESERVED))
+                reserved = reserved_failure(exc, _PRESERVED)
+                errors.append(reserved)
         finally:
             stop_clock.stop()
             stop.set()
         try:
-            projected = _decode_failure(exc)
+            projected: BaseException | None = _decode_failure(exc)
+            note = ""
         except BaseException as failed:  # noqa: BLE001 - a rendering failure is a diagnostic of this slot
-            with lock:
-                if not resolved.is_set():
-                    add_note(errors[slot], f"projection failed: {detached_describe(failed)}")
-                    if is_genuine(failed):  # a real interrupt during the rendering keeps its own rank
-                        errors.append(reserved_failure(failed, _PRESERVED))
-            return
+            projected, note = None, f"projection failed: {detached_describe(failed)}"
+        if projected is not None and not same_record(projected, reserved):
+            note = f"projection disagreed: {detached_describe(projected)}"
+            projected = None
         with lock:
-            if not resolved.is_set():
+            if resolved.is_set():
+                return
+            if projected is not None:
+                for text in getattr(reserved, "__notes__", ()):  # the reservation's chain evidence stays
+                    add_note(projected, text)
                 errors[slot] = projected
+            else:
+                add_note(reserved, note)
 
     def produce(source_id: str, spec_index: int, place: str) -> None:
         try:

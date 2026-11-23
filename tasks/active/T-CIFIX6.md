@@ -176,3 +176,65 @@ No profile value, `configs/` key or default added or changed; the bound stays `r
 - **What was already done:** root cause; `reserved_failure` from the trusted primitives; projection failures kept on the slot; three probe tests that fail on `00cc0ab`; importer suites, 10x loop, 5 mutants, ruff, format, mypy.
 - **What the next agent must do:** re-review the delta `00cc0ab..` (`storage/pool.py`, `decode/run.py`, `tests/stages/test_cifix6_bounded_fail.py`); the PM commits and runs CI on both platforms.
 - **What must not be repeated:** never use `isinstance`, `str`, `copy_diagnostic`/`rebuild` on a received exception before the stop; keep the reservation built from `terminal_in` + `snapshot` only.
+
+## Fix round 3 (QA feedback: Codex P2 CIFIX6-RV4, P3 CIFIX6-RV5, `.tmp/cifix6-rv/review.md` "Re-review 2")
+
+### Root cause (written before the fix; bytes of `5efe9cb`); PM root cause confirmed
+
+- At this call site two sources of truth decide the slot. One is the trusted reservation (`reserved_failure`, `storage/pool.py:155-215`). The other is the untrusted projection (`_decode_failure` -> `detached_failure`, `pool.py:120-150`), whose `isinstance(exc, SystemExit|cancel.Cancelled|KeyboardInterrupt)` (`:124`, `:132`, `:134`) reads the received instance's overridable `__class__`.
+  - `run.py:322` lets a completed projection replace the slot with whatever type it built. A `__class__` returning `KeyboardInterrupt` makes `detached_failure:134-135` manufacture `KeyboardInterrupt()`, which overwrites the reserved ordinary `StorageError` (variant `projection_impersonation`).
+  - `run.py:317-318` appends a new slot for a genuine-looking exception that the projection raised. A `__class__` that raises `SystemExit(0)` adds a `SystemExit(0)` that `Teardown.resolve` (`teardown.py:775-778`) promotes over the ordinary cause (variant `projection_exit`).
+- RV5: `reserved_failure` has no `ReadOnlyError` case, which `detached_failure:130-131` has; `ReadOnlyError(operation, key, backend)` (`storage/errors.py:33-44`) keeps its three fields as instance attributes, which `snapshot` keeps as trusted primitive `attrs`.
+- **Invariant:** the trusted reservation alone decides a failure slot's rank, terminal identity, exit code and exception type. A projection may only replace it with a record of the same type (and the same exit code), and anything the projection raises or disagrees on becomes a note on that slot.
+
+### Fix (round 3)
+
+- `src/curation/decode/run.py` `fail`:
+  - The reservation is kept as `reserved`.
+  - A projection that raises (any `BaseException`) becomes `projection failed: <trusted text>` on the reserved slot; the slot is never re-raised and never followed by a new slot (the `is_genuine` extra slot of round 2 is removed).
+  - A completed projection replaces the slot only when `same_record(projected, reserved)`, and then carries over the reservation's chain notes. Otherwise it is a `projection disagreed: <trusted text>` note.
+  - A genuine terminal, direct or hidden (RV3), keeps priority because the reservation ranks it.
+- `src/curation/storage/pool.py`:
+  - `same_record`: same exact type and, for `SystemExit`, the same code through `detached_exit`. Both operands are built by this module from built-in or project types, so no received code runs.
+  - `reserved_failure` now has the `ReadOnlyError` case. It rebuilds `ReadOnlyError(operation, key, backend)` from the exact-`str` fields `snapshot` kept in `attrs`, plus its notes, matching `detached_failure:130-131` (RV5).
+- Tests (`tests/stages/test_cifix6_bounded_fail.py`), each failing on `5efe9cb`:
+  - `projection_exit`: `__class__` raises `SystemExit(0)` -> `StorageError: ExitDiagnostic: ...` with a `projection failed: SystemExit` note and no `stage:` slot.
+  - `projection_impersonation`: `__class__` returns `KeyboardInterrupt` -> `StorageError: ImpersonatingDiagnostic: ...` with a `projection disagreed: KeyboardInterrupt` note.
+  - `ReadOnlyError` parity: reservation and projection are both `ReadOnlyError`, with equal fields and text, and `same_record`.
+
+### Checks (round 3, Windows, worktree bytes on top of `5efe9cb`)
+
+- Memory before tests: free RAM 14.5-15.1 GB, free commit 23.6-24.6 GB. Test-slot limit 1, so the runs were sequential.
+- Once, `-n 2`, short basetemp: `tests/stages tests/storage tests/export tests/cli tests/concepts` (importers of `curation.decode.run` and `curation.storage.pool`): `1924 passed, 6 skipped, 2 warnings`; no 259-character failures.
+- 10x loop: `test_cifix6_bounded_fail.py` (7 tests: RV1, RV3 x3, RV4 x2, RV5), `test_index_and_resume.py` (F4) and `test_cifix6_completion.py`: 33 passed, 10 out of 10 runs.
+- Mutants (`.tmp/cifix6/mutants3.py`, scratch copy of `src/`, 0.004 GB, `-o pythonpath=<scratch src>`):
+  - M0 `run.py` of `5efe9cb`: KILLED (both RV4 tests fail).
+  - M1 every projection agrees: KILLED.
+  - M2 a failed projection re-raised: KILLED.
+  - M3 `ReadOnlyError` case dropped (the `5efe9cb` behaviour): KILLED.
+  - M4 a disagreeing projection still replaces: KILLED.
+- `ruff check`: `All checks passed!`; `ruff format --check`: `3 files already formatted`; `mypy --platform win32` then `--platform linux`: `Success: no issues found in 3 source files`.
+- `not_run`: config sweep and `test_config_key_effect.py` (no `configs/` key changed); digest-pin suites (no pinned input changed); gpu_pass files (not touched); native Linux (CI only). Not mutated: the `SystemExit` exit-code comparison in `same_record`. No pass-level probe makes a projection and its reservation disagree only on the exit code.
+- Cleanup: the 16 test-made links in the scratch basetemps were unlinked first (`find -type l -delete`, which does not follow them); then the link-free tree was removed.
+
+### Configuration audit (round 3)
+
+No profile value, `configs/` key or default added or changed. Retained literals:
+
+| Literal | Class |
+|---|---|
+| `projection disagreed`, `projection failed` | protocol-bound: diagnostic wording |
+| field names `operation`, `key`, `backend` | protocol-bound: the `ReadOnlyError` constructor signature |
+| `ExitDiagnostic`, `ImpersonatingDiagnostic` doubles in the tests | test-only |
+
+### Noticed, not done (round 3)
+
+- The cross-module use of private `teardown` helpers (round 2 note) is unchanged.
+- The `test_r8_3` leak is untouched (out of scope).
+
+### Handoff (round 3)
+
+- **Current status:** RV4 and RV5 fixed and tested locally; not committed; Linux arms still need CI.
+- **What was already done:** confirmed root cause (two sources of truth); single-authority reservation (`same_record` gate, projection errors as notes only); `ReadOnlyError` parity; 3 tests failing on `5efe9cb`; importer suites, 10x loop, 5 mutants, ruff, format, mypy.
+- **What the next agent must do:** re-review the delta `5efe9cb..` (`decode/run.py`, `storage/pool.py`, `tests/stages/test_cifix6_bounded_fail.py`); the PM commits and runs CI on both platforms.
+- **What must not be repeated:** never let the projection add a slot, re-raise or change a slot's type or rank; the reservation is the only authority.
