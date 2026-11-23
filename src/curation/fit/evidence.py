@@ -25,7 +25,7 @@ from typing import Any
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from curation.profile.enums import EMBEDDING_FITTED_PREFIXES
+from curation.profile.enums import DEDUP_FITTED_PREFIXES, EMBEDDING_FITTED_PREFIXES
 
 from .errors import FitConfigError
 from .overlay import ORIGIN
@@ -370,7 +370,13 @@ def write_report(
         raise FitConfigError(
             f"the fit adopted {dependent}, fitted on embedding scores, but the inputs name no embedding model"
         )
-    summary = {
+    # T-RESID (P5): the same for values fitted on the copy descriptor's (SSCD) scores
+    dedup_dependent = sorted(k for k in adopted if k.startswith(DEDUP_FITTED_PREFIXES))
+    # `fit.inputs` names the descriptor whenever it reads the dedup audit; a caller that gives no `dedup_model` (a test
+    # double) writes none, and the loader does not check a record without it
+    named_model = info.get("dedup_model") if dedup_dependent else None
+    dedup_model = named_model if isinstance(named_model, Mapping) else None
+    summary: dict[str, Any] = {
         "run_id": run_id,
         "config_hash": config_hash,
         "origin": ORIGIN,
@@ -379,6 +385,10 @@ def write_report(
         "info": dict(info),
         "results": [r.to_json() for r in results],
     }
+    if (
+        dedup_model is not None
+    ):  # absent for a record with no dedup value: an older record's bytes stay the same shape
+        summary["dedup_model"] = dict(dedup_model)
     js = directory / REPORT_JSON
     js_bytes = json.dumps(summary, ensure_ascii=False, sort_keys=True, indent=1).encode("utf-8")
     # both files are complete beside the old ones before either is replaced: a failure while rendering or writing leaves the

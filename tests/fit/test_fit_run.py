@@ -26,6 +26,7 @@ from curation.fit.overlay import MARKER, write_overlay
 from curation.fit.result import FITTED, NOT_RUN
 from curation.fit.run import run_experiments, run_fit
 from curation.profile import load_profile, thaw
+from curation.profile.rules import copy_descriptor_identity
 from fit_helpers import fit_open_store
 from fit_helpers import fit_settings as base_settings
 from test_fit_dedup import data as dup_world
@@ -386,6 +387,41 @@ def test_run_fit_writes_the_report_then_the_overlay(
         sorted(again.resumed) == ["dedup", "health", "technical"]
         and again.overlay_values == report.overlay_values
     )
+
+
+@pytest.mark.parametrize("named", [True, False])
+def test_the_record_of_a_dedup_adoption_names_the_copy_descriptor_when_the_inputs_do(
+    project: Path, unfitted: Path, monkeypatch: pytest.MonkeyPatch, named: bool
+) -> None:
+    """T-RESID (P5): `fit_result.json` carries `dedup_model` from `info.dedup_model` (a labelled double of the inputs); a
+    caller that names none writes none, so the bytes of an older-shaped record do not change."""
+    # the overlay is reloaded after the write and the loader compares the record's descriptor with the profile's, so the
+    # double names the profile's own descriptor
+    descriptor = copy_descriptor_identity(
+        thaw(load_profile(unfitted / "curation.dev.fitted.yaml", project_root=project).values)
+    )
+    assert descriptor is not None and descriptor["files"]
+    inputs = world()
+    if named:
+        inputs.info["dedup_model"] = descriptor
+    monkeypatch.setattr(fit_run, "load_inputs", lambda store, config, ids: inputs)
+    store = fit_open_store(project)
+    try:
+        report = run_fit(
+            store,
+            StubConfig(),
+            fit_settings(),
+            ["sc-b"],
+            project_root=project,
+            run_id="r-dedup",
+            overlay=unfitted / "curation.dev.fitted.yaml",
+        )
+    finally:
+        store.close("run-1")
+    assert any(key.startswith("dedup.") for key in report.overlay_values)
+    record = json.loads((project / "evidence" / "fit" / "r-dedup" / "fit_result.json").read_text("utf-8"))
+    assert record.get("dedup_model") == (descriptor if named else None)
+    assert ("dedup_model" in record) is named
 
 
 class OtherConfig:

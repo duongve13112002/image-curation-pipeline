@@ -25,9 +25,11 @@ from experiments.aesthetic.embed_cli import embedding_stage_config
 from experiments.aesthetic.evaluate_cli import evaluate_profile
 from experiments.aesthetic.fit_cli import fit_profile_head
 from experiments.aesthetic.head_binding import (
+    CLAIMS_COLUMN,
     EVIDENCE_KEYS,
     binding_digest,
     canonical,
+    claims_digest,
     first_difference,
     shard_mismatch,
     tower_binding,
@@ -327,14 +329,58 @@ def test_cross_refuses_shard_identity_and_stored_type(tmp_path: Path, tamper: An
         run_score(scored, scored_path, tmp_path)
 
 
+def _drop_column(path: Path, column: str) -> None:
+    record = pq.read_table(path).to_pylist()[0]
+    del record[column]
+    path.unlink()
+    pq.write_table(pa.Table.from_pylist([record]), path)
+
+
 def test_scoring_does_not_prove_fit_time_claims(tmp_path: Path) -> None:
-    """Pins today's behaviour (F-1): `fit_binding_source` and `fit_dataset_sha256` are fit-time claims, carried as is."""
+    """Pins today's behaviour (F-1) for a head without the optional claims digest (an older head): `fit_binding_source` and
+    `fit_dataset_sha256` are fit-time claims, carried as is."""
     fit, _, scored, scored_path = scenario(tmp_path)
-    _rewrite_head(fit["paths"]["head_artifact"], fit_binding_source="shards", fit_dataset_sha256="a" * 64)
+    head = fit["paths"]["head_artifact"]
+    _drop_column(head, CLAIMS_COLUMN)
+    _rewrite_head(head, fit_binding_source="shards", fit_dataset_sha256="a" * 64)
     table = run_score(scored, scored_path, tmp_path)
     block = json.loads(pq.read_table(table).schema.metadata[b"aesthetic_run"])["head_binding"]
     assert block["fit_binding_source"] == "shards"
     assert block["fit_dataset_sha256"] == "a" * 64
+
+
+def test_a_new_head_carries_the_claims_digest_and_scores(tmp_path: Path) -> None:
+    fit, _, scored, scored_path = scenario(tmp_path)
+    record = pq.read_table(fit["paths"]["head_artifact"]).to_pylist()[0]
+    assert record[CLAIMS_COLUMN] == claims_digest(
+        record["binding_sha256"], record["fit_dataset_sha256"], record["fit_binding_source"]
+    )
+    run_score(scored, scored_path, tmp_path)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [{"fit_binding_source": "declared"}, {"fit_binding_source": "shards"}, {"fit_dataset_sha256": "b" * 64}],
+    ids=["source-declared", "source-shards", "dataset"],
+)
+def test_an_edited_fit_time_claim_with_the_digest_present_is_refused(
+    tmp_path: Path, changes: dict[str, str]
+) -> None:
+    fit, _, scored, scored_path = scenario(tmp_path)
+    head = fit["paths"]["head_artifact"]
+    record = pq.read_table(head).to_pylist()[0]
+    if all(record[key] == value for key, value in changes.items()):
+        pytest.skip("the claim already holds this value")
+    _rewrite_head(head, **changes)
+    with pytest.raises(ValueError, match="fit-time claims do not match their digest"):
+        run_score(scored, scored_path, tmp_path)
+
+
+def test_a_wrong_claims_digest_is_refused(tmp_path: Path) -> None:
+    fit, _, scored, scored_path = scenario(tmp_path)
+    _rewrite_head(fit["paths"]["head_artifact"], **{CLAIMS_COLUMN: "0" * 64})
+    with pytest.raises(ValueError, match="fit-time claims do not match their digest"):
+        run_score(scored, scored_path, tmp_path)
 
 
 def test_missing_embedding_shards_path_is_a_named_refusal(tmp_path: Path) -> None:

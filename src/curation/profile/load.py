@@ -18,10 +18,12 @@ from typing import Any
 from .. import fspath
 from . import paths as P
 from .config import Config, FrozenDict, SourceFile
+from .enums import FIT_WRITTEN_SENTINELS
 from .model import PROFILE_SPEC
 from .paths import schema_dir
 from .problems import ChainFile, Ctx, Problem, ProfileError
 from .rules import run_rules
+from .sentinels import Sentinel
 from .spec import INVALID
 from .yamlio import Entry, MapNode, Mark, Node, Scalar, YamlProblem, parse_yaml
 
@@ -215,6 +217,22 @@ def inherited_values(chain: list[_File], root: Path) -> dict[str, Any] | None:
     return flat_values(checked) if isinstance(checked, dict) else None
 
 
+def root_fit_sentinels(chain: list[_File], root: Path) -> dict[str, str] | None:
+    """T-RESID: {dotted key: sentinel name} of the fit-written sentinels (`FIT_WRITTEN_SENTINELS`) the chain root holds, or None
+    for a one-file profile (it is its own root, so a value it types was never a sentinel there). The root is validated alone,
+    only to read its values, like `inherited_values`."""
+    if len(chain) < 2:
+        return None
+    checked: Any = PROFILE_SPEC.check(chain[0].node, "", Ctx(schema_dir=schema_dir(root)))
+    if not isinstance(checked, dict):
+        return None
+    return {
+        k: x.name
+        for k, x in flat_values(checked).items()
+        if isinstance(x, Sentinel) and x.name in FIT_WRITTEN_SENTINELS
+    }
+
+
 def chain_facts(chain: list[_File]) -> tuple[ChainFile, ...]:
     """T-DEVPROV: per file of the chain, its own `purpose`, whether it sets `fitted` and whether that block declares
     `production_use`. Read from the parsed nodes before merging, because a merge hides which file wrote what."""
@@ -254,7 +272,10 @@ def load_profile(path: str | Path, *, project_root: str | Path, mode: str | None
     for later in chain[1:]:
         merged = merge_nodes(merged, later.node)
     ctx = Ctx(
-        schema_dir=schema_dir(root), inherited=inherited_values(chain, root), fitted_chain=chain_facts(chain)
+        schema_dir=schema_dir(root),
+        inherited=inherited_values(chain, root),
+        fitted_chain=chain_facts(chain),
+        root_fit_sentinels=root_fit_sentinels(chain, root),
     )
     values: Any = PROFILE_SPEC.check(merged, "", ctx)
     if isinstance(values, dict):

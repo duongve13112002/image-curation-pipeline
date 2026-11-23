@@ -504,10 +504,11 @@ def test_a_paid_body_without_assistant_text_is_kept_in_the_result_q3(
 def test_a_paid_answer_with_empty_assistant_text_is_counted_kept_and_never_scored(
     tmp_path: Path, content: list[dict[str, Any]]
 ) -> None:
-    """F-2 (pinned, T-P3BATCH6): the adapter reads such a body as text `""`, so it is a parse failure, not a score.
+    """F-2 (T-P3BATCH6, closed by T-RESID): the adapter reads such a body as text `""`, so it is a parse failure, not a score.
 
     The attempt is counted before the send, the result reaches `on_result` (the journal), the stop reason and billing
-    counts are kept, and `raw_text` is `""` (not the body: the body is kept only when no text could be read)."""
+    counts are kept, and `raw_text` is the whole body (an empty text is no assistant text, so a non-text block such as
+    `tool_use` is kept, like every other body without text)."""
     ledger = tmp_path / "calls.json"
     double = Double(answering({**ok_body(), "content": content}), ledger=ledger)
     delivered: dict[str, Any] = {}
@@ -524,11 +525,8 @@ def test_a_paid_answer_with_empty_assistant_text_is_counted_kept_and_never_score
         None,
         1,
     )
-    assert (result.raw_text, result.stop_reason, result.usage) == (
-        "",
-        "end_turn",
-        {"input_tokens": 11, "output_tokens": 7},
-    )
+    assert result.raw_text is not None and json.loads(result.raw_text)["content"] == content
+    assert (result.stop_reason, result.usage) == ("end_turn", {"input_tokens": 11, "output_tokens": 7})
     assert delivered == {"a": result} and len(double.seen) == 1
     assert read_ledger_calls(ledger) == 1 and double.seen[0].ledger_calls == 1  # counted before it was sent
 

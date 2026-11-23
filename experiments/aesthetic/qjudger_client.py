@@ -231,7 +231,7 @@ class QJudgerClient:
                 failed,
                 (),
                 attempts,
-                answer.text if answer.text is not None else answer.body_text,
+                answer.text if answer.body_text is None else answer.body_text,
                 checklist,
                 (prepared.width, prepared.height),
                 answer.stop_reason,

@@ -260,9 +260,11 @@ def test_a_production_profile_that_inherits_dev_fitted_values_is_refused(
             load_profile(prod, project_root=project, mode=mode)  # every mode, not only inspect
 
 
-def test_a_production_profile_without_the_block_loads_which_is_the_documented_hand_copy_limit(
+def test_a_production_profile_that_copies_a_fitted_value_by_hand_is_refused(
     project: Path, configs: Path
 ) -> None:
+    """T-RESID (closes the limit this test documented before): a value typed over a root's `fit_from_gt` sentinel needs
+    `fitted.keys` or an operating point in a production profile."""
     with_evidence(project)
     copied = local(
         configs,
@@ -270,9 +272,11 @@ def test_a_production_profile_without_the_block_loads_which_is_the_documented_ha
         parent="curation.dev.example.yaml",
         name="copied.yaml",
     )
+    text = refusal(project, copied)
     assert (
-        load(project, copied)["filters"]["min_side"]["flag_below"] == 200
-    )  # a value copied by hand carries no block
+        "filters.min_side.flag_below" in text
+        and "types 200 for a key the root profile leaves to the fit" in text
+    )
 
 
 def test_origin_production_is_refused_until_a_production_fit_exists(project: Path, unfitted: Path) -> None:

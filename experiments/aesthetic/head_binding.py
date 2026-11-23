@@ -9,6 +9,10 @@ Trust boundary: `binding_sha256` covers only `tower_binding`. `fit_binding_sourc
 fit-time claims recorded by `fit_cli`; scoring checks their shape (a known source, a 64-hex digest) but cannot prove
 them, so a head file edited by hand would carry the edited values into the evidence. The digest lives in the same
 file and is no defence against whoever edits it.
+
+T-RESID: a head fitted now also carries `fit_claims_sha256`, the digest of those claims together with `binding_sha256`;
+scoring recomputes it when the column is present, so an accidental edit of a claim is refused. It is no proof against a
+deliberate edit (the digest sits in the same file), and a head without the column (older heads) scores as before.
 """
 
 from __future__ import annotations
@@ -29,6 +33,8 @@ from .storage import check_readable_embedding
 
 # Protocol-bound: the columns a head record gains with the binding (absent from older records).
 BINDING_COLUMNS = ("tower_binding", "binding_sha256", "fit_dataset_sha256", "fit_binding_source")
+# Protocol-bound (T-RESID): the optional column over the fit-time claims; absent from heads fitted before it.
+CLAIMS_COLUMN = "fit_claims_sha256"
 # Protocol-bound: how the fit-side table was proven (`shards`: its shard states; `declared`: profile pins only).
 SOURCES = ("shards", "declared")
 # Protocol-bound: the evidence block `run["head_binding"]` of a cross-dataset score table.
@@ -152,15 +158,30 @@ def _shard_root(profile: dict[str, Any]) -> Path:
     return Path(paths["embedding_shards"])
 
 
+def claims_digest(binding_sha256: str, fit_dataset_sha256: str, fit_binding_source: str) -> str:
+    """SHA-256 of the canonical JSON (sorted keys, compact separators, UTF-8) of the three fit-time claims."""
+    claims = {
+        "binding_sha256": binding_sha256,
+        "fit_binding_source": fit_binding_source,
+        "fit_dataset_sha256": fit_dataset_sha256,
+    }
+    return hashlib.sha256(
+        json.dumps(claims, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
 def fit_columns(profile: dict[str, Any], table: pa.Table, dataset_sha256: str, chunk: int) -> dict[str, str]:
     """The binding columns a new head record carries; `shards` only when the fit table is proven (see module doc)."""
     binding = tower_binding(profile, table)
     proven = shard_mismatch(_shard_root(profile), table, binding, dataset_sha256, chunk) is None
+    source = "shards" if proven else "declared"
+    digest = binding_digest(binding)
     return {
         "tower_binding": canonical(binding).decode("utf-8"),
-        "binding_sha256": binding_digest(binding),
+        "binding_sha256": digest,
         "fit_dataset_sha256": dataset_sha256,
-        "fit_binding_source": "shards" if proven else "declared",
+        "fit_binding_source": source,
+        CLAIMS_COLUMN: claims_digest(digest, dataset_sha256, source),
     }
 
 
@@ -196,6 +217,10 @@ def cross_binding(
         raise ValueError("fitted head binding does not match its digest")
     if record["fit_binding_source"] not in SOURCES:
         raise ValueError("fitted head binding source is unknown")
+    if CLAIMS_COLUMN in record and record[CLAIMS_COLUMN] != claims_digest(
+        digest, str(record["fit_dataset_sha256"]), record["fit_binding_source"]
+    ):
+        raise ValueError("fitted head fit-time claims do not match their digest")
     scored = tower_binding(profile, table)
     difference = first_difference(fit, scored)
     if difference is not None:

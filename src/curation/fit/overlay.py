@@ -25,6 +25,7 @@ from typing import Any
 import yaml
 
 from curation.profile import ProfileError, load_profile, thaw
+from curation.profile.enums import FIT_WRITTEN_SENTINELS as _PROFILE_FIT_WRITTEN_SENTINELS
 from curation.profile.rules import FIT_OVERLAY_MARKER, FIT_RECORD, FIT_RECORD_MAX_BYTES
 from curation.profile.sentinels import Sentinel
 
@@ -36,10 +37,9 @@ from .result import FitResult
 
 MARKER = FIT_OVERLAY_MARKER  # protocol-bound: splits the file; defined once in curation.profile.rules (the loader checks it)
 ORIGIN = "dev"  # protocol-bound: value of `fitted.origin` this mode writes (it refuses any non-smoke profile)
-FIT_WRITTEN_SENTINELS = (
-    "fit_from_gt",
-    "fit_from_audit",
-)  # protocol-bound: what the fit mode produces (sentinels.py); bench and pilot have other producers
+# protocol-bound: what the fit mode produces (sentinels.py); bench and pilot have other producers. One definition, in the
+# profile package, because the loader's hand-copy rule reads it too (T-RESID)
+FIT_WRITTEN_SENTINELS = _PROFILE_FIT_WRITTEN_SENTINELS
 EXTENDS_DEPTH = 8  # bounded parser limit for the `extends` chain walk (the loader refuses cycles on its own)
 
 

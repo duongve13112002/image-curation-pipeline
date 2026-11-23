@@ -172,7 +172,7 @@ class CloudAnswer:
     text: str | None
     stop_reason: str | None
     usage: dict[str, int] | None
-    # The body as text, kept only when no assistant text could be read from it (the paid answer stays inspectable);
+    # The body as text, kept only when no non-empty assistant text could be read from it (the paid answer stays inspectable);
     # its size is bounded by the transport's response limit, not by a new one.
     body_text: str | None = None
 
@@ -199,8 +199,10 @@ def parse_response(body: bytes) -> CloudAnswer:
         text: str | None = _ADAPTER.parse(doc).text
     except Exception:  # noqa: BLE001 - a paid answer is never lost to a parser failure, whatever its type
         text = None
+    # T-RESID: an empty text (no blocks, an empty text block, only non-text blocks such as `tool_use`) is no assistant text
+    # either, so the paid body stays inspectable there too
     return CloudAnswer(
-        text, stop if isinstance(stop, str) else None, counts, body_as_text(body) if text is None else None
+        text, stop if isinstance(stop, str) else None, counts, None if text else body_as_text(body)
     )
 
 
