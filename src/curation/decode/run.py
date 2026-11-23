@@ -18,14 +18,16 @@ from curation.storage import ReadOnlyView, StageAdoption, Storage, StorageError,
 from curation.storage.adopt import AdoptRefused
 from curation.storage.completion import StopClock
 from curation.storage.errors import StorageConfigError, StorageKeyError
-from curation.storage.pool import detached_failure
+from curation.storage.pool import detached_failure, reserved_failure
 from curation.teardown import (
     Body,
     Teardown,
+    add_note,
     attach,
+    detached_describe,
+    is_genuine,
     observe_preflight,
     safe_point,
-    trusted_failure,
     wait_ended,
 )
 from curation.timing import record_pass
@@ -236,10 +238,11 @@ def run_decode_pass(
         del failure
 
 
+_PRESERVED = (PoolError, DecodeConfigError, StorageConfigError, StorageKeyError, AdoptRefused)
+
+
 def _decode_failure(exc: BaseException) -> BaseException:
-    return detached_failure(
-        exc, (PoolError, DecodeConfigError, StorageConfigError, StorageKeyError, AdoptRefused)
-    )
+    return detached_failure(exc, _PRESERVED)
 
 
 def _run_pass(store: Storage, settings: DecodeSettings, *, pool: DecodeBackend | None) -> PassReport:
@@ -294,17 +297,26 @@ def _run_pass(store: Storage, settings: DecodeSettings, *, pool: DecodeBackend |
 
     def fail(exc: BaseException) -> None:
         # The slot is reserved before the stop, so an error the stop induces in another thread lists after its cause.
-        # Its placeholder runs no code of the received class (`trusted_failure`: rank from the MRO only). The
-        # projection renders the exception (`str`), which may block, so it runs after the stop, inside the bounded
-        # teardown, and then replaces the placeholder (T-CIFIX6 RV1).
+        # The reservation runs no code of the received classes and keeps the chain's terminal rank, the exact type
+        # and the linked types (`reserved_failure`, T-CIFIX6 RV1, RV3). The projection renders the exception (`str`,
+        # `isinstance`), which may block or fail, so it runs after the stop, inside the bounded teardown, and then
+        # replaces the reservation; a failed projection leaves the reservation with a note, never a second failure.
         try:
             with lock:
                 slot = len(errors)
-                errors.append(trusted_failure([exc], "decode failure (diagnostic pending)"))
+                errors.append(reserved_failure(exc, _PRESERVED))
         finally:
             stop_clock.stop()
             stop.set()
-        projected = _decode_failure(exc)
+        try:
+            projected = _decode_failure(exc)
+        except BaseException as failed:  # noqa: BLE001 - a rendering failure is a diagnostic of this slot
+            with lock:
+                if not resolved.is_set():
+                    add_note(errors[slot], f"projection failed: {detached_describe(failed)}")
+                    if is_genuine(failed):  # a real interrupt during the rendering keeps its own rank
+                        errors.append(reserved_failure(failed, _PRESERVED))
+            return
         with lock:
             if not resolved.is_set():
                 errors[slot] = projected

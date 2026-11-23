@@ -109,3 +109,70 @@ No profile value, `configs/` key or default added or changed; the bound is the e
 - **What was already done:** root cause; callback-free slot before the stop, rendering after it; regression test that fails on `c4f60a6`; importer suites, 10x loop, 4 mutants, ruff, format, mypy.
 - **What the next agent must do:** re-review the delta `c4f60a6..` (`decode/run.py`, `tests/stages/test_cifix6_bounded_fail.py`); the PM commits and runs CI on both platforms.
 - **What must not be repeated:** never call an exception's rendering (`str`, `repr`, `detached_failure`) before a stop is signalled; reserve with `trusted_failure`.
+
+## Fix round 2 (QA feedback: Codex P2 CIFIX6-RV3, `.tmp/cifix6-rv/review.md` "Re-review 1")
+
+### Root cause (written before the fix; bytes of `00cc0ab`)
+
+- The reservation `trusted_failure([exc], ...)` (`teardown.py:281-290`) classifies only the outer exception by its MRO and returns `Diagnostic(type(exc), BaseException, kind, (what,), ...).fallback()`. It never walks `__cause__`/`__context__`, keeps no argument, no exact type and no cause, and an ordinary kind becomes a plain `Exception`. The bounded owners of T-030PP already collect more without foreign code: `terminal_in` (`teardown.py:395-458`, links read through the `BaseException` descriptors `_context`/`_cause`, rank through `_is(type(...))`) and `snapshot`/`Diagnostic` (`teardown.py:221-259`: MRO, `args` descriptor, primitives only, exact-`str` notes, OS fields). So when the projection is still blocked at the cutoff, (a) a genuine `KeyboardInterrupt`/`SystemExit` hidden in the chain of an ordinary error is reported as an ordinary `Exception`, losing terminal priority (`Teardown.resolve` ranks only what it receives), and (b) an exact `RuntimeError` loses its type, primitive message and cause types.
+- Where the foreign code ran in the probe: `detached_failure` (`storage/pool.py:111`) calls `isinstance(exc, SystemExit)` on the hidden interrupt. `isinstance` falls back to the instance's `__class__` attribute, which a received class can override (the probe's blocking property). `terminal_in` itself ran no foreign code (it uses `type()`, the descriptors and `id()`).
+- Projection-failure probe: when `_decode_failure` raised inside `fail`, the error left `fail`, the outer `leased_*` handler called `fail` again with it, and only generic placeholders stayed listed.
+
+### Fix (round 2)
+
+- `src/curation/storage/pool.py` `reserved_failure(exc, preserve)`, next to `detached_failure`, reuses only the trusted T-030PP primitives of `teardown.py`:
+  - **Rank:** `terminal_in`, with the same choice rule as `detached_failure:108-110`: a hidden genuine terminal wins, else a hidden marker under a non-genuine outer.
+  - **Record:** `snapshot` (MRO, `args` descriptor, primitives; a non-primitive argument becomes `<Type>`) and `Diagnostic._builtin_text` (built-in `__str__` of a built-in base over primitive arguments).
+  - **Exit code and notes:** `detached_exit` and the trusted `add_note`.
+  - **Chain walk:** the `_cause`/`_context` descriptors, cycle-guarded by `id`, at most `_GROUP_DEPTH` nodes, each rendered with `detached_describe`, which is total.
+  - **Result types:**
+    - `SystemExit(code)`; `Cancelled`; `KeyboardInterrupt()`; `RecordedInterrupt(text)` for another `BaseException`.
+    - The exact ordinary type when it is one `detached_failure` keeps (`preserve` + the built-in list), with message and notes.
+    - Else `StorageError("Type: message")`.
+    - Linked exceptions become notes: `hidden by: <outer>`, `linked: <type: text>`.
+  - **No received object reaches the result:** a received class is never instantiated (`rebuild` is not used), and no raw reference is kept.
+- **Decision 432 limit:** no Python-level code of a received class runs in these primitives. `type()`, `id()`, the `BaseException`/`type` descriptors and built-in `dict`/`tuple` iteration do not dispatch to the received class (`teardown.py:63-80`, `90-111`, `221-259`, `395-458`). `sys.exception()` is a built-in read. No residual case is known. The bounded return still comes first: the stop is signalled in `finally` even if `reserved_failure` raises.
+- `src/curation/decode/run.py` `fail`:
+  - The reservation is `reserved_failure(exc, _PRESERVED)`; `_PRESERVED` is now shared with `_decode_failure`.
+  - A projection that raises is caught after the stop. Its trusted text becomes a `projection failed:` note on the same slot, and a genuine terminal raised by the rendering gets its own reserved slot. Nothing leaves `fail`, so no second generic failure is collected.
+  - A successful projection still replaces the slot, so the F4 test still sees the exact `RuntimeError("disk on fire")`.
+- `tests/stages/test_cifix6_bounded_fail.py`: the RV1 test now also names the type, plus the three reviewer probes as tests:
+  - hidden `KeyboardInterrupt` behind a blocking `__class__`: bounded return, `KeyboardInterrupt`, `hidden by: RuntimeError: ...`;
+  - `RuntimeError` with a blocking argument and a `ValueError` cause: bounded return, exact `RuntimeError("<BlockingArgument>")`, `linked: ValueError: bad shard header`;
+  - a `__class__` that raises: `StorageError: BrokenClassError: open failed` with a `projection failed: OSError: ...` note and no second `stage:` failure.
+
+### Checks (round 2, Windows, worktree bytes on top of `00cc0ab`)
+
+- Memory before tests: free RAM 14.9-16.0 GB, free commit 23.3-26.0 GB. The test-slot limit was 1, so the runs queued one after another.
+- Once, `-n 2`, short basetemp `.tmp/c6/s`: `tests/stages tests/export tests/concepts tests/cli tests/storage` (importers of `curation.decode.run` and `curation.storage.pool`; `curation.teardown` is not changed): `1921 passed, 6 skipped, 2 warnings`. No 259-character failures.
+- 10x loop: `test_cifix6_bounded_fail.py` (4), `test_index_and_resume.py` (F4 test included) and `test_cifix6_completion.py`: 30 passed, 10 out of 10 runs.
+- Mutants (`.tmp/cifix6/mutants2.py`, scratch copy of `src/`, 0.004 GB, `-o pythonpath=<scratch src>`):
+  - M0 `run.py` of `00cc0ab`: KILLED. The three new probe tests fail before the fix.
+  - M1 hidden terminal ignored: KILLED.
+  - M2 exact type dropped: KILLED.
+  - M3 failed projection re-raised: KILLED, after adding the `stage: ` assertion; it survived first.
+  - M4 chain not walked: KILLED.
+- `ruff check`: `All checks passed!`; `ruff format --check`: `3 files already formatted` (after `ruff format` fixed the line wrapping of 2 files); `mypy --platform win32` then `--platform linux`: `Success: no issues found in 3 source files`.
+- `not_run`: config sweep and `test_config_key_effect.py` (no `configs/` key changed); digest-pin suites (no pinned input changed); gpu_pass files (not touched); native Linux (CI only).
+
+### Configuration audit (round 2)
+
+No profile value, `configs/` key or default added or changed; the bound stays `runtime.teardown_timeout_s`. Retained literals:
+
+| Literal | Class |
+|---|---|
+| `reserved_failure` labels `hidden by`, `linked`, `projection failed`, `diagnostic unavailable` | protocol-bound: diagnostic wording |
+| chain walk limit, reuses `_GROUP_DEPTH` = 8 | protocol-bound: bounded record, an existing constant |
+| `TEARDOWN_S`, `RETURN_S`, `WAIT_S`, `UNSETTLED` in the test | test-only |
+
+### Noticed, not done (round 2)
+
+- `reserved_failure` reads the private `Diagnostic._builtin_text` and the private `teardown` accessors (`_cause`, `_context`, `_GROUP_DEPTH`) across modules. A public name in `teardown.py` would be cleaner, but it widens the change to `teardown` and its test sets.
+- Scratch cleanup: the removed basetemps held test-made links (`view`, `x`) created inside each test's own `tmp_path`. They were removed by the same `rm -rf` that listed them, so their targets were not inspected first. `git status` shows no tracked deletion afterwards. GNU `rm` unlinks a link without following it; that it does the same for MSYS junctions is an assumption.
+
+### Handoff (round 2)
+
+- **Current status:** RV3 fixed and tested locally; not committed; Linux arms still need CI.
+- **What was already done:** root cause; `reserved_failure` from the trusted primitives; projection failures kept on the slot; three probe tests that fail on `00cc0ab`; importer suites, 10x loop, 5 mutants, ruff, format, mypy.
+- **What the next agent must do:** re-review the delta `00cc0ab..` (`storage/pool.py`, `decode/run.py`, `tests/stages/test_cifix6_bounded_fail.py`); the PM commits and runs CI on both platforms.
+- **What must not be repeated:** never use `isinstance`, `str`, `copy_diagnostic`/`rebuild` on a received exception before the stop; keep the reservation built from `terminal_in` + `snapshot` only.
