@@ -20,6 +20,13 @@ from curation.decode.analyse import Analysis, unknown_facts
 from curation.gpu_pass import stdio
 
 
+@pytest.fixture
+def settings(root: Path, inp: Path) -> DecodeSettings:
+    import stage_helpers as h
+
+    return h.settings_of(h.profile_values(root, inp))
+
+
 def worker(marker: Path, hold_first: bool, conn: Any, settings: DecodeSettings) -> None:
     if hold_first:
         try:
@@ -27,6 +34,7 @@ def worker(marker: Path, hold_first: bool, conn: Any, settings: DecodeSettings) 
         except FileExistsError:
             pass
         else:
+            marker.write_text(str(os.getpid()), encoding="ascii")
             conn.send("ready")
             threading.Event().wait()
     conn.send("ready")
@@ -118,6 +126,7 @@ def test_confirmed_exit_admits_a_replacement_while_original_request_write_is_bor
         assert timed.facts.problem == "decode_timeout"
         assert pool.submit(b"next").result(40).facts.problem == "fixture"
         assert len(recorded) == 2 and recorded[0].poll() is not None
+        assert int((tmp_path / "first").read_text(encoding="ascii")) == recorded[0].pid
         with pytest.raises(PoolError, match="request pipe write"):
             pool.close()
         (row,) = pool.unsettled
@@ -134,6 +143,55 @@ def test_confirmed_exit_admits_a_replacement_while_original_request_write_is_bor
             pool.close()
         except PoolError:
             pass
+
+
+@pytest.mark.parametrize("visible", [True, False])
+def test_first_due_observation_uses_committed_sequence(
+    tmp_path: Path, settings: DecodeSettings, monkeypatch: pytest.MonkeyPatch, visible: bool
+) -> None:
+    from curation import cancel
+    from curation.decode.generation import Generation
+
+    now = [100.0]
+    observed: list[tuple[float, int]] = []
+    assigned, scan_due = threading.Event(), threading.Event()
+    scan = DecodePool._scan
+
+    def gated(pool: DecodePool, gen: Generation) -> float:
+        if gen.task is not None and not observed:
+            assigned.set()
+            if not scan_due.is_set():
+                return cancel.POLL_S
+            assert gen.sequence is not None
+            observed.append((now[0] - gen.deadline, gen.sequence.read()))
+        return scan(pool, gen)
+
+    monkeypatch.setattr(DecodePool, "_scan", gated)
+    cfg = replace(settings, decode_time_limit_s=1.0, teardown_timeout_s=5.0)
+    pool = DecodePool(
+        cfg,
+        workers=1,
+        clock=lambda: now[0],
+        scratch=tmp_path,
+        worker_target=partial(worker, tmp_path / "first", not visible),
+    )
+    try:
+        future = pool.submit(b"x")
+        assert assigned.wait(30)
+        with cancel.publications:
+            gen = pool._workers[0]
+            assert gen.sequence is not None
+            if visible:
+                assert cancel.publications.wait_for(
+                    lambda: gen.sequence is not None and gen.sequence.read() == 2, 10
+                )
+            now[0] = gen.deadline
+            scan_due.set()
+            cancel.publications.notify_all()
+        assert future.result(10).facts.problem == ("fixture" if visible else "decode_timeout")
+        assert observed == [(0.0, 2 if visible else 1)]
+    finally:
+        pool.close()
 
 
 def test_complete_frame_reserves_projection_until_its_original_limit(

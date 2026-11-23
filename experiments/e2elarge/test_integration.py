@@ -39,7 +39,7 @@ def settings_for(spec: Any, name: str) -> StorageSettings:
     """A run profile's storage block as a test double: its own data root and scratch below the project."""
     values = {**spec["storage"], "data_root": f"run/{name}"}
     values["scratch"] = {**spec["storage"]["scratch"], "path": f"scratch/{name}"}
-    return StorageSettings.from_values(values, resume=True)
+    return spec.storage_settings(values)
 
 
 @pytest.fixture(scope="module")

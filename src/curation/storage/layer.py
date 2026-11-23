@@ -27,6 +27,7 @@ from . import probe as probe_mod
 from .adopt import StageAdoption
 from .authority import WriteAuthority
 from .base import AtomicWriter, ObjectInfo, Page, RangeReader, StorageBackend, write_bytes
+from .completion import Completion, StopClock
 from .errors import NotListedError, StorageConfigError, StorageError, StorageKeyError
 from .keys import (
     OWNED_ROOTS,
@@ -469,6 +470,7 @@ class Storage:
         stopped = False
         ended = False
         error: BaseException | None = None
+        release_errors: list[BaseException] = []
 
         def produce() -> None:
             nonlocal ended, error
@@ -517,9 +519,12 @@ class Storage:
                             orphans.extend(ready)
                             ready.clear()
                         for orphan in orphans:
-                            close = getattr(orphan, "close", None)
-                            if callable(close):
-                                close()
+                            try:
+                                close = getattr(orphan, "close", None)
+                                if callable(close):
+                                    close()
+                            except BaseException as exc:
+                                release_errors.append(detached_failure(exc))
             except BaseException as exc:
                 error = detached_failure(exc)
             finally:
@@ -538,8 +543,6 @@ class Storage:
                             raise Unsettled(f"unsettled prefetch at cutoff {deadline}")
                         cancel.publications.wait(remaining)
                     if not ready:
-                        if error is not None:
-                            raise error
                         return
                     result = ready.popleft()
                     cancel.publications.notify_all()
@@ -555,6 +558,9 @@ class Storage:
                         self.authority.abandon()
                         raise Unsettled(f"unsettled prefetch release at cutoff {cutoff}")
                     cancel.publications.wait(remaining)
+            failures = ([error] if error is not None else []) + release_errors
+            if failures:
+                raise rank(failures, what="releasing prefetched values failed")
 
     # ---- input roots -----------------------------------------------------------------------------------
     def input_view(self, location: str, *, what: str = "input root") -> ReadOnlyView:
@@ -609,6 +615,21 @@ class Storage:
                 key_check=validate_input_key_object,
             )
         return ReadOnlyView(backend, block)
+
+    def read_ahead(self, name: str, action: Callable[[], R], clock: StopClock) -> Completion[R]:
+        record: Completion[R] = Completion(name, clock, time.monotonic() + self.settings.map_timeout_s)
+
+        def leased() -> R:
+            with self.lease():
+                return action()
+
+        def cancelled(future: Future[None]) -> None:
+            if future.cancelled():
+                record.discard()
+
+        future = self.read_pool.submit(record.run, leased)
+        future.add_done_callback(cancelled)
+        return record
 
     def map_reads(self, fn: Callable[[T], R], items: Sequence[T]) -> list[R]:
         return self.read_pool.map(fn, items)

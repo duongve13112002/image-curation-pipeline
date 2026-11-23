@@ -19,6 +19,7 @@ from typing import Any
 import yaml
 
 from curation.fspath import is_under, resolve
+from curation.storage import StorageSettings
 
 
 class SpecError(ValueError):
@@ -99,6 +100,14 @@ def v_range(inner: Check) -> Check:
         return [lo, hi]
 
     return check
+
+
+def v_clock(value: Any, path: str) -> float | str:
+    from curation.profile.waits import local_interval
+
+    if value == "deploy_required":
+        return "deploy_required"
+    return local_interval(value, path, SpecError)
 
 
 def v_any_mapping(value: Any, path: str) -> dict[str, Any]:
@@ -338,6 +347,7 @@ _SCHEMA: dict[str, Any] = {
             "gold_copy": v_enum(*SOURCE_KINDS),
         }
     ),
+    "runtime": {"teardown_timeout_s": v_clock},
     "storage": v_any_mapping,
 }
 
@@ -357,6 +367,11 @@ class CorpusSpec:
     @property
     def crawl_root(self) -> Path:
         return self.output_root / str(self.values["layout"]["crawl_dir"])
+
+    def storage_settings(self, values: Mapping[str, Any]) -> StorageSettings:
+        return StorageSettings.from_values(
+            values, resume=True, teardown_timeout_s=self.values["runtime"]["teardown_timeout_s"]
+        )
 
     def source_id(self, name: str, side: str) -> str:
         """The id a run profile gives the source of `name` on `side` (the key table's scenario id)."""
@@ -449,5 +464,7 @@ def spec_from_mapping(raw: Mapping[str, Any], base: Path) -> CorpusSpec:
     names = inside(
         project_root, str(nf if nf.is_absolute() else (base / nf)), "layout.names_file", must_exist=True
     )
-    digest = hashlib.sha256(json.dumps(values, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    identity = {k: v for k, v in values.items() if k != "runtime"}
+    identity["storage"] = {k: v for k, v in values["storage"].items() if k != "map_timeout_s"}
+    digest = hashlib.sha256(json.dumps(identity, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     return CorpusSpec(values, project_root, out, roots, names, digest)

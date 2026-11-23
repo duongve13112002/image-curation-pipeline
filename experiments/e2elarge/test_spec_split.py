@@ -23,6 +23,36 @@ def example() -> dict[str, Any]:
     return copy.deepcopy(yaml.safe_load(EXAMPLE.read_text(encoding="utf-8")))
 
 
+def test_corpus_storage_clocks_override_and_refuse(tmp_path: Path) -> None:
+    from curation.storage import StorageConfigError
+    from experiments.e2elarge.spec import spec_from_mapping
+    from experiments.e2elarge.tiny_corpus import make_project, tiny_values
+
+    make_project(tmp_path, classes=1, per_class=1)
+    raw = tiny_values(tmp_path)
+    spec = spec_from_mapping(raw, tmp_path)
+    raw["runtime"]["teardown_timeout_s"] = 1.25
+    raw["storage"]["map_timeout_s"] = 3.75
+    changed = spec_from_mapping(raw, tmp_path)
+
+    def clocks_of(spec: Any) -> Any:
+        values = dict(spec["storage"], data_root=str(tmp_path / "data"))
+        values["scratch"] = dict(values["scratch"], path=str(tmp_path / "scratch"))
+        return spec.storage_settings(values)
+
+    clocks = clocks_of(changed)
+    assert (clocks.teardown_timeout_s, clocks.map_timeout_s) == (1.25, 3.75)
+    assert spec.digest == changed.digest
+    for section, key in (("runtime", "teardown_timeout_s"), ("storage", "map_timeout_s")):
+        missing = copy.deepcopy(raw)
+        del missing[section][key]
+        with pytest.raises((SpecError, StorageConfigError), match=key):
+            clocks_of(spec_from_mapping(missing, tmp_path))
+        missing[section][key] = "deploy_required"
+        with pytest.raises(StorageConfigError, match=key):
+            clocks_of(spec_from_mapping(missing, tmp_path))
+
+
 def test_example_validates() -> None:
     values = validate_values(example())
     assert values["augment"]["share"] == 0.4 and values["split"]["calibration_share"] == 0.2

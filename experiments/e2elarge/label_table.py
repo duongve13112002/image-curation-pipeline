@@ -41,7 +41,7 @@ from curation.ground_truth.plan import (
     TASK_CONCEPT,
 )
 from curation.ground_truth.tables import FILES_SCHEMA, LABELS_SCHEMA, SCENARIOS_SCHEMA, make_table
-from curation.storage import Storage, StorageSettings, shard_id_for
+from curation.storage import Storage, shard_id_for
 
 from .defects import EXPECTED
 from .layout import BASE, COPY, DEFECT, FREE, MODE_FOLDER, OFF, ROOT, Out, Plan
@@ -284,7 +284,7 @@ def open_key_store(spec: CorpusSpec, name: str, run_id: str) -> Storage:
     root = spec.output_root / "key" / name if name != "gold_gt" else spec.output_root / name
     values = {**spec["storage"], "data_root": str(root)}
     values["scratch"] = {**spec["storage"]["scratch"], "path": str(spec.output_root / ".scratch" / name)}
-    return Storage.open(StorageSettings.from_values(values, resume=True), spec.project_root, run_id)
+    return Storage.open(spec.storage_settings(values), spec.project_root, run_id)
 
 
 def key_split(row: Mapping[str, Any]) -> str:

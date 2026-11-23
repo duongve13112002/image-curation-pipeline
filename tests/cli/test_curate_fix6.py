@@ -83,9 +83,10 @@ class HeldStream:
     def __init__(self) -> None:
         self.entered, self.release = threading.Event(), threading.Event()
         self.written: list[str] = []
+        self.supervisor_id = threading.get_ident()
 
     def write(self, text: str) -> int:
-        if threading.current_thread().name == "curate-notice":
+        if threading.get_ident() != self.supervisor_id:
             self.entered.set()
             assert self.release.wait(WAIT_S)
         self.written.append(text)

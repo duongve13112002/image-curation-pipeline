@@ -16,7 +16,7 @@ from functools import partial
 from typing import Any, TypeVar
 
 from .. import cancel
-from ..teardown import detached_exit
+from ..teardown import detached_exit, is_genuine, terminal_in
 from .errors import StorageError
 
 T = TypeVar("T")
@@ -104,7 +104,10 @@ def check_publication() -> None:
         current.check()
 
 
-def detached_failure(exc: BaseException) -> BaseException:
+def detached_failure(exc: BaseException, preserve: tuple[type[Exception], ...] = ()) -> BaseException:
+    hidden = terminal_in(exc)
+    if hidden is not None and (is_genuine(hidden) or not is_genuine(exc)):
+        exc = hidden
     if isinstance(exc, SystemExit):
         code, note = detached_exit(exc)
         result = SystemExit(code)
@@ -119,7 +122,16 @@ def detached_failure(exc: BaseException) -> BaseException:
         text = str(exc)
     except BaseException:
         text = "storage operation failed (diagnostic unavailable)"
-    for kind in (ValueError, RuntimeError, OSError, TypeError, Unsettled):
+    for kind in (
+        *preserve,
+        ValueError,
+        RuntimeError,
+        OSError,
+        PermissionError,
+        FileNotFoundError,
+        TypeError,
+        Unsettled,
+    ):
         if type(exc) is kind:
             return kind(text)
     return StorageError(text)
@@ -220,9 +232,11 @@ class BoundedPool:
     def submit(self, fn: Callable[..., R], *args: object) -> Future[R]:
         return self._state.submit(partial(fn, *args))
 
-    def map(self, fn: Callable[[T], R], items: Iterable[T]) -> list[R]:
+    def map(
+        self, fn: Callable[[T], R], items: Iterable[T], *, preserve: tuple[type[Exception], ...] = ()
+    ) -> list[R]:
         try:
-            return self._map(fn, items)
+            return self._map(fn, items, preserve)
         except BaseException as exc:
             failure = exc.with_traceback(None)
         finally:
@@ -232,7 +246,9 @@ class BoundedPool:
         finally:
             del failure
 
-    def _map(self, fn: Callable[[T], R], items: Iterable[T]) -> list[R]:
+    def _map(
+        self, fn: Callable[[T], R], items: Iterable[T], preserve: tuple[type[Exception], ...]
+    ) -> list[R]:
         state = self._state
         parent = borrow.get()
         now = time.monotonic()
@@ -270,7 +286,7 @@ class BoundedPool:
                 for f in futures:
                     f.cancel()
                 wait([f for f in futures if not f.cancelled()])
-                errors.append(detached_failure(exc))
+                errors.append(detached_failure(exc, preserve))
             finally:
                 borrow.reset(token)
                 with state.condition:

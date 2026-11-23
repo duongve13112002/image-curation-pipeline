@@ -226,6 +226,7 @@ def observe_preflight(
     action: Callable[[], T],
     *,
     discard: Callable[[T], None] | None = None,
+    project_error: Callable[[BaseException], BaseException] | None = None,
 ) -> T:
     """Run pre-admission work privately. A recorded stop bounds the caller even during a native read.
 
@@ -244,10 +245,11 @@ def observe_preflight(
             value = action()
         except BaseException as exc:
             # Drop the native stack before publication. Preflight exceptions are stage-local.
-            exc.__traceback__ = None
+            error = exc if project_error is None else project_error(exc)
+            error.__traceback__ = None
             with cancel.publications:
                 if not sealed:
-                    failures.append(exc)
+                    failures.append(error)
                 finished = True
                 cancel.publications.notify_all()
         else:
@@ -332,6 +334,15 @@ class Body:
         try:
             self.thread.start()
         except Exception:
+            self.started = False
+            raise
+
+    def start_disposable(self) -> None:
+        """The completion flag owns this start; there is no Thread.start bootstrap wait."""
+        self.started = True
+        try:
+            _thread.start_new_thread(self.run, ())
+        except BaseException:
             self.started = False
             raise
 

@@ -101,6 +101,8 @@ def tiny_values(root: Path, *, workers: int = 2, gold: bool = True) -> dict[str,
         "o"  # short on purpose: key-table paths must stay under the Windows 259-character limit
     )
     values["parallel"] = {"workers": workers, "shard_size": 40}
+    values["runtime"]["teardown_timeout_s"] = 5
+    values["storage"]["map_timeout_s"] = 30
     values["public_sets"] = [
         {
             "name": "seta",

@@ -131,7 +131,10 @@ key_scenarios:                       # the `kind` of each source's key table (fi
   root: free_style_mix
   gold_copy: wrong_folder            # composed_crawl is no fit kind; the key describes the final tree whatever the kind
 
+runtime:
+  teardown_timeout_s: deploy_required
 storage:                             # the `storage` block used for the key stores (not the run's)
+  map_timeout_s: deploy_required
   backend: posix
   capabilities: probed_at_start
   posix: {replace_retries: {max: 3, backoff_s: 0.0}}

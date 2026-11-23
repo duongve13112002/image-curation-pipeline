@@ -8,14 +8,15 @@ import hashlib
 import json
 import queue
 import threading
-import time
 from collections import Counter
 from dataclasses import dataclass, field
 from functools import partial
 from typing import Any
 
-from curation import cancel
 from curation.storage import ReadOnlyView, StageAdoption, Storage, StorageError, adopt_preflight
+from curation.storage.completion import StopClock
+from curation.storage.errors import StorageConfigError, StorageKeyError
+from curation.storage.pool import detached_failure
 from curation.teardown import Body, Teardown, attach, observe_preflight, safe_point, wait_ended
 from curation.timing import record_pass
 
@@ -34,7 +35,13 @@ from .listing import (
 )
 from .opencv_guard import load_opencv, opencv_pixel_limit
 from .pool import DecodeBackend, DecodePool, PoolError
-from .settings import DecodeSettings, check_info_roots, check_source_roots, ensure_decoders_available
+from .settings import (
+    DecodeConfigError,
+    DecodeSettings,
+    check_info_roots,
+    check_source_roots,
+    ensure_decoders_available,
+)
 from .shard import STAGE, ShardReport, ShardRunner
 
 CODE_VERSION = (
@@ -219,6 +226,10 @@ def run_decode_pass(
         del failure
 
 
+def _decode_failure(exc: BaseException) -> BaseException:
+    return detached_failure(exc, (PoolError, DecodeConfigError, StorageConfigError, StorageKeyError))
+
+
 def _run_pass(store: Storage, settings: DecodeSettings, *, pool: DecodeBackend | None) -> PassReport:
     def preflight() -> tuple[
         PassReport, dict[str, ReadOnlyView], StageAdoption | None, dict[str, tuple[str, ...]]
@@ -227,16 +238,21 @@ def _run_pass(store: Storage, settings: DecodeSettings, *, pool: DecodeBackend |
             return _preflight(store, settings)
 
     report, views, adoption, places = observe_preflight(
-        STAGE, "decode preflight reads", settings.teardown_timeout_s, preflight
+        STAGE, "decode preflight reads", settings.teardown_timeout_s, preflight, project_error=_decode_failure
     )
     stage_hash = report.stage_hash
+    stop_clock = StopClock(settings.teardown_timeout_s)
     own_pool = pool is None
     active: DecodeBackend | None = pool
     try:  # a failure while the pool or the runner is built must still stop the workers already started
         if active is None:
             active = DecodePool(settings, scratch=store.scratch.root)
         meta_doc = observe_preflight(
-            STAGE, "decode metadata", settings.teardown_timeout_s, partial(meta_document, settings)
+            STAGE,
+            "decode metadata",
+            settings.teardown_timeout_s,
+            partial(meta_document, settings),
+            project_error=_decode_failure,
         )
         meta = canonical(meta_doc)
         runner = ShardRunner(
@@ -247,6 +263,7 @@ def _run_pass(store: Storage, settings: DecodeSettings, *, pool: DecodeBackend |
             stage_hash,
             meta,
             window=store.settings.read.parallel_reads + settings.cpu_workers,
+            stop_clock=stop_clock,
             adoption=adoption,
             hash_parts=hash_parts(settings, meta_doc),
         )
@@ -262,9 +279,11 @@ def _run_pass(store: Storage, settings: DecodeSettings, *, pool: DecodeBackend |
     lock = threading.Lock()
 
     def fail(exc: BaseException) -> None:
-        with lock:
-            errors.append(exc)
+        stop_clock.stop()
         stop.set()
+        projected = _decode_failure(exc)
+        with lock:
+            errors.append(projected)
 
     def produce(source_id: str, spec_index: int, place: str) -> None:
         try:
@@ -310,8 +329,11 @@ def _run_pass(store: Storage, settings: DecodeSettings, *, pool: DecodeBackend |
 
     # every thread body has its completion record (`teardown.Body`) before the first start
     def leased_produce(source_id: str, spec_index: int, place: str) -> None:
-        with store.lease():
-            produce(source_id, spec_index, place)
+        try:
+            with store.lease():
+                produce(source_id, spec_index, place)
+        except BaseException as exc:
+            fail(exc)
 
     producers = [
         Body(f"decode-list-{n}-{place}", partial(leased_produce, spec.id, n, place))
@@ -320,23 +342,27 @@ def _run_pass(store: Storage, settings: DecodeSettings, *, pool: DecodeBackend |
     ]
 
     def leased_consume() -> None:
-        with store.lease():
-            consume()
+        try:
+            with store.lease():
+                consume()
+        except BaseException as exc:
+            fail(exc)
 
     consumers = [Body(f"decode-shard-{n}", leased_consume) for n in range(consumers_n)]
     try:
         for body in (*consumers, *producers):
-            body.start()
-        _pace(producers, stop)
+            body.start_disposable()
+        poll_s = min(QUEUE_POLL_S, settings.teardown_timeout_s)
+        _pace(producers, stop, poll_s)
         for _ in consumers:  # one end marker per consumer, after every plan
             while not stop.is_set():
                 safe_point(SAFE_POINT)
                 try:
-                    plans.put(None, timeout=QUEUE_POLL_S)
+                    plans.put(None, timeout=poll_s)
                     break
                 except queue.Full:
                     continue
-        _pace(consumers, stop)
+        _pace(consumers, stop, poll_s)
         if not errors and not stop.is_set():  # every shard of every source has committed
 
             def publish_indexes(_: None) -> PassReport:
@@ -351,8 +377,7 @@ def _run_pass(store: Storage, settings: DecodeSettings, *, pool: DecodeBackend |
         raise
     finally:
         stop.set()
-        now = time.monotonic()
-        deadline = min(now, cancel.first_stop() or now) + settings.teardown_timeout_s
+        deadline = stop_clock.stop()
 
         def close_pool() -> None:
             # first: pending decodes fail, so a thread waiting on one wakes up and exits. One close: it confirms by
@@ -456,7 +481,7 @@ def _write_indexes(
 SAFE_POINT = "S0/S1 decode"  # protocol-bound: the stage named by a cooperative stop
 
 
-def _pace(bodies: list[Body], stop: threading.Event) -> None:
+def _pace(bodies: list[Body], stop: threading.Event, poll_s: float = QUEUE_POLL_S) -> None:
     """The coordinator's pacing wait and its safe point: poll the completion records until every body is settled or
     `stop` is set (the caller's `finally` then waits for them all). A recorded stop raises `Cancelled` here; `stop`
     is then set, producers stop at their `plans.put` poll and consumers at their `plans.get` poll (a shard
@@ -466,4 +491,4 @@ def _pace(bodies: list[Body], stop: threading.Event) -> None:
         waiting = next((body for body in bodies if not body.settled), None)
         if waiting is None:
             return
-        waiting.ended.wait(QUEUE_POLL_S)
+        waiting.ended.wait(poll_s)

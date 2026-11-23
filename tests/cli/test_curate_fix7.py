@@ -194,9 +194,8 @@ class HeldStream:
         self.written: list[str] = []
 
     def write(self, text: str) -> int:
-        if threading.current_thread().name == "curate-notice":
-            self.entered.set()
-            assert self.release.wait(WAIT_S)
+        self.entered.set()
+        assert self.release.wait(WAIT_S)
         self.written.append(text)
         return len(text)
 

@@ -279,6 +279,8 @@ def test_the_image_resample_override_reaches_the_client_and_a_bad_filter_is_refu
 
     def settings(name: str) -> VlmSettings:
         tree: dict[str, Any] = {}
+        for dotted, value in CLOCKS.items():
+            _set(tree, dotted, value)
         _set(tree, "vlm.image_resample", name)
         rel = os.path.relpath(REPO / "configs" / BASE, scratch).replace("\\", "/")
         doc = {"schema_version": 1, "extends": rel, "status": "ready", "purpose": "smoke", **tree}

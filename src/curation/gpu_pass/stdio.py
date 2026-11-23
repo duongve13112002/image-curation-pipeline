@@ -108,6 +108,12 @@ def start(entry: Any, args: Any, jobs: Channel, results: Channel, slot: cancel.S
     if sys.platform == "win32":
         import _winapi
 
+        # CPython's Windows venv redirector starts a second process. Use the same
+        # venv bootstrap as multiprocessing.popen_spawn_win32 so this PID owns the work.
+        executable = sys._base_executable  # type: ignore[attr-defined]  # CPython's venv base interpreter
+        if os.path.normcase(executable) != os.path.normcase(sys.executable):
+            env["__PYVENV_LAUNCHER__"] = sys.executable
+            argv[0] = executable
         # Inherit a wait-only capability for this exact parent, obtained before CreateProcess.
         parent = _winapi.OpenProcess(0x00100000, True, os.getpid())
         try:

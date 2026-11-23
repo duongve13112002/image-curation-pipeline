@@ -15,6 +15,7 @@ from typing import Any
 import pytest
 
 from curation.storage import Storage
+from curation.storage.authority import Claim
 from curation.storage.errors import CommitError
 from curation.storage.pool import Unsettled
 from curation.storage.state import state_key
@@ -82,13 +83,15 @@ with store.authority.claim("publish", "registry/state/scores/one.json", "attempt
     )
     try:
         stdout, stderr = proc.communicate(timeout=30)
-        assert proc.returncode == 0 and int(stdout.strip()) == proc.pid, stderr
+        assert proc.returncode == 0, stderr
+        issuer_pid = int(stdout.strip())
     finally:
         if proc.poll() is None:
             proc.kill()
             proc.wait(10)
     custody = tmp_path / "data" / "registry" / "custody"
-    assert len(list(custody.iterdir())) == 1
+    (marker,) = custody.iterdir()
+    assert Claim.decode(marker.read_bytes()).pid == issuer_pid
     for resume in (True, False):
         store = Storage.open(settings_of(storage_values(tmp_path), resume=resume), tmp_path, "successor")
         store.close()

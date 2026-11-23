@@ -90,7 +90,10 @@ key_scenarios:
   root: free_style_mix
   gold_copy: wrong_folder
 
+runtime:
+  teardown_timeout_s: deploy_required
 storage:
+  map_timeout_s: deploy_required
   backend: posix
   capabilities: probed_at_start
   posix: {replace_retries: {max: 3, backoff_s: 0.0}}
