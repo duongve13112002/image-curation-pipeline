@@ -50,8 +50,8 @@ Written 2026-11-24, documentation only, no Git write. **Provenance:** every numb
 | # | Item | Owner or next step |
 |---|---|---|
 | 1 | Claude P3 RR5-1 (seal freeze in memory only, `exit_record.py:109-120`) and RR5-2 (`TimeoutExpired`/`CalledProcessError` copies drop `cmd`, `teardown.py:103-110`; reachability `unmeasured`) | PM: fold into the next lifecycle task or accept |
-| 2 | `test_head_binding` Windows flake | PM: queued flake-fix task (STATUS) |
-| 3 | Known moto `storage-` leak, `tests/flags/test_t030p3_chain.py:406-418` (store never closed), pre-existing on main | PM: same flake-fix task |
+| 2 | `test_head_binding` Windows flake | Closed: T-TESTHYG `3b3b16c` |
+| 3 | Known moto `storage-` leak, `tests/flags/test_t030p3_chain.py:406-418` (store never closed), pre-existing on main | Closed: T-TESTHYG `3b3b16c` (the leak was a session-long store, not moto) |
 | 4 | N206 POSIX `_communicate` row is still an `assumption` | read the POSIX source on Linux, or CI |
 | 5 | Native Linux runtime of the `pidfd` paths `not_run` (Win32 host); Claude's `pidfd_open` capture note | first Linux or server run |
 | 6 | `runtime.teardown_timeout_s` and `storage.map_timeout_s` stay `deploy_required` in base and server profiles (decision 445) | user: measure on the server |
