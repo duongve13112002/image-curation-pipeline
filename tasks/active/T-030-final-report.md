@@ -56,7 +56,7 @@ Written 2026-11-24, documentation only, no Git write. **Provenance:** every numb
 | 5 | Native Linux runtime of the `pidfd` paths `not_run` (Win32 host); Claude's `pidfd_open` capture note | first Linux or server run |
 | 6 | `runtime.teardown_timeout_s` and `storage.map_timeout_s` stay `deploy_required` in base and server profiles (decision 445) | user: measure on the server |
 | 7 | 12 whole-profile `config_hash` differences explained only by inference (two new keys); recomputation not done | PM: recompute at the next checkpoint |
-| 8 | CI 45247214671 on `986c46d`: ubuntu data job 3 failed / 924 passed / 19 skipped (`test_fix7_children.py` two `test_r7_2_*`, `test_fix8_helpers.py::test_r8_1_*`: kill error and exit code differ on the Linux `pidfd` path); ubuntu pipeline job 1 failed (`test_index_and_resume.py::test_no_index_is_written_when_a_shard_fails`, xdist worker got a `KeyboardInterrupt`); windows green; log `.tmp/pm-state/ci-45247214671-failed.log` | T-CIFIX6 merged `076bd7f` (root causes in `tasks/active/T-CIFIX6.md`); CI rerun pending |
+| 8 | CI 45247214671 on `986c46d`: ubuntu data job 3 failed / 924 passed / 19 skipped (`test_fix7_children.py` two `test_r7_2_*`, `test_fix8_helpers.py::test_r8_1_*`: kill error and exit code differ on the Linux `pidfd` path); ubuntu pipeline job 1 failed (`test_index_and_resume.py::test_no_index_is_written_when_a_shard_fails`, xdist worker got a `KeyboardInterrupt`); windows green; log `.tmp/pm-state/ci-45247214671-failed.log` | Closed: T-CIFIX6 merged `076bd7f` (root causes in `tasks/active/T-CIFIX6.md`); CI 45284495528 on `fa81136` green on both platforms |
 | 9 | Re-review 5: Codex `not_run`, reviewer mutants `not_run` (decision 457) | none planned |
 | 10 | Not done: Claude's scan extension (blocking `get()` without timeout, `Future.result()`, `acquire()`); 3 owner `rank` sites have a structural guard only; hard entry re-raises a non-`SystemExit` `BaseException` | follow-up task, needs a user command |
 | 11 | Unmeasured: lazy gain on a crawl with many near-duplicates; eager `route` wall; sscd 18.8 s outlier in B2; deadline-to-first-runnable split; decode and projection observation lag; E1 runtime; batch sweep on the server | user may run B1/B2 on the server; `timings` reports the lazy bound every run |
@@ -68,10 +68,10 @@ Open items: 14. FP8 VLM and the GPU decoder are not open: dropped by decision 41
 
 ## 6. Handoff labels
 
-**Current status.** T-030 Parts 1-3 and T-030PP are merged on main (`4b4b20b`, `175a8f3`, `986c46d`, STATUS at `99166e7`); the group suite has 1 failed and 1 error, both known and explained above; CI on `986c46d` failed on Linux only (open item 8, T-CIFIX6).
+**Current status.** T-030 Parts 1-3 and T-030PP are merged on main (`4b4b20b`, `175a8f3`, `986c46d`, STATUS at `99166e7`); the group suite has 1 failed and 1 error, both known and explained above; CI on `986c46d` failed on Linux only; fixed by T-CIFIX6, CI 45284495528 on `fa81136` green (open item 8).
 
 **What was already done.** Timing evidence, cooperative cancellation, the kill-and-abandon teardown, lazy scoring as an off-by-default option with equal decisions on the dev GPU, batch sizes and decode measured, no change justified.
 
-**What the next agent must do.** Land T-CIFIX6 and rerun CI; route open items 1-3 and 13 to a small task; keep `schedule.mode: eager` until the user runs lazy on the server; measure the two `deploy_required` keys there; recompute the 12 `config_hash` values; run the `pidfd` paths on Linux.
+**What the next agent must do.** Route open items 1-3 and 13 to a small task; keep `schedule.mode: eager` until the user runs lazy on the server; measure the two `deploy_required` keys there; recompute the 12 `config_hash` values; run the `pidfd` paths on Linux.
 
 **What must not be repeated.** Do not reopen the closed finding classes of T-030PP (deadline binding, terminal candidate, detached custody, foreign code on an owner); do not build FP8 or a GPU decoder; do not claim a lazy speed-up from the dev numbers; give fresh workers `T-030.p3build.md`, not the 1,700-line task file.
