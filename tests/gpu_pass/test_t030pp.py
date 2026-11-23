@@ -59,7 +59,7 @@ def test_p2_a_worker_started_while_admission_closed_is_killed_and_stays_named_by
     monkeypatch.setattr(subprocess, "Popen", start)
     with cancel.scope():
         try:
-            with pytest.raises(cancel.Cancelled, match="closed child admission; killed"):
+            with pytest.raises(cancel.Cancelled, match="closed child admission; kill requested"):
                 launcher.start(None, launcher.new_queue(), launcher.new_queue())
             entries = [c for c in cancel.children.snapshot() if c.kind == "worker"]
             assert len(entries) == 1 and entries[0].handle is not None

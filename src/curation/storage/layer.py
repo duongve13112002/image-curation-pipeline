@@ -25,7 +25,7 @@ from ..profile.paths import looks_absolute, resolve_location
 from ..teardown import rank
 from . import probe as probe_mod
 from .adopt import StageAdoption
-from .authority import WriteAuthority
+from .authority import CustodyRegistry, WriteAuthority
 from .base import AtomicWriter, ObjectInfo, Page, RangeReader, StorageBackend, write_bytes
 from .completion import Completion, StopClock
 from .errors import NotListedError, StorageConfigError, StorageError, StorageKeyError
@@ -121,6 +121,10 @@ class ReadOnlyView:
         return RangeReader(lambda off, n: self._backend.read_range(key, off, n), info.size, self._block)
 
 
+def scratch_directory(project_root: Path, settings: StorageSettings) -> Path:
+    return _resolve_dir(project_root, settings.scratch.path, "storage.scratch.path")
+
+
 class Storage:
     def __init__(
         self,
@@ -131,11 +135,21 @@ class Storage:
         record: CapabilityRecord,
         project_root: Path,
         authority: WriteAuthority | None = None,
+        *,
+        read_only: bool = False,
     ) -> None:
         self.settings = settings
-        self.authority = authority or WriteAuthority(
-            backend, uuid.uuid4().hex, project_root, settings.map_timeout_s
-        )
+        self._authority = authority
+        if read_only:
+            registry = CustodyRegistry(
+                backend, uuid.uuid4().hex, project_root, scratch_directory(project_root, settings)
+            )
+            registry.admit(reclaim=False)
+        elif self._authority is None:
+            self._authority = WriteAuthority(
+                backend, uuid.uuid4().hex, project_root, scratch.root, settings.map_timeout_s
+            )
+        writer_gate = self._authority.gate if self._authority is not None else None
         self.backend = backend
         self.scratch = scratch
         self.counters = counters
@@ -151,19 +165,29 @@ class Storage:
             "storage-read",
             map_timeout_s=settings.map_timeout_s,
             teardown_timeout_s=settings.teardown_timeout_s,
-            writer_gate=self.authority.gate,
+            writer_gate=writer_gate,
         )
         self.write_pool = BoundedPool(
             settings.write.parallel_writes,
             "storage-write",
             map_timeout_s=settings.map_timeout_s,
             teardown_timeout_s=settings.teardown_timeout_s,
-            writer_gate=self.authority.gate,
+            writer_gate=writer_gate,
         )
         self._close_deadline: float | None = None
         self._leases = 0
         self._close_done = threading.Event()
         self._close_error: BaseException | None = None
+
+    @property
+    def authority(self) -> WriteAuthority:
+        if self._authority is None:
+            raise StorageError("read-only storage has no writer authority")
+        return self._authority
+
+    def _abandon(self) -> None:
+        if self._authority is not None:
+            self._authority.abandon()
 
     # ---- construction ----------------------------------------------------------------------------------
     @classmethod
@@ -183,7 +207,7 @@ class Storage:
             Path(project_root)
         )  # once: a relative root never meets a later cwd change
         counters = Counters()
-        scratch_root = _resolve_dir(project_root, settings.scratch.path, "storage.scratch.path")
+        scratch_root = scratch_directory(project_root, settings)
         scratch = ScratchCache(scratch_root, settings.scratch, counters, sleep=sleep)
         try:
             loc = parse_location(settings.data_root)
@@ -213,7 +237,12 @@ class Storage:
         process_id = uuid.uuid4().hex  # processes of one run never share a probe prefix or a record
         try:
             authority = WriteAuthority(
-                backend, worker_session or process_id, project_root, settings.map_timeout_s, worker_fence
+                backend,
+                worker_session or process_id,
+                project_root,
+                scratch.root,
+                settings.map_timeout_s,
+                worker_fence,
             )
             authority.admit()
             authority.register_worker()
@@ -250,14 +279,15 @@ class Storage:
             if self._close_deadline is None:
                 now = time.monotonic()
                 self._close_deadline = min(now, cancel.first_stop() or now) + self.settings.teardown_timeout_s
-                self.authority.fenced = True
+                if self._authority is not None:
+                    self._authority.fenced = True
                 for pool in (self.read_pool, self.write_pool):
                     pool.fence(self._close_deadline)
                 _thread.start_new_thread(self._finish_close, (run_id,))
             while not self._close_done.is_set():
                 remaining = self._close_deadline - time.monotonic()
                 if remaining <= 0:
-                    self.authority.abandon()
+                    self._abandon()
                     if self._close_error is None:
                         self._close_error = Unsettled(
                             f"unsettled storage close at cutoff {self._close_deadline}"
@@ -284,7 +314,8 @@ class Storage:
         with cancel.publications:
             while self._leases:
                 cancel.publications.wait()
-        self.authority.close()
+        if self._authority is not None:
+            self._authority.close()
         self.backend.close()
 
     def _finish_close(self, run_id: str | None) -> None:
@@ -539,7 +570,7 @@ class Storage:
                     while not ready and not ended:
                         remaining = deadline - time.monotonic()
                         if remaining <= 0:
-                            self.authority.abandon()
+                            self._abandon()
                             raise Unsettled(f"unsettled prefetch at cutoff {deadline}")
                         cancel.publications.wait(remaining)
                     if not ready:
@@ -555,7 +586,7 @@ class Storage:
                 while not ended:
                     remaining = cutoff - time.monotonic()
                     if remaining <= 0:
-                        self.authority.abandon()
+                        self._abandon()
                         raise Unsettled(f"unsettled prefetch release at cutoff {cutoff}")
                     cancel.publications.wait(remaining)
             failures = ([error] if error is not None else []) + release_errors
@@ -631,8 +662,10 @@ class Storage:
         future.add_done_callback(cancelled)
         return record
 
-    def map_reads(self, fn: Callable[[T], R], items: Sequence[T]) -> list[R]:
-        return self.read_pool.map(fn, items)
+    def map_reads(
+        self, fn: Callable[[T], R], items: Sequence[T], *, preserve: tuple[type[Exception], ...] = ()
+    ) -> list[R]:
+        return self.read_pool.map(fn, items, preserve=preserve)
 
     def map_writes(self, fn: Callable[[T], R], items: Sequence[T]) -> list[R]:
         return self.write_pool.map(fn, items)

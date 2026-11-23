@@ -107,7 +107,7 @@ def _pooled(store: Storage, workers: int, fn: Callable[[Any], T], items: Sequenc
         "flags-input",
         map_timeout_s=store.settings.map_timeout_s,
         teardown_timeout_s=store.settings.teardown_timeout_s,
-        writer_gate=store.authority.gate,
+        writer_gate=store.read_pool.writer_gate,
     )
     try:
 

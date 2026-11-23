@@ -127,7 +127,13 @@ def test_an_unreferenced_pool_ends_its_threads_without_close() -> None:
     """The worker initializer held the pool, so a pool nobody closed kept its threads for the life of the process."""
     before = set(threading.enumerate())
     pool = BoundedPool(3, "unclosed-pool", map_timeout_s=30, teardown_timeout_s=5)
-    assert pool.map(lambda i: i + 1, range(6)) == [1, 2, 3, 4, 5, 6]
+    started = threading.Barrier(3, timeout=10)
+
+    def work(item: int) -> int:
+        started.wait()
+        return item + 1
+
+    assert pool.map(work, range(6)) == [1, 2, 3, 4, 5, 6]
     threads = _new_threads(before, "unclosed-pool")
     assert threads and all(t.is_alive() for t in threads)  # the workers exist and wait for work
     del pool

@@ -14,6 +14,7 @@ from typing import Any
 
 import pytest
 
+from curation.apply.readonly import ReadOnlyExport
 from curation.storage import Storage
 from curation.storage.authority import Claim
 from curation.storage.errors import CommitError
@@ -52,12 +53,97 @@ def test_held_manifest_refuses_all_new_admissions(tmp_path: Path, monkeypatch: p
             for run in ("first", "second"):
                 with pytest.raises(CommitError, match=f"unsettled writer pid {os.getpid()}"):
                     Storage.open(replace(settings, resume=resume), tmp_path, run)
+        with pytest.raises(CommitError, match="unsettled writer"):
+            ReadOnlyExport(settings, tmp_path)
         release.set()
         assert finished.wait(5)
         with pytest.raises(CommitError, match="unsettled writer"):
             Storage.open(settings, tmp_path, "after-release")
     finally:
         release.set()
+        store.close()
+
+
+def test_a_reader_does_not_pin_a_released_custody_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import builtins
+    from concurrent.futures import ThreadPoolExecutor
+
+    from curation.storage import posix
+
+    store = Storage.open(settings_of(storage_values(tmp_path)), tmp_path, "shared-reader")
+    entered, release = threading.Event(), threading.Event()
+
+    def held(path: Any, mode: str, **options: Any) -> Any:
+        handle = builtins.open(path, mode, **options)
+        if mode == "rb" and threading.current_thread().name.startswith("snapshot"):
+            entered.set()
+            if not release.wait(5):
+                handle.close()
+                raise AssertionError("custody reader was needed to release its issuer")
+        return handle
+
+    try:
+        with ThreadPoolExecutor(1, thread_name_prefix="snapshot") as pool:
+            try:
+                with store.authority.claim("prepare", "scores/one", "attempt"):
+                    monkeypatch.setattr(posix, "open", held, raising=False)
+                    rows = pool.submit(lambda: list(store.authority.claims()))
+                    assert entered.wait(5)
+                assert not list(store.authority.claims())
+            finally:
+                release.set()
+            assert [row.attempt for _, row in rows.result()] == ["attempt"]
+    finally:
+        store.close()
+
+
+def test_writer_result_is_visible_only_after_claim_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    store = Storage.open(settings_of(storage_values(tmp_path)), tmp_path, "release")
+    entered, release = threading.Event(), threading.Event()
+    original = store.authority._release
+
+    def held(key: str) -> None:
+        entered.set()
+        assert release.wait(5)
+        original(key)
+
+    try:
+        writer = store.shard_writer("scores", "one", "v", "input")
+        writer.write_bytes("part", b"part")
+        monkeypatch.setattr(store.authority, "_release", held)
+        with ThreadPoolExecutor(1) as pool:
+            job = pool.submit(writer.commit)
+            try:
+                assert entered.wait(5)
+                assert writer.state is None
+            finally:
+                release.set()
+            assert job.result() is writer.result
+    finally:
+        store.close()
+
+
+def test_legacy_writer_gate_is_read_in_its_original_directory(tmp_path: Path) -> None:
+    store = Storage.open(settings_of(storage_values(tmp_path)), tmp_path, "legacy")
+    try:
+        folder = tmp_path / ".tmp" / "writer-fences"
+        folder.mkdir(parents=True, exist_ok=True)
+        gate = folder / ("a" * 32)
+        gate.write_bytes(bytes(1) + os.getpid().to_bytes(4, "little"))
+        custody = store.authority
+        claim = Claim(
+            custody.node, os.getpid(), custody.session, "prepare", "key", "attempt", gate.name, 0, version="1"
+        )
+        assert Claim.decode(claim.encode()) == claim and custody._healthy(claim)
+        gate.write_bytes(bytes([1]) + os.getpid().to_bytes(4, "little"))
+        assert not custody._healthy(claim)
+    finally:
         store.close()
 
 
@@ -91,7 +177,11 @@ with store.authority.claim("publish", "registry/state/scores/one.json", "attempt
             proc.wait(10)
     custody = tmp_path / "data" / "registry" / "custody"
     (marker,) = custody.iterdir()
-    assert Claim.decode(marker.read_bytes()).pid == issuer_pid
+    original = marker.read_bytes()
+    assert Claim.decode(original).pid == issuer_pid
+    reader = ReadOnlyExport(settings_of(storage_values(tmp_path)), tmp_path)
+    reader.close()
+    assert marker.read_bytes() == original
     for resume in (True, False):
         store = Storage.open(settings_of(storage_values(tmp_path), resume=resume), tmp_path, "successor")
         store.close()

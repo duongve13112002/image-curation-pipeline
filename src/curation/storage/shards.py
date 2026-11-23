@@ -153,10 +153,26 @@ class ShardWriter:
         """Exclude a competing manifest or sweep throughout the landed checks and final publication."""
         try:
             self._begin()
-            with self._store.authority.claim("publish", state_key(self.stage, self.shard), self.attempt_id):
-                return self._publish()
+            with self._store.authority.claim(
+                "publish",
+                state_key(self.stage, self.shard),
+                self.attempt_id,
+                confirmed=self._publication_settled,
+            ):
+                state = self._publish()
         finally:
             self._end()
+        self.state = state
+        return state
+
+    def _publication_settled(self) -> bool:
+        if not self._submitted:
+            return True
+        try:
+            current = read_state(self._store, self.stage, self.shard)
+        except (StorageError, OSError):
+            return False
+        return current is not None and current.attempt_id == self.attempt_id
 
     def _publish(self) -> ShardState:
         store = self._store
@@ -196,7 +212,6 @@ class ShardWriter:
             writer.commit()
         self._note_landing()  # the gap between the last file and the state write counts too
         store.counters.inc("shards.committed")
-        self.state = state
         return state
 
     def abort(self) -> None:
@@ -220,11 +235,12 @@ class ShardWriter:
         return self
 
     def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
-        if exc_type is None:
-            self.commit()
-        elif isinstance(exc, Exception):
-            self.abort()
-        else:
+        try:
+            if exc_type is None:
+                self.commit()
+            elif isinstance(exc, Exception):
+                self.abort()
+        finally:
             self._end()
 
 

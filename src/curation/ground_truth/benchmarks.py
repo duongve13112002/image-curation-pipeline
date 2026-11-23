@@ -286,7 +286,7 @@ def import_kwentar(s: KwentarSettings, store: Storage, project_root: Path) -> di
             raise BuildError(f"kwentar: {key} does not match its recorded size and SHA-256")
         return key, size, digest
 
-    verified = store.map_reads(check, files)
+    verified = store.map_reads(check, files, preserve=(BuildError,))
     input_digest = "sha256:" + digest_hex(*[f"{k}|{n}|{d}" for k, n, d in verified])
     stage_hash = "sha256:" + digest_hex(FORMAT_VERSION, json.dumps(_kwentar_view(s), sort_keys=True))
     shard = shard_id_for(s.source_id)
@@ -379,7 +379,7 @@ def import_pita(s: PitaSettings, store: Storage, project_root: Path, out_prefix:
             raise BuildError(f"pita: {path.name} does not match its recorded size and SHA-256")
         return path.relative_to(root).as_posix(), size, digest
 
-    verified = store.map_reads(check, parquets)
+    verified = store.map_reads(check, parquets, preserve=(BuildError,))
     input_digest = "sha256:" + digest_hex(*[f"{k}|{n}|{d}" for k, n, d in verified])
     view = {"level": s.level, "max_images": s.max_images, "dev_fraction": s.dev_fraction, "seed": s.seed}
     stage_hash = "sha256:" + digest_hex(FORMAT_VERSION, json.dumps(view, sort_keys=True), out_prefix)

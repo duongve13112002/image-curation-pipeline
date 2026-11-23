@@ -137,9 +137,12 @@ def test_a_writer_that_dies_after_its_data_and_before_its_state_file_publishes_n
     store: Storage,
 ) -> None:
     shard = shard_id_for("dies")
-    dead = store.shard_writer(STAGE, shard, HASH_A, DIGEST)
-    for name, payload in files_v("dead").items():
-        dead.write_bytes(name, payload)  # the process is gone here: commit() is never called
+    with pytest.raises(SimulatedKill), store.shard_writer(STAGE, shard, HASH_A, DIGEST) as dead:
+        for name, payload in files_v("dead").items():
+            dead.write_bytes(name, payload)
+        with pytest.raises(CommitError, match="prepare owns"):
+            store.sweep_orphans(STAGE, shard)
+        raise SimulatedKill  # the writer ends without committing or removing its attempt files
     assert store.read_state(STAGE, shard) is None
     assert not store.resume_check(STAGE, shard, HASH_A, DIGEST).done
     state = commit(store, shard, files_v("live"))

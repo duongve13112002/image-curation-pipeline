@@ -185,6 +185,8 @@ def test_three_presses_in_process_return_1_and_the_body_closes_the_store_after_i
         assert body is not None and not body.ended.is_set() and closed == []
         assert signal.getsignal(signal.SIGINT) is before  # the caller's handler is back on the return
         again = main(argv(root, profile), runners=make_runners(Calls()))
+        refusal_writer = main_mod.pending_notices()
+        assert refusal_writer is None or refusal_writer.wait(5)
         assert again == oc.EXIT_REFUSED and "still cleaning up" in capsys.readouterr().err  # one at a time
     finally:
         release.set()

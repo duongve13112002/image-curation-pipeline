@@ -98,6 +98,20 @@ def test_confirmed_exit_admits_a_replacement_while_original_request_write_is_bor
     readers: list[IO[bytes]] = []
     recorded: list[subprocess.Popen[bytes]] = []
     real = subprocess.Popen
+    killed: list[int] = []
+    kill = real.kill
+
+    def terminate(proc: subprocess.Popen[bytes]) -> None:
+        assert any(proc is owned for owned in recorded), "kill must use an adopted process handle"
+        killed.append(proc.pid)
+        kill(proc)
+
+    def forbid_signal(pid: int, sig: int) -> None:
+        pytest.fail(f"unexpected Windows PID or console signal ({pid}, {sig})")
+
+    if os.name == "nt":
+        monkeypatch.setattr(os, "kill", forbid_signal)
+        monkeypatch.setattr(real, "kill", terminate)
 
     def start(argv: list[str], **kwargs: Any) -> subprocess.Popen[bytes]:
         if stdio.__file__ not in argv or readers:
@@ -127,6 +141,8 @@ def test_confirmed_exit_admits_a_replacement_while_original_request_write_is_bor
         assert pool.submit(b"next").result(40).facts.problem == "fixture"
         assert len(recorded) == 2 and recorded[0].poll() is not None
         assert int((tmp_path / "first").read_text(encoding="ascii")) == recorded[0].pid
+        if os.name == "nt":
+            assert killed == [recorded[0].pid]
         with pytest.raises(PoolError, match="request pipe write"):
             pool.close()
         (row,) = pool.unsettled

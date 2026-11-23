@@ -16,7 +16,7 @@ from functools import partial
 from typing import Any, TypeVar
 
 from .. import cancel
-from ..teardown import detached_exit, is_genuine, terminal_in
+from ..teardown import RecordedInterrupt, detached_exit, is_genuine, terminal_in
 from .errors import StorageError
 
 T = TypeVar("T")
@@ -122,6 +122,8 @@ def detached_failure(exc: BaseException, preserve: tuple[type[Exception], ...] =
         text = str(exc)
     except BaseException:
         text = "storage operation failed (diagnostic unavailable)"
+    if not isinstance(exc, Exception):
+        return RecordedInterrupt(f"{type(exc).__name__}: {text}")
     for kind in (
         *preserve,
         ValueError,

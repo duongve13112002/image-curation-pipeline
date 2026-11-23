@@ -14,6 +14,7 @@ from functools import partial
 from typing import Any
 
 from curation.storage import ReadOnlyView, StageAdoption, Storage, StorageError, adopt_preflight
+from curation.storage.adopt import AdoptRefused
 from curation.storage.completion import StopClock
 from curation.storage.errors import StorageConfigError, StorageKeyError
 from curation.storage.pool import detached_failure
@@ -227,7 +228,9 @@ def run_decode_pass(
 
 
 def _decode_failure(exc: BaseException) -> BaseException:
-    return detached_failure(exc, (PoolError, DecodeConfigError, StorageConfigError, StorageKeyError))
+    return detached_failure(
+        exc, (PoolError, DecodeConfigError, StorageConfigError, StorageKeyError, AdoptRefused)
+    )
 
 
 def _run_pass(store: Storage, settings: DecodeSettings, *, pool: DecodeBackend | None) -> PassReport:

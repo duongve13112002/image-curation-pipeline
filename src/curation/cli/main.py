@@ -78,6 +78,16 @@ def _refuse(message: str) -> int:
     return oc.EXIT_REFUSED
 
 
+def _refuse_pending(message: str) -> int:
+    """Called under _LOCK. A refusal shares the recorded writer, including one blocked in stderr."""
+    global _notices
+    if _notices is None:
+        _notices = cancel.Notices()
+    _notices.put(f"refused: {message}")
+    _notices.finish()
+    return oc.EXIT_REFUSED
+
+
 def main(argv: list[str] | None = None, *, runners: Runners | None = None) -> int:
     """The in-process contract: returns the exit code and never hard-exits, also after a forced exit (the command
     body then finishes its cleanup on its own thread; `pending()` is its record). `runners` replaces the stage run
@@ -141,12 +151,12 @@ def _supervise(command: Callable[[], int], *, hard: bool) -> int:
     global _pending, _notices
     with _LOCK:
         if _pending is not None and not _pending.ended.is_set():
-            return _refuse(
+            return _refuse_pending(
                 "an earlier `curate` command of this process returned through the forced exit and is still "
                 "cleaning up (curation.cli.pending())"
             )
         if _notices is not None and not _notices.settled:
-            return _refuse(
+            return _refuse_pending(
                 "the notice writer of an earlier `curate` command of this process is still blocked on its stream "
                 "(curation.cli.pending_notices())"
             )

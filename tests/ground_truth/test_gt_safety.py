@@ -312,8 +312,10 @@ def test_gt_killed_during_the_crawl_is_unfinished_and_a_rerun_finishes(
         0,
         scan_gold(project / "gold", (), settings.folder_mode).fingerprint,
     )
+    from curation.teardown import RecordedInterrupt
+
     kill_after(store, monkeypatch, 10)
-    with pytest.raises(Kill):
+    with pytest.raises(RecordedInterrupt, match="Kill"):
         build_all(settings, store, project)
     partial = crawl_dirs(project)
     assert len(partial) == 1, "the killed attempt left a partial crawl directory"

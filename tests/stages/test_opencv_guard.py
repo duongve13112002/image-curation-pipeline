@@ -1,7 +1,4 @@
-"""F4 (T-007a round 1): the OpenCV pixel guard is never silently absent. OpenCV reads its limit once, at `import cv2`, so
-every case here runs in a FRESH interpreter (the test process has OpenCV loaded by conftest). Platform and Python
-independent: the behaviour is Python import order plus `multiprocessing` spawn, which Linux and Windows share (Linux
-uses `spawn` here by explicit context, and Python 3.11 re-imports `__main__` in a spawned child the same way)."""
+"""F4 controls for the OpenCV pixel guard in separate launcher and worker interpreters."""
 
 from __future__ import annotations
 
@@ -115,21 +112,18 @@ def run_launcher(root: Path, inp: Path, when: str) -> subprocess.CompletedProces
     )
 
 
-def test_a_spawned_worker_whose_launcher_imported_opencv_refuses_and_the_pool_names_the_cause(
-    root: Path, inp: Path
-) -> None:
-    """The reviewer's F4 reproduction: a script that imports `cv2` at module top level. Spawn re-imports that script in
-    every worker, so the worker finds OpenCV loaded without the guard. It must not run unguarded: the workers refuse,
-    and the `PoolError` the parent raises carries the worker's cause."""
+def test_a_launcher_only_opencv_import_leaves_the_worker_guard_intact(root: Path, inp: Path) -> None:
     done = run_launcher(root, inp, "early")
+    assert done.returncode == 0, done.stderr[-800:]
+    assert done.stdout.strip().splitlines()[-1] == "ok non_image"
+
+
+def test_an_early_worker_import_is_refused_with_the_guard_cause(root: Path, inp: Path) -> None:
+    done = run_launcher(root, inp, "worker-early")
     assert done.returncode == 0, done.stderr[-800:]
     line = done.stdout.strip().splitlines()[-1]
     assert line.startswith("refused decode workers cannot start")
-    assert (
-        "OpenCVLimitError" in line
-        and "OPENCV_IO_MAX_IMAGE_PIXELS" in line
-        and "failed while starting" in line
-    )
+    assert "OpenCVLimitError" in line and "OPENCV_IO_MAX_IMAGE_PIXELS" in line
 
 
 def test_a_spawned_worker_of_a_clean_launcher_still_starts_and_decodes(root: Path, inp: Path) -> None:

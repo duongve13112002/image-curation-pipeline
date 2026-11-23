@@ -14,6 +14,8 @@ from pathlib import Path
 from typing import Any
 
 from curation import cancel, exit_record
+from curation.storage.authority import fence_directory
+from curation.storage.layer import scratch_directory
 
 from . import stdio
 from .errors import GpuPassError
@@ -89,9 +91,9 @@ class WorkerLane:
                 self.phase = "prepare worker arguments"
                 args = make_args()
                 if getattr(args, "writer_session", None) is not None:
-                    folder = (Path(args.project_root) / ".tmp" / "writer-fences").resolve()
-                    if not folder.is_relative_to(Path(args.project_root).resolve()):
-                        raise ValueError("writer fence directory escapes the project")
+                    folder = fence_directory(
+                        scratch_directory(Path(args.project_root), args.storage_settings)
+                    )
                     folder.mkdir(parents=True, exist_ok=True)
                     with (folder / uuid.uuid4().hex).open("x+b") as gate:
                         gate.write(bytes(1) + os.getpid().to_bytes(4, "little"))

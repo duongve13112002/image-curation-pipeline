@@ -168,6 +168,8 @@ def is_same_process(pid: int, created: float | None) -> bool:
         now = process_start(pid)
     except IdentityUnavailable:
         return False
+    if sys.platform == "win32":
+        return now == created  # both values come from the same GetProcessTimes FILETIME
     return now is not None and abs(now - created) <= IDENTITY_TOLERANCE_S
 
 
@@ -314,12 +316,23 @@ def kill_tree(pid: int, created: float | None, timeout_s: float) -> bool:
     """End the process tree of a child this runner recorded (by PID, never by name), but only while the process with that PID
     still has the recorded creation time. True only when the kill was issued AND the platform reported success; the caller
     still checks that the process is gone (the helper may report failure for a tree that ended by itself during the walk, so
-    False is a reason to look, never proof that the tree runs). The identity check and the kill are not atomic; the window is
-    microseconds."""
+    False is a reason to look, never proof that the tree runs). On Windows a query handle pins the PID across the
+    identity check and the helper. POSIX checks identity immediately before signalling."""
+    if sys.platform == "win32":
+        import _winapi
+
+        if created is None or not 0 < pid < 2**32:
+            return False
+        try:
+            handle = _winapi.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        except OSError:
+            return False
+        try:
+            return is_same_process(pid, created) and _taskkill(pid, timeout_s)
+        finally:
+            _winapi.CloseHandle(handle)
     if not is_same_process(pid, created):
         return False
-    if sys.platform == "win32":
-        return _taskkill(pid, timeout_s)
     try:
         if os.getpgid(pid) == pid:  # a child the runner started leads its own group: end the group
             os.killpg(pid, signal.SIGKILL)

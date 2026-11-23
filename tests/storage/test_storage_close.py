@@ -41,7 +41,7 @@ def _layer(log: list[str], **errors: BaseException) -> layer_mod.Storage:
     """Only the state `close` uses."""
     layer = layer_mod.Storage.__new__(layer_mod.Storage)
     layer.settings = SimpleNamespace(teardown_timeout_s=5)  # type: ignore[assignment]
-    layer.authority = SimpleNamespace(close=lambda: None)  # type: ignore[assignment]
+    layer._authority = SimpleNamespace(close=lambda: None)  # type: ignore[assignment]
     layer._close_deadline = None
     layer._close_error = None
     layer._close_done = threading.Event()

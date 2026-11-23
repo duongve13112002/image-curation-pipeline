@@ -9,17 +9,18 @@ import os
 import sys
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from curation import cancel
+from curation import cancel, fspath
 
 from .base import StorageBackend, write_bytes
 from .errors import CommitError, ObjectNotFound
 from .keys import ATTEMPT_ID
 from .pool import borrow, check_publication
+from .posix import PosixBackend
 from .state import MAX_STATE_BYTES
 
 DIRECTORY = "registry/custody"
@@ -38,10 +39,12 @@ def _node() -> str:
     return hashlib.sha256(identity.encode()).hexdigest()
 
 
-def _gone(pid: int) -> bool:
-    if sys.platform == "win32":
-        import _winapi
+if sys.platform == "win32":
+    import _winapi
 
+    def _gone(pid: int) -> bool:
+        if not 0 < pid < 2**32:
+            return False
         try:
             handle = _winapi.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE, wait only
         except OSError as exc:
@@ -50,13 +53,19 @@ def _gone(pid: int) -> bool:
             return _winapi.WaitForSingleObject(handle, 0) == _winapi.WAIT_OBJECT_0
         finally:
             _winapi.CloseHandle(handle)
-    try:
-        os.kill(pid, 0)  # existence query for the recorded PID
-    except ProcessLookupError:
-        return True
-    except PermissionError:
-        pass
-    return False
+
+else:
+
+    def _gone(pid: int) -> bool:
+        if pid <= 0:
+            return False
+        try:
+            os.getpgid(pid)  # POSIX query only, sends no signal
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            pass
+        return False
 
 
 @dataclass(frozen=True)
@@ -70,11 +79,12 @@ class Claim:
     gate: str
     deadline: float
     turn: int = 0
+    version: str = "2"
 
     def encode(self) -> bytes:
         return "\n".join(
             (
-                "1",
+                self.version,
                 self.node,
                 str(self.pid),
                 self.session,
@@ -98,7 +108,7 @@ class Claim:
                 or deadline < 0
                 or turn < 0
                 or not ATTEMPT_ID.fullmatch(gate)
-                or version != "1"
+                or version not in ("1", "2")
                 or not 0 < number < 2**32
                 or not ATTEMPT_ID.fullmatch(session)
                 or kind not in ("worker", "prepare", "publish", "sweep")
@@ -108,57 +118,43 @@ class Claim:
                 raise ValueError
         except (ValueError, UnicodeError):
             raise CommitError("invalid writer custody record; data root admission refused") from None
-        return cls(node, number, session, kind, target, attempt, gate, deadline, turn)
+        return cls(node, number, session, kind, target, attempt, gate, deadline, turn, version)
 
 
-class WriteAuthority:
-    def __init__(
-        self, backend: StorageBackend, session: str, project: Path, interval: float, gate: str | None = None
-    ) -> None:
+def fence_directory(scratch: Path) -> Path:
+    base = fspath.resolve(scratch)
+    folder = fspath.resolve(base / "writer-fences")
+    if folder.parent != base:
+        raise CommitError("writer fence directory escapes the configured scratch root")
+    return folder
+
+
+class CustodyRegistry:
+    """Admission inspects durable claims without opening a writer gate."""
+
+    def __init__(self, backend: StorageBackend, session: str, project: Path, scratch: Path) -> None:
         self.backend = backend
         self.session = session
         self.node = _node()
-        self.fenced = False
-        self.abandoned = False
-        self.project = project.resolve()
-        self.interval = interval
-        self.owns_gate = gate is None
-        if gate is None:
-            folder = (self.project / ".tmp" / "writer-fences").resolve()
-            if not folder.is_relative_to(self.project):
-                raise CommitError("writer fence directory escapes the project")
-            folder.mkdir(parents=True, exist_ok=True)
-            path = folder / uuid.uuid4().hex
-            with path.open("xb") as out:
-                out.write(bytes(1) + os.getpid().to_bytes(4, "little"))
-            gate = str(path)
-        self.path = Path(gate)
-        self.worker_key: str | None = None
-        self.gate_id = self.path.name
-        with self.path.open("r+b") as src:
-            self.gate = mmap.mmap(src.fileno(), 1)
+        self.project = fspath.resolve(project)
+        self.folder = fence_directory(scratch)
 
-    def close(self) -> None:
-        if self.gate is not None:
-            try:
-                if self.worker_key is not None and not self.gate[0] and not self.abandoned:
-                    self.backend.delete(self.worker_key)
-            finally:
-                self.gate.close()
-                if self.owns_gate:
-                    self.path.unlink(missing_ok=True)
-
-    def abandon(self) -> None:
-        self.abandoned = self.fenced = True
-        if not self.gate.closed:
-            self.gate[0] = 1
+    def _release(self, key: str) -> None:
+        if os.name == "nt" and isinstance(self.backend, PosixBackend):
+            self.backend.retire_record(key)
+        else:
+            self.backend.delete(key)
 
     def _healthy(self, row: Claim) -> bool:
         if row.node != self.node or _gone(row.pid) or (row.deadline and time.monotonic() >= row.deadline):
             return False
-        base = (self.project / ".tmp" / "writer-fences").resolve()
-        gate = (base / row.gate).resolve()
-        if not base.is_relative_to(self.project) or gate.parent != base:
+        base = self.folder
+        if row.version == "1":
+            base = fspath.resolve(self.project / ".tmp" / "writer-fences")
+            if not base.is_relative_to(self.project):
+                return False
+        gate = fspath.resolve(base / row.gate)
+        if gate.parent != base:
             return False
         try:
             with gate.open("rb") as stream:
@@ -169,7 +165,7 @@ class WriteAuthority:
         except OSError:
             return False
 
-    def claims(self) -> Iterator[tuple[str, Claim]]:
+    def claims(self, *, reclaim: bool = True) -> Iterator[tuple[str, Claim]]:
         for page in self.backend.list_pages(DIRECTORY):
             for info in page.items:
                 name = info.key.removeprefix(DIRECTORY + "/")
@@ -195,20 +191,66 @@ class WriteAuthority:
                 ):
                     # This unique transaction can never be taken over by another issuer. A recorded
                     # local filesystem operation cannot still execute in an exited issuer.
-                    self.backend.delete(info.key)
+                    if reclaim:
+                        self._release(info.key)
                     continue
                 if row.kind == "worker" and self._healthy(row):
                     continue
                 yield info.key, row
 
-    def admit(self) -> None:
-        for key, row in self.claims():
+    def admit(self, *, reclaim: bool = True) -> None:
+        for key, row in self.claims(reclaim=reclaim):
             if not self._healthy(row) or (
                 row.session != self.session and self.backend.name == "object" and row.kind == "publish"
             ):
                 raise CommitError(
                     f"unsettled writer pid {row.pid}, {row.kind} {row.target} ({key}); data root refused"
                 )
+
+
+class WriteAuthority(CustodyRegistry):
+    def __init__(
+        self,
+        backend: StorageBackend,
+        session: str,
+        project: Path,
+        scratch: Path,
+        interval: float,
+        gate: str | None = None,
+    ) -> None:
+        super().__init__(backend, session, project, scratch)
+        self.fenced = False
+        self.abandoned = False
+        self.interval = interval
+        self.owns_gate = gate is None
+        if gate is None:
+            self.folder.mkdir(parents=True, exist_ok=True)
+            path = self.folder / uuid.uuid4().hex
+            with path.open("xb") as out:
+                out.write(bytes(1) + os.getpid().to_bytes(4, "little"))
+            gate = str(path)
+        self.path = fspath.resolve(Path(gate))
+        if self.path.parent != self.folder or not ATTEMPT_ID.fullmatch(self.path.name):
+            raise CommitError("invalid worker fence in configured scratch")
+        self.worker_key: str | None = None
+        self.gate_id = self.path.name
+        with self.path.open("r+b") as src:
+            self.gate = mmap.mmap(src.fileno(), 1)
+
+    def close(self) -> None:
+        if self.gate is not None:
+            try:
+                if self.worker_key is not None and not self.gate[0] and not self.abandoned:
+                    self._release(self.worker_key)
+            finally:
+                self.gate.close()
+                if self.owns_gate:
+                    self.path.unlink(missing_ok=True)
+
+    def abandon(self) -> None:
+        self.abandoned = self.fenced = True
+        if not self.gate.closed:
+            self.gate[0] = 1
 
     def register_worker(self) -> None:
         if not self.owns_gate:
@@ -226,7 +268,9 @@ class WriteAuthority:
             raise CommitError("writer admission was fenced")
 
     @contextmanager
-    def claim(self, kind: str, target: str, attempt: str) -> Iterator[None]:
+    def claim(
+        self, kind: str, target: str, attempt: str, *, confirmed: Callable[[], bool] | None = None
+    ) -> Iterator[None]:
         self.check()
         key = f"{DIRECTORY}/{uuid.uuid4().hex}"
         scope = borrow.get()
@@ -273,6 +317,14 @@ class WriteAuthority:
             yield
             completed = True
         finally:
+            if (
+                issued
+                and not completed
+                and confirmed is not None
+                and self.backend.name == "object"
+                and not self.fenced
+            ):
+                completed = confirmed()
             scope = borrow.get()
             abandoned = (
                 self.abandoned
@@ -282,4 +334,4 @@ class WriteAuthority:
             if not issued or (
                 not abandoned and (completed or kind != "publish" or self.backend.name == "posix")
             ):
-                self.backend.delete(key)
+                self._release(key)

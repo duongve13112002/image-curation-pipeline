@@ -98,6 +98,7 @@ class ReadOnlyExport(Storage):
             counters,
             record,
             project_root,
+            read_only=True,
         )
 
     @contextmanager
