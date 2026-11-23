@@ -1,6 +1,6 @@
 # T-ROUTERREFIT: refit of `router.keyword_present_p_min` with more paid Haiku data (decision 452), Step 0
 
-Kind: scout (read only, no paid or live call, no GPU, no test run, `.secrets/` not opened, no Git write). R-IDs: R-001, R-004, R-006, R-007, R-008; decisions 266, 269, 278, 319, 368, 382, 452. Worktree `.tmp/worktrees/trefit`, branch `trefit` at `2ad33a7`. Scratch: `.tmp/T-ROUTERREFIT/{countledgers,mtimes,dups}.py` (read-only counters; `countledgers.py` mirrors `src/curation/vlm/ledger.py:167` `count_names`). Data and `runs/` live in the main checkout (`D:/Project_github/image-curation-pipeline/{data,runs}`; the worktree has none).
+Kind: scout (read only, no paid or live call, no GPU, no test run, `.secrets/` not opened, no Git write). R-IDs: R-001, R-004, R-006, R-007, R-008; decisions 266, 269, 278, 319, 368, 382, 452. Worktree `.tmp/worktrees/trefit`, branch `trefit` at `2ad33a7`. Scratch: `.tmp/T-ROUTERREFIT/{countledgers,mtimes,dups}.py` (read-only counters; `countledgers.py` mirrors `src/curation/vlm/ledger.py:167` `count_names`). Data and `runs/` live in the main checkout (`<project root>/{data,runs}`; the worktree has none).
 
 ## Step 0
 
