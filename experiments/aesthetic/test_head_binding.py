@@ -48,6 +48,15 @@ def _sha(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _head_record(path: Path) -> dict[str, Any]:
+    """The single record of a head file, read through a handle this function closes. `pq.read_table(path)` opens the
+    file itself and releases it on its own schedule, so a following `unlink` could fail on Windows (WinError 32,
+    T-TESTHYG H1)."""
+    with path.open("rb") as stream:
+        record: dict[str, Any] = pq.read_table(stream).to_pylist()[0]
+    return record
+
+
 def write_shards(profile: dict[str, Any], *, size: int = 4, dataset_sha256: str | None = None) -> None:
     """Labelled double of the embed stage: current-format shard states cut from the profile's embedding table."""
     paths = profile["paths"]
@@ -164,7 +173,7 @@ def test_cross_refuses_width_mismatch(tmp_path: Path) -> None:
 
 
 def _rewrite_head(path: Path, **changes: Any) -> None:
-    record = pq.read_table(path).to_pylist()[0]
+    record = _head_record(path)
     record.update(changes)
     path.unlink()
     pq.write_table(pa.Table.from_pylist([record]), path)
@@ -173,7 +182,7 @@ def _rewrite_head(path: Path, **changes: Any) -> None:
 def test_cross_refuses_edited_binding(tmp_path: Path) -> None:
     fit, _, scored, scored_path = scenario(tmp_path)
     head = fit["paths"]["head_artifact"]
-    record = pq.read_table(head).to_pylist()[0]
+    record = _head_record(head)
     forged = json.loads(record["tower_binding"])
     forged["artifacts"][0]["revision"] = "e" * 40
     _rewrite_head(head, tower_binding=json.dumps(forged, sort_keys=True, separators=(",", ":")))
@@ -184,7 +193,7 @@ def test_cross_refuses_edited_binding(tmp_path: Path) -> None:
 def test_cross_refuses_binding_text_that_is_not_canonical(tmp_path: Path) -> None:
     fit, _, scored, scored_path = scenario(tmp_path)
     head = fit["paths"]["head_artifact"]
-    text = json.dumps(json.loads(pq.read_table(head).to_pylist()[0]["tower_binding"]), indent=2)
+    text = json.dumps(json.loads(_head_record(head)["tower_binding"]), indent=2)
     _rewrite_head(head, tower_binding=text, binding_sha256=hashlib.sha256(text.encode()).hexdigest())
     with pytest.raises(ValueError, match="does not match its digest"):
         run_score(scored, scored_path, tmp_path)
@@ -221,7 +230,7 @@ def test_cross_refuses_profile_vs_shard_mismatch(tmp_path: Path) -> None:
 def test_old_head_record_cross_refused(tmp_path: Path) -> None:
     fit, _, scored, scored_path = scenario(tmp_path)
     legacy = tmp_path / "legacy-head.parquet"
-    record = pq.read_table(fit["paths"]["head_artifact"]).to_pylist()[0]
+    record = _head_record(fit["paths"]["head_artifact"])
     for column in ("tower_binding", "binding_sha256", "fit_dataset_sha256", "fit_binding_source"):
         del record[column]
     pq.write_table(pa.Table.from_pylist([record]), legacy)
@@ -330,10 +339,22 @@ def test_cross_refuses_shard_identity_and_stored_type(tmp_path: Path, tamper: An
 
 
 def _drop_column(path: Path, column: str) -> None:
-    record = pq.read_table(path).to_pylist()[0]
+    record = _head_record(path)
     del record[column]
     path.unlink()
     pq.write_table(pa.Table.from_pylist([record]), path)
+
+
+def test_the_head_helpers_leave_no_handle_across_the_rewrite(tmp_path: Path) -> None:
+    """H1: the read-then-`unlink`-then-write cycle of the helpers never meets a handle of its own reading. A path-based
+    `pq.read_table` failed about 4 of 600 such cycles on Windows (pyarrow 26.0.1); this one runs 300 and must not."""
+    path = tmp_path / "head.parquet"
+    pq.write_table(pa.Table.from_pylist([{"a": 0, "b": "x", "c": 1}]), path)
+    for cycle in range(1, 301):
+        _rewrite_head(path, a=cycle)
+        _drop_column(path, "c")
+        assert _head_record(path) == {"a": cycle, "b": "x"}
+        pq.write_table(pa.Table.from_pylist([{"a": cycle, "b": "x", "c": 1}]), path)
 
 
 def test_scoring_does_not_prove_fit_time_claims(tmp_path: Path) -> None:
@@ -351,7 +372,7 @@ def test_scoring_does_not_prove_fit_time_claims(tmp_path: Path) -> None:
 
 def test_a_new_head_carries_the_claims_digest_and_scores(tmp_path: Path) -> None:
     fit, _, scored, scored_path = scenario(tmp_path)
-    record = pq.read_table(fit["paths"]["head_artifact"]).to_pylist()[0]
+    record = _head_record(fit["paths"]["head_artifact"])
     assert record[CLAIMS_COLUMN] == claims_digest(
         record["binding_sha256"], record["fit_dataset_sha256"], record["fit_binding_source"]
     )
@@ -368,7 +389,7 @@ def test_an_edited_fit_time_claim_with_the_digest_present_is_refused(
 ) -> None:
     fit, _, scored, scored_path = scenario(tmp_path)
     head = fit["paths"]["head_artifact"]
-    record = pq.read_table(head).to_pylist()[0]
+    record = _head_record(head)
     if all(record[key] == value for key, value in changes.items()):
         pytest.skip("the claim already holds this value")
     _rewrite_head(head, **changes)
@@ -399,7 +420,7 @@ def test_missing_embedding_shards_path_is_a_named_refusal(tmp_path: Path) -> Non
 def test_cross_refuses_a_head_record_lacking_a_field(tmp_path: Path, key: str) -> None:
     fit, _, scored, scored_path = scenario(tmp_path)
     head = fit["paths"]["head_artifact"]
-    record = pq.read_table(head).to_pylist()[0]
+    record = _head_record(head)
     del record[key]
     head.unlink()
     pq.write_table(pa.Table.from_pylist([record]), head)

@@ -321,8 +321,12 @@ def _run_pass(store: Storage, settings: DecodeSettings, *, pool: DecodeBackend |
             if resolved.is_set():
                 return
             if projected is not None:
-                for text in getattr(reserved, "__notes__", ()):  # the reservation's chain evidence stays
-                    add_note(projected, text)
+                # the reservation's chain evidence stays; a note the projection already carries (an exit's payload note
+                # is built by both) is not added again
+                carried = set(getattr(projected, "__notes__", ()))
+                for text in getattr(reserved, "__notes__", ()):
+                    if text not in carried:
+                        add_note(projected, text)
                 errors[slot] = projected
             else:
                 add_note(reserved, note)

@@ -34,6 +34,26 @@ def _checkout_is_left_untouched() -> Iterator[None]:
     checkout_guard.assert_unchanged(before)
 
 
+@pytest.fixture(autouse=True)
+def _each_test_starts_with_empty_process_registries() -> Iterator[None]:
+    """`timing.unsettled()` and `devices.unsettled()` list sampler and probe records for as long as their private owners
+    hold a resource. A test that leaves a child unsettled on purpose (a double that never exits) would otherwise show
+    its row to every later test of the same process, and a test that expects exactly one row failed in a session that
+    mixed the trees (T-TESTHYG H3). Both registries are emptied before and after each test. The rows are not a product
+    defect: a record outliving the test that made it is the contract of an unsettled stop."""
+    from curation import cancel, timing
+    from curation.gpu_pass import devices
+
+    def empty() -> None:
+        with cancel.publications:
+            timing._abandoned.clear()
+            devices._owned.clear()
+
+    empty()
+    yield
+    empty()
+
+
 # artifact-bound: the format name pillow_heif registers in Pillow's tables (`HeifImageFile.format`)
 _HEIF = "HEIF"
 
