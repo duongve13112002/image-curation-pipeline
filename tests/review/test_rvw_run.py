@@ -127,6 +127,19 @@ def rs(batch_size: int = 1, **over: Any) -> ReviewSettings:
     return ReviewSettings.from_values(vals)
 
 
+@pytest.fixture(autouse=True)
+def close_prepared_stores(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
+    # A retained failure traceback can keep the store reachable past session teardown.
+    acquire = open_store
+
+    def open_owned(root: Path) -> Storage:
+        store = acquire(root)
+        request.addfinalizer(store.close)
+        return store
+
+    monkeypatch.setattr(sys.modules[__name__], "open_store", open_owned)
+
+
 def prepared(
     root: Path, batch_size: int = 1, labels: pa.Table | None = None, **over: Any
 ) -> tuple[Storage, MemInputs]:
