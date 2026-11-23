@@ -19,7 +19,15 @@ from curation.storage.adopt import AdoptRefused
 from curation.storage.completion import StopClock
 from curation.storage.errors import StorageConfigError, StorageKeyError
 from curation.storage.pool import detached_failure
-from curation.teardown import Body, Teardown, attach, observe_preflight, safe_point, wait_ended
+from curation.teardown import (
+    Body,
+    Teardown,
+    attach,
+    observe_preflight,
+    safe_point,
+    trusted_failure,
+    wait_ended,
+)
 from curation.timing import record_pass
 
 from . import thumbs
@@ -282,15 +290,24 @@ def _run_pass(store: Storage, settings: DecodeSettings, *, pool: DecodeBackend |
     primary: BaseException | None = None
     lock = threading.Lock()
 
+    resolved = threading.Event()  # set under `lock` once teardown took the errors: a late projection drops
+
     def fail(exc: BaseException) -> None:
-        # recorded before the stop, so the error a stop induces in another thread always lists after its cause
+        # The slot is reserved before the stop, so an error the stop induces in another thread lists after its cause.
+        # Its placeholder runs no code of the received class (`trusted_failure`: rank from the MRO only). The
+        # projection renders the exception (`str`), which may block, so it runs after the stop, inside the bounded
+        # teardown, and then replaces the placeholder (T-CIFIX6 RV1).
         try:
-            projected = _decode_failure(exc)
             with lock:
-                errors.append(projected)
+                slot = len(errors)
+                errors.append(trusted_failure([exc], "decode failure (diagnostic pending)"))
         finally:
             stop_clock.stop()
             stop.set()
+        projected = _decode_failure(exc)
+        with lock:
+            if not resolved.is_set():
+                errors[slot] = projected
 
     def produce(source_id: str, spec_index: int, place: str) -> None:
         try:
@@ -422,7 +439,10 @@ def _run_pass(store: Storage, settings: DecodeSettings, *, pool: DecodeBackend |
                     ("pass timing", write_timing),
                 ]
             )
-            failure = seq.resolve(errors)  # an error of a producer or consumer keeps its place (D3)
+            with lock:
+                resolved.set()
+                collected = list(errors)
+            failure = seq.resolve(collected)  # an error of a producer or consumer keeps its place (D3)
         except BaseException as raw:
             attach(raw, report)  # an interrupt between two steps: the later steps still ran
             raise

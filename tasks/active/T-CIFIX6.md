@@ -72,3 +72,40 @@ No profile value, `configs/` key or default added or changed. Retained literals 
 - **What was already done:** root cause F1-F4 with source and log lines; product fix for F4, test fix for F1-F3 plus one sibling; new F4 unit tests; suites, 10x loop, 4 mutants, ruff, format, mypy (both platforms).
 - **What the next agent must do:** review the delta; the PM commits and runs CI on both platforms to prove the Linux arms; decide whether the `timing.unsettled` cross-test leak needs a task.
 - **What must not be repeated:** do not re-derive the root cause; do not run mutants without `-o pythonpath=<scratch src>` (pyproject `pythonpath = ["src"]` wins over `PYTHONPATH`); keep basetemps short on Windows (259-char limit).
+
+## Fix round 1 (QA feedback: Codex P2 CIFIX6-RV1, `.tmp/cifix6-rv/review.md`)
+
+### Root cause (written before the fix; bytes of `c4f60a6`)
+
+- `c4f60a6` moved `projected = _decode_failure(exc)` ahead of `stop_clock.stop()` and `stop.set()` in `decode/run.py` `fail`, so that the cause is listed before the error the stop induces. `_decode_failure` -> `storage.pool.detached_failure` (`storage/pool.py:107-141`) calls `str(exc)` at `:124`: code of the received class runs. A rendering that blocks now delays the stop signal without bound. `_pace` (`run.py:490-501`) waits with no deadline until `stop` is set, and sibling consumers keep taking plans. The bounded teardown (`stop_clock.stop()` sets the cutoff `wait_threads` uses, `run.py:386-400`) never starts. On base `99166e7` the stop came first: the pass ended at the cutoff with `PoolError(... unsettled decode producers ...)` in 0.516 s; on `c4f60a6` it was still running after 2 s (reviewer probe).
+- The class: any exception callback (`__str__`, `__repr__`, `__class__`, `__instancecheck__`) evaluated before a stop or completion is signalled. Audit of the diff and `completion.py`: `run.py` `fail` (defect, fixed). `completion.py` `_wait`, both branches: they render nothing (`self.name` is a project string), no change needed. `completion.py` `Completion.fail` renders (`detached_failure`) before `finished` is published. This was already the case on base and is outside this diff. Its waiter is bounded by its own `deadline` and the owner clock cutoff (`_wait` limits), and the stop is signalled by the owner, not by `Completion.fail`. Not changed: noted below.
+
+### Fix
+
+- `src/curation/decode/run.py` `fail`: under `lock` it reserves the error's slot with `teardown.trusted_failure([exc], ...)`. That gives the rank from the MRO through the trusted accessors (`_is`, `type`, the built-in `SystemExit.code` descriptor) and runs no code of the received class. Then, in `finally`, it calls `stop_clock.stop()` and `stop.set()` at once. After that, `_decode_failure(exc)` renders inside the bounded teardown (the same position as on base) and replaces the placeholder under `lock`, unless teardown has already taken the errors. Teardown sets `resolved` and copies `errors` under `lock` before `seq.resolve(collected)`, so a late projection never changes a resolved list. F4 is kept: the cause's slot exists before any stop, so an error the stop induces always lists after it. In the normal case the slot holds the exact projected type (the F4 test still gets `RuntimeError: disk on fire`). If the rendering never returns, the pass ends at the cutoff: the placeholder is the headline, with the `PoolError(... unsettled decode producers ...)` as its note.
+- New `tests/stages/test_cifix6_bounded_fail.py`, from the reviewer's probe: `teardown_timeout_s` 0.5, a `shard_writer` failure whose `__str__` blocks; the pass must return within 2.0 s, with a non-interrupt error naming the unsettled teardown.
+
+### Checks (Windows, worktree bytes on top of `c4f60a6`)
+
+- Memory before tests: free RAM 14.5 GB, free commit 22.0 GB (12.8 / 15.1 GB at the loop, which ran beside the suite run).
+- Once, `-n 2` through `test_slot.py`: `tests/stages tests/export tests/concepts tests/cli` (every test tree that imports `curation.decode.run`; `tests/decode/` does not exist): `1247 passed, 2 skipped, 2 warnings`.
+- 10x loop (`.tmp/cifix6/run1.sh loop`): `test_cifix6_bounded_fail.py`, `test_index_and_resume.py` and `test_cifix6_completion.py`: 27 passed, 10 out of 10 runs.
+- Mutants (`.tmp/cifix6/mutants1.py`, scratch copy of `src/`, 0.004 GB, `-o pythonpath=<scratch src>`): M0 `run.py` of `c4f60a6` KILLED (the new test fails before the fix); M1 placeholder renders (projection before the stop) KILLED; M2 projection never replaces the placeholder KILLED (F4 test: exact `RuntimeError`); M3 `stop.set()` after the projection KILLED.
+- `ruff check`: `All checks passed!`; `ruff format --check`: `2 files already formatted`; `mypy --platform win32` then `--platform linux`: `Success: no issues found in 2 source files`.
+- `not_run`: config sweep and `test_config_key_effect.py` (no `configs/` key changed); digest-pin suites (no pinned input changed); gpu_pass files (not touched this round). Not mutated: dropping the `resolved` guard. A late projection after teardown is not observable by a bounded test without a hook inside `resolve`.
+
+### Configuration audit (round 1)
+
+No profile value, `configs/` key or default added or changed; the bound is the existing `runtime.teardown_timeout_s`. Retained literals: the placeholder text `"decode failure (diagnostic pending)"` (`protocol-bound`: diagnostic wording); `TEARDOWN_S`, `RETURN_S`, `WAIT_S` in the new test (`test-only`).
+
+### Noticed, not done (round 1)
+
+- `storage/completion.py` `Completion.fail` renders (`detached_failure`) before publishing `finished`. This is the case on base too, and the waiter is bounded by its own deadline and the owner's cutoff. Out of this diff's class (it signals no stop).
+- The `test_r8_3` `timing.unsettled` leak (P3, pre-existing) was left untouched as the brief asked.
+
+### Handoff (round 1)
+
+- **Current status:** P2 CIFIX6-RV1 fixed and tested locally; not committed; the Linux arms still need CI.
+- **What was already done:** root cause; callback-free slot before the stop, rendering after it; regression test that fails on `c4f60a6`; importer suites, 10x loop, 4 mutants, ruff, format, mypy.
+- **What the next agent must do:** re-review the delta `c4f60a6..` (`decode/run.py`, `tests/stages/test_cifix6_bounded_fail.py`); the PM commits and runs CI on both platforms.
+- **What must not be repeated:** never call an exception's rendering (`str`, `repr`, `detached_failure`) before a stop is signalled; reserve with `trusted_failure`.
