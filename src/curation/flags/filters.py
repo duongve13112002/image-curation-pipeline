@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from fractions import Fraction
 from typing import Any
@@ -343,10 +343,34 @@ _SIMPLE: dict[str, Callable[[FilterSettings, Inputs], list[FlagRow]]] = {
 }
 
 
-def compute_flags(settings: FlagsSettings, x: Inputs) -> FlagsResult:
+# protocol-bound (T-030 Part 3): the filters whose cut depends on the other images of the run (`lowest_fraction`), so
+# they must see every content; and, below, the S2 score signals each filter reads under a profile. `curation.schedule`
+# derives the lazy partition from these two declarations; a test runs every filter on a recording `scores` mapping and
+# fails when a filter reads a signal this table does not name.
+RUN_RELATIVE = frozenset({"blur", "compression"})
+
+
+def filter_signals(f: FilterSettings) -> tuple[str, ...]:
+    """The `scores.signal` values filter `f` reads; empty for a filter of decode-pass features or of no model."""
+    if f.name == "blur":
+        return tuple(s for s in f.signals if s == "iqa")
+    if f.name == "watermark":
+        return ("watermark_p",)
+    if f.name == "text_heavy":
+        return (f.signal,) if f.signal is not None else ()
+    if f.name == "nsfw":
+        return NSFW_SIGNALS
+    return ()
+
+
+def compute_flags(settings: FlagsSettings, x: Inputs, only: Collection[str] | None = None) -> FlagsResult:
+    """Every enabled filter, then `possible_dup`. `only` (the lazy election, T-030 Part 3): the filters outside it
+    are skipped without an outcome; `possible_dup` always runs. None runs them all."""
     rows: list[FlagRow] = []
     outcomes: list[FilterOutcome] = []
     for name, f in settings.filters.items():
+        if only is not None and name not in only:
+            continue
         if not f.enabled:
             outcomes.append(FilterOutcome(name, "disabled"))
             continue

@@ -23,13 +23,14 @@ from curation.concepts.tree.relations import Decision
 from curation.decode import IndexStale
 from curation.decode.index import index_digest, read_index
 from curation.decode.shard import STAGE as DECODE_STAGE
+from curation.flags.errors import FlagsError
 from curation.flags.tables import ALL_SHARD as S5_ALL_SHARD
 from curation.flags.tables import FLAGS_FILE as S5_FLAGS_FILE
 from curation.flags.tables import FLAGS_STAGE as S5_FLAGS_STAGE
 from curation.flags.tables import REP_FILE as S5_REP_FILE
 from curation.flags.tables import REP_STAGE as S5_REP_STAGE
 from curation.flags.tables import rep_shard_id
-from curation.router import RouterInputError, RouterPopulationError, RoutingReader
+from curation.router import RouterError, RouterInputError, RouterPopulationError, RoutingReader
 from curation.storage import ShardState, Storage, shard_id_for
 from curation.vlm.chunk_sets import chunk_set_status, chunk_shard_id, unknown_chunk_set_message
 from curation.vlm.stage import build_queue
@@ -187,15 +188,30 @@ class StorageDecisionInputs:
         *,
         chunk_set: str | None,
         rep_stage_hash: str,
+        lazy: Callable[[], tuple[ShardState, ShardState]] | None = None,
+        routing: Callable[[RoutingReader], Callable[[], tuple[list[pa.Table], str]]] | None = None,
     ) -> None:
         """`rep_stage_hash` is the stage hash S5 commits the representative table under for THIS profile (`rep_hash`,
-        `flags/run.py`); the table is data-root wide, so it is read only when its state carries that hash (R-031)."""
+        `flags/run.py`); the table is data-root wide, so it is read only when its state carries that hash (R-031).
+        `lazy` (`gpu_pass.schedule.mode: lazy` only, T-030 Part 3): returns the (election, `flags`) states when the
+        whole lazy chain is current, or raises; the two tables are then read only from those attempts. `routing`
+        (required with `lazy`): wraps this reader's `RoutingReader` into the current-routing reader S7 uses
+        (`router.run.CurrentRoutingReader`), so S8 and every consumer of its digest refuse a routing older than
+        the election."""
+        if (lazy is None) != (routing is None):
+            raise DecisionInputError(
+                "the lazy chain check and the current-routing reader are given together (lazy) or not at all (eager)"
+            )
         self.store, self.source_ids, self.concepts = store, tuple(source_ids), concepts
+        self._lazy = lazy
         self.chunk_set = chunk_set  # `vlm.stage.chunk_set`: required (no default), None is the unnamed layout
         self.rep_stage_hash = rep_stage_hash
         self._relations = relations
         # one reader per run: the first read of the router index is checked and pinned, later reads must be that attempt
-        self._routing = RoutingReader(store, self.source_ids)
+        reader = RoutingReader(store, self.source_ids)
+        self._routing: Callable[[], tuple[list[pa.Table], str]] = (
+            reader if routing is None else routing(reader)
+        )
         self._rep_pinned: ShardState | None = None
         self._chains: dict[str, Any] = {}
         self._index: dict[str, list[Any]] = {}
@@ -214,7 +230,24 @@ class StorageDecisionInputs:
         state = self.store.read_state(stage, shard_id_for(stage, shard))  # the id the writing stage used
         if state is None:
             raise DecisionNotRun(f"the {what} stage has not committed")
+        if stage == FLAGS_STAGE:
+            self._lazy_check(state, 1, "`flags`")
         return state
+
+    def _lazy_check(self, state: ShardState, which: int, what: str) -> None:
+        """Lazy schedule: the committed state must be the one the freshness chain finds current now (election: 0,
+        `flags`: 1), so a `flags` table made from an older election is never decided on. Nothing under eager."""
+        if self._lazy is None:
+            return
+        try:
+            current = self._lazy()[which]
+        except FlagsError as exc:
+            raise DecisionNotRun(str(exc)) from exc
+        if current.attempt_id != state.attempt_id:
+            raise DecisionInputError(
+                f"the {what} table changed while it was checked (attempt {current.attempt_id} is current, "
+                f"{state.attempt_id} was read); run the stage again"
+            )
 
     def _rep_state(self) -> ShardState:
         """The representative state of this run: the first call reads the committed state, refuses it unless it was built
@@ -233,6 +266,7 @@ class StorageDecisionInputs:
                 f"the representative table changed during this run (attempt {pinned.attempt_id} was read first, "
                 f"{state.attempt_id} is committed now); run the stage again"
             )
+        self._lazy_check(state, 0, "representative")
         self._rep_pinned = state
         return state
 
@@ -329,14 +363,19 @@ class StorageDecisionInputs:
         return table
 
     def _read_routing(self) -> tuple[list[pa.Table], str]:
-        """The checked and pinned router index (`RoutingReader`). A population refusal is a failure of the step, never a
-        `not_run`: the router did run, for another population."""
+        """The checked and pinned router index (`RoutingReader`; under lazy bound to the current routing). A population
+        refusal is a failure of the step, never a `not_run`: the router did run, for another population. Under lazy
+        the currency check also loads the S6 calibrators: one it cannot load (`RouterError`) leaves S8 `not_run`."""
         try:
             return self._routing()
         except RouterPopulationError as exc:
             raise DecisionPopulationError(str(exc)) from exc
         except RouterInputError as exc:
             raise DecisionNotRun(str(exc)) from exc
+        except RouterError as exc:
+            if self._lazy is None:
+                raise
+            raise DecisionNotRun(f"the routing cannot be checked against the current inputs: {exc}") from exc
 
     def routing(self) -> list[pa.Table]:
         return self._read_routing()[0]

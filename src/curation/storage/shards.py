@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Any
 
 from .adopt import ADOPT, ADOPTED_REASON, StageAdoption, classify
 from .base import AtomicWriter, ObjectInfo, WriteResult, write_bytes
-from .errors import CommitError, ObjectNotFound, StateFileError, StorageError
+from .errors import CommitError, ObjectNotFound, ReadOnlyError, StateFileError, StorageError
 from .keys import (
     ATTEMPT_ID,
     REGISTRY,
@@ -113,8 +113,10 @@ class ShardWriter:
     @contextmanager
     def open(self, name: str) -> Iterator[AtomicWriter]:
         """A sink for one data file; committed when the block ends normally."""
-        self._begin()
         key = self.key_of(name)
+        if self._store.read_only:
+            raise ReadOnlyError("write", key, self._store.backend.name)
+        self._begin()
         writer = self._store.backend.open_writer(key)
         try:
             yield writer
@@ -152,6 +154,7 @@ class ShardWriter:
     def commit(self) -> ShardState:
         """Exclude a competing manifest or sweep throughout the landed checks and final publication."""
         try:
+            self._store.require(self._store.commit_capability)
             self._begin()
             with self._store.authority.claim(
                 "publish",
@@ -176,7 +179,6 @@ class ShardWriter:
 
     def _publish(self) -> ShardState:
         store = self._store
-        store.require(store.commit_capability)
         results = dict(self._results)
         try:
             check_case_collisions(results)

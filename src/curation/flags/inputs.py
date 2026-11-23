@@ -11,6 +11,7 @@ import hashlib
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from functools import cached_property
 from typing import Any, Protocol, TypeVar
 
 import numpy as np
@@ -19,14 +20,14 @@ from numpy.typing import NDArray
 from curation.decode import IndexStale
 from curation.decode.index import index_digest, read_index
 from curation.decode.shard import STAGE as DECODE_STAGE
+from curation.dedup.errors import DedupError
 from curation.dedup.tables import CLUSTERS_FILE, CLUSTERS_STAGE, EDGES_FILE, KIND_POSSIBLE
-from curation.gpu_pass.errors import GpuPassInputError, GpuPassStale
+from curation.gpu_pass.errors import GpuPassError, GpuPassInputError, GpuPassStale
 from curation.gpu_pass.plan import STAGE as GPU_STAGE
 from curation.gpu_pass.plan import plan_jobs
 from curation.gpu_pass.reader import check_current
 from curation.gpu_pass.tables import SCORES_FILE
-from curation.storage import ShardState, Storage, shard_id_for
-from curation.storage.errors import StorageError
+from curation.storage import ShardState, Storage, StorageError, shard_id_for
 from curation.storage.pool import BoundedPool, Unsettled
 
 from .errors import FlagsInputError
@@ -37,6 +38,7 @@ F64 = NDArray[np.float64]
 I64 = NDArray[np.int64]
 B8 = NDArray[np.bool_]
 T = TypeVar("T")
+S4Check = Callable[[], ShardState]  # the pinned S4 clusters state when S4 is current, else an error
 
 
 @dataclass
@@ -97,6 +99,25 @@ def _put(h: Any, part: str) -> None:
     h.update(raw)
 
 
+# (source id, decode index digest, per S2 shard: shard id, input digest, attempt id, stage hash)
+SourceParts = tuple[str, str, Sequence[tuple[str, str, str, str]]]
+
+
+def inputs_digest(sources: Sequence[SourceParts], clusters_attempt: str | None) -> str:
+    """The digest of the stored inputs of S5: every source's decode index and S2 shard states, then the S4 clusters
+    attempt. One recipe for the eager reader (states read as it goes) and the lazy chain (pinned states)."""
+    h = hashlib.sha256()
+    _put(h, "flags.inputs.v1")
+    for source, decode, shards in sources:
+        _put(h, source)
+        _put(h, decode)
+        for shard in shards:
+            for part in shard:
+                _put(h, part)
+    _put(h, "no clusters" if clusters_attempt is None else clusters_attempt)
+    return "sha256:" + h.hexdigest()
+
+
 def _file(state: ShardState, name: str) -> str | None:
     return next((f.key for f in state.files if f.key.rpartition("/")[2] == name), None)
 
@@ -125,17 +146,36 @@ def _pooled(store: Storage, workers: int, fn: Callable[[Any], T], items: Sequenc
 
 
 class StorageFlagInputs:
-    """Reads `features`, `files`, `scores` and the S4 tables of every configured source through the stage readers."""
+    """Reads stage inputs and pins one S4 state for the lifetime of this reader."""
 
-    def __init__(self, store: Storage, settings: FlagsSettings) -> None:
+    def __init__(self, store: Storage, settings: FlagsSettings, *, s4: S4Check | None = None) -> None:
         self.store, self.settings = store, settings
+        self._s4 = s4
 
     # ---- freshness ------------------------------------------------------------------------------------------
-    def clusters_state(self) -> ShardState | None:
+    def _read_clusters_state(self) -> ShardState | None:
         try:
             return self.store.read_state(CLUSTERS_STAGE, shard_id_for(CLUSTERS_STAGE, ALL_SHARD))
         except Exception as exc:  # an unreadable state file is a stale input, not a crash of the stage
             raise FlagsInputError(f"{CLUSTERS_STAGE} state: {exc}; run S4 again") from exc
+
+    @cached_property
+    def _checked_clusters(self) -> ShardState | None:
+        # Both eager phases share this reader. Check the S4 chain once and use the same state for both.
+        if self._read_clusters_state() is None:
+            return None
+        if self._s4 is None:
+            raise FlagsInputError("committed S4 clusters require the S4 currency check")
+        try:
+            return self._s4()
+        except (DedupError, GpuPassError, IndexStale, LookupError, StorageError) as exc:
+            raise FlagsInputError(f"S4 clusters are not current: {exc}; run S4 again") from exc
+
+    def clusters_state(self) -> ShardState | None:
+        checked = self._checked_clusters
+        if self._read_clusters_state() != checked:
+            raise FlagsInputError("S4 clusters changed while S5 was reading them; run S5 again")
+        return checked
 
     def clusters_attempt(self) -> str | None:
         state = self.clusters_state()
@@ -143,8 +183,7 @@ class StorageFlagInputs:
 
     def digest(self) -> str:
         s = self.settings
-        h = hashlib.sha256()
-        _put(h, "flags.inputs.v1")
+        sources: list[SourceParts] = []
         for source in s.source_ids:
             try:
                 check_current(self.store, s.gpu_pass, source)
@@ -152,17 +191,15 @@ class StorageFlagInputs:
                 decode = index_digest(read_index(self.store, source))
             except (GpuPassStale, GpuPassInputError, IndexStale, LookupError) as exc:
                 raise FlagsInputError(f"source {source!r}: {exc}; run the earlier stage first") from exc
-            _put(h, source)
-            _put(h, decode)
+            shards: list[tuple[str, str, str, str]] = []
             for job in jobs:
                 state = self.store.read_state(GPU_STAGE, job.shard_id)
                 if state is None:
                     raise FlagsInputError(f"source {source!r}: shard {job.shard_id} has no GPU-pass state")
-                for part in (job.shard_id, job.input_digest, state.attempt_id, state.stage_hash):
-                    _put(h, part)
+                shards.append((job.shard_id, job.input_digest, state.attempt_id, state.stage_hash))
+            sources.append((source, decode, shards))
         clusters = self.clusters_state()
-        _put(h, "no clusters" if clusters is None else clusters.attempt_id)
-        return "sha256:" + h.hexdigest()
+        return inputs_digest(sources, None if clusters is None else clusters.attempt_id)
 
     # ---- tables ---------------------------------------------------------------------------------------------
     def _decode_tables(self, source: str, name: str) -> list[Any]:

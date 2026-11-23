@@ -328,7 +328,7 @@ def test_r6_6_the_timings_close_never_replaces_the_first_terminal(
         summary, close = KeyboardInterrupt("in the summary"), SystemExit(7)
     closed: list[str] = []
 
-    def summarize(store: Any, run_id: str) -> Any:
+    def summarize(store: Any, run_id: str, schedule: Any) -> Any:
         raise summary
 
     def close_store(run_id: str) -> None:
@@ -340,6 +340,8 @@ def test_r6_6_the_timings_close_never_replaces_the_first_terminal(
     monkeypatch.setattr("curation.storage.StorageSettings.from_config", staticmethod(lambda config: object()))
     monkeypatch.setattr("curation.storage.Storage.open", staticmethod(lambda settings, root, run_id: store))
     monkeypatch.setattr("curation.timing.summarize", summarize)
+    # the schedule of the report is read from the profile (T-030 Part 3); the profile is a double here
+    monkeypatch.setattr(main_mod, "_schedule", lambda store, config: object())
     args = argparse.Namespace(project_root=tmp_path, profile=tmp_path / "profile.yaml", run_id="r1")
     with pytest.raises(KeyboardInterrupt) as raised:
         main_mod._timings(args)

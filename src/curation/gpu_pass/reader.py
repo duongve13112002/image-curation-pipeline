@@ -15,7 +15,7 @@ from typing import Any
 from curation.storage import ShardState, StageAdoption, Storage, is_current
 
 from .adopt import adoption_of
-from .errors import GpuPassStale
+from .errors import GpuPassInputError, GpuPassStale
 from .plan import STAGE, ShardJob, plan_jobs
 from .settings import GpuPassSettings
 from .stagehash import stage_hash_of
@@ -47,6 +47,21 @@ def read_tables(
         if key is None:
             raise GpuPassStale(f"shard {job.shard_id} lists no file {file_name!r}")
         yield job, store.read_table(state, key)
+
+
+def schedule_verified(store: Storage, settings: GpuPassSettings) -> tuple[bool, str]:
+    """(True, "") when every planned image shard of every source is committed under this profile's `gpu_pass` hash
+    (under `lazy`: the early pass; link L0 of the freshness chain), else (False, why). The schedule mode is part of
+    that hash under `lazy` and absent under `eager`, so a root scored in the other mode is never verified. Evidence
+    for the timing report: reads the decode index and state files, raises nothing for a stale or missing input."""
+    from curation.decode import IndexStale
+
+    try:
+        for source_id in settings.source_ids:
+            check_current(store, settings, source_id)
+    except (GpuPassStale, GpuPassInputError, IndexStale, LookupError) as exc:  # no decode index: not verified
+        return False, str(exc)
+    return True, ""
 
 
 def check_current(store: Storage, settings: GpuPassSettings, source_id: str) -> None:

@@ -504,3 +504,58 @@ def test_s6_a_representative_no_score_shard_holds_is_routed_uncertain_and_report
     fixed = route(store, inputs, write=False)
     assert fixed.unrouted == [] and "REPRESENTATIVE_UNROUTED" not in fixed.warnings
     assert rows_of(store)["k2"]["band"] == "absent"
+
+
+def test_t030p3_a_bound_reader_reads_only_the_index_of_the_routing_the_check_validated(
+    store: Storage,
+) -> None:
+    """T-030 Part 3, fix round 1 (review finding P3C2): `RoutingReader(current)` accepts the index only when it lists
+    exactly the (source, shard, attempt) triples `routing_current` validated, under the current stage hash, and the
+    orphan shard only when its digest is the one of the current base inputs and of the clusters it holds."""
+    import dataclasses
+    from types import SimpleNamespace
+    from typing import cast
+
+    from curation.router.run import ORPHAN_SHARD, ORPHAN_SOURCE, RoutingReader, routing_current
+    from curation.storage import shard_id_for
+
+    base = scenario()
+    inputs = HoldsNothingOf(base.reps, base.scores, base.keywords, healthy={2: False})
+    inputs.lost = {"dog/k2.jpg"}
+    settings = s6_settings()
+    route(store, inputs, settings)
+    ids = [s.id for s in settings.sources]
+    current = routing_current(store, settings, inputs)
+    assert len(current.shards) >= 1
+
+    def read(bound: Any) -> tuple[list[pa.Table], str]:
+        return RoutingReader(store, ids)(bound)
+
+    tables, digest = read(current)
+    assert sum(t.num_rows for t in tables) == 9  # the planned shards and the orphan shard (k2)
+    assert read(None)[1] == digest  # the unbound (eager) read is the same index
+    with pytest.raises(RouterInputError, match="unrouted representatives"):
+        read(dataclasses.replace(current, base_digest="sha256:other-inputs"))
+    first = current.shards[0]
+    unbound = (
+        dataclasses.replace(current, shash="sha256:other-profile"),
+        dataclasses.replace(current, shards=current.shards[1:]),  # the index lists an unvalidated shard
+        dataclasses.replace(current, shards=(*current.shards, first)),  # a validated shard the index lacks
+        dataclasses.replace(current, shards=((first[0], first[1], "another-attempt"), *current.shards[1:])),
+    )
+    for bad in unbound:
+        with pytest.raises(RouterInputError, match="of another S6 run"):
+            read(bad)
+    # the orphan entry: at most one, after the planned ones, under the orphan shard id
+    index = cast(Any, SimpleNamespace(stage_hash=current.shash))  # LABELLED DOUBLE of the index state
+    entries = [{"source_id": s, "shard_id": i, "attempt_id": a} for s, i, a in current.shards]
+    orphan = {"source_id": ORPHAN_SOURCE, "shard_id": shard_id_for(ORPHAN_SHARD), "attempt_id": "x"}
+    RoutingReader._check_current(index, entries, current)
+    RoutingReader._check_current(index, [*entries, orphan], current)
+    for listed in (
+        [*entries, orphan, orphan],
+        [orphan, *entries],
+        [*entries, {**orphan, "shard_id": "other"}],
+    ):
+        with pytest.raises(RouterInputError, match="of another S6 run"):
+            RoutingReader._check_current(index, listed, current)

@@ -393,6 +393,19 @@ def score_run(
 
 
 # ---- export of a run's tables (reads the run's Storage through the pipeline's own readers) --------------------------
+def refuse_lazy(values: Mapping[str, Any]) -> None:
+    """T-030 Part 3: the export reads the scores of every content (`StorageFlagInputs`). A lazy root holds the late
+    heads' scores for the representatives only, so its export would be a biased subset: refused, naming the key."""
+    from curation.profile.config import SCHEDULE_PATH, schedule_mode
+    from curation.profile.enums import SCHEDULE_EAGER, SCHEDULE_LAZY
+
+    if schedule_mode(values) == SCHEDULE_LAZY:
+        raise SpecError(
+            f"{SCHEDULE_PATH} is '{SCHEDULE_LAZY}': this export reads every content's scores; run it on a root "
+            f"scored with {SCHEDULE_PATH}: {SCHEDULE_EAGER}"
+        )
+
+
 def export_run(
     profile: Path, project_root: Path, chunk_set: str | None, out: Path, run_id: str
 ) -> dict[str, int]:
@@ -402,6 +415,7 @@ def export_run(
     chunks and the answer store (S7) and the ledger objects. NOT RUN in this task (no pipeline run exists yet): only the
     scorers above are tested, on synthetic tables."""
     from curation.concepts.inputs import read_listed_table
+    from curation.dedup import DedupSettings, current_clusters
     from curation.fit.cal_inputs import _vlm_calls
     from curation.flags.inputs import StorageFlagInputs
     from curation.flags.settings import FlagsSettings
@@ -415,10 +429,14 @@ def export_run(
 
     root = project_root.resolve()
     config = load_profile(profile, project_root=root, mode="route")
+    refuse_lazy(config.values)  # before the store is opened
     store = open_store(profile_storage(profile, project_root), project_root, run_id)
     out.mkdir(parents=True, exist_ok=True)
     try:
-        inputs = StorageFlagInputs(store, FlagsSettings.from_config(config)).load()
+        dedup = DedupSettings.from_config(config)
+        inputs = StorageFlagInputs(
+            store, FlagsSettings.from_config(config), s4=lambda: current_clusters(store, dedup)
+        ).load()
         node_signals: dict[str, dict[int, float]] = {
             "blur_lap": dict(enumerate(inputs.blur_lap.tolist())),
             "bytes_per_pixel": dict(enumerate(inputs.bytes_per_pixel.tolist())),

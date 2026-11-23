@@ -771,6 +771,7 @@
         "prefetch_batches",
         "prepared_buffer_mb",
         "profiling",
+        "schedule",
         "shard_timeout_s",
         "worker_stop_s",
         "heads"
@@ -788,6 +789,12 @@
           "properties": {
             "sample_s": {"anyOf": [{"type": "number", "exclusiveMinimum": 0, "maximum": 2147483.647}, {"type": "null"}]}
           }
+        },
+        "schedule": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mode"],
+          "properties": {"mode": {"enum": ["eager", "lazy"]}}
         },
         "shard_timeout_s": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"enum": ["design_required"]}]},
         "worker_stop_s": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"enum": ["design_required"]}]},

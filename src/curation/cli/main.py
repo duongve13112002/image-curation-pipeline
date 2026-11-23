@@ -21,6 +21,7 @@ import threading
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
+from typing import Any
 
 from curation import cancel, exit_record
 from curation.profile import ProfileError, load_profile
@@ -389,6 +390,23 @@ def _run(mode: str, args: argparse.Namespace, runners: Runners | None) -> int:
     return code
 
 
+def _schedule(store: Any, config: Any) -> Any:
+    """The schedule of the timing report: the mode is the profile's `gpu_pass.schedule.mode` (never inferred from the
+    rows on the root), `verified` when the stored early S2 shards were made under this profile. A profile whose S2
+    settings cannot be built (a template) still reports its mode, as not verified."""
+    from curation.gpu_pass import GpuPassSettings
+    from curation.gpu_pass.reader import schedule_verified
+    from curation.profile.config import schedule_mode
+    from curation.timing import Schedule
+
+    mode = schedule_mode(config.values)
+    try:
+        verified, why = schedule_verified(store, GpuPassSettings.from_config(config))
+    except (ProfileError, ValueError) as exc:
+        verified, why = False, f"the S2 settings of the profile could not be built: {exc}"
+    return Schedule(mode, verified, why)
+
+
 def _timings(args: argparse.Namespace) -> int:
     """Write `timings/<run_id>/timings.parquet` under the data root and print the summary (evidence, no stage)."""
     from curation.storage import Storage, StorageError, StorageSettings
@@ -403,7 +421,7 @@ def _timings(args: argparse.Namespace) -> int:
         return _refuse(str(exc))
     failure: BaseException | None = None
     try:
-        key, lines = summarize(store, args.run_id)
+        key, lines = summarize(store, args.run_id, _schedule(store, config))
     except BaseException as exc:  # noqa: BLE001 - raised below, after the close
         late: BaseException | None = None
         try:

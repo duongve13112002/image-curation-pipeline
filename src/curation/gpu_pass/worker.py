@@ -18,6 +18,7 @@ from .adapters import AdapterFactory
 from .environment import pin_caches
 from .errors import ArtifactError, ModelContractError, ModelLoadError, VramBudgetExceeded
 from .host import ModelHost, pack_groups
+from .passes import PassSpec
 from .plan import ShardJob
 from .settings import GpuPassSettings
 from .shard import ShardProcessor
@@ -40,6 +41,8 @@ class WorkerArgs:
     settings: GpuPassSettings
     stage_hash: str
     adapter_factory: AdapterFactory
+    # None: the early pass of `settings` under `stage_hash`, as before the field existed (`gpu_pass/passes.py`)
+    spec: PassSpec | None = None
     writer_session: str | None = None
     writer_fence: str | None = None
 
@@ -81,7 +84,7 @@ def worker_main(args: WorkerArgs, jobs: Any, results: Any) -> None:
         budget = settings.vram_budget_gb if args.compute == "gpu" else float("inf")
         groups = pack_groups(settings.models(), budget)
         label = f"{args.compute}:{args.device_index}" if args.device_index is not None else args.compute
-        processor = ShardProcessor(store, settings, args.stage_hash, host, groups, label)
+        processor = ShardProcessor(store, settings, args.stage_hash, host, groups, label, args.spec)
         results.put(("ready", wid))
         while True:
             message = jobs.get()

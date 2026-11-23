@@ -28,7 +28,7 @@ from .adopt import StageAdoption
 from .authority import CustodyRegistry, WriteAuthority
 from .base import AtomicWriter, ObjectInfo, Page, RangeReader, StorageBackend, write_bytes
 from .completion import Completion, StopClock
-from .errors import NotListedError, StorageConfigError, StorageError, StorageKeyError
+from .errors import NotListedError, ReadOnlyError, StorageConfigError, StorageError, StorageKeyError
 from .keys import (
     OWNED_ROOTS,
     is_owned_key,
@@ -207,33 +207,7 @@ class Storage:
             Path(project_root)
         )  # once: a relative root never meets a later cwd change
         counters = Counters()
-        scratch_root = scratch_directory(project_root, settings)
-        scratch = ScratchCache(scratch_root, settings.scratch, counters, sleep=sleep)
-        try:
-            loc = parse_location(settings.data_root)
-        except StorageKeyError as exc:
-            raise StorageConfigError(f"storage.data_root: {exc}") from None
-        backend: StorageBackend
-        if settings.backend == "posix":
-            if loc.kind != "path" or settings.posix is None:
-                raise StorageConfigError(
-                    f"storage.backend 'posix' needs a filesystem path, not {settings.data_root!r}"
-                )
-            root = _resolve_dir(project_root, settings.data_root, "storage.data_root")
-            if _nested(root, scratch_root):
-                raise StorageConfigError(
-                    "storage.scratch.path and storage.data_root must not contain one another"
-                )
-            root.mkdir(parents=True, exist_ok=True)
-            backend = PosixBackend(root, settings.posix, counters, sleep)
-        else:
-            if loc.kind != "uri" or settings.object is None:
-                raise StorageConfigError(
-                    f"storage.backend 'object' needs s3://bucket/prefix, not {settings.data_root!r}"
-                )
-            width = max(settings.read.parallel_reads, settings.write.parallel_writes)
-            client = build_client(settings.object, project_root, pool_connections=width)
-            backend = ObjectBackend(client, loc.bucket, loc.prefix, settings.object, counters, scratch, sleep)
+        scratch, backend = cls._backend(settings, project_root, counters, sleep, read_only=False)
         process_id = uuid.uuid4().hex  # processes of one run never share a probe prefix or a record
         try:
             authority = WriteAuthority(
@@ -272,6 +246,90 @@ class Storage:
         layer.process_id = process_id
         layer.run_id = run_id
         return layer
+
+    @classmethod
+    def open_read_only(
+        cls,
+        settings: StorageSettings,
+        project_root: Path,
+        *,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> Storage:
+        """The layer over an EXISTING data root for a reader that must leave it untouched (the B2 comparison of two
+        finished runs): no probe object and no run record are written under the root, and a missing posix root is
+        refused, never created. The layer holds a read-only backend and no other (`read_only=True`, fixed at
+        construction), so every call that would change the root is refused with `ReadOnlyError` before it resolves a
+        path or sends a request: `open_writer`, `delete`, `remove_empty_dir`, the files and the state of a
+        `shard_writer`, `sweep_orphans`, `store_time` (it writes a marker) and the run record of `close(run_id)`.
+        No commit capability is recorded either (`CapabilityError` on `require`). Close it with `close()`. The
+        scratch directory, which is never inside the data root, is still used by cached reads."""
+        project_root = fspath.resolve(Path(project_root))
+        counters = Counters()
+        scratch, backend = cls._backend(settings, project_root, counters, sleep, read_only=True)
+        capabilities: dict[str, probe_mod.Capability] = {}
+        if settings.backend == "object":
+            # A probe needs a written object. Ranged reads are what `open_listed` gates on; an endpoint that
+            # ignores the Range header fails the first such read with `StorageError` (`ObjectBackend.read_range`)
+            # instead of this record, and nothing is written on that path either.
+            capabilities["range_get"] = probe_mod.Capability(
+                probe_mod.SUPPORTED, "not probed: a read-only layer writes no probe object"
+            )
+        record = CapabilityRecord(settings.backend, "", capabilities, "")
+        try:
+            return cls(settings, backend, scratch, counters, record, project_root, read_only=True)
+        except BaseException:
+            backend.close()
+            raise
+
+    @staticmethod
+    def _backend(
+        settings: StorageSettings,
+        project_root: Path,
+        counters: Counters,
+        sleep: Callable[[float], None],
+        *,
+        read_only: bool,
+    ) -> tuple[ScratchCache, StorageBackend]:
+        """The scratch cache and the backend the profile selects. A run (`read_only` False) makes a missing posix
+        data root. A read-only layer gets a backend that refuses every mutation itself and creates nothing: a missing
+        root is a configuration error."""
+        scratch_root = scratch_directory(project_root, settings)
+        scratch = ScratchCache(scratch_root, settings.scratch, counters, sleep=sleep)
+        try:
+            loc = parse_location(settings.data_root)
+        except StorageKeyError as exc:
+            raise StorageConfigError(f"storage.data_root: {exc}") from None
+        if settings.backend == "posix":
+            if loc.kind != "path" or settings.posix is None:
+                raise StorageConfigError(
+                    f"storage.backend 'posix' needs a filesystem path, not {settings.data_root!r}"
+                )
+            root = _resolve_dir(project_root, settings.data_root, "storage.data_root")
+            if _nested(root, scratch_root):
+                raise StorageConfigError(
+                    "storage.scratch.path and storage.data_root must not contain one another"
+                )
+            if not read_only:
+                root.mkdir(parents=True, exist_ok=True)
+            elif not root.is_dir():
+                raise StorageConfigError(
+                    f"storage.data_root {settings.data_root!r} is not an existing directory"
+                )
+            return scratch, PosixBackend(root, settings.posix, counters, sleep, read_only=read_only)
+        if loc.kind != "uri" or settings.object is None:
+            raise StorageConfigError(
+                f"storage.backend 'object' needs s3://bucket/prefix, not {settings.data_root!r}"
+            )
+        width = max(settings.read.parallel_reads, settings.write.parallel_writes)
+        client = build_client(settings.object, project_root, pool_connections=width)
+        return scratch, ObjectBackend(
+            client, loc.bucket, loc.prefix, settings.object, counters, scratch, sleep, read_only=read_only
+        )
+
+    @property
+    def read_only(self) -> bool:
+        """True for a layer of `open_read_only`: its backend refuses every call that changes the data root."""
+        return bool(getattr(self.backend, "read_only", False))
 
     def close(self, run_id: str | None = None) -> None:
         """Fence admission once. The private closer retains the client until its last borrower returns."""
@@ -398,6 +456,8 @@ class Storage:
         return verify_shard(self, state)
 
     def sweep_orphans(self, stage: str, shard: str) -> SweepReport:
+        if self.read_only:
+            raise ReadOnlyError("write", state_key(stage, shard), self.backend.name)
         with self.lease(), self.authority.claim("sweep", state_key(stage, shard), uuid.uuid4().hex):
             return sweep_orphans(self, stage, shard)
 

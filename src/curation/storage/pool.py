@@ -17,7 +17,7 @@ from typing import Any, TypeVar
 
 from .. import cancel
 from ..teardown import RecordedInterrupt, detached_exit, is_genuine, terminal_in
-from .errors import StorageError
+from .errors import ReadOnlyError, StorageError
 
 T = TypeVar("T")
 R = TypeVar("R")
@@ -114,6 +114,8 @@ def detached_failure(exc: BaseException, preserve: tuple[type[Exception], ...] =
         if note is not None:
             result.add_note(note)
         return result
+    if type(exc) is ReadOnlyError:
+        return ReadOnlyError(exc.operation, exc.key, exc.backend)
     if isinstance(exc, cancel.Cancelled):
         return cancel.Cancelled("storage operation cancelled")
     if isinstance(exc, KeyboardInterrupt):
