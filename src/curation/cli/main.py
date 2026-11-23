@@ -155,9 +155,18 @@ def _poll_hook() -> None:
     """Called once per supervisor poll, before the presses are read. A labelled test seam; in production: nothing."""
 
 
+def _await(done: Callable[[], bool]) -> bool:
+    """One supervisor observation: True when `done`; otherwise wait for the next publication (a press, a body or
+    notice-writer end) or the `cancel.POLL_S` heartbeat, then False so the caller reads the presses."""
+    with cancel.publications:  # held from the check to the wait: no publication between them is lost
+        if not done():
+            cancel.wait_due(cancel.publications, None, heartbeat=cancel.POLL_S)
+        return done()
+
+
 def _supervise(command: Callable[[], int], *, hard: bool) -> int:
     """Run `command` as the command body and observe the presses. This thread never opens, closes, joins, imports or
-    writes to a stream: it polls the body's completion record every `cancel.POLL_S`, queues notices and, at the third
+    writes to a stream: it waits for the body's completion record or a press (`_await`), queues notices and, at the third
     handled press, runs the forced route. The caller's handler is restored on every return and raised result; at
     the hard process entry the forced route never returns."""
     global _pending, _notices
@@ -194,7 +203,9 @@ def _supervise(command: Callable[[], int], *, hard: bool) -> int:
         _pending = body
     try:
         body.start_disposable()
-        while not body.ended.wait(cancel.POLL_S):
+        # The press relay, the body end and the notice writer end all notify `cancel.publications`: a third press
+        # is acted on at its wake, not at the next heartbeat (fix round 3, class a).
+        while not _await(body.ended.is_set):
             _poll_hook()
             count = cancel.presses()
             if count >= cancel.FORCE_AT:
@@ -205,7 +216,7 @@ def _supervise(command: Callable[[], int], *, hard: bool) -> int:
         # same list this loop reads. Completion is accepted only once the notice writer has ended too (R6-2):
         # a blocked stream is waited for, and a third press still forces the exit meanwhile.
         notices.finish()
-        while not notices.wait(cancel.POLL_S):
+        while not _await(lambda: notices.settled):
             _poll_hook()
             if cancel.presses() >= cancel.FORCE_AT:
                 return _force(notices, restore, body, hard=hard)
@@ -292,8 +303,9 @@ def _publish_exit(
 
 
 def _force(notices: cancel.Notices, restore: Callable[[], None], body: Body, *, hard: bool) -> int:
-    """The forced route, on the supervisor, each step inside one `cancel.FORCED_STEP_S` deadline: close child
-    admission and kill every registered child without an exit code by handle; queue the report and wait for it to be
+    """The forced route, on the supervisor, every step inside the one forced cutoff `cancel.forced_deadline()` (the
+    first stop plus `runtime.teardown_timeout_s`; immediate before the clock is published): close child admission
+    and kill every registered child without an exit code by handle; queue the report and wait for it to be
     written. Then the hard exit (the recorder stays installed through it: a further press is only recorded), or, in
     process, the caller's handler is restored and 1 is returned while the command body stays the cleanup owner and
     a notice writer that has not ended stays recorded (`pending_notices`). A body that had ended when the third

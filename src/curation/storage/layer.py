@@ -22,7 +22,7 @@ from typing import IO, Any, TypeVar
 
 from .. import cancel, fspath
 from ..profile.paths import looks_absolute, resolve_location
-from ..teardown import rank
+from ..teardown import copy_diagnostic, rank
 from . import probe as probe_mod
 from .adopt import StageAdoption
 from .authority import CustodyRegistry, WriteAuthority
@@ -343,17 +343,15 @@ class Storage:
                     pool.fence(self._close_deadline)
                 _thread.start_new_thread(self._finish_close, (run_id,))
             while not self._close_done.is_set():
-                remaining = self._close_deadline - time.monotonic()
-                if remaining <= 0:
+                if not cancel.wait_due(cancel.publications, self._close_deadline):
                     self._abandon()
                     if self._close_error is None:
                         self._close_error = Unsettled(
                             f"unsettled storage close at cutoff {self._close_deadline}"
                         )
                     break
-                cancel.publications.wait(remaining)
             if self._close_error is not None:
-                raise self._close_error
+                raise copy_diagnostic(self._close_error)  # a repeated close never shares the sealed instance
 
     @contextmanager
     def lease(self) -> Iterator[None]:
@@ -628,11 +626,9 @@ class Storage:
             while True:
                 with cancel.publications:
                     while not ready and not ended:
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
+                        if not cancel.wait_due(cancel.publications, deadline):
                             self._abandon()
                             raise Unsettled(f"unsettled prefetch at cutoff {deadline}")
-                        cancel.publications.wait(remaining)
                     if not ready:
                         return
                     result = ready.popleft()
@@ -644,11 +640,9 @@ class Storage:
                 cancel.publications.notify_all()
                 cutoff = min(deadline, time.monotonic() + self.settings.teardown_timeout_s)
                 while not ended:
-                    remaining = cutoff - time.monotonic()
-                    if remaining <= 0:
+                    if not cancel.wait_due(cancel.publications, cutoff):
                         self._abandon()
                         raise Unsettled(f"unsettled prefetch release at cutoff {cutoff}")
-                    cancel.publications.wait(remaining)
             failures = ([error] if error is not None else []) + release_errors
             if failures:
                 raise rank(failures, what="releasing prefetched values failed")

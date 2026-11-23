@@ -44,12 +44,8 @@ from typing import Any
 
 from . import exit_record
 
-POLL_S = 0.2  # safety-bound: how often a waiting thread re-reads its predicate and the supervisor the presses
-# safety-bound: the bound of each step of the forced exit (close admission and kill, report drain), one monotonic
-# deadline per step whatever the number of children; an emergency bound after the user forced the exit, independent
-# of hardware, worker counts and every storage or worker budget (decision of the delta design verdict)
-FORCED_STEP_S = 5.0
-SWEEP_POLL_S = 0.05  # safety-bound: how often the forced exit re-reads exit codes inside its one deadline
+# safety-bound: heartbeat of an owner wait that has no nearer cutoff; `wait_due` never lets it pass a cutoff
+POLL_S = 0.2
 PARENT_POLL_S = 1.0  # safety-bound: how often a shielded worker checks that its parent is alive
 PARENT_GONE_EXIT = 3  # protocol-bound: exit code of a worker that ended because its parent disappeared
 CANCEL_AT, LIST_AT, FORCE_AT = 1, 2, 3  # protocol-bound: what the first, second and third handled press mean
@@ -216,6 +212,41 @@ def first_stop() -> float | None:
     """Monotonic time of the first request in this command, including a recorded signal."""
     events = _state.hits[:1] + _state.requests[:1]
     return min(events) if events else None
+
+
+def earliest(*cutoffs: float | None) -> float | None:
+    """The earliest of the applicable absolute cutoffs (monotonic seconds); None when none applies."""
+    known = [c for c in cutoffs if c is not None]
+    return min(known) if known else None
+
+
+def stop_cutoff(seconds: float | None, *, admitted: float | None = None) -> float | None:
+    """The earliest teardown cutoff of an owner wait: first recorded stop + `seconds` and, for a reservation that
+    is bounded from its admission (a pre-PID start, design 1021), `admitted` + `seconds`. Recompute it after every
+    wake: a stop recorded during the wait moves it earlier, never later."""
+    if seconds is None:
+        return None
+    stop = first_stop()
+    return earliest(
+        None if stop is None else stop + seconds, None if admitted is None else admitted + seconds
+    )
+
+
+def wait_due(
+    condition: threading.Condition, deadline: float | None, *, heartbeat: float | None = None
+) -> bool:
+    """The one timed owner wait of the stop and teardown paths (fix round 3, class a). The caller holds `condition`,
+    re-reads its state and recomputes `deadline` (absolute monotonic) after every return. Returns False without any
+    wait once the deadline is due; otherwise waits at most the remaining time (and at most `heartbeat`, which never
+    extends a cutoff) and returns True: a notification, the heartbeat or the deadline itself, re-read state."""
+    now = time.monotonic()
+    if deadline is not None and now >= deadline:
+        return False
+    span = None if deadline is None else deadline - now
+    if heartbeat is not None:
+        span = heartbeat if span is None else min(span, heartbeat)
+    condition.wait(span)
+    return True
 
 
 def bind_teardown(seconds: float) -> None:
@@ -656,10 +687,8 @@ class Children:
                 c.signal_pending or (c.handle is not None and c.code is None and not c.kill_error)
                 for c in entries
             ):
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
+                if not wait_due(publications, deadline):
                     break
-                publications.wait(remaining)
         lines: list[str] = []
         for child in self.snapshot():
             if child.handle is None:
@@ -913,6 +942,8 @@ class Notices:
             with self._lock:
                 ended.set()
                 self._lock.notify_all()
+            with publications:  # the supervisor waits on `publications` (`wait_due`), never on this event
+                publications.notify_all()
 
     def completion(self) -> Completion | None:
         with self._lock:
@@ -942,15 +973,16 @@ class Notices:
         """Wait, up to `deadline`, until every queued line was written."""
         with self._lock:
             while self._lines or self._writing:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
+                if not wait_due(self._lock, deadline):
                     return False
-                self._lock.wait(remaining)
             return not self._delivery_failed
 
     def close(self, deadline: float) -> bool:
         """End the writer after its queued lines; False when it had not ended at `deadline` (a blocked stream):
         the caller then keeps this object as the record of the unfinished writer."""
         self.finish()
-        remaining = deadline - time.monotonic()
-        return self.wait(remaining) if remaining > 0 else self.settled
+        with self._lock:
+            while self._ended is not None and not self._ended.is_set():
+                if not wait_due(self._lock, deadline):
+                    return False
+            return True

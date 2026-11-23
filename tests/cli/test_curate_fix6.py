@@ -178,7 +178,6 @@ def test_r6_2_a_forced_in_process_return_keeps_the_blocked_writer_under_a_record
         return oc.EXIT_FAILED
 
     monkeypatch.setattr(sys, "stderr", stream)
-    monkeypatch.setattr(cancel, "FORCED_STEP_S", 0.2)  # test-only: the bound of each forced step
     try:
         code = main_mod._supervise(command, hard=False)
         assert code == main_mod.EXIT_FORCED

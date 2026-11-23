@@ -34,7 +34,7 @@ from typing import Protocol
 
 from curation import cancel
 from curation.storage.pool import detached_failure
-from curation.teardown import terminal_in
+from curation.teardown import copy_diagnostic, terminal_in
 
 from .analyse import Analysis, analyse, configure_process, scoped_process, unknown_facts
 from .frames import StartFailure
@@ -182,18 +182,14 @@ class DecodePool:
                 _thread.start_new_thread(self._run, ())
                 while any(g.started is None and not g.retired and not g.failure for g in self._workers):
                     if self._failed:
-                        raise self._failed
-                    remaining = (
-                        min(
-                            g.reservation
-                            for g in self._workers
-                            if g.started is None and not g.retired and not g.failure
-                        )
-                        - time.monotonic()
+                        raise copy_diagnostic(self._failed)
+                    reservation = min(
+                        g.reservation
+                        for g in self._workers
+                        if g.started is None and not g.retired and not g.failure
                     )
-                    if remaining <= 0:
+                    if not cancel.wait_due(cancel.publications, reservation):
                         raise PoolError("decode worker start reservation expired")
-                    cancel.publications.wait(remaining)
             except BaseException:
                 self._fence(time.monotonic())
                 raise
@@ -209,7 +205,9 @@ class DecodePool:
         future = _Answer()
         with cancel.publications:
             if self._closed or self._failed is not None:
-                future.set_exception(self._failed or PoolError("the pool is closed"))
+                future.set_exception(
+                    copy_diagnostic(self._failed) if self._failed else PoolError("the pool is closed")
+                )
             elif not data:
                 future.set_result(Analysis(unknown_facts("non_image", None), None, None, 0))
             else:
@@ -278,7 +276,7 @@ class DecodePool:
                     if (self._manager_done and not pending) or now >= self._cutoff:
                         break
                     cutoff = min([self._cutoff, *(g.retirement for g in pending if g.retirement is not None)])
-                    cancel.publications.wait(cutoff - now)
+                    cancel.wait_due(cancel.publications, cutoff)
                 self.unsettled = tuple(self._abandoned.values())
                 if self.unsettled or not self._manager_done:
                     self._close_error = PoolError(f"decode pool unresolved at cutoff: {self.unsettled}")
@@ -298,7 +296,7 @@ class DecodePool:
                     )
                 self._sealed = True
             if self._close_error is not None:
-                raise self._close_error
+                raise copy_diagnostic(self._close_error)  # a repeated close never shares the sealed instance
 
     def __enter__(self) -> DecodePool:
         return self
@@ -318,12 +316,12 @@ class DecodePool:
         try:
             with cancel.publications:
                 while not self._closed:
-                    remaining = cancel.POLL_S
-                    self._observe_retirements(time.monotonic())
-                    for g in list(self._workers):
-                        remaining = min(remaining, self._scan(g))
+                    began = time.monotonic()
+                    self._observe_retirements(began)
+                    # each scan returns its time to the next due claim; `POLL_S` is only the idle heartbeat
+                    remaining = min([cancel.POLL_S, *(self._scan(g) for g in list(self._workers))])
                     if not self._closed:
-                        cancel.publications.wait(max(0.0, remaining))
+                        cancel.wait_due(cancel.publications, began + max(0.0, remaining))
         except BaseException as exc:
             hidden = terminal_in(exc)
             ranked = hidden if hidden is not None else exc

@@ -206,7 +206,7 @@ def test_j2_the_forced_sweep_reaches_a_registered_sibling_while_another_start_is
                 with cancel.children.starting("worker", "held") as held:  # a start that has not returned
                     assert f"running: worker sibling pid {sibling.pid}" in cancel.outstanding()
                     cancel.children.close()
-                    lines = cancel.children.sweep(time.monotonic() + cancel.FORCED_STEP_S)
+                    lines = cancel.children.sweep(time.monotonic() + 5.0)  # test-only sweep bound
                     # the registry lock is not held across the start: the sibling was reached, killed and confirmed
                     confirmed = [ln for ln in lines if "killed and confirmed" in ln]
                     assert len(confirmed) == 1 and f"pid {sibling.pid}" in confirmed[0], lines

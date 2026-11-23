@@ -60,11 +60,43 @@ def detached_exit(exc: SystemExit) -> tuple[int | None, str | None]:
 
 
 def copy_diagnostic(error: BaseException) -> BaseException:
-    """Give a caller its own already-projected error, so raising it cannot attach frames to custody."""
-    copied = type(error)(*error.args)
+    """The one rule for a failure that crosses an abandonment boundary (fix round 3, class c). Custody stores a copy
+    and every caller raises its own copy, so a raise never attaches caller frames to custody and no two callers
+    share an instance. The copy keeps the type, arguments, string notes and the value attributes (the value-only
+    `report`, `ReadOnlyError.operation`); it has no traceback, cause or context. A constructor that refuses the
+    stored arguments is bypassed, never called again."""
+    cls = type(error)
+    try:
+        copied = cls(*error.args)
+    except BaseException:
+        copied = cls.__new__(cls, *error.args)
+        copied.args = error.args
+    if hasattr(error, "__dict__") and hasattr(copied, "__dict__"):
+        copied.__dict__.update((k, v) for k, v in vars(error).items() if k != "__notes__")
     for note in getattr(error, "__notes__", ()):
-        copied.add_note(note)
+        if type(note) is str:
+            copied.add_note(note)
     return copied
+
+
+def settle_terminal(candidate: BaseException | None, projected: BaseException | None) -> BaseException | None:
+    """The one terminal-candidate rule (fix round 3, class b). A terminal result published by the producing lane
+    (`terminal_candidate`) decides the type and exit code; projection, which may have failed or rendered something
+    else, can only enrich an agreeing result. A disagreeing projection becomes a detached note on a copy of the
+    candidate. Without a candidate the projection stands."""
+    if candidate is None:
+        return projected
+    if projected is not None and type(projected) is type(candidate):
+        agrees = True
+        if isinstance(candidate, SystemExit) and isinstance(projected, SystemExit):
+            agrees = detached_exit(projected)[0] == detached_exit(candidate)[0]
+        if agrees:
+            return projected
+    settled = copy_diagnostic(candidate)
+    if projected is not None:
+        text = projected.args[0] if projected.args and type(projected.args[0]) is str else ""
+        settled.add_note(f"stage outcome projection: {type(projected).__name__}: {text}".rstrip(": "))
+    return settled
 
 
 def terminal_candidate(winner: BaseException) -> BaseException | None:
@@ -303,8 +335,7 @@ def observe_preflight(
                 deadline = min(deadline, operation_deadline)
             if finished_at is not None and finished_at <= deadline:
                 break
-            remaining = deadline - now
-            if remaining <= 0:
+            if not cancel.wait_due(cancel.publications, deadline):
                 sealed = True
                 if operation_deadline is not None and deadline == operation_deadline:
                     error_at_cutoff = OperationCutoff(
@@ -320,7 +351,6 @@ def observe_preflight(
                 error = Cancelled(f"{stage}: unsettled {operation} at teardown cutoff")
                 attach(error, row)
                 raise error
-            cancel.publications.wait(remaining)
     if failures:
         raise failures.pop()
     if discard is None and close_deadline is None:
@@ -366,6 +396,8 @@ class Body:
             # A completion record can outlive its caller; release the target after the call.
             self._target = _spent
             self.ended.set()
+            with cancel.publications:  # owners wait on `publications` (`cancel.wait_due`), never on `ended`
+                cancel.publications.notify_all()
 
     def start(self) -> None:
         """Run the body on a daemon thread named after the record. A start that raises an `Exception` leaves the
@@ -401,19 +433,24 @@ class Record(Protocol):
     def settled(self) -> bool: ...
 
 
-def wait_ended(bodies: Iterable[Record], *, poll_s: float = POLL_S, deadline: float | None = None) -> bool:
-    """Poll until every body is settled; False when `deadline` (monotonic) passed first. The predicate is re-read
-    every `poll_s`: nothing is taken from a join or from `is_alive()`."""
+def wait_ended(
+    bodies: Iterable[Record],
+    *,
+    poll_s: float = POLL_S,
+    deadline: float | Callable[[], float | None] | None = None,
+) -> bool:
+    """Wait until every body is settled; False when the deadline (monotonic) is due first. `deadline` may be a
+    callable, re-read after every wake, so a stop recorded during the wait moves the cutoff. A `Body` end, a stop
+    and a terminal publication notify `cancel.publications`; `poll_s` is only the heartbeat for a record that
+    does not notify, and never extends the cutoff. Nothing is taken from a join or from `is_alive()`."""
     records = list(bodies)
-    while True:
-        waiting = next((b for b in records if not b.settled), None)
-        if waiting is None:
-            return True
-        if deadline is not None and time.monotonic() >= deadline:
-            return False
-        remaining = poll_s if deadline is None else min(poll_s, deadline - time.monotonic())
-        if remaining > 0:
-            waiting.ended.wait(remaining)
+    with cancel.publications:
+        while True:
+            if all(b.settled for b in records):
+                return True
+            due = deadline() if callable(deadline) else deadline
+            if not cancel.wait_due(cancel.publications, due, heartbeat=poll_s):
+                return False
 
 
 @dataclass
@@ -451,9 +488,13 @@ class Teardown:
             kept = exc if is_interrupt(exc) else terminal_in(exc, outer) or exc
             if kept is not exc:
                 kept.add_note(f"hidden by: {describe(exc)}")
+            # custody keeps the failure without its stack: the stack's frames reach the caller through `f_back`,
+            # and failure -> traceback -> this frame -> self.failures is a cycle (fix round 3, class c)
+            kept.__traceback__ = None
             self.failures.append((name, kept))
             self._lines[id(kept)] = f"{name}: {describe(kept)}"
             self.diagnostics.append(self._lines[id(kept)])
+            del kept
 
     def ok(self, name: str) -> bool:
         return all(step != name for step, _ in self.failures)

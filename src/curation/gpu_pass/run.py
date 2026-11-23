@@ -832,18 +832,17 @@ def _settle_stage(
     with results.condition:
         if results.settle_deadline is not None:
             while not results.settled:
-                remaining = results.settle_deadline - time.monotonic()
-                if remaining <= 0:
+                if not cancel.wait_due(results.condition, results.settle_deadline):
                     raise GpuPassError("worker settlement is still in progress at cutoff")
-                results.condition.wait(remaining)
             if results.settle_failure is not None:
-                raise results.settle_failure
+                raise copy_diagnostic(results.settle_failure)  # each caller its own instance (RR2-3)
             return
         results.settle_deadline = deadline
     try:
         _finish_stage(lanes, results, launcher, report, deadline)
     except BaseException as exc:
-        results.settle_failure = exc
+        # custody keeps a detached copy, never the raised instance
+        results.settle_failure = copy_diagnostic(exc)
         raise
     finally:
         with results.condition:
@@ -864,10 +863,8 @@ def _finish_stage(
             lane.put_stop()
     with cancel.publications:
         while any(lane.started and lane.is_alive() and not lane.revoked for lane in lanes):
-            remaining = graceful - time.monotonic()
-            if remaining <= 0:
+            if not cancel.wait_due(cancel.publications, graceful):
                 break
-            cancel.publications.wait(remaining)
         for lane in lanes:
             if lane.child is not None:
                 lane.child.limit_status(deadline)
@@ -878,10 +875,8 @@ def _finish_stage(
         while any(
             lane.settling() or (lane.child is not None and lane.child.signal_pending) for lane in lanes
         ):
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            if not cancel.wait_due(cancel.publications, deadline):
                 break
-            cancel.publications.wait(remaining)
         now = time.monotonic()
         report.workers_alive = {
             lane.wid: lane.pid for lane in lanes if lane.pid is not None and lane.is_alive()
@@ -900,7 +895,7 @@ def _finish_stage(
                 if lane.child.signal_failure is not None:
                     effects.append(copy_diagnostic(lane.child.signal_failure))
             if lane.release_failure is not None:
-                effects.append(lane.release_failure)
+                effects.append(copy_diagnostic(lane.release_failure))
         report.unsettled = tuple(pending)
 
     primary = GpuPassError(f"unsettled worker teardown: {report.unsettled}") if report.unsettled else None
@@ -918,4 +913,5 @@ def _finish_stage(
         report.secondary.append(results.final_note)
     failure = cleanup.resolve(effects)
     if failure is not None:
-        raise failure
+        # the step failure stays in the cleanup record; the caller raises its own copy (class c, design B 1109)
+        raise copy_diagnostic(failure)

@@ -52,12 +52,17 @@ def _layer(log: list[str], **errors: BaseException) -> layer_mod.Storage:
     return layer
 
 
+def _detached_copy(raised: BaseException, original: BaseException) -> bool:
+    """Fix round 3, class c: the caller receives its own copy of the sealed close error, never the stored one."""
+    return raised is not original and type(raised) is type(original) and raised.args == original.args
+
+
 def test_p1_an_error_of_the_read_pool_close_still_closes_the_write_pool_and_the_client() -> None:
     log: list[str] = []
     failure = OSError("read pool close failed")
     with pytest.raises(OSError) as caught:
         _layer(log, read=failure).close()
-    assert log == ["read", "write", "backend"] and caught.value is failure
+    assert log == ["read", "write", "backend"] and _detached_copy(caught.value, failure)
 
 
 def test_p1_the_first_genuine_terminal_wins_and_the_other_errors_are_its_notes() -> None:
@@ -66,8 +71,8 @@ def test_p1_the_first_genuine_terminal_wins_and_the_other_errors_are_its_notes()
     layer = _layer(log, read=OSError("read failed"), write=Cancelled("stop"), backend=interrupt)
     with pytest.raises(KeyboardInterrupt) as caught:
         layer.close()
-    assert log == ["read", "write", "backend"] and caught.value is interrupt
-    notes = " | ".join(getattr(interrupt, "__notes__", []))
+    assert log == ["read", "write", "backend"] and _detached_copy(caught.value, interrupt)
+    notes = " | ".join(getattr(caught.value, "__notes__", []))
     assert "read failed" in notes and "Cancelled" in notes
 
 
@@ -76,8 +81,8 @@ def test_p1_a_cooperative_stop_outranks_an_ordinary_error_raised_before_it() -> 
     stop = Cancelled("stopped at a safe point")
     with pytest.raises(Cancelled) as caught:
         _layer(log, read=RuntimeError("first"), backend=stop).close()
-    assert log == ["read", "write", "backend"] and caught.value is stop
-    assert any("first" in note for note in getattr(stop, "__notes__", []))
+    assert log == ["read", "write", "backend"] and _detached_copy(caught.value, stop)
+    assert any("first" in note for note in getattr(caught.value, "__notes__", []))
 
 
 def test_p1_a_failed_record_write_still_closes_everything_and_is_the_error(
@@ -98,7 +103,7 @@ def test_p1_a_failed_record_write_still_closes_everything_and_is_the_error(
     monkeypatch.setattr(probe_mod, "record_key", lambda run_id, process_id: "k")
     with pytest.raises(RuntimeError) as caught:
         layer.close("run")
-    assert log == ["record", "read", "write", "backend"] and caught.value is failure
+    assert log == ["record", "read", "write", "backend"] and _detached_copy(caught.value, failure)
     assert any("write pool close failed" in note for note in getattr(failure, "__notes__", []))
 
 

@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from typing import Any
 
+from curation import cancel
 from curation.storage import ReadOnlyView, StageAdoption, Storage, StorageError, adopt_preflight
 from curation.storage.adopt import AdoptRefused
 from curation.storage.completion import StopClock
@@ -361,10 +362,12 @@ def _run_pass(store: Storage, settings: DecodeSettings, *, pool: DecodeBackend |
             while not stop.is_set():
                 safe_point(SAFE_POINT)
                 try:
-                    plans.put(None, timeout=poll_s)
+                    plans.put_nowait(None)
                     break
-                except queue.Full:
-                    continue
+                except queue.Full:  # a consumer frees a slot; a stop wakes this wait at once
+                    with cancel.publications:
+                        if not cancel.requested():
+                            cancel.wait_due(cancel.publications, None, heartbeat=poll_s)
         _pace(consumers, stop, poll_s)
         if not errors and not stop.is_set():  # every shard of every source has committed
 
@@ -491,7 +494,8 @@ def _pace(bodies: list[Body], stop: threading.Event, poll_s: float = QUEUE_POLL_
     boundary). The wait only observes: nothing is decided from a join or from `is_alive()`."""
     while not stop.is_set():
         safe_point(SAFE_POINT)
-        waiting = next((body for body in bodies if not body.settled), None)
-        if waiting is None:
-            return
-        waiting.ended.wait(poll_s)
+        with cancel.publications:  # a stop and every body end notify it; `poll_s` is the heartbeat for `stop`
+            if all(body.settled for body in bodies):
+                return
+            if not cancel.requested():
+                cancel.wait_due(cancel.publications, None, heartbeat=poll_s)

@@ -23,9 +23,9 @@ from curation.teardown import (
     attach,
     describe,
     detached_exit,
+    settle_terminal,
     terminal_candidate,
     terminal_in,
-    wait_ended,
 )
 
 from . import outcome as oc
@@ -359,25 +359,23 @@ def _run_wave(
         except Exception as exc:  # noqa: BLE001  the thread never ran: the step failed, nothing is unsettled
             by_name[s.name] = [oc.failed(s.name, exc)]
     asked = False
-    while True:
-        if not asked and (
-            terminal_at is not None
-            or any(b.ended.is_set() and (b.error is not None or b.result.stopped) for _, b in records)
-        ):
-            asked = True
-            if cancel.active():
-                cancel.request("a stage ended with a terminal result")
-        now = time.monotonic()
-        stop_at = cancel.first_stop()
-        if terminal_at is not None:
-            stop_at = min(stop_at, terminal_at) if stop_at is not None else terminal_at
-        next_check = now + cancel.POLL_S
-        if stop_at is not None and teardown_s is not None:
-            next_check = min(next_check, stop_at + teardown_s)
-            if now >= next_check:
+    # One owner wait (`cancel.wait_due`) on the condition that a stop, a terminal publication and a body end all
+    # notify: the cutoff is recomputed after every wake, so a stop armed during the wait shortens it (RR2-1).
+    with cancel.publications:
+        while True:
+            if not asked and (
+                terminal_at is not None
+                or any(b.ended.is_set() and (b.error is not None or b.result.stopped) for _, b in records)
+            ):
+                asked = True
+                if cancel.active():
+                    cancel.request("a stage ended with a terminal result")
+            if all(b.settled for _, b in records):
                 break
-        if wait_ended([b for _, b in records], deadline=next_check):
-            break
+            stop_at = cancel.earliest(cancel.first_stop(), terminal_at)
+            due = None if stop_at is None or teardown_s is None else stop_at + teardown_s
+            if not cancel.wait_due(cancel.publications, due, heartbeat=cancel.POLL_S):
+                break
     stopped = False
     for step, body in records:
         if step.name in by_name:
@@ -385,21 +383,24 @@ def _run_wave(
         ended = body.ended.is_set()
         if ended:
             clock.update(stage_times[step.name])
+        # the exit the stage published is authoritative whatever its projection did (RR2-2, `settle_terminal`)
+        candidate = candidates.get(step.name)
+        published = candidate if isinstance(candidate, SystemExit) else None
         if not ended:
-            candidate = candidates.get(step.name)
-            if isinstance(candidate, SystemExit):
-                terminals.append(candidate)
+            settled = settle_terminal(published, None)
             by_name[step.name] = [Outcome(step.name, oc.FAILED, "stage still running at teardown cutoff")]
             stopped = True
         elif body.error is not None:
+            settled = settle_terminal(published, None)
             by_name[step.name] = [Outcome(step.name, oc.FAILED, "stage outcome projection failed")]
             stopped = True
         else:
             projected: _StageResult = body.result
             by_name[step.name] = list(projected.outcomes)
             stopped |= projected.stopped
-            if projected.exit_error is not None:
-                terminals.append(projected.exit_error)
+            settled = settle_terminal(published, projected.exit_error)
+        if settled is not None:
+            terminals.append(settled)
     return stopped
 
 

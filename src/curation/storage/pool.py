@@ -16,7 +16,7 @@ from functools import partial
 from typing import Any, TypeVar
 
 from .. import cancel
-from ..teardown import RecordedInterrupt, detached_exit, is_genuine, terminal_in
+from ..teardown import RecordedInterrupt, copy_diagnostic, detached_exit, is_genuine, terminal_in
 from .errors import ReadOnlyError, StorageError
 
 T = TypeVar("T")
@@ -354,11 +354,11 @@ class BoundedPool:
                 stop = cancel.first_stop()
                 if stop is not None:
                     cutoff = min(cutoff, stop + self.teardown_timeout_s)
-                remaining = cutoff - time.monotonic()
-                if (exhausted and not pending) or remaining <= 0:
+                if exhausted and not pending:
                     break
                 try:
-                    state.condition.wait(remaining)
+                    if not cancel.wait_due(state.condition, cutoff):
+                        break
                 except (KeyboardInterrupt, SystemExit) as exc:
                     if interrupted is None:
                         interrupted = exc
@@ -382,7 +382,7 @@ class BoundedPool:
             if interrupted is not None:
                 raise interrupted
             if failures:
-                raise errors[min(failures)]
+                raise copy_diagnostic(errors[min(failures)])  # map state may outlive this caller
             return [values[i] for i in sorted(values)]
 
     @staticmethod
@@ -408,12 +408,10 @@ class BoundedPool:
                 state.closers += 1
             try:
                 while state.count > (state.closers if worker else 0) or (not worker and state.borrows):
-                    remaining = state.close_deadline - time.monotonic()
-                    if remaining <= 0:
+                    if not cancel.wait_due(state.condition, state.close_deadline):
                         for scope in state.borrows:
                             scope.revoked = True
                         raise Unsettled(f"unsettled {state.name} close at cutoff {state.close_deadline}")
-                    state.condition.wait(remaining)
                 if worker:
                     raise RuntimeError("cannot join current thread")
             finally:

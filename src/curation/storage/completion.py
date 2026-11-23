@@ -8,6 +8,7 @@ from concurrent.futures import Future
 from typing import Generic, TypeVar
 
 from curation import cancel
+from curation.teardown import copy_diagnostic
 
 from .pool import Unsettled, detached_failure
 
@@ -86,11 +87,10 @@ class Completion(Generic[T]):
                 limits = [d for d in (self.deadline, self.clock.cutoff) if d is not None]
                 if stop is not None:
                     limits.append(stop + self.clock.interval)
-                remaining = min(limits) - time.monotonic() if limits else self.clock.interval
-                if remaining <= 0:
+                due = cancel.earliest(*limits)
+                if not cancel.wait_due(cancel.publications, due, heartbeat=self.clock.interval):
                     self.discard()
                     raise Unsettled(f"unsettled {self.name} at cutoff {min(limits)}")
-                cancel.publications.wait(min(remaining, self.clock.interval))
 
     def wait_release(self) -> None:
         self._wait()
@@ -98,7 +98,7 @@ class Completion(Generic[T]):
     def value(self) -> T:
         self._wait(consuming=True)
         if self.error is not None:
-            raise self.error
+            raise copy_diagnostic(self.error)
         if self.discarded:
             raise Unsettled(f"{self.name} was discarded")
         return self.values[0]

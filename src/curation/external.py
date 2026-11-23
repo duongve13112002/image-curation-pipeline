@@ -292,17 +292,18 @@ class ExternalCommand:
             return [copy_diagnostic(error) for error in failures]
 
     def wait_started(self, teardown_s: float) -> None:
+        # The pre-PID reservation is bounded from admission (design 1021, 1078; F1): one cutoff, never re-armed.
+        admitted = time.monotonic()
         with cancel.publications:
             while not self.adopted and self.start_error is None:
                 if self.start_failed:
                     raise cancel.Cancelled(f"{self.name}: revoked before spawn")
-                stop = cancel.first_stop()
-                remaining = teardown_s if stop is None else stop + teardown_s - time.monotonic()
-                if remaining <= 0:
-                    self.limit_status(stop + teardown_s if stop is not None else time.monotonic())
+                cutoff = cancel.stop_cutoff(teardown_s, admitted=admitted)
+                assert cutoff is not None
+                if not cancel.wait_due(cancel.publications, cutoff):
+                    self.limit_status(cutoff)
                     self.kill()
                     raise cancel.Cancelled(f"{self.name}: start unsettled at teardown cutoff")
-                cancel.publications.wait(remaining)
             if self.start_error is not None:
                 # The starter delivers its own diagnostic; cleanup still owns subsequent faults.
                 error = self.start_error
@@ -327,7 +328,5 @@ class ExternalCommand:
                     return False
                 if self.settled:
                     return True
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
+                if not cancel.wait_due(cancel.publications, deadline):
                     return False
-                cancel.publications.wait(remaining)

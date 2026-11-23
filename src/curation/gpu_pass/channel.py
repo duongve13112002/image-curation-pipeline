@@ -233,10 +233,8 @@ class ResultChannel:
             if timeout > 0 and not (self.busy or self.items or self.error or self.parent_ready):
                 self._request("one", timeout)
             while self.busy and not (self.items or self.error or self.parent_ready):
-                remaining = deadline - time.monotonic()
-                if remaining <= 0 or cancel.requested():
+                if cancel.requested() or not cancel.wait_due(self.condition, deadline):
                     break
-                self.condition.wait(remaining)
             if self.items:
                 return self.items.popleft()
             if self.error is not None:
@@ -275,13 +273,13 @@ class ResultChannel:
                     if not requested and not self.busy:
                         self._request("final" if final is not None else "drain", remaining)
                         requested = True
+                    due = deadline
                     if final is not None and self.launcher is None:
-                        until_release = release_at - time.monotonic()
-                        if until_release <= 0:
+                        if time.monotonic() >= release_at:
                             self._start_release(final)
                         else:
-                            remaining = min(remaining, until_release)
-                    self.condition.wait(remaining)
+                            due = min(deadline, release_at)
+                    cancel.wait_due(self.condition, due)
                     continue
             for message in batch:
                 consume(message)
@@ -301,9 +299,9 @@ class ResultChannel:
         with self.condition:
             self._start_release(launcher)
             self.retire()
-        remaining = deadline - time.monotonic()
-        if remaining > 0:
-            self.released.wait(remaining)
+            # both release lanes notify this condition when they set `released`
+            while not self.released.is_set() and cancel.wait_due(self.condition, deadline):
+                pass
         with self.condition:
             failures = [copy_diagnostic(error) for error in self.release_errors]
             if not self.released.is_set():

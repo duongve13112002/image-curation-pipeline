@@ -17,6 +17,7 @@ from curation import cancel, exit_record
 from curation.storage.authority import fence_directory
 from curation.storage.layer import scratch_directory
 from curation.storage.pool import detached_failure
+from curation.teardown import copy_diagnostic
 
 from . import stdio
 from .errors import GpuPassError
@@ -62,20 +63,18 @@ class WorkerLane:
 
     def start(self, make_args: Callable[[], Any], results: Any, interval: float) -> None:
         self.interval = interval
-        deadline = time.monotonic() + interval
+        admitted = time.monotonic()
         self.thread_id = _thread.start_new_thread(self._serve, (make_args, results))
         with cancel.publications:
             while not self.started and not self.ended:
-                stop = cancel.first_stop()
-                cutoff = min(deadline, stop + interval) if stop is not None else deadline
-                remaining = cutoff - time.monotonic()
-                if remaining <= 0:
+                cutoff = cancel.stop_cutoff(interval, admitted=admitted)
+                assert cutoff is not None
+                if not cancel.wait_due(cancel.publications, cutoff):
                     self.retire_at = cutoff
                     self.kill()
                     raise GpuPassError(f"unsettled worker {self.wid} during {self.phase}")
-                cancel.publications.wait(remaining)
             if self.error is not None:
-                raise self.error
+                raise copy_diagnostic(self.error)
 
     def _serve(self, make_args: Callable[[], Any], results: Any) -> None:
         raw_jobs: Any = None
@@ -162,7 +161,7 @@ class WorkerLane:
 
     def put(self, message: tuple[Any, ...]) -> None:
         if self.error is not None:
-            raise self.error
+            raise copy_diagnostic(self.error)
         self.messages.put(message)
 
     @property

@@ -305,11 +305,9 @@ class WriteAuthority(CustodyRegistry):
                     if row.kind == "sweep" or (
                         row.kind == kind == "publish" and (row.turn, other) < (owner.turn, key)
                     ):
-                        remaining = admission - time.monotonic()
-                        if remaining <= 0:
-                            raise CommitError(f"unsettled {row.kind} of {target} at admission cutoff")
                         with cancel.publications:
-                            cancel.publications.wait(min(remaining, cancel.POLL_S))
+                            if not cancel.wait_due(cancel.publications, admission, heartbeat=cancel.POLL_S):
+                                raise CommitError(f"unsettled {row.kind} of {target} at admission cutoff")
                         break
                 else:
                     break

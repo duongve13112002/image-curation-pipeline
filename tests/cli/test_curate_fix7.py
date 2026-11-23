@@ -112,7 +112,6 @@ def test_r7_1_premortem_a_delivery_before_the_seal_forces_the_exit(monkeypatch: 
     monkeypatch.setattr(cancel, "seal", seal)
     monkeypatch.setattr(cancel, "Notices", notices)
     monkeypatch.setattr(main_mod, "_exit", hard_exit)
-    monkeypatch.setattr(cancel, "FORCED_STEP_S", 0.2)  # test-only: the bound of each forced step
     try:
         with pytest.raises(Exited):
             main_mod._supervise(_held_body(release), hard=True)
