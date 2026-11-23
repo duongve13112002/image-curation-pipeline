@@ -394,7 +394,8 @@ class Storage:
                 except BaseException as exc:
                     errors.append(exc)
             if errors:
-                failure = rank(errors, what="closing the storage layer failed")
+                # normalized here, on the disposable closer, after ranking (RR3-2): custody keeps a detached copy
+                failure = copy_diagnostic(rank(errors, what="closing the storage layer failed"))
         finally:
             with cancel.publications:
                 if self._close_error is None:

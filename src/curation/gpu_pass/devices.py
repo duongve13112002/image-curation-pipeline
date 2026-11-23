@@ -322,6 +322,7 @@ def device_baseline(
                 check.poll_s,
                 sleep=sleep,
                 clock=clock,
+                stop_s=settings.teardown_timeout_s,
             ),
             operation_deadline=time.monotonic() + (check.wait_timeout_s or check.query_timeout_s),
         )
@@ -339,13 +340,23 @@ def wait_for_free(
     *,
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
+    stop_s: float | None = None,
 ) -> dict[int, VramReading]:
     """Wait until every device has at least `budget_gb` free, then return the readings (the baseline). Another
     session's process means wait and look again (S07), never kill; on timeout `DeviceBusy`. Every failed outcome
-    is a VRAM read result: its text names each probe still owned (`with_unsettled`; review 1, R5)."""
+    is a VRAM read result: its text names each probe still owned (`with_unsettled`; review 1, R5).
+
+    `stop_s` is the command's stop clock (`runtime.teardown_timeout_s`, passed by `device_baseline`). With it, each
+    pause is `cancel.wait_due` on `cancel.publications`, capped by the remaining availability budget and by
+    `cancel.stop_cutoff(stop_s)` (design B07, class a): a recorded stop wakes the pause and ends the wait with
+    `Cancelled` before another probe. This replaces `time.sleep`, the default of every production chain. An
+    injected pacing double (tests) and a caller without `stop_s` keep `sleep(...)`; with `stop_s` the loop head
+    still ends the wait at the first recorded stop."""
     need_mb = budget_gb * MIB_PER_GIB
     deadline = clock() + timeout_s
     while True:
+        if stop_s is not None and cancel.first_stop() is not None:
+            raise cancel.Cancelled("availability check: stopped while waiting for free VRAM")
         readings = probe.read()
         absent = [d for d in devices if d not in readings]
         if absent:
@@ -368,7 +379,20 @@ def wait_for_free(
             raise DeviceBusy(
                 with_unsettled(f"{detail}; the budget is {need_mb:.0f} MiB (waited {timeout_s} s)")
             )
-        sleep(min(poll_s, remaining))
+        if stop_s is None or sleep is not time.sleep:
+            # an injected pacing double keeps its calls (the `poll_s` override oracle,
+            # `tests/dedup/test_tfupc_vram_check.py:90`); the loop head still ends the wait at a recorded stop
+            sleep(min(poll_s, remaining))
+            continue
+        with cancel.publications:
+            pause = time.monotonic() + min(poll_s, remaining)
+            # the loop head turns a recorded stop into `Cancelled`; until then wait for the pause or the stop
+            while cancel.first_stop() is None and cancel.wait_due(
+                cancel.publications,
+                cancel.earliest(pause, cancel.stop_cutoff(stop_s)),
+                heartbeat=cancel.POLL_S,  # a recorded signal press appends without a notification
+            ):
+                pass
 
 
 def check_returned(

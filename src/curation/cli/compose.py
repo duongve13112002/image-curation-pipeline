@@ -21,8 +21,8 @@ from curation import cancel
 from curation.teardown import (
     Body,
     attach,
-    describe,
     detached_exit,
+    detached_line,
     settle_terminal,
     terminal_candidate,
     terminal_in,
@@ -331,11 +331,13 @@ def _run_wave(
     terminal_at: float | None = None
 
     def publish(name: str, winner: BaseException) -> None:
+        # the first published candidate of a stage is authoritative (RR3-1): a terminal raised later, by the
+        # projection of that stage's outcome, is a failed rendering and never replaces it
         nonlocal terminal_at
         candidate = terminal_candidate(winner)
         if candidate is not None:
             with cancel.publications:
-                candidates[name] = candidate
+                candidates.setdefault(name, candidate)
                 if terminal_at is None:
                     terminal_at = time.monotonic()
                 cancel.publications.notify_all()
@@ -453,12 +455,23 @@ def _guarded(step: Step, clock: dict[str, float], publish: Callable[[BaseExcepti
     except Exception as exc:  # noqa: BLE001  a stage's failure is an outcome; the rest of the chain decides what to skip
         hidden = terminal_in(exc)
         if hidden is None:
-            return [oc.failed(step.name, exc)]
+            try:
+                return [oc.failed(step.name, exc)]
+            except BaseException:  # noqa: BLE001 - its formatter failed: still an ordinary failure, never terminal
+                return [Outcome(step.name, oc.FAILED, detached_line(exc))]
         publish(hidden)
-        report = getattr(exc, "report", None)
-        if getattr(hidden, "report", None) is None and report is not None:
-            attach(hidden, report)
-        hidden.add_note(f"hidden by: {describe(exc)}")
+        # projection after publication (RR3-1): whatever the received objects raise here is detached evidence
+        try:
+            report = getattr(exc, "report", None)
+            if getattr(hidden, "report", None) is None and report is not None:
+                attach(hidden, report)
+            note = f"hidden by: {detached_line(exc)}"
+        except BaseException:  # noqa: BLE001 - a failed projection never replaces the published terminal
+            note = "hidden by: unrenderable diagnostic"
+        try:
+            BaseException.add_note(hidden, note)
+        except BaseException:  # noqa: BLE001, S110 - the terminal still leaves without its note
+            pass
         raise hidden from None
     finally:
         clock[step.name] = time.monotonic() - started

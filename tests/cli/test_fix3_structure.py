@@ -11,8 +11,10 @@ import ast
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from fix3_scan import source, stored_raises, wait_calls  # noqa: E402
+from fix3_scan import SRC, source, stored_raises, wait_calls  # noqa: E402
 
 # (module, enclosing function, call) -> why it is not an owner wait (reviewed in fix round 3)
 LANE_WAITS = {
@@ -42,6 +44,48 @@ LANE_WAITS = {
     ("storage/pool.py", "BoundedPool.wait_released"): "close lane step (`_finish_close`, D14)",
     ("storage/pool.py", "_Workers.serve"): "storage worker lane",
     ("storage/pool.py", "call_with_retries", "policy.sleep"): "retry backoff on a disposable storage worker",
+    # extra round 1 (RR3-5): waits reached through an alias, each reviewed like a direct call
+    (
+        "storage/pool.py",
+        "RetryPolicy",
+        "alias time.sleep",
+    ): "default of `policy.sleep`, the worker backoff above",
+    (
+        "storage/layer.py",
+        "Storage.open",
+        "alias time.sleep",
+    ): "object backend retry sleep, on storage workers",
+    (
+        "storage/layer.py",
+        "Storage.open_read_only",
+        "alias time.sleep",
+    ): "object backend retry sleep, as above",
+    (
+        "gpu_pass/devices.py",
+        "wait_for_free",
+        "alias time.sleep",
+    ): "default of the unclocked pacing below; a clocked caller pauses on cancel.wait_due (B07)",
+    (
+        "gpu_pass/devices.py",
+        "wait_for_free",
+        "call sleep",
+    ): "unclocked branch only (`stop_s` None: unit tests)",
+    (
+        "gpu_pass/custody.py",
+        "WorkerLane._serve",
+        "call join",
+    ): "feeder release on the worker's sender lane (D08)",
+    ("gpu_pass/run.py", "run_gpu_pass", "alias time.sleep"): "forwarded to wait_for_free on the stage body",
+    ("gpu_pass/run.py", "run_late_pass", "alias time.sleep"): "forwarded to wait_for_free on the stage body",
+    ("dedup/vram.py", "vram_guard", "alias time.sleep"): "forwarded to wait_for_free on the stage body",
+    ("concepts/schedule.py", "_Scheduler._prepare", "alias ex.sleep"): "forwarded to wait_for_free (S3 body)",
+    ("external.py", "ExternalCommand._start", "getattr getattr(proc, name)"): "stream attribute of the child",
+    ("external.py", "ExternalCommand._start", "getattr getattr(proc, name, None)"): "stream attribute",
+    (
+        "gpu_pass/channel.py",
+        "_value",
+        "getattr getattr(obj, f.name)",
+    ): "dataclass field copy of a value report",
 }
 
 
@@ -60,6 +104,30 @@ def test_every_stop_path_wait_uses_wait_due() -> None:
     assert bypass == [], f"owner waits outside cancel.wait_due: {bypass}"
     stale = sorted(key for key in LANE_WAITS if not any(row[: len(key)] == key for row in rows))
     assert stale == [], f"allowlisted waits no longer present: {stale}"
+
+
+_WAVE_WAIT = "            if not cancel.wait_due(cancel.publications, due, heartbeat=cancel.POLL_S):"
+
+
+@pytest.mark.parametrize(
+    "replacement",
+    [
+        "            unbounded = cancel.publications.wait\n            if not unbounded():",
+        "            if not partial(cancel.publications.wait)():",
+        "            if not getattr(cancel.publications, 'wait')():",
+        "            from time import sleep\n            if sleep(1) or True:",
+    ],
+    ids=["name-alias", "partial", "getattr", "imported"],
+)
+def test_aliased_wait_is_detected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replacement: str) -> None:
+    """Alias-negative control (design line 1131, RR3-5): the wave's wait reached through an alias is a bypass."""
+    code = (SRC / "cli" / "compose.py").read_text(encoding="utf-8")
+    assert code.count(_WAVE_WAIT) == 1
+    mutant = tmp_path / "compose_alias.py"
+    mutant.write_text(code.replace(_WAVE_WAIT, replacement), encoding="utf-8")
+    monkeypatch.setenv("FIX3_OVERRIDE", f"cli/compose.py={mutant}")
+    with pytest.raises(AssertionError, match="owner waits outside cancel.wait_due"):
+        test_every_stop_path_wait_uses_wait_due()
 
 
 def test_wave_terminals_come_from_settle_terminal() -> None:

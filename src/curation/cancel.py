@@ -374,6 +374,14 @@ class Child:
 
     streams: dict[str, exit_record.Stream] = field(default_factory=dict)
     status_deadline: float | None = None
+    recorded: bool = False  # listed while the command has an exit record: its rows are being reserved
+
+    def missing_backing(self) -> list[str]:
+        """The exit-record rows of this start not mapped yet (RR3-3), read without waiting for the mapping."""
+        if not self.recorded:
+            return []
+        missing = [] if self.backing is not None else ["start"]
+        return missing + [f"stream {name}" for name, s in self.streams.items() if s.backing is None]
 
     def limit_status(self, deadline: float) -> None:
         with publications:
@@ -630,19 +638,16 @@ class Children:
             raise OSError("child admission requires pidfd signalling on Linux")
         self._forget_finished()
         child = Child(kind, label, streams={} if streams is None else streams)
-        report = self.report
-        if report is not None:
-            start_id = next(self._ids)
-            child.backing = report.reserve(start_id, kind, label)
-            report.reserve_streams(start_id, child.streams)
-        with self._lock:
-            if self._closed:
-                raise Cancelled(f"{kind} {label} was not started: the forced exit closed child admission")
-            if self._bootstrap:
-                raise Cancelled(f"{kind} {label} was not started: profile validation is pending")
-            if _state.active:
-                self._entries.append(child)
+        # Custody first (RR3-3): the start is listed, with its starter as owner and no PID, before any faultable
+        # mapping, so a forced seal during the mapping names it and reports the backing it is still missing.
+        self._admit(child)
         try:
+            report = self.report
+            if report is not None:
+                start_id = next(self._ids)
+                child.backing = report.reserve(start_id, kind, label, tuple(child.streams))
+                report.reserve_streams(start_id, child.streams)
+            self._admit(child)  # a forced exit during the mappings refuses the late starter
             child.arm()
             yield Slot(self, child)
         finally:
@@ -652,6 +657,19 @@ class Children:
                     child.ticket.set()
             if child.handle is None:
                 child.release_fence()
+
+    def _admit(self, child: Child) -> None:
+        """Check admission and list `child` once (idempotent); refused with `Cancelled` once it closed."""
+        with self._lock:
+            if self._closed:
+                raise Cancelled(
+                    f"{child.kind} {child.label} was not started: the forced exit closed child admission"
+                )
+            if self._bootstrap:
+                raise Cancelled(f"{child.kind} {child.label} was not started: profile validation is pending")
+            if _state.active and child not in self._entries:
+                child.recorded = self.report is not None
+                self._entries.append(child)
 
     def adopt(self, child: Child, handle: Any) -> None:
         if child.handle is None:
@@ -692,7 +710,11 @@ class Children:
         lines: list[str] = []
         for child in self.snapshot():
             if child.handle is None:
-                lines.append(f"{child.state}: {child.kind} {child.label}")
+                missing = child.missing_backing()
+                gap = f"; record backing unavailable: {', '.join(missing)}" if missing else ""
+                lines.append(
+                    f"{child.state}: {child.kind} {child.label} (starter {child.owner}, no pid){gap}"
+                )
             elif child.exit_code() is None:
                 detail = f" ({child.kill_error})" if child.kill_error else ""
                 lines.append(f"not seen to exit: {child.text()}{detail}")

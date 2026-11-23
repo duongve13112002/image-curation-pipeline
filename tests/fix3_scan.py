@@ -64,19 +64,44 @@ def _functions(tree: ast.AST) -> dict[ast.AST, str]:
     return owner
 
 
+WAITS = ("wait", "sleep", "join")
+
+
 def wait_calls() -> set[tuple[str, str, str]]:
-    """(module, function, call text) for every wait-shaped call in STOP_MODULES."""
+    """(module, function, call text) for every wait-shaped call in STOP_MODULES.
+
+    A wait reached through an alias is a row too (extra round 1, RR3-5): a wait method read as a value instead of
+    called (`unbounded = cancel.publications.wait`, `target=x.join`, `partial(x.wait)`), reported as `alias <text>`;
+    a wait name imported from a module (`from time import sleep`), reported as `import <module>.<name>`; and a
+    `getattr` that names a wait, reported as `getattr <text>`. Each is rejected unless reviewed, like a direct call."""
     found: set[tuple[str, str, str]] = set()
     for rel in STOP_MODULES:
         tree = ast.parse(source(rel))
         owner = _functions(tree)
+        called = {id(n.func) for n in ast.walk(tree) if isinstance(n, ast.Call)}
         for node in ast.walk(tree):
-            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+            where = owner.get(node, "")
+            if isinstance(node, ast.Attribute) and node.attr in WAITS and id(node) not in called:
+                found.add((rel, where, f"alias {ast.unparse(node)}"))
+            elif isinstance(node, ast.ImportFrom):
+                for name in node.names:
+                    if name.name in WAITS:
+                        found.add((rel, where, f"import {node.module}.{name.name}"))
+            if not isinstance(node, ast.Call):
+                continue
+            if isinstance(node.func, ast.Name) and node.func.id in WAITS:
+                # a wait called through a bare name: an injected parameter (`sleep(...)`) or an imported function
+                found.add((rel, where, f"call {node.func.id}"))
+            if isinstance(node.func, ast.Name) and node.func.id == "getattr" and len(node.args) >= 2:
+                named = node.args[1]
+                if not isinstance(named, ast.Constant) or named.value in WAITS:
+                    found.add((rel, where, f"getattr {ast.unparse(node)}"))
+            if not isinstance(node.func, ast.Attribute):
                 continue
             attr = node.func.attr
             timed = any(k.arg == "timeout" for k in node.keywords)
-            if attr in ("wait", "sleep", "join") or (attr in ("get", "put") and timed):
-                found.add((rel, owner.get(node, ""), ast.unparse(node.func)))
+            if attr in WAITS or (attr in ("get", "put") and timed):
+                found.add((rel, where, ast.unparse(node.func)))
     return found
 
 

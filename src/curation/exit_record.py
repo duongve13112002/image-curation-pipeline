@@ -55,8 +55,12 @@ class ExitRecord:
         self.folder = Path(tempfile.mkdtemp(prefix=f"{os.getpid()}-", dir=parent))
         self.header = _mapping(self.folder / "command.bin", HEADER.size)
 
-    def reserve(self, start_id: int, kind: str, label: str) -> mmap.mmap:
-        metadata = json.dumps({"kind": kind, "label": label}, ensure_ascii=True).encode("ascii")
+    def reserve(self, start_id: int, kind: str, label: str, streams: tuple[str, ...]) -> mmap.mmap:
+        """The START row. Its metadata names the streams reserved next, so a sealed row whose stream files are
+        missing shows the backing a forced seal could not wait for (RR3-3)."""
+        metadata = json.dumps(
+            {"kind": kind, "label": label, "streams": list(streams)}, ensure_ascii=True
+        ).encode("ascii")
         return _mapping(self.folder / f"start-{start_id}.bin", START.size, metadata)
 
     def reserve_streams(self, start_id: int, streams: dict[str, Stream]) -> None:

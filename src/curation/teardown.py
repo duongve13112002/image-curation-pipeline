@@ -59,24 +59,73 @@ def detached_exit(exc: SystemExit) -> tuple[int | None, str | None]:
     return 1, value if type(value) is str else "non-integer SystemExit payload"
 
 
+# Trusted built-in accessors (extra round 1, RR3-2): reading a received exception through these runs no code of its
+# class, its metaclass or its instance hooks (`__getattribute__`, `__init__`, `__new__`, `add_note`, `__setattr__`).
+_HEAP_TYPE = 1 << 9  # protocol-bound: CPython `Py_TPFLAGS_HEAPTYPE`, set on every class defined in Python
+_mro = type.__dict__["__mro__"].__get__
+_type_flags = type.__dict__["__flags__"].__get__
+_type_name = type.__dict__["__name__"].__get__
+_args = BaseException.__dict__["args"].__get__
+_instance_dict = BaseException.__dict__["__dict__"].__get__
+# protocol-bound: the structured `OSError` members a copy keeps (RR3-4); `args` holds only (errno, strerror)
+_OS_FIELDS = tuple(
+    name for name in ("errno", "strerror", "filename", "filename2", "winerror") if name in OSError.__dict__
+)
+
+
 def copy_diagnostic(error: BaseException) -> BaseException:
     """The one rule for a failure that crosses an abandonment boundary (fix round 3, class c). Custody stores a copy
     and every caller raises its own copy, so a raise never attaches caller frames to custody and no two callers
-    share an instance. The copy keeps the type, arguments, string notes and the value attributes (the value-only
-    `report`, `ReadOnlyError.operation`); it has no traceback, cause or context. A constructor that refuses the
-    stored arguments is bypassed, never called again."""
+    share an instance. The copy keeps the type, arguments, the structured `OSError` fields (errno, strerror,
+    filename, filename2, winerror), string notes and the value attributes (the value-only `report`,
+    `ReadOnlyError.operation`); it has no traceback, cause or context.
+
+    It is safe on an owner holding `cancel.publications` (RR3-2): it reads a closed set of values through the
+    built-in descriptors above and rebuilds them with the nearest built-in base's `__new__`/`__init__`, so no
+    constructor, accessor or hook of the received class runs. Values are copied by reference, never called."""
     cls = type(error)
+    base = next(c for c in _mro(cls) if not _type_flags(c) & _HEAP_TYPE)
+    args = _args(error)
     try:
-        copied = cls(*error.args)
-    except BaseException:
-        copied = cls.__new__(cls, *error.args)
-        copied.args = error.args
-    if hasattr(error, "__dict__") and hasattr(copied, "__dict__"):
-        copied.__dict__.update((k, v) for k, v in vars(error).items() if k != "__notes__")
-    for note in getattr(error, "__notes__", ()):
-        if type(note) is str:
-            copied.add_note(note)
+        copied: BaseException = base.__new__(cls, *args)
+        base.__init__(copied, *args)
+    except Exception:  # noqa: BLE001 - `args` reassigned to values the built-in refuses: keep them unparsed
+        copied = base.__new__(cls)
+        BaseException.__dict__["args"].__set__(copied, args)
+    if isinstance(error, OSError):
+        for name in _OS_FIELDS:
+            value = OSError.__dict__[name].__get__(error)
+            if value is not None:
+                OSError.__dict__[name].__set__(copied, value)
+    source = _instance_dict(error)
+    target = _instance_dict(copied)
+    for key, value in list(dict.items(source)):
+        if type(key) is str and key != "__notes__":
+            target[key] = value
+    notes = dict.get(source, "__notes__")
+    if type(notes) is list:
+        kept = [note for note in list.copy(notes) if type(note) is str]
+        if kept:
+            target["__notes__"] = kept
     return copied
+
+
+def detached_line(exc: BaseException) -> str:
+    """`describe(exc)` under an independent guard, for a disposable lane that renders a received diagnostic after
+    its terminal rank was published (extra round 1, RR3-1). A formatter that raises anything, `SystemExit`,
+    `KeyboardInterrupt` and `Cancelled` included, has failed to format: the caller gets a type-only line, never the
+    formatter's exception, so it can neither replace the published terminal nor reach the terminal publisher. The
+    formatter's failure is kept as detached evidence: its type and an exact built-in text argument (RR2-2)."""
+    reason = "non-text rendering"
+    try:
+        text = describe(exc)
+        if type(text) is str:
+            return text
+    except BaseException as failed:  # noqa: BLE001 - a failed rendering is a diagnostic, never an outcome
+        args = _args(failed)
+        detail = args[0] if args and type(args[0]) is str else ""
+        reason = f"{_type_name(type(failed))}: {detail}".rstrip(": ")
+    return f"{_type_name(type(exc))}: unrenderable diagnostic ({reason})"
 
 
 def settle_terminal(candidate: BaseException | None, projected: BaseException | None) -> BaseException | None:
