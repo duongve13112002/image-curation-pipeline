@@ -181,3 +181,69 @@ def test_the_reservation_keeps_a_read_only_error_like_the_projection() -> None:
     fields = ("operation", "key", "backend")
     assert [getattr(reserved, f) for f in fields] == [getattr(projected, f) for f in fields]
     assert str(reserved) == str(projected) and same_record(projected, reserved)
+
+
+# ---- T-TESTHYG H4: `same_record` compares the exit code of two exits -------------------------------------------------
+@pytest.mark.parametrize(
+    ("projected", "reserved", "agree"),
+    [
+        (SystemExit(3), SystemExit(3), True),
+        (SystemExit(3), SystemExit(4), False),  # the mutant that drops the exit-code comparison says True
+        (SystemExit(0), SystemExit(None), False),  # `SystemExit(None).code` stays None, not 0
+        (SystemExit(None), SystemExit(None), True),
+        (SystemExit(3), RuntimeError("x"), False),
+        (RuntimeError("x"), SystemExit(3), False),
+        (RuntimeError("x"), RuntimeError("y"), True),  # same exact type: the text is not compared
+        (ValueError("x"), RuntimeError("x"), False),
+        (KeyboardInterrupt(), SystemExit(2), False),
+    ],
+    ids=[
+        "same-code",
+        "different-code",
+        "zero-against-none",
+        "none-both",
+        "exit-against-ordinary",
+        "ordinary-against-exit",
+        "same-type-other-text",
+        "other-type",
+        "interrupt-against-exit",
+    ],
+)
+def test_same_record_compares_the_exact_type_and_the_exit_code(
+    projected: BaseException, reserved: BaseException, agree: bool
+) -> None:
+    assert same_record(projected, reserved) is agree
+
+
+def test_same_record_reads_a_non_integer_exit_payload_as_code_one() -> None:
+    assert same_record(SystemExit("quit"), SystemExit(1)) and same_record(
+        SystemExit("quit"), SystemExit("other")
+    )
+    assert not same_record(SystemExit("quit"), SystemExit(2))
+
+
+# ---- T-TESTHYG H5: the payload note of a non-integer exit is recorded once -------------------------------------------
+def test_a_non_integer_exit_payload_note_is_recorded_once_when_the_projection_agrees(
+    root: Path, inp: Path, store: Storage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def quits() -> BaseException:
+        entered.set()  # the helper waits for a hook; this failure has none
+        return SystemExit("shard writer quit")
+
+    returned, error = _pass_failing_with(root, inp, store, monkeypatch, quits)
+    assert returned and type(error) is SystemExit and error.code == 1
+    assert list(getattr(error, "__notes__", ())).count("shard writer quit") == 1
+
+
+def test_a_linked_failure_note_is_recorded_once_when_the_projection_agrees(
+    root: Path, inp: Path, store: Storage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def caused() -> BaseException:
+        entered.set()
+        error = RuntimeError("could not open shard")
+        error.__cause__ = ValueError("bad shard header")
+        return error
+
+    returned, error = _pass_failing_with(root, inp, store, monkeypatch, caused)
+    assert returned and type(error) is RuntimeError
+    assert list(getattr(error, "__notes__", ())).count("linked: ValueError: bad shard header") == 1
