@@ -97,12 +97,15 @@ class WorkerLane:
                         scratch_directory(Path(args.project_root), args.storage_settings)
                     )
                     folder.mkdir(parents=True, exist_ok=True)
+                    slot.check_open()  # no writer-fence file once the forced exit closed admission
                     with (folder / uuid.uuid4().hex).open("x+b") as gate:
                         gate.write(bytes(1) + os.getpid().to_bytes(4, "little"))
                         gate.flush()
                         child.fence_path = gate.name
                         child.writer_fence = mmap.mmap(gate.fileno(), 1)
                         args = replace(args, writer_fence=gate.name)
+                    # closed during the create: refused here, and `starting` unlinks the file (`release_fence`)
+                    slot.check_open()
                 with cancel.publications:
                     if self.revoked:
                         return

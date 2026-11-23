@@ -26,6 +26,7 @@ from curation.teardown import (
     settle_terminal,
     terminal_candidate,
     terminal_in,
+    unrenderable_line,
 )
 
 from . import outcome as oc
@@ -457,8 +458,9 @@ def _guarded(step: Step, clock: dict[str, float], publish: Callable[[BaseExcepti
         if hidden is None:
             try:
                 return [oc.failed(step.name, exc)]
-            except BaseException:  # noqa: BLE001 - its formatter failed: still an ordinary failure, never terminal
-                return [Outcome(step.name, oc.FAILED, detached_line(exc))]
+            except BaseException as failed:  # noqa: BLE001 - its formatter failed: still ordinary, never terminal
+                # RR4-4: the line is built from this one caught failure; the formatter is never called again
+                return [Outcome(step.name, oc.FAILED, unrenderable_line(exc, failed))]
         publish(hidden)
         # projection after publication (RR3-1): whatever the received objects raise here is detached evidence
         try:

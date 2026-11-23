@@ -375,6 +375,7 @@ class Child:
     streams: dict[str, exit_record.Stream] = field(default_factory=dict)
     status_deadline: float | None = None
     recorded: bool = False  # listed while the command has an exit record: its rows are being reserved
+    start_id: int = 0  # the exit-record start ID (0: no exit record); also the pending-table identity (RR4-3)
 
     def missing_backing(self) -> list[str]:
         """The exit-record rows of this start not mapped yet (RR3-3), read without waiting for the mapping."""
@@ -565,6 +566,12 @@ class Slot:
         if self._owner is not None and self._child is not None:
             self._owner.adopt(self._child, handle)
 
+    def check_open(self) -> None:
+        """Refuse (`Cancelled`) a further start resource once the forced exit closed admission, the moment the
+        published set is fixed (class c). A refused starter's `starting` releases what it already holds."""
+        if self._owner is not None and self._child is not None:
+            self._owner._admit(self._child)
+
 
 class Children:
     """The child processes of one command. `_lock` guards the list and the flag only: it is never held across a
@@ -644,9 +651,17 @@ class Children:
         try:
             report = self.report
             if report is not None:
-                start_id = next(self._ids)
-                child.backing = report.reserve(start_id, kind, label, tuple(child.streams))
-                report.reserve_streams(start_id, child.streams)
+                child.start_id = start_id = next(self._ids)
+                try:
+                    # RR4-3: identity, starter and phase go to the pre-mapped pending table (memory stores, no
+                    # file operation) before the first file is created; after a seal every step is refused
+                    slot = report.admit(start_id, child.owner, kind)
+                    child.backing = report.reserve(start_id, kind, label, tuple(child.streams))
+                    report.phase(slot, exit_record.PENDING_PHASES.index("stream files"))
+                    report.reserve_streams(start_id, child.streams)
+                    report.phase(slot, exit_record.PENDING_PHASES.index("mapped"))
+                except exit_record.Sealed as sealed:
+                    raise Cancelled(f"{kind} {label} was not started: {sealed}") from None
             self._admit(child)  # a forced exit during the mappings refuses the late starter
             child.arm()
             yield Slot(self, child)
@@ -712,8 +727,9 @@ class Children:
             if child.handle is None:
                 missing = child.missing_backing()
                 gap = f"; record backing unavailable: {', '.join(missing)}" if missing else ""
+                start = f"start {child.start_id}, " if child.start_id else ""
                 lines.append(
-                    f"{child.state}: {child.kind} {child.label} (starter {child.owner}, no pid){gap}"
+                    f"{child.state}: {child.kind} {child.label} ({start}starter {child.owner}, no pid){gap}"
                 )
             elif child.exit_code() is None:
                 detail = f" ({child.kill_error})" if child.kill_error else ""

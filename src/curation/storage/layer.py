@@ -22,7 +22,7 @@ from typing import IO, Any, TypeVar
 
 from .. import cancel, fspath
 from ..profile.paths import looks_absolute, resolve_location
-from ..teardown import copy_diagnostic, rank
+from ..teardown import copy_diagnostic, detached_describe, rank, trusted_failure
 from . import probe as probe_mod
 from .adopt import StageAdoption
 from .authority import CustodyRegistry, WriteAuthority
@@ -394,8 +394,13 @@ class Storage:
                 except BaseException as exc:
                     errors.append(exc)
             if errors:
-                # normalized here, on the disposable closer, after ranking (RR3-2): custody keeps a detached copy
-                failure = copy_diagnostic(rank(errors, what="closing the storage layer failed"))
+                # a trusted failure of the classified rank first (RR4-2): a ranking or projection that fails
+                # can never turn a failed close into a success; a successful projection replaces it
+                failure = trusted_failure(errors, "closing the storage layer failed")
+                try:  # normalized on the disposable closer, after ranking (RR3-2): custody keeps a detached copy
+                    failure = copy_diagnostic(rank(errors, what="closing the storage layer failed"))
+                except BaseException:  # noqa: BLE001, S110 - received code failed to rank: the trusted failure stands
+                    pass
         finally:
             with cancel.publications:
                 if self._close_error is None:
@@ -646,7 +651,11 @@ class Storage:
                         raise Unsettled(f"unsettled prefetch release at cutoff {cutoff}")
             failures = ([error] if error is not None else []) + release_errors
             if failures:
-                raise rank(failures, what="releasing prefetched values failed")
+                raise rank(  # an owner (class b): ranked and described from records only
+                    [copy_diagnostic(f) for f in failures],
+                    what="releasing prefetched values failed",
+                    describe_error=detached_describe,
+                )
 
     # ---- input roots -----------------------------------------------------------------------------------
     def input_view(self, location: str, *, what: str = "input root") -> ReadOnlyView:

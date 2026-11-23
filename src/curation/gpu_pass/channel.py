@@ -14,6 +14,7 @@ from typing import Any
 from curation import cancel
 from curation.teardown import (
     copy_diagnostic,
+    detached_describe,
     detached_exit,
     is_genuine,
     observe_preflight,
@@ -307,7 +308,7 @@ class ResultChannel:
             if not self.released.is_set():
                 failures.insert(0, GpuPassError(f"unsettled result queue on reader {self.reader_id}"))
         if failures:
-            raise rank(failures, what="releasing the result queue failed")
+            raise rank(failures, what="releasing the result queue failed", describe_error=detached_describe)
 
     def retire(self) -> bool:
         with self.condition:

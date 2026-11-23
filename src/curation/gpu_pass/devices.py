@@ -17,7 +17,14 @@ from typing import IO, Protocol, TypeVar
 
 from curation import cancel
 from curation.external import ExternalCommand, ExternalSnapshot
-from curation.teardown import OperationCutoff, is_genuine, observe_preflight, rank
+from curation.teardown import (
+    OperationCutoff,
+    add_note,
+    detached_describe,
+    is_genuine,
+    observe_preflight,
+    rank,
+)
 
 from .errors import DeviceBusy, DeviceUnavailable, VramNotReturned
 from .settings import GpuPassSettings
@@ -197,8 +204,9 @@ def _run(argv: list[str], timeout_s: float, *, teardown_s: float | None = None) 
             failures = end.failures()
         if not failures:
             failures.append(subprocess.TimeoutExpired(argv, timeout_s))
-        failure = rank(failures, what="ending the VRAM probe failed")
-        failure.add_note(snapshot.text())
+        # an owner (class b): the copies are ranked and described from records only
+        failure = rank(failures, what="ending the VRAM probe failed", describe_error=detached_describe)
+        add_note(failure, snapshot.text())
         try:
             raise failure
         finally:

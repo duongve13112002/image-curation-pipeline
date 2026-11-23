@@ -42,6 +42,7 @@ from curation.sampler_limits import MS_PER_S, SAMPLE_MS_MAX, SAMPLE_S_MAX
 from curation.storage import Storage
 from curation.teardown import (
     describe,
+    detached_describe,
     first_terminal,
     raise_hidden,
     rank,
@@ -315,7 +316,12 @@ class UtilizationSampler:
             errors = command.failures()
         if errors:
             try:
-                raise rank(errors, what="ending the GPU utilization sampler failed", outer=sys.exception())
+                raise rank(
+                    errors,
+                    what="ending the GPU utilization sampler failed",
+                    outer=sys.exception(),
+                    describe_error=detached_describe,  # an owner (class b): records only
+                )
             finally:
                 del errors
 

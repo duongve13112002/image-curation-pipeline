@@ -17,6 +17,7 @@ its positive record. A process is proved ended by the exit code its OS wait stor
 from __future__ import annotations
 
 import _thread
+import pathlib
 import sys
 import threading
 import time
@@ -38,7 +39,7 @@ child_start = cancel.children.starting  # announce a child start; `adopt` the ha
 
 def is_interrupt(exc: BaseException) -> bool:
     """`KeyboardInterrupt`, `SystemExit` and the like: never an ordinary failure, never converted into one."""
-    return not isinstance(exc, Exception)
+    return not _is(type(exc), Exception)  # trusted MRO identity (class b): no `__class__` lookup
 
 
 class RecordedInterrupt(BaseException):
@@ -73,41 +74,228 @@ _OS_FIELDS = tuple(
 )
 
 
-def copy_diagnostic(error: BaseException) -> BaseException:
-    """The one rule for a failure that crosses an abandonment boundary (fix round 3, class c). Custody stores a copy
-    and every caller raises its own copy, so a raise never attaches caller frames to custody and no two callers
-    share an instance. The copy keeps the type, arguments, the structured `OSError` fields (errno, strerror,
-    filename, filename2, winerror), string notes and the value attributes (the value-only `report`,
-    `ReadOnlyError.operation`); it has no traceback, cause or context.
+_type_module = type.__dict__["__module__"].__get__
+_set_traceback = BaseException.__dict__["__traceback__"].__set__  # no received `__setattr__`
+_context = BaseException.__dict__["__context__"].__get__
+_cause = BaseException.__dict__["__cause__"].__get__
+_group_message = BaseExceptionGroup.__dict__["message"].__get__
+_group_members = BaseExceptionGroup.__dict__["exceptions"].__get__
+_GROUP_DEPTH = 8  # protocol-bound: groups nested deeper are summarized, never walked (bounded record)
+_UNDETACHABLE = "undetachable diagnostic"  # protocol-bound: text of the trusted fallback failure
+# exact immutable value types (stdlib paths included: a teardown line keeps its file name)
+_PATHS = (pathlib.PurePosixPath, pathlib.PureWindowsPath, pathlib.PosixPath, pathlib.WindowsPath)
+_PRIMITIVES = (str, int, float, bool, bytes, type(None), *_PATHS)
 
-    It is safe on an owner holding `cancel.publications` (RR3-2): it reads a closed set of values through the
-    built-in descriptors above and rebuilds them with the nearest built-in base's `__new__`/`__init__`, so no
-    constructor, accessor or hook of the received class runs. Values are copied by reference, never called."""
+
+def _is(cls: type, base: type) -> bool:
+    """`issubclass` by identity over the built-in MRO: no `__class__`, `__instancecheck__` or metaclass `__eq__`."""
+    return any(c is base for c in _mro(cls))
+
+
+def _primitive(value: object) -> bool:
+    kind = type(value)
+    if kind is tuple:
+        items: tuple[object, ...] = value  # type: ignore[assignment]
+        return all(_primitive(item) for item in tuple.__iter__(items))
+    return any(kind is t for t in _PRIMITIVES)
+
+
+def _trusted_value(value: object) -> bool:
+    """A value attribute a copy may carry by reference: an exact primitive, or an instance of a project-defined
+    value type (`report`, `ReadOnlyError.operation`); never a received exception or a received object."""
+    if _primitive(value):
+        return True
+    kind = type(value)
+    module = _type_module(kind)
+    return type(module) is str and str.startswith(module, "curation.") and not _is(kind, BaseException)
+
+
+@dataclass(frozen=True, slots=True)
+class Diagnostic:
+    """The closed record of a received failure (extra round 2, class b): type identity and primitive values only,
+    read through built-in descriptors on the producing lane. An owner reads this record; it never inspects the
+    received instance. `kind` is the trusted rank: cancelled, exit, interrupt, os, ordinary or base."""
+
+    cls: type[BaseException]
+    base: type[BaseException]
+    kind: str
+    args: tuple[object, ...]
+    os_fields: tuple[tuple[str, object], ...]
+    notes: tuple[str, ...]
+    attrs: tuple[tuple[str, object], ...]
+    members: tuple[Diagnostic, ...] | None = None
+    message: str = ""
+    exit_code: int | None = None
+
+    def rebuild(self) -> BaseException:
+        """A fresh instance of the received type, built by its nearest built-in base from primitive values only,
+        so no constructor, accessor or hook of the received class runs. Total: when even the built-in refuses,
+        the trusted fallback of the same rank is returned (RR4-2), never a raise."""
+        try:
+            return self._rich()
+        except Exception:  # noqa: BLE001 - a refused rebuild is a fallback, never a lost failure
+            return self.fallback()
+
+    def _rich(self) -> BaseException:
+        if self.members is not None:
+            args: tuple[object, ...] = (self.message, tuple(m.rebuild() for m in self.members))
+        else:
+            args = self.args
+        try:
+            copied: BaseException = self.base.__new__(self.cls, *args)
+            self.base.__init__(copied, *args)
+        except Exception:  # noqa: BLE001 - values the built-in refuses: keep them unparsed, same type
+            if self.members is not None:
+                raise
+            copied = self.base.__new__(self.cls)
+            BaseException.__dict__["args"].__set__(copied, args)
+        for name, value in self.os_fields:
+            OSError.__dict__[name].__set__(copied, value)
+        target = _instance_dict(copied)
+        for key, value in self.attrs:
+            target[key] = value
+        if self.notes:
+            target["__notes__"] = list(self.notes)
+        return copied
+
+    def fallback(self) -> BaseException:
+        """The trusted failure of the same rank: a project or built-in type, a fixed text and the notes."""
+        text = f"{_type_name(self.cls)}: {_UNDETACHABLE}"
+        if self.args and type(self.args[0]) is str:
+            text = f"{text} ({self.args[0]})"
+        made: BaseException
+        if self.kind == "cancelled":
+            made = Cancelled(text)
+        elif self.kind == "exit":
+            made = SystemExit(self.exit_code)
+            BaseException.add_note(made, text)
+        elif self.kind == "interrupt":
+            made = KeyboardInterrupt(text)
+        elif self.kind == "os":
+            made = OSError(text)
+        elif self.kind == "ordinary":
+            made = Exception(text)
+        else:
+            made = BaseException(text)
+        for note in self.notes:
+            BaseException.add_note(made, note)
+        return made
+
+    def text(self) -> str:
+        """`Type: message; notes` rendered by built-in code from the record (an owner's `describe`)."""
+        if self.cls is RecordedInterrupt or self.cls is RecordedCancellation:
+            head = self.args[0] if self.args and type(self.args[0]) is str else ""
+        else:
+            head = f"{_type_name(self.cls)}: {self._builtin_text()}".rstrip(": ")
+        return "; ".join([" ".join(head.split()), *self.notes])
+
+    def _builtin_text(self) -> str:
+        if self.members is not None:
+            count = len(self.members)
+            return f"{self.message} ({count} sub-exception{'' if count == 1 else 's'})"
+        try:
+            probe = self.base.__new__(self.base, *self.args)
+            self.base.__init__(probe, *self.args)
+            for name, value in self.os_fields:
+                OSError.__dict__[name].__set__(probe, value)
+            rendered = self.base.__str__(probe)
+            if type(rendered) is str:
+                return rendered
+        except Exception:  # noqa: BLE001, S110 - the built-in refused these values: render them plainly
+            pass
+        return ", ".join(repr(value) for value in self.args)
+
+
+def _kind(cls: type) -> str:
+    if _is(cls, Cancelled):
+        return "cancelled"
+    if _is(cls, SystemExit):
+        return "exit"
+    if _is(cls, KeyboardInterrupt):
+        return "interrupt"
+    if _is(cls, OSError):
+        return "os"
+    return "ordinary" if _is(cls, Exception) else "base"
+
+
+def snapshot(error: BaseException, depth: int = 0) -> Diagnostic:
+    """Project a received failure into a `Diagnostic` without running its code: `type()` and the MRO for identity
+    and rank, `BaseException.args`, `__dict__` items scanned for exact `str` keys (no lookup that compares a
+    received key), the `OSError` and group member descriptors. A non-primitive argument becomes `<Type>`, a
+    non-trusted attribute is dropped, group members are snapshots themselves (no received child survives)."""
     cls = type(error)
+    kind = _kind(cls)
     base = next(c for c in _mro(cls) if not _type_flags(c) & _HEAP_TYPE)
-    args = _args(error)
-    try:
-        copied: BaseException = base.__new__(cls, *args)
-        base.__init__(copied, *args)
-    except Exception:  # noqa: BLE001 - `args` reassigned to values the built-in refuses: keep them unparsed
-        copied = base.__new__(cls)
-        BaseException.__dict__["args"].__set__(copied, args)
-    if isinstance(error, OSError):
+    args = tuple(v if _primitive(v) else f"<{_type_name(type(v))}>" for v in tuple.__iter__(_args(error)))
+    os_fields: list[tuple[str, object]] = []
+    if kind == "os" or _is(cls, OSError):
         for name in _OS_FIELDS:
             value = OSError.__dict__[name].__get__(error)
-            if value is not None:
-                OSError.__dict__[name].__set__(copied, value)
-    source = _instance_dict(error)
-    target = _instance_dict(copied)
-    for key, value in list(dict.items(source)):
-        if type(key) is str and key != "__notes__":
-            target[key] = value
-    notes = dict.get(source, "__notes__")
-    if type(notes) is list:
-        kept = [note for note in list.copy(notes) if type(note) is str]
-        if kept:
-            target["__notes__"] = kept
-    return copied
+            if value is not None and _primitive(value):
+                os_fields.append((name, value))
+    notes: tuple[str, ...] = ()
+    attrs: list[tuple[str, object]] = []
+    for key, value in list(dict.items(_instance_dict(error))):
+        if type(key) is not str:
+            continue
+        if str.__eq__(key, "__notes__"):
+            if type(value) is list:
+                notes = tuple(n for n in list.copy(value) if type(n) is str)
+        elif _trusted_value(value):
+            attrs.append((key, value))
+    members: tuple[Diagnostic, ...] | None = None
+    message = ""
+    if _is(cls, BaseExceptionGroup):
+        raw_message = _group_message(error)
+        message = raw_message if type(raw_message) is str else f"<{_type_name(type(raw_message))}>"
+        raw = _group_members(error)
+        if depth < _GROUP_DEPTH and type(raw) is tuple:
+            members = tuple(snapshot(m, depth + 1) for m in tuple.__iter__(raw))
+        else:
+            members = ()
+            notes = (*notes, f"{_type_name(cls)}: nested group summarized below depth {_GROUP_DEPTH}")
+    exit_code = detached_exit(error)[0] if kind == "exit" else None  # type: ignore[arg-type]
+    fields = tuple(os_fields)
+    return Diagnostic(cls, base, kind, args, fields, notes, tuple(attrs), members, message, exit_code)
+
+
+def _fallback_for(cls: type) -> BaseException:
+    """The trusted failure when even the snapshot failed: rank from the MRO, type name only."""
+    return Diagnostic(cls, BaseException, _kind(cls), (), (), (), ()).fallback()
+
+
+def copy_diagnostic(error: BaseException) -> BaseException:
+    """The one rule for a failure that crosses an abandonment boundary (fix round 3, class c): custody stores a
+    copy and every caller raises its own copy, so a raise never attaches caller frames to custody and no two
+    callers share an instance. The copy is `snapshot(error).rebuild()` (extra round 2, class b): type identity,
+    primitive arguments, the `OSError` fields, exact string notes, trusted value attributes and detached group
+    members; no traceback, cause, context or received reference, and no code of the received class runs. Total:
+    a failed projection returns the trusted fallback of the same rank."""
+    cls = type(error)
+    try:
+        return snapshot(error).rebuild()
+    except Exception:  # noqa: BLE001 - the record itself could not be built: the trusted fallback stands
+        return _fallback_for(cls)
+
+
+def trusted_failure(errors: Sequence[BaseException], what: str) -> BaseException:
+    """The failure a producer publishes before it projects received errors (RR4-2): the classified rank of the
+    list (the first genuine terminal, else the first cancellation, else the first error) as a trusted fallback,
+    read from the MRO only, so a projection that later fails can never leave the operation reported as a success."""
+    kinds = [(_kind(type(e)), e) for e in errors]
+    chosen = next((p for p in kinds if p[0] in ("exit", "interrupt")), None)
+    chosen = chosen or next((p for p in kinds if p[0] == "cancelled"), None) or kinds[0]
+    kind, error = chosen
+    code = detached_exit(error)[0] if kind == "exit" else None  # type: ignore[arg-type]
+    return Diagnostic(type(error), BaseException, kind, (what,), (), (), (), exit_code=code).fallback()
+
+
+def detached_describe(error: BaseException) -> str:
+    """`describe` for an owner (class b): the text comes from the record, rendered by built-in code only."""
+    try:
+        return snapshot(error).text()
+    except Exception:  # noqa: BLE001 - an unreadable record still names its type
+        return f"{_type_name(type(error))}: {_UNDETACHABLE}"
 
 
 def detached_line(exc: BaseException) -> str:
@@ -116,12 +304,20 @@ def detached_line(exc: BaseException) -> str:
     `KeyboardInterrupt` and `Cancelled` included, has failed to format: the caller gets a type-only line, never the
     formatter's exception, so it can neither replace the published terminal nor reach the terminal publisher. The
     formatter's failure is kept as detached evidence: its type and an exact built-in text argument (RR2-2)."""
-    reason = "non-text rendering"
     try:
         text = describe(exc)
         if type(text) is str:
             return text
     except BaseException as failed:  # noqa: BLE001 - a failed rendering is a diagnostic, never an outcome
+        return unrenderable_line(exc, failed)
+    return unrenderable_line(exc, None)
+
+
+def unrenderable_line(exc: BaseException, failed: BaseException | None) -> str:
+    """The fallback line after one failed rendering (RR4-4): built from the formatter's caught failure and the
+    trusted type name, with no second call of any received formatter."""
+    reason = "non-text rendering"
+    if failed is not None:
         args = _args(failed)
         detail = args[0] if args and type(args[0]) is str else ""
         reason = f"{_type_name(type(failed))}: {detail}".rstrip(": ")
@@ -137,26 +333,39 @@ def settle_terminal(candidate: BaseException | None, projected: BaseException | 
         return projected
     if projected is not None and type(projected) is type(candidate):
         agrees = True
-        if isinstance(candidate, SystemExit) and isinstance(projected, SystemExit):
-            agrees = detached_exit(projected)[0] == detached_exit(candidate)[0]
+        if _is(type(candidate), SystemExit):
+            agrees = detached_exit(projected)[0] == detached_exit(candidate)[0]  # type: ignore[arg-type]
         if agrees:
             return projected
     settled = copy_diagnostic(candidate)
-    if projected is not None:
-        text = projected.args[0] if projected.args and type(projected.args[0]) is str else ""
-        settled.add_note(f"stage outcome projection: {type(projected).__name__}: {text}".rstrip(": "))
+    if projected is not None:  # read through the trusted accessors (class b): `projected` is received
+        args = _args(projected)
+        text = args[0] if args and type(args[0]) is str else ""
+        add_note(settled, f"stage outcome projection: {_type_name(type(projected))}: {text}".rstrip(": "))
     return settled
+
+
+def add_note(exc: BaseException, note: str) -> None:
+    """`add_note` for a detached copy on an owner (class b). `BaseException.add_note` looks `__notes__` up through
+    the instance's class, which runs a received class's `__getattribute__`; this writes the instance dict, whose
+    keys a copy built itself (exact `str`), so no received code runs."""
+    target = _instance_dict(exc)
+    for key, value in list(dict.items(target)):
+        if type(key) is str and str.__eq__(key, "__notes__") and type(value) is list:
+            list.append(value, note)
+            return
+    dict.__setitem__(target, "__notes__", [note])
 
 
 def terminal_candidate(winner: BaseException) -> BaseException | None:
     """Copy terminal priority and an exact exit code without rendering any received diagnostic."""
-    if isinstance(winner, SystemExit):
-        status, note = detached_exit(winner)
+    if _is(type(winner), SystemExit):
+        status, note = detached_exit(winner)  # type: ignore[arg-type]
         candidate = SystemExit(status)
         if note is not None:
-            candidate.add_note(note)
+            BaseException.add_note(candidate, note)
         return candidate
-    if isinstance(winner, Cancelled):
+    if _is(type(winner), Cancelled):
         return Cancelled("operation cancelled")
     return KeyboardInterrupt() if is_interrupt(winner) else None
 
@@ -180,7 +389,7 @@ def attach(exc: BaseException, report: object) -> None:
 
 def is_genuine(exc: BaseException) -> bool:
     """A real terminal exception (`SystemExit`, `KeyboardInterrupt`): never the vehicle of a cooperative stop."""
-    return is_interrupt(exc) and not isinstance(exc, Cancelled)
+    return is_interrupt(exc) and not _is(type(exc), Cancelled)
 
 
 def _oldest_terminal(exc: BaseException, skip: Sequence[BaseException | None]) -> BaseException | None:
@@ -200,7 +409,7 @@ def _oldest_terminal(exc: BaseException, skip: Sequence[BaseException | None]) -
     barred = {id(s) for s in (*skip, sys.exception()) if s is not None}
 
     def links(node: BaseException) -> list[BaseException]:
-        return [n for n in (node.__context__, node.__cause__) if n is not None and id(n) not in barred]
+        return [n for n in (_context(node), _cause(node)) if n is not None and id(n) not in barred]
 
     # the links of each node met, without the link that closes a cycle
     kept: dict[int, list[BaseException]] = {id(exc): []}
@@ -277,11 +486,11 @@ def rank(
         if chosen is exc:
             continue
         if chosen is hidden[i]:
-            chosen.add_note(f"hidden by: {describe_error(exc)}")
+            add_note(chosen, f"hidden by: {describe_error(exc)}")
         elif i == 0:
-            chosen.add_note(f"raised while cleaning up after: {describe_error(exc)}")
+            add_note(chosen, f"raised while cleaning up after: {describe_error(exc)}")
         else:
-            chosen.add_note(f"{what}: {describe_error(exc)}")
+            add_note(chosen, f"{what}: {describe_error(exc)}")
     return chosen
 
 
@@ -535,13 +744,15 @@ class Teardown:
             # an ordinary error that hides a terminal one (a cleanup that raised over an interrupt, a wrapper raised
             # `from` it) is recorded as that terminal one: it must not become a note of an ordinary failure
             kept = exc if is_interrupt(exc) else terminal_in(exc, outer) or exc
+            # The runner is an owner (the pass's own thread, e.g. `gpu_pass/run.py:902`): it renders and notes
+            # through the record and the instance dict only, never a received `__str__`/`add_note` (class b, D16)
             if kept is not exc:
-                kept.add_note(f"hidden by: {describe(exc)}")
+                add_note(kept, f"hidden by: {detached_describe(exc)}")
             # custody keeps the failure without its stack: the stack's frames reach the caller through `f_back`,
             # and failure -> traceback -> this frame -> self.failures is a cycle (fix round 3, class c)
-            kept.__traceback__ = None
+            _set_traceback(kept, None)
             self.failures.append((name, kept))
-            self._lines[id(kept)] = f"{name}: {describe(kept)}"
+            self._lines[id(kept)] = f"{name}: {detached_describe(kept)}"
             self.diagnostics.append(self._lines[id(kept)])
             del kept
 
@@ -562,7 +773,7 @@ class Teardown:
         if not candidates:
             return None
         terminal = [exc for _, exc in candidates if is_interrupt(exc)]
-        chosen = next((exc for exc in terminal if not isinstance(exc, Cancelled)), None)
+        chosen = next((exc for exc in terminal if not _is(type(exc), Cancelled)), None)
         if chosen is None:
             chosen = terminal[0] if terminal else candidates[0][1]
         lines: list[str] = []
@@ -574,8 +785,8 @@ class Teardown:
             elif line is not None:
                 lines.append(line)
             else:
-                lines.append(f"{name}: {describe(exc)}")
+                lines.append(f"{name}: {detached_describe(exc)}")
                 self.diagnostics.append(lines[-1])
         for line in lines:
-            chosen.add_note(line)
+            add_note(chosen, line)  # an owner (class b): the instance dict, no received `add_note`
         return chosen

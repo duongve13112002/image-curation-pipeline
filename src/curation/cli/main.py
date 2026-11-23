@@ -290,6 +290,7 @@ def _publish_exit(
     with cancel.publications:
         report = cancel.children.report
         if report is not None and not report.header[0]:
+            report.freeze()  # RR4-3: the published artifact set is fixed before the rows are sealed
             for child in cancel.children.snapshot():
                 child.publish()
             report.seal(
