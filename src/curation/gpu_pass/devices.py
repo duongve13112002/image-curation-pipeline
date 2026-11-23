@@ -10,13 +10,14 @@ import shutil
 import subprocess
 import time
 from collections.abc import Callable, Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import partial
-from typing import IO, Protocol
+from typing import IO, Protocol, TypeVar
 
 from curation import cancel
 from curation.external import ExternalCommand, ExternalSnapshot
-from curation.teardown import OperationCutoff, observe_preflight, rank
+from curation.teardown import OperationCutoff, is_genuine, observe_preflight, rank
 
 from .errors import DeviceBusy, DeviceUnavailable, VramNotReturned
 from .settings import GpuPassSettings
@@ -72,6 +73,85 @@ def _read_text(stream: IO[str]) -> str:
     return stream.read()
 
 
+@dataclass
+class _ProbeObservation:
+    deadline: float
+    interval: float
+    cleanup: bool
+    closed: bool = False
+    current: ExternalCommand | None = None
+
+
+_observation: ContextVar[_ProbeObservation | None] = ContextVar("probe_observation", default=None)
+T = TypeVar("T")
+
+
+def observe_probe(
+    stage: str,
+    operation: str,
+    interval: float,
+    action: Callable[[], T],
+    *,
+    operation_deadline: float | None = None,
+    close_deadline: float | None = None,
+) -> T:
+    """Fence the actual native start as well as the outer discovery or return-check lane."""
+    deadline = operation_deadline if close_deadline is None else close_deadline
+    assert deadline is not None
+    scope = _ProbeObservation(deadline, interval, close_deadline is not None)
+
+    def work() -> T:
+        token = _observation.set(scope)
+        try:
+            return action()
+        finally:
+            _observation.reset(token)
+
+    try:
+        return observe_preflight(
+            stage,
+            operation,
+            interval,
+            work,
+            operation_deadline=operation_deadline,
+            close_deadline=close_deadline,
+        )
+    except (OperationCutoff, cancel.Cancelled) as observed_error:
+        with cancel.publications:
+            if scope.current is not None:
+                failures = scope.current.failures()
+                for failure in failures:
+                    if is_genuine(failure):
+                        raise failure from None
+                if isinstance(observed_error, OperationCutoff):
+                    for failure in failures:
+                        if isinstance(failure, cancel.Cancelled):
+                            raise failure from None
+        raise
+    finally:
+        with cancel.publications:
+            scope.closed = True
+            command = scope.current
+            if command is not None and not command.settled:
+                command.kill()
+                cutoff = min(deadline, command.deadline) if command.deadline is not None else deadline
+                stop = cancel.first_stop()
+                if stop is not None and not scope.cleanup:
+                    cutoff = min(cutoff, stop + interval)
+                _record_probe(command, cutoff)
+
+
+def _record_probe(command: ExternalCommand, deadline: float) -> ExternalSnapshot:
+    with cancel.publications:
+        for prior, row in _owned:
+            if prior is command:
+                return row
+        snapshot = command.seal(deadline)
+        if not command.settled:
+            _owned.append((command, snapshot))
+        return snapshot
+
+
 def _run(argv: list[str], timeout_s: float, *, teardown_s: float | None = None) -> str:
     """Run the query with independent status, stdout, stderr and signal lanes."""
     end = ExternalCommand("VRAM probe", {"stdout": _read_text, "stderr": _read_text})
@@ -82,28 +162,47 @@ def _run(argv: list[str], timeout_s: float, *, teardown_s: float | None = None) 
             cancel.external_argv(argv), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
         )
 
-    end.start(argv[0], spawn)
-    if not end.wait(deadline):
+    scope = _observation.get()
+    with cancel.publications:
+        if scope is not None:
+            if scope.closed or time.monotonic() >= scope.deadline:
+                raise DeviceUnavailable("VRAM query was not started before the teardown cutoff")
+            scope.current = end
+            deadline = min(deadline, scope.deadline)
+            if teardown_s is None and scope.interval > 0:
+                teardown_s = scope.interval
+        stop_interval = teardown_s
+        stop = cancel.first_stop()
+        if scope is not None and scope.cleanup and stop is not None:
+            # A return check admitted during cleanup may read in its remaining absolute budget.
+            if teardown_s is not None:
+                deadline = min(deadline, stop + teardown_s)
+            if time.monotonic() >= deadline:
+                raise DeviceUnavailable("VRAM query was not started before the teardown cutoff")
+            stop_interval = None
+        end.limit_status(deadline)
+        end.start(argv[0], spawn)
+    if not end.wait(deadline, stop_interval=stop_interval):
         end.kill()
         # The query deadline bounds both pipe readers. A failure before expiry can settle in its
         # remaining budget. A separately configured teardown clock may only shorten that window.
         if teardown_s is not None:
-            deadline = min(deadline, time.monotonic() + teardown_s)
-        end.wait(deadline, finish_after_error=True)
-        snapshot = end.snapshot(deadline)
+            now = time.monotonic()
+            stop = cancel.first_stop()
+            deadline = min(deadline, (stop if stop is not None else now) + teardown_s)
+        end.limit_status(deadline)
+        end.wait(deadline, finish_after_error=True, stop_interval=teardown_s)
         with cancel.publications:
-            failures = list(end.errors)
-            if not end.settled:
-                _owned.append((end, snapshot))
-            if end.child is not None:
-                failures.extend(end.child.status_failures)
-                if end.child.signal_failure is not None:
-                    failures.append(end.child.signal_failure)
+            snapshot = _record_probe(end, end.deadline if end.deadline is not None else deadline)
+            failures = end.failures()
         if not failures:
             failures.append(subprocess.TimeoutExpired(argv, timeout_s))
         failure = rank(failures, what="ending the VRAM probe failed")
         failure.add_note(snapshot.text())
-        raise failure
+        try:
+            raise failure
+        finally:
+            del failure, failures
     snapshot = end.snapshot(deadline)
     if snapshot.code != 0:
         raise DeviceUnavailable(
@@ -201,7 +300,7 @@ def device_baseline(
     configured = settings.gpus
     try:
         if configured is None or check.before:
-            configured = observe_preflight(
+            configured = observe_probe(
                 "GPU",
                 "device discovery",
                 settings.teardown_timeout_s,
@@ -211,7 +310,7 @@ def device_baseline(
         if not check.before:
             return configured, {}
         devices = configured
-        baseline = observe_preflight(
+        baseline = observe_probe(
             "GPU",
             "availability check",
             settings.teardown_timeout_s,

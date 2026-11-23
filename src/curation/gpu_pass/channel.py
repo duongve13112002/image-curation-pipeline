@@ -12,7 +12,15 @@ from dataclasses import fields
 from typing import Any
 
 from curation import cancel
-from curation.teardown import detached_exit, is_genuine, observe_preflight, rank, terminal_in
+from curation.teardown import (
+    copy_diagnostic,
+    detached_exit,
+    is_genuine,
+    observe_preflight,
+    rank,
+    terminal_candidate,
+    terminal_in,
+)
 
 from .errors import GpuPassError
 from .launch import WorkerLauncher, end_of_stream
@@ -49,9 +57,12 @@ def late_read_note(exc: BaseException) -> str:
         return late_read_type_only(exc, failed)
 
 
-def _read_failure(exc: BaseException) -> tuple[BaseException, str]:
+def _read_failure(exc: BaseException, publish: Callable[[BaseException], None]) -> tuple[BaseException, str]:
     hidden = terminal_in(exc)
     winner = hidden if hidden is not None and (is_genuine(hidden) or not is_genuine(exc)) else exc
+    candidate = terminal_candidate(winner)
+    if candidate is not None:
+        publish(candidate)
     try:
         text = late_read_note(exc) if not isinstance(exc, SystemExit) else "SystemExit"
     except BaseException:
@@ -81,6 +92,7 @@ class ResultChannel:
         self.condition = cancel.publications
         self.items: deque[tuple[Any, ...]] = deque()
         self.error: BaseException | None = None
+        self._reading_terminal: BaseException | None = None
         self.request: tuple[str, float] | None = None
         self.busy = False
         self.closed = False
@@ -132,9 +144,25 @@ class ResultChannel:
                 self.condition.notify_all()
 
     def _release_failed(self, exc: BaseException) -> None:
-        failure, _ = _read_failure(exc)
+        position: int | None = None
+
+        def record(failure: BaseException) -> None:
+            nonlocal position
+            with self.condition:
+                if position is None:
+                    position = len(self.release_errors)
+                    self.release_errors.append(failure)
+                else:
+                    self.release_errors[position] = failure
+
+        failure, _ = _read_failure(exc, record)
+        record(failure)
+
+    def _publish_read_terminal(self, failure: BaseException) -> None:
         with self.condition:
-            self.release_errors.append(failure)
+            if not self.closed:
+                self._reading_terminal = failure
+                self.condition.notify_all()
 
     def _reader(self) -> None:
         try:
@@ -180,7 +208,7 @@ class ResultChannel:
             except queue.Empty:
                 pass
             except BaseException as exc:
-                failure, note = _read_failure(exc)
+                failure, note = _read_failure(exc, self._publish_read_terminal)
                 with self.condition:
                     if not self.closed:
                         if mode == "final" and isinstance(failure, Exception):
@@ -212,7 +240,9 @@ class ResultChannel:
             if self.items:
                 return self.items.popleft()
             if self.error is not None:
-                raise self.error
+                raise copy_diagnostic(self.error)
+            if self._reading_terminal is not None:
+                raise copy_diagnostic(self._reading_terminal)
             self.parent_ready = False
             raise queue.Empty
 
@@ -239,8 +269,8 @@ class ResultChannel:
                 batch = list(self.items)
                 self.items.clear()
                 acknowledged = self.drain_sequence != before
-                failure = self.error
                 remaining = deadline - time.monotonic()
+                failure = self.error or (self._reading_terminal if remaining <= 0 else None)
                 if not (batch or acknowledged or failure or remaining <= 0):
                     if not requested and not self.busy:
                         self._request("final" if final is not None else "drain", remaining)
@@ -256,7 +286,7 @@ class ResultChannel:
             for message in batch:
                 consume(message)
             if failure is not None:
-                raise failure
+                raise copy_diagnostic(failure)
             if acknowledged:
                 return
             if remaining <= 0:
@@ -275,7 +305,7 @@ class ResultChannel:
         if remaining > 0:
             self.released.wait(remaining)
         with self.condition:
-            failures = list(self.release_errors)
+            failures = [copy_diagnostic(error) for error in self.release_errors]
             if not self.released.is_set():
                 failures.insert(0, GpuPassError(f"unsettled result queue on reader {self.reader_id}"))
         if failures:

@@ -2,7 +2,7 @@
 
 The VRAM probe children are real CPU processes (only the named method of `subprocess.Popen` is replaced: labelled
 fault injection); the sampler process, its stream and the pass report are labelled doubles around the real
-`devices._run`, `NvidiaSmiProbe`, `check_vram_returned`, `UtilizationSampler`, `_stop_sampler`, `ProcessEnd`, `rank`
+`devices._run`, `NvidiaSmiProbe`, `check_vram_returned`, `UtilizationSampler`, `_stop_sampler`, `rank`
 and `Body`."""
 
 from __future__ import annotations
@@ -164,78 +164,6 @@ def test_r7_2_a_terminal_in_the_reap_is_ranked_and_never_dropped_behind_the_kill
     assert f"VRAM probe pid {proc.pid}" in notes
 
 
-class HeldPipe:
-    """TEST DOUBLE of a pipe end whose close waits behind a blocked reader until the test releases it."""
-
-    def __init__(self) -> None:
-        self.release, self.closed = threading.Event(), False
-
-    def close(self) -> None:
-        assert self.release.wait(WAIT_S)
-        self.closed = True
-
-
-class ExitedProcess:
-    """TEST DOUBLE of a child that exits on its kill."""
-
-    pid = 4242
-
-    def __init__(self, kill_error: BaseException | None = None) -> None:
-        self.kill_error = kill_error
-        self.code: int | None = None
-
-    def kill(self) -> None:
-        self.code = 0
-        if self.kill_error is not None:
-            raise self.kill_error
-
-    def wait(self, timeout: float | None = None) -> int | None:
-        return self.code
-
-    def poll(self) -> int | None:
-        return self.code
-
-
-def test_r7_2_premortem_a_close_behind_a_blocked_reader_is_bounded_after_a_confirmed_exit() -> None:
-    """The next interleaving: the exit is confirmed, a reader still holds the pipe (a grandchild kept the write
-    end). The close runs under its own bound; the record stays unsettled and a later attempt reads it."""
-    pipe = HeldPipe()
-    end = teardown.ProcessEnd(ExitedProcess(), (None, pipe))
-    try:
-        assert end.attempt(0.05) == []
-        assert end.code == 0 and not end.settled and not pipe.closed
-        first = end.closing
-        assert end.attempt(0.0) == [] and end.closing is first  # no second close while the first is pending
-    finally:
-        pipe.release.set()
-    assert first is not None and first.ended.wait(WAIT_S)
-    assert end.attempt(0.0) == [] and end.settled and pipe.closed
-
-
-def test_r7_2_a_close_error_keeps_the_pipes_owned_and_a_later_attempt_closes_again() -> None:
-    class FailsOnce:
-        """TEST DOUBLE of a pipe end whose first close raises."""
-
-        closes = 0
-
-        def close(self) -> None:
-            self.closes += 1
-            if self.closes == 1:
-                raise SystemExit(7)
-
-    pipe = FailsOnce()
-    end = teardown.ProcessEnd(ExitedProcess(), (pipe,))
-    (error,) = end.attempt(WAIT_S)
-    assert isinstance(error, SystemExit) and not end.settled  # returned for `rank`, the pipe still owned
-    assert end.attempt(WAIT_S) == [] and end.settled and pipe.closes == 2
-
-
-def test_r7_2_a_kill_error_is_moot_once_the_exit_is_confirmed_unless_it_is_terminal() -> None:
-    assert teardown.ProcessEnd(ExitedProcess(OSError("already gone"))).attempt(WAIT_S) == []
-    terminal = KeyboardInterrupt("in the kill")
-    assert teardown.ProcessEnd(ExitedProcess(terminal)).attempt(WAIT_S) == [terminal]
-
-
 # ---- R7-3: the precedence rule --------------------------------------------------------------------------------------
 def test_r7_3_a_hidden_cooperative_marker_never_outranks_a_genuine_interrupt_in_the_same_chain() -> None:
     marker = cancel.Cancelled("cooperative marker")
@@ -392,7 +320,7 @@ def _owner(stream: Any, primary: BaseException | None = None) -> tuple[timing.Ut
         assert cancel.publications.wait_for(
             lambda: (
                 sampler._command is not None
-                and sampler._command.phases["stdout"] in ("closed", "close failed")
+                and sampler._command.streams["stdout"].phase in ("closed", "close failed")
             ),
             WAIT_S,
         )
@@ -501,7 +429,7 @@ def test_r7_4_premortem_a_marker_held_first_never_outranks_a_genuine_terminal_he
         assert cancel.publications.wait_for(
             lambda: (
                 sampler._command is not None
-                and sampler._command.phases["stdout"] in ("closed", "close failed")
+                and sampler._command.streams["stdout"].phase in ("closed", "close failed")
             ),
             WAIT_S,
         )

@@ -9,6 +9,7 @@ import json
 import subprocess
 import threading
 import time
+from collections.abc import Callable
 from functools import partial
 from pathlib import Path
 from typing import IO, Any, cast
@@ -34,6 +35,17 @@ from curation.timing import (
 )
 from gp_doubles import FaultPlan, factory_for
 from gp_helpers import IDLE_GPU, FixedProbe, ThreadLauncher, build_decoded, gp_values, settings_of
+
+
+@pytest.fixture
+def decoded_store(root: Path, request: pytest.FixtureRequest) -> Callable[[int], Storage]:
+    def make(count: int) -> Storage:
+        store, _, _ = build_decoded(root, count)
+        request.addfinalizer(store.close)
+        return store
+
+    return make
+
 
 EAGER = Schedule("eager", True)  # the schedule of the profiles these tests run (`gp_values`: eager)
 
@@ -69,7 +81,9 @@ class FakeSmi:
         self.calls.append("wait")
         if not self._exited.wait(timeout):
             raise subprocess.TimeoutExpired("nvidia-smi", timeout or 0)
-        return 0
+        code = self.poll()
+        assert code is not None
+        return code
 
 
 def _run(store: Storage, settings: GpuPassSettings, log: Path, **kw: Any) -> gp_run.PassReport:
@@ -182,8 +196,10 @@ def test_profiling_sample_s_override_null_and_refusals(root: Path) -> None:
         GpuPassSettings.from_values(values)
 
 
-def test_committed_files_are_byte_identical_with_timing_off_and_on(root: Path, monkeypatch: Any) -> None:
-    store, _, _ = build_decoded(root, 6)
+def test_committed_files_are_byte_identical_with_timing_off_and_on(
+    root: Path, decoded_store: Callable[[int], Storage], monkeypatch: Any
+) -> None:
+    store = decoded_store(6)
     log = root / "events"
     log.mkdir()
     # timing off: no timing file is written (test-only patch of the S2 recorder) and the sampler is off
@@ -252,9 +268,9 @@ def test_committed_files_are_byte_identical_with_timing_off_and_on(root: Path, m
 
 
 def test_a_missing_timing_file_is_reported_missing_and_a_failed_write_is_a_note(
-    root: Path, monkeypatch: Any
+    root: Path, decoded_store: Callable[[int], Storage], monkeypatch: Any
 ) -> None:
-    store, _, _ = build_decoded(root, 4)
+    store = decoded_store(4)
     log = root / "events"
     log.mkdir()
     first = _run(store, settings_of(root), log)
@@ -291,8 +307,10 @@ def test_a_missing_timing_file_is_reported_missing_and_a_failed_write_is_a_note(
     assert record_pass(store, "gpu_pass", skipped) == ("", "")
 
 
-def test_sampler_is_stopped_when_the_pass_fails(root: Path, monkeypatch: Any) -> None:
-    store, _, _ = build_decoded(root, 2)
+def test_sampler_is_stopped_when_the_pass_fails(
+    root: Path, decoded_store: Callable[[int], Storage], monkeypatch: Any
+) -> None:
+    store = decoded_store(2)
     log = root / "events"
     log.mkdir()
     procs: list[FakeSmi] = []
@@ -312,8 +330,10 @@ def test_sampler_is_stopped_when_the_pass_fails(root: Path, monkeypatch: Any) ->
     assert procs and sorted(procs[0].calls) == ["kill", "wait"]
 
 
-def test_sampler_never_starts_when_null_or_on_cpu(root: Path) -> None:
-    store, _, _ = build_decoded(root, 2)
+def test_sampler_never_starts_when_null_or_on_cpu(
+    root: Path, decoded_store: Callable[[int], Storage]
+) -> None:
+    store = decoded_store(2)
     log = root / "events"
     log.mkdir()
 
@@ -337,9 +357,9 @@ class SdkUploadError(Exception):
 
 
 def test_r1_an_sdk_error_of_the_timing_write_is_a_note_never_an_exception(
-    root: Path, monkeypatch: Any
+    root: Path, decoded_store: Callable[[int], Storage], monkeypatch: Any
 ) -> None:
-    store, _, _ = build_decoded(root, 2)
+    store = decoded_store(2)
 
     def refuse(*_: Any) -> None:
         raise SdkUploadError("test-only timing object PUT rejected")
@@ -362,9 +382,9 @@ def _timing_threads() -> list[str]:
 
 
 def test_r2_d2_a_slow_timing_write_is_outside_the_shard_timeout_and_ends_before_the_pass_returns(
-    root: Path, monkeypatch: Any
+    root: Path, decoded_store: Callable[[int], Storage], monkeypatch: Any
 ) -> None:
-    store, _, _ = build_decoded(root, 2)
+    store = decoded_store(2)
     log = root / "events"
     log.mkdir()
     real = timing.write_table
@@ -391,8 +411,10 @@ def test_r2_d2_a_slow_timing_write_is_outside_the_shard_timeout_and_ends_before_
     assert _timing_threads() == []
 
 
-def test_d1_a_timing_writer_failure_never_leaves_the_pass_waiting(root: Path, monkeypatch: Any) -> None:
-    store, _, _ = build_decoded(root, 2)
+def test_d1_a_timing_writer_failure_never_leaves_the_pass_waiting(
+    root: Path, decoded_store: Callable[[int], Storage], monkeypatch: Any
+) -> None:
+    store = decoded_store(2)
     log = root / "events"
     log.mkdir()
     real_start = threading.Thread.start
@@ -439,8 +461,10 @@ class InterruptingSmi(FakeSmi):
         self._stdout = value
 
 
-def test_d3_an_interrupted_sampler_start_still_reaps_the_child(root: Path) -> None:
-    store, _, _ = build_decoded(root, 2)
+def test_d3_an_interrupted_sampler_start_still_reaps_the_child(
+    root: Path, decoded_store: Callable[[int], Storage]
+) -> None:
+    store = decoded_store(2)
     log = root / "events"
     log.mkdir()
     proc = InterruptingSmi([])
@@ -487,13 +511,15 @@ def test_d3_a_reader_that_cannot_start_leaves_a_stoppable_sampler(monkeypatch: A
     assert sorted(proc.calls) == ["kill", "wait"] and not sampler.owned
 
 
-def test_d4_a_failed_score_keeps_the_sampler_evidence(root: Path) -> None:
+def test_d4_a_failed_score_keeps_the_sampler_evidence(
+    root: Path, decoded_store: Callable[[int], Storage]
+) -> None:
     from types import SimpleNamespace
 
     from curation.cli import compose
     from curation.cli import outcome as oc
 
-    store, _, _ = build_decoded(root, 2)
+    store = decoded_store(2)
     log = root / "events"
     log.mkdir()
     on = settings_of(root, **{"gpu_pass.profiling.sample_s": 0.5, "runtime.retry_limit": 0})
@@ -559,10 +585,12 @@ def test_r3_an_interrupt_in_the_graceful_wait_kills_and_reaps_then_propagates() 
     assert keeper.owned and keeper.abandoned is not None and keeper.abandoned.code is None
 
 
-def test_r4_the_score_outcome_shows_the_sampler_pid_key_and_notes(root: Path) -> None:
+def test_r4_the_score_outcome_shows_the_sampler_pid_key_and_notes(
+    root: Path, decoded_store: Callable[[int], Storage]
+) -> None:
     from curation.cli import outcome as oc
 
-    store, _, _ = build_decoded(root, 2)
+    store = decoded_store(2)
     log = root / "events"
     log.mkdir()
     on = settings_of(root, **{"gpu_pass.profiling.sample_s": 0.5})
@@ -586,6 +614,7 @@ def test_r4_the_score_outcome_shows_the_sampler_pid_key_and_notes(root: Path) ->
 
 def test_r5_an_interval_beyond_the_millisecond_range_is_refused_and_a_bad_launch_is_a_note(
     root: Path,
+    decoded_store: Callable[[int], Storage],
 ) -> None:
     from curation.sampler_limits import SAMPLE_S_MAX
 
@@ -608,7 +637,7 @@ def test_r5_an_interval_beyond_the_millisecond_range_is_refused_and_a_bad_launch
     with pytest.raises(ValueError, match="is above"):
         huge.start()
     assert spawned == []  # refused before any process exists
-    store, _, _ = build_decoded(root, 2)
+    store = decoded_store(2)
     log = root / "events"
     log.mkdir()
     report = _run(
@@ -627,7 +656,9 @@ class LateThread(threading.Thread):
         super().run()
 
 
-def test_r6_a_fast_stop_keeps_the_samples_and_an_early_exit_is_reported(root: Path, monkeypatch: Any) -> None:
+def test_r6_a_fast_stop_keeps_the_samples_and_an_early_exit_is_reported(
+    root: Path, decoded_store: Callable[[int], Storage], monkeypatch: Any
+) -> None:
     LateThread.gate.clear()
     from curation.external import ExternalCommand
 
@@ -658,7 +689,7 @@ def test_r6_a_fast_stop_keeps_the_samples_and_an_early_exit_is_reported(root: Pa
     gone._alive = False
     gone._exited.set()
     gone.poll = lambda: 2  # type: ignore[method-assign]  # test-only: the child exited with code 2 before the stop
-    store, _, _ = build_decoded(root, 2)
+    store = decoded_store(2)
     log = root / "events"
     log.mkdir()
     early = UtilizationSampler("nvidia-smi", 1.0, [0], popen=lambda argv: gone, teardown_timeout_s=0.5)
@@ -685,9 +716,9 @@ def _committed(store: Storage, stage: str) -> int:
 
 
 def test_e1_the_timing_write_runs_once_after_every_shard_of_the_pass_settled(
-    root: Path, monkeypatch: Any
+    root: Path, decoded_store: Callable[[int], Storage], monkeypatch: Any
 ) -> None:
-    store, _, _ = build_decoded(root, 6)
+    store = decoded_store(6)
     log = root / "events"
     log.mkdir()
     real = timing.write_table
@@ -743,10 +774,12 @@ def _score_step(
     return compose._gpu_pass_step(cast(Any, SimpleNamespace(gpu_pass=gpu_pass)), store, on, RUN, ())
 
 
-def test_e2_a_failed_post_pass_vram_check_keeps_the_sampler_evidence_in_score(root: Path) -> None:
+def test_e2_a_failed_post_pass_vram_check_keeps_the_sampler_evidence_in_score(
+    root: Path, decoded_store: Callable[[int], Storage]
+) -> None:
     from curation.cli import outcome as oc
 
-    store, _, _ = build_decoded(root, 2)
+    store = decoded_store(2)
     log = root / "events"
     log.mkdir()
     probe = GrowingProbe()
@@ -788,10 +821,12 @@ class UnkillableSmi(FakeSmi):
             self._exited.set()
 
 
-def test_e3_a_sampler_alive_after_the_final_reap_fails_score_with_its_pid(root: Path) -> None:
+def test_e3_a_sampler_alive_after_the_final_reap_fails_score_with_its_pid(
+    root: Path, decoded_store: Callable[[int], Storage]
+) -> None:
     from curation.cli import outcome as oc
 
-    store, _, _ = build_decoded(root, 2)
+    store = decoded_store(2)
     log = root / "events"
     log.mkdir()
     stuck = UnkillableSmi(None)
@@ -827,10 +862,6 @@ def test_e3_a_sampler_alive_after_the_final_reap_fails_score_with_its_pid(root: 
     )
     assert late.poll() == 0 and report.sampler_alive_pid is None and report.sampler_key
     assert _timing_threads() == []
-    # The failed pass above keeps its frame, and with it the store, in a reference cycle (exception, traceback,
-    # frame) until a full garbage collection: closed here, so no pool thread of this test waits for one (measured
-    # in fix round 1 of T-030PP: 6 `storage-*` threads alive at the end of a session of this test alone).
-    store.close()
 
 
 # ---- extra round 1: review 4 (F1-F3) and the design verdict (D1-D3) --------------------------------------------------
@@ -879,11 +910,11 @@ def _score_run(
 
 @pytest.mark.parametrize("reaped_at", [2, None])
 def test_f1_an_interrupt_in_the_first_reap_spends_the_remaining_stop_and_score_keeps_the_pid(
-    root: Path, reaped_at: int | None
+    root: Path, decoded_store: Callable[[int], Storage], reaped_at: int | None
 ) -> None:
     from curation.cli import outcome as oc
 
-    store, _, _ = build_decoded(root, 2)
+    store = decoded_store(2)
     log = root / "events"
     log.mkdir()
     smi = LateSmi(reaped_at)
@@ -929,11 +960,11 @@ def _interrupted_after_write(writer: Any) -> None:
 
 @pytest.mark.parametrize("marker", ["/gpu_pass/", "/gpu_util-"])
 def test_f2_an_interrupted_evidence_write_never_skips_the_vram_check(
-    root: Path, monkeypatch: Any, marker: str
+    root: Path, decoded_store: Callable[[int], Storage], monkeypatch: Any, marker: str
 ) -> None:
     from curation.gpu_pass import devices
 
-    store, _, _ = build_decoded(root, 4)
+    store = decoded_store(4)
     log = root / "events"
     log.mkdir()
     checks: list[int] = []
@@ -970,9 +1001,9 @@ def test_f2_an_interrupted_evidence_write_never_skips_the_vram_check(
 
 
 def test_f3_an_unreadable_timing_file_is_reported_by_key_and_the_summary_still_prints(
-    root: Path, monkeypatch: Any
+    root: Path, decoded_store: Callable[[int], Storage], monkeypatch: Any
 ) -> None:
-    store, _, _ = build_decoded(root, 2)
+    store = decoded_store(2)
     log = root / "events"
     log.mkdir()
     real = timing.write_table
@@ -1050,10 +1081,11 @@ class StubHandle:
 
 def test_d1_an_interrupted_worker_join_never_skips_another_worker_and_a_live_worker_gates_timing(
     root: Path,
+    decoded_store: Callable[[int], Storage],
 ) -> None:
     from curation.cli import outcome as oc
 
-    store, _, _ = build_decoded(root, 2)
+    store = decoded_store(2)
     from types import SimpleNamespace
 
     from curation.gpu_pass.channel import ResultChannel
@@ -1119,9 +1151,9 @@ class BlockedStream:
 
 
 def test_d1_a_reader_still_running_after_its_join_stays_owned_and_fails_the_pass(
-    root: Path, monkeypatch: Any
+    root: Path, decoded_store: Callable[[int], Storage], monkeypatch: Any
 ) -> None:
-    store, _, _ = build_decoded(root, 2)
+    store = decoded_store(2)
     log = root / "events"
     log.mkdir()
     smi, stream = FakeSmi([]), BlockedStream()
@@ -1209,9 +1241,9 @@ def _disk_full(writer: Any) -> None:
 
 
 def test_d2_a_failing_writer_cleanup_never_replaces_the_interrupt_of_an_evidence_write(
-    root: Path, monkeypatch: Any
+    root: Path, decoded_store: Callable[[int], Storage], monkeypatch: Any
 ) -> None:
-    store, _, _ = build_decoded(root, 2)
+    store = decoded_store(2)
     entry = [("shard-a", "a" * 32, timing_doc(1.0, 1, {}))]
 
     def published() -> list[str]:
@@ -1257,10 +1289,12 @@ class ExitSmi(FakeSmi):
         return 0
 
 
-def test_d3_secondary_errors_and_an_outranked_primary_reach_score(root: Path) -> None:
+def test_d3_secondary_errors_and_an_outranked_primary_reach_score(
+    root: Path, decoded_store: Callable[[int], Storage]
+) -> None:
     from curation.cli import outcome as oc
 
-    store, _, _ = build_decoded(root, 2)
+    store = decoded_store(2)
     log = root / "events"
     log.mkdir()
     # an ordinary primary that is no `GpuPassError`, a sampler that ignores every kill, VRAM not returned

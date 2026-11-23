@@ -148,50 +148,6 @@ def test_r8_1_a_terminal_in_the_last_exit_read_is_ranked_and_the_probe_stays_own
     assert alive and [row.pid for row in owned] == [proc.pid] and owned[0].code is None
 
 
-def test_r8_1_premortem_a_terminal_in_the_wait_for_the_close_is_returned_and_the_claim_is_released() -> None:
-    """The same guarantee around the close-completion wait (outside the model, defended)."""
-    late = SystemExit(9)
-
-    class RaisingEvent:
-        """TEST DOUBLE of the completion event of a close still running: waiting for it raises."""
-
-        def is_set(self) -> bool:
-            return False
-
-        def wait(self, timeout: float | None = None) -> bool:
-            raise late
-
-    pipe = HeldPipe()
-    pipe.release.set()
-    end = teardown.ProcessEnd(SimpleNamespace(pid=77), (pipe,), code=0)
-    running: Any = SimpleNamespace(ended=RaisingEvent(), started=True, error=None, result=None)
-    end.closing = running
-    assert _returned(lambda: end.attempt(0.05)) == [late]  # 61f15a3: it left `attempt`
-    assert not end.settled and pipe.closes == 0
-    end.closing = None
-    assert end.attempt(WAIT_S) == [] and end.settled and pipe.closes == 1  # the record can be attempted again
-
-
-def test_gemini_8_a_reap_timeout_the_exit_raced_is_not_an_error() -> None:
-    class Raced:
-        """TEST DOUBLE of a child: the bounded wait times out, the exit code is there on the next read."""
-
-        pid = 91
-
-        def kill(self) -> None:
-            pass
-
-        def wait(self, timeout: float | None = None) -> int:
-            raise subprocess.TimeoutExpired("probe", timeout or 0.0)
-
-        def poll(self) -> int:
-            return 0
-
-    end = teardown.ProcessEnd(Raced())
-    assert end.attempt(0.05) == [] and end.settled and end.code == 0  # 61f15a3: [TimeoutExpired]
-
-
-# ---- R8-2: the exception in flight is never an error of the retry ---------------------------------------------------
 class StuckProc:
     """TEST DOUBLE of a probe that survives its kill: the kill is refused and the wait times out."""
 
@@ -263,21 +219,6 @@ def test_r8_2_premortem_a_fresh_terminal_in_front_of_the_exception_in_flight_is_
 
 
 # ---- R8-3: one owner per record ----------------------------------------------------------------------------------------
-def _watch_close_starts(monkeypatch: pytest.MonkeyPatch, after: Any) -> list[Body]:
-    """Record every start of a pipe-close body; `after(n)` runs right after the n-th one returned."""
-    real_start = Body.start
-    starts: list[Body] = []
-
-    def start(self: Body) -> None:
-        real_start(self)
-        if self.name.startswith("pipe-close"):
-            starts.append(self)
-            after(len(starts))
-
-    monkeypatch.setattr(Body, "start", start)
-    return starts
-
-
 def test_r8_3_contending_observers_do_not_dispatch_another_close() -> None:
     pipe = HeldPipe()
     sampler = _exited_sampler(pipe)
@@ -296,57 +237,6 @@ def test_r8_3_contending_observers_do_not_dispatch_another_close() -> None:
     assert not timing.unsettled() and row.streams[0][2] == "closing"
 
 
-def test_r8_3_a_close_whose_start_was_interrupted_is_still_the_records_close(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The review's second reproduction (an interrupt inside a thread start: outside the model, defended)."""
-    pipe = HeldPipe()
-    interrupt = KeyboardInterrupt("in the thread start")
-
-    def interrupt_the_first(count: int) -> None:
-        if count == 1:
-            assert pipe.entered.wait(WAIT_S)
-            raise interrupt
-
-    starts = _watch_close_starts(monkeypatch, interrupt_the_first)
-    end = teardown.ProcessEnd(SimpleNamespace(pid=89), (pipe,), code=0)
-    try:
-        first = end.attempt(0.05)
-        named = end.closing is not None and end.closing is starts[0]
-        second = end.attempt(0.05)
-        during = (len(starts), pipe.closes, end.settled)
-    finally:
-        pipe.release.set()
-    assert first == [interrupt] and named  # 61f15a3: the running close was in no record
-    assert second == [] and during == (1, 1, False)  # 61f15a3: a second close ran and the record read settled
-    assert end.attempt(WAIT_S) == [] and end.settled and pipe.closes == 1
-
-
-def test_r8_3_premortem_a_close_thread_that_could_not_start_is_started_again(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The in-model side of the same edge (a: the thread start fails): that close never ran, so the record must
-    not wait for it for ever; the next attempt starts a new one."""
-    real_start = threading.Thread.start
-    refused: list[str] = []
-
-    def thread_start(self: threading.Thread) -> None:
-        if self.name.startswith("pipe-close") and not refused:
-            refused.append(self.name)
-            raise RuntimeError("can't start new thread")
-        real_start(self)
-
-    monkeypatch.setattr(threading.Thread, "start", thread_start)
-    pipe = HeldPipe()
-    pipe.release.set()
-    end = teardown.ProcessEnd(SimpleNamespace(pid=90), (pipe,), code=0)
-    (error,) = end.attempt(0.05)
-    assert isinstance(error, RuntimeError) and not end.settled and pipe.closes == 0
-    assert end.closing is not None and not end.closing.started
-    assert end.attempt(WAIT_S) == [] and end.settled and pipe.closes == 1
-
-
-# ---- R8-4: the sampler's reader terminal and its pipe ------------------------------------------------------------------
 class ExitedSampler:
     """TEST DOUBLE of a sampler process that has exited."""
 
@@ -410,7 +300,7 @@ def _exited_sampler(stream: Any) -> timing.UtilizationSampler:
         assert cancel.publications.wait_for(
             lambda: (
                 sampler._command is not None
-                and sampler._command.phases["stdout"] in ("closing", "closed", "close failed")
+                and sampler._command.streams["stdout"].phase in ("closing", "closed", "close failed")
             ),
             WAIT_S,
         )
@@ -445,7 +335,7 @@ def test_r8_4_an_unresolved_pipe_fails_the_pass_also_without_a_reader_terminal()
 def test_r8_4_premortem_a_blocked_sampler_pipe_close_never_stalls_the_stop(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The sampler's close now runs through `ProcessEnd` (c): a close that blocks is bounded, has one closer,
+    """The sampler's close runs on the stream's own lane (c): a close that blocks is bounded, has one closer,
     fails the pass while it is unresolved, and is settled by a later stop."""
     stream = HeldPipe()
     sampler, report = _exited_sampler(stream), _report()
@@ -638,26 +528,3 @@ def test_r9_3_a_contender_never_sees_a_claimed_record_as_settled(monkeypatch: py
         pipe.release.set()
     assert sampler._command is not None and sampler._command.wait(time.monotonic() + WAIT_S)
     assert not timing.unsettled() and sealed.streams[0][2] == "closing" and pipe.closes == 1
-
-
-def test_r9_4_a_raced_timeout_that_hides_a_terminal_is_kept() -> None:
-    interrupt = KeyboardInterrupt("under the timeout")
-
-    class RacedOver:
-        """TEST DOUBLE of a child: the wait raises a timeout from an interrupt, the next exit read has the code."""
-
-        pid = 93
-
-        def kill(self) -> None:
-            pass
-
-        def wait(self, timeout: float | None = None) -> int:
-            raise subprocess.TimeoutExpired("probe", timeout or 0.0) from interrupt
-
-        def poll(self) -> int:
-            return 0
-
-    end = teardown.ProcessEnd(RacedOver())
-    errors = end.attempt(0.05)
-    assert len(errors) == 1 and isinstance(errors[0], subprocess.TimeoutExpired)  # a03e03b: dropped
-    assert end.code == 0 and teardown.rank(errors) is interrupt

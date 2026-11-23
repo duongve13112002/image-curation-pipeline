@@ -302,10 +302,11 @@ def exit_code(handle: Any) -> int | None:
         poll = getattr(handle, "poll", None)
         if poll is not None:
             code = poll()
-        elif hasattr(handle, "exitcode"):
-            code = handle.exitcode
         else:
-            code = None if handle.is_alive() else 0
+            try:
+                code = handle.exitcode
+            except AttributeError:
+                code = None if handle.is_alive() else 0
     except Exception:  # noqa: BLE001 - reported as not seen to exit
         return None
     return None if code is None else int(code)
@@ -340,7 +341,19 @@ class Child:
     resource_phase: int = exit_record.RESERVED
     exit_observed_at: float | None = None
 
+    streams: dict[str, exit_record.Stream] = field(default_factory=dict)
+    status_deadline: float | None = None
+
+    def limit_status(self, deadline: float) -> None:
+        with publications:
+            if self.status_deadline is None or deadline < self.status_deadline:
+                self.status_deadline = deadline
+
     def publish(self) -> None:
+        with publications:
+            self._publish()
+
+    def _publish(self) -> None:
         row = self.backing
         if row is None or row[0]:
             return
@@ -358,6 +371,8 @@ class Child:
             bool(self.kill_error),
             self.code is not None,
         )
+        for stream in self.streams.values():
+            stream.publish(self.pid)
         row[0] = 1
 
     def release_fence(self) -> None:
@@ -387,8 +402,21 @@ class Child:
         except BaseException as exc:
             from .external import project_error
 
-            self.signal_failure = project_error(exc)
-            self.kill_error = f"kill failed: {self.signal_failure}"
+            def publish(value: BaseException) -> None:
+                with publications:
+                    self.signal_failure = value
+                    publications.notify_all()
+
+            with publications:
+                self.kill_error = "kill failed: diagnostic pending"
+                publications.notify_all()
+            try:
+                projected = project_error(exc, publish)
+            except BaseException:
+                projected = self.signal_failure or OSError("signal diagnostic unavailable")
+            with publications:
+                self.signal_failure = projected
+                self.kill_error = f"kill failed: {projected}"
         finally:
             if self._pidfd is not None:
                 os.close(self._pidfd)
@@ -414,46 +442,55 @@ class Child:
         _thread.start_new_thread(self._observe, ())
 
     def _observe(self) -> None:
-        try:
-            if hasattr(self.handle, "wait"):
-                self.handle.wait()
-            elif hasattr(self.handle, "join"):
-                self.handle.join()
-            code = exit_code(self.handle)
-            with publications:
-                self.code = code
-                if code is not None:
-                    self.exit_observed_at = time.monotonic()
-                    self.ticket.set()
-                publications.notify_all()
-        except BaseException as exc:
-            # Keep status diagnostics independently of the kill ticket. A failed wait is not proof of exit.
+        def record_error(exc: BaseException) -> None:
+            position: int | None = None
+
+            def publish(value: BaseException) -> None:
+                nonlocal position
+                with publications:
+                    if position is None:
+                        position = len(self.status_failures)
+                        self.status_failures.append(value)
+                    else:
+                        self.status_failures[position] = value
+                    publications.notify_all()
+
             from .external import project_error
 
             try:
-                failure = project_error(exc)
+                failure = project_error(exc, publish)
             except BaseException:
+                if position is not None:
+                    return
                 failure = OSError("status diagnostic unavailable")
-            with publications:
-                self.status_failures.append(failure)
-                publications.notify_all()
+            publish(failure)
+
+        code: int | None = None
+        try:
             try:
-                last = exit_code(self.handle)
-            except BaseException as late:
-                try:
-                    last_failure = project_error(late)
-                except BaseException:
-                    last_failure = OSError("last status diagnostic unavailable")
+                if hasattr(self.handle, "wait"):
+                    result = self.handle.wait()
+                    if type(result) is int:
+                        code = result
+                elif hasattr(self.handle, "join"):
+                    self.handle.join()
+            except BaseException as exc:
+                record_error(exc)
+            if code is None:
+                # Only a live observation may claim a follow-up query. A late wait can return
+                # its own code but never starts another operation on an abandoned handle.
                 with publications:
-                    self.status_failures.append(last_failure)
+                    query = self.status_deadline is None or time.monotonic() < self.status_deadline
+                if query:
+                    code = exit_code(self.handle)
+            if code is not None:
+                with publications:
+                    self.code = code
+                    self.exit_observed_at = time.monotonic()
+                    self.ticket.set()
                     publications.notify_all()
-            else:
-                if last is not None:
-                    with publications:
-                        self.code = last
-                        self.exit_observed_at = time.monotonic()
-                        self.ticket.set()
-                        publications.notify_all()
+        except BaseException as exc:
+            record_error(exc)
         finally:
             if self.code is not None:
                 self.release_fence()
@@ -542,7 +579,14 @@ class Children:
                 self._entries = [c for c in self._entries if id(c) not in done]
 
     @contextlib.contextmanager
-    def starting(self, kind: str, label: str, *, standalone: bool = False) -> Iterator[Slot]:
+    def starting(
+        self,
+        kind: str,
+        label: str,
+        *,
+        standalone: bool = False,
+        streams: dict[str, exit_record.Stream] | None = None,
+    ) -> Iterator[Slot]:
         """Announce a child start. Refused with `Cancelled` once the forced exit closed admission; otherwise the
         start is listed (in flight) before the caller starts anything, so the forced exit can name it even when
         the start never returns. Outside a command nothing is tracked."""
@@ -554,10 +598,12 @@ class Children:
         ):
             raise OSError("child admission requires pidfd signalling on Linux")
         self._forget_finished()
-        child = Child(kind, label)
+        child = Child(kind, label, streams={} if streams is None else streams)
         report = self.report
         if report is not None:
-            child.backing = report.reserve(next(self._ids), kind, label)
+            start_id = next(self._ids)
+            child.backing = report.reserve(start_id, kind, label)
+            report.reserve_streams(start_id, child.streams)
         with self._lock:
             if self._closed:
                 raise Cancelled(f"{kind} {label} was not started: the forced exit closed child admission")
@@ -602,6 +648,7 @@ class Children:
         `adopt` kills it) and reported by its label when its handle never appears. Returns the report lines."""
         entries = self.snapshot()
         for child in entries:
+            child.limit_status(deadline)
             child.kill()
         with publications:
             # Unknown starts have no capability to confirm. Their fenced starters own any late adoption.
@@ -823,6 +870,7 @@ class Notices:
     def __init__(self) -> None:
         self._lines: deque[str] = deque()
         self._writing = False
+        self._delivery_failed = False
         self._lock = threading.Condition()
         self.writer_id = 0
         self._ended: threading.Event | None = None
@@ -850,9 +898,13 @@ class Notices:
                     text = self._lines.popleft()
                     self._writing = True
                 try:
-                    print(text, file=sys.stderr, flush=True)
-                except Exception:  # noqa: BLE001, S110 - a broken stream cannot block the remaining notices
-                    pass
+                    stream = sys.stderr
+                    if stream.write(text) != len(text) or stream.write("\n") != 1:
+                        raise OSError("incomplete notice write")
+                    stream.flush()
+                except BaseException:  # failure is evidence; the remaining notices still have a writer
+                    with self._lock:
+                        self._delivery_failed = True
                 finally:
                     with self._lock:
                         self._writing = False
@@ -894,7 +946,7 @@ class Notices:
                 if remaining <= 0:
                     return False
                 self._lock.wait(remaining)
-            return True
+            return not self._delivery_failed
 
     def close(self, deadline: float) -> bool:
         """End the writer after its queued lines; False when it had not ended at `deadline` (a blocked stream):

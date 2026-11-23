@@ -17,13 +17,11 @@ its positive record. A process is proved ended by the exit code its OS wait stor
 from __future__ import annotations
 
 import _thread
-import subprocess
 import sys
 import threading
 import time
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
-from functools import partial
 from typing import Any, Protocol, TypeVar
 
 from curation import cancel
@@ -59,6 +57,27 @@ def detached_exit(exc: SystemExit) -> tuple[int | None, str | None]:
     if type(value) is bool:
         return int(value), None
     return 1, value if type(value) is str else "non-integer SystemExit payload"
+
+
+def copy_diagnostic(error: BaseException) -> BaseException:
+    """Give a caller its own already-projected error, so raising it cannot attach frames to custody."""
+    copied = type(error)(*error.args)
+    for note in getattr(error, "__notes__", ()):
+        copied.add_note(note)
+    return copied
+
+
+def terminal_candidate(winner: BaseException) -> BaseException | None:
+    """Copy terminal priority and an exact exit code without rendering any received diagnostic."""
+    if isinstance(winner, SystemExit):
+        status, note = detached_exit(winner)
+        candidate = SystemExit(status)
+        if note is not None:
+            candidate.add_note(note)
+        return candidate
+    if isinstance(winner, Cancelled):
+        return Cancelled("operation cancelled")
+    return KeyboardInterrupt() if is_interrupt(winner) else None
 
 
 def describe(exc: BaseException) -> str:
@@ -344,8 +363,7 @@ class Body:
         except BaseException as exc:  # noqa: BLE001 - recorded; the owner of the record decides what it means
             self._record_error(exc)
         finally:
-            # the record keeps the outcome, never what the body referenced: a record that outlives its owner in a
-            # process-scope list (a sampler's reader in `ProcessEnd.reader`) must not keep that owner alive
+            # A completion record can outlive its caller; release the target after the call.
             self._target = _spent
             self.ended.set()
 
@@ -396,214 +414,6 @@ def wait_ended(bodies: Iterable[Record], *, poll_s: float = POLL_S, deadline: fl
         remaining = poll_s if deadline is None else min(poll_s, deadline - time.monotonic())
         if remaining > 0:
             waiting.ended.wait(remaining)
-
-
-def _close_pipes(pipes: Sequence[Any]) -> list[BaseException]:
-    """Close every pipe; the errors, in order (a terminal one included: the caller of `attempt` ranks it)."""
-    errors: list[BaseException] = []
-    for stream in pipes:
-        try:
-            stream.close()
-        except BaseException as exc:  # noqa: BLE001 - returned through the settlement record
-            errors.append(exc)
-    return errors
-
-
-class JoinedProcess:
-    """A `multiprocessing.Process` (or a double of one: `kill`, `join(timeout)`, `exitcode`, `pid`) behind the
-    surface `ProcessEnd` ends a child through. `wait` joins for the bound and returns the exit code the join
-    stored, or raises `subprocess.TimeoutExpired` when there is none yet (not seen to exit)."""
-
-    def __init__(self, proc: Any) -> None:
-        self.proc = proc
-
-    @property
-    def pid(self) -> int | None:
-        pid: int | None = getattr(self.proc, "pid", None)
-        return pid
-
-    def kill(self) -> None:
-        self.proc.kill()
-
-    def poll(self) -> int | None:
-        code = self.proc.exitcode
-        return None if code is None else int(code)
-
-    def wait(self, timeout: float | None = None) -> int:
-        self.proc.join(timeout)
-        code = self.poll()
-        if code is None:
-            raise subprocess.TimeoutExpired(f"process pid {self.pid}", 0.0 if timeout is None else timeout)
-        return code
-
-
-@dataclass(eq=False)
-class ProcessEnd:
-    """The settlement record of one child process this code ends (the VRAM probe, the GPU sampler and its pipe):
-    kill by handle, a bounded wait for the exit code, then the pipes. A pipe is closed only after the exit code is
-    known, and on a thread of its own under the same bound: a close can wait behind a reader blocked in a read (the
-    reader threads of CPython's `communicate` on win32), so neither a child that survived its kill nor a blocked
-    reader stalls the caller (R7-2). `attempt` never raises and can be called again: while `settled` is False the
-    caller still owns the process and its pipes.
-
-    One owner at a time (R8-3): an attempt claims the record; a concurrent attempt returns at once with nothing
-    (the record stays unsettled for it). The close record is published (`closing`) before its thread is started, so
-    no start, interrupted or not, leaves a close running that the record does not name: a close whose start is not
-    known to have failed is waited for, never started a second time."""
-
-    proc: Any  # `kill()`, `wait(timeout)` and `poll()`: a `subprocess.Popen` or a double of one
-    pipes: Sequence[Any] = ()  # the parent's pipe ends, closed once the exit is confirmed
-    code: int | None = None  # the confirmed exit code; None: the child was not seen to exit
-    # the completion record of a thread of this process that reads the pipes (the sampler's reader): one record
-    # owns child, reader and pipes (review 1, R3). The pipes are closed only once it reads settled (a close under
-    # a reader blocked in a read can block), and the record is not settled before
-    reader: Record | None = None
-    closing: Body | None = None  # the record of the last pipe close
-    _read: Body | None = field(default=None, repr=False)  # the close whose errors `attempt` has returned
-    _claim: Any = field(default_factory=threading.Lock, repr=False)  # held by the one attempt in progress
-
-    def __post_init__(self) -> None:
-        self.pipes = [p for p in self.pipes if p is not None]
-
-    @property
-    def pid(self) -> int | None:
-        pid: int | None = getattr(self.proc, "pid", None)
-        return pid
-
-    @property
-    def pipes_closed(self) -> bool:
-        """No pipe, or the last close of all of them returned without an error."""
-        if not self.pipes:
-            return True
-        last = self.closing
-        return last is not None and last.ended.is_set() and last.error is None and not last.result
-
-    @property
-    def settled(self) -> bool:
-        """The exit code is known, the reader of the pipes (if any) has ended, the pipes are closed, and no attempt
-        holds the record: a settlement that completes inside an attempt is seen by everyone else only once that
-        attempt has returned, so completion and removal stay with the claimer (R9-3)."""
-        read = self.reader is None or self.reader.settled
-        return self.code is not None and read and self.pipes_closed and not self._claim.locked()
-
-    def signal(self) -> list[BaseException]:
-        """The kill alone: no wait and no read of the exit code. For an owner that ends several children and sends
-        every kill before the first status read (`DecodePool._reap_started`), so that neither a wait nor a read
-        that raises decides whether the next child is killed. Never raises: the error of the kill is returned for
-        `rank`. Nothing when the exit code is known or another attempt holds the record."""
-        errors: list[BaseException] = []
-        if self.code is not None or not self._claim.acquire(blocking=False):
-            return errors
-        try:
-            self.proc.kill()  # a no-op on a child that has exited
-        except BaseException as exc:  # noqa: BLE001 - returned, like every error of an attempt
-            errors.append(exc)
-        finally:
-            self._claim.release()
-        return errors
-
-    def attempt(
-        self, reap_s: float, close_s: float | None = None, *, kill: bool = True
-    ) -> list[BaseException]:
-        """One bounded attempt: `reap_s` for the exit code, then `close_s` (default: the same) for the reader of the
-        pipes to end, when the record has one, and `close_s` again for the pipe close. `kill=False`: the wait
-        alone, for an owner that already sent this pass's kill through `signal` (one kill per child and pass).
-        Returns every error raised inside it, in the order raised, for `rank`: the kill, the reap, the last read of
-        the exit code, the start of the close, the wait for it, the close itself (R8-1: none of them leaves by
-        another way, so the caller always ranks and still holds the record). A kill that raised an ordinary error is
-        no failure once the exit code is known (the child had exited), nor is a reap timeout the exit raced. Empty
-        when another attempt holds the record."""
-        errors: list[BaseException] = []
-        if not self._claim.acquire(blocking=False):
-            return errors
-        try:
-            self._attempt(errors, reap_s, reap_s if close_s is None else close_s, kill)
-        except BaseException as exc:  # noqa: BLE001 - returned, like every error of the attempt
-            errors.append(exc)
-        finally:
-            self._claim.release()
-        return errors
-
-    def _attempt(self, errors: list[BaseException], reap_s: float, close_s: float, kill: bool) -> None:
-        outer = sys.exception()  # the failure this cleanup runs after: its chain is not the kill's
-        if self.code is None:
-            kill_error: BaseException | None = None
-            try:
-                if kill:
-                    self.proc.kill()  # a no-op on a child that has exited
-            except BaseException as exc:  # noqa: BLE001 - returned
-                kill_error = exc
-                errors.append(exc)
-            try:
-                code = self.proc.wait(reap_s)
-                self.code = None if code is None else int(code)
-            except BaseException as exc:  # noqa: BLE001 - returned (a timeout: not seen to exit)
-                errors.append(exc)
-                self.code = cancel.exit_code(self.proc)  # the wait was cut short: one more read of the code
-                raced = self.code is not None and isinstance(exc, subprocess.TimeoutExpired)
-                if raced and terminal_in(exc, outer) is None:  # a timeout that hides a terminal stays (R9-4)
-                    errors.remove(exc)  # the exit raced the bound: the child was seen to exit after all
-            if kill_error is not None and self.code is not None:
-                if not is_interrupt(kill_error) and terminal_in(kill_error, outer) is None:
-                    errors.remove(kill_error)
-        if self.code is None or self.pipes_closed:
-            return
-        if self.reader is not None and not self.reader.settled:
-            self.reader.ended.wait(close_s)  # its completion record: a child that exited ends the stream
-            if not self.reader.settled:
-                return  # still reading: the pipes stay open and the record stays unsettled, for a later attempt
-        closing = self.closing
-        # no close yet, the last one was read and had failed, or its thread is known never to have run
-        if closing is None or closing is self._read or not closing.started:
-            closing = self.closing = Body(f"pipe-close-{self.pid}", partial(_close_pipes, self.pipes))
-            closing.start()  # published first: whatever the start raises, the record names this close
-        # not ended at the bound: the close is still behind a blocked reader, and a later attempt reads its record
-        if closing.ended.wait(close_s):
-            self._read = closing
-            errors.extend([closing.error] if closing.error is not None else closing.result)
-
-
-class Unsettled:
-    """A process-scope owner of settlement records (the VRAM probes, the sampler's pipe closes): what a pass could
-    not settle stays here after the pass and its objects are gone, is attempted again by the next user of the same
-    kind, and leaves only when its record reads settled (R8-1, R8-3, R9-1). The lock guards the list only: it is
-    never held across a kill, a wait or a close."""
-
-    def __init__(self) -> None:
-        self.lock = threading.Lock()
-        self.records: list[ProcessEnd] = []
-
-    def snapshot(self) -> list[ProcessEnd]:
-        """The records not settled. One that settled since the last look (its close ended after the bound of the
-        attempt that started it) is dropped here: the answer comes from the completion record (R9-2)."""
-        with self.lock:
-            self.records[:] = [end for end in self.records if not end.settled]
-            return list(self.records)
-
-    def attempt(self, end: ProcessEnd, reap_s: float, close_s: float | None = None) -> list[BaseException]:
-        """One `ProcessEnd.attempt` on a record that is listed from before the attempt until it reads settled:
-        nothing that ends the attempt early leaves a live child or an open pipe that no list names."""
-        with self.lock:
-            if end not in self.records:
-                self.records.append(end)
-        try:
-            return end.attempt(reap_s, close_s)
-        finally:
-            with self.lock:
-                if end.settled and end in self.records:
-                    self.records.remove(end)
-
-    def retry(self, reap_s: float, close_s: float, what: str) -> None:
-        """One more attempt on every record still listed. An ordinary error leaves the record listed and the
-        caller goes on; a terminal one the attempt itself raised propagates (`rank`), the record still listed.
-        The exception already in flight is the caller's, never an error of the retry (R8-2)."""
-        outer = sys.exception()
-        for end in self.snapshot():
-            errors = self.attempt(end, reap_s, close_s)
-            if errors:
-                chosen = rank(errors, what=f"{what} pid {end.pid} failed", outer=outer)
-                if is_interrupt(chosen):
-                    raise chosen
 
 
 @dataclass

@@ -18,7 +18,15 @@ from pathlib import Path
 from typing import Any
 
 from curation import cancel
-from curation.teardown import Body, attach, describe, detached_exit, terminal_in, wait_ended
+from curation.teardown import (
+    Body,
+    attach,
+    describe,
+    detached_exit,
+    terminal_candidate,
+    terminal_in,
+    wait_ended,
+)
 
 from . import outcome as oc
 from . import rows as rows_mod
@@ -272,12 +280,16 @@ class _ExitEvidence:
     lines: tuple[str, ...]
 
 
-def _stage_result(step: Step, clock: dict[str, float]) -> _StageResult:
+def _stage_result(
+    step: Step, clock: dict[str, float], publish: Callable[[BaseException], None]
+) -> _StageResult:
     try:
-        return _StageResult(tuple(_guarded(step, clock)))
+        return _StageResult(tuple(_guarded(step, clock, publish)))
     except KeyboardInterrupt as exc:
+        publish(exc)
         return _StageResult((oc.interrupted(step.name, exc, INTERRUPTED),), True)
     except SystemExit as exc:
+        publish(exc)
         code, note = detached_exit(exc)
         exit_error = SystemExit(code)
         if note is not None:
@@ -296,6 +308,7 @@ def _stage_result(step: Step, clock: dict[str, float]) -> _StageResult:
             )
         return _StageResult((outcome,), True, exit_error)
     except BaseException as exc:
+        publish(exc)
         outcome = oc.failed(step.name, exc)
         return _StageResult((outcome,), True, BaseException(outcome.detail))
 
@@ -313,7 +326,30 @@ def _run_wave(
     can be interrupted and no join decides anything. True when the run must stop: a stage ended with a terminal
     result (the cooperative `Cancelled` of a safe point, an interrupt it raised itself, a `SystemExit`); the other
     stages of the wave are then asked to stop at their safe points and are waited for all the same."""
-    records = [(s, Body(f"curate-stage-{s.name}", partial(_stage_result, s, clock))) for s in group]
+    candidates: dict[str, BaseException] = {}
+    stage_times: dict[str, dict[str, float]] = {s.name: {} for s in group}
+    terminal_at: float | None = None
+
+    def publish(name: str, winner: BaseException) -> None:
+        nonlocal terminal_at
+        candidate = terminal_candidate(winner)
+        if candidate is not None:
+            with cancel.publications:
+                candidates[name] = candidate
+                if terminal_at is None:
+                    terminal_at = time.monotonic()
+                cancel.publications.notify_all()
+
+    records = [
+        (
+            s,
+            Body(
+                f"curate-stage-{s.name}",
+                partial(_stage_result, s, stage_times[s.name], partial(publish, s.name)),
+            ),
+        )
+        for s in group
+    ]
     for s, body in records:
         if cancel.active():
             cancel.track_step(s.name, body.ended)
@@ -324,14 +360,17 @@ def _run_wave(
             by_name[s.name] = [oc.failed(s.name, exc)]
     asked = False
     while True:
-        if not asked and any(
-            b.ended.is_set() and (b.error is not None or b.result.stopped) for _, b in records
+        if not asked and (
+            terminal_at is not None
+            or any(b.ended.is_set() and (b.error is not None or b.result.stopped) for _, b in records)
         ):
             asked = True
             if cancel.active():
                 cancel.request("a stage ended with a terminal result")
         now = time.monotonic()
         stop_at = cancel.first_stop()
+        if terminal_at is not None:
+            stop_at = min(stop_at, terminal_at) if stop_at is not None else terminal_at
         next_check = now + cancel.POLL_S
         if stop_at is not None and teardown_s is not None:
             next_check = min(next_check, stop_at + teardown_s)
@@ -343,7 +382,13 @@ def _run_wave(
     for step, body in records:
         if step.name in by_name:
             continue
-        if not body.ended.is_set():
+        ended = body.ended.is_set()
+        if ended:
+            clock.update(stage_times[step.name])
+        if not ended:
+            candidate = candidates.get(step.name)
+            if isinstance(candidate, SystemExit):
+                terminals.append(candidate)
             by_name[step.name] = [Outcome(step.name, oc.FAILED, "stage still running at teardown cutoff")]
             stopped = True
         elif body.error is not None:
@@ -397,7 +442,7 @@ def _gpu_pass_late_step(r: Runners, store: Any, gpu: Any, flags: Any, s4: Any, r
     return [replace(out, stage=LATE_STEP, lines=(*out.lines, note))]
 
 
-def _guarded(step: Step, clock: dict[str, float]) -> list[Outcome]:
+def _guarded(step: Step, clock: dict[str, float], publish: Callable[[BaseException], None]) -> list[Outcome]:
     """A stage's failure is an outcome. Only `Exception` is caught; an `Exception` that hides a terminal exception
     on its `__context__` or `__cause__` chain is routed as that terminal one, with the step's report and the hiding
     error as a note (H4): the run stops instead of going on. A terminal exception passes to the body's record."""
@@ -408,6 +453,7 @@ def _guarded(step: Step, clock: dict[str, float]) -> list[Outcome]:
         hidden = terminal_in(exc)
         if hidden is None:
             return [oc.failed(step.name, exc)]
+        publish(hidden)
         report = getattr(exc, "report", None)
         if getattr(hidden, "report", None) is None and report is not None:
             attach(hidden, report)

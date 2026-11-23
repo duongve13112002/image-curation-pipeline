@@ -9,7 +9,14 @@ from dataclasses import dataclass
 from typing import IO, Any
 
 from curation import cancel, exit_record
-from curation.teardown import describe, detached_exit, is_genuine, terminal_in
+from curation.teardown import (
+    copy_diagnostic,
+    describe,
+    detached_exit,
+    is_genuine,
+    terminal_candidate,
+    terminal_in,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,11 +44,18 @@ class ExternalSnapshot:
         )
 
 
-def project_error(error: BaseException) -> BaseException:
+def project_error(
+    error: BaseException, publish_terminal: Callable[[BaseException], None] | None = None
+) -> BaseException:
     """Project a foreign exception and any hidden terminal on its own lane."""
     hidden = terminal_in(error)
     winner = hidden if hidden is not None and (is_genuine(hidden) or not is_genuine(error)) else error
     terminal = winner if not isinstance(winner, Exception) else None
+
+    if terminal is not None and publish_terminal is not None:
+        candidate = terminal_candidate(terminal)
+        assert candidate is not None
+        publish_terminal(candidate)
 
     def diagnostic(exc: BaseException) -> str:
         try:
@@ -81,8 +95,9 @@ class ExternalCommand:
     def __init__(self, name: str, streams: Mapping[str, Callable[[IO[str]], str]]) -> None:
         self.name = name
         self.readers = dict(streams)
-        self.phases = dict.fromkeys(streams, "reserved")
-        self.ids: dict[str, int] = {}
+        self.streams = {name: exit_record.Stream() for name in streams}
+        self._sealed = False
+        self.deadline: float | None = None
         self.child: cancel.Child | None = None
         self.starter = 0
         self.adopted = False
@@ -96,12 +111,34 @@ class ExternalCommand:
         self.starter = _thread.start_new_thread(self._start, (executable, spawn))
 
     def _fail(self, error: BaseException, *, during_start: bool = False) -> None:
+        candidate: BaseException | None = None
+
+        def publish(value: BaseException) -> None:
+            nonlocal candidate
+            with cancel.publications:
+                candidate = value
+                if not self._sealed:
+                    self.errors.append(value)
+                    if during_start:
+                        self.start_error = value
+                    cancel.publications.notify_all()
+
         try:
-            projected = project_error(error)
+            projected = project_error(error, publish)
         except BaseException:
+            if candidate is not None:
+                return  # the classified terminal was already published
             projected = OSError("external operation failed during diagnostic projection")
         with cancel.publications:
-            self.errors.append(projected)
+            if self._sealed:
+                return
+            if candidate is None:
+                self.errors.append(projected)
+            else:
+                for i, prior in enumerate(self.errors):
+                    if prior is candidate:
+                        self.errors[i] = projected
+                        break
             if during_start:
                 self.start_error = projected
             cancel.publications.notify_all()
@@ -109,11 +146,15 @@ class ExternalCommand:
     def _start(self, executable: str, spawn: Callable[[], Any]) -> None:
         spawned = False
         try:
-            with cancel.children.starting(self.name, executable, standalone=True) as slot:
+            with cancel.children.starting(
+                self.name, executable, standalone=True, streams=self.streams
+            ) as slot:
                 child = slot.record
                 assert child is not None
                 with cancel.publications:
                     self.child = child
+                    if self.deadline is not None:
+                        child.limit_status(self.deadline)
                     child.resource_phase = exit_record.STARTING
                     if self.revoked:
                         self.start_failed = True
@@ -127,13 +168,20 @@ class ExternalCommand:
                     for name, reader in self.readers.items():
                         stream = getattr(proc, name)
                         with cancel.publications:
-                            self.ids[name] = _thread.start_new_thread(self._consume, (name, reader, stream))
+                            self.streams[name].thread_id = _thread.start_new_thread(
+                                self._consume, (name, reader, stream)
+                            )
                 except BaseException:
                     self.kill()
-                    for name in self.readers.keys() - self.ids.keys():
+                    for name, row in self.streams.items():
+                        if row.thread_id is not None:
+                            continue
                         stream = getattr(proc, name, None)
                         if stream is not None:
-                            self.ids[name] = _thread.start_new_thread(self._close_stream, (name, stream))
+                            with cancel.publications:
+                                self.streams[name].thread_id = _thread.start_new_thread(
+                                    self._close_stream, (name, stream)
+                                )
                     raise
                 with cancel.publications:
                     self.adopted = True
@@ -153,7 +201,7 @@ class ExternalCommand:
     def _consume(self, name: str, read: Callable[[IO[str]], str], stream: IO[str]) -> None:
         try:
             with cancel.publications:
-                self.phases[name] = "reading"
+                self.streams[name].phase = "reading"
                 cancel.publications.notify_all()
             value = read(stream)
             with cancel.publications:
@@ -167,7 +215,7 @@ class ExternalCommand:
     def _close_stream(self, name: str, stream: IO[str]) -> None:
         try:
             with cancel.publications:
-                self.phases[name] = "closing"
+                self.streams[name].phase = "closing"
                 cancel.publications.notify_all()
             stream.close()
         except BaseException as error:
@@ -176,17 +224,32 @@ class ExternalCommand:
         else:
             phase = "closed"
         with cancel.publications:
-            self.phases[name] = phase
+            self.streams[name].phase = phase
             if self.child is not None and self.streams_closed:
                 self.child.resource_phase = exit_record.RELEASED
             cancel.publications.notify_all()
 
     def kill(self) -> None:
         with cancel.publications:
+            if self.revoked:
+                return
             self.revoked = True
             if self.child is not None:
                 self.child.kill()
             cancel.publications.notify_all()
+
+    def limit_status(self, deadline: float) -> None:
+        with cancel.publications:
+            if self.deadline is None or deadline < self.deadline:
+                self.deadline = deadline
+                if self.child is not None:
+                    self.child.limit_status(deadline)
+
+    def seal(self, deadline: float) -> ExternalSnapshot:
+        with cancel.publications:
+            self.limit_status(min(time.monotonic(), deadline))
+            self._sealed = True
+            return self.snapshot(deadline)
 
     def snapshot(self, deadline: float) -> ExternalSnapshot:
         with cancel.publications:
@@ -196,7 +259,7 @@ class ExternalCommand:
                 child.pid if child else None,
                 child.code if child else None,
                 self.starter,
-                tuple((name, self.ids.get(name), phase) for name, phase in self.phases.items()),
+                tuple((name, row.thread_id, row.phase) for name, row in self.streams.items()),
                 child.issued if child else None,
                 child.kill_error if child else "",
                 child.entered if child else None,
@@ -207,7 +270,7 @@ class ExternalCommand:
 
     @property
     def streams_closed(self) -> bool:
-        return all(phase == "closed" for phase in self.phases.values())
+        return all(row.phase == "closed" for row in self.streams.values())
 
     @property
     def settled(self) -> bool:
@@ -219,6 +282,15 @@ class ExternalCommand:
             and self.streams_closed
         )
 
+    def failures(self) -> list[BaseException]:
+        with cancel.publications:
+            failures = list(self.errors)
+            if self.child is not None:
+                failures.extend(self.child.status_failures)
+                if self.child.signal_failure is not None:
+                    failures.append(self.child.signal_failure)
+            return [copy_diagnostic(error) for error in failures]
+
     def wait_started(self, teardown_s: float) -> None:
         with cancel.publications:
             while not self.adopted and self.start_error is None:
@@ -227,6 +299,7 @@ class ExternalCommand:
                 stop = cancel.first_stop()
                 remaining = teardown_s if stop is None else stop + teardown_s - time.monotonic()
                 if remaining <= 0:
+                    self.limit_status(stop + teardown_s if stop is not None else time.monotonic())
                     self.kill()
                     raise cancel.Cancelled(f"{self.name}: start unsettled at teardown cutoff")
                 cancel.publications.wait(remaining)
@@ -234,11 +307,20 @@ class ExternalCommand:
                 # The starter delivers its own diagnostic; cleanup still owns subsequent faults.
                 error = self.start_error
                 self.errors[:] = [other for other in self.errors if other is not error]
-                raise error
+                raise copy_diagnostic(error)
 
-    def wait(self, deadline: float, *, finish_after_error: bool = False) -> bool:
+    def wait(
+        self, deadline: float, *, finish_after_error: bool = False, stop_interval: float | None = None
+    ) -> bool:
         with cancel.publications:
             while True:
+                stop = cancel.first_stop()
+                if stop is not None and stop_interval is not None:
+                    deadline = min(deadline, stop + stop_interval)
+                    self.limit_status(deadline)
+                    self.kill()
+                    if not finish_after_error:
+                        return False
                 if (
                     self.errors or self.child is not None and self.child.status_failures
                 ) and not finish_after_error:

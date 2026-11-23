@@ -197,6 +197,7 @@ class WorkerLane:
             self.retire_at = time.monotonic() + self.interval
         self.revoked = True
         if self.child is not None:
+            self.child.limit_status(self.retire_at)
             self.child.kill()
         self.release()
 

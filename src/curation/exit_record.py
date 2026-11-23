@@ -8,6 +8,7 @@ import os
 import struct
 import tempfile
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 # Little-endian protocol. Marker 1 is written last. Times are perf-counter seconds, zero means absent.
@@ -15,6 +16,25 @@ from pathlib import Path
 HEADER = struct.Struct("<BBBBIddQ")
 # Start: marker, starter thread, PID, observed exit code, phase, issued, entered, returned, failed, confirmed.
 START = struct.Struct("<BQQqBddBBB")
+# Stream: sealed, recorded PID (zero before adoption), stream owner thread and phase.
+STREAM = struct.Struct("<BQQB")
+STREAM_PHASES = ("reserved", "reading", "closing", "closed", "close failed")
+
+
+@dataclass(slots=True)
+class Stream:
+    thread_id: int | None = None
+    phase: str = "reserved"
+    backing: mmap.mmap | None = None
+
+    def publish(self, pid: int | None) -> None:
+        if self.backing is not None and not self.backing[0]:
+            STREAM.pack_into(
+                self.backing, 0, 0, pid or 0, self.thread_id or 0, STREAM_PHASES.index(self.phase)
+            )
+            self.backing[0] = 1
+
+
 RESERVED, STARTING, FEEDING, RELEASING, RELEASED = range(5)
 
 
@@ -38,6 +58,12 @@ class ExitRecord:
     def reserve(self, start_id: int, kind: str, label: str) -> mmap.mmap:
         metadata = json.dumps({"kind": kind, "label": label}, ensure_ascii=True).encode("ascii")
         return _mapping(self.folder / f"start-{start_id}.bin", START.size, metadata)
+
+    def reserve_streams(self, start_id: int, streams: dict[str, Stream]) -> None:
+        for index, (name, stream) in enumerate(streams.items()):
+            stream.backing = _mapping(
+                self.folder / f"stream-{start_id}-{index}.bin", STREAM.size, name.encode("utf-8")
+            )
 
     def seal(
         self, status: int, *, forced: bool, ended: bool, delivered: bool, deadline: float, writer_id: int

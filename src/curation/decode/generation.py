@@ -127,10 +127,12 @@ class Generation:
                 cancel.publications.notify_all()
 
     def retire(self, deadline: float) -> None:
+        self.retirement = min(self.retirement, deadline) if self.retirement is not None else deadline
+        if self.end is not None:
+            self.end.limit_status(self.retirement)
         if self.retired:
             return
         self.retired = True
-        self.retirement = deadline
         if self.end is not None:
             self.end.kill()
         self.requests.put(None)

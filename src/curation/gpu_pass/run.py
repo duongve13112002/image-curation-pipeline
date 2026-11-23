@@ -25,6 +25,7 @@ from curation.teardown import (
     OperationCutoff,
     Teardown,
     attach,
+    copy_diagnostic,
     describe,
     observe_preflight,
     raise_hidden,
@@ -458,7 +459,7 @@ def check_vram_returned(
         report.after = (
             read()
             if deadline is None
-            else observe_preflight(report.stage, "VRAM return query", 0.0, read, close_deadline=deadline)
+            else devices.observe_probe(report.stage, "VRAM return query", 0.0, read, close_deadline=deadline)
         )
     except OperationCutoff as exc:
         report.vram_error = devices.with_unsettled(f"the VRAM return was not verified: {exc}")
@@ -868,6 +869,8 @@ def _finish_stage(
                 break
             cancel.publications.wait(remaining)
         for lane in lanes:
+            if lane.child is not None:
+                lane.child.limit_status(deadline)
             if lane.is_alive():
                 lane.kill()
             else:
@@ -893,9 +896,9 @@ def _finish_stage(
             if lane.child is not None and lane.child.signal_pending:
                 pending.append(lane.pending(deadline, now, signal=True))
             if lane.child is not None:
-                effects.extend(lane.child.status_failures)
+                effects.extend(copy_diagnostic(error) for error in lane.child.status_failures)
                 if lane.child.signal_failure is not None:
-                    effects.append(lane.child.signal_failure)
+                    effects.append(copy_diagnostic(lane.child.signal_failure))
             if lane.release_failure is not None:
                 effects.append(lane.release_failure)
         report.unsettled = tuple(pending)

@@ -18,6 +18,7 @@ import argparse
 import os
 import sys
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
@@ -228,7 +229,9 @@ def _supervise(command: Callable[[], int], *, hard: bool) -> int:
         status = body.result if body.error is None else 1
         if type(body.error) is SystemExit:
             status = body.error.code or 0
-        _publish_exit(status, notices, forced=False, ended=True, delivered=True, deadline=0.0)
+        _publish_exit(
+            status, notices, forced=False, ended=True, delivered=notices.drain(time.monotonic()), deadline=0.0
+        )
         if any(
             child.state != cancel.START_FAILED
             and (
@@ -273,18 +276,19 @@ def pending_notices() -> cancel.Completion | None:
 def _publish_exit(
     status: int, notices: cancel.Notices, *, forced: bool, ended: bool, delivered: bool, deadline: float
 ) -> None:
-    report = cancel.children.report
-    if report is not None and not report.header[0]:
-        for child in cancel.children.snapshot():
-            child.publish()
-        report.seal(
-            status,
-            forced=forced,
-            ended=ended,
-            delivered=delivered,
-            deadline=deadline,
-            writer_id=notices.writer_id,
-        )
+    with cancel.publications:
+        report = cancel.children.report
+        if report is not None and not report.header[0]:
+            for child in cancel.children.snapshot():
+                child.publish()
+            report.seal(
+                status,
+                forced=forced,
+                ended=ended,
+                delivered=delivered,
+                deadline=deadline,
+                writer_id=notices.writer_id,
+            )
 
 
 def _force(notices: cancel.Notices, restore: Callable[[], None], body: Body, *, hard: bool) -> int:

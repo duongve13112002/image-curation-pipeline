@@ -352,19 +352,6 @@ def test_original_reader_owns_its_pipe_across_later_starts(eof_at_exit: bool) ->
     assert survivor.stdout.closes == 1 and timing.unsettled() == []
 
 
-def test_r3_the_pipe_is_never_closed_under_a_reader_that_still_reads() -> None:
-    blocked = HeldStream()
-    reader = teardown.Body("r3-reader", lambda: next(blocked, None))
-    end = teardown.ProcessEnd(SimpleNamespace(pid=802), (blocked,), code=0, reader=reader)
-    reader.start()
-    try:
-        assert end.attempt(0.0, 0.05) == [] and blocked.closes == 0 and not end.settled
-    finally:
-        blocked.release.set()
-    assert reader.ended.wait(WAIT_S) and end.attempt(0.0, WAIT_S) == []
-    assert blocked.closes == 1 and end.settled
-
-
 # ---- review 1: R4 (the late-message read cannot hold the teardown) -------------------------------------------------
 R4_S = 20.0  # test-only: the bound of a teardown that must not block (its own bounds below sum to under 1 s)
 STOP_S = 0.05  # test-only: `worker_stop_s`

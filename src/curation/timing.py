@@ -301,23 +301,23 @@ class UtilizationSampler:
             if self._stop_deadline is None:
                 self._stop_deadline = deadline
                 self.early_exit = command.child.code if command.child is not None else None
+                command.limit_status(deadline)
                 command.kill()
             deadline = self._stop_deadline
-        command.wait(deadline, finish_after_error=True)
+        command.wait(deadline, finish_after_error=True, stop_interval=self.teardown_timeout_s)
         with cancel.publications:
             if self._sealed is not None:
                 return
-            self._sealed = command.snapshot(deadline)
+            self._sealed = command.seal(command.deadline if command.deadline is not None else deadline)
             self.pid = self._sealed.pid
             if not command.settled:
                 _abandoned.append((command, self._sealed))
-            errors = list(command.errors)
-            if command.child is not None:
-                errors.extend(command.child.status_failures)
-                if command.child.signal_failure is not None:
-                    errors.append(command.child.signal_failure)
+            errors = command.failures()
         if errors:
-            raise rank(errors, what="ending the GPU utilization sampler failed", outer=sys.exception())
+            try:
+                raise rank(errors, what="ending the GPU utilization sampler failed", outer=sys.exception())
+            finally:
+                del errors
 
     def release(self) -> None:
         """Drop a completed command without interacting with its native handles."""
