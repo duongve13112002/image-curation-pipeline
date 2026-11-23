@@ -16,7 +16,20 @@ from functools import partial
 from typing import Any, TypeVar
 
 from .. import cancel
-from ..teardown import RecordedInterrupt, copy_diagnostic, detached_exit, is_genuine, terminal_in
+from ..teardown import (
+    _GROUP_DEPTH,
+    RecordedInterrupt,
+    _cause,
+    _context,
+    add_note,
+    copy_diagnostic,
+    detached_describe,
+    detached_exit,
+    is_genuine,
+    snapshot,
+    terminal_in,
+    trusted_failure,
+)
 from .errors import ReadOnlyError, StorageError
 
 T = TypeVar("T")
@@ -139,6 +152,82 @@ def detached_failure(exc: BaseException, preserve: tuple[type[Exception], ...] =
         if type(exc) is kind:
             return kind(text)
     return StorageError(text)
+
+
+def reserved_failure(exc: BaseException, preserve: tuple[type[Exception], ...] = ()) -> BaseException:
+    """`detached_failure`'s rank and exact types without running code of a received class (T-CIFIX6 RV3): the
+    record a thread reserves before it signals a stop, while its rendering (`str`, `isinstance`, which reads an
+    overridable `__class__`) may still block. Only the trusted T-030PP primitives read `exc`: `terminal_in` (links
+    through the `BaseException` descriptors, rank by `type()` and the MRO) and `snapshot` (MRO, the `args`
+    descriptor, primitive values only, exact-`str` notes). The result is built from built-in or project types: the
+    winning terminal of the chain by the same rule as `detached_failure`, else the exact ordinary type when it is one
+    `detached_failure` keeps (message from primitive arguments: a non-primitive one is `<Type>`), else a
+    `StorageError` naming the type. Every other exception of the chain (bounded walk) is a note of its type and text."""
+    hidden = terminal_in(exc)
+    chosen = hidden if hidden is not None and (is_genuine(hidden) or not is_genuine(exc)) else exc
+    try:
+        record = snapshot(chosen)
+        message = record._builtin_text()  # built-in rendering of the primitive arguments only
+    except Exception:  # noqa: BLE001 - a record that cannot be built keeps its rank only
+        return trusted_failure([chosen], "diagnostic unavailable")
+    result: BaseException
+    fields = {key: value for key, value in record.attrs if type(value) is str}  # exact-`str` primitive fields
+    if record.kind == "exit":
+        result = SystemExit(record.exit_code)
+        note = detached_exit(chosen)[1]  # type: ignore[arg-type]
+        if note is not None:
+            add_note(result, note)
+    elif record.kind == "cancelled":
+        result = cancel.Cancelled("storage operation cancelled")
+    elif record.kind == "interrupt":
+        result = KeyboardInterrupt()
+    elif record.kind == "base":
+        result = RecordedInterrupt(record.text())
+    elif record.cls is ReadOnlyError and {"operation", "key", "backend"} <= fields.keys():
+        # RV5: `detached_failure`'s structured case, from the primitive fields the snapshot kept
+        result = ReadOnlyError(str(fields["operation"]), str(fields["key"]), str(fields["backend"]))
+        for text in record.notes:
+            add_note(result, text)
+    else:
+        kinds = (
+            *preserve,
+            ValueError,
+            RuntimeError,
+            OSError,
+            PermissionError,
+            FileNotFoundError,
+            TypeError,
+            Unsettled,
+        )
+        exact = next((kind for kind in kinds if record.cls is kind), None)
+        result = exact(message) if exact is not None else StorageError(record.text())
+        if exact is not None:
+            for text in record.notes:
+                add_note(result, text)
+    seen, queue, walked = {id(chosen)}, [exc], 0
+    while queue and walked < _GROUP_DEPTH:
+        node = queue.pop(0)
+        if id(node) not in seen:
+            seen.add(id(node))
+            walked += 1
+            label = "hidden by" if node is exc else "linked"
+            add_note(result, f"{label}: {detached_describe(node)}")  # total: a failed record names its type
+        queue += [
+            link for link in (_cause(node), _context(node)) if link is not None and id(link) not in seen
+        ]
+    return result
+
+
+def same_record(projected: BaseException, reserved: BaseException) -> bool:
+    """A projection agrees with its reservation (T-CIFIX6 RV4): the same exact type and, for an exit, the same exit
+    code. Both are built by this module from built-in or project types, so `type()` and the built-in `SystemExit`
+    descriptor read them without running received code. The reservation decides; an agreeing projection only
+    brings its text."""
+    if type(projected) is not type(reserved):
+        return False
+    if type(reserved) is SystemExit:
+        return detached_exit(projected)[0] == detached_exit(reserved)[0]  # type: ignore[arg-type]
+    return True
 
 
 class _Workers:

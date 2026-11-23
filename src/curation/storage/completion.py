@@ -81,9 +81,15 @@ class Completion(Generic[T]):
         with cancel.publications:
             while not self.finished:
                 stop = cancel.first_stop()
-                if consuming and (stop is not None or self.clock.cutoff is not None):
+                if consuming and stop is not None:
                     self.discard()
                     raise cancel.Cancelled(f"stopped while waiting for {self.name}")
+                if consuming and self.clock.cutoff is not None:
+                    # The owner stopped on its own (a failure of another thread), not a recorded stop: an ordinary
+                    # error, so the failure that stopped it keeps its rank (a `Cancelled` is a `KeyboardInterrupt`
+                    # and would outrank it, T-CIFIX6 F4).
+                    self.discard()
+                    raise Unsettled(f"{self.name} abandoned: its owner stopped after a failure")
                 limits = [d for d in (self.deadline, self.clock.cutoff) if d is not None]
                 if stop is not None:
                     limits.append(stop + self.clock.interval)
