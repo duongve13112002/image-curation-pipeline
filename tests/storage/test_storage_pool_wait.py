@@ -6,13 +6,11 @@ from __future__ import annotations
 import os
 import threading
 import time
-from concurrent.futures import wait as futures_wait
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-import curation.storage.pool as pool_module
 from curation.storage import Storage, shard_id_for
 from curation.storage.pool import BoundedPool
 from storage_helpers import override, settings_of
@@ -116,13 +114,16 @@ def test_an_interrupt_of_the_caller_waits_for_the_running_tasks(monkeypatch: pyt
     pool = BoundedPool(2, "test-interrupt", map_timeout_s=30, teardown_timeout_s=5)
     finished = threading.Event()
     entered = threading.Event()
-    real_wait = futures_wait
+    condition = pool._state.condition
+    real_wait = condition.wait
+    owner = threading.get_ident()
     calls: list[int] = []
 
     def interrupted(*args: Any, **kwargs: Any) -> Any:
-        calls.append(1)
-        if len(calls) == 1:
-            assert entered.wait(5)
+        if threading.get_ident() == owner and not calls:
+            while not entered.is_set():
+                real_wait(0.01)
+            calls.append(1)
             raise KeyboardInterrupt  # the first wait (for the results) is interrupted
         return real_wait(*args, **kwargs)
 
@@ -132,7 +133,7 @@ def test_an_interrupt_of_the_caller_waits_for_the_running_tasks(monkeypatch: pyt
         finished.set()
         return i
 
-    monkeypatch.setattr(pool_module, "wait", interrupted)
+    monkeypatch.setattr(condition, "wait", interrupted)
     try:
         with pytest.raises(KeyboardInterrupt):
             pool.map(work, [0, 1])

@@ -9,7 +9,7 @@ import time
 import weakref
 from collections import defaultdict, deque
 from collections.abc import Callable, Iterable
-from concurrent.futures import FIRST_EXCEPTION, Future, wait
+from concurrent.futures import Future
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field
 from functools import partial
@@ -267,35 +267,76 @@ class BoundedPool:
             finally:
                 borrow.reset(token)
 
-        values: list[R] = []
-        errors: list[BaseException] = []
-        done = False
+        values: dict[int, R] = {}
+        errors: dict[int, BaseException] = {}
+        published: dict[int, float] = {}
+        pending: set[int] = set()
+        scheduled: dict[int, Future[R]] = {}
+        exhausted = False
+
+        def complete(index: int, future: Future[R]) -> None:
+            # Only disposable submitters/workers invoke callbacks. Project before publishing the index.
+            if future.cancelled():
+                with state.condition:
+                    if not errors:
+                        errors[index] = Unsettled(
+                            f"{scope.name} index {index} was cancelled before execution"
+                        )
+            else:
+                try:
+                    value = future.result()
+                except BaseException as exc:
+                    error = detached_failure(exc, preserve)
+                    with state.condition:
+                        errors[index] = error
+                        later = [f for i, f in scheduled.items() if i > index]
+                    for queued in later:
+                        queued.cancel()
+                else:
+                    with state.condition:
+                        values[index] = value
+            with state.condition:
+                published[index] = time.monotonic()
+                pending.remove(index)
+                scheduled.pop(index, None)
+                if exhausted and not pending:
+                    state.borrows.discard(scope)
+                state.condition.notify_all()
 
         def produce() -> None:
-            nonlocal done
+            nonlocal exhausted
             token = borrow.set(scope)
-            futures: list[Future[R]] = []
+            index = 0
             try:
                 for item in items:
-                    scope.check()
-                    futures.append(state.submit(partial(self._item, scope, fn, item)))
-                finished, _ = wait(futures, return_when=FIRST_EXCEPTION)
-                if any(f.exception() is not None for f in finished if not f.cancelled()):
-                    for f in futures:
-                        f.cancel()
-                for f in futures:
-                    if not f.cancelled():
-                        values.append(f.result())
+                    with state.condition:
+                        scope.check()
+                        if errors:
+                            break
+                        pending.add(index)
+                    future = state.submit(partial(self._item, scope, fn, item))
+                    with state.condition:
+                        scheduled[index] = future
+                        skip = any(i < index for i in errors)
+                    if skip:
+                        future.cancel()
+                    future.add_done_callback(partial(complete, index))
+                    index += 1
             except BaseException as exc:
-                for f in futures:
-                    f.cancel()
-                wait([f for f in futures if not f.cancelled()])
-                errors.append(detached_failure(exc, preserve))
+                error = detached_failure(exc, preserve)
+                with state.condition:
+                    pending.discard(index)
+                    errors[index] = error
+                    published[index] = time.monotonic()
+                    queued = tuple(scheduled.values())
+                for future in queued:
+                    future.cancel()
             finally:
                 borrow.reset(token)
                 with state.condition:
-                    state.borrows.discard(scope)
-                    done = True
+                    exhausted = True
+                    if not pending:
+                        state.borrows.discard(scope)
                     state.condition.notify_all()
 
         with state.condition:
@@ -307,21 +348,42 @@ class BoundedPool:
             except BaseException:
                 state.borrows.discard(scope)
                 raise
-            while not done:
+            interrupted: BaseException | None = None
+            while True:
                 cutoff = min(deadline, state.close_deadline or deadline)
                 stop = cancel.first_stop()
                 if stop is not None:
                     cutoff = min(cutoff, stop + self.teardown_timeout_s)
                 remaining = cutoff - time.monotonic()
-                if remaining <= 0:
-                    scope.revoked = True
-                    if self.writer_gate is not None:
-                        self.writer_gate[0] = 1
-                    raise Unsettled(f"unsettled {scope.name} at cutoff {cutoff}")
-                state.condition.wait(remaining)
-        if errors:
-            raise errors[0]
-        return values
+                if (exhausted and not pending) or remaining <= 0:
+                    break
+                try:
+                    state.condition.wait(remaining)
+                except (KeyboardInterrupt, SystemExit) as exc:
+                    if interrupted is None:
+                        interrupted = exc
+                        deadline = min(deadline, time.monotonic() + self.teardown_timeout_s)
+                        scope.revoked = True
+            late = sorted(pending.union(i for i, stamp in published.items() if stamp > cutoff))
+            failures = [i for i in errors if i in published and published[i] <= cutoff]
+            if late or not exhausted:
+                scope.revoked = True
+                if self.writer_gate is not None:
+                    self.writer_gate[0] = 1
+                note = f"unsettled {scope.name} at cutoff {cutoff}; unresolved indices {late}"
+                if not exhausted:
+                    note += "; source iteration unsettled"
+                if interrupted is not None:
+                    interrupted.add_note(note)
+                    raise interrupted
+                if not failures:
+                    raise Unsettled(note)
+                errors[min(failures)].add_note(note)
+            if interrupted is not None:
+                raise interrupted
+            if failures:
+                raise errors[min(failures)]
+            return [values[i] for i in sorted(values)]
 
     @staticmethod
     def _item(scope: Borrow, fn: Callable[[T], R], item: T) -> R:

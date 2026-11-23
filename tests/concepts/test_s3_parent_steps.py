@@ -7,6 +7,8 @@ import queue
 import threading
 import time
 from collections.abc import Callable
+from contextlib import nullcontext
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
@@ -21,6 +23,8 @@ ORDER = (0, 0)
 def _bare(start: Callable[[], list[Any]]) -> _Scheduler:
     """Only the state `_submit`, `_call` and `_collect` use (no worker, no storage)."""
     sched = _Scheduler.__new__(_Scheduler)
+    authority = SimpleNamespace(session="test", claim=lambda *args: nullcontext())
+    sched.ex = cast(Any, SimpleNamespace(store=SimpleNamespace(lease=nullcontext, authority=authority)))
     sched.nodes = {ORDER: Node(ORDER, "text", cast(Any, start))}
     sched.state = {ORDER: schedule._WAITING}
     sched.lock, sched.steps, sched.closed = threading.Lock(), [], False
@@ -114,9 +118,10 @@ def test_j4_a_step_error_recorded_after_the_loop_left_keeps_its_place() -> None:
     step = ParentStep(ORDER, "start")
     sched.steps.append(step)
     sched._call(step)
-    assert step.settled and step.error is boom and step.claimed
+    assert step.settled and type(step.error) is KeyboardInterrupt and step.claimed
     sched.closed = True  # teardown: a later step posts no wake-up, and its record still ends
     late = ParentStep(ORDER, "start")
     sched._call(late)
-    assert late.settled and late.error is boom and sched.results.parent_ready and sched.results.raw.empty()
+    assert late.settled and late.error is None  # fenced before entry: the callback cannot raise again
+    assert sched.results.parent_ready and sched.results.raw.empty()
     assert sched.results.retire()

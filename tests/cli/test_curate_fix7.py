@@ -182,6 +182,8 @@ def test_r7_1_a_press_during_the_forced_route_is_counted_in_its_report_and_chang
         release.set()
     body = main_mod._pending
     assert body is not None and body.ended.wait(WAIT_S)
+    notices = main_mod.pending_notices()
+    assert notices is None or notices.wait(WAIT_S)
     assert any("1 further interrupt(s) arrived after the forced exit began" in text for text in written)
 
 

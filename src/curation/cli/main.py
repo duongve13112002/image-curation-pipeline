@@ -232,7 +232,9 @@ def _supervise(command: Callable[[], int], *, hard: bool) -> int:
         if any(
             child.state != cancel.START_FAILED
             and (
-                child.code is None or child.resource_phase not in (exit_record.RESERVED, exit_record.RELEASED)
+                child.code is None
+                or child.signal_pending
+                or child.resource_phase not in (exit_record.RESERVED, exit_record.RELEASED)
             )
             for child in cancel.children.snapshot()
         ):

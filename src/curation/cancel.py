@@ -29,6 +29,7 @@ import mmap
 import multiprocessing
 import multiprocessing.process
 import os
+import queue
 import shutil
 import signal
 import sys
@@ -89,12 +90,22 @@ class _State:
 
 
 _state = _State()
+_press_wake: queue.SimpleQueue[bool] | None = None
+
+
+def _relay_presses(events: queue.SimpleQueue[bool]) -> None:
+    while events.get():
+        with publications:
+            publications.notify_all()
 
 
 def _record(signum: int, frame: FrameType | None) -> None:
-    """The SIGINT handler: one lock-free append. It never prints, locks, sets an Event or raises, before the seal
-    and after it (at the hard entry it stays installed until the process ends)."""
+    """Record the authoritative press timestamp and wake observers through the reentrant CPython queue."""
     _state.hits.append(time.monotonic())
+    events = _press_wake
+    if events is not None:
+        # CPython SimpleQueue.put is reentrant. Only the relay takes the observers' condition.
+        events.put(True)
 
 
 def install() -> Callable[[], None]:
@@ -102,6 +113,7 @@ def install() -> Callable[[], None]:
     one or a caller's), install the recorder. With SIGINT ignored, a non-Python handler or another thread nothing
     is installed and the token is driven by `request` alone. Returns `restore`, which puts the caller's handler
     back if the recorder is still the installed one (call it on the main thread)."""
+    global _press_wake
     _clear()
     _state.active = True
     previous: Any = None
@@ -109,12 +121,19 @@ def install() -> Callable[[], None]:
     if threading.current_thread() is threading.main_thread():
         current = signal.getsignal(signal.SIGINT)
         if callable(current):
+            events: queue.SimpleQueue[bool] = queue.SimpleQueue()
+            _thread.start_new_thread(_relay_presses, (events,))
+            _press_wake = events
             signal.signal(signal.SIGINT, _record)
             previous, installed = current, True
 
     def restore() -> None:
+        global _press_wake
         if installed and signal.getsignal(signal.SIGINT) is _record:
             signal.signal(signal.SIGINT, previous)
+            if _press_wake is events:
+                _press_wake = None
+                events.put(False)
 
     return restore
 
@@ -125,6 +144,10 @@ def end() -> None:
 
 
 def _clear() -> None:
+    global _press_wake
+    if _press_wake is not None:
+        _press_wake.put(False)
+        _press_wake = None
     del _state.hits[:]
     del _state.requests[:]
     del _state.steps[:]
@@ -302,7 +325,10 @@ class Child:
     entered: float | None = None
     kill_error: str = ""
     signal_failure: BaseException | None = None
+    status_failures: list[BaseException] = field(default_factory=list)
     kill_returned: bool = False
+    signal_finished: bool = False
+    signal_thread_id: int = 0
     ticket: threading.Event = field(default_factory=threading.Event)
     observed: threading.Event = field(default_factory=threading.Event)
     _pidfd: int | None = None
@@ -346,7 +372,7 @@ class Child:
                     pass  # a late borrower may still own its mapping; the closed gate remains fenced
 
     def arm(self) -> None:
-        _thread.start_new_thread(self._signal, ())
+        self.signal_thread_id = _thread.start_new_thread(self._signal, ())
 
     def _signal(self) -> None:
         self.ticket.wait()
@@ -359,26 +385,21 @@ class Child:
             else:
                 self.handle.kill()
         except BaseException as exc:
-            from .teardown import detached_exit, terminal_in
+            from .external import project_error
 
-            hidden = terminal_in(exc)
-            winner = exc if hidden is None else hidden
-            if isinstance(winner, SystemExit):
-                code, note = detached_exit(winner)
-                self.signal_failure = SystemExit(code)
-                if note is not None:
-                    self.signal_failure.add_note(note)
-            elif isinstance(winner, Cancelled):
-                self.signal_failure = Cancelled("cancelled while signalling child")
-            elif not isinstance(winner, Exception):
-                self.signal_failure = KeyboardInterrupt()
-            self.kill_error = f"kill failed: {type(exc).__name__}: {exc}"
+            self.signal_failure = project_error(exc)
+            self.kill_error = f"kill failed: {self.signal_failure}"
         finally:
             if self._pidfd is not None:
                 os.close(self._pidfd)
             with publications:
                 self.kill_returned = self.entered is not None
+                self.signal_finished = True
                 publications.notify_all()
+
+    @property
+    def signal_pending(self) -> bool:
+        return self.issued is not None and not self.signal_finished
 
     def capture(self, handle: Any) -> None:
         pid = handle.pid
@@ -405,9 +426,34 @@ class Child:
                     self.exit_observed_at = time.monotonic()
                     self.ticket.set()
                 publications.notify_all()
-        except BaseException:
-            # No successful status observation. The owner keeps the exit unknown through its cutoff.
-            pass
+        except BaseException as exc:
+            # Keep status diagnostics independently of the kill ticket. A failed wait is not proof of exit.
+            from .external import project_error
+
+            try:
+                failure = project_error(exc)
+            except BaseException:
+                failure = OSError("status diagnostic unavailable")
+            with publications:
+                self.status_failures.append(failure)
+                publications.notify_all()
+            try:
+                last = exit_code(self.handle)
+            except BaseException as late:
+                try:
+                    last_failure = project_error(late)
+                except BaseException:
+                    last_failure = OSError("last status diagnostic unavailable")
+                with publications:
+                    self.status_failures.append(last_failure)
+                    publications.notify_all()
+            else:
+                if last is not None:
+                    with publications:
+                        self.code = last
+                        self.exit_observed_at = time.monotonic()
+                        self.ticket.set()
+                        publications.notify_all()
         finally:
             if self.code is not None:
                 self.release_fence()
@@ -484,6 +530,7 @@ class Children:
             try:
                 if child.state == START_FAILED or (
                     child.exit_code() is not None
+                    and not child.signal_pending
                     and child.resource_phase in (exit_record.RESERVED, exit_record.RELEASED)
                 ):
                     child.publish()
@@ -558,7 +605,10 @@ class Children:
             child.kill()
         with publications:
             # Unknown starts have no capability to confirm. Their fenced starters own any late adoption.
-            while any(c.handle is not None and c.code is None and not c.kill_error for c in entries):
+            while any(
+                c.signal_pending or (c.handle is not None and c.code is None and not c.kill_error)
+                for c in entries
+            ):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
@@ -570,7 +620,11 @@ class Children:
             elif child.exit_code() is None:
                 detail = f" ({child.kill_error})" if child.kill_error else ""
                 lines.append(f"not seen to exit: {child.text()}{detail}")
-            elif child.issued is not None:
+            elif child.signal_pending:
+                lines.append(f"signal call unsettled: {child.text()} (exit code {child.exit_code()})")
+            elif child.kill_error:
+                lines.append(f"{child.kill_error}: {child.text()} (exit code {child.exit_code()})")
+            elif child.kill_returned:
                 lines.append(f"killed and confirmed: {child.text()} (exit code {child.exit_code()})")
         return lines
 

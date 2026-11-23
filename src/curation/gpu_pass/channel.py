@@ -12,7 +12,7 @@ from dataclasses import fields
 from typing import Any
 
 from curation import cancel
-from curation.teardown import describe, detached_exit, is_genuine, observe_preflight, rank
+from curation.teardown import detached_exit, is_genuine, observe_preflight, rank, terminal_in
 
 from .errors import GpuPassError
 from .launch import WorkerLauncher, end_of_stream
@@ -38,6 +38,41 @@ def _value(obj: Any) -> Any:
     raise ValueError("unsupported value in worker result")
 
 
+def late_read_type_only(exc: BaseException, failed: BaseException) -> str:
+    return f"{type(exc).__name__} (text not rendered: its conversion raised {type(failed).__name__})"
+
+
+def late_read_note(exc: BaseException) -> str:
+    try:
+        return f"{type(exc).__name__}: {exc}"
+    except BaseException as failed:
+        return late_read_type_only(exc, failed)
+
+
+def _read_failure(exc: BaseException) -> tuple[BaseException, str]:
+    hidden = terminal_in(exc)
+    winner = hidden if hidden is not None and (is_genuine(hidden) or not is_genuine(exc)) else exc
+    try:
+        text = late_read_note(exc) if not isinstance(exc, SystemExit) else "SystemExit"
+    except BaseException:
+        text = "an error (diagnostic unavailable)"
+    failure: BaseException
+    if isinstance(winner, SystemExit):
+        status, diagnostic = detached_exit(winner)
+        failure = SystemExit(status)
+        if diagnostic is not None:
+            failure.add_note(diagnostic)
+    elif is_genuine(winner):
+        failure = KeyboardInterrupt(text)
+    elif isinstance(winner, cancel.Cancelled):
+        failure = cancel.Cancelled(text)
+    else:
+        failure = GpuPassError(text)
+    if hidden is not None:
+        failure.add_note(f"hidden by: {text}")
+    return failure, f"late-message read ended by {text}; any unread frame was dropped"
+
+
 class ResultChannel:
     def __init__(self, raw: Any, grace: float, interval: float) -> None:
         self.raw = raw
@@ -53,7 +88,10 @@ class ResultChannel:
         self.drain_sequence = 0
         self.launcher: WorkerLauncher | None = None
         self.released = threading.Event()
-        self.release_error: str | None = None
+        self.writer_done = threading.Event()
+        self.reader_done = threading.Event()
+        self.release_errors: list[BaseException] = []
+        self.final_note = ""
         self.settle_deadline: float | None = None
         self.settled = False
         self.settle_failure: BaseException | None = None
@@ -71,21 +109,50 @@ class ResultChannel:
             self.parent_ready = True
             self.condition.notify_all()
 
+    def _start_release(self, launcher: WorkerLauncher) -> None:
+        # Called with the local condition held. The reader never closes beneath an active read.
+        if self.launcher is None:
+            self.launcher = launcher
+            _thread.start_new_thread(self._release_writer, (launcher,))
+
+    def _release_writer(self, launcher: WorkerLauncher) -> None:
+        try:
+            try:
+                launcher.close_queue(self.raw)
+            except BaseException as exc:
+                self._release_failed(exc)
+            end_of_stream(self.raw)
+        except BaseException as exc:
+            self._release_failed(exc)
+        finally:
+            with self.condition:
+                self.writer_done.set()
+                if self.reader_done.is_set():
+                    self.released.set()
+                self.condition.notify_all()
+
+    def _release_failed(self, exc: BaseException) -> None:
+        failure, _ = _read_failure(exc)
+        with self.condition:
+            self.release_errors.append(failure)
+
     def _reader(self) -> None:
         try:
             self._receive()
         finally:
             try:
-                if self.launcher is not None:
-                    self.launcher.close_queue(self.raw)
-                    end_of_stream(self.raw)
+                if self.launcher is not None and getattr(self.raw, "_thread", None) is None:
                     reader = getattr(self.raw, "_reader", None)
                     if reader is not None:
                         reader.close()
             except BaseException as exc:
-                self.release_error = describe(exc)
+                self._release_failed(exc)
             finally:
-                self.released.set()
+                with self.condition:
+                    self.reader_done.set()
+                    if self.writer_done.is_set():
+                        self.released.set()
+                    self.condition.notify_all()
 
     def _receive(self) -> None:
         while True:
@@ -110,31 +177,19 @@ class ResultChannel:
                         self.condition.notify_all()
                     if mode == "one":
                         break
-            except (queue.Empty, EOFError):
-                pass  # this cursor reached the end of the currently available frames
+            except queue.Empty:
+                pass
             except BaseException as exc:
-                try:
-                    winner = rank([exc])
-                    failure: BaseException
-                    if isinstance(winner, SystemExit):
-                        code, diagnostic = detached_exit(winner)
-                        failure = SystemExit(code)
-                        if diagnostic is not None:
-                            failure.add_note(diagnostic)
-                    elif is_genuine(winner):
-                        failure = KeyboardInterrupt(describe(winner))
-                    elif isinstance(winner, cancel.Cancelled):
-                        failure = cancel.Cancelled(describe(winner))
-                    else:
-                        failure = GpuPassError(describe(winner))
-                except BaseException:
-                    failure = GpuPassError("worker result diagnostic unavailable")
+                failure, note = _read_failure(exc)
                 with self.condition:
                     if not self.closed:
-                        self.error = failure
+                        if mode == "final" and isinstance(failure, Exception):
+                            self.final_note = note
+                        else:
+                            self.error = failure
             finally:
                 with self.condition:
-                    if mode == "drain":
+                    if mode in ("drain", "final"):
                         self.drain_sequence += 1
                     self.busy = False
                     self.condition.notify_all()
@@ -167,11 +222,18 @@ class ResultChannel:
         self.drain_into(deadline, messages.append)
         return messages
 
-    def drain_into(self, deadline: float, consume: Callable[[tuple[Any, ...]], None]) -> None:
+    def drain_into(
+        self,
+        deadline: float,
+        consume: Callable[[tuple[Any, ...]], None],
+        *,
+        final: WorkerLauncher | None = None,
+    ) -> None:
         """Publish an eligible FIFO prefix even when reading the following frame never finishes."""
         with self.condition:
             before = self.drain_sequence
         requested = False
+        release_at = min(time.monotonic() + self.grace, deadline)
         while True:
             with self.condition:
                 batch = list(self.items)
@@ -181,8 +243,14 @@ class ResultChannel:
                 remaining = deadline - time.monotonic()
                 if not (batch or acknowledged or failure or remaining <= 0):
                     if not requested and not self.busy:
-                        self._request("drain", remaining)
+                        self._request("final" if final is not None else "drain", remaining)
                         requested = True
+                    if final is not None and self.launcher is None:
+                        until_release = release_at - time.monotonic()
+                        if until_release <= 0:
+                            self._start_release(final)
+                        else:
+                            remaining = min(remaining, until_release)
                     self.condition.wait(remaining)
                     continue
             for message in batch:
@@ -201,15 +269,17 @@ class ResultChannel:
 
     def release(self, launcher: WorkerLauncher, deadline: float) -> None:
         with self.condition:
-            self.launcher = launcher
+            self._start_release(launcher)
             self.retire()
         remaining = deadline - time.monotonic()
         if remaining > 0:
             self.released.wait(remaining)
-        if not self.released.is_set():
-            raise GpuPassError(f"unsettled result queue on reader {self.reader_id}")
-        if self.release_error is not None:
-            raise GpuPassError(self.release_error)
+        with self.condition:
+            failures = list(self.release_errors)
+            if not self.released.is_set():
+                failures.insert(0, GpuPassError(f"unsettled result queue on reader {self.reader_id}"))
+        if failures:
+            raise rank(failures, what="releasing the result queue failed")
 
     def retire(self) -> bool:
         with self.condition:

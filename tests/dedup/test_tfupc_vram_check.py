@@ -176,10 +176,10 @@ def test_the_default_probe_is_nvidia_smi_with_the_profile_query_timeout(
     made: list[float] = []
 
     class FakeSmi(FixedProbe):
-        def __init__(self, timeout_s: float) -> None:
+        def __init__(self, timeout_s: float, *, teardown_s: float) -> None:
             super().__init__(IDLE_GPU)
-            made.append(timeout_s)
+            made.extend((timeout_s, teardown_s))
 
     monkeypatch.setattr(vram_module.devices, "NvidiaSmiProbe", FakeSmi)  # labelled double of the real probe
-    _run(root, None, **{"runtime.vram_check.query_timeout_s": 7})
-    assert made == [7.0]
+    _run(root, None, **{"runtime.vram_check.query_timeout_s": 7, "runtime.teardown_timeout_s": 1.25})
+    assert made == [7.0, 1.25]

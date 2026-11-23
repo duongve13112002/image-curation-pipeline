@@ -266,6 +266,12 @@ class _StageResult:
     exit_error: BaseException | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class _ExitEvidence:
+    secondary: tuple[str, ...]
+    lines: tuple[str, ...]
+
+
 def _stage_result(step: Step, clock: dict[str, float]) -> _StageResult:
     try:
         return _StageResult(tuple(_guarded(step, clock)))
@@ -279,7 +285,16 @@ def _stage_result(step: Step, clock: dict[str, float]) -> _StageResult:
         for line in getattr(exc, "__notes__", ()):
             if type(line) is str:
                 exit_error.add_note(line)
-        return _StageResult((oc.failed(step.name, exit_error),), True, exit_error)
+        report = getattr(exc, "report", None)
+        if report is not None:
+            attach(exit_error, report)
+        outcome = oc.failed(step.name, exit_error)
+        if report is not None:
+            attach(
+                exit_error,
+                _ExitEvidence(tuple(str(s) for s in getattr(report, "secondary", ())), outcome.lines),
+            )
+        return _StageResult((outcome,), True, exit_error)
     except BaseException as exc:
         outcome = oc.failed(step.name, exc)
         return _StageResult((outcome,), True, BaseException(outcome.detail))

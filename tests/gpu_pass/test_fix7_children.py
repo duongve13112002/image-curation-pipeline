@@ -84,7 +84,6 @@ def test_r7_2_a_probe_that_survives_its_kill_never_stalls_the_caller_behind_a_pi
     bound passes: the caller returns at the bound with the PID named, and no pipe is closed under a live child."""
     started: list[Any] = []
     fault = _fault_popen(started, kill=_raising(PermissionError("probe kill refused")))
-    monkeypatch.setattr(devices, "PROBE_REAP_S", 0.05)
     monkeypatch.setattr(subprocess, "Popen", fault)
     body = Body("r7-2-probe", lambda: devices._run(SLEEPER, 0.15))
     try:
@@ -94,34 +93,33 @@ def test_r7_2_a_probe_that_survives_its_kill_never_stalls_the_caller_behind_a_pi
         (proc,) = started
         alive_then = proc.poll() is None
         owned = devices.unsettled()
-        close_started = [end.closing is not None for end in owned]
+        phases = {phase for end in owned for _, _, phase in end.streams}
     finally:
         _end_for_real(started)
     assert body.ended.wait(WAIT_S)
     assert ended_at_the_bound and alive_then
     assert isinstance(body.error, subprocess.TimeoutExpired)
     notes = " ".join(body.error.__notes__)
-    assert f"the VRAM probe pid {proc.pid} was not seen to exit after the kill" in notes
-    assert "PermissionError: probe kill refused" in notes  # the kill error is evidence, never dropped
-    assert [end.proc for end in owned] == [proc] and not owned[0].settled  # still owned
-    assert close_started == [False]  # no pipe close was started under a child not seen to exit
+    assert f"VRAM probe pid {proc.pid}" in notes
+    assert ("signal pending" in notes or "probe kill refused" in notes) and "exit unknown" in notes
+    assert len(owned) == 1 and owned[0].pid == proc.pid and owned[0].code is None
+    assert phases == {"reading"}  # no pipe close was started under a child not seen to exit
     # the next probe attempts settle the owned one, now that the child has exited (killed by the test)
     deadline = time.monotonic() + WAIT_S
     while devices.unsettled():
         assert time.monotonic() < deadline, "the owned probe was never settled"
-        devices._settle_owned()
-    assert owned[0].settled
+        time.sleep(0.005)
+    assert devices.unsettled() == [] and owned[0].code is None
 
 
 def test_r7_2_the_vram_report_names_the_probe_not_seen_to_exit(monkeypatch: pytest.MonkeyPatch) -> None:
     started: list[Any] = []
     fault = _fault_popen(
         started,
-        communicate=_raising(OSError("probe pipe failed")),
         kill=_raising(PermissionError("probe kill refused")),
     )
-    monkeypatch.setattr(devices, "PROBE_REAP_S", 0.05)
     monkeypatch.setattr(subprocess, "Popen", fault)
+    monkeypatch.setattr(devices, "_read_text", _raising(OSError("probe pipe failed")))
     report = SimpleNamespace(after=None, vram_error="")  # TEST DOUBLE of the pass report
     try:
         with pytest.raises(errors.DeviceUnavailable) as caught:
@@ -136,7 +134,7 @@ def test_r7_2_the_vram_report_names_the_probe_not_seen_to_exit(monkeypatch: pyte
     finally:
         _end_for_real(started)
     assert report.vram_error.startswith("nvidia-smi could not run: OSError; ")  # ca9023a: ended here
-    assert f"the VRAM probe pid {proc.pid} was not seen to exit after the kill" in report.vram_error
+    assert f"VRAM probe pid {proc.pid}" in report.vram_error
     assert "PermissionError: probe kill refused" in report.vram_error
     assert str(proc.pid) in str(caught.value)
 
@@ -148,22 +146,22 @@ def test_r7_2_a_terminal_in_the_reap_is_ranked_and_never_dropped_behind_the_kill
     terminal = KeyboardInterrupt("probe reap interrupted")
     fault = _fault_popen(
         started,
-        communicate=_raising(OSError("probe pipe failed")),
         kill=_raising(PermissionError("probe kill refused")),
         wait=_raising(terminal),
     )
     monkeypatch.setattr(subprocess, "Popen", fault)
+    monkeypatch.setattr(devices, "_read_text", _raising(OSError("probe pipe failed")))
     try:
         with pytest.raises(KeyboardInterrupt) as raised:  # ca9023a: the OSError, the interrupt dropped
             devices._run(SLEEPER, 0.15)
         (proc,) = started
     finally:
         _end_for_real(started)
-    assert raised.value is terminal
-    notes = " ".join(terminal.__notes__)
-    assert "raised while cleaning up after: OSError: probe pipe failed" in notes
+    assert type(raised.value) is KeyboardInterrupt and "probe reap interrupted" in str(raised.value)
+    notes = " ".join(raised.value.__notes__)
+    assert "probe pipe failed" in notes
     assert "PermissionError: probe kill refused" in notes
-    assert f"the VRAM probe pid {proc.pid} was not seen to exit after the kill" in notes
+    assert f"VRAM probe pid {proc.pid}" in notes
 
 
 class HeldPipe:
@@ -354,6 +352,9 @@ class SamplerProcess:
         self.stdout = stream
         self.code = 0 if primary is None else None
         self.primary = primary
+        self.exited = threading.Event()
+        if primary is None:
+            self.exited.set()
 
     def poll(self) -> int | None:
         return self.code
@@ -364,8 +365,12 @@ class SamplerProcess:
 
     def kill(self) -> None:
         self.code = 0
+        self.exited.set()
+        if self.primary is not None:
+            raise self.primary
 
     def wait(self, timeout: float | None = None) -> int:
+        assert self.exited.wait(WAIT_S)
         assert self.code is not None
         return self.code
 
@@ -382,7 +387,15 @@ def _owner(stream: Any, primary: BaseException | None = None) -> tuple[timing.Ut
         sampler_pid=None, sampler_note="", sampler_alive_pid=None, sampler_reader_alive=False
     )
     sampler.start()
-    assert sampler._reader is not None and sampler._reader.ended.wait(WAIT_S)
+    assert sampler._command is not None
+    with cancel.publications:
+        assert cancel.publications.wait_for(
+            lambda: (
+                sampler._command is not None
+                and sampler._command.phases["stdout"] in ("closed", "close failed")
+            ),
+            WAIT_S,
+        )
     return sampler, report
 
 
@@ -408,11 +421,11 @@ def test_r7_4_a_release_failure_never_replaces_the_first_terminal_of_the_stop() 
     sampler, report = _owner(stream, primary)
     with pytest.raises(BaseException) as raised:  # noqa: PT011 - the identity is asserted below
         run_mod._stop_sampler(sampler, report)
-    assert raised.value is primary  # ca9023a: SystemExit(7), the interrupt its context
-    assert any("cleaning up the sampler failed: SystemExit: 7" in note for note in primary.__notes__)
-    # the failed close left the sampler owned, the next bounded stop closed the pipe: retryable, then settled
-    assert stream.closes == 2 and stream.closed and not sampler.owned
-    assert report.sampler_alive_pid is None and not report.sampler_reader_alive
+    # The reader's close is already published before the owner issues the signal.
+    assert type(raised.value) is SystemExit and raised.value.code == 7
+    assert any("KeyboardInterrupt" in note for note in raised.value.__notes__)
+    assert stream.closes == 1 and not stream.closed and sampler.owned
+    assert report.sampler_alive_pid is None and report.sampler_pipe_open
 
 
 class FailingStream:
@@ -446,9 +459,9 @@ def test_r7_4_a_reader_terminal_behind_any_wrapper_reaches_the_owner_and_is_neve
     with pytest.raises(BaseException) as raised:  # noqa: PT011 - the identity is asserted below
         run_mod._stop_sampler(sampler, report)
     # ca9023a: returned normally, `reader_error` was the wrapper's text
-    assert raised.value is terminal and sampler.reader_error == ""
+    assert type(raised.value) is type(terminal) and sampler.reader_error == ""
     assert stream.closed and not sampler.owned  # child, reader and pipe were settled before it was raised
-    assert any("hidden by: RuntimeError: wrapped" in note for note in terminal.__notes__)
+    assert any("hidden by: RuntimeError: wrapped" in note for note in raised.value.__notes__)
     sampler.stop()  # delivered once
 
 
@@ -483,11 +496,19 @@ def test_r7_4_premortem_a_marker_held_first_never_outranks_a_genuine_terminal_he
         sampler_pid=None, sampler_note="", sampler_alive_pid=None, sampler_reader_alive=False
     )
     sampler.start()
-    assert sampler._reader is not None and sampler._reader.ended.wait(WAIT_S)
+    assert sampler._command is not None
+    with cancel.publications:
+        assert cancel.publications.wait_for(
+            lambda: (
+                sampler._command is not None
+                and sampler._command.phases["stdout"] in ("closed", "close failed")
+            ),
+            WAIT_S,
+        )
     with pytest.raises(BaseException) as raised:  # noqa: PT011 - the identity is asserted below
         run_mod._stop_sampler(sampler, report)
-    assert raised.value is terminal and not sampler.owned
-    assert any("Cancelled: stopped at a safe point" in note for note in terminal.__notes__)
+    assert type(raised.value) is SystemExit and raised.value.code == 7 and not sampler.owned
+    assert any("stopped at a safe point" in note for note in raised.value.__notes__)
 
 
 # ---- R7-5 -----------------------------------------------------------------------------------------------------------

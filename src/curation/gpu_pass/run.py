@@ -41,7 +41,7 @@ from .channel import ResultChannel
 from .custody import PendingWorker, WorkerLane
 from .devices import VramReading
 from .environment import check_cache_dir
-from .errors import GpuPassError
+from .errors import DeviceUnavailable, GpuPassError
 from .launch import ProcessLauncher, WorkerHandle, WorkerLauncher
 from .modelstore import ensure_models
 from .passes import EARLY_SAFE_POINT, PassSpec, early_spec, late_spec
@@ -77,8 +77,7 @@ class PassReport:
     sampler_unsettled: str = ""
     sampler_key: str = ""
     sampler_note: str = ""
-    # lifecycle defect: the sampler's pid when it still ran after `SAMPLER_STOP_TRIES` stops (terminate, kill, bounded
-    # waits); the pass fails with it (never left silently), and the PID is the one to stop
+    # Recorded sampler PID whose exit was still unconfirmed at the teardown deadline.
     sampler_alive_pid: int | None = None
     # lifecycle defect: the sampler's child exited but its reader thread still ran after the bounded joins
     sampler_reader_alive: bool = False
@@ -99,6 +98,13 @@ class PassReport:
     stage: str = STAGE  # the state stage this pass wrote: `gpu_pass`, or `gpu_pass_late` for the late pass
     # late pass: shards whose job named no content, committed by the parent with empty tables and no model work
     empty: list[str] = field(default_factory=list)
+
+    def record_message(self, message: tuple[Any, ...]) -> None:
+        """Consume report evidence from one frame removed by the sole FIFO reader."""
+        if message[0] == "done":
+            self.shards.append(message[2])
+        elif message[0] == "exit" and message[2]:
+            self.worker_close_errors.append(f"worker {message[1]}: {message[2]}")
 
     @property
     def statuses(self) -> Counter[str]:
@@ -282,21 +288,7 @@ def _run_pass(
         the_probe = the_probe or devices.NvidiaSmiProbe(
             check.query_timeout_s, teardown_s=settings.teardown_timeout_s
         )
-        if settings.gpus is None or check.before:
-            readings = the_probe.read()
-            configured = devices.resolve_devices(settings, readings)
-        else:
-            configured = settings.gpus
-        if check.before:
-            baseline = devices.wait_for_free(
-                the_probe,
-                configured,
-                settings.vram_budget_gb,
-                check.wait_timeout_s,
-                check.poll_s,
-                sleep=sleep,
-                clock=clock,
-            )
+        configured, baseline = devices.device_baseline(settings, the_probe, sleep=sleep, clock=clock)
         name_owned_probes(report)  # a probe an earlier read left owned is named by this pass's reads too
         used = configured[: len(pending)]
         report.devices = list(used)
@@ -399,7 +391,8 @@ def _run_pass(
                     ),
                 ]
             )
-            failure = seq.resolve() or _pass_failure(report)
+            lifecycle = _pass_failure(report)
+            failure = seq.resolve([lifecycle] if lifecycle is not None else [])
         except BaseException as raw:
             # an interrupt between two steps: the later steps still ran (`Teardown.run`); it leaves with the report
             attach(raw, report)
@@ -467,6 +460,9 @@ def check_vram_returned(
             if deadline is None
             else observe_preflight(report.stage, "VRAM return query", 0.0, read, close_deadline=deadline)
         )
+    except OperationCutoff as exc:
+        report.vram_error = devices.with_unsettled(f"the VRAM return was not verified: {exc}")
+        raise DeviceUnavailable(report.vram_error) from None
     except GpuPassError as problem:
         report.vram_error = devices.with_unsettled(str(problem))
         raise
@@ -581,6 +577,7 @@ def drive(
             report.failed[job.shard_id] = text
 
     def handle(message: tuple[Any, ...]) -> None:
+        report.record_message(message)
         kind, wid = message[0], message[1]
         if kind == "ready":
             if wid in alive:
@@ -589,7 +586,6 @@ def drive(
             in_flight.pop(wid, None)  # committed: the shard clock stops here (T-030)
             # T-030: the shard's timing stays in memory in its result; the pass writes it once, at its end, so no
             # timing I/O runs between a `done` and the next dispatch or deadline check
-            report.shards.append(message[2])
             if wid in alive:
                 idle.add(wid)
         elif kind == "error":
@@ -607,8 +603,6 @@ def drive(
         elif kind == "exit":
             alive.discard(wid)
             idle.discard(wid)
-            if message[2]:
-                report.worker_close_errors.append(f"worker {wid}: {message[2]}")
             lost = in_flight.pop(wid, None)
             if lost is not None:
                 attempt_failed(lost, f"worker {wid} left with the shard in progress")
@@ -684,7 +678,13 @@ def _make_sampler(
     assert settings.profiling_sample_s is not None
     outer = sys.exception()
     try:
-        sampler = make(settings.profiling_sample_s, [d for d in chosen if d is not None])
+        sampler = observe_preflight(
+            report.stage,
+            "sampler construction",
+            settings.teardown_timeout_s,
+            partial(make, settings.profiling_sample_s, [d for d in chosen if d is not None]),
+            operation_deadline=time.monotonic() + settings.teardown_timeout_s,
+        )
     except Exception as exc:  # noqa: BLE001 - evidence only, reported
         raise_hidden(exc, outer)  # a terminal exception an ordinary error replaced is never a note (G4)
         report.sampler_note = f"the sampler did not start: {type(exc).__name__}: {exc}"
@@ -873,8 +873,7 @@ def _finish_stage(
             else:
                 lane.release()
         while any(
-            not lane.ended or lane.relay_pending() or (lane.pid is not None and lane.is_alive())
-            for lane in lanes
+            lane.settling() or (lane.child is not None and lane.child.signal_pending) for lane in lanes
         ):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -884,24 +883,36 @@ def _finish_stage(
         report.workers_alive = {
             lane.wid: lane.pid for lane in lanes if lane.pid is not None and lane.is_alive()
         }
-        report.unsettled = tuple(
-            lane.pending(deadline, now)
-            for lane in lanes
-            if not lane.ended or lane.relay_pending() or (lane.pid is not None and lane.is_alive())
-        )
-
-    def consume(message: tuple[Any, ...]) -> None:
-        if message[0] == "exit" and message[2]:
-            report.worker_close_errors.append(f"worker {message[1]}: {message[2]}")
+        pending = []
+        effects: list[BaseException] = []
+        for lane in lanes:
+            if lane.settling() or lane.release_error:
+                pending.append(lane.pending(deadline, now))
+            if lane.release_error:
+                report.secondary.append(lane.release_error)
+            if lane.child is not None and lane.child.signal_pending:
+                pending.append(lane.pending(deadline, now, signal=True))
+            if lane.child is not None:
+                effects.extend(lane.child.status_failures)
+                if lane.child.signal_failure is not None:
+                    effects.append(lane.child.signal_failure)
+            if lane.release_failure is not None:
+                effects.append(lane.release_failure)
+        report.unsettled = tuple(pending)
 
     primary = GpuPassError(f"unsettled worker teardown: {report.unsettled}") if report.unsettled else None
     cleanup = Teardown(primary, report.secondary)
     cleanup.run(
         [
-            ("drain worker results", lambda: results.drain_into(deadline, consume)),
+            (
+                "drain worker results",
+                lambda: results.drain_into(deadline, report.record_message, final=launcher),
+            ),
             ("release worker results", lambda: results.release(launcher, deadline)),
         ]
     )
-    failure = cleanup.resolve()
+    if results.final_note:
+        report.secondary.append(results.final_note)
+    failure = cleanup.resolve(effects)
     if failure is not None:
         raise failure

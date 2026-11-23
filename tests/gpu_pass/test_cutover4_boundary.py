@@ -16,6 +16,7 @@ import pytest
 from curation import timing
 from curation.gpu_pass import devices
 from curation.gpu_pass import run as gpu
+from curation.gpu_pass.errors import DeviceBusy, DeviceUnavailable
 from curation.storage import Storage
 
 
@@ -118,7 +119,7 @@ def test_busy_device_wait_ends_at_the_availability_deadline() -> None:
         sleeps.append(seconds)
         ticks[0] += seconds
 
-    with pytest.raises(devices.DeviceBusy):
+    with pytest.raises(DeviceBusy):
         devices.wait_for_free(Busy(), (0,), 1, 0.25, 2, clock=lambda: ticks[0], sleep=sleep)
     assert sleeps == [0.25]
 
@@ -163,3 +164,47 @@ def test_timing_sink_keeps_its_lease_and_cannot_change_the_sealed_report(monkeyp
         thread.join(5)
     assert released.wait(1)
     assert report.timing_key == "" and report.timing_note == sealed
+
+
+@pytest.mark.parametrize("operation", ["discovery", "availability", "sampler construction"])
+def test_preflight_cutoff_while_operation_is_held(operation: str) -> None:
+    from types import SimpleNamespace
+
+    entered, release, finished = (threading.Event() for _ in range(3))
+
+    def held(*args: Any) -> None:
+        entered.set()
+        try:
+            assert release.wait(5)
+        finally:
+            finished.set()
+
+    calls = 0
+
+    class Probe:
+        def read(self) -> dict[int, devices.VramReading]:
+            nonlocal calls
+            calls += 1
+            if operation == "discovery" or calls == 2:
+                held()
+            return {0: devices.VramReading(0, 4096, 1024)}
+
+    settings: Any = SimpleNamespace(
+        gpus=(0,),
+        vram_check=SimpleNamespace(before=True, query_timeout_s=0.2, wait_timeout_s=0.2, poll_s=0.1),
+        vram_budget_gb=1.0,
+        teardown_timeout_s=0.2,
+        profiling_sample_s=0.1,
+    )
+    report = gpu.PassReport("fixture")
+    try:
+        if operation == "sampler construction":
+            assert gpu._make_sampler(held, settings, [0], report) is None
+            assert "cutoff" in report.sampler_note
+        else:
+            with pytest.raises(DeviceUnavailable, match="cutoff"):
+                devices.device_baseline(settings, Probe(), sleep=time.sleep, clock=time.monotonic)
+        assert entered.is_set() and not finished.is_set()
+    finally:
+        release.set()
+    assert finished.wait(1)

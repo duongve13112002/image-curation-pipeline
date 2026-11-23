@@ -9,6 +9,7 @@ import json
 import subprocess
 import threading
 import time
+from functools import partial
 from pathlib import Path
 from typing import IO, Any, cast
 
@@ -215,7 +216,7 @@ def test_committed_files_are_byte_identical_with_timing_off_and_on(root: Path, m
     on = _run(store, settings_of(root, **{"gpu_pass.profiling.sample_s": 0.5}), log, sampler_factory=factory)
     assert _files(store) == files_off
     assert len(made) == 1 and made[0].devices == [0] and on.sampler_pid == 4242
-    assert on.sampler_key.startswith("timings/run-t/gpu_util-gpu_pass-") and made[0]._proc is None
+    assert on.sampler_key.startswith("timings/run-t/gpu_util-gpu_pass-") and not made[0].owned
     assert _timing_keys(store, RUN, "gpu_pass") == [on.timing_key] and on.timing_note == ""
     decode_run = store.run_id  # S0/S1 ran earlier, in the helper's run
     assert decode_run is not None and decode_run != RUN
@@ -308,7 +309,7 @@ def test_sampler_is_stopped_when_the_pass_fails(root: Path, monkeypatch: Any) ->
     monkeypatch.setattr(gp_run, "drive", boom)
     with pytest.raises(RuntimeError, match="drive failed"):
         _run(store, settings_of(root, **{"gpu_pass.profiling.sample_s": 1}), log, sampler_factory=factory)
-    assert procs and procs[0].calls[0] == "terminate"
+    assert procs and sorted(procs[0].calls) == ["kill", "wait"]
 
 
 def test_sampler_never_starts_when_null_or_on_cpu(root: Path) -> None:
@@ -450,7 +451,7 @@ def test_d3_an_interrupted_sampler_start_still_reaps_the_child(root: Path) -> No
 
     with pytest.raises(KeyboardInterrupt):
         _run(store, on, log, sampler_factory=make)
-    assert proc.calls[:2] == ["terminate", "wait"] and proc.poll() == 0  # stopped and reaped by the pass
+    assert sorted(proc.calls) == ["kill", "wait"] and proc.poll() == 0  # stopped and reaped by the pass
     assert _timing_threads() == []
 
 
@@ -466,13 +467,24 @@ def test_d3_a_reader_that_cannot_start_leaves_a_stoppable_sampler(monkeypatch: A
     # leaves it settled (the thread never ran), so the stop releases the sampler without waiting for a reader
     proc = FakeSmi([])
     sampler = UtilizationSampler("nvidia-smi", 1.0, [0], popen=lambda argv: proc, teardown_timeout_s=0.5)
-    monkeypatch.setattr("curation.timing.threading.Thread", UnstartableThread)
-    with pytest.raises(RuntimeError, match="can't start new thread"):
+    import _thread
+
+    from curation.external import ExternalCommand
+
+    original = _thread.start_new_thread
+
+    def start(target: Any, args: Any) -> int:
+        if getattr(target, "__func__", None) is ExternalCommand._consume:
+            raise RuntimeError("can't start new thread")
+        return original(target, args)
+
+    monkeypatch.setattr(_thread, "start_new_thread", start)
+    with pytest.raises(OSError, match="can't start new thread"):
         sampler.start()
     monkeypatch.undo()
     assert not sampler.reader_alive
     sampler.stop()  # never-started reader: nothing to wait for
-    assert proc.calls == ["terminate", "wait"] and sampler._proc is None
+    assert sorted(proc.calls) == ["kill", "wait"] and not sampler.owned
 
 
 def test_d4_a_failed_score_keeps_the_sampler_evidence(root: Path) -> None:
@@ -513,18 +525,15 @@ def test_d4_a_failed_score_keeps_the_sampler_evidence(root: Path) -> None:
 
 
 class InterruptedSmi(FakeSmi):
-    """test-only: alive after terminate (as a POSIX child may be after SIGTERM); the graceful wait is interrupted."""
+    """The status observation is interrupted after the signal was issued."""
 
-    def terminate(self) -> None:
-        self.calls.append("terminate")
+    def kill(self) -> None:
+        super().kill()
 
     def wait(self, timeout: float | None = None) -> int:
         self.calls.append("wait")
-        if self._alive and self.calls.count("wait") == 1:
-            raise KeyboardInterrupt
-        if self._alive:
-            raise subprocess.TimeoutExpired("nvidia-smi", timeout or 0)
-        return 0
+        assert self._exited.wait(5)
+        raise KeyboardInterrupt
 
 
 def test_r3_an_interrupt_in_the_graceful_wait_kills_and_reaps_then_propagates() -> None:
@@ -533,16 +542,21 @@ def test_r3_an_interrupt_in_the_graceful_wait_kills_and_reaps_then_propagates() 
     sampler.start()
     with pytest.raises(KeyboardInterrupt):
         sampler.stop()
-    assert proc.calls == ["terminate", "wait", "kill", "wait"] and proc.poll() == 0
-    assert sampler._proc is None  # reaped: released only now
+    assert sorted(proc.calls) == ["kill", "wait"] and proc.poll() == 0
+    assert not sampler.owned  # reaped: released only now
 
     alive = InterruptedSmi([])
-    alive.kill = lambda: alive.calls.append("kill")  # type: ignore[method-assign]  # test-only: survives a kill
+
+    def ignore_kill() -> None:
+        alive.calls.append("kill")
+        alive._exited.set()  # release the faulted wait; the independent poll still sees no exit
+
+    alive.kill = ignore_kill  # type: ignore[method-assign]
     keeper = UtilizationSampler("nvidia-smi", 1.0, [0], popen=lambda argv: alive, teardown_timeout_s=0.5)
     keeper.start()
     with pytest.raises(KeyboardInterrupt):
         keeper.stop()
-    assert keeper._proc is alive  # not reaped: the handle is kept, so a later stop can end it
+    assert keeper.owned and keeper.abandoned is not None and keeper.abandoned.code is None
 
 
 def test_r4_the_score_outcome_shows_the_sampler_pid_key_and_notes(root: Path) -> None:
@@ -615,15 +629,23 @@ class LateThread(threading.Thread):
 
 def test_r6_a_fast_stop_keeps_the_samples_and_an_early_exit_is_reported(root: Path, monkeypatch: Any) -> None:
     LateThread.gate.clear()
-    monkeypatch.setattr("curation.timing.threading.Thread", LateThread)
+    from curation.external import ExternalCommand
+
+    consume = ExternalCommand._consume
+
+    def held(self: ExternalCommand, *args: Any) -> None:
+        assert LateThread.gate.wait(5)
+        consume(self, *args)
+
+    monkeypatch.setattr(ExternalCommand, "_consume", held)
     proc = FakeSmi(["0, 87, 1024\n"])
-    told = proc.terminate
+    told = proc.kill
 
     def terminate() -> None:
         told()
         LateThread.gate.set()  # only now does the reader first run: `stop` waits for its completion record
 
-    proc.terminate = terminate  # type: ignore[method-assign]
+    proc.kill = terminate  # type: ignore[method-assign]
     sampler = UtilizationSampler(
         "nvidia-smi", 1.0, [0], popen=lambda argv: proc, clock=lambda: 1.0, teardown_timeout_s=0.5
     )
@@ -634,6 +656,7 @@ def test_r6_a_fast_stop_keeps_the_samples_and_an_early_exit_is_reported(root: Pa
 
     gone = FakeSmi([])
     gone._alive = False
+    gone._exited.set()
     gone.poll = lambda: 2  # type: ignore[method-assign]  # test-only: the child exited with code 2 before the stop
     store, _, _ = build_decoded(root, 2)
     log = root / "events"
@@ -646,7 +669,7 @@ def test_r6_a_fast_stop_keeps_the_samples_and_an_early_exit_is_reported(root: Pa
         sampler_factory=lambda i, g: early,
     )
     assert report.sampler_note == "the sampler exited before the pass ended (return code 2)"
-    assert gone.calls == []  # an exited child is not terminated again
+    assert gone.calls == ["wait"]  # one independent status observation, zero signals
 
 
 def test_r7_the_help_lists_the_timings_mode() -> None:
@@ -731,14 +754,14 @@ def test_e2_a_failed_post_pass_vram_check_keeps_the_sampler_evidence_in_score(ro
 
     def spawn(argv: list[str]) -> FakeSmi:
         proc = FakeSmi([])
-        real_terminate = proc.terminate
+        real_terminate = proc.kill
 
         def terminate() -> None:
             # the sampler stops after teardown, before the post-pass check: VRAM grows now
             probe.grown = True
             real_terminate()
 
-        proc.terminate = terminate  # type: ignore[method-assign]
+        proc.kill = terminate  # type: ignore[method-assign]
         procs.append(proc)
         return proc
 
@@ -762,11 +785,11 @@ class UnkillableSmi(FakeSmi):
         self.calls.append("kill")
         if self.kills_ignored is not None and self.calls.count("kill") > self.kills_ignored:
             self._alive = False
+            self._exited.set()
 
 
 def test_e3_a_sampler_alive_after_the_final_reap_fails_score_with_its_pid(root: Path) -> None:
     from curation.cli import outcome as oc
-    from curation.timing import SAMPLER_STOP_TRIES
 
     store, _, _ = build_decoded(root, 2)
     log = root / "events"
@@ -776,7 +799,8 @@ def test_e3_a_sampler_alive_after_the_final_reap_fails_score_with_its_pid(root: 
     assert [o.status for o in out] == [oc.FAILED] and oc.exit_code(out) == oc.EXIT_FAILED
     assert "lifecycle defect" in out[0].detail and "pid 4242" in out[0].detail
     assert "error: GPU utilization sampler pid 4242 is still running: stop it by that PID" in out[0].lines
-    assert stuck.calls.count("terminate") == SAMPLER_STOP_TRIES  # bounded: never an endless retry
+    assert stuck.calls.count("kill") == 1 and "terminate" not in stuck.calls
+    stuck._exited.set()
     assert _committed(store, "gpu_pass") > 0  # the committed shards stay
     _redo(store)  # the pass itself raises, carrying the PID in its report
     on = settings_of(root, **{"gpu_pass.profiling.sample_s": 0.5})
@@ -791,7 +815,8 @@ def test_e3_a_sampler_alive_after_the_final_reap_fails_score_with_its_pid(root: 
 
     # a delayed reap (alive after terminate and two kills) is retried and ends with the child reaped, no defect
     _redo(store)
-    late = UnkillableSmi(2)
+    again._exited.set()
+    late = UnkillableSmi(0)
     report = _run(
         store,
         on,
@@ -820,21 +845,14 @@ class LateSmi(FakeSmi):
         super().__init__([])
         self.reaped_at = reaped_at
 
-    def terminate(self) -> None:
-        self.calls.append("terminate")
-        if self.reaped_at is not None and self.calls.count("terminate") >= self.reaped_at:
-            self._alive = False
-
     def kill(self) -> None:
         self.calls.append("kill")
+        self._alive = self.reaped_at is None
+        self._exited.set()
 
     def wait(self, timeout: float | None = None) -> int:
-        self.calls.append("wait")
-        if self._alive and self.calls.count("wait") == 1:
-            raise KeyboardInterrupt
-        if self._alive:
-            raise subprocess.TimeoutExpired("nvidia-smi", timeout or 0)
-        return 0
+        assert self._exited.wait(5)
+        raise KeyboardInterrupt
 
 
 class FailingLauncher(ThreadLauncher):
@@ -864,7 +882,6 @@ def test_f1_an_interrupt_in_the_first_reap_spends_the_remaining_stop_and_score_k
     root: Path, reaped_at: int | None
 ) -> None:
     from curation.cli import outcome as oc
-    from curation.timing import SAMPLER_STOP_TRIES
 
     store, _, _ = build_decoded(root, 2)
     log = root / "events"
@@ -874,7 +891,7 @@ def test_f1_an_interrupt_in_the_first_reap_spends_the_remaining_stop_and_score_k
     out = by_name["S2 gpu_pass"]
     assert [o.status for o in out] == [oc.FAILED] and out[0].detail == "interrupted: KeyboardInterrupt"
     assert by_name["after"][0].status == oc.SKIPPED  # the run stops: the held interrupt is never swallowed
-    assert smi.calls.count("terminate") == SAMPLER_STOP_TRIES  # the remaining bounded stop was spent first
+    assert smi.calls.count("kill") == 1 and "terminate" not in smi.calls
     if reaped_at is None:  # still alive after the bound: the PID reaches the interrupted outcome
         assert ALIVE_LINE in out[0].lines and smi.poll() is None
     else:
@@ -922,9 +939,9 @@ def test_f2_an_interrupted_evidence_write_never_skips_the_vram_check(
     checks: list[int] = []
     real_check = devices.check_returned
 
-    def counted(*args: Any) -> Any:
+    def counted(*args: Any, **kwargs: Any) -> Any:
         checks.append(1)
-        return real_check(*args)
+        return real_check(*args, **kwargs)
 
     monkeypatch.setattr(devices, "check_returned", counted)
     keys = _patch_writers(monkeypatch, marker, _interrupted_after_write)
@@ -1007,6 +1024,7 @@ class StubHandle:
         self.pid = pid
         self.alive = True
         self.dies_on = dies_on
+        self.signalled = threading.Event()
         self.interrupted_joins = interrupted_joins
         self.calls: list[str] = []
 
@@ -1015,6 +1033,7 @@ class StubHandle:
 
     def join(self, timeout: float | None = None) -> None:
         self.calls.append("join")
+        assert self.signalled.wait(3)
         if self.interrupted_joins:
             self.interrupted_joins -= 1
             raise KeyboardInterrupt
@@ -1026,6 +1045,7 @@ class StubHandle:
     def kill(self) -> None:
         self.calls.append("kill")
         self.alive = self.alive and self.dies_on != "kill"
+        self.signalled.set()
 
 
 def test_d1_an_interrupted_worker_join_never_skips_another_worker_and_a_live_worker_gates_timing(
@@ -1034,21 +1054,32 @@ def test_d1_an_interrupted_worker_join_never_skips_another_worker_and_a_live_wor
     from curation.cli import outcome as oc
 
     store, _, _ = build_decoded(root, 2)
-    # Ctrl-C in the graceful wait of the first worker and again after its terminate
-    first = StubHandle(11, "kill", interrupted_joins=2)
-    second = StubHandle(12, None)  # ignores terminate and kill
-    third = StubHandle(13, "terminate")
-    launcher = ThreadLauncher()
-    workers = {
-        wid: gp_run.Worker(cast(Any, handle), launcher.new_queue())
-        for wid, handle in enumerate((first, second, third))
-    }
+    from types import SimpleNamespace
+
+    from curation.gpu_pass.channel import ResultChannel
+    from curation.gpu_pass.custody import WorkerLane
+
+    first = StubHandle(11, "kill", interrupted_joins=1)
+    second = StubHandle(12, None)
+    third = StubHandle(13, "kill")
+    handles = [first, second, third]
+
+    class Launcher(ThreadLauncher):
+        def start(self, args: Any, jobs: Any, results: Any) -> Any:
+            return handles[args.worker_id]
+
+    launcher = Launcher()
+    results = ResultChannel.open("fixture", launcher, 0.01, 0.25)
+    workers = {}
+    for wid in range(len(handles)):
+        lane = WorkerLane("fixture", "fixture", wid, launcher)
+        lane.start(partial(SimpleNamespace, worker_id=wid), results.raw, 0.25)
+        workers[wid] = gp_run.Worker(lane, lane)
     report = gp_run.PassReport("h")
     with pytest.raises(KeyboardInterrupt):
-        gp_run.teardown(workers, launcher.new_queue(), launcher, 0.01, report)
-    assert first.calls.count("kill") == 1 and not first.alive  # its own stop went on after two interrupts
-    assert (second.calls.count("terminate"), second.calls.count("kill")) == (1, 1)
-    assert third.calls.count("terminate") == 1 and not third.alive
+        gp_run.teardown(workers, results, launcher, 0.01, report)
+    assert all(h.calls.count("kill") == 1 and "terminate" not in h.calls for h in handles)
+    assert not first.alive and not third.alive
     assert report.workers_alive == {1: 12}  # accounted for: the one worker not seen dead
     gp_run.write_pass_timing(store, "gpu_pass", RUN, report)  # no timing while it could still publish a shard
     assert report.timing_key == "" and "1 worker(s)" in report.timing_note
@@ -1090,7 +1121,6 @@ class BlockedStream:
 def test_d1_a_reader_still_running_after_its_join_stays_owned_and_fails_the_pass(
     root: Path, monkeypatch: Any
 ) -> None:
-    monkeypatch.setattr(timing, "SAMPLER_STOP_S", 0.05)
     store, _, _ = build_decoded(root, 2)
     log = root / "events"
     log.mkdir()
@@ -1106,16 +1136,18 @@ def test_d1_a_reader_still_running_after_its_join_stays_owned_and_fails_the_pass
 
     on = settings_of(root, **{"gpu_pass.profiling.sample_s": 0.5})
     try:
-        with pytest.raises(GpuPassError, match="reader thread") as info:
+        with pytest.raises(GpuPassError, match="stdout=reading") as info:
             _run(store, on, log, sampler_factory=factory)
         report = info.value.report  # type: ignore[attr-defined]
         assert report.sampler_reader_alive and report.sampler_alive_pid is None
         # no samples file and no pipe closed under a running reader
         assert report.sampler_key == "" and not stream.closed
-        assert report.timing_key and samplers[0].owned  # the timing was written; the sampler is still owned
+        assert "cutoff" in report.timing_note and not report.timing_key and samplers[0].owned
     finally:
         stream.gate.set()
-    samplers[0].stop()  # ownership was kept: a later stop finishes the cleanup
+    command = samplers[0]._command
+    assert command is not None and command.wait(time.monotonic() + 5)
+    samplers[0].stop()
     assert not samplers[0].owned and stream.closed and _timing_threads() == []
 
 
@@ -1233,17 +1265,18 @@ def test_d3_secondary_errors_and_an_outranked_primary_reach_score(root: Path) ->
     log.mkdir()
     # an ordinary primary that is no `GpuPassError`, a sampler that ignores every kill, VRAM not returned
     probe, stuck = GrowingProbe(), UnkillableSmi(None)
-    real_terminate = stuck.terminate
+    real_terminate = stuck.kill
 
     def terminate() -> None:
         probe.grown = True
         real_terminate()
 
-    stuck.terminate = terminate  # type: ignore[method-assign]
+    stuck.kill = terminate  # type: ignore[method-assign]
     out = _score_step(store, root, log, probe, lambda argv: stuck, FailingLauncher())
     assert [o.status for o in out] == [oc.FAILED] and out[0].detail == "OSError: spawn failed"
     assert ALIVE_LINE in out[0].lines  # the PID on this path too
-    assert any(line.startswith("error: VRAM check: ") and "+256 MiB" in line for line in out[0].lines)
+    assert any("VRAM" in line and "not verified" in line for line in out[0].lines)
+    stuck._exited.set()
 
     # Ctrl-C during teardown outranks that primary: the run stops and the primary is still shown
     smi = InterruptedSmi([])
@@ -1258,7 +1291,7 @@ def test_d3_secondary_errors_and_an_outranked_primary_reach_score(root: Path) ->
     with pytest.raises(SystemExit) as info:
         _score_run(store, root, log, FixedProbe(IDLE_GPU), lambda argv: leaving, FailingLauncher())
     assert info.value.code == 7 and leaving.poll() == 0
-    assert info.value.report.secondary == ["pass: OSError: spawn failed"]  # type: ignore[attr-defined]
+    assert "pass: OSError: spawn failed" in info.value.report.secondary  # type: ignore[attr-defined]
 
 
 def test_d3_the_outcome_of_any_stage_shows_the_pass_report_its_error_carries() -> None:

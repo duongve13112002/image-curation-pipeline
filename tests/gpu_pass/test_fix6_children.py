@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import time
 from collections.abc import Iterator
 from types import SimpleNamespace
 from typing import Any
@@ -115,13 +116,15 @@ def test_r6_7_the_reader_terminal_reaches_the_sampler_owner_after_everything_set
         "sampler-double", 1.0, [0], popen=lambda argv: EndedProcess(stream), teardown_timeout_s=0.5
     )
     sampler.start()
-    assert sampler._reader is not None and sampler._reader.ended.wait(30)
+    assert sampler._command is not None and sampler._command.wait(
+        time.monotonic() + 2, finish_after_error=True
+    )
     report = SimpleNamespace(  # TEST DOUBLE of the pass report: the fields the sampler owner writes
         sampler_pid=None, sampler_note="", sampler_alive_pid=None, sampler_reader_alive=False
     )
     with pytest.raises(SystemExit) as raised:
         run_mod._stop_sampler(sampler, report)  # type: ignore[arg-type]
-    assert raised.value is terminal
+    assert raised.value.code == terminal.code
     assert not sampler.owned and stream.closed  # child, reader and pipe were settled before it was raised
     assert report.sampler_alive_pid is None and not report.sampler_reader_alive
     sampler.stop()  # delivered once: a later stop is a no-op

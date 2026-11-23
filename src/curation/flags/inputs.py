@@ -136,11 +136,14 @@ def _pooled(store: Storage, workers: int, fn: Callable[[Any], T], items: Sequenc
             with store.lease():
                 return fn(item)
 
-        return pool.map(load, items)
+        return pool.map(load, items, preserve=(FlagsInputError,))
     except Unsettled:
         raise
     except StorageError as exc:
-        raise FlagsInputError(str(exc)) from None
+        failure = FlagsInputError(str(exc))
+        for note in getattr(exc, "__notes__", ()):
+            failure.add_note(note)
+        raise failure from None
     finally:
         pool.fence(time.monotonic())  # map owns the last observation; cleanup cannot replenish its clock
 

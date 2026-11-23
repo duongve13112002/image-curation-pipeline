@@ -61,9 +61,20 @@ from curation.gpu_pass.run import (
     write_pass_timing,
 )
 from curation.storage import Storage
-from curation.teardown import Teardown, attach, observe_preflight, safe_point, wait_ended
+from curation.storage.adopt import AdoptRefused
+from curation.storage.pool import detached_failure
+from curation.teardown import (
+    Teardown,
+    attach,
+    detached_exit,
+    is_genuine,
+    observe_preflight,
+    safe_point,
+    terminal_in,
+    wait_ended,
+)
 
-from .errors import ConceptsError
+from .errors import ConceptsError, ConceptsInputError, ConceptsMemoryError
 from .settings import ConceptsSettings
 from .tables import STAGE_SCORES
 from .worker import ConceptsWorkerArgs, Task, process_entry
@@ -129,6 +140,7 @@ class ParentStep:
     kind: str
     ended: threading.Event = field(default_factory=threading.Event)
     claimed: bool = False
+    effects_done: bool = False
     withdrawn: bool = False
     handled: bool = False  # the scheduler applied the outcome to the graph
     tasks: list[Task] | None = None
@@ -232,15 +244,45 @@ class _Scheduler:
             step.claimed = True
         try:
             node = self.nodes[step.order]
-            try:
+            store = self.ex.store
+            target = f"S3/{step.order[0]}/{step.order[1]}/{step.kind}"
+            with store.lease(), store.authority.claim("prepare", target, store.authority.session):
+                # Admission may have taken until after the owner fenced this start.
+                with self.lock:
+                    if self.closed:
+                        return
                 if step.kind == "start":
                     step.tasks = list(node.start())
                 elif node.finish is not None:
                     node.finish()
-            except BaseException as exc:  # noqa: BLE001 - kept on the record; the scheduler stops and re-raises it
-                step.error = exc
+        except BaseException as exc:
+            # Publish priority before converting any received message. A blocked formatter
+            # still leaves a locally ranked candidate for the owner's final observation.
+            hidden = terminal_in(exc)
+            winner = hidden if hidden is not None and (is_genuine(hidden) or not is_genuine(exc)) else exc
+            candidate: BaseException
+            if isinstance(winner, SystemExit):
+                candidate = SystemExit(detached_exit(winner)[0])
+            elif isinstance(winner, cancel.Cancelled):
+                candidate = cancel.Cancelled("parent step stopped")
+            elif not isinstance(winner, Exception):
+                candidate = KeyboardInterrupt()
+            else:
+                candidate = ConceptsError("parent step failed; diagnostic pending")
+            with self.lock:
+                step.effects_done = True
+                step.error = candidate
+            self._wake()
+            projected = detached_failure(
+                winner, (AdoptRefused, ConceptsInputError, ConceptsMemoryError, ConceptsError)
+            )
+            with self.lock:
+                if not step.handled:
+                    step.error = projected
         finally:
-            step.ended.set()
+            with self.lock:
+                step.effects_done = True
+                step.ended.set()
             self._wake()
 
     def _wake(self) -> None:
@@ -337,20 +379,10 @@ class _Scheduler:
             self.the_probe = self.the_probe or devices.NvidiaSmiProbe(
                 check.query_timeout_s, teardown_s=gpu.teardown_timeout_s
             )
-            if gpu.gpus is None or check.before:
-                self.configured = list(devices.resolve_devices(gpu, self.the_probe.read()))
-            else:
-                self.configured = list(gpu.gpus)
-            if check.before:
-                self.baseline = devices.wait_for_free(
-                    self.the_probe,
-                    tuple(self.configured),
-                    gpu.vram_budget_gb,
-                    check.wait_timeout_s,
-                    check.poll_s,
-                    sleep=ex.sleep,
-                    clock=ex.clock,
-                )
+            configured, self.baseline = devices.device_baseline(
+                gpu, self.the_probe, sleep=ex.sleep, clock=ex.clock
+            )
+            self.configured = list(configured)
             # a probe an earlier read left owned is named by this pass's reads too, like S2 (review 1, R5): the
             # return check may be disabled, so the baseline is where the report gets the line
             name_owned_probes(self.report)
@@ -431,6 +463,7 @@ class _Scheduler:
         kind = message[0]
         if kind == "parent":
             return  # a wake-up only: the loop applies the ended records at the top of its next round
+        self.report.record_message(message)
         wid = message[1]
         if kind == "ready":
             if wid in self.alive:
@@ -438,7 +471,6 @@ class _Scheduler:
         elif kind == "done":
             item = self.in_flight.pop(wid, None)  # committed: the shard clock stops here (T-030)
             # T-030: a scoring shard's timing stays in memory in its result; `run` writes it once, at the pass's end
-            self.report.shards.append(message[2])
             if item is not None:
                 self._task_ended(pool, item)
             if wid in self.alive:
@@ -458,8 +490,6 @@ class _Scheduler:
         elif kind == "exit":
             self.alive.discard(wid)
             self.idle.discard(wid)
-            if message[2]:
-                self.report.worker_close_errors.append(f"worker {wid}: {message[2]}")
             lost = self.in_flight.pop(wid, None)
             if lost is not None:
                 self._attempt_failed(pool, lost, f"worker {wid} left with the shard in progress")
@@ -531,6 +561,10 @@ class _Scheduler:
             while True:
                 safe_point(SAFE_POINT)  # between scheduler rounds: no shard of this thread is half written
                 self._collect(pool)
+                with self.lock:
+                    failed_parent = any(step.error is not None for step in self.steps)
+                if failed_parent or self.parent_errors:
+                    break
                 self._start_ready(pool)
                 self._grow()
                 self._hand_out()
@@ -595,12 +629,13 @@ class _Scheduler:
                     self.report.idle_devices = [d for d in self.configured if d not in self.report.devices]
 
             def wait_parents() -> None:
-                # A running parent step's shard commit lands or never does (one writer per shard, decision 92); the
-                # caller closes the store only after this returns. The wait reads the completion records (a thread
-                # cannot be killed, and nothing is decided from a join). Unbounded by design: per request only by
-                # `storage.object.timeouts` and `request_retries` on an object store; by nothing on a local filesystem.
+                # A claimed callback owns both its lease and durable writer claim. At cutoff,
+                # revoke publication before exposing an unfinished callback to the caller.
                 if not wait_ended(pending, poll_s=gpu.teardown_timeout_s, deadline=deadline):
-                    outstanding = [(s.order, s.kind) for s in pending if not s.settled]
+                    with self.lock:
+                        outstanding = [(s.order, s.kind) for s in pending if not s.settled]
+                        if any(step.claimed and not step.effects_done for step in pending):
+                            self.ex.store.authority.abandon()
                     raise ConceptsError(f"unsettled S3 parent steps at teardown cutoff: {outstanding}")
 
             def write_timing() -> None:
@@ -637,7 +672,10 @@ class _Scheduler:
                     ]
                 )
                 # a parent step's error keeps its place ahead of a teardown failure (D3)
-                late = [step.error for step in pending if step.error is not None]  # ended after the loop left
+                with self.lock:
+                    late = [step.error for step in pending if step.error is not None]
+                    for step in pending:
+                        step.handled = True
                 failure = seq.resolve([*self.parent_errors, *late]) or self._pass_failure()
             except BaseException as raw:
                 attach(raw, self.report)  # an interrupt between two steps: the later steps still ran
@@ -664,7 +702,16 @@ class _Scheduler:
 def run_nodes(ex: Execution, nodes: list[Node], *, needs_models: bool) -> None:
     """Run the S3 graph `nodes` (see the module docstring). `needs_models`: a text task is pending, so the model check
     runs before the first worker starts."""
-    _Scheduler(ex, nodes, needs_models=needs_models).run()
+    try:
+        return _Scheduler(ex, nodes, needs_models=needs_models).run()
+    except BaseException as exc:
+        failure = exc.with_traceback(None)
+    finally:
+        del ex, nodes
+    try:
+        raise failure
+    finally:
+        del failure
 
 
 __all__ = ["Execution", "Node", "Order", "Snapshot", "run_nodes"]

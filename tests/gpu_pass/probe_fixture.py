@@ -18,7 +18,7 @@ def direct_probe_interpreter(monkeypatch: pytest.MonkeyPatch) -> None:
 
     def start(proc: subprocess.Popen[Any], argv: Any, *args: Any, **kwargs: Any) -> None:
         if isinstance(argv, list) and argv[0] == sys.executable:
-            argv = [sys._base_executable, *argv[1:]]
+            argv = [getattr(sys, "_base_executable", sys.executable), *argv[1:]]
             kwargs["env"] = {**os.environ, **kwargs.get("env", {}), "__PYVENV_LAUNCHER__": sys.executable}
         initialize(proc, argv, *args, **kwargs)
 

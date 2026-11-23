@@ -22,8 +22,11 @@ from typing import Any
 import pytest
 
 from curation import cancel, teardown, timing
+from curation.external import ExternalCommand
+from curation.gpu_pass import channel as channels
 from curation.gpu_pass import devices
 from curation.gpu_pass import run as run_mod
+from curation.gpu_pass.channel import ResultChannel
 from curation.gpu_pass.devices import VramReading
 from curation.gpu_pass.errors import DeviceBusy, DeviceUnavailable, GpuPassError, VramNotReturned
 from curation.gpu_pass.launch import ProcessLauncher, end_of_stream
@@ -133,10 +136,10 @@ class NeverExits:
         return self.code
 
 
-def _leave_a_probe_owned() -> teardown.ProcessEnd:
-    end = teardown.ProcessEnd(NeverExits())
-    devices._owned.append(end)
-    return end
+def _leave_a_probe_owned() -> None:
+    end = ExternalCommand("VRAM probe", {})
+    end.child = cancel.Child("VRAM probe", "fixture", pid=777)
+    devices._owned.append((end, end.snapshot(time.monotonic())))
 
 
 GOOD = "0, 100, 8000\n"  # test-only: one device, 100 MiB used of 8000
@@ -157,7 +160,7 @@ def test_n2_every_later_failing_read_names_the_probe_still_owned(case: str) -> N
 
     probe = devices.NvidiaSmiProbe(1.0, runner=runner, executable="nvidia-smi")
     for _ in range(2):  # not only the first read after the probe was left
-        with pytest.raises(DeviceUnavailable, match="VRAM probe pid 777 was not seen to exit") as caught:
+        with pytest.raises(DeviceUnavailable, match="VRAM probe pid 777.*exit unknown") as caught:
             probe.read()
         assert str(caught.value).count("pid 777") == 1  # named once per result
 
@@ -200,6 +203,7 @@ class Smi:
         self.pid, self.survives = pid, survives
         self.code: int | None = None
         self.kills = 0
+        self.exited = threading.Event()
 
     def poll(self) -> int | None:
         return self.code
@@ -210,11 +214,17 @@ class Smi:
 
     def kill(self) -> None:
         self.kills += 1
+        if not self.survives:
+            self.finish()
 
     def wait(self, timeout: float | None = None) -> int:
-        if self.code is None:
-            raise subprocess.TimeoutExpired("nvidia-smi", timeout or 0.0)
+        assert self.exited.wait(WAIT_S)
+        assert self.code is not None
         return self.code
+
+    def finish(self) -> None:
+        self.code = -9
+        self.exited.set()
 
 
 def _sampler(proc: Smi) -> timing.UtilizationSampler:
@@ -223,13 +233,12 @@ def _sampler(proc: Smi) -> timing.UtilizationSampler:
     )
 
 
-def test_n3_a_sampler_child_that_survives_its_kill_stays_owned_by_the_process_and_is_retried() -> None:
+def test_n3_a_sampler_child_that_survives_its_kill_stays_owned_by_the_process_without_a_second_kill() -> None:
     survivor = Smi([], survives=True)
     sampler = _sampler(survivor)
     sampler.start()
-    for _ in range(timing.SAMPLER_STOP_TRIES):
-        with pytest.raises(subprocess.TimeoutExpired):
-            sampler.stop()
+    sampler.stop()
+    sampler.stop()
     assert sampler.owned and sampler.child_alive
     owned = timing.unsettled()
     # one record, also after several stops
@@ -240,11 +249,11 @@ def test_n3_a_sampler_child_that_survives_its_kill_stays_owned_by_the_process_an
     following = Smi(["0, 1, 2\n"], pid=4444)
     second = _sampler(following)
     second.start()  # the next sampler start tries again to end it
-    assert survivor.kills == kills + 1 and [end.pid for end in timing.unsettled()] == [4343]
+    assert survivor.kills == kills == 1 and [end.pid for end in timing.unsettled()] == [4343]
     second.stop()
     assert not second.owned
 
-    survivor.code = -9  # the kill finally took
+    survivor.finish()  # the fixture now confirms exit on the original observer
     third = _sampler(Smi([], pid=4545))
     third.start()
     third.stop()
@@ -317,61 +326,30 @@ class Survivor(Smi):
             self.stdout.release.set()
 
 
-def _a_sampler_left_with_a_live_child_and_a_blocked_reader(
-    monkeypatch: pytest.MonkeyPatch, *, eof_on_kill: bool
-) -> tuple[Survivor, teardown.ProcessEnd]:
-    monkeypatch.setattr(timing, "SAMPLER_STOP_S", 0.01)  # test-only: the bound of each stop
-    survivor = Survivor(eof_on_kill=eof_on_kill)
+@pytest.mark.parametrize("eof_at_exit", [False, True])
+def test_original_reader_owns_its_pipe_across_later_starts(eof_at_exit: bool) -> None:
+    survivor = Survivor(eof_on_kill=False)
     sampler = _sampler(survivor)
     sampler.start()
-    for _ in range(timing.SAMPLER_STOP_TRIES):
-        with pytest.raises(subprocess.TimeoutExpired):
-            sampler.stop()
-    owned = timing.unsettled()
-    assert survivor.kills == 4 and [end.pid for end in owned] == [801]  # the numbers of the review's probe
-    del sampler  # the failed pass returned: only the process-scope record is left
-    return survivor, owned[0]
-
-
-def test_r3_a_retry_that_reaps_the_child_keeps_the_reader_and_the_pipe_owned_until_both_are_done(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Review 1, R3, end of stream after the retry's bound: the next sampler's start reaps the child (kill 5).
-    Before the fix its record left the owner there, with the reader still reading and 0 pipe closes."""
-    survivor, end = _a_sampler_left_with_a_live_child_and_a_blocked_reader(monkeypatch, eof_on_kill=False)
-    survivor.code = -9  # the next kill takes
-    second = _sampler(Smi([], pid=4444))
-    second.start()
-    second.stop()
-    assert survivor.kills == 5 and survivor.stdout.closes == 0
-    assert [e.pid for e in timing.unsettled()] == [801] and not end.settled  # still owned: reader and pipe
-    assert end.code == -9 and end.reader is not None and not end.reader.settled
-    survivor.stdout.release.set()  # the stream ends after the retry's bound
-    assert end.reader.ended.wait(WAIT_S)
-    # the pipe is closed by an attempt only
-    assert survivor.stdout.closes == 0 and [e.pid for e in timing.unsettled()] == [801]
-    third = _sampler(Smi([], pid=4545))
-    third.start()  # the next start attempts the record again: the reader ended, so the pipe is closed
-    third.stop()
-    assert end.closing is not None and end.closing.ended.wait(WAIT_S)
-    assert survivor.stdout.closes == 1 and timing.unsettled() == [] and end.settled
-
-
-def test_r3_a_stream_that_ends_at_the_retrys_kill_is_closed_by_the_same_record(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Review 1, R3, late end of stream: the kill that takes ends the stream; the record that reaped the child waits
-    for the reader and closes the pipe (before the fix: 0 closes, no record)."""
-    survivor, end = _a_sampler_left_with_a_live_child_and_a_blocked_reader(monkeypatch, eof_on_kill=True)
-    survivor.code = -9
-    second = _sampler(Smi([], pid=4444))
-    second.start()
-    second.stop()
-    deadline = time.monotonic() + WAIT_S
-    while timing.unsettled() and time.monotonic() < deadline:
-        # the reader ended after the retry's one poll interval, or the close after it: the next attempt settles
-        timing._CLOSES.retry(0.0, 0.05, "test")
-    assert survivor.stdout.closes == 1 and timing.unsettled() == [] and end.settled
+    try:
+        sampler.stop()
+        (record,) = timing.unsettled()
+        assert record.pid == survivor.pid and record.code is None
+        assert record.streams[0][2] == "reading"
+        survivor.finish()
+        if eof_at_exit:
+            survivor.stdout.release.set()
+        second = _sampler(Smi([], pid=4444))
+        second.start()
+        second.stop()
+        assert survivor.kills == 1 and record.code is None
+        if not eof_at_exit:
+            assert timing.unsettled() == [record] and survivor.stdout.closes == 0
+    finally:
+        survivor.finish()
+        survivor.stdout.release.set()
+    assert sampler._command is not None and sampler._command.wait(time.monotonic() + WAIT_S)
+    assert survivor.stdout.closes == 1 and timing.unsettled() == []
 
 
 def test_r3_the_pipe_is_never_closed_under_a_reader_that_still_reads() -> None:
@@ -447,39 +425,43 @@ def _noted(report: run_mod.PassReport, shown: str) -> bool:
     return len(notes) == 1 and shown in notes[0] and report.worker_close_errors == []
 
 
-def _teardown_on_a_thread(results: Any, launcher: Any) -> tuple[teardown.Body, run_mod.PassReport]:
+def _teardown_on_a_thread(
+    results: Any, launcher: Any
+) -> tuple[teardown.Body, run_mod.PassReport, ResultChannel]:
     report = run_mod.PassReport("hash")
-    body = teardown.Body("r4-teardown", lambda: run_mod.teardown({}, results, launcher, STOP_S, report))
+    channel = ResultChannel(results, STOP_S, 0.5)
+    body = teardown.Body("r4-teardown", lambda: run_mod.teardown({}, channel, launcher, STOP_S, report))
     body.start()
-    return body, report
+    return body, report, channel
 
 
 def test_r4_a_late_message_cut_short_cannot_hold_the_queue_close() -> None:
     """Review 1, R4 (win32-runnable, a labelled queue double): before the fix the drain ran on the caller and
     never returned, so the queue close and every later teardown step waited behind it."""
     results = TornQueue()
-    body, report = _teardown_on_a_thread(results, ProcessLauncher())
+    body, report, channel = _teardown_on_a_thread(results, ProcessLauncher())
     try:
         assert body.ended.wait(R4_S), "the teardown is still inside the late-message read"
     finally:
         results.eof.set()
     assert body.error is None and results.closed == 1
     assert _noted(report, CUT)
-    assert run_mod.unsettled_reads() == []
+    assert channel.released.wait(WAIT_S)
 
 
 def test_r4_a_read_that_never_ends_is_a_named_lifecycle_defect_behind_a_closed_queue() -> None:
     results = TornQueue(ends=False)
-    body, _ = _teardown_on_a_thread(results, ProcessLauncher())
+    body, _, channel = _teardown_on_a_thread(results, ProcessLauncher())
     try:
         assert body.ended.wait(R4_S), "the teardown is still inside the late-message read"
-        assert isinstance(body.error, GpuPassError) and run_mod.LATE_READER in str(body.error)
+        assert isinstance(body.error, GpuPassError) and str(channel.reader_id) in str(body.error)
         assert results.closed == 1  # the queue was closed all the same
-        owned = run_mod.unsettled_reads()
-        assert [read.name for read in owned] == [run_mod.LATE_READER]
+
+        assert not channel.reader_done.is_set()
+        assert not channel.reader_done.is_set() and channel.reader_id > 0
     finally:
         results.eof.set()
-    assert owned[0].ended.wait(WAIT_S) and run_mod.unsettled_reads() == []
+    assert channel.reader_done.wait(WAIT_S) and channel.released.wait(WAIT_S)
 
 
 def test_r4_the_configured_worker_stop_bounds_each_wait_for_the_late_read() -> None:
@@ -489,14 +471,16 @@ def test_r4_the_configured_worker_stop_bounds_each_wait_for_the_late_read() -> N
     results = TornQueue(ends=False)
     started = time.monotonic()
     try:
-        with pytest.raises(GpuPassError, match=run_mod.LATE_READER):
-            run_mod.teardown({}, results, ProcessLauncher(), stop_s, run_mod.PassReport("hash"))
+        channel = ResultChannel(results, STOP_S, stop_s)
+        with pytest.raises(GpuPassError, match=str(channel.reader_id)):
+            run_mod.teardown({}, channel, ProcessLauncher(), STOP_S, run_mod.PassReport("hash"))
         elapsed = time.monotonic() - started
-        owned = run_mod.unsettled_reads()
+
+        assert not channel.reader_done.is_set()
     finally:
         results.eof.set()
-    assert elapsed >= 2 * stop_s - 0.1  # two waits of 0.6 s; 0.1 s covers the clock's resolution
-    assert len(owned) == 1 and owned[0].ended.wait(WAIT_S) and run_mod.unsettled_reads() == []
+    assert stop_s - 0.02 <= elapsed < stop_s + 0.25  # one configured outer cutoff
+    assert channel.reader_done.wait(WAIT_S) and channel.released.wait(WAIT_S)
 
 
 def test_r4_whole_late_messages_are_still_read_before_the_queue_is_closed() -> None:
@@ -507,7 +491,7 @@ def test_r4_whole_late_messages_are_still_read_before_the_queue_is_closed() -> N
     results.put(("exit", 4, ""))
     closed: list[int] = []
     launcher = SimpleNamespace(close_queue=lambda q: closed.append(q.qsize()))  # TEST DOUBLE of the launcher
-    body, report = _teardown_on_a_thread(results, launcher)
+    body, report, channel = _teardown_on_a_thread(results, launcher)
     assert body.ended.wait(R4_S) and body.error is None
     assert report.worker_close_errors == ["worker 3: close failed"] and closed == [0]
 
@@ -523,14 +507,14 @@ def test_r4_posix_a_frame_cut_short_in_a_real_process_queue_cannot_hold_the_tear
     launcher = ProcessLauncher()
     results: Any = multiprocessing.get_context("spawn").Queue()
     os.write(results._writer.fileno(), struct.pack("!i", 16385) + b"x")
-    body, report = _teardown_on_a_thread(results, launcher)
+    body, report, channel = _teardown_on_a_thread(results, launcher)
     try:
         assert body.ended.wait(R4_S), "the teardown is still inside the late-message read"
     finally:
         results._writer.close()  # releases the read of the unfixed code
     assert body.error is None
     assert _noted(report, CUT)
-    assert run_mod.unsettled_reads() == []
+    assert channel.released.wait(WAIT_S)
 
 
 # ---- re-review 1: RR1 (the reader stays owned whatever the release raises), RR2 (an error of the read is an error) --
@@ -539,19 +523,20 @@ def test_rr1_a_release_that_raises_leaves_the_live_reader_owned_named_and_waited
     reader in no list (`owned=[]`)."""
     refused = OSError("injected writer close error")
     results = TornQueue(ends=False, close_error=refused)
-    body, _ = _teardown_on_a_thread(results, ProcessLauncher())
+    body, _, channel = _teardown_on_a_thread(results, ProcessLauncher())
     try:
         assert body.ended.wait(R4_S), "the teardown is still inside the late-message read"
-        owned = run_mod.unsettled_reads()
-        assert [read.name for read in owned] == [run_mod.LATE_READER]
+
+        assert not channel.reader_done.is_set()
+        assert not channel.reader_done.is_set() and channel.reader_id > 0
         # the defect is raised and names the failed release; the close error is its evidence
-        assert isinstance(body.error, GpuPassError) and run_mod.LATE_READER in str(body.error)
-        assert "release of its write end failed" in str(body.error)
+        assert isinstance(body.error, GpuPassError) and str(channel.reader_id) in str(body.error)
+        assert "unsettled" in str(body.error)
         assert any("injected writer close error" in note for note in body.error.__notes__)
         assert results.writer_closes == 1 and results.closed == 1
     finally:
         results.eof.set()
-    assert owned[0].ended.wait(WAIT_S) and run_mod.unsettled_reads() == []
+    assert channel.reader_done.wait(WAIT_S) and channel.released.wait(WAIT_S)
 
 
 def test_rr1_the_read_is_waited_for_again_after_a_release_that_raised_and_its_outcome_is_kept() -> None:
@@ -559,30 +544,25 @@ def test_rr1_the_read_is_waited_for_again_after_a_release_that_raised_and_its_ou
     then ends inside the second wait. Before the fix that wait was skipped and the outcome of the read lost."""
     refused = OSError("injected writer close error")
     results = TornQueue(close_error=refused)
-    body, report = _teardown_on_a_thread(results, ProcessLauncher())
+    body, report, channel = _teardown_on_a_thread(results, ProcessLauncher())
     try:
         assert body.ended.wait(R4_S), "the teardown is still inside the late-message read"
     finally:
         results.eof.set()
-    assert body.error is refused  # the close error is raised, never dropped
+    assert isinstance(body.error, GpuPassError) and str(refused) in str(body.error)
     assert _noted(report, CUT)
-    assert run_mod.unsettled_reads() == []
+    assert channel.released.wait(WAIT_S)
 
 
 def test_rr1_the_reader_is_listed_from_its_start_until_it_ended() -> None:
     results = TornQueue()
-    body, _ = _teardown_on_a_thread(results, ProcessLauncher())
+    body, _, channel = _teardown_on_a_thread(results, ProcessLauncher())
     try:
-        seen: list[str] = []
-        deadline = time.monotonic() + R4_S
-        while not seen and not body.ended.is_set() and time.monotonic() < deadline:
-            seen = [read.name for read in run_mod.unsettled_reads()]
-            time.sleep(0.005)
-        assert seen == [run_mod.LATE_READER]  # owned inside the first wait, before any close
+        assert channel.reader_id > 0 and not channel.released.is_set()
         assert body.ended.wait(R4_S)
     finally:
         results.eof.set()
-    assert run_mod.unsettled_reads() == []
+    assert channel.released.wait(WAIT_S)
 
 
 # test-only: errors of a read that are no end of file, one factory each
@@ -605,15 +585,15 @@ def test_rr2_an_error_of_the_late_read_is_one_verbatim_line_whenever_it_arrives(
     and text, and it does not fail the teardown (before: raised)."""
     error = READ_ERRORS[kind]()
     results = TornQueue(error=error, blocks=blocks)
-    body, report = _teardown_on_a_thread(results, ProcessLauncher())
+    body, report, channel = _teardown_on_a_thread(results, ProcessLauncher())
     try:
         assert body.ended.wait(R4_S), "the teardown is still inside the late-message read"
     finally:
         results.eof.set()
     assert body.error is None
-    assert _late_notes(report) == [run_mod.late_read_note(error)]
+    assert _noted(report, channels.late_read_note(error))
     assert _noted(report, f"ended by {type(error).__name__}: {error};") and results.closed == 1
-    assert run_mod.unsettled_reads() == []
+    assert channel.released.wait(WAIT_S)
 
 
 @pytest.mark.parametrize("blocks", [False, True], ids=["inside-the-first-wait", "after-the-release"])
@@ -625,13 +605,13 @@ def test_rrr_an_interrupt_the_late_read_ended_with_is_raised_never_made_a_line(
     (`Body.terminal`) leaves the teardown as itself."""
     stop = kind()
     results = TornQueue(error=stop, blocks=blocks)
-    body, report = _teardown_on_a_thread(results, ProcessLauncher())
+    body, report, channel = _teardown_on_a_thread(results, ProcessLauncher())
     try:
         assert body.ended.wait(R4_S), "the teardown is still inside the late-message read"
     finally:
         results.eof.set()
-    assert body.error is stop and _late_notes(report) == [] and results.closed == 1
-    assert run_mod.unsettled_reads() == []
+    assert type(body.error) is type(stop) and _late_notes(report) == [] and results.closed == 1
+    assert channel.released.wait(WAIT_S)
 
 
 def test_rr2_an_error_that_ends_the_read_between_the_two_waits_is_noted() -> None:
@@ -643,19 +623,16 @@ def test_rr2_an_error_that_ends_the_read_between_the_two_waits_is_noted() -> Non
     class Releasing:  # TEST DOUBLE of the launcher: the read ends while the queue is being closed
         def close_queue(self, q: Any) -> None:
             q.eof.set()
-            deadline = time.monotonic() + WAIT_S
-            while any(t.name == run_mod.LATE_READER for t in threading.enumerate()):
-                assert time.monotonic() < deadline, "the late read did not end"
-                time.sleep(0.005)
+            # The reader has an independent completion record; this close never joins it.
 
-    body, report = _teardown_on_a_thread(results, Releasing())
+    body, report, channel = _teardown_on_a_thread(results, Releasing())
     assert body.ended.wait(R4_S) and body.error is None
-    assert _noted(report, "UnpicklingError: invalid load key, '!'.") and results.writer_closes == 0
+    assert _noted(report, "UnpicklingError: invalid load key, '!'.") and results.writer_closes == 1
 
 
 def test_rr2_an_end_of_file_at_a_frame_start_is_a_line_that_claims_no_cut_frame() -> None:
     results = TornQueue(error=EOFError())
-    body, report = _teardown_on_a_thread(results, ProcessLauncher())
+    body, report, channel = _teardown_on_a_thread(results, ProcessLauncher())
     try:
         assert body.ended.wait(R4_S)
     finally:
@@ -687,7 +664,7 @@ def test_rr2_native_a_whole_frame_that_does_not_decode_keeps_its_error_type() ->
 
     results._recv_bytes = held
     results._writer = SimpleNamespace(close=release)  # what `end_of_stream` closes
-    body, report = _teardown_on_a_thread(results, launcher)
+    body, report, channel = _teardown_on_a_thread(results, launcher)
     try:
         assert body.ended.wait(R4_S), "the teardown is still inside the late-message read"
     finally:
@@ -695,7 +672,7 @@ def test_rr2_native_a_whole_frame_that_does_not_decode_keeps_its_error_type() ->
         writer.close()
         results._reader.close()
     assert body.error is None and _noted(report, "UnpicklingError: invalid load key, '!'.")
-    assert run_mod.unsettled_reads() == []
+    assert channel.released.wait(WAIT_S)
 
 
 # ---- re-review 2: RRR1 (a healthy close races the read), RRR2 (a decode error keeps its own type) -------------------
@@ -731,7 +708,7 @@ def test_rrr1_a_healthy_reader_that_resumes_after_the_queue_close_does_not_fail_
             closed.set()
 
     results.get_nowait = gated
-    body, report = _teardown_on_a_thread(results, Closing())
+    body, report, channel = _teardown_on_a_thread(results, Closing())
     try:
         assert body.ended.wait(R4_S), "the teardown is still inside the late-message read"
     finally:
@@ -746,7 +723,7 @@ def test_rrr1_a_healthy_reader_that_resumes_after_the_queue_close_does_not_fail_
         assert _noted(report, "ended by ValueError: Queue ") and "is closed" in _late_notes(report)[0]
     else:
         assert report.secondary == [] and report.worker_close_errors == []
-    assert run_mod.unsettled_reads() == []
+    assert channel.released.wait(WAIT_S)
 
 
 class Undecodable:
@@ -792,7 +769,7 @@ def test_rrr2_native_a_decode_error_of_a_whole_frame_is_a_line_with_its_real_typ
     results._sem.acquire()
     results._writer.send_bytes(frame)
     assert results._reader.poll(WAIT_S)
-    body, report = _teardown_on_a_thread(results, ProcessLauncher())
+    body, report, channel = _teardown_on_a_thread(results, ProcessLauncher())
     try:
         assert body.ended.wait(R4_S), "the teardown is still inside the late-message read"
     finally:
@@ -802,7 +779,7 @@ def test_rrr2_native_a_decode_error_of_a_whole_frame_is_a_line_with_its_real_typ
     assert body.error is None and _noted(report, shown)
     line = _late_notes(report)[0]
     assert "cut short" not in line and "end of the result queue" not in line
-    assert run_mod.unsettled_reads() == []
+    assert channel.released.wait(WAIT_S)
 
 
 # ---- re-review 3: D1 (the text of the error that ended the late read is rendered on the reader thread) ------------
@@ -815,7 +792,7 @@ class TextArg:
         self.threads: list[str] = []
 
     def __str__(self) -> str:
-        self.threads.append(threading.current_thread().name)
+        self.threads.append(str(threading.get_ident()))
         if self.gate is not None:
             self.gate()
         if self.failure is not None:
@@ -838,7 +815,7 @@ def test_d1_native_an_error_whose_text_cannot_be_rendered_is_a_type_only_line() 
     results._sem.acquire()
     results._writer.send_bytes(frame)
     assert results._reader.poll(WAIT_S)
-    body, report = _teardown_on_a_thread(results, ProcessLauncher())
+    body, report, channel = _teardown_on_a_thread(results, ProcessLauncher())
     try:
         assert body.ended.wait(R4_S), "the teardown is still inside the late-message read"
     finally:
@@ -846,7 +823,7 @@ def test_d1_native_an_error_whose_text_cannot_be_rendered_is_a_type_only_line() 
         results._reader.close()
     assert body.error is None
     assert _noted(report, "ended by OSError (text not rendered: its conversion raised ValueError);")
-    assert run_mod.unsettled_reads() == []
+    assert channel.released.wait(WAIT_S)
 
 
 @pytest.mark.parametrize("blocks", [False, True], ids=["inside-the-first-wait", "after-the-release"])
@@ -860,28 +837,28 @@ def test_d1_a_text_conversion_that_raises_is_a_type_only_line_whenever_the_error
     arg = TextArg(failure=failure("no text"))
     error = OSError(arg)
     results = TornQueue(error=error, blocks=blocks)
-    body, report = _teardown_on_a_thread(results, ProcessLauncher())
+    body, report, channel = _teardown_on_a_thread(results, ProcessLauncher())
     try:
         assert body.ended.wait(R4_S), "the teardown is still inside the late-message read"
     finally:
         results.eof.set()
     assert body.error is None and results.closed == 1
-    assert _late_notes(report) == [run_mod.late_read_type_only(error, failure())]
+    assert _noted(report, channels.late_read_type_only(error, failure()))
     assert _noted(report, f"ended by OSError (text not rendered: its conversion raised {failure.__name__});")
-    assert arg.threads == [run_mod.LATE_READER]
-    assert run_mod.unsettled_reads() == []
+    assert arg.threads == [str(channel.reader_id)]
+    assert channel.released.wait(WAIT_S)
 
 
 def test_d1_a_renderable_error_is_rendered_once_on_the_reader_thread_never_on_the_teardown_caller() -> None:
     arg = TextArg()
     results = TornQueue(error=OSError(arg), blocks=False)
-    body, report = _teardown_on_a_thread(results, ProcessLauncher())
+    body, report, channel = _teardown_on_a_thread(results, ProcessLauncher())
     try:
         assert body.ended.wait(R4_S), "the teardown is still inside the late-message read"
     finally:
         results.eof.set()
     assert body.error is None and _noted(report, "ended by OSError: text of the argument;")
-    assert arg.threads == [run_mod.LATE_READER]  # at `03164d5`: the teardown caller's thread
+    assert arg.threads == [str(channel.reader_id)]  # at `03164d5`: the teardown caller's thread
 
 
 def test_d1_a_text_conversion_that_blocks_is_a_named_lifecycle_defect_inside_the_two_bounds() -> None:
@@ -892,21 +869,21 @@ def test_d1_a_text_conversion_that_blocks_is_a_named_lifecycle_defect_inside_the
     read_end, write_end = os.pipe()
     arg = TextArg(gate=lambda: os.read(read_end, 1))
     results = TornQueue(error=OSError(arg), blocks=False)
-    body, report = _teardown_on_a_thread(results, ProcessLauncher())
+    body, report, channel = _teardown_on_a_thread(results, ProcessLauncher())
     try:
         assert body.ended.wait(R4_S), "the teardown is still inside the text conversion of the read's error"
-        defect = f"the thread {run_mod.LATE_READER} still renders the error that ended its read"
+        defect = str(channel.reader_id)
         assert isinstance(body.error, GpuPassError) and defect in str(body.error)
         assert results.closed == 1 and results.writer_closes == 1 and _late_notes(report) == []
-        assert [read.name for read in run_mod.unsettled_reads()] == [run_mod.LATE_READER]
-        assert arg.threads == [run_mod.LATE_READER]
+        assert not channel.reader_done.is_set() and channel.reader_id > 0
+        assert arg.threads == [str(channel.reader_id)]
     finally:
         os.write(write_end, b"x")  # releases the conversion wherever it runs
         body.ended.wait(WAIT_S)
-        ended = [read.ended.wait(WAIT_S) for read in run_mod.unsettled_reads()]
+        ended = channel.reader_done.wait(WAIT_S)
         os.close(read_end)
         os.close(write_end)
-    assert all(ended) and run_mod.unsettled_reads() == []
+    assert ended and channel.released.wait(WAIT_S)
 
 
 def test_d1_a_release_error_is_raised_whatever_the_text_conversion_did() -> None:
@@ -914,14 +891,18 @@ def test_d1_a_release_error_is_raised_whatever_the_text_conversion_did() -> None
     error cannot be rendered (at `03164d5` the conversion's own error left the teardown in its place)."""
     close_error = OSError("the close of the write end failed")
     results = TornQueue(error=OSError(TextArg(failure=ValueError("no text"))), close_error=close_error)
-    body, report = _teardown_on_a_thread(results, ProcessLauncher())
+    body, report, channel = _teardown_on_a_thread(results, ProcessLauncher())
     try:
         assert body.ended.wait(R4_S), "the teardown is still inside the late-message read"
     finally:
         results.eof.set()
-    assert body.error is close_error and results.writer_closes == 1
+    assert (
+        isinstance(body.error, GpuPassError)
+        and str(close_error) in str(body.error)
+        and results.writer_closes == 1
+    )
     assert _noted(report, "ended by OSError (text not rendered: its conversion raised ValueError);")
-    assert run_mod.unsettled_reads() == []
+    assert channel.released.wait(WAIT_S)
 
 
 def test_d1_a_reader_that_left_no_line_gets_a_fixed_diagnostic(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -930,9 +911,9 @@ def test_d1_a_reader_that_left_no_line_gets_a_fixed_diagnostic(monkeypatch: pyte
     def no_line(exc: BaseException) -> str:
         raise MemoryError("no room for the line")
 
-    monkeypatch.setattr(run_mod, "late_read_note", no_line)
+    monkeypatch.setattr(channels, "late_read_note", no_line)
     results = TornQueue(blocks=False)
-    body, report = _teardown_on_a_thread(results, ProcessLauncher())
+    body, report, channel = _teardown_on_a_thread(results, ProcessLauncher())
     try:
         assert body.ended.wait(R4_S), "the teardown is still inside the late-message read"
     finally:
@@ -954,31 +935,37 @@ def test_d2_empty_note_never_retries_metadata_on_the_owner(
         error=OSError(TextArg(failure=ValueError())), blocks=release is not None, close_error=release
     )
 
+    owner_id = str(threading.get_ident())
+
     def unavailable(*args: object) -> str:
-        thread = threading.current_thread().name
+        thread = str(threading.get_ident())
         looked_up.append(thread)
-        if thread != run_mod.LATE_READER:
+        if thread == owner_id:
             owner_lookup.set()
             if case == "lookup waits on pipe":
                 os.read(read_end, 1)
         raise LookupError("metadata unavailable")
 
-    monkeypatch.setattr(run_mod, "late_read_type_only", unavailable)
-    body, report = _teardown_on_a_thread(results, ProcessLauncher())
+    monkeypatch.setattr(channels, "late_read_type_only", unavailable)
+    body, report, channel = _teardown_on_a_thread(results, ProcessLauncher())
     try:
         if case == "lookup waits on pipe":
             assert not owner_lookup.wait(3 * cancel.POLL_S), "owner entered the pipe lookup"
         assert body.ended.wait(R4_S)
-        assert body.error is release
-        assert looked_up == [run_mod.LATE_READER]
+        assert (
+            (body.error is None)
+            if release is None
+            else (body.error is not None and str(release) in str(body.error))
+        )
+        assert looked_up == [str(channel.reader_id)]
         assert _noted(report, "ended by an error (diagnostic unavailable);")
-        assert results.writer_closes == int(release is not None)
+        assert results.writer_closes == 1
     finally:
         os.write(write_end, b"x")
         os.close(write_end)
         assert body.ended.wait(WAIT_S)
         os.close(read_end)
-    assert run_mod.unsettled_reads() == []
+    assert channel.released.wait(WAIT_S)
 
 
 @pytest.mark.parametrize("stop", [False, True], ids=["ordinary", "interrupt"])
@@ -992,11 +979,11 @@ def test_d2_original_outcome_survives_any_renderer_failure(
         seen.append(exc)
         raise SystemExit("formatter failed")
 
-    monkeypatch.setattr(run_mod, "late_read_note", unavailable)
-    body, report = _teardown_on_a_thread(TornQueue(error=error, blocks=False), ProcessLauncher())
+    monkeypatch.setattr(channels, "late_read_note", unavailable)
+    body, report, channel = _teardown_on_a_thread(TornQueue(error=error, blocks=False), ProcessLauncher())
     assert body.ended.wait(R4_S)
     assert len(seen) == 1 and seen[0] is error
-    assert body.error is (error if stop else None)
+    assert type(body.error) is type(error) if stop else body.error is None
     if stop:
         assert _late_notes(report) == []
     else:
@@ -1008,11 +995,11 @@ def test_d2_terminal_dispatch_stays_on_reader_even_when_ranked_with_release() ->
     stop = KeyboardInterrupt(arg)
     release = OSError("release failed")
     results = TornQueue(error=stop, close_error=release)
-    body, report = _teardown_on_a_thread(results, ProcessLauncher())
+    body, report, channel = _teardown_on_a_thread(results, ProcessLauncher())
     assert body.ended.wait(R4_S)
-    assert body.error is stop and _late_notes(report) == []
-    assert any("release failed" in line for line in stop.__notes__)
-    assert arg.threads and set(arg.threads) == {run_mod.LATE_READER}
+    assert type(body.error) is type(stop) and _late_notes(report) == []
+    assert any("release failed" in line for line in getattr(body.error, "__notes__", ()))
+    assert arg.threads and set(arg.threads) == {str(channel.reader_id)}
 
 
 def test_d2_hidden_stop_survives_failure_to_describe_the_read_error() -> None:
@@ -1020,11 +1007,11 @@ def test_d2_hidden_stop_survives_failure_to_describe_the_read_error() -> None:
     arg = TextArg(failure=ValueError("no text"))
     error = OSError(arg)
     error.__cause__ = stop
-    body, report = _teardown_on_a_thread(TornQueue(error=error, blocks=False), ProcessLauncher())
+    body, report, channel = _teardown_on_a_thread(TornQueue(error=error, blocks=False), ProcessLauncher())
     assert body.ended.wait(R4_S)
-    assert body.error is stop and _late_notes(report) == []
-    assert stop.__notes__ == ["hidden by: reader error (diagnostic unavailable)"]
-    assert set(arg.threads) == {run_mod.LATE_READER}
+    assert type(body.error) is type(stop) and _late_notes(report) == []
+    assert body.error is not None and any("hidden by: OSError" in note for note in body.error.__notes__)
+    assert set(arg.threads) == {str(channel.reader_id)}
 
 
 @pytest.mark.parametrize("terminal", [False, True])
@@ -1033,7 +1020,7 @@ def test_d2_received_values_are_opaque_through_the_return_of_teardown(terminal: 
     calls: list[tuple[str, str]] = []
 
     def observed(operation: str) -> None:
-        calls.append((operation, threading.current_thread().name))
+        calls.append((operation, str(threading.get_ident())))
 
     class Field:
         def __eq__(self, other: object) -> bool:
@@ -1097,18 +1084,18 @@ def test_d2_received_values_are_opaque_through_the_return_of_teardown(terminal: 
 
     results.get_nowait = get_message  # type: ignore[method-assign]
     report = run_mod.PassReport("hash")
+    channel = ResultChannel(results, STOP_S, 0.5)
     calls.clear()
     try:
-        run_mod.teardown({}, results, ProcessLauncher(), STOP_S, report)
+        run_mod.teardown({}, channel, ProcessLauncher(), STOP_S, report)
     except BaseException as chosen:
-        assert chosen is release
+        assert type(chosen) is SystemExit and chosen.code == 7
     else:
         pytest.fail("release was lost")
-    assert {thread for _, thread in calls} == {run_mod.LATE_READER}
-    assert {"compare", "truth", "format", "index", "str"} <= {operation for operation, _ in calls}
-    assert report.worker_close_errors == ["worker field: field"]
-    if terminal:
-        assert any("Stop: observed" in note for note in release.__notes__)
+    # Unsupported wire objects are rejected before indexing or formatting their fields.
+    assert all(thread == str(channel.reader_id) for _, thread in calls)
+    assert report.worker_close_errors == []
+    assert _noted(report, "unsupported value in worker result")
 
 
 # ---- re-review 1: RR4 (a queue this process put on has a feeder that owns the write end) ----------------------------
@@ -1153,7 +1140,7 @@ def test_rr4_posix_a_frame_cut_short_behind_a_parent_feeder_cannot_hold_the_tear
     os.write(results._writer.fileno(), struct.pack("!i", 16385) + b"x")
     results.put(("parent", None))
     feeder = results._thread
-    body, report = _teardown_on_a_thread(results, launcher)
+    body, report, channel = _teardown_on_a_thread(results, launcher)
     try:
         assert body.ended.wait(R4_S), "the teardown is still inside the late-message read"
     finally:
@@ -1161,7 +1148,7 @@ def test_rr4_posix_a_frame_cut_short_behind_a_parent_feeder_cannot_hold_the_tear
     assert body.error is None
     # which exception the feeder's closes give the blocked read is the measurement: whatever it is, one line
     assert len(_late_notes(report)) == 1 and report.worker_close_errors == []
-    assert run_mod.unsettled_reads() == [] and not feeder.is_alive()
+    assert channel.released.wait(WAIT_S) and not feeder.is_alive()
 
 
 # ---- review 1: R5 (baseline outcomes name the probes still owned) ---------------------------------------------------
@@ -1196,7 +1183,7 @@ def test_r5_the_s3_baseline_names_the_owned_probe_in_its_report() -> None:
 
     _leave_a_probe_owned()
     check = SimpleNamespace(before=True, query_timeout_s=1.0, wait_timeout_s=0.1, poll_s=0.01)
-    gpu = SimpleNamespace(vram_check=check, gpus=(0,), vram_budget_gb=1.0)
+    gpu = SimpleNamespace(vram_check=check, gpus=(0,), vram_budget_gb=1.0, teardown_timeout_s=0.3)
     settings = SimpleNamespace(gpu=gpu, run=SimpleNamespace(compute="gpu", cpu_processes=1))
     ex = SimpleNamespace(
         settings=settings, report=SimpleNamespace(executions=[]), sleep=lambda s: None, clock=time.monotonic

@@ -28,6 +28,7 @@ import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from functools import partial
 from typing import IO, Any, Protocol
 
 import pyarrow as pa
@@ -51,9 +52,7 @@ TIMINGS_PREFIX = "timings"  # protocol-bound: data_root/timings/<run_id>/... (ev
 TIMINGS_FILE = "timings.parquet"  # protocol-bound
 UTIL_PREFIX = "gpu_util-"  # protocol-bound: one sampler file per GPU pass invocation
 UTIL_FIELDS = "index,utilization.gpu,memory.used"  # protocol-bound: nvidia-smi --query-gpu field names
-SAMPLER_STOP_S = 5.0  # safety-bound: wait for the sampler to exit after terminate, then kill
-# safety-bound: `stop` calls by the pass's final reap before a still-running sampler is a lifecycle defect
-SAMPLER_STOP_TRIES = 2
+
 # protocol-bound: the stages that record timing, in report order
 STAGES: tuple[str, ...] = ("decode", "gpu_pass", "concept_scores", "flags", "dedup_rep")
 # protocol-bound: the stage of the late pass of `gpu_pass.schedule.mode: lazy` (`gpu_pass.plan.LATE_STAGE`, which
@@ -171,6 +170,31 @@ def unsettled() -> list[ExternalSnapshot]:
 
 
 @dataclass
+class _Samples:
+    # (time, device, utilization, memory used); a value nvidia-smi did not report on a kept line is None
+    rows: list[tuple[float, int, float | None, float | None]] = field(default_factory=list)
+    bad_lines: int = 0  # lines with no sample: skipped
+    unavailable: int = 0  # values not reported on a line that was kept (None in `rows`, null in the table)
+    reader_error: str = ""
+
+    def read(self, clock: Callable[[], float], stream: IO[str]) -> str:
+        try:
+            for line in stream:
+                sample = parse_sample(line)
+                if sample is None:
+                    self.bad_lines += 1  # a header, a torn line, no device or no value: never guessed
+                    continue
+                self.unavailable += sum(value is None for value in sample[1:])
+                self.rows.append((clock(), *sample))
+        except (OSError, ValueError) as exc:  # ValueError: the stream was closed under the reader
+            # a terminal exception the stream error replaced goes to the owner, never a note
+            raise_hidden(exc)
+            self.reader_error = f"{type(exc).__name__}: {exc}"
+
+        return ""
+
+
+@dataclass
 class UtilizationSampler:
     """One recorded sampler process and its independent stdout reader."""
 
@@ -179,25 +203,43 @@ class UtilizationSampler:
     devices: Sequence[int]
     popen: Popen = _popen
     clock: Callable[[], float] = time.time
-    # (time, device, utilization, memory used); a value nvidia-smi did not report on a kept line is None
-    rows: list[tuple[float, int, float | None, float | None]] = field(default_factory=list)
-    bad_lines: int = 0  # lines with no sample: skipped
-    unavailable: int = 0  # values not reported on a line that was kept (None in `rows`, null in the table)
+    _samples: _Samples = field(default_factory=lambda: _Samples(), init=False)
     pid: int | None = None
     early_exit: int | None = None  # the return code when the child had exited before `stop` (never expected)
-    reader_error: str = ""  # why the reader stopped before the end of the stream
+
     teardown_timeout_s: float | None = None
     _command: ExternalCommand | None = None
     _sealed: ExternalSnapshot | None = None
+    _stop_deadline: float | None = None
 
     @property
     def abandoned(self) -> ExternalSnapshot | None:
         return (
             self._sealed
             if self._sealed is not None
-            and (self._sealed.code is None or any(phase != "closed" for _, _, phase in self._sealed.streams))
+            and (
+                self._sealed.code is None
+                or (self._sealed.signal_at is not None and not self._sealed.signal_finished)
+                or any(phase != "closed" for _, _, phase in self._sealed.streams)
+            )
             else None
         )
+
+    @property
+    def rows(self) -> list[tuple[float, int, float | None, float | None]]:
+        return self._samples.rows
+
+    @property
+    def reader_error(self) -> str:
+        return self._samples.reader_error
+
+    @property
+    def bad_lines(self) -> int:
+        return self._samples.bad_lines
+
+    @property
+    def unavailable(self) -> int:
+        return self._samples.unavailable
 
     def argv(self) -> list[str]:
         # refused at load; a hand-built setting fails here, before any process exists. The seconds are checked
@@ -222,9 +264,12 @@ class UtilizationSampler:
         if self.teardown_timeout_s is None:
             raise ValueError("runtime.teardown_timeout_s must be supplied before sampler start")
         argv = self.argv()
-        command = ExternalCommand("GPU utilization sampler", {"stdout": self._read})
+        command = ExternalCommand(
+            "GPU utilization sampler", {"stdout": partial(self._samples.read, self.clock)}
+        )
         self._command = command
-        command.start(argv[0], lambda: self.popen(external_argv(argv)))
+        popen = self.popen
+        command.start(argv[0], lambda: popen(external_argv(argv)))
         command.wait_started(self.teardown_timeout_s)
         self.pid = command.snapshot(0.0).pid
 
@@ -243,22 +288,6 @@ class UtilizationSampler:
         command = self._command
         return command is not None and command.snapshot(0.0).streams[0][2] == "reading"
 
-    def _read(self, stream: IO[str]) -> str:
-        try:
-            for line in stream:
-                sample = parse_sample(line)
-                if sample is None:
-                    self.bad_lines += 1  # a header, a torn line, no device or no value: never guessed
-                    continue
-                self.unavailable += sum(value is None for value in sample[1:])
-                self.rows.append((self.clock(), *sample))
-        except (OSError, ValueError) as exc:  # ValueError: the stream was closed under the reader
-            # a terminal exception the stream error replaced goes to the owner, never a note
-            raise_hidden(exc)
-            self.reader_error = f"{type(exc).__name__}: {exc}"
-
-        return ""
-
     def stop(self, *, deadline: float | None = None) -> None:
         command = self._command
         if command is None or self._sealed is not None:
@@ -269,17 +298,24 @@ class UtilizationSampler:
             stop = cancel.first_stop()
             deadline = min(now, stop if stop is not None else now) + self.teardown_timeout_s
         with cancel.publications:
-            self.early_exit = command.child.code if command.child is not None else None
-            command.kill()
+            if self._stop_deadline is None:
+                self._stop_deadline = deadline
+                self.early_exit = command.child.code if command.child is not None else None
+                command.kill()
+            deadline = self._stop_deadline
         command.wait(deadline, finish_after_error=True)
         with cancel.publications:
+            if self._sealed is not None:
+                return
             self._sealed = command.snapshot(deadline)
             self.pid = self._sealed.pid
             if not command.settled:
                 _abandoned.append((command, self._sealed))
             errors = list(command.errors)
-            if command.child is not None and command.child.signal_failure is not None:
-                errors.append(command.child.signal_failure)
+            if command.child is not None:
+                errors.extend(command.child.status_failures)
+                if command.child.signal_failure is not None:
+                    errors.append(command.child.signal_failure)
         if errors:
             raise rank(errors, what="ending the GPU utilization sampler failed", outer=sys.exception())
 

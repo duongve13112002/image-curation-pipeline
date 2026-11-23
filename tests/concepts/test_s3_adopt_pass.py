@@ -5,6 +5,7 @@ interface and thread workers; no GPU."""
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -24,8 +25,12 @@ LISTED: dict[str, Any] = {ADOPT: ["concept_scores"]}
 
 
 @pytest.fixture
-def proj(root: Path) -> Project:
-    return build_project(root)
+def proj(root: Path) -> Iterator[Project]:
+    project = build_project(root)
+    try:
+        yield project
+    finally:
+        project.store.close()
 
 
 def run(p: Project, launcher: ThreadLauncher | None = None, **overrides: Any) -> Any:

@@ -67,16 +67,7 @@ def vram_guard(
         check.query_timeout_s, teardown_s=settings.gpu_pass.teardown_timeout_s
     )
     try:
-        configured = devices.resolve_devices(gpu, the_probe.read())
-        record.baseline = devices.wait_for_free(
-            the_probe,
-            configured,
-            gpu.vram_budget_gb,
-            check.wait_timeout_s,
-            check.poll_s,
-            sleep=sleep,
-            clock=clock,
-        )
+        _, record.baseline = devices.device_baseline(gpu, the_probe, sleep=sleep, clock=clock)
     except GpuPassError as problem:
         raise DedupError(f"before the GPU search: {problem}") from problem
     primary: BaseException | None = None

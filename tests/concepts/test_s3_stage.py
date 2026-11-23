@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -66,8 +67,12 @@ from stage_helpers import open_store, profile_values, run_inline, write_tree
 
 
 @pytest.fixture
-def proj(root: Path) -> Project:
-    return build_project(root)
+def proj(root: Path) -> Iterator[Project]:
+    project = build_project(root)
+    try:
+        yield project
+    finally:
+        project.store.close()
 
 
 def concept_embeddings(store: Any, ref: Any) -> tuple[list[str], np.ndarray]:

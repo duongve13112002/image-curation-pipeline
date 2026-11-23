@@ -16,6 +16,7 @@ from typing import Any
 from curation import cancel, exit_record
 from curation.storage.authority import fence_directory
 from curation.storage.layer import scratch_directory
+from curation.storage.pool import detached_failure
 
 from . import stdio
 from .errors import GpuPassError
@@ -56,6 +57,8 @@ class WorkerLane:
         self.closing = False
         self.error: BaseException | None = None
         self.thread_id = 0
+        self.release_failure: BaseException | None = None
+        self.release_error = ""
 
     def start(self, make_args: Callable[[], Any], results: Any, interval: float) -> None:
         self.interval = interval
@@ -125,7 +128,7 @@ class WorkerLane:
                     self.phase = "job feeder/writer"
                     raw_jobs.put(message)
         except BaseException as exc:
-            self.error = exc.with_traceback(None)
+            self.error = detached_failure(exc)
         finally:
             if raw_jobs is not None:
                 assert self.child is not None
@@ -137,11 +140,13 @@ class WorkerLane:
                     if join is not None:
                         join()
                 except BaseException as exc:
-                    self.error = exc.with_traceback(None)
+                    failure = detached_failure(exc)
+                    self.release_error = f"worker {self.wid} job queue close failed: {failure}"
+                    self.release_failure = failure
             with cancel.publications:
-                self.phase = "ended"
+                self.phase = "job queue close failed" if self.release_error else "ended"
                 self.ended = True
-                if self.child is not None:
+                if self.child is not None and not self.release_error:
                     self.child.resource_phase = exit_record.RELEASED
                 cancel.publications.notify_all()
 
@@ -203,7 +208,10 @@ class WorkerLane:
             self.closing = True
             self.messages.put(None)
 
-    def pending(self, deadline: float, now: float) -> PendingWorker:
+    def settling(self) -> bool:
+        return not self.ended or self.relay_pending() or (self.pid is not None and self.is_alive())
+
+    def pending(self, deadline: float, now: float, *, signal: bool = False) -> PendingWorker:
         child = self.child
         return PendingWorker(
             self.run,
@@ -211,9 +219,11 @@ class WorkerLane:
             self.wid,
             self.pid,
             f"{self.stage}/{self.wid}/"
-            + ("result-relay" if self.ended and self.relay_pending() else "job-queue"),
-            self.thread_id,
-            self.phase,
+            + (
+                "signal" if signal else "result-relay" if self.ended and self.relay_pending() else "job-queue"
+            ),
+            child.signal_thread_id if signal and child is not None else self.thread_id,
+            "signal in progress" if signal else self.phase,
             deadline,
             now,
             child.issued if child else None,

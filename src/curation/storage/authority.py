@@ -48,7 +48,8 @@ if sys.platform == "win32":
         try:
             handle = _winapi.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE, wait only
         except OSError as exc:
-            return exc.winerror == 87  # ERROR_INVALID_PARAMETER for a nonexistent process
+            # Only ERROR_INVALID_PARAMETER confirms absence. Access denied (5) leaves custody in place.
+            return exc.winerror == 87
         try:
             return _winapi.WaitForSingleObject(handle, 0) == _winapi.WAIT_OBJECT_0
         finally:

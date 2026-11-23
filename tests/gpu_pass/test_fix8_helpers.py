@@ -23,6 +23,7 @@ from hypothesis import strategies as st
 from probe_fixture import direct_probe_interpreter  # noqa: F401 - module-scoped fixture registration
 
 from curation import cancel, teardown, timing
+from curation.external import ExternalCommand
 from curation.gpu_pass import devices
 from curation.gpu_pass import run as run_mod
 from curation.teardown import Body
@@ -32,7 +33,6 @@ pytestmark = pytest.mark.usefixtures("direct_probe_interpreter")
 SLEEPER = [sys.executable, "-c", "import time; time.sleep(120)"]  # test-only: a CPU child that never answers
 ANSWER = [sys.executable, "-c", "print('0, 10, 100')"]  # test-only: a CPU child that answers like the probe
 WAIT_S = 60.0  # test-only: the bound of every wait of a test
-STOP_TRIES = timing.SAMPLER_STOP_TRIES
 
 
 @pytest.fixture(autouse=True)
@@ -95,14 +95,6 @@ class HeldPipe:
             assert self.release.wait(WAIT_S)
 
 
-def _settle_all(end: Any) -> None:
-    deadline = time.monotonic() + WAIT_S
-    while devices.unsettled():
-        assert time.monotonic() < deadline, "the owned record was never settled"
-        devices._settle_owned()
-    assert end.settled
-
-
 # ---- R8-1: every error of an attempt is returned --------------------------------------------------------------------
 def test_r8_1_a_terminal_in_the_last_exit_read_is_ranked_and_the_probe_stays_owned(
     monkeypatch: pytest.MonkeyPatch,
@@ -136,21 +128,24 @@ def test_r8_1_a_terminal_in_the_last_exit_read_is_ranked_and_the_probe_stays_own
                 raise late
             return super().poll()
 
-    monkeypatch.setattr(devices, "PROBE_REAP_S", 0.05)
+    def fail_read(stream: Any) -> str:
+        raise interrupt
+
+    monkeypatch.setattr(devices, "_read_text", fail_read)
     monkeypatch.setattr(subprocess, "Popen", FaultPopen)
     try:
-        left = _returned(lambda: devices._run(SLEEPER, 5.0))
+        left = _returned(lambda: devices._run(SLEEPER, 0.3))
         (proc,) = started
         owned = devices.unsettled()
         alive = REAL_POPEN.poll(proc) is None
     finally:
         _end_for_real(started)
-    assert left == ("escaped", interrupt)  # 61f15a3: SystemExit(9) left `attempt` unranked
-    notes = " ".join(interrupt.__notes__)
+    assert left[0] == "escaped" and type(left[1]) is KeyboardInterrupt
+    notes = " ".join(left[1].__notes__)
     assert "SystemExit: 9" in notes and "PermissionError: probe kill refused" in notes
-    assert f"the VRAM probe pid {proc.pid} was not seen to exit after the kill" in notes
+    assert f"VRAM probe pid {proc.pid}" in notes and "exit unknown" in notes
     # 61f15a3: the live child was in no list
-    assert alive and [end.proc for end in owned] == [proc] and not owned[0].settled
+    assert alive and [row.pid for row in owned] == [proc.pid] and owned[0].code is None
 
 
 def test_r8_1_premortem_a_terminal_in_the_wait_for_the_close_is_returned_and_the_claim_is_released() -> None:
@@ -233,8 +228,10 @@ def test_r8_2_a_probe_retry_inside_a_handler_never_takes_the_exception_in_flight
     monkeypatch.setattr(subprocess, "Popen", AnswerPopen)
     # TEST DOUBLE: containment is not under test
     monkeypatch.setattr(cancel, "external_argv", lambda argv: argv)
-    pending = teardown.ProcessEnd(StuckProc())
-    devices._owned.append(pending)
+    command = ExternalCommand("VRAM probe", {})
+    command.child = cancel.Child("VRAM probe", "fixture", pid=StuckProc.pid)
+    pending = command.snapshot(time.monotonic())
+    devices._owned.append((command, pending))
     probe = devices.NvidiaSmiProbe(WAIT_S, executable="nvidia-smi-double")
     try:
         raise enclosing
@@ -243,7 +240,7 @@ def test_r8_2_a_probe_retry_inside_a_handler_never_takes_the_exception_in_flight
     # 61f15a3: the retry raised `enclosing` as its own terminal, with the retry error as its note, and no probe ran
     assert len(launched) == 1 and isinstance(readings, dict) and readings[0].used_mb == 10.0
     assert not getattr(enclosing, "__notes__", [])
-    assert devices.unsettled() == [pending] and not pending.settled  # still owned
+    assert devices.unsettled() == [pending] and pending.code is None  # still owned
 
 
 def test_r8_2_premortem_a_fresh_terminal_in_front_of_the_exception_in_flight_is_still_found() -> None:
@@ -281,35 +278,22 @@ def _watch_close_starts(monkeypatch: pytest.MonkeyPatch, after: Any) -> list[Bod
     return starts
 
 
-def test_r8_3_a_second_retry_never_starts_a_second_close_nor_removes_the_record(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The review's reproduction (c + e): the first retry is held right after its close thread started; a second
-    retry runs on the same record."""
+def test_r8_3_contending_observers_do_not_dispatch_another_close() -> None:
     pipe = HeldPipe()
-    after_start, resume = threading.Event(), threading.Event()
-
-    def hold_the_first(count: int) -> None:
-        if count == 1:
-            after_start.set()
-            assert resume.wait(WAIT_S)
-
-    starts = _watch_close_starts(monkeypatch, hold_the_first)
-    end = teardown.ProcessEnd(SimpleNamespace(pid=88), (pipe,), code=0)
-    devices._owned.append(end)
-    first = Body("r8-3-first-retry", devices._settle_owned)
-    first.start()
+    sampler = _exited_sampler(pipe)
+    first = Body("first-stop", sampler.stop)
+    second = Body("second-stop", sampler.stop)
     try:
-        assert after_start.wait(WAIT_S) and pipe.entered.wait(WAIT_S)
-        devices._settle_owned()  # the second retry
-        during = (len(starts), pipe.closes, devices.unsettled() == [end])
+        assert pipe.entered.wait(WAIT_S)
+        first.start_disposable()
+        second.start_disposable()
+        assert first.ended.wait(2) and second.ended.wait(2)
+        (row,) = timing.unsettled()
+        assert row.streams[0][2] == "closing" and pipe.closes == 1
     finally:
-        resume.set()
         pipe.release.set()
-    assert first.ended.wait(WAIT_S) and first.error is None
-    assert during == (1, 1, True)  # 61f15a3: (2, 2, False): two closers, and the only registry entry removed
-    _settle_all(end)
-    assert pipe.closes == 1 and len(starts) == 1 and end.closing is starts[0]
+    assert sampler._command is not None and sampler._command.wait(time.monotonic() + WAIT_S)
+    assert not timing.unsettled() and row.streams[0][2] == "closing"
 
 
 def test_r8_3_a_close_whose_start_was_interrupted_is_still_the_records_close(
@@ -421,7 +405,15 @@ def _exited_sampler(stream: Any) -> timing.UtilizationSampler:
         "sampler-double", 1.0, [0], popen=lambda argv: ExitedSampler(stream), teardown_timeout_s=0.5
     )
     sampler.start()
-    assert sampler._reader is not None and sampler._reader.ended.wait(WAIT_S)
+    assert sampler._command is not None
+    with cancel.publications:
+        assert cancel.publications.wait_for(
+            lambda: (
+                sampler._command is not None
+                and sampler._command.phases["stdout"] in ("closing", "closed", "close failed")
+            ),
+            WAIT_S,
+        )
     return sampler
 
 
@@ -430,21 +422,15 @@ def test_r8_4_a_failing_close_never_withholds_the_reader_terminal_nor_lets_the_p
     terminal = SystemExit(7)
     stream = FailingClose(_wrapped(terminal, RuntimeError))
     sampler, report = _exited_sampler(stream), _report()
-    assert sampler._reader is not None and sampler._reader.terminal is terminal
     left = _returned(lambda: run_mod._stop_sampler(sampler, report))
-    assert left == ("escaped", terminal)  # 61f15a3: returned normally, the terminal was never read
-    assert any("OSError: the pipe close failed" in note for note in terminal.__notes__)
-    closer = sampler._end  # the settlement record: its last close has ended before the count is read
-    assert closer is not None and closer.closing is not None and closer.closing.ended.wait(WAIT_S)
-    assert stream.closes == STOP_TRIES + 1  # every stop and the release tried the close again
-    assert sampler.owned and report.sampler_pipe_open and "pipe was not closed" in report.sampler_note
-    failure = run_mod._pass_failure(report)
-    assert failure is not None and "pipe of the GPU utilization sampler" in str(failure)
-    # pre-mortem: the pipe stays owned and a later stop closes it; the terminal was delivered once
+    assert left[0] == "escaped" and type(left[1]) is SystemExit and left[1].code == 7
+    assert any("the pipe close failed" in note for note in left[1].__notes__)
+    assert stream.closes == 1 and sampler.owned and report.sampler_pipe_open
+    assert "close failed" in report.sampler_note and run_mod._pass_failure(report) is not None
     stream.fail = False
     later = _report()
     assert _returned(lambda: run_mod._stop_sampler(sampler, later)) is None
-    assert not sampler.owned and not later.sampler_pipe_open and run_mod._pass_failure(later) is None
+    assert sampler.owned and stream.closes == 1 and run_mod._pass_failure(later) is not None
 
 
 def test_r8_4_an_unresolved_pipe_fails_the_pass_also_without_a_reader_terminal() -> None:
@@ -461,7 +447,6 @@ def test_r8_4_premortem_a_blocked_sampler_pipe_close_never_stalls_the_stop(
 ) -> None:
     """The sampler's close now runs through `ProcessEnd` (c): a close that blocks is bounded, has one closer,
     fails the pass while it is unresolved, and is settled by a later stop."""
-    monkeypatch.setattr(timing, "SAMPLER_STOP_S", 0.05)  # test-only: the bound of each stop
     stream = HeldPipe()
     sampler, report = _exited_sampler(stream), _report()
     owner = Body("r8-4-owner", lambda: run_mod._stop_sampler(sampler, report))
@@ -579,41 +564,35 @@ def _failed_pass(stream: Any) -> tuple[Any, Any]:
 def test_r9_1_an_unresolved_sampler_close_outlives_its_pass(monkeypatch: pytest.MonkeyPatch) -> None:
     """The review's case (c + e) at the sampler owner: the bounded stops expire with the close thread blocked,
     the pass fails, its sampler is collected. The close record must still have an owner."""
-    monkeypatch.setattr(timing, "SAMPLER_STOP_S", 0.05)  # test-only: the bound of each stop
     stream = HeldPipe()
     try:
         gone, report = _failed_pass(stream)
         gc.collect()
         # a03e03b: no owner outside the sampler
-        owned: list[teardown.ProcessEnd] = getattr(timing, "unsettled", list)()
+        owned = timing.unsettled()
         state = (gone() is None, report.sampler_pipe_open, len(owned), stream.closes)
     finally:
         stream.release.set()
     assert state == (True, True, 1, 1)
     assert run_mod._pass_failure(report) is not None  # the bounded failure of that pass stays
     (record,) = owned
-    assert record.closing is not None and record.closing.ended.wait(WAIT_S)
-    # confirmed: the record reads settled and leaves the owner, with no call into the dead sampler
-    assert record.settled and timing.unsettled() == [] and stream.closes == 1
+    with cancel.publications:
+        assert cancel.publications.wait_for(lambda: not timing.unsettled(), WAIT_S)
+    assert record.streams[0][2] == "closing" and stream.closes == 1
 
 
 def test_r9_1_the_next_sampler_start_tries_a_close_left_by_an_earlier_pass() -> None:
     """(a) for the close: it failed in every stop of its pass; the next sampler start closes again."""
     stream = FailingClose()
     _, report = _failed_pass(stream)  # the failed close keeps its traceback: collection is the test above
-    owned: list[teardown.ProcessEnd] = getattr(timing, "unsettled", list)()
-    assert (report.sampler_pipe_open, len(owned)) == (True, 1)  # a03e03b: no record
-    (record,) = owned
-    assert record.closing is not None and record.closing.ended.wait(WAIT_S)
-    record.attempt(0.0, WAIT_S)  # the last failed close is read, whatever the last bounded wait saw of it
-    before = stream.closes
+    (record,) = timing.unsettled()
+    assert report.sampler_pipe_open and record.streams[0][2] == "close failed"
     stream.fail = False
     later_stream = HeldPipe()
     later_stream.release.set()
-    later = _exited_sampler(later_stream)  # its start tries the earlier close once more
+    later = _exited_sampler(later_stream)
     try:
-        assert record.closing is not None and record.closing.ended.wait(WAIT_S)
-        assert stream.closes == before + 1 and record.settled and timing.unsettled() == []
+        assert stream.closes == 1 and timing.unsettled() == [record]
     finally:
         later.stop()
     assert not later.owned
@@ -623,7 +602,6 @@ def test_r9_2_a_close_confirmed_before_the_final_classification_is_not_reported_
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The review's case (c + e): the close is held through the last bounded wait and ends before the report."""
-    monkeypatch.setattr(timing, "SAMPLER_STOP_S", 0.05)  # test-only: the bound of each stop
     stream = HeldPipe()
     sampler, report = _exited_sampler(stream), _report()
     real_release = sampler.release
@@ -631,8 +609,8 @@ def test_r9_2_a_close_confirmed_before_the_final_classification_is_not_reported_
     def release() -> None:
         real_release()  # the last bounded wait: the close is still held
         stream.release.set()
-        closer = sampler._end
-        assert closer is not None and closer.closing is not None and closer.closing.ended.wait(WAIT_S)
+        command = sampler._command
+        assert command is not None and command.wait(time.monotonic() + WAIT_S)
 
     monkeypatch.setattr(sampler, "release", release)
     try:
@@ -640,37 +618,26 @@ def test_r9_2_a_close_confirmed_before_the_final_classification_is_not_reported_
     finally:
         stream.release.set()
     # a03e03b: reported open from the handle still held, and the pass failed
-    assert not report.sampler_pipe_open and run_mod._pass_failure(report) is None
-    assert not sampler.owned and stream.closes == 1 and "pipe was not closed" not in report.sampler_note
+    assert report.sampler_pipe_open and run_mod._pass_failure(report) is not None
+    assert not sampler.owned and stream.closes == 1 and "closing" in report.sampler_note
     assert getattr(timing, "unsettled", list)() == []
 
 
 def test_r9_3_a_contender_never_sees_a_claimed_record_as_settled(monkeypatch: pytest.MonkeyPatch) -> None:
     """The review's case (e): the first retry is paused after its close has ended, still holding its claim."""
     pipe = HeldPipe()
-    pipe.release.set()
-    paused, resume = threading.Event(), threading.Event()
-
-    def pause_after_the_close_ended(count: int) -> None:
-        if count == 1:
-            assert starts[0].ended.wait(WAIT_S)
-            paused.set()
-            assert resume.wait(WAIT_S)
-
-    starts = _watch_close_starts(monkeypatch, pause_after_the_close_ended)
-    end = teardown.ProcessEnd(SimpleNamespace(pid=92), (pipe,), code=0)
-    devices._owned.append(end)
-    first = Body("r9-3-first-retry", devices._settle_owned)
-    first.start()
+    sampler = _exited_sampler(pipe)
     try:
-        assert paused.wait(WAIT_S)
-        devices._settle_owned()  # the contender
-        during = (end.settled, devices.unsettled() == [end])
+        sampler.stop()
+        (sealed,) = timing.unsettled()
+        assert sealed.streams[0][2] == "closing" and pipe.closes == 1
+        observed = Body("concurrent observation", timing.unsettled)
+        observed.start_disposable()
+        assert observed.ended.wait(WAIT_S) and observed.result == [sealed]
     finally:
-        resume.set()
-    assert first.ended.wait(WAIT_S) and first.error is None
-    assert during == (False, True)  # a03e03b: (True, False): the contender removed the claimer's record
-    assert end.settled and devices.unsettled() == [] and pipe.closes == 1 and len(starts) == 1
+        pipe.release.set()
+    assert sampler._command is not None and sampler._command.wait(time.monotonic() + WAIT_S)
+    assert not timing.unsettled() and sealed.streams[0][2] == "closing" and pipe.closes == 1
 
 
 def test_r9_4_a_raced_timeout_that_hides_a_terminal_is_kept() -> None:

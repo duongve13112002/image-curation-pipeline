@@ -232,6 +232,7 @@ def observe_preflight(
     discard: Callable[[T], None] | None = None,
     project_error: Callable[[BaseException], BaseException] | None = None,
     close_deadline: float | None = None,
+    operation_deadline: float | None = None,
 ) -> T:
     """Run pre-admission work privately. A recorded stop bounds the caller even during a native read.
 
@@ -279,11 +280,19 @@ def observe_preflight(
             deadline = (
                 (now if start is None else start) + interval if close_deadline is None else close_deadline
             )
-            if finished_at is not None and (close_deadline is None or finished_at <= deadline):
+            if operation_deadline is not None:
+                deadline = min(deadline, operation_deadline)
+            if finished_at is not None and finished_at <= deadline:
                 break
             remaining = deadline - now
             if remaining <= 0:
                 sealed = True
+                if operation_deadline is not None and deadline == operation_deadline:
+                    error_at_cutoff = OperationCutoff(
+                        f"{stage}: unsettled {operation} at operation cutoff on thread {thread_id}"
+                    )
+                    attach(error_at_cutoff, Abandoned(stage, operation, thread_id, deadline, now))
+                    raise error_at_cutoff
                 if close_deadline is not None:
                     raise OperationCutoff(
                         f"{stage}: unsettled {operation} on thread {thread_id} at teardown cutoff"

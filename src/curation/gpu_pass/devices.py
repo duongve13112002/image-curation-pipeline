@@ -16,7 +16,7 @@ from typing import IO, Protocol
 
 from curation import cancel
 from curation.external import ExternalCommand, ExternalSnapshot
-from curation.teardown import rank
+from curation.teardown import OperationCutoff, observe_preflight, rank
 
 from .errors import DeviceBusy, DeviceUnavailable, VramNotReturned
 from .settings import GpuPassSettings
@@ -85,10 +85,6 @@ def _run(argv: list[str], timeout_s: float, *, teardown_s: float | None = None) 
     end.start(argv[0], spawn)
     if not end.wait(deadline):
         end.kill()
-        with cancel.publications:
-            failures = list(end.errors)
-        if not failures:
-            failures.append(subprocess.TimeoutExpired(argv, timeout_s))
         # The query deadline bounds both pipe readers. A failure before expiry can settle in its
         # remaining budget. A separately configured teardown clock may only shorten that window.
         if teardown_s is not None:
@@ -96,10 +92,15 @@ def _run(argv: list[str], timeout_s: float, *, teardown_s: float | None = None) 
         end.wait(deadline, finish_after_error=True)
         snapshot = end.snapshot(deadline)
         with cancel.publications:
+            failures = list(end.errors)
             if not end.settled:
                 _owned.append((end, snapshot))
-            if end.child is not None and end.child.signal_failure is not None:
-                failures.append(end.child.signal_failure)
+            if end.child is not None:
+                failures.extend(end.child.status_failures)
+                if end.child.signal_failure is not None:
+                    failures.append(end.child.signal_failure)
+        if not failures:
+            failures.append(subprocess.TimeoutExpired(argv, timeout_s))
         failure = rank(failures, what="ending the VRAM probe failed")
         failure.add_note(snapshot.text())
         raise failure
@@ -192,6 +193,44 @@ def resolve_devices(settings: GpuPassSettings, readings: Mapping[int, VramReadin
     return settings.gpus
 
 
+def device_baseline(
+    settings: GpuPassSettings, probe: VramProbe, *, sleep: Callable[[float], None], clock: Callable[[], float]
+) -> tuple[tuple[int, ...], dict[int, VramReading]]:
+    """Observe discovery and availability separately, with the profile's query, wait and stop clocks."""
+    check = settings.vram_check
+    configured = settings.gpus
+    try:
+        if configured is None or check.before:
+            configured = observe_preflight(
+                "GPU",
+                "device discovery",
+                settings.teardown_timeout_s,
+                lambda: resolve_devices(settings, probe.read()),
+                operation_deadline=time.monotonic() + check.query_timeout_s,
+            )
+        if not check.before:
+            return configured, {}
+        devices = configured
+        baseline = observe_preflight(
+            "GPU",
+            "availability check",
+            settings.teardown_timeout_s,
+            lambda: wait_for_free(
+                probe,
+                devices,
+                settings.vram_budget_gb,
+                check.wait_timeout_s,
+                check.poll_s,
+                sleep=sleep,
+                clock=clock,
+            ),
+            operation_deadline=time.monotonic() + (check.wait_timeout_s or check.query_timeout_s),
+        )
+        return configured, baseline
+    except OperationCutoff as exc:
+        raise DeviceUnavailable(with_unsettled(str(exc))) from None
+
+
 def wait_for_free(
     probe: VramProbe,
     devices: tuple[int, ...],
@@ -242,7 +281,8 @@ def check_returned(
 ) -> dict[int, VramReading]:
     """After the pass: used VRAM may exceed the baseline by at most `tolerance_mb`, else `VramNotReturned`. Less
     than the baseline is fine (another session may have freed memory). Returns the readings."""
-    after = probe.read_until(deadline) if isinstance(probe, NvidiaSmiProbe) else probe.read()
+    read_until = getattr(probe, "read_until", None)
+    after: dict[int, VramReading] = read_until(deadline) if read_until is not None else probe.read()
     grown = {
         d: after[d].used_mb - base.used_mb
         for d, base in baseline.items()
