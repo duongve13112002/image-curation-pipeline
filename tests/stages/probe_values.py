@@ -24,13 +24,17 @@ def probe_values(*, enabled: bool = False, **overrides: Any) -> dict[str, Any]:
         "seed": 0,
         "concept_block": 2,
         "calibrator_artifact": "probe_calibrator.json",
+        "hard_negatives": {"count": 0, "neighbors": 2},  # T-032X: off (inert)
     } | overrides
 
 
 def router_probe_values() -> dict[str, Any]:
-    """`router.probe` with both cuts of both health classes at the sentinel (use A inert)."""
+    """`router.probe` with both cuts of both health classes at the sentinel (use A inert) and today's S7 order."""
     fg = Sentinel("fit_from_gt")
-    return {"absent": {c: {"p_own_max": fg, "p_probe_max": fg} for c in ("healthy", "unhealthy")}}
+    return {
+        "absent": {c: {"p_own_max": fg, "p_probe_max": fg} for c in ("healthy", "unhealthy")},
+        "priority": "p_own",
+    }
 
 
 def decision_probe_values() -> dict[str, Any]:

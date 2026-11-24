@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -112,6 +112,13 @@ PROBE_SWITCH = ("concepts", "probe", "enabled")
 PROBE_STAGE_BLOCK = ("concepts", "probe")
 PROBE_USE_BLOCKS = (("router", "probe"), ("decision", "probe"))
 PROBE_FIT_KEY = ("fit", "false_flag_budget", "probe_doubt")
+# artifact-bound (T-032X, decision 473): options whose inert value behaves exactly as before they existed (no hard
+# negative; today's S7 order), so an enabled probe at those values keeps its T-032 hashes byte for byte
+PROBE_INERT_OPTIONS: tuple[tuple[tuple[str, ...], Callable[[Any], bool]], ...] = (
+    # count 0 draws no hard negative, whatever `neighbors` holds
+    (("concepts", "probe", "hard_negatives"), lambda b: isinstance(b, Mapping) and b.get("count") == 0),
+    (("router", "probe", "priority"), lambda v: v == "p_own"),
+)
 
 
 def _probe_hashed(values: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -122,11 +129,18 @@ def _probe_hashed(values: Mapping[str, Any]) -> Mapping[str, Any]:
     (the S8 view and stage hash stay equal then: S8 reads only `decision.probe`, `profile/reads.py`)."""
     drop: list[tuple[str, ...]]
     if _at(values, PROBE_SWITCH) is True:
+        # T-032X: an option at its inert value acts as if it were absent, so it leaves the hash like a sentinel does
+        drop = [p for p, inert in PROBE_INERT_OPTIONS if inert(_at(values, p))]
+        values = _without_all(values, drop)
         drop = [b for b in PROBE_USE_BLOCKS if _all_sentinels(_at(values, b))]
     else:
         drop = [PROBE_STAGE_BLOCK, *PROBE_USE_BLOCKS, PROBE_FIT_KEY]
+    return _without_all(values, drop)
+
+
+def _without_all(values: Mapping[str, Any], paths: list[tuple[str, ...]]) -> Mapping[str, Any]:
     out: Mapping[str, Any] = values
-    for path in drop:
+    for path in paths:
         out = _without(out, path)
     return out
 

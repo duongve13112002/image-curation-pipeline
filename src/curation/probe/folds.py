@@ -60,3 +60,22 @@ def negatives(
         if len(out) == count:
             break
     return out
+
+
+# protocol-bound: the salt of the hard-negative walk's start, so it never starts where the random walk did
+HARD_SALT = "hard:"
+
+
+def hard_negatives(
+    concept_key: str,
+    hard_order: Sequence[str],
+    excluded: Collection[str],
+    excluded_groups: Collection[str],
+    group_of: Mapping[str, str],
+    seed: int,
+    count: int,
+) -> list[str]:
+    """Up to `count` hard negatives of one concept (T-032X, decision 473 arm a): the same walk as `negatives` over
+    `hard_order`, the members of the concept's nearest other concepts in the seeded permutation order. `excluded`
+    holds the concept's members and the random negatives already drawn, so no content is listed twice."""
+    return negatives(HARD_SALT + concept_key, hard_order, excluded, excluded_groups, group_of, seed, count)

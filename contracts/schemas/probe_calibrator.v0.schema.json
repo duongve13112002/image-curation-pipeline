@@ -25,7 +25,29 @@
         "l2": {"type": "number", "exclusiveMinimum": 0},
         "max_iter": {"type": "integer", "minimum": 1},
         "tolerance": {"type": "number", "exclusiveMinimum": 0},
-        "seed": {"type": "integer", "minimum": 0}
+        "seed": {"type": "integer", "minimum": 0},
+        "hard_negatives": {
+          "type": "object",
+          "$comment": "T-032X: present only when concepts.probe.hard_negatives.count > 0",
+          "additionalProperties": false,
+          "required": ["count", "neighbors", "search"],
+          "properties": {
+            "count": {"type": "integer", "minimum": 1},
+            "neighbors": {"type": "integer", "minimum": 1},
+            "search": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["method", "exact_below_concepts", "index_factory", "nprobe", "train_rows"],
+              "properties": {
+                "method": {"type": "string"},
+                "exact_below_concepts": {"type": "integer", "minimum": 0},
+                "index_factory": {"type": "string", "minLength": 1},
+                "nprobe": {"type": "integer", "minimum": 1},
+                "train_rows": {"type": "integer", "minimum": 1}
+              }
+            }
+          }
+        }
       }
     },
     "evidence": {

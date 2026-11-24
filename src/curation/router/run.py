@@ -1070,7 +1070,7 @@ def route_shard(
             source_id=rep["source_id"],
             relative_path=rep["relative_path"],
             band=band,
-            priority=priority(s.branch(p.own_ref), p.p_own),
+            priority=queue_priority(s, p.own_ref, p.p_own, p_probe),
             concept_ordinal=p.ordinal,
             n_keywords=n_kw,
             p_present=p.p_own,
@@ -1133,6 +1133,16 @@ def _own_features(
     p.ann_only = pairs.ann_only
     p.own_ref = pairs.own_ref
     p.ref_candidates = pairs.ref_candidates
+
+
+def queue_priority(s: RouterSettings, own_ref: bool, p_own: float | None, p_probe: float | None) -> float:
+    """The S7 queue priority of a pair (highest first). Today's order (`router.probe.priority: p_own`, or the probe
+    off) is `bands.priority`. With `probe_doubt` (T-032X, decision 473 arm c) a pair with a probe probability gets its
+    doubt, `1 - p_probe`; a pair without one (too few positives, no concept) keeps its `p_own` priority, which is on
+    the same [0, 1] scale. Pure: it orders requests and changes no band, cut or outcome."""
+    if s.probe is not None and s.probe.orders_by_probe and p_probe is not None:
+        return 1.0 - p_probe
+    return priority(s.branch(own_ref), p_own)
 
 
 def _candidates(

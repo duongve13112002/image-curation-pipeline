@@ -25,7 +25,7 @@ from curation.gpu_pass.plan import STAGE as GPU_STAGE
 from curation.storage import Storage
 
 from .errors import ProbeStale
-from .folds import fold_of, negatives, permutation
+from .folds import fold_of, hard_negatives, negatives, permutation
 from .settings import ProbeSettings
 from .solver import make_solver
 from .tables import (
@@ -102,16 +102,69 @@ def members_of(store: Storage, src: SourceInputs) -> dict[int, set[str]]:
     return out
 
 
+def centroids(
+    store: Storage, src: SourceInputs, members: Mapping[int, set[str]], dim: int
+) -> dict[int, np.ndarray]:
+    """Concept ordinal -> the unit mean of its members' unit S2 vectors (T-032X arm a), one streamed pass over the S2
+    shards: only one running sum per concept is held, never the source's vectors."""
+    owners: dict[str, list[int]] = {}
+    for o, cs in members.items():
+        for c in cs:
+            owners.setdefault(c, []).append(o)
+
+    def one(ref: ShardRef) -> dict[int, np.ndarray]:
+        cids, x = read_embeddings(store, ref, dim)
+        part: dict[int, np.ndarray] = {}
+        units = unit_rows(np.asarray(x, dtype=np.float64))
+        for i, c in enumerate(cids):
+            for o in owners.get(c, ()):
+                part[o] = part.get(o, np.zeros(dim)) + units[i]
+        return part
+
+    # a content in two S2 shards would count twice; S2 shards partition the source's contents, so it cannot occur
+    sums: dict[int, np.ndarray] = {}
+    for part in store.map_reads(one, list(src.refs)):
+        for o, v in part.items():
+            sums[o] = sums.get(o, np.zeros(dim)) + v
+    return {o: v / n for o, v in sums.items() if (n := float(np.linalg.norm(v))) > 0}
+
+
+def nearest_concepts(cents: Mapping[int, np.ndarray], probe: ProbeSettings) -> dict[int, list[int]]:
+    """Concept ordinal -> its `hard_negatives.neighbors` nearest other concepts by centroid cosine, best first, through
+    the S3 tree engine: exact and blocked below `concepts.tree.search.exact_below_concepts`, FAISS at or above it (the
+    candidates rescored exactly), never all pairs (R-032)."""
+    from curation.concepts.tree.neighbors import NO_NODE, approximate_neighbors, effective_k, exact_neighbors
+
+    ords = sorted(cents)
+    if len(ords) < 2:
+        return {o: [] for o in ords}
+    search = probe.hard_search
+    vectors = np.stack([cents[o] for o in ords]).astype(np.float32)
+    k = effective_k(len(ords), probe.hard_neighbors)
+    if len(ords) >= search.exact_below_concepts:
+        _, ids = approximate_neighbors(vectors, k, search)
+    else:
+        _, ids = exact_neighbors(vectors, k, search.block_rows)
+    return {o: [ords[j] for j in row if j != NO_NODE] for o, row in zip(ords, ids.tolist(), strict=True)}
+
+
 def build_plan(
     members: Mapping[int, set[str]],
     folders: Sequence[tuple[str, int]],
     cluster_of: Mapping[str, str],
     probe: ProbeSettings,
     stage_hash: str,
+    near: Mapping[int, Sequence[int]] | None = None,
 ) -> pa.Table:
-    """The plan table (pure): positives with their folds, then each concept's negatives, in ascending ordinal."""
+    """The plan table (pure): positives with their folds, then each concept's negatives, in ascending ordinal. With
+    `near` (T-032X arm a: ordinal -> nearest other concepts), each concept also gets up to `hard_negatives.count` hard
+    negatives drawn, in the same seeded order, from the members of its nearest concepts only; the near-duplicate rule
+    of the random draw applies to them too."""
+    if probe.hard_count > 0 and near is None:
+        raise ValueError("concepts.probe.hard_negatives.count > 0 needs the nearest concepts (`near`)")
     pool = set().union(*members.values()) if members else set()
     order = permutation(pool, probe.seed)
+    rank = {c: i for i, c in enumerate(order)} if near is not None else {}
     ords: list[int] = []
     cids: list[str] = []
     pos: list[bool] = []
@@ -127,6 +180,12 @@ def build_plan(
         drawn = negatives(
             folder, order, set(own), groups, cluster_of, probe.seed, probe.negatives_per_concept
         )
+        if near is not None and probe.hard_count > 0:
+            hard_pool = set().union(*(members.get(n, set()) for n in near.get(o, ())))
+            hard_order = sorted(hard_pool, key=rank.__getitem__)
+            drawn = drawn + hard_negatives(
+                folder, hard_order, set(own) | set(drawn), groups, cluster_of, probe.seed, probe.hard_count
+            )
         for c in sorted(drawn):
             ords.append(o)
             cids.append(c)

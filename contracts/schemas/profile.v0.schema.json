@@ -945,7 +945,8 @@
             "tolerance",
             "seed",
             "concept_block",
-            "calibrator_artifact"
+            "calibrator_artifact",
+            "hard_negatives"
           ],
           "properties": {
             "enabled": {"type": "boolean"},
@@ -960,7 +961,13 @@
             "tolerance": {"type": "number", "exclusiveMinimum": 0},
             "seed": {"type": "integer", "minimum": 0},
             "concept_block": {"type": "integer", "minimum": 1},
-            "calibrator_artifact": {"type": "string", "minLength": 1, "x-curation-kind": "filename"}
+            "calibrator_artifact": {"type": "string", "minLength": 1, "x-curation-kind": "filename"},
+            "hard_negatives": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["count", "neighbors"],
+              "properties": {"count": {"type": "integer", "minimum": 0}, "neighbors": {"type": "integer", "minimum": 1}}
+            }
           }
         },
         "references": {
@@ -1507,7 +1514,7 @@
         "probe": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["absent"],
+          "required": ["absent", "priority"],
           "properties": {
             "absent": {
               "type": "object",
@@ -1533,7 +1540,8 @@
                   }
                 }
               }
-            }
+            },
+            "priority": {"enum": ["p_own", "probe_doubt"]}
           }
         }
       }

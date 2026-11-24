@@ -871,6 +871,9 @@ def build_profile_spec() -> Obj:
                 seed=integer(min=0),
                 concept_block=integer(min=1),  # concepts per worker task and shard (a memory bound)
                 calibrator_artifact=Str(kind="filename"),  # `probe_calibrator.v0`, written by the probe fit
+                # T-032X (decision 473 arm a): extra negatives from the members of the nearest other concepts (member
+                # centroids, searched with concepts.tree.search: exact below its cut, FAISS at or above); count 0 is off
+                hard_negatives=obj(count=integer(min=0), neighbors=integer(min=1)),
             ),
             # T-REFINFO B3: a reference is `far` when its leave-one-out robust z is below -outlier_z; until fitted no
             # reference gets a `far` verdict (listed with its statistics, never dropped)
@@ -1116,7 +1119,9 @@ def build_profile_spec() -> Obj:
                 absent=obj(
                     healthy=obj(p_own_max=fraction(FG), p_probe_max=fraction(FG)),
                     unhealthy=obj(p_own_max=fraction(FG), p_probe_max=fraction(FG)),
-                )
+                ),
+                # T-032X (decision 473 arm c): the S7 queue order; p_own is today's, probe_doubt asks 1 - p_probe first
+                priority=enum("p_own", "probe_doubt"),
             ),
         ),
         vlm=obj(

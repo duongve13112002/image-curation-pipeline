@@ -21,6 +21,10 @@ HEALTH_CLASSES = ("healthy", "unhealthy")
 PRECISIONS = ("float32", "float64")
 # protocol-bound: the sentinel a fitted cut holds until the probe fit writes it
 FIT_SENTINEL = "fit_from_gt"
+# protocol-bound (T-032X arm c): the two S7 queue orders of `router.probe.priority`
+PRIORITY_P_OWN = "p_own"
+PRIORITY_PROBE_DOUBT = "probe_doubt"
+PRIORITIES = (PRIORITY_P_OWN, PRIORITY_PROBE_DOUBT)
 # protocol-bound: the layout of the probe shards; a change re-runs every probe shard
 PROBE_LAYOUT = "probe.v1"
 
@@ -44,6 +48,13 @@ class ProbeSettings:
     seed: int
     concept_block: int
     calibrator_artifact: str
+    # T-032X (decision 473, arm a): `concepts.probe.hard_negatives`. count 0 is off (no extra negative, the stage hash
+    # of a profile without hard negatives); the nearest-concept search reuses `concepts.tree.search` (exact blocked
+    # below its `exact_below_concepts`, FAISS at or above it, never all pairs, R-032). The defaults exist only for
+    # hand-built test settings: `from_values` requires every key.
+    hard_count: int = 0
+    hard_neighbors: int = 1
+    hard_search: Any = None  # `curation.concepts.tree.settings.SearchSettings` when hard_count > 0, else None
 
     @classmethod
     def from_values(cls, values: Mapping[str, Any]) -> ProbeSettings:
@@ -59,6 +70,9 @@ class ProbeSettings:
         plain = isinstance(artifact, str) and artifact not in ("", ".", "..")
         if not plain or "/" in artifact or "\\" in artifact:
             raise ProbeConfigError(f"{w}.calibrator_artifact must be a plain file name, got {artifact!r}")
+        hb = _block(b, f"{w}.hard_negatives", name="hard_negatives")
+        hard_count = _int(hb, f"{w}.hard_negatives", "count", 0)
+        hard_neighbors = _int(hb, f"{w}.hard_negatives", "neighbors", 1)
         return cls(
             enabled=enabled,
             compute=compute,
@@ -73,6 +87,9 @@ class ProbeSettings:
             seed=_int(b, w, "seed", 0),
             concept_block=_int(b, w, "concept_block", 1),
             calibrator_artifact=artifact,
+            hard_count=hard_count,
+            hard_neighbors=hard_neighbors,
+            hard_search=_tree_search(values) if hard_count > 0 else None,
         )
 
     @classmethod
@@ -95,6 +112,27 @@ class ProbeSettings:
             "max_iter": self.max_iter,
             "tolerance": self.tolerance,
             "seed": self.seed,
+            **self._hard_view(),
+        }
+
+    def _hard_view(self) -> dict[str, Any]:
+        """Hashed only when on, so a profile without hard negatives keeps its probe stage hash byte for byte. The search
+        values that change the neighbours enter (the exact cut and the FAISS index); `block_rows` is a memory bound."""
+        if self.hard_count == 0:
+            return {}
+        s = self.hard_search
+        return {
+            "hard_negatives": {
+                "count": self.hard_count,
+                "neighbors": self.hard_neighbors,
+                "search": {
+                    "method": s.method,
+                    "exact_below_concepts": s.exact_below_concepts,
+                    "index_factory": s.index_factory,
+                    "nprobe": s.nprobe,
+                    "train_rows": s.train_rows,
+                },
+            }
         }
 
 
@@ -131,12 +169,16 @@ class RouterProbe:
     stage: ProbeSettings
     healthy: AbsentPair
     unhealthy: AbsentPair
+    # T-032X (decision 473, arm c): `router.probe.priority`, the S7 queue order. `p_own` is today's order (closeness of
+    # the text probability to the middle of the cheap decision); `probe_doubt` puts the highest probe doubt first
+    # (priority 1 - p_probe). It orders requests only: no band, cut or outcome reads it.
+    priority: str = PRIORITY_P_OWN
 
     def of(self, healthy: bool) -> AbsentPair:
         return self.healthy if healthy else self.unhealthy
 
     def view(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "stage": self.stage.view(),
             "artifact": self.stage.calibrator_artifact,
             "absent": {
@@ -144,10 +186,17 @@ class RouterProbe:
                 for c, p in (("healthy", self.healthy), ("unhealthy", self.unhealthy))
             },
         }
+        if self.priority != PRIORITY_P_OWN:  # today's order hashes as before the key existed
+            out["priority"] = self.priority
+        return out
 
     @property
     def any_fitted(self) -> bool:
         return self.healthy.fitted or self.unhealthy.fitted
+
+    @property
+    def orders_by_probe(self) -> bool:
+        return self.priority == PRIORITY_PROBE_DOUBT
 
     @classmethod
     def from_values(cls, values: Mapping[str, Any]) -> RouterProbe | None:
@@ -161,9 +210,10 @@ class RouterProbe:
             cb = _block(absent, "router.probe.absent", name=c)
             w = f"router.probe.absent.{c}"
             pairs.append(AbsentPair(_cut(cb, w, "p_own_max"), _cut(cb, w, "p_probe_max")))
+        order = _enum(b, "router.probe", "priority", PRIORITIES)
         if not stage.enabled:
             return None
-        return cls(stage, pairs[0], pairs[1])
+        return cls(stage, pairs[0], pairs[1], order)
 
 
 @dataclass(frozen=True, slots=True)
@@ -209,7 +259,32 @@ class DecisionProbe:
 def calibrator_required(router: RouterProbe | None, decision: DecisionProbe | None) -> bool:
     """A probe cut is fitted (use A in S6, B or C in S8), so the probe calibrator file must exist (T-032). The one rule
     S6 (`RouterSettings.probe_calibrator_required`) and every routing reader (`router.run.routing_probe`) apply."""
-    return router is not None and (router.any_fitted or (decision is not None and decision.any_fitted))
+    return router is not None and (
+        router.any_fitted or router.orders_by_probe or (decision is not None and decision.any_fitted)
+    )
+
+
+def _tree_search(values: Mapping[str, Any]) -> Any:
+    """`concepts.tree.search` read with the S3 tree's own validation (the hard-negative search reuses its engine and
+    its exact cut). Imported here, not at module level: `curation.concepts` imports the probe stage."""
+    from curation.concepts.tree.settings import SearchSettings
+    from curation.profile.enums import DEDUP_INDEX_METHODS
+
+    tree = _block(_block(values, "concepts"), "concepts.tree", name="tree")
+    search = _block(tree, "concepts.tree.search", name="search")
+    index = _block(search, "concepts.tree.search.index", name="index")
+    w = "concepts.tree.search"
+    factory = _get(index, f"{w}.index", "factory")
+    if not isinstance(factory, str) or not factory:
+        raise ProbeConfigError(f"{w}.index.factory must be a FAISS index_factory string, got {factory!r}")
+    return SearchSettings(
+        method=_enum(search, w, "method", tuple(DEDUP_INDEX_METHODS)),
+        exact_below_concepts=_int(search, w, "exact_below_concepts", 0),
+        block_rows=_int(search, w, "block_rows", 1),
+        index_factory=factory,
+        nprobe=_int(index, f"{w}.index", "nprobe", 1),
+        train_rows=_int(index, f"{w}.index", "train_rows", 1),
+    )
 
 
 # ---- validators (dotted keys in every message) -----------------------------------------------------------------------

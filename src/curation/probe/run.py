@@ -25,7 +25,17 @@ from curation.storage import Storage
 
 from .errors import ProbeConfigError, ProbeStale
 from .settings import ProbeSettings
-from .stage import ProbeTask, SourceInputs, block_digest, blocks_of, build_plan, members_of, write_plan
+from .stage import (
+    ProbeTask,
+    SourceInputs,
+    block_digest,
+    blocks_of,
+    build_plan,
+    centroids,
+    members_of,
+    nearest_concepts,
+    write_plan,
+)
 from .tables import STAGE_BLOCK, STAGE_PLAN, STEP, block_shard_id, plan_shard_id, stage_hash
 
 
@@ -130,7 +140,11 @@ def _source_nodes(
             counts["plan_resumed"] = 1
             return []
         members = members_of(store, src)
-        write_plan(store, pshard, shash, pdigest, build_plan(members, src.folders, cluster_of, probe, shash))
+        # T-032X arm a: the nearest other concepts by member centroid, only when hard negatives are on
+        near = nearest_concepts(centroids(store, src, members, dim), probe) if probe.hard_count > 0 else None
+        write_plan(
+            store, pshard, shash, pdigest, build_plan(members, src.folders, cluster_of, probe, shash, near)
+        )
         counts["plan_written"] = 1
         return []
 

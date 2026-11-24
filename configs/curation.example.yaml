@@ -400,6 +400,7 @@ concepts:
     seed: 0                              # folds and negative sampling
     concept_block: 32                    # concepts per worker task and shard: bounds memory (block models x block rows floats, about 3 matrices)
     calibrator_artifact: probe_calibrator.json   # `probe_calibrator.v0` written by `python -m curation.fit.probe`, a plain name under the data root
+    hard_negatives: {count: 0, neighbors: 5}   # T-032X (decision 473 arm a): up to `count` extra negatives per concept from the members of its `neighbors` nearest other concepts (member centroids, searched with concepts.tree.search: exact below its exact_below_concepts, FAISS at or above, R-032); count 0 = off (inert, hashes as before); neighbors 5 is an example value
   references:                           # reference images of the concepts (T-REFINFO B3, B4; docs/stages/S3-concept-scores.md)
     outlier_z: fit_from_reference_outliers   # a reference is `far` when its leave-one-out robust z is below -outlier_z; the sentinel = no `far` verdict yet (references are listed with their statistics, never dropped, R-004)
     top_m: 3                             # ref_topm = mean of an image's top_m cosines to a concept's selected references; an example value, varied by experiment E1 (PM decision pending user review)
@@ -473,6 +474,7 @@ router:                                  # S6: calibrated p_present per (image, 
     absent:
       healthy: {p_own_max: fit_from_gt, p_probe_max: fit_from_gt}
       unhealthy: {p_own_max: fit_from_gt, p_probe_max: fit_from_gt}
+    priority: p_own                      # T-032X (decision 473 arm c): S7 queue order; p_own = today's (inert, hashes as before), probe_doubt = highest probe doubt (1 - p_probe) first, a pair without a probe score keeps its p_own priority; orders requests only, decides nothing
   keyword_present_p_min: fit_from_gt    # decisions 79, 81: per-keyword p_present for a partial-match image (composite check not passed)
 
 vlm:
