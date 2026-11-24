@@ -1250,7 +1250,7 @@ class Dispatch:
         a drain met."""
         self.drain()
         if self._cutoff is not None:
-            raise self._cutoff
+            raise teardown.copy_diagnostic(self._cutoff)  # each caller raises its own copy (custody rule)
 
     # ---- internals ----------------------------------------------------------------------------------------------
     def _await(self, *, every: bool) -> None:

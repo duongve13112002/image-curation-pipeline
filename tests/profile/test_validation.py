@@ -721,6 +721,9 @@ def _prepare_override(data: dict[str, Any], path: str, value: Any) -> None:
         set_path(data, "vlm.roles.teacher.output.schema_id", "teacher_label.v0")
     if path == "embedding.main_model.chosen":
         data["models"][value] = copy.deepcopy(data["models"]["siglip2-so400m"])  # chosen is a registry key
+    if path == "model_store.download.hub_endpoint" and str(value).startswith("http://"):
+        # the dev example names the user's hub token (decision 480); the plain-http cases are about no token
+        set_path(data, "model_store.download.token_key_file", None)
     if path == "export.format":
         pass
 

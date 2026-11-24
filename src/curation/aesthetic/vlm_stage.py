@@ -18,6 +18,7 @@ from typing import Any
 
 import pyarrow.compute as pc
 
+from curation import cancel
 from curation.decision.tables import DECISIONS_FILE
 from curation.storage import ShardState, Storage
 from curation.vlm.stage import BACKEND_DOWN, _DownWatch, connection_failure, result_of
@@ -115,6 +116,9 @@ def _requests(
         except OSError:  # a transient or missing mount: not stored, asked again by the next run
             unreadable.append(item.content_id)
             continue
+        # safe point (`curation.cancel`, decision 471, as S7's feeder): a recorded stop admits no further request into
+        # the dispatcher; the loop's `finally` stores what is in flight and `Cancelled` leaves the stage
+        cancel.check(f"{STAGE} request")
         yield VlmRequest(
             request_id=ask_key(ref, item.content_id),
             role=ref.role,
@@ -199,6 +203,9 @@ def run_aesthetic_vlm(
                     ledger_stop = BACKEND_DOWN
                 if ledger_stop is not None and not stopped:
                     d.stop()  # nothing more is pulled; the requests in flight are still collected by the loop
+                # safe point: the outcome is counted and its answer is in the wave (stored by the `finally`); the next
+                # pull would first send the buffered requests to the free slots
+                cancel.check(f"{STAGE} dispatch")
         finally:
             for _pos, out in d.drain():  # every paid answer is stored on any exit path, an interrupt included
                 take(out)
@@ -261,23 +268,18 @@ def _positive(config: Any, path: str) -> int:
     return int(value)
 
 
-def run_from_profile(
-    store: Storage, config: Any, settings: Any, shards: Sequence[tuple[Any, ShardState]], project_root: Any
-) -> StageSummary:
-    """The stage for a profile whose `aesthetic.source` is `vlm`: verify the files, build the client (owned here, closed
-    after any outcome), ask what is missing. `settings` is the `ExportSettings` (its `aesthetic.vlm` is the reference)."""
-    from curation.vlm import VlmClient
+def client_settings(config: Any, settings: Any, project_root: Any) -> Any:
+    """The `VlmSettings` of the stage's client after every check that needs no storage, transport or credential: the
+    reference, the call budget (never a sentinel, decision 88) and the client's own request checks (`check_requests`).
+    Pure: `decide` calls it at composition, so a refused profile exits 1 before `Storage.open` (decision 471), and the
+    stage calls it again on the same profile."""
+    from curation.vlm.client import check_requests
     from curation.vlm.settings import VlmSettings
-
-    from .column import load_source
 
     aesthetic = settings.aesthetic
     if aesthetic is None or aesthetic.vlm is None:
         raise AestheticConfigError("aesthetic.enabled with source 'vlm' is required to run this stage")
     ref = aesthetic.vlm
-    assets = load_source(project_root, aesthetic)
-    if not isinstance(assets, VlmAssets):
-        raise AestheticConfigError("the vlm source needs its prompt and letter scores")
     vlm = VlmSettings.from_config(config, project_root, [ref.role])
     backend = vlm.backends[vlm.roles[ref.role].backend]
     if backend.budget is None:  # the stage never sends a request it cannot count (decision 88)
@@ -285,6 +287,25 @@ def run_from_profile(
             f"vlm.budget_calls.{backend.name} holds the sentinel {backend.budget_sentinel!r}; the aesthetic stage "
             "needs the call budget before it sends anything"
         )
+    check_requests(vlm)
+    return vlm
+
+
+def run_from_profile(
+    store: Storage, config: Any, settings: Any, shards: Sequence[tuple[Any, ShardState]], project_root: Any
+) -> StageSummary:
+    """The stage for a profile whose `aesthetic.source` is `vlm`: verify the files, build the client (owned here, closed
+    after any outcome), ask what is missing. `settings` is the `ExportSettings` (its `aesthetic.vlm` is the reference)."""
+    from curation.vlm import VlmClient
+
+    from .column import load_source
+
+    vlm = client_settings(config, settings, project_root)
+    aesthetic = settings.aesthetic
+    ref = aesthetic.vlm
+    assets = load_source(project_root, aesthetic)
+    if not isinstance(assets, VlmAssets):
+        raise AestheticConfigError("the vlm source needs its prompt and letter scores")
     items = decision_items(store, shards)
     client = VlmClient(vlm, store)
     try:
@@ -307,6 +328,7 @@ __all__ = [
     "STAGE",
     "Item",
     "StageSummary",
+    "client_settings",
     "decision_items",
     "run_aesthetic_vlm",
     "run_from_profile",
