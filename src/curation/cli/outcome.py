@@ -311,6 +311,50 @@ def from_context(report: Any) -> Outcome:
     return Outcome(stage, DONE if ran else RESUMED, detail, lines)
 
 
+def _tree_source_line(r: Any) -> str:
+    if r.skipped:
+        return f"{r.source_id}: {r.n_concepts} concept(s), skipped ({r.skipped})"
+    kinds: dict[str, int] = {}
+    for c in r.contradictions:
+        kinds[c.kind] = kinds.get(c.kind, 0) + 1
+    found = ", ".join(f"{k} {n}" for k, n in sorted(kinds.items())) or "none"
+    line = (
+        f"{r.source_id}: {r.n_concepts} concept(s), {r.n_pairs} pair(s) ({r.engine or 'no'} search), "
+        f"{r.n_blocks} block(s): {r.blocks_done_before} committed before, {r.blocks_ran} ran, "
+        f"{r.blocks_reasked} re-asked ({r.n_reasked} pair(s)); {r.n_labelled} labelled, {r.n_unlabelled} unlabelled; "
+        f"{r.calls_sent} request(s) sent (the probe included); contradictions: {found}; "
+        f"{len(r.review_batches)} review batch(es) written"
+    )
+    return line + (f"; stopped: {r.stopped}" if r.stopped else "")
+
+
+def from_tree(report: Any) -> Outcome:
+    """T-023 `tree` mode: `not_run` when a budget, quota, key or backend stop left a block uncommitted (the rerun
+    asks it again), `resumed` when every block was committed before and nothing was re-asked, else `done`. The lines
+    carry the decision 327 backend of every role, one line per source, its notes and the client's warnings."""
+    stage = "S3 concept_tree"
+    sources = list(report.sources.values())
+    lines = list(role_backend_lines(report))
+    for r in sources:
+        lines.append(_tree_source_line(r))
+        lines += [f"{r.source_id}: note: {n}" for n in r.notes]
+        lines += [f"{r.source_id}: warning: {w}" for w in r.client_warnings]
+    if report.stopped:
+        why = "; ".join(f"{r.source_id}: {r.stopped}" for r in sources if r.stopped)
+        return Outcome(
+            stage,
+            NOT_RUN,
+            f"stopped ({why}); rerun after raising the budget or fixing the backend",
+            tuple(lines),
+        )
+    # work of this invocation: a pair shard or a block committed, or a review batch written
+    wrote = any(
+        not r.pairs_done_before or r.blocks_ran or r.blocks_reasked or r.review_batches for r in sources
+    )
+    detail = f"{len(sources)} source(s), {sum(r.calls_sent for r in sources)} request(s) sent"
+    return Outcome(stage, DONE if wrote else RESUMED, detail, tuple(lines))
+
+
 def from_context_export(report: Any) -> Outcome:
     """T-CTXGEN export or in-place write: a refused target (a link or junction on the path, or no hard links) counts as
     a `not_run` item; a target that already has a concept text file is skipped and listed (never overwritten)."""

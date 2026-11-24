@@ -1,0 +1,47 @@
+# T-002b A6 score and route overlay (decisions 465, 468): one `split_folder` instance on the dev machine.
+# Smoke values copied from curation.dev.smoke.yaml and .tmp/T-RCON-SMOKE/rc-route.yaml (decision 308; none measured); the fitted cuts of the parent stay.
+schema_version: 1
+extends: curation.dev.fitted.yaml
+status: ready
+purpose: smoke
+input:
+  sources:   # scenario sc-ecfe7ff9aab100fb as printed by the build; crawl directory of the finished build
+    - {id: a6, root: data/a6-gt-split_folder-1/ground_truth/sc-ecfe7ff9aab100fb/crawl-5acc0aeddfd144c8, mode: folder, concept_csv: auto, info_root: null}
+storage:
+  data_root: data/a6-split_folder-1
+  posix: {replace_retries: {max: 5, backoff_s: 0.05}}
+  scratch: {tier: node_local, path: .tmp/a6-scratch, max_gb: 20, claim_stale_s: 600, claim_poll_s: 5}
+  read: {parallel_reads: 4, prefetch_shards: 2, range_read_mb: 8}
+  write: {shard_target_mb: 64, parallel_writes: 4, orphan_min_age_s: 3600}
+  # stopgap (decision 468): the whole-map bound of 1.7 s refused the 1,417-file build; 60 s is an estimate
+  # (about 240 files/s measured once, so about 6 s, times 10), smoke-only, measured in this run
+  map_timeout_s: 60
+paths: {thumb_long_side: 256, thumb_jpeg_quality: 85}
+features: {working_size_long_side: 512}
+dedup:
+  candidate_search:
+    compute: cpu
+    k: 10
+    hash_k: 10
+    exact_below_occurrences: 1000
+    block_rows: 256
+    hash_chunks: 8
+    index: {factory: "IVF16,Flat", nprobe: 4, train_rows: 1000}
+    max_resident_gb: 4.0
+vlm:
+  image_resample: LANCZOS
+  keyword_verification: {form: per_keyword_calls, p_min: 1.0}   # smoke extreme (as rc-route.yaml): no keyword auto-accept; A16 not run
+  budget_calls: {main: 0, cloud_claude: 0, cloud_gemini: 0}      # S7 sends nothing; 0 paid calls either way
+  backends:
+    main:
+      base_urls: ["http://127.0.0.1:8089/v1"]
+      model: {revision: e87f176479d0855a907a41277aca2f8ee7a09523}   # repo sha of unsloth/Qwen3.5-4B-GGUF (T-022a download record, as rc-route.yaml)
+      timeout_s: 60
+      retries: {max: 2, backoff_s: 1.0, max_retry_after_s: 30, jitter: 0.25}
+  roles:
+    scorer: {sampling: {seed: 0}}
+    keyword_scorer: {sampling: {seed: 0}}
+apply:
+  output_root: data/a6-split_folder-1/apply-output
+  quarantine_root: data/a6-split_folder-1/quarantine
+  journal: data/a6-split_folder-1/apply-journal

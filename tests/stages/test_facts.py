@@ -549,12 +549,14 @@ def radiance_hdr(side: int) -> bytes:
     return buf.tobytes()
 
 
-def analyse_in_worker(settings: DecodeSettings, data: bytes) -> Any:
+def analyse_in_worker(settings: DecodeSettings, data: bytes, scratch: Path) -> Any:
     """One file through a REAL worker process: OpenCV reads `OPENCV_IO_MAX_IMAGE_PIXELS` once at import, which only a
     fresh process (a spawned worker, as in production) guarantees whatever the test process imported before."""
     from curation.decode import DecodePool
 
-    pool = DecodePool(settings, workers=1)
+    pool = DecodePool(
+        settings, workers=1, scratch=scratch
+    )  # a per-test folder, never the checkout's `.tmp` (T-N209)
     try:
         return pool.submit(data).result(timeout=120)
     finally:
@@ -568,7 +570,7 @@ def test_an_image_only_opencv_reads_above_twice_the_limit_is_too_large_like_the_
     settings = settings_for(root, inp)
     data = radiance_hdr(700)
     assert not _pillow_identifies(data)  # a format only OpenCV reads: this is the fallback path
-    got = analyse_in_worker(settings, data)
+    got = analyse_in_worker(settings, data, root)
     assert (got.facts.status, got.facts.problem, got.facts.decoder) == ("too_large", None, "opencv")
     # OpenCV refuses before it reports a size and Pillow cannot read the header: format and size stay empty, exactly
     # the shape `_header_size` gives when it finds no header; no features, no thumbnail
@@ -588,12 +590,12 @@ def test_the_limit_is_the_profile_value_not_a_constant_for_the_opencv_refusal(ro
     """Non-default override: with a limit of 600000 the same 490000-px file is under the guard, so OpenCV decodes it;
     the float pixel type is one this pass does not convert, so the answer is `unprocessed`: never a verdict."""
     values = h.override(h.profile_values(root, inp), "integrity.max_image_pixels", 600000)
-    got = analyse_in_worker(h.settings_of(values), radiance_hdr(700))
+    got = analyse_in_worker(h.settings_of(values), radiance_hdr(700), root)
     assert (got.facts.status, got.facts.problem) == ("unprocessed", "decoder_exception")
 
 
 def test_a_file_no_decoder_recognises_stays_non_image_through_the_real_opencv(root: Path, inp: Path) -> None:
-    got = analyse_in_worker(settings_for(root, inp), b"this is plain text, not a picture " * 20)
+    got = analyse_in_worker(settings_for(root, inp), b"this is plain text, not a picture " * 20, root)
     assert (got.facts.status, got.facts.problem, got.facts.decoder) == ("non_image", None, None)
 
 
@@ -673,7 +675,7 @@ def test_the_other_refusals_of_the_size_function_are_unprocessed_through_the_rea
     width_cap = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 2000000\n" + bytes(64)
     for data in (zero_width, width_cap):
         assert not _pillow_identifies(data)
-        got = analyse_in_worker(settings_for(root, inp), data)
+        got = analyse_in_worker(settings_for(root, inp), data, root)
         assert (got.facts.status, got.facts.problem) == ("unprocessed", "decoder_exception")
         assert got.features is None and got.thumbnail is None
 

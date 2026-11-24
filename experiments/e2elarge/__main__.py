@@ -89,6 +89,14 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="rewrite an installed scenario whose key table differs from the build (default: refuse)",
     )
+    k.add_argument(
+        "--as-near-duplicates",
+        action="append",
+        default=[],
+        metavar="SCENARIO",
+        help="install this scenario with kind near_duplicates (labels unchanged; needs --replace on an installed key); "
+        "repeat for each scenario the dedup fit reads. Install again with --replace and without it to restore",
+    )
     c = sub.add_parser(
         "fit-coverage", help="rows each fit of the run procedure reads from one side's key tables"
     )
@@ -213,7 +221,13 @@ def main(argv: list[str] | None = None) -> int:
 
             settings = profile_storage(args.profile, args.project_root)
             for row in install_key_tables(
-                args.built, args.side, settings, args.project_root, dry_run=args.dry_run, replace=args.replace
+                args.built,
+                args.side,
+                settings,
+                args.project_root,
+                dry_run=args.dry_run,
+                replace=args.replace,
+                near_duplicates=args.as_near_duplicates,
             ):
                 print(row)
         elif args.cmd == "al":

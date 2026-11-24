@@ -60,6 +60,59 @@ def test_a_non_same_label_inside_a_same_class_is_a_conflict() -> None:
     assert c.kind == SAME_CONFLICT and c.pairs == ((0, 2),) and c.concepts == (0, 1, 2)
 
 
+def test_a_parent_label_inside_a_same_class_is_a_same_conflict_and_nothing_else() -> None:
+    # T-023 (decision 460): 0 same 1 and 1 same 2 merge {0, 1, 2}, so parent(0, 2) would put a parent and its child
+    # inside one merged concept
+    labels = {(0, 1): "same", (1, 2): "same", (0, 2): "parent"}
+    (c,) = find_contradictions(labels, 3)
+    assert c.kind == SAME_CONFLICT and c.pairs == ((0, 2),) and c.concepts == (0, 1, 2)
+
+
+def _same_classes(labels: Labels, n: int) -> list[int]:
+    """TEST ORACLE: the class of every concept under the `same` labels, by plain graph search."""
+    adj: dict[int, set[int]] = {i: set() for i in range(n)}
+    for (a, b), rel in labels.items():
+        if rel == "same":
+            adj[a].add(b)
+            adj[b].add(a)
+    klass = [-1] * n
+    for start in range(n):
+        if klass[start] >= 0:
+            continue
+        todo = [start]
+        klass[start] = start
+        while todo:
+            for w in adj[todo.pop()]:
+                if klass[w] < 0:
+                    klass[w] = start
+                    todo.append(w)
+    return klass
+
+
+@given(
+    st.integers(2, 7).flatmap(
+        lambda n: st.tuples(
+            st.just(n),
+            st.dictionaries(
+                st.tuples(st.integers(0, n - 1), st.integers(0, n - 1)).filter(lambda p: p[0] < p[1]),
+                st.sampled_from(["same", "parent", "child", "sibling", "related", "unrelated"]),
+                max_size=n * (n - 1) // 2,
+            ),
+        )
+    )
+)
+def test_a_parent_child_pair_never_sits_unreported_inside_one_merged_concept(
+    case: tuple[int, Labels],
+) -> None:
+    n, labels = case
+    klass = _same_classes(labels, n)
+    conflicts = {p for c in find_contradictions(labels, n) if c.kind == SAME_CONFLICT for p in c.pairs}
+    inside = {p for p, rel in labels.items() if rel != "same" and klass[p[0]] == klass[p[1]]}
+    # every parent/child (indeed every non-same) pair inside one merged concept is a same_conflict, and nothing else is
+    assert conflicts == inside
+    assert all(labels[p] != "same" for p in conflicts)
+
+
 def test_two_class_level_edges_that_disagree_are_a_conflict() -> None:
     labels = {(0, 1): "same", (0, 2): "parent", (1, 2): "sibling"}  # 0 same 1, yet 0 > 2 and 1 sibling of 2
     found = kinds(labels, 3)

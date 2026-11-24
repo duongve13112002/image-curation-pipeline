@@ -84,20 +84,20 @@ def settings(root: Path, inp: Path) -> DecodeSettings:
 
 
 def test_workers_give_the_same_answers_as_the_in_process_decode(
-    settings: DecodeSettings, configure_process: ConfigureProcess
+    root: Path, settings: DecodeSettings, configure_process: ConfigureProcess
 ) -> None:
     payloads = [h.png(1), h.jpeg(2), b"junk" * 40, h.jpeg(3)[:300], h.solid(), b""]
     configure_process(settings)
     expected = [analyse.analyse(p, settings) for p in payloads]
-    with DecodePool(settings, workers=2) as pool:
+    with DecodePool(settings, workers=2, scratch=root) as pool:
         got = [f.result(timeout=60) for f in [pool.submit(p) for p in payloads]]
     assert [g.facts for g in got] == [e.facts for e in expected]
     assert [g.features for g in got] == [e.features for e in expected]
     assert [g.thumbnail for g in got] == [e.thumbnail for e in expected]
 
 
-def test_a_hung_decode_is_killed_recorded_and_the_pool_goes_on(settings: DecodeSettings) -> None:
-    pool = DecodePool(settings, workers=1, worker_target=cue_main)
+def test_a_hung_decode_is_killed_recorded_and_the_pool_goes_on(root: Path, settings: DecodeSettings) -> None:
+    pool = DecodePool(settings, workers=1, worker_target=cue_main, scratch=root)
     try:
         started = time.monotonic()
         hung = pool.submit(b"HANG" + h.png(1))
@@ -113,8 +113,12 @@ def test_a_hung_decode_is_killed_recorded_and_the_pool_goes_on(settings: DecodeS
     assert pool.alive_pids() == [] and not any(pid_alive(p) for p in pool.started_pids())
 
 
-def test_a_crashing_decode_is_retried_in_a_fresh_worker_then_recorded(settings: DecodeSettings) -> None:
-    pool = DecodePool(settings, workers=1, worker_target=cue_main)  # retry_limit is 1: two attempts
+def test_a_crashing_decode_is_retried_in_a_fresh_worker_then_recorded(
+    root: Path, settings: DecodeSettings
+) -> None:
+    pool = DecodePool(
+        settings, workers=1, worker_target=cue_main, scratch=root
+    )  # retry_limit is 1: two attempts
     try:
         res = pool.submit(b"CRASH" + h.png(1)).result(timeout=60)
         assert (res.facts.status, res.facts.problem) == ("unprocessed", "worker_crash")
@@ -127,8 +131,10 @@ def test_a_crashing_decode_is_retried_in_a_fresh_worker_then_recorded(settings: 
     assert pool.alive_pids() == []
 
 
-def test_workers_that_cannot_start_fail_the_pool_instead_of_looping(settings: DecodeSettings) -> None:
-    pool = DecodePool(settings, workers=1, worker_target=never_ready_main)
+def test_workers_that_cannot_start_fail_the_pool_instead_of_looping(
+    root: Path, settings: DecodeSettings
+) -> None:
+    pool = DecodePool(settings, workers=1, worker_target=never_ready_main, scratch=root)
     try:
         # D-N5: workers that EXIT before ready are named as that (not as killed by the start limit)
         with pytest.raises(PoolError, match=r"cannot start.*exited before becoming ready") as info:
@@ -147,7 +153,7 @@ def test_a_worker_that_hangs_before_ready_is_killed_and_the_pool_fails_after_the
     """Real spawned workers that stay alive but never report ready: each is killed after
     `integrity.worker_start_timeout_s`, counted as a startup failure, and the pool gives up after retry_limit + 2."""
     values = h.override(h.profile_values(root, inp), "integrity.worker_start_timeout_s", 0.5)
-    pool = DecodePool(h.settings_of(values), workers=1, worker_target=hang_before_ready_main)
+    pool = DecodePool(h.settings_of(values), workers=1, worker_target=hang_before_ready_main, scratch=root)
     started = time.monotonic()
     try:
         # D-N5: workers the start limit killed are named as that, with the key and its value (never "exited")
@@ -177,7 +183,9 @@ def test_a_slow_first_start_is_replaced_and_the_work_still_completes(
     values = h.override(
         h.profile_values(root, inp), "integrity.worker_start_timeout_s", 8.0
     )  # virtual seconds
-    pool = DecodePool(h.settings_of(values), workers=1, clock=clock, worker_target=hang_first_start_main)
+    pool = DecodePool(
+        h.settings_of(values), workers=1, clock=clock, worker_target=hang_first_start_main, scratch=root
+    )
     try:
         future = pool.submit(h.png(1))
         assert wait_until(marker.exists, 120)  # the first worker started and hangs (120 s only bounds a hang)
@@ -220,8 +228,8 @@ def test_a_failure_while_building_the_runner_leaves_no_worker(
     assert created[0].alive_pids() == []  # ... and every one was stopped
 
 
-def test_submit_after_close_fails_and_close_is_idempotent(settings: DecodeSettings) -> None:
-    pool = DecodePool(settings, workers=1)
+def test_submit_after_close_fails_and_close_is_idempotent(root: Path, settings: DecodeSettings) -> None:
+    pool = DecodePool(settings, workers=1, scratch=root)
     pool.close()
     pool.close()
     with pytest.raises(PoolError):
@@ -236,7 +244,7 @@ def test_no_row_is_lost_or_duplicated_when_workers_are_killed(
     files["f03.png"] = b"HANG" + h.png(3)  # stays a file that starts with HANG: not an image either way
     files["f06.png"] = b"CRASH" + h.png(6)
     h.write_tree(inp, files)
-    pool = DecodePool(settings, workers=2, worker_target=cue_main)
+    pool = DecodePool(settings, workers=2, worker_target=cue_main, scratch=root)
     try:
         report = run_decode_pass(store, settings, pool=pool)
     finally:
@@ -291,7 +299,7 @@ def test_no_worker_survives_a_failed_run(
 def test_workers_end_when_their_parent_is_killed(root: Path) -> None:
     (root / "in").mkdir(exist_ok=True)
     child = subprocess.Popen(
-        [sys.executable, "-X", "faulthandler", str(HERE / "parent_child.py"), str(root)],
+        [sys.executable, "-X", "faulthandler", str(HERE / "parent_child.py"), str(root), str(root)],
         stdout=subprocess.PIPE,
         text=True,
         env={**os.environ, "PYTHONPATH": str(HERE.parents[1] / "src")},

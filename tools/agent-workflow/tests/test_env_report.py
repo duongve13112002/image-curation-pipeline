@@ -8,13 +8,13 @@ from __future__ import annotations
 import importlib.util
 import shutil
 import sys
-import tempfile
 from collections.abc import Iterator
 from pathlib import Path
 from types import ModuleType
 from typing import Any
 
 import pytest
+from aw_helpers import load_scratch_dirs
 
 TOOLS = Path(__file__).resolve().parents[1]
 REPO = TOOLS.parents[1]
@@ -38,7 +38,7 @@ def area() -> Iterator[Path]:
     """A scratch directory inside the repository (the script refuses `--out` outside it)."""
     parent = REPO / ".tmp" / "env-report-tests"
     parent.mkdir(parents=True, exist_ok=True)
-    path = Path(tempfile.mkdtemp(dir=parent))
+    path = load_scratch_dirs().make_scratch_dir(parent, project_root=REPO)
     yield path
     shutil.rmtree(path, ignore_errors=True)
 

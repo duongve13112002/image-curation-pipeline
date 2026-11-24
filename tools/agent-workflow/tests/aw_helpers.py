@@ -128,6 +128,17 @@ def copy_tracked(root: Path, target: Path) -> list[str]:
     return copied
 
 
+def load_scratch_dirs() -> Any:
+    """`tests/scratch_dirs.py` by path (this tree has no `tests/` on `sys.path`): scratch directories that inherit the
+    ACL of their parent instead of `tempfile.mkdtemp`'s owner-only ones (T-N209)."""
+    path = Path(__file__).resolve().parents[3] / "tests" / "scratch_dirs.py"
+    spec = importlib.util.spec_from_file_location("scratch_dirs", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def _load_protected_names() -> Any:
     """`tests/protected_names.py` by path: this tree has no `tests/` on `sys.path`."""
     path = Path(__file__).resolve().parents[3] / "tests" / "protected_names.py"

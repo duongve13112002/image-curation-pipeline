@@ -47,6 +47,8 @@ MODES: dict[str, tuple[str, ...]] = {
     "score": ("CORE", "S0", "S1", "S2", "S3", "S4", "S5"),
     "fit": ("CORE", "FIT"),
     "route": ("CORE", "S6", "S7"),
+    # T-023: the S3 concept tree alone (neighbour pairs, relation labels, review batches) over a finished `score` run
+    "tree": ("CORE", "S3"),
     "review-export": ("CORE", "RX"),
     "review-run": ("CORE", "RV"),
     "silver-judge": ("CORE", "SJ"),
@@ -201,8 +203,12 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("concepts.query_text.**", ("S3",)),
     ReadRule("concepts.stats.**", ("S3",)),
     ReadRule("concepts.run.**", ("S3",)),
-    ReadRule("concepts.health.**", ("S3", "S6"), tolerant_in=("score",), pending=_PEND_S3),
-    ReadRule("concepts.references.**", ("S3",), tolerant_in=("score",)),
+    # `tree` (T-023) tolerates the fit sentinels of the health and reference cuts as `score` does: the shared S3 settings
+    # parse them (to None) and its source preparation hashes their views, but the tree locates only the `concept_text`
+    # and `concepts` shards, whose stage hashes hold neither cut, so they never enter its text, concept or request
+    # identities (`tests/concepts/test_s3t_cli_stage.py`); any other sentinel there stays refused
+    ReadRule("concepts.health.**", ("S3", "S6"), tolerant_in=("score", "tree"), pending=_PEND_S3),
+    ReadRule("concepts.references.**", ("S3",), tolerant_in=("score", "tree")),
     ReadRule("concepts.tree.**", ("S3",)),
     # T-032 (decision 461): the probe stage runs in `score` after S3 and S4; S6 reads its scores and settings (the
     # calibrator is bound to them), S8 the switch; the fit trains the calibrator on its scores
