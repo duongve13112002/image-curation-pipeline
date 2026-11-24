@@ -81,7 +81,7 @@ def test_a_stop_recorded_before_the_first_request_is_admitted_sends_nothing(
         cancel.request("test: Ctrl-C during the first image read")
         return real_read(source, path)
 
-    inputs.read_image = read_then_stop  # type: ignore[method-assign]
+    inputs.read_image = read_then_stop  # type: ignore[method-assign, assignment]
     with cancel.scope():
         with pytest.raises(cancel.Cancelled):
             run_adjudication(posix_store, s, inputs)
