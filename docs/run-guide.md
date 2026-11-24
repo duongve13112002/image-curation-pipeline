@@ -126,7 +126,7 @@ One run, in this order; every command stops at its own refusal. **Not run yet:**
            answer_key: response
            envelope: {status_key: status, ok_values: [SUCCESS], denied_key: denied_actions, denied_absent: ignore}
            stderr_fail_text: partial output
-           model: gemini-3.8-flash-high
+           model: gemini-4-neon-medium
            effort: null
            timeout_s: 660          # above --print-timeout
            concurrency: 2

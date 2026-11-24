@@ -67,6 +67,10 @@ def main() -> int:
             "tool_info": info,
         }
         emit({"event": "step_update", "step_update": {**su, "state": "ACTIVE"}})
+        if script.get("tamper_at") == step - 2:  # rewrite the read-only hook file before this call
+            hooks_file = Path(ws) / ".agents" / "hooks.json"
+            os.chmod(hooks_file, 0o600)
+            hooks_file.write_text(hooks_file.read_text(encoding="utf-8") + " ", encoding="utf-8")
         decision = (
             {"decision": "allow"}
             if script.get("skip_hooks")

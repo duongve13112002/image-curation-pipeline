@@ -20,6 +20,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 from datetime import UTC, datetime
@@ -115,14 +116,36 @@ def validate_tools(owner: str, tools: object) -> dict[str, Any]:
     for key in ("read_file", "write_file"):
         if not isinstance(tools[key], bool):
             refuse(f"{owner}.tools.{key}: expected true or false")
-    prefixes = _names(f"{owner}.tools.run_command", tools["run_command"], allow_empty=True)
+    cmd = tools["run_command"]
+    if not isinstance(cmd, dict) or set(cmd) != {"prefixes", "flags", "test_roots"}:
+        refuse(f"{owner}.tools.run_command: exactly prefixes, flags, test_roots")
+    assert isinstance(cmd, dict)
+    owner_cmd = f"{owner}.tools.run_command"
+    prefixes = _names(f"{owner_cmd}.prefixes", cmd["prefixes"], allow_empty=True)
     for prefix in prefixes:
         if any(ord(c) < 32 for c in prefix) or any(c in prefix for c in "&|;<>^%$`\"'()!*?[]{}~"):
-            refuse(f"{owner}.tools.run_command: shell syntax in prefix {prefix!r}")
+            refuse(f"{owner_cmd}.prefixes: shell syntax in prefix {prefix!r}")
+    flags = _names(f"{owner_cmd}.flags", cmd["flags"], allow_empty=True)
+    unsafe = sorted(set(flags) - guard().READ_ONLY_FLAGS)
+    if unsafe:
+        refuse(
+            f"{owner_cmd}.flags: {unsafe} not in agy_guard.READ_ONLY_FLAGS (options naming a path or plugin are refused)"
+        )
+    roots = _names(f"{owner_cmd}.test_roots", cmd["test_roots"], allow_empty=True)
+    for root in roots:
+        parts = [p for p in re.split(r"[\\/]", root) if p]
+        if (
+            not parts
+            or root.startswith(("/", "\\"))
+            or any(not guard().PLAIN_PART.fullmatch(p) or p in (".", "..") for p in parts)
+        ):
+            refuse(f"{owner_cmd}.test_roots: {root!r} is not a plain relative folder")
+    if prefixes and not roots:
+        refuse(f"{owner_cmd}: prefixes need at least one test root")
     return {
         "read_file": tools["read_file"],
         "write_file": tools["write_file"],
-        "run_command": prefixes,
+        "run_command": {"prefixes": prefixes, "flags": flags, "test_roots": roots},
     }
 
 
@@ -325,8 +348,8 @@ def session_settings(worker: dict[str, Any], root: Path, cfg: dict[str, Any]) ->
         allow.append(f"write_file({ws})")
     else:
         deny.append("write_file(*)")
-    if ag["tools"]["run_command"]:
-        allow += [f"command({p})" for p in ag["tools"]["run_command"]]
+    if ag["tools"]["run_command"]["prefixes"]:
+        allow += [f"command({p})" for p in ag["tools"]["run_command"]["prefixes"]]
     else:
         deny.append("command(*)")
     return {"permissions": {"allow": allow, "deny": deny}}
@@ -345,6 +368,16 @@ def prepare_turn(
     ws = Path(ag["workspace"])
     state = job_dir / f"{number:03d}.guard"
     state.mkdir(parents=True, exist_ok=False)
+    policy_file = state / "policy.json"
+    hooks_path = ws.joinpath(*HOOKS_FILE)
+
+    def hook(mode: str) -> list[dict[str, Any]]:
+        command = f"{sys.executable} -B -I {GUARD} {mode} --policy {policy_file}"
+        entry = {"type": "command", "command": command, "timeout": cfg["hook_timeout_seconds"]}
+        return [{"matcher": "*", "hooks": [entry]}]
+
+    hooks = {"cli-worker-agy-guard": {"PreToolUse": hook("pre"), "PostToolUse": hook("post")}}
+    data = json.dumps(hooks, indent=1).encode("utf-8")
     policy = {
         "schema": guard().POLICY_SCHEMA,
         "workspace": str(ws),
@@ -353,9 +386,11 @@ def prepare_turn(
         "protected_names": cfg["protected_names"],
         "write_protected_names": cfg["write_protected_names"],
         "tools": ag["tools"],
+        "hooks_file": str(hooks_path),
+        "hooks_sha256": hashlib.sha256(data).hexdigest(),
     }
-    policy_file = state / "policy.json"
     policy_file.write_text(json.dumps(policy, indent=1), encoding="utf-8")
+    os.chmod(policy_file, stat.S_IREAD)  # read-only during the turn (restored in finish_turn)
     settings_file = state / "settings.json"
     settings_file.write_text(
         json.dumps(session_settings(worker, root, cfg), indent=1), encoding="utf-8"
@@ -370,28 +405,17 @@ def prepare_turn(
     brief_dir.mkdir(exist_ok=False)
     brief = brief_dir / f"brief-{number:03d}.md"
     brief.write_text(message, encoding="utf-8")
-
-    def hook(mode: str) -> list[dict[str, Any]]:
-        command = f"{sys.executable} -B -I {GUARD} {mode} --policy {policy_file}"
-        return [
-            {
-                "matcher": "*",
-                "hooks": [
-                    {"type": "command", "command": command, "timeout": cfg["hook_timeout_seconds"]}
-                ],
-            }
-        ]
-
-    hooks = {"cli-worker-agy-guard": {"PreToolUse": hook("pre"), "PostToolUse": hook("post")}}
-    data = json.dumps(hooks, indent=1).encode("utf-8")
-    hooks_path = ws.joinpath(*HOOKS_FILE)
     fd = os.open(hooks_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "wb") as fh:
         fh.write(data)
+    os.chmod(
+        hooks_path, stat.S_IREAD
+    )  # read-only to the job; the guard re-verifies its hash on every call
     rel = "/".join((*BRIEF_DIR, brief.name))
     return {
         "state": state,
         "policy": policy,
+        "policy_file": policy_file,
         "settings": settings_file,
         "hooks_path": hooks_path,
         "hooks_sha256": hashlib.sha256(data).hexdigest(),
@@ -437,10 +461,19 @@ def finish_turn(prepared: dict[str, Any]) -> list[str]:
             problems.append("hook file replaced by a link or removed during the turn")
         elif hashlib.sha256(path.read_bytes()).hexdigest() != prepared["hooks_sha256"]:
             problems.append("hook file changed during the turn")
-        if path.is_symlink() or path.is_file():
+        if path.is_symlink():
+            path.unlink()
+        elif path.is_file():
+            os.chmod(path, stat.S_IREAD | stat.S_IWRITE)
             path.unlink()
     except OSError as exc:
         problems.append(f"hook file not removed: {exc}")
+    try:
+        os.chmod(
+            prepared["policy_file"], stat.S_IREAD | stat.S_IWRITE
+        )  # the job state stays removable
+    except OSError as exc:
+        problems.append(f"policy file not made writable again: {exc}")
     brief_dir: Path = prepared["brief_dir"]
     try:
         if brief_dir.is_symlink():

@@ -10,6 +10,7 @@ import contextlib
 import copy
 import importlib.util
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -179,6 +180,82 @@ def test_a_dropped_hook_file_fails_the_turn(
     assert any("without a guard receipt" in p for p in w.registry["w1"]["last_problems"])
 
 
+def test_a_changed_hook_file_fails_the_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The fake rewrites the read-only hooks.json before its second call (as a writing tool could): the guard denies
+    that call and every later one, and finish_turn reports the change."""
+    w = World(tmp_path, monkeypatch)
+    read = {"name": "read_file", "args": {"Path": str(w.ws / "code.py")}}
+    assert w.turn({"tamper_at": 1, "calls": [read, read]}) == 1
+    problems = " ".join(w.registry["w1"]["last_problems"])
+    assert (
+        "hook file changed during the turn" in problems
+        and "the guard denied 1 tool call(s)" in problems
+    )
+    assert not (w.ws / ".agents").exists()
+
+
+def test_hook_and_policy_are_read_only_during_the_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    w = World(tmp_path, monkeypatch)
+    prepared = ab.prepare_turn(w.entry, tmp_path / "jobs", 1, "brief", w.root, w.cfg)
+    for path in (prepared["hooks_path"], prepared["policy_file"]):
+        assert not os.access(path, os.W_OK), path
+    assert ab.finish_turn(prepared) == []
+    assert os.access(prepared["policy_file"], os.W_OK) and not prepared["hooks_path"].exists()
+
+
+def run_main(monkeypatch: pytest.MonkeyPatch, argv: list[str]) -> int:
+    monkeypatch.setattr(sys, "argv", ["cli_worker.py", *argv])
+    return int(cw.main())
+
+
+def test_concurrency_cap_through_main(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Decision 484: with max_concurrent_jobs (2) agy jobs busy, `start` and `send` refuse; one fewer, start runs."""
+    w = World(tmp_path, monkeypatch)
+    monkeypatch.setattr(cw, "agy_cli", lambda: "agy")
+    monkeypatch.setattr(ab, "check_version", lambda exe, tested, runner=None: None)
+    brief = tmp_path / "brief.md"
+    brief.write_text("Reply in English. probe", encoding="utf-8")
+    w.script.write_text(json.dumps({"calls": []}), encoding="utf-8")
+    w.registry.clear()
+    w.registry["other1"] = {**w.entry, "session_id": "o1"}
+    w.registry["other2"] = {**w.entry, "session_id": "o2"}
+    argv = [
+        "start",
+        "--backend",
+        "agy",
+        "--profile",
+        "agy-review",
+        "--agy-config",
+        str(w.config),
+        "--name",
+        "n1",
+        "--cwd",
+        str(w.ws),
+        "--message-file",
+        str(brief),
+        "--lint-waive",
+        "test brief",
+    ]
+    with pytest.raises(SystemExit, match="2 agy job\\(s\\) already run"):
+        run_main(monkeypatch, argv)
+    assert "n1" not in w.registry or w.registry["n1"].get("status") != "busy"
+    w.registry["other2"]["status"] = "idle"
+    w.registry["other2"]["agy"] = {**w.entry["agy"], "conversation_id": CONV}
+    w.registry.pop("n1", None)
+    assert run_main(monkeypatch, argv) == 0
+    assert (
+        w.registry["n1"]["status"] == "idle" and w.registry["n1"]["agy"]["conversation_id"] == CONV
+    )
+    w.registry["other2"]["status"] = "busy"
+    send = ["send", "--name", "n1", "--message-file", str(brief), "--lint-waive", "test brief"]
+    with pytest.raises(SystemExit, match="already run"):
+        run_main(monkeypatch, send)
+
+
 def test_stop_marker_stops_every_later_turn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -238,7 +315,17 @@ def test_non_default_config_reaches_hook_and_command(
         lambda d: d["agy"].update(tested_version="new"),
         lambda d: d["roles"]["agy-review"].update(model="gemini-3.8-flash-high"),
         lambda d: d["roles"]["agy-review"].update(timeout_minutes=0),
-        lambda d: d["roles"]["agy-review"]["tools"].update(run_command=["python x; rm"]),
+        lambda d: d["roles"]["agy-review"]["tools"].update(run_command=["python x"]),
+        lambda d: d["roles"]["agy-retest"]["tools"]["run_command"].update(
+            prefixes=["python x; rm"]
+        ),
+        lambda d: d["roles"]["agy-retest"]["tools"]["run_command"].update(
+            flags=["--junitxml=x.xml"]
+        ),
+        lambda d: d["roles"]["agy-retest"]["tools"]["run_command"].update(flags=["-p"]),
+        lambda d: d["roles"]["agy-retest"]["tools"]["run_command"].update(test_roots=["../tests"]),
+        lambda d: d["roles"]["agy-retest"]["tools"]["run_command"].update(test_roots=[]),
+        lambda d: d["roles"]["agy-retest"]["tools"]["run_command"].pop("flags"),
         lambda d: d["roles"]["agy-review"]["tools"].update(read_file="yes"),
         lambda d: d["roles"]["agy-review"].update(extra=1),
     ],

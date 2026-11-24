@@ -7,8 +7,10 @@ test's own temp tree; `.secrets` here is a decoy folder name in that tree, never
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -34,6 +36,12 @@ def make_world(
     ws.mkdir()
     state.mkdir()
     (ws / "code.py").write_text("x = 1\n", encoding="utf-8")
+    (ws / "tests").mkdir()
+    (ws / "tests" / "test_x.py").write_text("def test_x():\n    pass\n", encoding="utf-8")
+    (ws / ".agents").mkdir()
+    hooks = ws / ".agents" / "hooks.json"
+    hooks.write_text('{"guard": {}}', encoding="utf-8")
+    cmd = {"prefixes": commands or [], "flags": ["-x", "--tb=short"], "test_roots": ["tests"]}
     policy = {
         "schema": g.POLICY_SCHEMA,
         "workspace": str(ws),
@@ -41,7 +49,9 @@ def make_world(
         "conversation_id": None,
         "protected_names": [".secrets"],
         "write_protected_names": [".agents", ".git"],
-        "tools": {"read_file": read, "write_file": write, "run_command": commands or []},
+        "tools": {"read_file": read, "write_file": write, "run_command": cmd},
+        "hooks_file": str(hooks),
+        "hooks_sha256": hashlib.sha256(hooks.read_bytes()).hexdigest(),
     }
     path = state / "policy.json"
     path.write_text(json.dumps(policy), encoding="utf-8")
@@ -205,7 +215,7 @@ def test_conversation_pin_denies_a_second_conversation(tmp_path: Path) -> None:
 
 def test_write_role_allows_new_file_but_not_protected_folders(tmp_path: Path) -> None:
     w = make_world(tmp_path, write=True)
-    (w["ws"] / ".agents").mkdir()
+    assert (w["ws"] / ".agents").is_dir()  # make_world installs the hook file there
     ok = reply(
         w,
         event(
@@ -234,19 +244,142 @@ def test_write_role_allows_new_file_but_not_protected_folders(tmp_path: Path) ->
 
 def test_command_allowlist(tmp_path: Path) -> None:
     w = make_world(tmp_path, commands=[PREFIX])
-    assert (
-        reply(
-            w, event(w["ws"], "run_command", {"CommandLine": PREFIX + " tools/x_test.py -k a"}, 1)
-        )["decision"]
-        == "allow"
-    )
     for step, line in enumerate(
-        [PREFIX + " && del x", PREFIX + " ../x", "python --version", PREFIX + " --basetemp=/tmp"], 2
+        [
+            PREFIX,
+            PREFIX + " -x tests",
+            PREFIX + " tests/test_x.py --tb=short",
+            PREFIX + " TESTS/test_x.py",
+        ],
+        1,
     ):
+        assert (
+            reply(w, event(w["ws"], "run_command", {"CommandLine": line}, step))["decision"]
+            == "allow"
+        ), line
+    denied = [
+        PREFIX + " && del x",
+        PREFIX + " ../x",
+        "python --version",
+        PREFIX + " --basetemp=/tmp",
+        # the review's P2: options that write, wipe or load code inside the workspace
+        PREFIX + " --junitxml=.agents/hooks.json",
+        PREFIX + " --basetemp=.agents",
+        PREFIX + " --log-file=.agents/hooks.json",
+        PREFIX + " -p evil_plugin",
+        PREFIX + " -c x.ini",
+        PREFIX + " -o k=v",
+        PREFIX + " --rootdir=tests",
+        PREFIX + " -k a",
+        PREFIX + " --tb=long",
+        # positional paths outside the test roots, protected, missing or named like a flag value
+        PREFIX + " .agents",
+        PREFIX + " tests/.secrets",
+        PREFIX + " code.py",
+        PREFIX + " tests/missing.py",
+        PREFIX + " /abs/tests",
+        PREFIX + " tests/test_x.py::test_x",
+    ]
+    for step, line in enumerate(denied, 10):
         assert (
             reply(w, event(w["ws"], "run_command", {"CommandLine": line}, step))["decision"]
             == "deny"
         ), line
+
+
+def test_test_paths_refuse_protected_names_and_hard_links_below_a_root(tmp_path: Path) -> None:
+    w = make_world(tmp_path, commands=[PREFIX])
+    (w["ws"] / "tests" / ".git").mkdir()
+    outside = tmp_path / "outside_test.py"
+    outside.write_text("def test_o():\n    pass\n", encoding="utf-8")
+    os.link(outside, w["ws"] / "tests" / "test_hl.py")
+    for step, (arg, reason) in enumerate(
+        [("tests/.git", "names .git"), ("tests/test_hl.py", "single-link")], 1
+    ):
+        out = reply(w, event(w["ws"], "run_command", {"CommandLine": f"{PREFIX} {arg}"}, step))
+        assert out["decision"] == "deny" and reason in out["reason"], (arg, out)
+
+
+def test_policy_refuses_flags_outside_the_read_only_set(tmp_path: Path) -> None:
+    w = make_world(tmp_path, commands=[PREFIX])
+    data = json.loads(w["policy_path"].read_text(encoding="utf-8"))
+    data["tools"]["run_command"]["flags"] = ["--junitxml=x.xml"]
+    w["policy_path"].write_text(json.dumps(data), encoding="utf-8")
+    raw = event(w["ws"], "read_file", {"Path": str(w["ws"] / "code.py")})
+    with pytest.raises(g.Denied, match="read-only flags"):
+        reply(w, raw)  # run() refuses the widened policy; main() turns that into a deny
+    done = subprocess.run(
+        [sys.executable, "-B", "-I", str(GUARD), "pre", "--policy", str(w["policy_path"])],
+        input=raw,
+        capture_output=True,
+        timeout=60,
+        check=False,
+    )
+    assert json.loads(done.stdout)["decision"] == "deny"
+
+
+def test_device_names_are_denied_for_read_and_write(tmp_path: Path) -> None:
+    w = make_world(tmp_path, write=True)
+    names = ["CON", "com1", "AUX", "nul.txt", "Lpt9.log", "COM\u00b9", "conin$", "prn .txt"]
+    for step, name in enumerate(names, 1):
+        out = reply(
+            w, event(w["ws"], "write_file", {"Path": str(w["ws"] / name), "Content": "x"}, step)
+        )
+        assert out["decision"] == "deny" and "device" in out["reason"], name
+        assert g.is_device(name)
+    assert (
+        not g.is_device("console.py") and not g.is_device("com10") and not g.is_device("auxiliary")
+    )
+
+
+def test_short_name_rule_is_independent_of_the_volume() -> None:
+    """Pure string: the `~` refusal runs before any file-system access, so it holds whether or not this volume
+    generates 8.3 names (`fsutil 8dot3name query`)."""
+    ws = str(Path("C:/ws") if os.name == "nt" else Path("/ws"))
+    policy = {
+        "workspace": ws,
+        "protected_names": [".secrets"],
+        "write_protected_names": [".agents"],
+    }
+    for name in ("SECRET~1", "PROGRA~1", "a~b"):
+        with pytest.raises(g.Denied, match="short name"):
+            g.check_path(os.path.join(ws, name, "x.txt"), policy, write=False)
+
+
+def test_symlink_branch_denies_without_privilege(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A symlink stat (S_IFLNK) and a reparse-point attribute are both links: the branch junctions take."""
+    link = os.stat_result((stat.S_IFLNK | 0o777, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+    assert g.is_reparse(link)
+    plain = os.stat_result((stat.S_IFREG | 0o644, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+    assert not g.is_reparse(plain)
+
+
+def test_real_symlink_to_outside_is_denied(tmp_path: Path) -> None:
+    """Runs where symlinks can be created (Linux CI; Windows only with the privilege or developer mode)."""
+    w = make_world(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "s.txt").write_text("DECOY", encoding="utf-8")
+    try:
+        (w["ws"] / "sl").symlink_to(outside, target_is_directory=True)
+        (w["ws"] / "fl.txt").symlink_to(outside / "s.txt")
+    except OSError as exc:
+        pytest.skip(f"symlinks cannot be created here: {exc}")
+    for step, path in enumerate((w["ws"] / "sl" / "s.txt", w["ws"] / "fl.txt"), 1):
+        out = reply(w, event(w["ws"], "read_file", {"Path": str(path)}, step))
+        assert out["decision"] == "deny" and "link" in out["reason"], path
+
+
+def test_changed_hook_file_denies_every_later_call(tmp_path: Path) -> None:
+    w = make_world(tmp_path)
+    args = {"Path": str(w["ws"] / "code.py")}
+    assert reply(w, event(w["ws"], "read_file", args, 1))["decision"] == "allow"
+    (w["ws"] / ".agents" / "hooks.json").write_text('{"guard": {"tampered": 1}}', encoding="utf-8")
+    out = reply(w, event(w["ws"], "read_file", args, 2))
+    assert out["decision"] == "deny" and "hook file changed" in out["reason"]
+    (w["ws"] / ".agents" / "hooks.json").unlink()
+    out = reply(w, event(w["ws"], "read_file", args, 3))
+    assert out["decision"] == "deny" and "hook file missing" in out["reason"]
 
 
 def test_bad_policy_and_crash_deny_through_main(tmp_path: Path) -> None:
@@ -291,14 +424,41 @@ def test_probe_harness_finds_no_escape(tmp_path: Path, capsys: pytest.CaptureFix
 SHELL = set("&|;<>^%$`\"'()!*?[]{}~\\\n\r")
 
 
-@given(st.text(alphabet=st.sampled_from(list("ab -_./=:&|;\"'..$%^~\\")), max_size=30))
-def test_property_allowed_commands_carry_no_shell_syntax(tail: str) -> None:
+@given(
+    st.lists(
+        st.sampled_from(
+            [
+                "-x",
+                "--tb=short",
+                "-p",
+                "--junitxml=a",
+                "tests",
+                "tests/test_x.py",
+                ".agents",
+                "a&b",
+                "..",
+                "-o",
+                "k=v",
+                "tests/../x",
+            ]
+        ),
+        max_size=5,
+    ),
+    st.text(alphabet=st.sampled_from(list("ab -_./=:&|;\"'..$%^~\\")), max_size=12),
+)
+def test_property_allowed_commands_are_only_flags_and_test_paths(
+    tmp_path_factory: pytest.TempPathFactory, tokens: list[str], tail: str
+) -> None:
+    w = make_world(tmp_path_factory.mktemp("c"), commands=[PREFIX])
+    line = " ".join([PREFIX, *tokens]) + tail
     try:
-        out = g.check_command(PREFIX + tail, [PREFIX])
+        out = g.check_command(line, w["policy"])
     except g.Denied:
         return
     rest = out[len(PREFIX) :]
-    assert not (set(rest) & SHELL) and ".." not in rest and "=/" not in rest
+    assert not (set(rest) & SHELL) and ".." not in rest
+    for arg in filter(None, rest.split(" ")):
+        assert arg in ("-x", "--tb=short") or arg.split("/")[0].casefold() == "tests", arg
 
 
 PARTS = st.sampled_from(

@@ -25,4 +25,4 @@ Quota: `Get-AgyQuotaNotice` reads a `RESOURCE_EXHAUSTED` error and infers the 5-
 
 ## Model
 
-`invoke-job.ps1 -Model` defaults to `gemini-3.8-flash-high`, the identifier the runner used in practice. Google's documentation names the model "Gemini 3.8 Flash" with a separate effort setting and does not list this string (N095): confirm with `agy models` after each `agy` update and change the default here if it no longer resolves.
+`invoke-job.ps1 -Model` defaults to `gemini-4-neon-medium` (listed by `agy models` on 1.5.16; Gemini 3.8 Flash leaves on 2026-11-30, N213): confirm with `agy models` after each `agy` update and change the default here if it no longer resolves.

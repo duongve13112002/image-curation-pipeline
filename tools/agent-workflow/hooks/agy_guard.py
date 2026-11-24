@@ -58,6 +58,31 @@ EVENTS = {"pre": "PreToolUse", "post": "PostToolUse"}  # protocol-bound: hook ev
 SAFE_ARG = re.compile(
     r"[A-Za-z0-9_.=,+-][A-Za-z0-9_./=,+-]*"
 )  # safety-bound: a plain command argument
+PLAIN_PART = re.compile(r"[A-Za-z0-9_.-]+")  # safety-bound: one component of a positional test path
+# protocol-bound: Windows reserved device stems (any extension, any case, also with superscript digits); denied on every
+# OS so a profile behaves the same on Linux and Windows.
+DEVICE_STEMS = frozenset(
+    {"con", "prn", "aux", "nul", "conin$", "conout$", "clock$"}
+    | {f"{d}{n}" for d in ("com", "lpt") for n in (*"0123456789", "¹", "²", "³")}
+)
+# safety-bound: pytest flags that write nothing, name no path and load no code. A role's `flags` must be a subset;
+# every other option (`-p`, `-c`, `-o`, `--basetemp`, `--junitxml`, `--log-file`, `--rootdir`, ...) is denied.
+READ_ONLY_FLAGS = frozenset(
+    {
+        "-q",
+        "-qq",
+        "-v",
+        "-vv",
+        "-x",
+        "-l",
+        "-ra",
+        "-rA",
+        "--tb=short",
+        "--tb=line",
+        "--tb=no",
+        "--no-header",
+    }
+)
 RECEIPTS = "receipts"  # artifact-bound: receipt folder below the state directory
 PIN = "conversation.txt"  # artifact-bound: the conversation this job is bound to
 
@@ -86,7 +111,7 @@ def norm(path: str) -> str:
 
 
 def is_reparse(st: os.stat_result) -> bool:
-    attrs = getattr(st, "st_file_attributes", 0)
+    attrs = getattr(st, "st_file_attributes", 0) or 0  # absent on POSIX, None on a synthetic stat
     return stat.S_ISLNK(st.st_mode) or bool(attrs & stat.FILE_ATTRIBUTE_REPARSE_POINT)
 
 
@@ -108,8 +133,13 @@ def check_workspace(workspace: str) -> None:
         raise Denied("the workspace resolves elsewhere")
 
 
-def check_path(raw: object, policy: dict[str, Any], write: bool) -> str:
-    """The checked absolute path, or Denied. Pure function of the path, the policy and the file system state."""
+def is_device(part: str) -> bool:
+    return part.split(".", 1)[0].rstrip(" ").casefold() in DEVICE_STEMS
+
+
+def check_path(raw: object, policy: dict[str, Any], write: bool, allow_dir: bool = False) -> str:
+    """The checked absolute path, or Denied. Pure function of the path, the policy and the file system state.
+    `allow_dir` (positional test paths only) accepts an existing plain directory as the last component."""
     if not isinstance(raw, str) or not raw or len(raw) > MAX_PATH_CHARS:
         raise Denied("path missing or too long")
     if any(ord(ch) < 32 for ch in raw):
@@ -124,6 +154,8 @@ def check_path(raw: object, policy: dict[str, Any], write: bool) -> str:
     for part in parts:
         if part in (".", "..") or part.endswith((".", " ")) or "~" in part:
             raise Denied("dot, trailing dot or space, or short name in path")
+        if is_device(part):
+            raise Denied("reserved device name in path")
         if part.casefold() in policy["protected_names"]:
             raise Denied(f"{part} is never read or written")
     workspace = policy["workspace"]
@@ -154,6 +186,8 @@ def check_path(raw: object, policy: dict[str, Any], write: bool) -> str:
             raise Denied("link or reparse point in path")
         if not last and not stat.S_ISDIR(st.st_mode):
             raise Denied("a path component is not a directory")
+        if last and allow_dir and stat.S_ISDIR(st.st_mode):
+            break
         if last and (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1):
             raise Denied("not a plain single-link file")
     real = os.path.realpath(current if os.path.lexists(current) else os.path.dirname(current))
@@ -163,25 +197,65 @@ def check_path(raw: object, policy: dict[str, Any], write: bool) -> str:
     return str(current)
 
 
-def check_command(raw: object, prefixes: list[str]) -> str:
-    """A command passes only as one configured prefix, alone or followed by plain arguments (SAFE_ARG, no `..`, no
-    absolute path); no shell syntax can pass, because every allowed character is outside it."""
+def check_test_arg(arg: str, policy: dict[str, Any]) -> None:
+    """A positional test path: relative, plain components, below a configured test root, existing inside the workspace
+    with no link, never a protected or write-protected name."""
+    if arg.startswith("-"):
+        raise Denied(f"option {arg[:40]!r} is not a configured read-only flag")
+    parts = [p for p in re.split(r"[\\/]", arg) if p]
+    if not parts or arg.startswith(("/", "\\")):
+        raise Denied("test path is empty or absolute")
+    for part in parts:
+        if not PLAIN_PART.fullmatch(part) or part in (".", "..") or part.endswith("."):
+            raise Denied("test path component is not plain")
+        if (
+            part.casefold() in policy["protected_names"]
+            or part.casefold() in policy["write_protected_names"]
+        ):
+            raise Denied(f"test path names {part}")
+    roots = policy["tools"]["run_command"]["test_roots"]
+    folded = [p.casefold() for p in parts]
+    if not any(folded[: len(r)] == r for r in roots):
+        raise Denied("test path is not below a configured test root")
+    check_path(os.path.join(policy["workspace"], *parts), policy, write=False, allow_dir=True)
+
+
+def check_command(raw: object, policy: dict[str, Any]) -> str:
+    """A command passes only as one configured prefix, alone or followed by tokens that are each a configured
+    read-only flag (exact match, a subset of READ_ONLY_FLAGS) or a positional test path (`check_test_arg`). No shell
+    syntax can pass (every allowed character is outside it) and no option can name a path or load code."""
+    commands = policy["tools"]["run_command"]
     if not isinstance(raw, str) or not raw.strip() or len(raw) > MAX_COMMAND_CHARS:
         raise Denied("command missing or too long")
     if any(ord(ch) < 32 for ch in raw):
         raise Denied("control character in command")
     text = raw.strip()
-    for prefix in prefixes:
+    for prefix in commands["prefixes"]:
         if text == prefix:
             return text
         if text.startswith(prefix + " "):
-            args = text[len(prefix) :].split(" ")
-            if all(
-                not a or (SAFE_ARG.fullmatch(a) and ".." not in a and "=/" not in a) for a in args
-            ):
-                return text
-            raise Denied("command arguments are not plain")
+            for arg in text[len(prefix) :].split(" "):
+                if not arg or arg in commands["flags"]:
+                    continue
+                if not SAFE_ARG.fullmatch(arg) or ".." in arg:
+                    raise Denied("command arguments are not plain")
+                check_test_arg(arg, policy)
+            return text
     raise Denied("command is not on the role allowlist")
+
+
+def check_hook_file(policy: dict[str, Any]) -> None:
+    """Re-verify the installed hook file before every decision: a plain single-link file with the recorded hash."""
+    path = policy["hooks_file"]
+    try:
+        st = os.lstat(path)
+        data = Path(path).read_bytes()
+    except OSError as exc:
+        raise Denied("hook file missing") from exc
+    if is_reparse(st) or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        raise Denied("hook file is a link or not a plain file")
+    if hashlib.sha256(data).hexdigest() != policy["hooks_sha256"]:
+        raise Denied("hook file changed during the turn")
 
 
 def load_policy(path: Path) -> dict[str, Any]:
@@ -194,6 +268,8 @@ def load_policy(path: Path) -> dict[str, Any]:
         "protected_names",
         "write_protected_names",
         "tools",
+        "hooks_file",
+        "hooks_sha256",
     }
     if not isinstance(data, dict) or set(data) != keys or data["schema"] != POLICY_SCHEMA:
         raise Denied("policy file has an unexpected shape")
@@ -202,11 +278,22 @@ def load_policy(path: Path) -> dict[str, Any]:
         raise Denied("policy tools have an unexpected shape")
     if not all(isinstance(tools[k], bool) for k in ("read_file", "write_file")):
         raise Denied("policy tool flags are not booleans")
-    if not isinstance(tools["run_command"], list) or not all(
-        isinstance(c, str) and c for c in tools["run_command"]
+    cmd = tools["run_command"]
+    if not isinstance(cmd, dict) or set(cmd) != {"prefixes", "flags", "test_roots"}:
+        raise Denied("policy run_command has an unexpected shape")
+    for key in ("prefixes", "flags", "test_roots"):
+        if not isinstance(cmd[key], list) or not all(isinstance(c, str) and c for c in cmd[key]):
+            raise Denied(f"policy run_command.{key} is not a list of strings")
+    if not set(cmd["flags"]) <= READ_ONLY_FLAGS:
+        raise Denied("policy run_command.flags are not all read-only flags")
+    cmd["test_roots"] = [
+        [p.casefold() for p in re.split(r"[\\/]", r) if p] for r in cmd["test_roots"]
+    ]
+    if not isinstance(data["hooks_sha256"], str) or not re.fullmatch(
+        r"[0-9a-f]{64}", data["hooks_sha256"]
     ):
-        raise Denied("policy run_command is not a list of prefixes")
-    for key in ("workspace", "state_dir"):
+        raise Denied("policy hooks_sha256 is not a sha256")
+    for key in ("workspace", "state_dir", "hooks_file"):
         if not isinstance(data[key], str) or not os.path.isabs(data[key]):
             raise Denied(f"policy {key} is not absolute")
     for key in ("protected_names", "write_protected_names"):
@@ -281,7 +368,7 @@ def decide(name: str, args: dict[str, Any], policy: dict[str, Any]) -> str:
         ):
             raise Denied("write_file arguments have unexpected types")
         return check_path(args["Path"], policy, write=True)
-    if not tools["run_command"]:
+    if not tools["run_command"]["prefixes"]:
         raise Denied("tool 'run_command' is not allowed for this run")
     wait = args.get("WaitMsBeforeAsync", 0)
     if (
@@ -290,7 +377,7 @@ def decide(name: str, args: dict[str, Any], policy: dict[str, Any]) -> str:
         or not isinstance(args.get("toolSummary", ""), str)
     ):
         raise Denied("run_command arguments have unexpected types")
-    return check_command(args["CommandLine"], tools["run_command"])
+    return check_command(args["CommandLine"], policy)
 
 
 def digest(args: Any) -> str:
@@ -353,6 +440,7 @@ def run(mode: str, policy_path: Path, raw: bytes) -> dict[str, Any]:
             args_digest=digest(args),
         )
         pin_conversation(state, conversation)
+        check_hook_file(policy)  # before every decision: a tampered guard never decides
         row["binding"] = decide(name, args, policy)
         row["decision"] = "allow"
     except Denied as exc:
