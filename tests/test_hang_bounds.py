@@ -4,6 +4,7 @@ Every stuck peer here is a TEST DOUBLE (an `Event` nobody sets); `SECONDS` is a 
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import threading
@@ -23,6 +24,14 @@ main_mod = sys.modules["curation.cli.main"]  # `curation.cli.main` as an attribu
 SECONDS = 0.3  # non-default runtime.teardown_timeout_s of the stuck-peer doubles
 SLACK = 1.5  # scheduling slack of a loaded CI host
 CHILD = Path(__file__).with_name("hang_entry_child.py")
+
+
+def _child_env() -> dict[str, str]:
+    """The child imports the same `curation` this test imported, with or without `PYTHONPATH` in the parent."""
+    src = str(Path(curation.__file__).resolve().parents[1])
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(p for p in (src, env.get("PYTHONPATH", "")) if p)
+    return env
 
 
 def _stuck_thread(release: threading.Event) -> threading.Thread:
@@ -305,6 +314,7 @@ def test_g1_hard_entry_process_does_not_hang_on_a_stuck_non_daemon_thread(tmp_pa
         text=True,
         timeout=30,
         cwd=tmp_path,
+        env=_child_env(),
     )
     assert done.returncode == 1, done.stderr[-2000:]
     assert "the process ends without waiting for threads" in done.stderr
@@ -333,6 +343,7 @@ def _exit_child(
         text=True,
         timeout=20,  # subprocess.run kills its own child at the timeout
         cwd=tmp_path,
+        env=_child_env(),
     )
     reaped = time.monotonic()
     records = sorted((tmp_path / ".tmp" / "teardown" / "probe").glob("*/command.bin"))
