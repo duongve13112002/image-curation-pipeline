@@ -206,6 +206,12 @@ class DecisionProbe:
         return cls(cuts[0], cuts[1])
 
 
+def calibrator_required(router: RouterProbe | None, decision: DecisionProbe | None) -> bool:
+    """A probe cut is fitted (use A in S6, B or C in S8), so the probe calibrator file must exist (T-032). The one rule
+    S6 (`RouterSettings.probe_calibrator_required`) and every routing reader (`router.run.routing_probe`) apply."""
+    return router is not None and (router.any_fitted or (decision is not None and decision.any_fitted))
+
+
 # ---- validators (dotted keys in every message) -----------------------------------------------------------------------
 def _block(values: Mapping[str, Any], where: str, *, name: str | None = None) -> Mapping[str, Any]:
     node = values.get(name if name is not None else where)

@@ -117,7 +117,9 @@ PROBE_FIT_KEY = ("fit", "false_flag_budget", "probe_doubt")
 def _probe_hashed(values: Mapping[str, Any]) -> Mapping[str, Any]:
     """`values` without the inert probe keys: all four while `concepts.probe.enabled` is not true (the fit refuses a
     disabled probe and S3, S6 and S8 skip it), and a use block (`router.probe`, `decision.probe`) whose leaves are all
-    sentinels (the use never fires). So an off or inert probe hashes like `e1300ca5`, before the keys existed."""
+    sentinels (the use never fires). So an off probe hashes like `e1300ca5`, before the keys existed, in every view and
+    in `config_hash`; an enabled probe keeps its stage block, so it moves `config_hash` even while every use is inert
+    (the S8 view and stage hash stay equal then: S8 reads only `decision.probe`, `profile/reads.py`)."""
     drop: list[tuple[str, ...]]
     if _at(values, PROBE_SWITCH) is True:
         drop = [b for b in PROBE_USE_BLOCKS if _all_sentinels(_at(values, b))]

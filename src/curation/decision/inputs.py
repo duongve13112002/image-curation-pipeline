@@ -31,6 +31,7 @@ from curation.flags.tables import REP_FILE as S5_REP_FILE
 from curation.flags.tables import REP_STAGE as S5_REP_STAGE
 from curation.flags.tables import rep_shard_id
 from curation.router import RouterError, RouterInputError, RouterPopulationError, RoutingReader
+from curation.router.run import RoutingProbe
 from curation.storage import ShardState, Storage, shard_id_for
 from curation.vlm.chunk_sets import chunk_set_status, chunk_shard_id, unknown_chunk_set_message
 from curation.vlm.stage import build_queue
@@ -190,7 +191,7 @@ class StorageDecisionInputs:
         rep_stage_hash: str,
         lazy: Callable[[], tuple[ShardState, ShardState]] | None = None,
         routing: Callable[[RoutingReader], Callable[[], tuple[list[pa.Table], str]]] | None = None,
-        routing_probe: str | None = None,
+        routing_probe: RoutingProbe | None = None,
     ) -> None:
         """`rep_stage_hash` is the stage hash S5 commits the representative table under for THIS profile (`rep_hash`,
         `flags/run.py`); the table is data-root wide, so it is read only when its state carries that hash (R-031).
@@ -198,8 +199,8 @@ class StorageDecisionInputs:
         whole lazy chain is current, or raises; the two tables are then read only from those attempts. `routing`
         (required with `lazy`): wraps this reader's `RoutingReader` into the current-routing reader S7 uses
         (`router.run.CurrentRoutingReader`), so S8 and every consumer of its digest refuse a routing older than
-        the election. `routing_probe` (`router.run.probe_identity` of the profile, None while its probe is off): the
-        router index must have been made with these probe settings (T-032, RV2-3; eager and lazy)."""
+        the election. `routing_probe` (`router.run.probe_identity_of` of the profile, None while its probe is off): the
+        router index must record these probe settings and the current probe calibrator file (T-032; eager and lazy)."""
         if (lazy is None) != (routing is None):
             raise DecisionInputError(
                 "the lazy chain check and the current-routing reader are given together (lazy) or not at all (eager)"

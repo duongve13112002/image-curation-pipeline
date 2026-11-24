@@ -303,12 +303,13 @@ def collect_rows(
     from curation.concepts.settings import ConceptsSettings
     from curation.dedup import DedupSettings
     from curation.probe.reader import ProbeScores
-    from curation.router.run import read_routing
+    from curation.router.run import probe_identity_of, read_routing
 
     concepts = ConceptsSettings.from_config(config)
     probe = ProbeSettings.from_config(config)
     scores = ProbeScores(store, concepts, probe, DedupSettings.from_config(config))
-    tables, _ = read_routing(store, concepts.gpu.source_ids)
+    # the routing of THIS profile's probe evidence (RR1-1): the fit profile runs the probe, so its index is marked
+    tables, _ = read_routing(store, concepts.gpu.source_ids, probe_identity_of(config))
     folder_ids = {s.id for s in concepts.sources}
     logits: dict[str, Mapping[tuple[str, int], float | None]] = {}
     out: list[ProbeRow] = []

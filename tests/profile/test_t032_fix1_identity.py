@@ -122,3 +122,27 @@ def test_the_s8_reader_gets_the_profile_probe_identity(
     decision_inputs(None, config, ds, concepts, rep_stage_hash="sha256:rep")
     expected = probe_identity(RouterSettings.from_config(config))
     assert seen["routing_probe"] == expected and (expected is None) is not enabled
+
+
+@pytest.mark.parametrize("enabled", [False, True], ids=["off", "on"])
+def test_eager_decide_reads_no_router_value_that_s6_or_the_fit_owns(
+    monkeypatch: pytest.MonkeyPatch, enabled: bool
+) -> None:
+    """T-032 fix round 2, RR1-4: a valid decide profile whose `router.precision_target` is still `fit_from_gt` (an
+    S6/FIT value) composes eager S8; full router settings would refuse it (the check below)."""
+    import curation.decision as decision_mod
+    from curation.cli.compose import decision_inputs
+    from curation.concepts import ConceptsSettings
+    from curation.profile.sentinels import Sentinel
+    from curation.router import RouterConfigError, RouterSettings
+
+    config = _with(
+        _load(E2E), concepts__probe__enabled=enabled, router__precision_target=Sentinel("fit_from_gt")
+    )
+    with pytest.raises(RouterConfigError, match="precision_target"):
+        RouterSettings.from_config(config)
+    seen: dict[str, Any] = {}
+    monkeypatch.setattr(decision_mod, "StorageDecisionInputs", lambda *a, **k: seen.update(k))
+    ds, concepts = DecisionSettings.from_config(config), ConceptsSettings.from_config(config)
+    decision_inputs(None, config, ds, concepts, rep_stage_hash="sha256:rep")
+    assert (seen["routing_probe"] is None) is not enabled

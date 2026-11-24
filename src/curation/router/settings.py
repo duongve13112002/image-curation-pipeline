@@ -8,7 +8,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from curation.probe.errors import ProbeConfigError
-from curation.probe.settings import DecisionProbe, RouterProbe
+from curation.probe.settings import DecisionProbe, RouterProbe, calibrator_required
 from curation.profile.model import ROUTER_FEATURES
 from curation.profile.sentinels import Sentinel
 
@@ -176,12 +176,7 @@ class RouterSettings:
             decision_probe = DecisionProbe.from_values(values)
         except ProbeConfigError as exc:
             raise RouterConfigError(str(exc)) from None
-        decision_cuts = (
-            ()
-            if decision_probe is None
-            else (*decision_probe.doubt_p_max.view().values(), *decision_probe.confirm_p_min.view().values())
-        )
-        probe_required = probe is not None and (probe.any_fitted or any(v is not None for v in decision_cuts))
+        probe_required = calibrator_required(probe, decision_probe)
         return cls(
             kind=kind,
             features=features,

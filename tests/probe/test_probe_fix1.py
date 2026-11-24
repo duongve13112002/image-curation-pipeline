@@ -15,14 +15,8 @@ from s6_helpers import s6_settings
 
 import curation.probe.reader as reader_mod
 from curation.router import RouterInputError
-from curation.router.run import (
-    INDEX_SHARD,
-    INDEX_STAGE,
-    RoutingReader,
-    probe_identity,
-    read_routing,
-    write_index,
-)
+from curation.router.run import RoutingReader, probe_identity, read_routing, write_index
+from curation.router.tables import INDEX_SHARD, INDEX_STAGE
 from stage_helpers import open_store
 
 ON = {"concepts.probe.enabled": True}
@@ -34,7 +28,7 @@ def test_probe_identity_is_none_while_off_and_moves_with_every_probe_setting() -
     off_cut = {"router.probe.absent.healthy.p_own_max": 0.3}
     assert probe_identity(s6_settings(**off_cut)) is None  # off: ignored
     on = probe_identity(s6_settings(**ON))
-    assert on is not None and on.startswith("sha256:")
+    assert on is not None and on.settings.startswith("sha256:")
     assert probe_identity(s6_settings(**A_ON)) != on
     assert probe_identity(s6_settings(**ON, **{"concepts.probe.seed": 9})) != on
 
@@ -79,7 +73,7 @@ def test_the_probe_pairs_of_a_source_are_read_once_and_shared(monkeypatch: pytes
 
     monkeypatch.setattr(reader_mod, "read_listed_table", counted)
     scores = reader_mod.ProbeScores.__new__(reader_mod.ProbeScores)  # a labelled double: no store behind it
-    scores._store = SimpleNamespace(
+    scores._store = SimpleNamespace(  # type: ignore[assignment]
         read_state=lambda stage, shard: SimpleNamespace(shard=shard, attempt_id="b1")
     )
     scores._states = {"s": [("plan", "p1"), ("blk", "b1")]}
@@ -93,4 +87,4 @@ def test_the_probe_pairs_of_a_source_are_read_once_and_shared(monkeypatch: pytes
     assert reads == ["blk"]
     assert len({id(m) for m in got}) == 1 and dict(got[0]) == {("c0", 0): 1.5, ("c1", 1): None}
     with pytest.raises(TypeError):
-        got[0][("c2", 2)] = 0.0  # type: ignore[index]
+        got[0][("c2", 2)] = 0.0
