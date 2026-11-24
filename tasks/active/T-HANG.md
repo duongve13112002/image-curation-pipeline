@@ -136,6 +136,25 @@ Configuration audit rows (to fill at handoff): one row per key above with its no
 
 - Step 0 (this turn): audit of `src/` with `rg` plus reading each site; table written; no code changed.
 
+## Build turn 1 (2026-11-24, head `8bbf7333`; partial: step budget spent at a clean boundary)
+
+Re-read on current bytes: T-030PP item 10 (`T-030PP.md:1887`): the 3 owner `rank` sites lack a **behavioural hostile test**, not a time bound (`rank` with `detached_describe` runs no received code). So R1-R4 need hostile tests, not a source change; R2 already has one. Line numbers of G1-G7 are unchanged at `8bbf7333`.
+CPython 3.12.10 (installed `Lib`, source-verified, note N210 still to write): `concurrent/futures/thread.py:23-37` `_python_exit` joins every executor worker without a timeout and is registered by `threading._register_atexit`; workers are non-daemon `threading.Thread` (`:198`); `threading.py:1575-1625` `_shutdown` runs those atexits, then acquires every non-daemon thread's lock without a timeout.
+
+Changes:
+- `teardown.py`: `close_deadline`, `await_settled` (holds `cancel.publications` check-to-wait, `wait_due` + `POLL_S` heartbeat, `Abandoned` row kept and attached; `Cancelled` after a stop else `OperationCutoff`), `join_bounded`, `join_in_command`, `wake`, `exit_settled`, `abandoned()`. `cancel.py`: `teardown_seconds()` accessor. No new key, no typed value.
+- G1 `cli/main.py`: hard entry `_hard_end` (sweep in `forced_deadline()`, one `detached_line` notice, publish, `_exit(1)`), on both raise routes, skipped once `cancel.forced()`; called before `cancel.end()` (which drops the clock). Normal hard exit also `_exit`s when `teardown.abandoned()` is non-empty (an abandoned executor worker would hold `_python_exit`).
+- G2 `dedup/run.py`: ordered `await_settled` per future (stop-relative, decision 467), failure path `shutdown(wait=False, cancel_futures=True)` + bounded settle; key `gpu_pass.teardown_timeout_s` (= `runtime.teardown_timeout_s`).
+- G3: `InlinePool` is a labelled TEST DOUBLE, off the run path: allowlisted `test-only`, no change.
+- G4 `gpu_pass/shard.py`: `Prefetcher(..., teardown_s=)` required keyword, `__exit__` bounded. G5 `gpu_pass/fetch.py`, `storage/scratch.py`: heartbeat joins bounded by the published command clock (no clock = no command: unbounded, **PM decision pending user review**).
+- G6: allowlisted protocol-bound (decision 467). G7 `vlm/ledger.py`: proven gap fixed: a `BaseException` from the refill left `_refilling` set and parked peers forever; now always reset and notify; a terminal error is never swallowed by the early-refill return.
+- Gate: `tests/test_unbounded_waits.py` (ast; ContextVar reads excluded structurally; stale rows fail) + `tests/unbounded_waits.json` (47 rows, classes and reasons). Stuck-peer tests: `tests/test_hang_bounds.py` (+ child `tests/hang_entry_child.py`), `SECONDS = 0.3` non-default.
+
+Checks (actual): ruff check clean ("All checks passed!") on the 12 changed files; `ruff format --check` clean after 2 manual reflows (last run on all 12 before the final `cli/main.py` edit; `ruff check` re-run after it). Pytest through `test_slot.py`, `-n 2`: `tests/test_hang_bounds.py tests/test_unbounded_waits.py tests/cli tests/gpu_pass/test_data.py tests/dedup tests/vlm tests/storage/test_storage_scratch.py`: **1443 passed, 2 skipped** in 416.78 s. Before the `cancel.forced()` guard, `tests/cli/test_curate_fix7.py::test_r7_1_premortem...` failed (second `_exit` via the double): fixed.
+
+not_run (budget): mypy win32/linux; targeted mutants; remaining suites `tests/decode`, rest of `tests/gpu_pass`, `tests/storage`, timing/teardown tests; R1/R3/R4 hostile behavioural tests (`devices._run`, `timing.stop`, `layer.prefetch`); `docs/note/N210` + index, `docs/execution.md` (hard entry), `docs/implementation-notes.md`, `waits.py` `goes_to`; Configuration audit rows; `tree/` rg re-run (the gate now covers `src/curation/concepts/tree/`: 0 findings there). Configs sweep and `test_config_key_effect`: no `configs/` key or comment changed. Linux POSIX paths: Win32 host.
+T-032 at its merge: the gate test fails on any new unlisted wait; re-check the new probe-stage files under `src/curation/` that branch `t032` adds (not read here).
+
 ## Noticed, not done
 
 - `timing.py:319` and the other owner `rank` sites: identity inferred, to be confirmed (Q3).
@@ -144,7 +163,7 @@ Configuration audit rows (to fill at handoff): one row per key above with its no
 
 ## Handoff
 
-- **Current status:** Step 0 and audit written; waiting for plan approval and the build command.
-- **What was already done:** audit table (11 gaps A, 20 bounded B, 5 provisional C), plan, finish line, 5 questions; no code, no test, no commit.
-- **What the next agent must do:** after T-023 and T-032 merge, re-run the `tree/` `rg`, do plan step 1, then build steps 2-6.
-- **What must not be repeated:** do not add a new timeout key or type a value; do not reopen the closed T-030PP classes; do not bound waits by a literal.
+- **Current status:** build partial: steps 3, 4, 6 done and green on the tested suites; steps 1 (note only), 5 and the finish-line extras open.
+- **What was already done:** helper, G1, G2, G4, G5, G7 fixes, G3/G6 classified, gate + allowlist, 16 stuck-peer/gate tests; 1443 passed on the affected suites.
+- **What the next agent must do:** mypy (win32, linux), 3-10 mutants on the changed lines, R1/R3/R4 hostile tests (pattern `tests/cli/test_fix3x2_findings.py:420`), remaining suites, N210 + docs, Configuration audit rows.
+- **What must not be repeated:** do not add a key or type a value; do not re-derive the CPython claims (lines above); do not re-scan by hand (the gate is the list).

@@ -23,13 +23,13 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
-from curation import cancel, exit_record
+from curation import cancel, exit_record, teardown
 from curation.profile import ProfileError, load_profile
 from curation.profile.paths import run_id_problem
 from curation.profile.problems import Problem
-from curation.teardown import Body, detached_exit, first_terminal
+from curation.teardown import Body, detached_exit, detached_line, first_terminal
 
 from . import outcome as oc
 from .compose import INTERRUPTED, MODES, PROFILE_MODES, RUN_KEY, Refused, Runners, default_runners, run_mode
@@ -230,10 +230,13 @@ def _supervise(command: Callable[[], int], *, hard: bool) -> int:
         # would need a second settlement of the notice writer and reopen the boundary.
         if cancel.seal() >= cancel.FORCE_AT:
             return _force(notices, restore, body, hard=hard)
-    except BaseException:
+    except BaseException as exc:
         if not body.started:  # the thread never ran: nothing is pending
             with _LOCK:
                 _pending = None
+        # the forced route owns its own exit; only a labelled `_exit` double returns from it
+        if hard and type(exc) is not SystemExit and not cancel.forced():
+            _hard_end(exc, body)  # never returns; the recorder stays installed, as on the forced route
         restore()
         raise
     if hard and cancel.children.report is not None:
@@ -243,7 +246,8 @@ def _supervise(command: Callable[[], int], *, hard: bool) -> int:
         _publish_exit(
             status, notices, forced=False, ended=True, delivered=notices.drain(time.monotonic()), deadline=0.0
         )
-        if any(
+        # an abandoned executor worker (`teardown.await_settled`) would hold the interpreter's exit join (N210)
+        if teardown.abandoned() or any(
             child.state != cancel.START_FAILED
             and (
                 child.code is None
@@ -253,6 +257,8 @@ def _supervise(command: Callable[[], int], *, hard: bool) -> int:
             for child in cancel.children.snapshot()
         ):
             _exit(status)
+    if hard and body.error is not None and type(body.error) is not SystemExit:
+        _hard_end(body.error, body)  # before `cancel.end()`, which drops the published clock
     cancel.end()
     with _LOCK:
         _pending = None
@@ -260,6 +266,31 @@ def _supervise(command: Callable[[], int], *, hard: bool) -> int:
         raise body.error  # a stage's `SystemExit`, an argument error: raised here, after the handler is restored
     code: int = body.result
     return code
+
+
+def _hard_end(exc: BaseException, body: Body) -> NoReturn:
+    """T-HANG G1: the hard entry never re-raises a non-`SystemExit` exception, because the interpreter's exit then
+    joins every non-daemon thread and executor worker without a timeout (docs/note N210). Inside the one forced
+    cutoff (`cancel.forced_deadline()`): close child admission and sweep, write one owner-rendered line through a
+    notice writer, publish the exit record, end with the existing code of a command exception (1)."""
+    deadline = cancel.forced_deadline()
+    cancel.children.close()
+    swept = cancel.children.sweep(deadline)
+    notices = cancel.Notices()
+    lines = [f"curate: the command raised {detached_line(exc)}; the process ends without waiting for threads"]
+    lines += [f"  {line}" for line in swept]
+    notices.put("\n".join(lines))
+    delivered = notices.drain(deadline)
+    _publish_exit(
+        oc.EXIT_REFUSED,
+        notices,
+        forced=False,
+        ended=body.ended.is_set(),
+        delivered=delivered,
+        deadline=deadline,
+    )
+    _exit(oc.EXIT_REFUSED)
+    raise AssertionError("unreachable: os._exit returned")  # only a labelled test seam returns
 
 
 def _notify(count: int, notices: cancel.Notices) -> None:
