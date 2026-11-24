@@ -15,7 +15,8 @@ invalid answer, malformed body, a 4xx rejection of that pair) that is counted an
 leaves the block uncommitted and ends the stage cleanly; the calls already paid for that block are paid again on the
 rerun (the ledger gives no refunds), which is the price of `pair_block` (profile value: a small block loses less).
 Blocks run one after the other; the requests of one block run concurrently through the client's pool
-(`vlm.backends.<name>.max_concurrency`).
+(`vlm.backends.<name>.max_concurrency`). A cooperative stop (`curation.cancel`) is read before every block and every
+proof request: the block in flight finishes and commits, no further one is admitted, and `Cancelled` leaves the stage.
 
 The parent owns no result: every result is a committed shard, found again from storage by `open_tree`."""
 
@@ -29,6 +30,7 @@ from typing import Any
 import numpy as np
 import pyarrow as pa
 
+from curation import cancel
 from curation.storage import ShardState, Storage
 from curation.vlm import MalformedResponse, Outcome, ProviderRejected, VlmClient, VlmRequest, VlmResult
 from curation.vlm.client import BACKEND_STOP_STATUSES
@@ -238,6 +240,9 @@ def _run_source(
                 plans[shard] = _reask_plan(store, inputs, held)
                 proof.pending.extend(p for p in pair_list[lo:hi] if p in plans[shard].needs_proof)
         for lo, hi, shard, digest, held in todo:
+            # safe point (`curation.cancel`): a recorded stop admits no further block; the blocks committed stay, the
+            # client is closed by its owner (`run_tree_stage`) and the step reports the shared interruption
+            cancel.check(f"{STAGE_RELATIONS} {shard}")
             try:
                 if held is None:
                     tables = _label_block(inputs, client, src.infos, pair_list[lo:hi], hash_, rep, proof)
@@ -530,6 +535,7 @@ def _prove(
         if pair is None:  # every pair was asked and failed (a source with fewer pairs than the cap)
             break
         a, b = pair
+        cancel.check(f"{STAGE_RELATIONS} proof")  # safe point: every proof request is admitted alone
         got = client.run([_request(inputs, infos, a, b)])[0]
         rep.calls_sent += got.attempts_sent
         proof.known[pair] = got
