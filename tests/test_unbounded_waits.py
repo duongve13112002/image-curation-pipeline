@@ -24,7 +24,21 @@ def _constant(node: ast.expr) -> object:
     return node.value if isinstance(node, ast.Constant) else None
 
 
+def _no_deadline(call: ast.Call) -> bool:
+    """`await_settled(stage, operation, done, lambda: None)`: the project helper told to wait with no cutoff."""
+    deadline = call.args[3] if len(call.args) > 3 else None
+    deadline = next((k.value for k in call.keywords if k.arg == "deadline"), deadline)
+    return (
+        isinstance(deadline, ast.Lambda)
+        and isinstance(deadline.body, ast.Constant)
+        and deadline.body.value is None
+    )
+
+
 def _unbounded(call: ast.Call) -> bool:
+    name = call.func.attr if isinstance(call.func, ast.Attribute) else getattr(call.func, "id", "")
+    if name == "await_settled":
+        return _no_deadline(call)
     if not isinstance(call.func, ast.Attribute):
         return False
     keywords = {k.arg: _constant(k.value) for k in call.keywords}
@@ -49,7 +63,7 @@ def _context_vars(tree: ast.Module) -> set[str]:
     """Module names bound to `ContextVar(...)`: their `.get()` reads a context, it never waits."""
     names: set[str] = set()
     for node in tree.body:
-        target = node.target if isinstance(node, ast.AnnAssign) else None
+        target: ast.expr | None = node.target if isinstance(node, ast.AnnAssign) else None
         if isinstance(node, ast.Assign) and len(node.targets) == 1:
             target = node.targets[0]
         value = node.value if isinstance(node, (ast.Assign, ast.AnnAssign)) else None
@@ -64,8 +78,11 @@ def _visit(
     node: ast.AST, function: str, rel: str, contexts: set[str], found: set[tuple[str, str, str]]
 ) -> None:
     for child in ast.iter_child_nodes(node):
-        named = isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
-        scope = child.name if named else function  # type: ignore[union-attr]
+        scope = (
+            child.name
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+            else function
+        )
         if isinstance(child, ast.Call) and _unbounded(child):
             receiver = ast.unparse(child.func.value) if isinstance(child.func, ast.Attribute) else ""
             if receiver not in contexts:
@@ -115,6 +132,7 @@ def test_the_scan_sees_each_shape(tmp_path: Path) -> None:
         "    q.get(); fut.result(); t.join(); ev.wait(); pool.shutdown(); pool.shutdown(wait=True)\n"
         "    q.get(timeout=1); fut.result(2); t.join(3); ev.wait(timeout=4); pool.shutdown(wait=False)\n"
         "    q.get(block=False); d = {}.get('k'); var.get()\n"
+        "    await_settled('s', 'o', done, lambda: None); await_settled('s', 'o', done, lambda: 1.0)\n"
         "    with ThreadPoolExecutor(2) as p:\n"
         "        pass\n",
         encoding="utf-8",
@@ -125,4 +143,12 @@ def test_the_scan_sees_each_shape(tmp_path: Path) -> None:
         found = {call for _, _, call in scan(tmp_path / "src")}
     finally:
         ROOT = saved
-    assert found == {"q.get", "fut.result", "t.join", "ev.wait", "pool.shutdown", "with ThreadPoolExecutor"}
+    assert found == {
+        "q.get",
+        "fut.result",
+        "t.join",
+        "ev.wait",
+        "pool.shutdown",
+        "with ThreadPoolExecutor",
+        "await_settled",
+    }

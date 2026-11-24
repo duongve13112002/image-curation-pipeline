@@ -18,7 +18,8 @@ class Boom(BaseException):
 
 
 def command() -> int:
-    cancel.bind_teardown(float(sys.argv[1]))  # non-default runtime.teardown_timeout_s, published as the CLI does
+    # non-default runtime.teardown_timeout_s, published as the CLI does
+    cancel.bind_teardown(float(sys.argv[1]))
     threading.Thread(target=threading.Event().wait, name="stuck-worker", daemon=False).start()
     raise Boom("received")
 

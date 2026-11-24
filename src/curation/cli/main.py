@@ -15,6 +15,7 @@ contract and never hard-exits; `entry()` is the process entry of the `curate` sc
 from __future__ import annotations
 
 import argparse
+import logging
 import os
 import sys
 import threading
@@ -246,8 +247,13 @@ def _supervise(command: Callable[[], int], *, hard: bool) -> int:
         _publish_exit(
             status, notices, forced=False, ended=True, delivered=notices.drain(time.monotonic()), deadline=0.0
         )
-        # an abandoned executor worker (`teardown.await_settled`) would hold the interpreter's exit join (N210)
-        if teardown.abandoned() or any(
+        # An abandoned executor worker (`teardown.await_settled`) would hold the interpreter's exit join (N210).
+        # The exit record and the notice writer are written above; `_exit` skips every `atexit` handler, so the
+        # `logging` one is run here first (the project registers none; the skipped library ones: N210).
+        if teardown.abandoned():
+            logging.shutdown()
+            _exit(status)
+        if any(
             child.state != cancel.START_FAILED
             and (
                 child.code is None
@@ -289,6 +295,7 @@ def _hard_end(exc: BaseException, body: Body) -> NoReturn:
         delivered=delivered,
         deadline=deadline,
     )
+    logging.shutdown()  # the `atexit` handler of `logging`, which `_exit` skips (N210)
     _exit(oc.EXIT_REFUSED)
     raise AssertionError("unreachable: os._exit returned")  # only a labelled test seam returns
 

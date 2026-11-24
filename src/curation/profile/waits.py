@@ -208,7 +208,13 @@ def local_interval(value: object, path: str, error: type[Exception] = ValueError
 
 
 WAIT_KEYS: tuple[WaitKey, ...] = (
-    WaitKey("runtime.teardown_timeout_s", "wait", "local stop or close notification", primitive="lock"),
+    WaitKey(
+        "runtime.teardown_timeout_s",
+        "wait",
+        "local stop or close notification; owner joins, executor settles and heartbeat joins"
+        " (`teardown.await_settled`), the hard-entry sweep (`cli/main.py` `_hard_end`)",
+        primitive="lock",
+    ),
     WaitKey("storage.map_timeout_s", "wait", "local ordered map completion notification", primitive="lock"),
     # ---- a sleep (`wait_problem(sleep=True)`, `sleep_limit_s`) or an event wait (`TIMEOUT_MAX`) --------------------
     WaitKey(

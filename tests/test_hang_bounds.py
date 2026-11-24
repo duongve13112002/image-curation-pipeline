@@ -222,6 +222,79 @@ def test_g1_hard_entry_ends_on_a_non_systemexit_base_exception(monkeypatch: pyte
     cancel.end()
 
 
+def _keep_restore(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    """The hard entry keeps the recorder installed; the test restores the caller's handler itself."""
+    restores: list[Any] = []
+    real = cancel.install
+
+    def install() -> Any:
+        restores.append(real())
+        return restores[-1]
+
+    monkeypatch.setattr(cancel, "install", install)
+    return restores
+
+
+def test_an_abandoned_worker_ends_the_hard_entry_after_record_and_logging(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Answer (b): only with an abandonment recorded, the hard entry ends through `_exit` with the body's status,
+    after the exit record is sealed and `logging.shutdown()` ran."""
+
+    class Exited(Exception):
+        """TEST DOUBLE of the hard exit."""
+
+    order: list[str] = []
+    report = SimpleNamespace(
+        header=(False,),
+        freeze=lambda: order.append("freeze"),
+        seal=lambda *a, **k: order.append("seal"),
+    )  # TEST DOUBLE of the exit record
+
+    def hard_exit(code: int) -> None:
+        order.append(f"exit {code}")
+        raise Exited
+
+    def command() -> int:
+        cancel.children.report = report  # type: ignore[assignment]
+        return 0
+
+    row = teardown.Abandoned("stage", "op", 0, 0.0, 0.0)
+    monkeypatch.setattr(teardown, "_ABANDONED", [row])
+    monkeypatch.setattr(main_mod.logging, "shutdown", lambda: order.append("logging"))
+    monkeypatch.setattr(main_mod, "_exit", hard_exit)
+    restores = _keep_restore(monkeypatch)
+    try:
+        with pytest.raises(Exited):
+            main_mod._supervise(command, hard=True)
+    finally:
+        cancel.children.report = None
+        cancel.end()
+        for restore in restores:
+            restore()
+    assert order == ["freeze", "seal", "logging", "exit 0"]
+
+
+def test_without_an_abandonment_the_hard_entry_returns(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Control of the test above: the same body and record double, no abandonment: no `_exit`, no flush."""
+    report = SimpleNamespace(header=(False,), freeze=lambda: None, seal=lambda *a, **k: None)
+
+    def command() -> int:
+        cancel.children.report = report  # type: ignore[assignment]
+        return 0
+
+    monkeypatch.setattr(teardown, "_ABANDONED", [])
+    monkeypatch.setattr(main_mod.logging, "shutdown", lambda: pytest.fail("logging.shutdown without an exit"))
+    monkeypatch.setattr(main_mod, "_exit", lambda code: pytest.fail(f"_exit({code}) without an abandonment"))
+    restores = _keep_restore(monkeypatch)
+    try:
+        assert main_mod._supervise(command, hard=True) == 0
+    finally:
+        cancel.children.report = None
+        for restore in restores:
+            restore()
+
+
 def test_g1_hard_entry_process_does_not_hang_on_a_stuck_non_daemon_thread(tmp_path: Path) -> None:
     start = time.monotonic()
     done = subprocess.run(

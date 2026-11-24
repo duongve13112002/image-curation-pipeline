@@ -1,6 +1,6 @@
 # T-HANG: blocking waits without a timeout (T-030 open item 10, decision 464)
 
-Status: **Step 0 and audit only; no code changed.** Base `59620f7` (branch `hang`). Written 2026-11-24.
+Status: **build done, waiting for review** (turns 1 and 2 below; checkpoint `6a18c46d` plus the turn-2 delta, not committed). Step 0 written on base `59620f7` (branch `hang`), 2026-11-24.
 R-IDs: R-031, R-040. Decisions: 92, 418, 445, 464.
 
 ## Brief header
@@ -155,6 +155,33 @@ Checks (actual): ruff check clean ("All checks passed!") on the 12 changed files
 not_run (budget): mypy win32/linux; targeted mutants; remaining suites `tests/decode`, rest of `tests/gpu_pass`, `tests/storage`, timing/teardown tests; R1/R3/R4 hostile behavioural tests (`devices._run`, `timing.stop`, `layer.prefetch`); `docs/note/N210` + index, `docs/execution.md` (hard entry), `docs/implementation-notes.md`, `waits.py` `goes_to`; Configuration audit rows; `tree/` rg re-run (the gate now covers `src/curation/concepts/tree/`: 0 findings there). Configs sweep and `test_config_key_effect`: no `configs/` key or comment changed. Linux POSIX paths: Win32 host.
 T-032 at its merge: the gate test fails on any new unlisted wait; re-check the new probe-stage files under `src/curation/` that branch `t032` adds (not read here).
 
+## Build turn 2 (2026-11-24, base checkpoint `6a18c46d`)
+
+Progress 1: R1/R3/R4 hostile tests written (`tests/cli/test_fix3x2_findings.py`, `test_r1_sampler_stop_*`, `test_r3_prefetch_release_*`, `test_r4_vram_probe_*`: `_HostileCommand` double, received `_Hostile` failures, 0 owner hooks, raise within 0.2 s): **pass on the current bytes, so no source defect and no source change** (item 10 is closed by the tests; mutants M7-M9 show each guards its site). Next: answers (a), (b).
+Progress 2: (a) the gate now also flags `await_settled(..., lambda: None)`; `teardown.join_in_command` is allowlisted `safety-bound`; `docs/execution.md` states the heartbeat bound holds inside a command only. (b) `cli/main.py`: the abandoned-worker branch is split from the unsettled-children branch and runs `logging.shutdown()` after the exit record and notice writer, then `_exit(status)`; `_hard_end` also flushes `logging` before `_exit(1)`. The two `logging.shutdown` sites are allowlisted. Skipped library `atexit` handlers (source-verified, N210): `multiprocessing.util._exit_function`, `weakref.finalize._exitfunc`, `concurrent.futures` `_python_exit` (the point), `pyarrow.fs.ensure_s3_finalized`, `PIL.Image` `core.clear_cache`; `rg atexit src` finds none of the project's own. Tests: `test_an_abandoned_worker_ends_the_hard_entry_after_record_and_logging` (order freeze, seal, logging, exit 0) and its control `test_without_an_abandonment_the_hard_entry_returns`.
+Progress 3: N210 note + index row; docs: `docs/execution.md` (2 bullets in Ctrl-C), `docs/implementation-notes.md` (T-HANG section), `waits.py` `goes_to` of `runtime.teardown_timeout_s`, `configs/curation.example.yaml:42` comment (a `configs/` comment changed, so `tests/profile` including `test_config_key_effect.py` and the profile sweep ran; no value changed). mypy, ruff, format clean. Mutants 10/10 killed.
+
+### Checks (turn 2, exact)
+
+- `ruff check` (14 files): `All checks passed!`; `ruff format --check`: `14 files already formatted` (after 3 manual reflows).
+- `mypy --platform win32` and `--platform linux` (14 files): `Success: no issues found in 14 source files` (both).
+- New and hostile tests: `tests/test_hang_bounds.py tests/test_unbounded_waits.py tests/cli/test_fix3x2_findings.py`: 44 passed in 9.02 s (before the last reflows; re-run in the suite below).
+- Mutants (`.tmp/T-HANG/mutants.py`, overlay copy of `src/curation`, 4.6 MB, `-o pythonpath=<copy>`; `mutants.log`): M1 `await_settled` kind swapped: killed (by the 300 s runner timeout: the swapped `Cancelled` is a `KeyboardInterrupt` and stalled the pytest session; no process left, checked by PID listing); M2 `exit_settled` swallows without in-flight: killed; M3 ledger back to `except Exception`: killed; M4 drop `not cancel.forced()`: killed (`test_curate_fix7`); M5 drop `logging.shutdown()`: killed; M6 invert the abandoned test: killed; M7/M8/M9 drop `describe_error=detached_describe` at `timing.stop`, `layer.prefetch`, `devices._run`: killed; M10 skip `_hard_end` on the body-error route: killed (subprocess test). **10/10.** A first run without the `-o pythonpath` override tested the worktree bytes (pyproject `pythonpath = ["src"]` wins over `PYTHONPATH`): discarded.
+- **Suite result** (`test_slot.py`, `-n 2`, final bytes): `tests/test_hang_bounds.py tests/test_unbounded_waits.py tests/cli tests/profile tests/gpu_pass tests/storage tests/stages` (decode tests live in `tests/stages`; there is no `tests/decode`, a first launch naming it collected nothing and was discarded; `tests/profile` holds the profile sweep and `test_config_key_effect.py`; timing is `tests/gpu_pass/test_timing.py`): **4681 passed, 27 skipped, 0 failed** in 1251.57 s. Not re-run in turn 2 (modules unchanged since the turn-1 run): `tests/dedup`, `tests/vlm`. not_run: `tests/concepts`, `tests/review`, `tests/router`, `tests/flags`, `tests/ground_truth`, `tests/export` (import `teardown`/`cancel`, changed in turn 1 only by additions; for the PM checkpoint run); digest-pin suites (no pinned digest input changed); Linux runtime (Win32 host).
+
+### Configuration audit
+
+| Key | Validated by | Example profile | Non-default override test | Refusal test | Reach added here |
+|---|---|---|---|---|---|
+| `runtime.teardown_timeout_s` | `local_interval` per stage, `waits.py` `WAIT_KEYS` (`lock`) | `curation.example.yaml:42` `deploy_required`; `curation.dev.example.yaml:21` 0.3 | `tests/test_hang_bounds.py` (0.3 s through `join_bounded`, `Prefetcher(teardown_s=)`, `bind_teardown` for the heartbeats and the G1 child); `tests/profile/test_e2elarge_profiles.py:93` (profile value 0.3 reaches the config) | `tests/gpu_pass/test_worker_boundary.py::test_local_interval_refuses` (None, sentinel, 0, -1, nan, inf, 10**100); `tests/profile/test_wait_limits.py::test_a_wait_the_platform_cannot_take_is_refused_at_load_naming_the_key[runtime.teardown_timeout_s]`; missing key: `tests/profile/test_t030p3_schedule_profile.py:65` | G1 sweep, G2 settles, G4 join, G5 joins (command clock) |
+| `storage.map_timeout_s` | same | `:55` `deploy_required` | unchanged (`test_e2elarge_profiles.py:93`, 1.7) | same files, `[storage.map_timeout_s]` | none (semantics unchanged) |
+| `vlm.backends.<n>.timeout_s` | `waits.py` | `:473` | unchanged | unchanged | none: G6 stayed allowlisted, G7 fixed without a timeout |
+| new keys | none | n/a | n/a | n/a | n/a |
+
+Retained literals in the changed path: `POLL_S` (cancel, heartbeat of `wait_due`, safety-bound, existing); `oc.EXIT_REFUSED` (protocol-bound exit code 1); test-only `SECONDS = 0.3`, `SLACK = 1.5`, 5.0 s double waits. None added to `src/` as a deployment value.
+
+T-032 merge re-check list: every file branch `t032` adds or changes under `src/curation/` (not read; the gate fails on any unlisted wait there); `tests/unbounded_waits.json` rows of a changed file.
+
 ## Noticed, not done
 
 - `timing.py:319` and the other owner `rank` sites: identity inferred, to be confirmed (Q3).
@@ -163,7 +190,7 @@ T-032 at its merge: the gate test fails on any new unlisted wait; re-check the n
 
 ## Handoff
 
-- **Current status:** build partial: steps 3, 4, 6 done and green on the tested suites; steps 1 (note only), 5 and the finish-line extras open.
-- **What was already done:** helper, G1, G2, G4, G5, G7 fixes, G3/G6 classified, gate + allowlist, 16 stuck-peer/gate tests; 1443 passed on the affected suites.
-- **What the next agent must do:** mypy (win32, linux), 3-10 mutants on the changed lines, R1/R3/R4 hostile tests (pattern `tests/cli/test_fix3x2_findings.py:420`), remaining suites, N210 + docs, Configuration audit rows.
-- **What must not be repeated:** do not add a key or type a value; do not re-derive the CPython claims (lines above); do not re-scan by hand (the gate is the list).
+- **Current status:** build complete for review: plan steps 1-6 done, finish line met (see turn 2 checks and the suite result); not committed.
+- **What was already done:** helper and fixes G1, G2, G4, G5, G7; G3/G6 classified; gate + 50-row allowlist; stuck-peer tests per G1-G5, G7 and the (b) exit; R1/R3/R4 hostile tests (no defect); N210; docs; Configuration audit; 10/10 mutants; ruff, format, mypy win32 + linux clean.
+- **What the next agent must do:** review the delta `6a18c46d..` and turn 1 (`8bbf7333..6a18c46d`) as one change (high-risk: process lifecycle, so pre-mortem and two reviewers); at the T-032 merge, run the gate and classify new rows.
+- **What must not be repeated:** do not add a key or type a value; do not re-derive the CPython claims (N210); do not re-scan by hand (the gate is the list); run mutants with `-o pythonpath=<copy>` (pyproject `pythonpath` otherwise tests the worktree).
