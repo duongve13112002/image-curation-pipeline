@@ -38,6 +38,7 @@ from .policy import (
     Verdict,
     apply_verdicts,
     decide,
+    decide_reviewed,
     lead_verdict,
 )
 from .settings import FOLDER, DecisionSettings
@@ -256,9 +257,10 @@ def decide_shard(data: ShardData, source_id: str, ctx: _Ctx) -> tuple[pa.Table, 
         occ = occurrence(row["source_id"], row["relative_path"])
         cluster = by_path.get(row["relative_path"])
         facts, route = _facts(row, data, cluster, rep_content, ctx)
-        d = decide(facts, ctx.policy)
         path_key = (row["source_id"], row["relative_path"])
         v_rows = ctx.verdicts.get((*path_key, row["content_id"]), ())
+        # a stored verdict always wins over a probe outcome (T-032 step 7): a judged item gets the probe-off decision
+        d = decide_reviewed(facts, ctx.policy) if v_rows else decide(facts, ctx.policy)
         # a verdict names this path but judged other bytes: it says nothing about these pixels, so it is reported and the
         # item stays queued (a re-crawl must never turn an old `reject` into a removal of a new image)
         other_content = not v_rows and path_key in ctx.verdict_paths

@@ -260,6 +260,21 @@ def decide(f: Facts, p: Policy) -> Decision:
     return replace(d, flags=tuple(sorted(flags)))
 
 
+def decide_reviewed(f: Facts, p: Policy) -> Decision:
+    """T-032 step 7 (R-002, R-034): the decision of an occurrence with a stored review verdict. A verdict reaches only an
+    item the policy queues (review or kept `uncertain`), so a probe outcome that settles doubt (use C) or calls the own
+    concept absent (use A) would skip the verdict and let a model signal undo a judge. A judged item therefore gets the
+    probe-off decision: no uses B and C (`probe=None`), and an S6 band `absent` whose second signal was the probe is the
+    band S6 gives with the probe off (`uncertain`, `router/bands.py`; S7 skipped the row, so its own concept stays doubt,
+    never a loss). An item the probe never touched decides exactly as `decide`."""
+    r = f.route
+    if p.probe is None and (r is None or r.absent_by != BY_PROBE):
+        return decide(f, p)
+    if r is not None and r.absent_by == BY_PROBE:
+        f = replace(f, route=replace(r, band=UNCERTAIN, absent_by=None))
+    return decide(f, replace(p, probe=None))
+
+
 def _keeps(p: Policy, kind: str) -> bool:
     return p.uncertain_action.get(kind) == KEEP_FLAGGED
 
