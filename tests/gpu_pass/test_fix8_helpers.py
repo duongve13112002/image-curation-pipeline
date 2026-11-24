@@ -20,7 +20,10 @@ from typing import Any
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
-from probe_fixture import direct_probe_interpreter  # noqa: F401 - module-scoped fixture registration
+from probe_fixture import (
+    direct_probe_interpreter,  # noqa: F401 - module-scoped fixture registration
+    refuse_custody_kill,
+)
 
 from curation import cancel, teardown, timing
 from curation.external import ExternalCommand
@@ -132,6 +135,7 @@ def test_r8_1_a_terminal_in_the_last_exit_read_is_ranked_and_the_probe_stays_own
         raise interrupt
 
     monkeypatch.setattr(devices, "_read_text", fail_read)
+    refuse_custody_kill(monkeypatch, PermissionError("probe kill refused"))
     monkeypatch.setattr(subprocess, "Popen", FaultPopen)
     try:
         left = _returned(lambda: devices._run(SLEEPER, 0.3))

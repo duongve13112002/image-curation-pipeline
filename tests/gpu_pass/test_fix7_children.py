@@ -20,7 +20,10 @@ from typing import Any
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
-from probe_fixture import direct_probe_interpreter  # noqa: F401 - module-scoped fixture registration
+from probe_fixture import (
+    direct_probe_interpreter,  # noqa: F401 - module-scoped fixture registration
+    refuse_custody_kill,
+)
 
 from curation import cancel, teardown, timing
 from curation.decode import pool
@@ -84,6 +87,7 @@ def test_r7_2_a_probe_that_survives_its_kill_never_stalls_the_caller_behind_a_pi
     bound passes: the caller returns at the bound with the PID named, and no pipe is closed under a live child."""
     started: list[Any] = []
     fault = _fault_popen(started, kill=_raising(PermissionError("probe kill refused")))
+    refuse_custody_kill(monkeypatch, PermissionError("probe kill refused"))
     monkeypatch.setattr(subprocess, "Popen", fault)
     body = Body("r7-2-probe", lambda: devices._run(SLEEPER, 0.15))
     try:
@@ -118,6 +122,7 @@ def test_r7_2_the_vram_report_names_the_probe_not_seen_to_exit(monkeypatch: pyte
         started,
         kill=_raising(PermissionError("probe kill refused")),
     )
+    refuse_custody_kill(monkeypatch, PermissionError("probe kill refused"))
     monkeypatch.setattr(subprocess, "Popen", fault)
     monkeypatch.setattr(devices, "_read_text", _raising(OSError("probe pipe failed")))
     report = SimpleNamespace(after=None, vram_error="")  # TEST DOUBLE of the pass report
@@ -149,6 +154,7 @@ def test_r7_2_a_terminal_in_the_reap_is_ranked_and_never_dropped_behind_the_kill
         kill=_raising(PermissionError("probe kill refused")),
         wait=_raising(terminal),
     )
+    refuse_custody_kill(monkeypatch, PermissionError("probe kill refused"))
     monkeypatch.setattr(subprocess, "Popen", fault)
     monkeypatch.setattr(devices, "_read_text", _raising(OSError("probe pipe failed")))
     try:

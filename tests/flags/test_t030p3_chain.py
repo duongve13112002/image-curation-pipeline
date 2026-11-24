@@ -8,6 +8,8 @@ the reader (`_rep_state`, `_state`); the chain through S6 to S9 is `tests/concep
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, cast
 
@@ -403,19 +405,38 @@ def test_r6_r9_s8_reads_flags_and_the_election_only_when_the_whole_chain_is_curr
 
 
 # ---- property: L0 is the early pass's own resume predicate ------------------------------------------------------
-_BUILT: dict[Path, fx.Lazy] = {}
+@contextmanager
+def early_store(root: Path) -> Iterator[fx.Lazy]:
+    """One early-pass root, its store closed on exit (a store held in a module global kept its eight pool threads alive
+    to the end of the session, which the moto fixture's thread check then reported: T-TESTHYG H2)."""
+    lz = fx.Lazy(root)
+    lz.decode_early()
+    try:
+        yield lz
+    finally:
+        lz.store.close()
+
+
+@pytest.fixture
+def early_root(root: Path) -> Iterator[fx.Lazy]:
+    # a function-scoped fixture runs once per test, not once per Hypothesis example
+    with early_store(root) as lz:
+        yield lz
+
+
+def test_the_early_store_context_closes_its_pools(root: Path) -> None:
+    with early_store(root) as lz:
+        pools = (lz.store.read_pool, lz.store.write_pool)
+        assert not any(pool._state.stopped for pool in pools)
+    assert all(pool._state.stopped for pool in pools)
 
 
 @given(actions=st.lists(st.sampled_from(["keep", "hash", "digest"]), min_size=3, max_size=3))
 def test_property_l0_agrees_with_the_resume_predicate_of_the_early_pass(
-    root: Path, actions: list[str]
+    early_root: fx.Lazy, actions: list[str]
 ) -> None:
     # one store for every example: each example recommits every shard, so none depends on the example before it
-    if root not in _BUILT:
-        lz = fx.Lazy(root)
-        lz.decode_early()
-        _BUILT[root] = lz
-    lz = _BUILT[root]
+    lz = early_root
     spec = early_spec(lz.gpu)
     source = lz.flags_settings.source_ids[0]
     jobs = plan_jobs(lz.store, lz.gpu, [source])

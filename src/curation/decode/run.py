@@ -18,8 +18,17 @@ from curation.storage import ReadOnlyView, StageAdoption, Storage, StorageError,
 from curation.storage.adopt import AdoptRefused
 from curation.storage.completion import StopClock
 from curation.storage.errors import StorageConfigError, StorageKeyError
-from curation.storage.pool import detached_failure
-from curation.teardown import Body, Teardown, attach, observe_preflight, safe_point, wait_ended
+from curation.storage.pool import detached_failure, reserved_failure, same_record
+from curation.teardown import (
+    Body,
+    Teardown,
+    add_note,
+    attach,
+    detached_describe,
+    observe_preflight,
+    safe_point,
+    wait_ended,
+)
 from curation.timing import record_pass
 
 from . import thumbs
@@ -228,10 +237,11 @@ def run_decode_pass(
         del failure
 
 
+_PRESERVED = (PoolError, DecodeConfigError, StorageConfigError, StorageKeyError, AdoptRefused)
+
+
 def _decode_failure(exc: BaseException) -> BaseException:
-    return detached_failure(
-        exc, (PoolError, DecodeConfigError, StorageConfigError, StorageKeyError, AdoptRefused)
-    )
+    return detached_failure(exc, _PRESERVED)
 
 
 def _run_pass(store: Storage, settings: DecodeSettings, *, pool: DecodeBackend | None) -> PassReport:
@@ -282,12 +292,44 @@ def _run_pass(store: Storage, settings: DecodeSettings, *, pool: DecodeBackend |
     primary: BaseException | None = None
     lock = threading.Lock()
 
+    resolved = threading.Event()  # set under `lock` once teardown took the errors: a late projection drops
+
     def fail(exc: BaseException) -> None:
-        stop_clock.stop()
-        stop.set()
-        projected = _decode_failure(exc)
+        # The slot is reserved before the stop, so an error the stop induces in another thread lists after its cause.
+        # The reservation runs no code of the received classes and is the only authority for the slot's rank,
+        # terminal identity, exit code and type (`reserved_failure`, T-CIFIX6 RV1, RV3, RV4). The projection renders
+        # the exception (`str`, `isinstance` through an overridable `__class__`), which may block, fail or lie, so it
+        # runs after the stop, inside the bounded teardown, and only enriches the text: it replaces the reservation
+        # when it is the same record kind, else it, or whatever it raised, is a note on this slot, never a new slot.
+        try:
+            with lock:
+                slot = len(errors)
+                reserved = reserved_failure(exc, _PRESERVED)
+                errors.append(reserved)
+        finally:
+            stop_clock.stop()
+            stop.set()
+        try:
+            projected: BaseException | None = _decode_failure(exc)
+            note = ""
+        except BaseException as failed:  # noqa: BLE001 - a rendering failure is a diagnostic of this slot
+            projected, note = None, f"projection failed: {detached_describe(failed)}"
+        if projected is not None and not same_record(projected, reserved):
+            note = f"projection disagreed: {detached_describe(projected)}"
+            projected = None
         with lock:
-            errors.append(projected)
+            if resolved.is_set():
+                return
+            if projected is not None:
+                # the reservation's chain evidence stays; a note the projection already carries (an exit's payload note
+                # is built by both) is not added again
+                carried = set(getattr(projected, "__notes__", ()))
+                for text in getattr(reserved, "__notes__", ()):
+                    if text not in carried:
+                        add_note(projected, text)
+                errors[slot] = projected
+            else:
+                add_note(reserved, note)
 
     def produce(source_id: str, spec_index: int, place: str) -> None:
         try:
@@ -419,7 +461,10 @@ def _run_pass(store: Storage, settings: DecodeSettings, *, pool: DecodeBackend |
                     ("pass timing", write_timing),
                 ]
             )
-            failure = seq.resolve(errors)  # an error of a producer or consumer keeps its place (D3)
+            with lock:
+                resolved.set()
+                collected = list(errors)
+            failure = seq.resolve(collected)  # an error of a producer or consumer keeps its place (D3)
         except BaseException as raw:
             attach(raw, report)  # an interrupt between two steps: the later steps still ran
             raise
