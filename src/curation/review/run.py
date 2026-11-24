@@ -30,7 +30,7 @@ import time
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -39,6 +39,8 @@ from typing import Any
 
 import pyarrow as pa
 
+from curation import cancel as stops
+from curation import teardown
 from curation.agent_family import barred as family_barred
 from curation.decision.inputs import DecisionInputs
 from curation.decision.settings import DecisionSettings
@@ -438,17 +440,33 @@ class _Runner(ABC):
         )
 
     def dispatch(self) -> None:
+        """T-HANG (W4, W5): a job's own bound (`providers.<n>.timeout_s`) starts at its child, after record and
+        scratch I/O, so the owner never waits on it alone. A recorded stop sets `self.cancel` (every child stops);
+        the jobs are waited for with no cutoff until then and until stop + the published `runtime.teardown_timeout_s`
+        after it (decision 467); a failure waits for the running jobs only until the teardown cutoff. Outside a
+        command (no clock) both waits are for the jobs, as before."""
+        seconds = stops.teardown_seconds()
         total = sum(p.concurrency for p in self.ags.providers)
         futures: dict[Future[tuple[str, str]], tuple[int, ProviderSettings]] = {}
         pool = ThreadPoolExecutor(max_workers=total, thread_name_prefix="review-agent")
         try:
             while True:
+                if stops.requested():
+                    self.cancel.set()
                 if not self.cancel.is_set():
                     self._assign(pool, futures)
                 if not futures:
                     break
-                done, _ = wait(list(futures), return_when=FIRST_COMPLETED)
-                for future in done:
+                pending = list(futures)
+
+                def settled(jobs: list[Future[tuple[str, str]]] = pending) -> bool:
+                    # a job ended, or a stop to pass to the children (`self.cancel`) at the top of the loop
+                    return any(f.done() for f in jobs) or (stops.requested() and not self.cancel.is_set())
+
+                teardown.await_settled(
+                    "review-run", "agent jobs", settled, lambda: stops.stop_cutoff(seconds)
+                )
+                for future in [f for f in pending if f.done()]:
                     n, p = futures.pop(future)
                     outcome, code = future.result()
                     self.inflight.discard(n)
@@ -473,11 +491,22 @@ class _Runner(ABC):
                     ):  # a call the runner itself stopped is not a failed try of the provider
                         self.failures[(n, p.name)] += 1
                         self.last_failure[n] = code
-        except BaseException:
+        except BaseException as exc:
             self.cancel.set()  # stop every child of the pool before the error leaves
+            pool.shutdown(wait=False, cancel_futures=True)
+            entered = time.monotonic()
+            teardown.exit_settled(
+                exc,
+                lambda: teardown.await_settled(
+                    "review-run",
+                    "running agent jobs",
+                    lambda: all(f.done() for f in futures),
+                    lambda: None if seconds is None else teardown.close_deadline(seconds, entered),
+                ),
+            )
             raise
-        finally:
-            pool.shutdown(wait=True, cancel_futures=True)
+        # every job is done: the idle workers are joined at once
+        pool.shutdown(wait=True, cancel_futures=True)
 
     def _assign(
         self, pool: ThreadPoolExecutor, futures: dict[Future[tuple[str, str]], tuple[int, ProviderSettings]]
@@ -497,7 +526,9 @@ class _Runner(ABC):
                 self.inflight.add(batch.number)
                 self.running[p.name] += 1
                 self.report.calls[p.name] = self.report.calls.get(p.name, 0) + 1
-                futures[pool.submit(self._attempt, p, batch, k)] = (batch.number, p)
+                job = pool.submit(self._attempt, p, batch, k)
+                job.add_done_callback(teardown.wake)  # wakes the owner waiting on `cancel.publications`
+                futures[job] = (batch.number, p)
 
     # ---- one call --------------------------------------------------------------------------------------------------
     def _argv(self, p: ProviderSettings, values: Mapping[str, str]) -> list[str]:

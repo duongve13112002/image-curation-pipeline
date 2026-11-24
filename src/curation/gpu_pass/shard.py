@@ -22,6 +22,7 @@ from typing import Any
 import numpy as np
 from PIL import Image
 
+from curation import teardown
 from curation.decode import STAGE as DECODE_STAGE
 from curation.decode import IndexStale
 from curation.decode.thumbs import read_member
@@ -197,7 +198,10 @@ class Prefetcher:
         threads: int,
         depth: int,
         meter: Meter | None = None,
+        *,
+        teardown_s: float,
     ) -> None:
+        self._teardown_s = teardown_s  # runtime.teardown_timeout_s: bounds the producer join (T-HANG G4)
         self._meter = (
             meter  # T-030: decode_s (thread-summed) and decode_wait_s (consumer blocked); evidence only
         )
@@ -254,9 +258,13 @@ class Prefetcher:
         self._thread.start()
         return self
 
-    def __exit__(self, *exc: object) -> None:
+    def __exit__(self, kind: object, value: BaseException | None, tb: object) -> None:
         self._stop.set()
-        self._thread.join()
+        # the producer may sit in one chunk read or decode; a stop polls only between chunks
+        teardown.exit_settled(
+            value,
+            lambda: teardown.join_bounded(self._thread, self._teardown_s, "gpu_pass", "prefetch producer"),
+        )
 
     def __iter__(self) -> Iterator[Chunk]:
         while True:
@@ -398,6 +406,7 @@ class ShardProcessor:
             self._settings.decode_threads,
             self._settings.prefetch_batches,
             meter,
+            teardown_s=self._settings.teardown_timeout_s,
         ) as chunks:
             for chunk in chunks:
                 prepared.ids.extend(chunk.ids)
@@ -441,6 +450,7 @@ class ShardProcessor:
                 self._settings.decode_threads,
                 self._settings.prefetch_batches,
                 meter,
+                teardown_s=self._settings.teardown_timeout_s,
             )
             if prepared is None
             else nullcontext(cached_chunks(prepared, group, chunk_size))

@@ -258,6 +258,11 @@ def bind_teardown(seconds: float) -> None:
         publications.notify_all()
 
 
+def teardown_seconds() -> float | None:
+    """The published command clock (`runtime.teardown_timeout_s`), None outside a command or before `bind_teardown`."""
+    return _state.teardown_timeout_s
+
+
 def forced_deadline() -> float:
     """Before clock publication press three has no wait budget."""
     start = first_stop()

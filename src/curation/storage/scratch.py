@@ -43,6 +43,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Any
 
+from curation import teardown
+
 from .errors import QuotaError, StorageConfigError, StorageError
 from .keys import WINDOWS_MAX_PATH_CHARS
 from .pool import Counters
@@ -173,9 +175,12 @@ class _Heartbeat:
         self._thread.start()
         return self
 
-    def __exit__(self, *exc: object) -> None:
+    def __exit__(self, kind: object, value: BaseException | None, tb: object) -> None:
         self._stop.set()
-        self._thread.join()
+        # a stalled mount can hold the stat or touch: the join is bounded by the command clock (T-HANG G5)
+        teardown.exit_settled(
+            value, lambda: teardown.join_in_command(self._thread, "storage scratch", "claim heartbeat")
+        )
 
 
 class ScratchCache:

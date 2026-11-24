@@ -18,13 +18,14 @@ import json
 import math
 import time
 from collections.abc import Callable, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
 import pyarrow as pa
 
+from curation import cancel, teardown
 from curation.gpu_pass.devices import VramProbe
 from curation.storage import ShardState, Storage
 from curation.storage.keys import shard_id_for
@@ -455,15 +456,32 @@ class _Run:
                         raise DedupError(f"pairs block {b} failed after {attempt + 1} tries: {exc}") from exc
 
         pool = ThreadPoolExecutor(max_workers=pair_workers(s, len(todo)))
+        seconds = s.gpu_pass.teardown_timeout_s  # runtime.teardown_timeout_s (T-HANG G2)
+        futures: list[Future[None]] = []
         try:
-            for future in [pool.submit(one, b) for b in todo]:
-                future.result()
-        except BaseException:
-            pool.shutdown(
-                wait=True, cancel_futures=True
-            )  # stop at the first failure; committed blocks stay valid
+            for b in todo:
+                futures.append(pool.submit(one, b))
+                futures[-1].add_done_callback(teardown.wake)
+            for future in futures:  # in submit order: the first failure stops the stage
+                # no stop: waits for the block (no watchdog, decision 467); a stop bounds it to stop + teardown
+                teardown.await_settled(
+                    PAIRS_STAGE, "pairs block", future.done, lambda: cancel.stop_cutoff(seconds)
+                )
+                future.result()  # done: returns or raises at once
+        except BaseException as exc:
+            pool.shutdown(wait=False, cancel_futures=True)  # committed blocks stay valid
+            entered = time.monotonic()
+            teardown.exit_settled(
+                exc,
+                lambda: teardown.await_settled(
+                    PAIRS_STAGE,
+                    "running pairs blocks",
+                    lambda: all(f.done() for f in futures),
+                    lambda: teardown.close_deadline(seconds, entered),
+                ),
+            )
             raise
-        pool.shutdown(wait=True)
+        pool.shutdown(wait=False)  # every task is done: the idle workers end on their own
 
     # ---- phase 3 -------------------------------------------------------------------------------------------
     def clusters(self) -> PhaseResult:

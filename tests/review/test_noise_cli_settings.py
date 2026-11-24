@@ -183,6 +183,19 @@ def test_pair_runner_sets_cancel_on_interrupt(monkeypatch, tmp_path):
     assert seen[0].is_set()
 
 
+def _interrupt_owner_wait(monkeypatch, run_module, interrupted):
+    """Labelled seam: the dispatch owner wait (`teardown.await_settled` of "agent jobs", T-HANG W4; formerly the
+    module's `concurrent.futures.wait`) raises; the failure-path settle stays real."""
+    real = run_module.teardown.await_settled
+
+    def owner_wait(stage, operation, *args, **kwargs):
+        if operation == "agent jobs":
+            return interrupted()
+        return real(stage, operation, *args, **kwargs)
+
+    monkeypatch.setattr(run_module.teardown, "await_settled", owner_wait)
+
+
 def test_pair_runner_joins_owned_worker_on_interrupt(monkeypatch, tmp_path):
     from curation.review import run as run_module
 
@@ -213,7 +226,7 @@ def test_pair_runner_joins_owned_worker_on_interrupt(monkeypatch, tmp_path):
         raise KeyboardInterrupt
 
     monkeypatch.setattr(concept_review, "PairRunner", Runner)
-    monkeypatch.setattr(run_module, "wait", interrupted)
+    _interrupt_owner_wait(monkeypatch, run_module, interrupted)
     with pytest.raises(KeyboardInterrupt):
         concept_review.run_pair_judge(None, None, "r", tmp_path, {})
     assert events == ["finished"]
@@ -273,7 +286,7 @@ def test_pair_runner_stops_owned_subprocess_on_interrupt(monkeypatch, tmp_path):
         raise KeyboardInterrupt
 
     monkeypatch.setattr(concept_review, "PairRunner", Runner)
-    monkeypatch.setattr(run_module, "wait", interrupted)
+    _interrupt_owner_wait(monkeypatch, run_module, interrupted)
     with pytest.raises(KeyboardInterrupt):
         concept_review.run_pair_judge(None, None, "r", tmp_path, {})
     assert len(pids) == 1 and len(results) == 1

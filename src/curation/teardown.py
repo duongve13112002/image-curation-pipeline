@@ -711,6 +711,92 @@ def wait_ended(
                 return False
 
 
+# T-HANG: the abandonments of `await_settled` in this process, read by the hard entry (`cli/main.py`): an abandoned
+# executor worker is non-daemon and the interpreter's exit joins it without a timeout (docs/note N210).
+_ABANDONED: list[Abandoned] = []
+
+
+def abandoned() -> tuple[Abandoned, ...]:
+    with cancel.publications:
+        return tuple(_ABANDONED)
+
+
+def close_deadline(seconds: float, entered: float) -> float:
+    """The cutoff of an owner join or shutdown that began at `entered` (monotonic): the earlier of the first recorded
+    stop and `entered`, plus `seconds` (`runtime.teardown_timeout_s`, the rule of `storage/layer.py` close). Fixed
+    at entry except that a stop recorded during the wait moves it earlier, never later."""
+    stop = cancel.first_stop()
+    return (entered if stop is None else min(entered, stop)) + seconds
+
+
+def await_settled(
+    stage: str,
+    operation: str,
+    done: Callable[[], bool],
+    deadline: Callable[[], float | None],
+    *,
+    thread_id: int = 0,
+) -> None:
+    """Wait until `done()` (project or stdlib state only: it runs under `cancel.publications`, held from the check
+    to the wait as `_await` does). `deadline` is re-read after every wake; None waits for a stop (no watchdog,
+    decision 467). A completion that does not notify is seen at the `POLL_S` heartbeat. When the deadline is due
+    first, the operation is abandoned: an `Abandoned` row is kept and attached to the raised error, `Cancelled` once
+    a stop is recorded, else `OperationCutoff`. `thread_id` 0: pool tasks with no single thread."""
+    with cancel.publications:
+        while not done():
+            due = deadline()
+            if not cancel.wait_due(cancel.publications, due, heartbeat=POLL_S):
+                assert due is not None  # wait_due returns False only for a due deadline
+                row = Abandoned(stage, operation, thread_id, due, time.monotonic())
+                _ABANDONED.append(row)
+                kind = Cancelled if cancel.requested() else OperationCutoff
+                error = kind(f"{stage}: unsettled {operation} on thread {thread_id} at teardown cutoff")
+                attach(error, row)
+                raise error
+
+
+def join_bounded(thread: threading.Thread, seconds: float, stage: str, operation: str) -> None:
+    """`thread.join()` bounded by `close_deadline(seconds, now)`; `await_settled` raises at the cutoff."""
+    entered = time.monotonic()
+    await_settled(
+        stage,
+        operation,
+        lambda: not thread.is_alive(),
+        lambda: close_deadline(seconds, entered),
+        thread_id=thread.ident or 0,
+    )
+
+
+def join_in_command(thread: threading.Thread, stage: str, operation: str) -> None:
+    """`join_bounded` by the published command clock, for a helper thread whose owner holds no stage settings (the
+    claim heartbeats). Outside a command (no clock: a library call or a unit test) there is no teardown budget and
+    the join waits for the thread, as before (T-HANG, PM decision pending user review)."""
+    seconds = cancel.teardown_seconds()
+    if seconds is None:
+        await_settled(
+            stage, operation, lambda: not thread.is_alive(), lambda: None, thread_id=thread.ident or 0
+        )
+        return
+    join_bounded(thread, seconds, stage, operation)
+
+
+def wake(_: object) -> None:
+    """A future's done callback: owners wait on `publications`, so a completion wakes them at once."""
+    with cancel.publications:
+        cancel.publications.notify_all()
+
+
+def exit_settled(inflight: BaseException | None, settle: Callable[[], None]) -> None:
+    """Run `settle` in an `__exit__` or `except` path. With an exception in flight, a cutoff becomes its note
+    (owner-safe `add_note`, `detached_describe`) and the in-flight one propagates; without one, it is raised."""
+    try:
+        settle()
+    except (OperationCutoff, Cancelled) as cutoff:
+        if inflight is None:
+            raise
+        add_note(inflight, f"teardown: {detached_describe(cutoff)}")
+
+
 @dataclass
 class Teardown:
     """One teardown sequence. `primary`: what the pass body raised, if anything. `diagnostics`: the report's list of
