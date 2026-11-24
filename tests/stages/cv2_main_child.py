@@ -30,12 +30,13 @@ def import_before_guard(conn: Connection, settings: DecodeSettings) -> None:
 def main() -> None:
     root, inp = Path(sys.argv[1]), Path(sys.argv[2])
     settings = h.settings_of(h.profile_values(root, inp))
+    # the worker scratch is a per-test folder, never the checkout's `.tmp` (T-N209)
     if sys.argv[3] == "worker-early":
         from cv2_main_child import import_before_guard as target  # importable by the fresh worker
 
-        pool = DecodePool(settings, workers=1, worker_target=target)
+        pool = DecodePool(settings, workers=1, worker_target=target, scratch=root)
     else:
-        pool = DecodePool(settings, workers=1)
+        pool = DecodePool(settings, workers=1, scratch=root)
     try:
         # junk reaches the OpenCV fallback: the guard is configured in the worker before it says `ready`
         print("ok", pool.submit(b"junk" * 40).result(timeout=240).facts.status)
