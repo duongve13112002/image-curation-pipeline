@@ -15,8 +15,9 @@ invalid answer, malformed body, a 4xx rejection of that pair) that is counted an
 leaves the block uncommitted and ends the stage cleanly; the calls already paid for that block are paid again on the
 rerun (the ledger gives no refunds), which is the price of `pair_block` (profile value: a small block loses less).
 Blocks run one after the other; the requests of one block run concurrently through the client's pool
-(`vlm.backends.<name>.max_concurrency`). A cooperative stop (`curation.cancel`) is read before every block and every
-proof request: the block in flight finishes and commits, no further one is admitted, and `Cancelled` leaves the stage.
+(`vlm.backends.<name>.max_concurrency`). A cooperative stop (`curation.cancel`) is read before every block, every
+proof request and the block's wave after its proof, and before the stage returns: the wave in flight finishes (a block
+whose wave ran commits), no further one is admitted, and `Cancelled` leaves the stage.
 
 The parent owns no result: every result is a committed shard, found again from storage by `open_tree`."""
 
@@ -178,7 +179,12 @@ def run_concept_tree(store: Storage, inputs: TreeInputs, client: VlmClient, *, r
         if report.stopped:
             rep.notes.append("not started: an earlier source stopped the stage")
             continue
+        # safe point: a recorded stop admits no further source, before its pairs are built or read
+        cancel.check(f"{STAGE_RELATIONS} {source.id}")
         _run_source(store, inputs, client, src, rep, run_id, proof)
+    # safe point on every return path (every block done, a single-concept source, a budget stop, a stop recorded
+    # during the last block or the review step): a recorded stop is the shared interruption, never a successful step
+    cancel.check(f"{STAGE_RELATIONS} report")
     return report
 
 
@@ -438,6 +444,9 @@ def _label_block(
     ask = [p for p in block if p not in proof.known]
     got: list[Outcome] = []
     if ask:  # the backend answered: the rest of the block runs concurrently
+        # safe point immediately before the block's wave (T-VLMGATE fix round 1): a stop recorded while the proof was
+        # answered admits no other pair; the block is not committed, so a rerun pays the proof request again
+        cancel.check(f"{STAGE_RELATIONS} block")
         got = client.run([_request(inputs, infos, a, b) for a, b in ask])
         rep.calls_sent += sum(o.attempts_sent for o in got)
     by_pair = {p: proof.known.pop(p) for p in block if p in proof.known}

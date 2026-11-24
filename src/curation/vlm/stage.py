@@ -26,6 +26,7 @@ from typing import Any, Protocol
 
 import pyarrow as pa
 
+from curation import cancel
 from curation.router.artifact import canonical
 from curation.router.inputs import digest_parts
 from curation.storage import ShardState, Storage
@@ -772,7 +773,9 @@ def run_adjudication(
     stored as soon as it returns; a request whose answer is stored is never asked again, whatever changed in S6, the
     calibration or the limits. A stop (spent budget, refused key, backend down, a configuration error) ends the run
     cleanly after storing what the current wave answered and recording the rest of the chunk as unadjudicated; the chunks
-    after it are not run (a resume runs them)."""
+    after it are not run (a resume runs them). A cooperative stop (`curation.cancel`) is read before every request is
+    admitted and after every outcome: the requests in flight finish and their answers are stored, no further one is
+    sent, the owned client is closed and `Cancelled` leaves the stage (decision 466)."""
     calibration = load_calibration(store, settings.calibration_artifact)
     for kind in (
         REQUEST_KINDS
@@ -849,6 +852,9 @@ def run_adjudication(
         run.peak,
         run.idle_waits,
     )
+    # safe point on every return path, after the owned client closed (an empty queue, every chunk resumed, a dispatch
+    # with no outcome, a stop recorded after the last outcome): a recorded stop is the shared interruption, never `done`
+    cancel.check(f"{STAGE} summary")
     return StageSummary(
         shash,
         results,
@@ -985,6 +991,9 @@ class _Feeder:
             prompt, fallback = prompts_of(
                 self._settings, item, self._infos[(item.concept_source_id, item.concept_ordinal)]
             )
+            # safe point (`curation.cancel`, decision 466): a recorded stop admits no further request into the
+            # dispatcher; `_Run.ask` stores what is in flight (`_salvage`) and `Cancelled` leaves the stage
+            cancel.check(f"{STAGE} request")
             self.yielded.append(index)
             yield VlmRequest(
                 request_id=item.call_id,
@@ -1073,6 +1082,8 @@ class _Run:
                     for pos, out in d:
                         self._failed_reads(feeder)
                         self._outcome(feeder.yielded[pos], out, recent, d)
+                        # safe point: the next pull would first send the buffered requests to the free slots
+                        cancel.check(f"{STAGE} dispatch")
                     self._failed_reads(feeder)
                 except BaseException as exc:
                     self._salvage(feeder, d, exc)
