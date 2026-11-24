@@ -11,6 +11,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from curation.ground_truth.keywords import Compare
+from curation.probe.errors import ProbeConfigError
+from curation.probe.settings import DecisionProbe
 from curation.profile.enums import DOUBT_KINDS, REJECT_MIN_JUDGES_FLOOR, UNCERTAIN_ACTIONS
 from curation.profile.sentinels import Sentinel
 from curation.source_mode import effective_mode, folder_of
@@ -64,6 +66,9 @@ class DecisionSettings:
     verdict_schema: str
     config_hash: str  # of the whole profile (written to every decision)
     stage_hash: str  # of the keys S8 reads and of the policy version
+    # T-032 (decision 461): `decision.probe` (uses B and C); None while `concepts.probe.enabled` is false. The keys enter
+    # `stage_hash_input("S8")` through their read rule, so the hash moves with them (no salt change needed)
+    probe: DecisionProbe | None = None
 
     @classmethod
     def from_values(
@@ -128,7 +133,12 @@ class DecisionSettings:
         # Decision 387 (T-UREJECT) keeps v8 the same way: the new required key `decision.user_reject_final` is read by S8, so
         # the hash moves with it, and a profile without the key is refused; no cached decision can be reused across the rule
         stage_hash = "sha256:" + hashlib.sha256(POLICY_SALT + b"\0" + stage_input).hexdigest()
+        try:
+            probe = DecisionProbe.from_values(values)
+        except ProbeConfigError as exc:
+            raise DecisionConfigError(str(exc)) from None
         return cls(
+            probe=probe,
             vlm_present_p_min=present,
             vlm_absent_p_max=absent,
             vlm_candidate_present_p_min=cand_present,

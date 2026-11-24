@@ -869,6 +869,7 @@
         "stats",
         "run",
         "health",
+        "probe",
         "references",
         "tree",
         "max_tags",
@@ -926,6 +927,40 @@
           "properties": {
             "coherence_rank_fraction": {"anyOf": [{"type": "number", "exclusiveMinimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]},
             "min_coherence": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]}
+          }
+        },
+        "probe": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "enabled",
+            "compute",
+            "cpu_processes",
+            "precision",
+            "folds",
+            "min_positives",
+            "negatives_per_concept",
+            "l2",
+            "max_iter",
+            "tolerance",
+            "seed",
+            "concept_block",
+            "calibrator_artifact"
+          ],
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "compute": {"enum": ["gpu", "cpu"]},
+            "cpu_processes": {"type": "integer", "minimum": 1},
+            "precision": {"enum": ["float32", "float64"]},
+            "folds": {"type": "integer", "minimum": 2},
+            "min_positives": {"type": "integer", "minimum": 1},
+            "negatives_per_concept": {"type": "integer", "minimum": 1},
+            "l2": {"type": "number", "exclusiveMinimum": 0},
+            "max_iter": {"type": "integer", "minimum": 1},
+            "tolerance": {"type": "number", "exclusiveMinimum": 0},
+            "seed": {"type": "integer", "minimum": 0},
+            "concept_block": {"type": "integer", "minimum": 1},
+            "calibrator_artifact": {"type": "string", "minLength": 1, "x-curation-kind": "filename"}
           }
         },
         "references": {
@@ -1377,7 +1412,8 @@
         "candidate_recall_target",
         "candidate_strong_p_min",
         "precision_target",
-        "keyword_present_p_min"
+        "keyword_present_p_min",
+        "probe"
       ],
       "properties": {
         "calibrator": {
@@ -1467,7 +1503,39 @@
         "candidate_recall_target": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
         "candidate_strong_p_min": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]},
         "precision_target": {"anyOf": [{"type": "number", "exclusiveMinimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]},
-        "keyword_present_p_min": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]}
+        "keyword_present_p_min": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]},
+        "probe": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["absent"],
+          "properties": {
+            "absent": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["healthy", "unhealthy"],
+              "properties": {
+                "healthy": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["p_own_max", "p_probe_max"],
+                  "properties": {
+                    "p_own_max": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]},
+                    "p_probe_max": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]}
+                  }
+                },
+                "unhealthy": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["p_own_max", "p_probe_max"],
+                  "properties": {
+                    "p_own_max": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]},
+                    "p_probe_max": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]}
+                  }
+                }
+              }
+            }
+          }
+        }
       }
     },
     "vlm": {
@@ -1902,6 +1970,7 @@
         "vlm_absent_p_max",
         "vlm_candidate_present_p_min",
         "vlm_candidate_absent_p_max",
+        "probe",
         "run"
       ],
       "properties": {
@@ -1925,6 +1994,31 @@
         "vlm_absent_p_max": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]},
         "vlm_candidate_present_p_min": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]},
         "vlm_candidate_absent_p_max": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]},
+        "probe": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["doubt_p_max", "confirm_p_min"],
+          "properties": {
+            "doubt_p_max": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["healthy", "unhealthy"],
+              "properties": {
+                "healthy": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]},
+                "unhealthy": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]}
+              }
+            },
+            "confirm_p_min": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["healthy", "unhealthy"],
+              "properties": {
+                "healthy": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]},
+                "unhealthy": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]}
+              }
+            }
+          }
+        },
         "run": {
           "type": "object",
           "additionalProperties": false,
@@ -1990,11 +2084,12 @@
         "false_flag_budget": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["possible_dup_band", "folder_health", "silver"],
+          "required": ["possible_dup_band", "folder_health", "silver", "probe_doubt"],
           "properties": {
             "possible_dup_band": {"type": "number", "minimum": 0, "maximum": 1},
             "folder_health": {"type": "number", "minimum": 0, "maximum": 1},
-            "silver": {"type": "number", "minimum": 0, "maximum": 1}
+            "silver": {"type": "number", "minimum": 0, "maximum": 1},
+            "probe_doubt": {"type": "number", "minimum": 0, "maximum": 1}
           }
         },
         "min_folders_per_class": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["design_required"]}]},

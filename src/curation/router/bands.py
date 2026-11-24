@@ -30,17 +30,33 @@ class Evidence:
     proto_cos_own: (
         float | None
     )  # the second, independent signal of `absent`; None: unavailable (a one-image folder)
+    # T-032: the calibrated out-of-fold probe probability of the own concept (None: probe off, unfitted or no score) and
+    # the own folder's S3 health class, which picks the probe's cuts
+    p_probe: float | None = None
+    healthy: bool = True
+
+
+# protocol-bound: `routing.absent_by`, the second signal that made the band `absent`
+BY_PROTOTYPE, BY_PROBE = "prototype", "probe"
 
 
 def assign_band(s: RouterSettings, e: Evidence) -> str:
-    """Folder mode. `present` needs the calibrated limit; `absent` needs it AND the prototype signal (two independent
+    """Folder mode. `present` needs the calibrated limit; `absent` needs it AND a second signal (two independent
     signals, R-001) and never applies to a multi-keyword concept (the composite alone would lose an image that shows only
     some keywords, decisions 79 and 81): that one is `partial`. A missing signal is never `absent`."""
+    return band_and_signal(s, e)[0]
+
+
+def band_and_signal(s: RouterSettings, e: Evidence) -> tuple[str, str | None]:
+    """(band, the second signal of an `absent` band). The second signal is the prototype (`proto_cos_own` at or below
+    its cut, beside `p_own` at or below `absent_p_max`) or, with the probe on (T-032 use A), the probe (`p_probe` at or
+    below the health class's `p_probe_max`, beside `p_own` at or below its own `p_own_max`). The probe is never paired
+    with the prototype: both read the image embedding and the folder labels, so together they are one signal."""
     p = e.p_own
     if p is not None and s.present_p_min is not None and p >= s.present_p_min:
-        return PRESENT if s.present_auto_accept else UNCERTAIN
+        return (PRESENT if s.present_auto_accept else UNCERTAIN), None
     if e.n_keywords > 1:
-        return PARTIAL
+        return PARTIAL, None
     if (
         p is not None
         and s.absent_p_max is not None
@@ -49,8 +65,17 @@ def assign_band(s: RouterSettings, e: Evidence) -> str:
         and s.absent_proto_cos_max is not None
         and e.proto_cos_own <= s.absent_proto_cos_max
     ):
-        return ABSENT
-    return UNCERTAIN
+        return ABSENT, BY_PROTOTYPE
+    if s.probe is not None and p is not None and e.p_probe is not None:
+        pair = s.probe.of(e.healthy)
+        if (
+            pair.p_own_max is not None
+            and pair.p_probe_max is not None
+            and p <= pair.p_own_max
+            and e.p_probe <= pair.p_probe_max
+        ):
+            return ABSENT, BY_PROBE
+    return UNCERTAIN, None
 
 
 def priority(s: RouterSettings, p_own: float | None) -> float:

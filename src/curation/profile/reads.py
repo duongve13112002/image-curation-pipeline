@@ -204,6 +204,9 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("concepts.health.**", ("S3", "S6"), tolerant_in=("score",), pending=_PEND_S3),
     ReadRule("concepts.references.**", ("S3",), tolerant_in=("score",)),
     ReadRule("concepts.tree.**", ("S3",)),
+    # T-032 (decision 461): the probe stage runs in `score` after S3 and S4; S6 reads its scores and settings (the
+    # calibrator is bound to them), S8 the switch; the fit trains the calibrator on its scores
+    ReadRule("concepts.probe.**", ("S3", "S6", "S8", "FIT")),
     ReadRule("concepts.max_tags", ("S8",)),
     ReadRule("concepts.add_parent_tag", ("S8",)),
     # dedup
@@ -257,6 +260,8 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("router.candidate_recall_target", ("FIT",)),  # the recall `candidate_p_min` is fitted against
     ReadRule("router.keyword_present_p_min", ("S6", "S8")),
     ReadRule("router.precision_target", ("S6", "FIT")),
+    # T-032 (decision 461): use A's cuts; a `fit_from_gt` sentinel is inert (the use never fires), so `route` tolerates it
+    ReadRule("router.probe.**", ("S6",), tolerant_in=("route",)),
     # vlm
     ReadRule("vlm.backends.*.**", bound=True),
     ReadRule("vlm.budget_calls.*", bound=True),
@@ -325,6 +330,8 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("decision.user_reject_final", ("S8",)),  # decision 387: the user's own review reject is final
     ReadRule("decision.run.workers", ("S8",)),
     ReadRule("decision.uncertain_action.**", ("S8",)),  # T-NOREVIEW (decision 291)
+    # T-032 (decision 461): uses B and C; a `fit_from_gt` sentinel is inert, so `decide` tolerates it
+    ReadRule("decision.probe.**", ("S8",), tolerant_in=("decide",)),
     ReadRule("export.untagged_folder", ("S9", "APPLY")),
     # APPLY compares the S9 stage hash (the whole export block) with `exports/latest.json` (T-013b check b)
     ReadRule("export.format", ("S9", "APPLY")),

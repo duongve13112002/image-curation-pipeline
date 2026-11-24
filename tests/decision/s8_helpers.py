@@ -11,6 +11,7 @@ from typing import Any
 
 import pyarrow as pa
 from PIL import Image
+from probe_values import decision_probe_values, probe_values
 
 from curation.decision import DecisionSettings, ShardData, ShardRef
 from curation.decision.inputs import SourceRelations
@@ -47,6 +48,7 @@ def values() -> dict[str, Any]:
             "reject_min_judges": 2,  # decision 375: the floor; the override tests raise it
             "user_reject_final": True,  # decision 387: the profile example value; the key-off tests set false
             "run": {"workers": 2},
+            "probe": decision_probe_values(),  # T-032: inert
         },
         "router": {
             "absent_p_max": 0.1,
@@ -57,7 +59,7 @@ def values() -> dict[str, Any]:
             "blur": {"signals": ["lap_fixed", "iqa"]},
             "nsfw": {"reject_requires_two_models": True},
         },
-        "concepts": {"max_tags": None, "add_parent_tag": False},
+        "concepts": {"max_tags": None, "add_parent_tag": False, "probe": probe_values()},
         "vlm": {
             "max_calls_per_cluster": 4,
             "stage": {"chunk_set": None},  # the unnamed `vlm/N` chunk layout

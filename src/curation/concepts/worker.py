@@ -180,6 +180,14 @@ def _handle(
     cache: _Cache,
 ) -> TaskResult:
     settings = args.settings
+    if not isinstance(task, (TextTask, StatsTask, ScoreTask, RefScoreTask, RefStatsTask, RefNearTask)):
+        # T-032: a probe block (`curation.probe.stage.ProbeTask`) on the same pool, device and lifecycle; imported here
+        # because the probe package imports this one
+        from curation.probe.stage import ProbeTask, run_block
+
+        if isinstance(task, ProbeTask):
+            return run_block(store, task, args.backend_name, device_string(args))
+        raise TypeError(f"unknown S3 task {type(task).__name__}")
     if isinstance(task, TextTask):
         adapter: TextEncoder = host.use(settings.models())[settings.text.model_id]  # type: ignore[assignment]
         budget_mb = settings.gpu.vram_budget_gb * 1024 if args.compute == "gpu" else None

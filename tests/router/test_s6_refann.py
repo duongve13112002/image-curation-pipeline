@@ -45,7 +45,9 @@ REF = [*FIVE, "ref_centroid_z", "ref_max_z", "ref_topm_z"]
 MAIN_PIN = {
     "features": "6c0a8e15acd7716bac008414d5827548ccf726869f3f4d19425d48ac3b13923a",
     # T-ROOTFREE: `router.v3` changes the stage hash, which the routing rows carry; features and states are unchanged
-    "routing": "1c22bce551cc606a9b90f737115b93415e46c32cfcf583c4857bc79f5733b9ed",
+    # T-032: the routing table gains the columns `probe_p` and `absent_by` (null with the probe off), so its bytes
+    # move; the stage hash, features and states stay main's (the probe off routes and hashes as before)
+    "routing": "c14a9120f842bc840a4ad69cd42265f877603586f22896f74bfcd3692cb64bef",
     "stage_hash": "sha256:da04a43d93dc07cb6ab24a8f40bfc57e94124d213c5932e32481e57c1d0b5179",
     "states": "02483c22bac386ebfa6bbe7760d326ed35f1d58c26692ba2bbf60f609f8dd67a",
 }

@@ -133,6 +133,15 @@ READY_VALUES: dict[str, Any] = {
     "router.candidate_strong_p_min": 0.7,  # T-CANDKEYS
     "router.precision_target": 0.95,
     "router.keyword_present_p_min": 0.8,
+    # T-032: the probe cuts (test values; doubt below confirm in each class, as the settings require)
+    "router.probe.absent.healthy.p_own_max": 0.1,
+    "router.probe.absent.healthy.p_probe_max": 0.1,
+    "router.probe.absent.unhealthy.p_own_max": 0.1,
+    "router.probe.absent.unhealthy.p_probe_max": 0.1,
+    "decision.probe.doubt_p_max.healthy": 0.2,
+    "decision.probe.doubt_p_max.unhealthy": 0.2,
+    "decision.probe.confirm_p_min.healthy": 0.9,
+    "decision.probe.confirm_p_min.unhealthy": 0.9,
     "decision.vlm_present_p_min": 0.8,  # T-012 piece 3
     "decision.vlm_absent_p_max": 0.2,
     "decision.vlm_candidate_present_p_min": 0.85,  # T-VLMKINDS: the candidate kind's own pair

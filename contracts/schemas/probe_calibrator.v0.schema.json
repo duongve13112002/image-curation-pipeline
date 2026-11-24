@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "probe_calibrator.v0",
+  "title": "Fitted Platt map of the per-folder probe (out-of-fold logit to p_probe)",
+  "$comment": "T-032 (decision 461): written by `python -m curation.fit.probe --write-artifact` under the data root at concepts.probe.calibrator_artifact, read by S6 (src/curation/probe/calibrator.py `parse_doc`). p_probe = sigmoid(a * logit + b). `sha256` is the canonical body without `sha256`, as in router_calibrator.v0. S6 refuses a file whose `model_id` is not the embedding model S3 scored with, or whose `probe` differs from the profile's concepts.probe result settings (ProbeSettings.view); a missing file is refused only while a probe cut is fitted.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "kind", "a", "b", "model_id", "probe", "evidence", "sha256"],
+  "properties": {
+    "schema": {"const": "probe_calibrator.v0"},
+    "kind": {"const": "platt"},
+    "a": {"type": "number", "exclusiveMinimum": 0},
+    "b": {"type": "number"},
+    "model_id": {"type": "string", "minLength": 1},
+    "probe": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["layout", "precision", "folds", "min_positives", "negatives_per_concept", "l2", "max_iter", "tolerance", "seed"],
+      "properties": {
+        "layout": {"const": "probe.v1"},
+        "precision": {"enum": ["float32", "float64"]},
+        "folds": {"type": "integer", "minimum": 2},
+        "min_positives": {"type": "integer", "minimum": 1},
+        "negatives_per_concept": {"type": "integer", "minimum": 1},
+        "l2": {"type": "number", "exclusiveMinimum": 0},
+        "max_iter": {"type": "integer", "minimum": 1},
+        "tolerance": {"type": "number", "exclusiveMinimum": 0},
+        "seed": {"type": "integer", "minimum": 0}
+      }
+    },
+    "evidence": {
+      "type": "object",
+      "$comment": "the fit report (project-relative path) and run id",
+      "properties": {"report": {"type": "string"}, "run_id": {"type": "string"}}
+    },
+    "sha256": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}
+  }
+}

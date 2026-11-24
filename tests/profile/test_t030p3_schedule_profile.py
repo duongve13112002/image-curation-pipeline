@@ -27,13 +27,17 @@ PINNED = {
 }
 
 
-# Full profile identity includes the deployment clocks. Decision 445 sets only the dev family.
+# Full profile identity includes the deployment clocks. Decision 445 sets only the dev family. T-032 (decision 461)
+# adds the probe keys, so the full identity moves; measured with `.tmp/T-032/pins.py` (tasks/active/T-032.md)
 WITH_CLOCKS = {
-    "configs/curation.example.yaml": "sha256:1a99591cc426f6b626aa1da73201eede2a9795485ea250e888bfd5ed6d7f9071",
-    "configs/curation.dev.example.yaml": "sha256:46c25604d2459124bc657faa56b9479c91e7ce5eb1f48439857a9b9bd9c0dfa2",
-    "configs/curation.server.proposal.yaml": "sha256:8416c23f28ff1cc50fba1c0595f61ee38068b31e675290e34163f38e10f7668b",
-    "configs/curation.dev.e2elarge.yaml": "sha256:7695f8023efbeca51d903c500073512901554b0b70747c35d2fde34f055d811d",
+    "configs/curation.example.yaml": "sha256:ba8c0e30ea7d6cc3580f925ac7f1f4eb0d95b5e886d719c056382a006d5d018e",
+    "configs/curation.dev.example.yaml": "sha256:5e9161ce0e071510ada17f352e6c8fa5ffbeb29cabccbd407ddc32bda1486287",
+    "configs/curation.server.proposal.yaml": "sha256:6780657ad291e2f6dbc1d66d4098916b65332c7f1e57eddd782b8779e12487a3",
+    "configs/curation.dev.e2elarge.yaml": "sha256:32659934282c4c01fdcae79d62fd710245a05f01839549327a683f8eff9c8090",
 }
+# T-032: the keys added after 4abaf2a, removed before the legacy hash, so the D4 claim (an eager profile keeps the hash
+# it had before the schedule key) stays checked: the rest of every shipped profile is byte-identical to 4abaf2a
+LATER_KEYS = (("concepts", "probe"), ("router", "probe"), ("decision", "probe"), ("fit", "false_flag_budget", "probe_doubt"))
 
 
 @pytest.mark.parametrize("name", sorted(PINNED))
@@ -63,6 +67,11 @@ def test_a_shipped_profile_is_eager_and_keeps_its_hash(name: str) -> None:
     assert config.config_hash() == WITH_CLOCKS[name]
     legacy = thaw(hashed_values(config.values))
     del legacy["runtime"]["teardown_timeout_s"], legacy["storage"]["map_timeout_s"]
+    for *parents, leaf in LATER_KEYS:
+        node = legacy
+        for part in parents:
+            node = node[part]
+        del node[leaf]
     assert "sha256:" + hashlib.sha256(canonical_bytes(legacy)).hexdigest() == PINNED[name]
 
 

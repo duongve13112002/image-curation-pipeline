@@ -386,7 +386,21 @@ concepts:
   stats: {mad_scale: 1.4826, concept_block: auto, host_memory_gb: design_required}   # z = (s - median) / (mad_scale * MAD); 1.4826 makes MAD comparable to a standard deviation of a normal distribution; concept_block auto = as many concepts per pass as host_memory_gb holds (R-037: exact median and MAD, several passes when needed)
   run: {compute: gpu, cpu_processes: 1, score_block: 1024, shard_timeout_s: design_required, worker_stop_s: design_required, overlap: true, parent_threads: 2}   # S3 workers: gpu uses runtime.gpus (never a CPU fallback), cpu is a profile choice for tests and small runs; score_block = images per matrix product (a resource bound); overlap: true starts every S3 step as soon as what it reads is done (false: one step at a time, same results); parent_threads = threads of the parent-side steps (example value)
   health: {coherence_rank_fraction: fit_from_gt, min_coherence: fit_from_gt}   # ranks as a fraction of the concept count
-  references:                            # reference images of the concepts (T-REFINFO B3, B4; docs/stages/S3-concept-scores.md)
+  probe:                                 # T-032 (decision 461): per-folder linear probe on the frozen S2 vectors (docs/stages/S3-concept-scores.md); runs in `score` after S3 and S4
+    enabled: false                       # false: no probe stage; S6 and S8 decide exactly as before T-032
+    compute: gpu                         # gpu: the devices of runtime.gpus (one or several, the S3 pool); cpu: cpu_processes workers (tests, small runs); never a fallback
+    cpu_processes: 1                     # worker processes when compute is cpu (resource bound, example value)
+    precision: float64                   # solver width; float32 is faster on consumer GPUs (design value, PM decision pending user review)
+    folds: 5                             # cross-fit folds; a near-duplicate cluster stays in one fold (design value)
+    min_positives: 3                     # training positives a fold model needs; fewer: the fold's images get a null probe score (design value)
+    negatives_per_concept: 400           # negatives sampled from other folders of the source, never a member's near-duplicate (design value, bounded work: R-032)
+    l2: 0.01                             # ridge strength; with unit vectors it also sets the solver's convergence speed (design value, PM decision pending user review)
+    max_iter: 3000                       # solver iterations; past it without convergence the block fails (never a silent model)
+    tolerance: 1.0e-5                    # largest absolute gradient component at convergence
+    seed: 0                              # folds and negative sampling
+    concept_block: 32                    # concepts per worker task and shard: bounds memory (block models x block rows floats, about 3 matrices)
+    calibrator_artifact: probe_calibrator.json   # `probe_calibrator.v0` written by `python -m curation.fit.probe`, a plain name under the data root
+  references:                           # reference images of the concepts (T-REFINFO B3, B4; docs/stages/S3-concept-scores.md)
     outlier_z: fit_from_reference_outliers   # a reference is `far` when its leave-one-out robust z is below -outlier_z; the sentinel = no `far` verdict yet (references are listed with their statistics, never dropped, R-004)
     top_m: 3                             # ref_topm = mean of an image's top_m cosines to a concept's selected references; an example value, varied by experiment E1 (PM decision pending user review)
     ann:                                 # reference candidates; never all pairs (R-032): exact blocked search below exact_below_references, FAISS at or above it, candidates rescored exactly
@@ -455,6 +469,10 @@ router:                                  # S6: calibrated p_present per (image, 
   candidate_recall_target: 0.975         # T-CANDKEYS (decisions 244, 246, 254): the recall `candidate_p_min` is fitted against, 0.975 in every example profile; decision.recall_target stays the target of every other fit
   candidate_strong_p_min: fit_from_gt    # T-CANDKEYS (decision 242): S8's retag evidence, a precision cut fitted on the candidate pairs at precision_target; while a sentinel, S8 sends every candidate that needs score evidence to review
   precision_target: fit_from_gt
+  probe:                                 # T-032 use A, per S3 health class: absent when p_own <= p_own_max AND p_probe <= p_probe_max (two signals, single-keyword concepts only); fitted by `python -m curation.fit.probe`, inert as sentinels
+    absent:
+      healthy: {p_own_max: fit_from_gt, p_probe_max: fit_from_gt}
+      unhealthy: {p_own_max: fit_from_gt, p_probe_max: fit_from_gt}
   keyword_present_p_min: fit_from_gt    # decisions 79, 81: per-keyword p_present for a partial-match image (composite check not passed)
 
 vlm:
@@ -700,11 +718,14 @@ decision:
   # T-VLMKINDS: the two cuts above are the OWN kind's; the candidate kind has its own pair on its own calibration's scale (a sentinel leaves every asked candidate `UNCERTAIN`, so review)
   vlm_candidate_present_p_min: fit_from_gt
   vlm_candidate_absent_p_max: fit_from_gt
+  probe:                                 # T-032 uses B (flag a kept image at or below doubt_p_max: PROBE_DOUBT) and C (keep an uncertain image unflagged at or above confirm_p_min: PROBE_CONFIRMED), per S3 health class; fitted by `python -m curation.fit.probe`, inert as sentinels
+    doubt_p_max: {healthy: fit_from_gt, unhealthy: fit_from_gt}
+    confirm_p_min: {healthy: fit_from_gt, unhealthy: fit_from_gt}
   run: {workers: 4}                      # decode shards decided in parallel (resource bound, example value)
 
 fit:                                     # `fit` mode (docs/execution.md, T-022a); the recall target is decision.recall_target above
   # T-FFBUDGET (decision 298): each fit's own false-flag budget, never decision.review_budget_fraction (the doubt rate). possible_dup_band: the share of contents the flagged `possible` edges send to review (dedup fit); folder_health: the share of clean folders the health gate flags (folder-health fit). Both 0.05, copied from decision.review_budget_fraction above so behaviour is unchanged (PM decision pending user review). silver (T-SILVERKEY, decision 313): the share of valid gold pairs whose two answer orders may differ on the concept in the silver teacher's gold check; 0.05 given by the PM
-  false_flag_budget: {possible_dup_band: 0.05, folder_health: 0.05, silver: 0.05}
+  false_flag_budget: {possible_dup_band: 0.05, folder_health: 0.05, silver: 0.05, probe_doubt: 0.05}   # probe_doubt (T-032): share of present images use B may flag PROBE_DOUBT (a user budget like the others, PM decision pending user review)
   dup_merge_precision_min: 0.99         # experiment A7: merge precision of near-duplicate pairs; 0.99 is the figure of docs/stages/S4-dedup.md ("target merge precision of at least 99% [A]"), a design value (PM decision pending user review)
   min_folders_per_class: design_required # smallest number of clean and of mixed folders per split for the folder-health fit; below it the fit reports not_run with the counts
   confirm: point_estimate                # point_estimate | ci_lower: the test split confirms a value when its point estimate (or the lower bound of its interval) meets the target

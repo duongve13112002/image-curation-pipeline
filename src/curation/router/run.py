@@ -22,12 +22,13 @@ import pyarrow.compute as pc
 
 from curation.concepts.tables import FOUND_ANN
 from curation.dedup.stagehash import library_versions
+from curation.probe.calibrator import ProbeCalibrator, load_probe_calibrator
 from curation.source_mode import is_concept_folder
 from curation.storage import ShardState, Storage
 from curation.storage.keys import shard_id_for
 
 from .artifact import canonical
-from .bands import GENERAL_ONLY, PARTIAL, UNCERTAIN, Evidence, assign_band, present_by_score, priority
+from .bands import GENERAL_ONLY, PARTIAL, UNCERTAIN, Evidence, band_and_signal, present_by_score, priority
 from .calibrator import Calibrator, ReferenceCalibrator, load_calibrator, load_reference_calibrator
 from .errors import RouterInputError, RouterPopulationError
 from .inputs import RouterInputs, check_health, digest_parts, free_shard_id, route_shard_id
@@ -53,6 +54,8 @@ from .tables import (
 # directly in a folder-mode root, and every representative of a folder-mode source without a concept, takes the
 # free-style row
 CODE_VERSION = "router.v3"
+# protocol-bound (T-032): the version of the probe hook (use A, `probe_p`); in the hash only while the probe is on
+PROBE_HOOK_VERSION = "router-probe.v1"
 RELATIONS_ABSENT = "RELATIONS_ABSENT"  # protocol-bound: stage warning code (contracts/README.md, Warnings)
 REPRESENTATIVE_UNROUTED = "REPRESENTATIVE_UNROUTED"  # protocol-bound: a representative no score shard claimed
 ORPHAN_SOURCE = "*"  # protocol-bound: the index `source_id` of the shard of unrouted representatives
@@ -101,7 +104,12 @@ class RouterSummary:
         return dict(out)
 
 
-def stage_hash(s: RouterSettings, cal: Calibrator | None, refcal: ReferenceCalibrator | None = None) -> str:
+def stage_hash(
+    s: RouterSettings,
+    cal: Calibrator | None,
+    refcal: ReferenceCalibrator | None = None,
+    probe_cal: ProbeCalibrator | None = None,
+) -> str:
     ref = s.reference
     body = {
         "stage": STAGE,
@@ -148,6 +156,13 @@ def stage_hash(s: RouterSettings, cal: Calibrator | None, refcal: ReferenceCalib
         },
         "libraries": library_versions("numpy", "pyarrow"),
     }
+    if s.probe is not None:
+        # T-032: only while the probe is on, so a profile with it off hashes exactly as before
+        body["probe"] = {
+            **s.probe.view(),
+            "calibrator": None if probe_cal is None else probe_cal.sha256,
+            "code_version": PROBE_HOOK_VERSION,
+        }
     import hashlib
 
     return "sha256:" + hashlib.sha256(canonical(body)).hexdigest()
@@ -197,6 +212,8 @@ class RoutingPlan:
     related: dict[str, Any]
     warnings: list[str]
     jobs: list[tuple[str, str | None, str, str]]  # (source, S3 shard or None, route shard id, input digest)
+    # T-032: None while the probe is off or its calibrator is not fitted
+    probe_cal: ProbeCalibrator | None = None
 
 
 def plan_routing(
@@ -219,7 +236,21 @@ def plan_routing(
         cal = load_calibrator(store, settings, model_id=inputs.model_id())
         if settings.reference is not None:
             refcal = load_reference_calibrator(store, settings, model_id=inputs.model_id())
-    shash = stage_hash(settings, cal, refcal)
+    probe_cal: ProbeCalibrator | None = None
+    if settings.probe is not None:
+        if probe_source(inputs) is None:
+            raise RouterInputError(
+                "concepts.probe.enabled is true but S6 was given no probe scores (StorageInputs.probe): a wiring "
+                "defect, never a silent run without the probe"
+            )
+        if folder_sources:
+            probe_cal = load_probe_calibrator(
+                store,
+                settings.probe.stage,
+                model_id=inputs.model_id(),
+                required=settings.probe_calibrator_required,
+            )
+    shash = stage_hash(settings, cal, refcal, probe_cal)
     base_digest = inputs.digest()
     reps = inputs.representatives() if read_representatives else None
     reps_by_source: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -249,12 +280,21 @@ def plan_routing(
                     # T-REFINFO B5: the `reference_scores` attempt of the shard, or "none" while the source has no
                     # references; only when S6 reads them, so a profile that does not hashes exactly as before
                     parts.append(f"references:{inputs.reference_attempt(src.id, shard) or 'none'}")
+                probe = probe_source(inputs)
+                if settings.probe is not None and probe is not None:
+                    # T-032: the probe plan and block attempts of the source; only while the probe is on
+                    parts.append(f"probe:{probe.digest(src.id)}")
                 jobs.append((src.id, shard, route_shard_id(src.id, shard), digest_parts(*parts)))
         else:
             jobs.append((src.id, None, free_shard_id(src.id), digest_parts(base_digest, src.id, "free")))
     return RoutingPlan(
-        ctxs, cal, refcal, shash, base_digest, reps, dict(reps_by_source), related, warnings, jobs
+        ctxs, cal, refcal, shash, base_digest, reps, dict(reps_by_source), related, warnings, jobs, probe_cal
     )
+
+
+def probe_source(inputs: RouterInputs) -> Any:
+    """The probe scores S6 reads (`curation.probe.reader.ProbeScores`), or None when the inputs carry none (T-032)."""
+    return getattr(inputs, "probe", None)
 
 
 def routing_current(
@@ -355,6 +395,7 @@ def run_router(
                 sid,
                 s3_shard,
                 refcal=refcal,
+                probe_cal=plan.probe_cal,
             )
         counts: dict[str, int] = defaultdict(int)
         for r in rows:
@@ -782,6 +823,7 @@ def route_shard(
     s3_shard: str,
     *,
     refcal: ReferenceCalibrator | None = None,
+    probe_cal: ProbeCalibrator | None = None,
 ) -> list[RoutingRow]:
     if (refcal is None) != (s.reference is None):
         raise RouterInputError(
@@ -833,11 +875,18 @@ def route_shard(
     if refcal is not None:
         for p in pend:  # the candidate order of `concept_pairs`, whichever head scored each
             p.cand_p = {o: p.cand_p[o] for o, _, _ in p.cand_feats}
+    # T-032: the calibrated out-of-fold probe probability of each own pair (None while the probe is off or unfitted)
+    logits: Mapping[tuple[str, int], float | None] = {}
+    probe = probe_source(inputs)
+    if s.probe is not None and probe_cal is not None and probe is not None:
+        logits = probe.logits(source_id)
     # bands
     rows: list[RoutingRow] = []
     partial: list[tuple[_Pending, RoutingRow]] = []
     for p in pend:
         rep = p.rep
+        absent_by: str | None = None
+        p_probe: float | None = None
         if p.ordinal is None or p.n_keywords is None:
             band, folder_review = (
                 "uncertain",
@@ -846,8 +895,13 @@ def route_shard(
             n_kw = None
         else:
             n_kw = p.n_keywords
-            band = assign_band(s.branch(p.own_ref), Evidence(n_kw, p.p_own, p.proto_cos))
-            folder_review = not ctx.healthy.get(p.ordinal, True)
+            healthy = ctx.healthy.get(p.ordinal, True)
+            if probe_cal is not None:
+                p_probe = probe_cal.p(logits.get((rep["content_id"], p.ordinal)))
+            band, absent_by = band_and_signal(
+                s.branch(p.own_ref), Evidence(n_kw, p.p_own, p.proto_cos, p_probe, healthy)
+            )
+            folder_review = not healthy
         row = RoutingRow(
             cluster_id=rep["cluster_id"],
             content_id=rep["content_id"],
@@ -862,6 +916,8 @@ def route_shard(
             folder_review=folder_review,
             candidates=_candidates(s, ctxs, related, p, source_id),
             model_id=cal.model_id,
+            probe_p=p_probe,
+            absent_by=absent_by,
         )
         rows.append(row)
         if band == PARTIAL:

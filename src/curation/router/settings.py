@@ -7,6 +7,8 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from typing import Any
 
+from curation.probe.errors import ProbeConfigError
+from curation.probe.settings import DecisionProbe, RouterProbe
 from curation.profile.model import ROUTER_FEATURES
 from curation.profile.sentinels import Sentinel
 
@@ -68,6 +70,10 @@ class RouterSettings:
     reference_ann: bool
     # router.reference (T-REFFALLBACK, decision 292); None: references off, every pair takes the head and cuts above
     reference: ReferenceSettings | None = None
+    # T-032 (decision 461): `router.probe` with the stage settings; None while `concepts.probe.enabled` is false
+    probe: RouterProbe | None = None
+    # T-032: a probe cut (use A here, B or C in S8) is fitted, so the probe calibrator file must exist
+    probe_calibrator_required: bool = False
 
     @property
     def reads_references(self) -> bool:
@@ -165,6 +171,17 @@ class RouterSettings:
                 f"runtime.cpu_workers must be 'auto' or an integer >= 1, got {workers_raw!r}"
             )
         concepts = _block(values, "concepts")
+        try:
+            probe = RouterProbe.from_values(values)
+            decision_probe = DecisionProbe.from_values(values)
+        except ProbeConfigError as exc:
+            raise RouterConfigError(str(exc)) from None
+        decision_cuts = (
+            ()
+            if decision_probe is None
+            else (*decision_probe.doubt_p_max.view().values(), *decision_probe.confirm_p_min.view().values())
+        )
+        probe_required = probe is not None and (probe.any_fitted or any(v is not None for v in decision_cuts))
         return cls(
             kind=kind,
             features=features,
@@ -183,6 +200,8 @@ class RouterSettings:
             workers=workers,
             reference_ann=reference_ann,
             reference=reference,
+            probe=probe,
+            probe_calibrator_required=probe_required,
         )
 
     @classmethod
