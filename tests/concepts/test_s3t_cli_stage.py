@@ -17,6 +17,7 @@ from curation import cancel
 from curation.cli import compose
 from curation.cli import outcome as oc
 from curation.cli.compose import run_tree_stage
+from curation.concepts import compute
 from curation.concepts.tree.plan import pairs_stage_hash, relations_stage_hash
 from curation.concepts.tree.reader import locate
 from curation.concepts.tree.relations import STAGE_RELATIONS
@@ -90,7 +91,7 @@ def test_a_stop_recorded_after_a_block_admits_no_further_block_and_reports_the_i
     """F1 (fix round 1): a cooperative stop recorded when the first block commits. The block in flight finished and
     stays committed; no request of the next block (nor of a proof) is admitted; the client is closed; the step
     reports the shared interruption; the rerun resumes at the second block."""
-    real_commit = tree_run.commit_shard
+    real_commit = compute.commit_shard  # the name tree_run imports; patched there by attribute name below
     commits: list[str] = []
 
     def commit_then_stop(store: Any, stage: str, shard: str, *a: Any, **k: Any) -> Any:
