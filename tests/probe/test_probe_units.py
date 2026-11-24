@@ -99,7 +99,9 @@ def test_block_models_and_targets() -> None:
     assert y.tolist() == [[0, 1, 1, 0]] and np.allclose(s.sum(axis=1), 1.0) and s[0, 1] == s[0, 2] == 0.25
 
 
-def _fixture(n: int = 120, d: int = 16, m: int = 3, seed: int = 0) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def _fixture(
+    n: int = 120, d: int = 16, m: int = 3, seed: int = 0
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     rng = np.random.default_rng(seed)
     x = rng.normal(size=(n, d))
     x /= np.linalg.norm(x, axis=1)[:, None]

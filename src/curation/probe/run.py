@@ -141,11 +141,16 @@ def _source_nodes(
         tasks: list[Any] = []
         ordinals, plan_attempt = src.ordinals, state.attempt_id
         for lo, hi in blocks_of(ordinals, probe.concept_block):
-            shard, digest = block_shard_id(src.source_id, lo, hi), block_digest(plan_attempt, ordinals, lo, hi)
+            shard, digest = (
+                block_shard_id(src.source_id, lo, hi),
+                block_digest(plan_attempt, ordinals, lo, hi),
+            )
             if store.resume_check(STAGE_BLOCK, shard, shash, digest).done:
                 counts["blocks_resumed"] = counts.get("blocks_resumed", 0) + 1
                 continue
-            tasks.append(ProbeTask(src, pshard, plan_attempt, shard, digest, shash, lo, hi, probe, dim, budget))
+            tasks.append(
+                ProbeTask(src, pshard, plan_attempt, shard, digest, shash, lo, hi, probe, dim, budget)
+            )
         counts["blocks_queued"] = len(tasks)
         return tasks
 

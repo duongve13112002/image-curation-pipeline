@@ -65,14 +65,20 @@ def probe_rows(table: pa.Table) -> tuple[list[dict[str, object]], Counter[str]]:
             )
     keys = [(r["source_id"], r["relative_path"]) for r in out]
     if len(keys) != len(set(keys)):
-        raise SystemExit("the label table holds one (source_id, relative_path) twice: it is not one corpus build")
+        raise SystemExit(
+            "the label table holds one (source_id, relative_path) twice: it is not one corpus build"
+        )
     return out, skipped
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="python -m experiments.e2elarge.probe_labels", description=__doc__.split("\n\n")[0])
+    ap = argparse.ArgumentParser(
+        prog="python -m experiments.e2elarge.probe_labels", description=__doc__.split("\n\n")[0]
+    )
     ap.add_argument("--label-table", required=True, type=Path)
-    ap.add_argument("--out", required=True, type=Path, help="the labels Parquet to write (inside the project)")
+    ap.add_argument(
+        "--out", required=True, type=Path, help="the labels Parquet to write (inside the project)"
+    )
     args = ap.parse_args(argv)
     root = Path.cwd().resolve()
     out = args.out.resolve()
@@ -82,7 +88,13 @@ def main(argv: list[str] | None = None) -> int:
     out.parent.mkdir(parents=True, exist_ok=True)
     pq.write_table(pa.Table.from_pylist(rows, schema=OUT_SCHEMA), out)
     counts = Counter((r["split"], r["label"]) for r in rows)
-    print({"rows": len(rows), "by_split_label": {f"{s}/{lab}": n for (s, lab), n in sorted(counts.items())}, "skipped": dict(skipped)})
+    print(
+        {
+            "rows": len(rows),
+            "by_split_label": {f"{s}/{lab}": n for (s, lab), n in sorted(counts.items())},
+            "skipped": dict(skipped),
+        }
+    )
     return 0
 
 

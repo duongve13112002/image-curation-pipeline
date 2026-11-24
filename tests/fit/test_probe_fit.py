@@ -11,8 +11,8 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-
 from cal_helpers import cal_settings
+
 from curation.fit.probe import ProbeRow, _overlay, fit_probe
 from curation.fit.result import FITTED, NOT_RUN, UNCONFIRMED
 from curation.probe.calibrator import build_doc, parse_doc
@@ -41,7 +41,9 @@ def world(seed: int = 4, n: int = 120, gap: float = 2.5) -> list[ProbeRow]:
             label = i % 3 != 0
             mu = gap if label else -gap
             p_own = min(1.0, max(0.0, rng.gauss(0.7 if label else 0.3, 0.15)))
-            dev.append(ProbeRow("s", f"{healthy}/{i}.jpg", "dev", label, healthy, 1, p_own, rng.gauss(mu, 1.0)))
+            dev.append(
+                ProbeRow("s", f"{healthy}/{i}.jpg", "dev", label, healthy, 1, p_own, rng.gauss(mu, 1.0))
+            )
     return dev + [replace(r, split="test", relative_path="t/" + r.relative_path) for r in dev]
 
 
@@ -51,13 +53,22 @@ def test_fit_writes_every_cut_on_an_overlapping_world_and_they_load() -> None:
     assert {r.status for r in fit.results} == {FITTED}, [(r.name, r.status, r.reason) for r in fit.results]
     assert set(fit.values) == KEYS and all(0.0 <= v <= 1.0 for v in fit.values.values())
     for cls in ("healthy", "unhealthy"):
-        assert fit.values[f"decision.probe.doubt_p_max.{cls}"] < fit.values[f"decision.probe.confirm_p_min.{cls}"]
+        assert (
+            fit.values[f"decision.probe.doubt_p_max.{cls}"]
+            < fit.values[f"decision.probe.confirm_p_min.{cls}"]
+        )
     # the written cuts load: the settings refuse doubt >= confirm, so an overlap would fail the next run
-    cuts = {u: {c: fit.values[f"decision.probe.{u}.{c}"] for c in ("healthy", "unhealthy")} for u in ("doubt_p_max", "confirm_p_min")}
+    cuts = {
+        u: {c: fit.values[f"decision.probe.{u}.{c}"] for c in ("healthy", "unhealthy")}
+        for u in ("doubt_p_max", "confirm_p_min")
+    }
     from curation.probe.settings import DecisionProbe
 
     loaded = DecisionProbe.from_values({"concepts": {"probe": _probe_values()}, "decision": {"probe": cuts}})
-    assert loaded is not None and loaded.confirm_p_min.unhealthy == fit.values["decision.probe.confirm_p_min.unhealthy"]
+    assert (
+        loaded is not None
+        and loaded.confirm_p_min.unhealthy == fit.values["decision.probe.confirm_p_min.unhealthy"]
+    )
     text = _overlay(fit.values, "run-1")
     assert text.startswith("# T-032 probe fit run-1") and "confirm_p_min:" in text and "p_probe_max:" in text
 

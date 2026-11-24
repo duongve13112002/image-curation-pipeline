@@ -8,11 +8,11 @@ import copy
 from typing import Any
 
 import pytest
+from probe_values import decision_probe_values, probe_values, router_probe_values
 
 from curation.probe.errors import ProbeConfigError
 from curation.probe.settings import DecisionProbe, ProbeSettings, RouterProbe
 from curation.profile.sentinels import Sentinel
-from probe_values import decision_probe_values, probe_values, router_probe_values
 
 # key -> (a non-default valid value, the settings attribute it sets, bad values)
 STAGE_KEYS: dict[str, tuple[Any, str, list[Any]]] = {
@@ -48,7 +48,9 @@ def test_every_stage_key_overrides(key: str) -> None:
     assert getattr(ProbeSettings.from_values(_values()), attr) != value
 
 
-@pytest.mark.parametrize(("key", "bad"), [(k, b) for k, (_, _, bads) in sorted(STAGE_KEYS.items()) for b in bads])
+@pytest.mark.parametrize(
+    ("key", "bad"), [(k, b) for k, (_, _, bads) in sorted(STAGE_KEYS.items()) for b in bads]
+)
 def test_every_stage_key_refuses_a_bad_value(key: str, bad: Any) -> None:
     with pytest.raises(ProbeConfigError, match=rf"concepts\.probe\.{key}"):
         ProbeSettings.from_values(_values(**{key: bad}))
@@ -76,7 +78,16 @@ def test_view_holds_results_only() -> None:
     base = ProbeSettings.from_values(_values()).view()
     for key in ("compute", "cpu_processes", "concept_block", "enabled", "calibrator_artifact"):
         assert ProbeSettings.from_values(_values(**{key: STAGE_KEYS[key][0]})).view() == base
-    for key in ("precision", "folds", "min_positives", "negatives_per_concept", "l2", "max_iter", "tolerance", "seed"):
+    for key in (
+        "precision",
+        "folds",
+        "min_positives",
+        "negatives_per_concept",
+        "l2",
+        "max_iter",
+        "tolerance",
+        "seed",
+    ):
         assert ProbeSettings.from_values(_values(**{key: STAGE_KEYS[key][0]})).view() != base, key
 
 

@@ -41,7 +41,8 @@ from .cal_settings import CalSettings
 from .calibration import CalibrationRefused, PlattMap, apply_platt, ece_confirms, fit_logistic, reliability
 from .result import DEV, FITTED, NOT_RUN, TEST, UNCONFIRMED, FitResult
 
-LABEL_COLUMNS = ("source_id", "relative_path", "label", "split")  # protocol-bound: the labels Parquet contract
+# protocol-bound: the labels Parquet contract
+LABEL_COLUMNS = ("source_id", "relative_path", "label", "split")
 
 
 @dataclass(frozen=True)
@@ -131,7 +132,9 @@ def fit_probe(rows: Sequence[ProbeRow], s: CalSettings, *, false_flag_budget: fl
             "confirm": s.confirm,
             "bins": list(rel.rows),
             "status": FITTED if ok else UNCONFIRMED,
-            "reason": "" if ok else f"test ECE {rel.ece:.4f} does not meet fit.calibration.ece_max {s.ece_max}",
+            "reason": ""
+            if ok
+            else f"test ECE {rel.ece:.4f} does not meet fit.calibration.ece_max {s.ece_max}",
         }
     )
     if not ok:
@@ -184,7 +187,9 @@ def _absent(rows: Sequence[ProbeRow], cls: str, s: CalSettings, p_of: Any) -> Fi
         },
     }
     if c_own.reason or c_probe.reason:
-        return FitResult(name, NOT_RUN, f"p_own: {c_own.reason or 'ok'}; p_probe: {c_probe.reason or 'ok'}", counts=counts)
+        return FitResult(
+            name, NOT_RUN, f"p_own: {c_own.reason or 'ok'}; p_probe: {c_probe.reason or 'ok'}", counts=counts
+        )
     if not (c_own.confirmed and c_probe.confirmed):
         return FitResult(
             name,
@@ -222,10 +227,18 @@ def _doubt(rows: Sequence[ProbeRow], cls: str, s: CalSettings, p_of: Any, budget
         return FitResult(name, NOT_RUN, cut.reason, counts=counts)
     if not cut.confirmed:
         return FitResult(
-            name, UNCONFIRMED, f"test false-flag share above fit.false_flag_budget.probe_doubt {budget}", counts=counts
+            name,
+            UNCONFIRMED,
+            f"test false-flag share above fit.false_flag_budget.probe_doubt {budget}",
+            counts=counts,
         )
     return FitResult(
-        name, FITTED, "", values={key: cut.value}, target={"fit.false_flag_budget.probe_doubt": budget}, counts=counts
+        name,
+        FITTED,
+        "",
+        values={key: cut.value},
+        target={"fit.false_flag_budget.probe_doubt": budget},
+        counts=counts,
     )
 
 
@@ -255,12 +268,16 @@ def read_labels(path: Path) -> dict[tuple[str, str], tuple[bool, str]]:
     out: dict[tuple[str, str], tuple[bool, str]] = {}
     for sid, rel, label, split in zip(*(t[c].to_pylist() for c in LABEL_COLUMNS), strict=True):
         if split not in (DEV, TEST) or not isinstance(label, bool):
-            raise SystemExit(f"labels file {path}: split must be dev or test and label a boolean ({sid}, {rel})")
+            raise SystemExit(
+                f"labels file {path}: split must be dev or test and label a boolean ({sid}, {rel})"
+            )
         out[(sid, _nfc(rel))] = (label, split)
     return out
 
 
-def collect_rows(store: Any, config: Any, labels: Mapping[tuple[str, str], tuple[bool, str]]) -> list[ProbeRow]:
+def collect_rows(
+    store: Any, config: Any, labels: Mapping[tuple[str, str], tuple[bool, str]]
+) -> list[ProbeRow]:
     """Routed own pairs of the profile's folder-mode sources joined with the labels and the probe logits."""
     from curation.concepts.settings import ConceptsSettings
     from curation.dedup import DedupSettings
@@ -301,11 +318,19 @@ def collect_rows(store: Any, config: Any, labels: Mapping[tuple[str, str], tuple
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="python -m curation.fit.probe", description=__doc__.split("\n\n")[0])
-    ap.add_argument("--profile", required=True, help="the calibration profile (its data root holds S3, S4, S6, probe)")
-    ap.add_argument("--labels", required=True, type=Path, help="labels Parquet: source_id, relative_path, label, split")
+    ap.add_argument(
+        "--profile", required=True, help="the calibration profile (its data root holds S3, S4, S6, probe)"
+    )
+    ap.add_argument(
+        "--labels", required=True, type=Path, help="labels Parquet: source_id, relative_path, label, split"
+    )
     ap.add_argument("--run-id", required=True, help="the fit run id (names the report directory)")
-    ap.add_argument("--write-artifact", action="store_true", help="write probe_calibrator.v0 when calibration passes")
-    ap.add_argument("--artifact-profile", help="the profile whose data root receives the calibrator (default --profile)")
+    ap.add_argument(
+        "--write-artifact", action="store_true", help="write probe_calibrator.v0 when calibration passes"
+    )
+    ap.add_argument(
+        "--artifact-profile", help="the profile whose data root receives the calibrator (default --profile)"
+    )
     args = ap.parse_args(argv)
     from curation.profile.load import load_profile
     from curation.storage import Storage, StorageSettings
@@ -314,7 +339,9 @@ def main(argv: list[str] | None = None) -> int:
     config = load_profile(args.profile, project_root=root)
     probe = ProbeSettings.from_config(config)
     if not probe.enabled:
-        raise SystemExit("concepts.probe.enabled is false in the fit profile: there are no probe scores to fit")
+        raise SystemExit(
+            "concepts.probe.enabled is false in the fit profile: there are no probe scores to fit"
+        )
     cal = CalSettings.from_config(config, router=True, vlm=False)
     from curation.profile import thaw
 
@@ -341,7 +368,9 @@ def main(argv: list[str] | None = None) -> int:
         "values": fit.values,
     }
     report_root.mkdir(parents=True, exist_ok=True)
-    (report_root / "probe_fit.json").write_text(json.dumps(report, indent=2, sort_keys=True, default=_json), "utf-8")
+    (report_root / "probe_fit.json").write_text(
+        json.dumps(report, indent=2, sort_keys=True, default=_json), "utf-8"
+    )
     (report_root / "probe_overlay.yaml").write_text(_overlay(fit.values, args.run_id), "utf-8")
     if args.write_artifact and fit.a is not None and fit.b is not None:
         from curation.probe.calibrator import build_doc
@@ -352,13 +381,18 @@ def main(argv: list[str] | None = None) -> int:
             fit.b,
             model_id=model_id,
             probe=probe,
-            evidence={"report": str((report_root / "probe_fit.json").relative_to(root)), "run_id": args.run_id},
+            evidence={
+                "report": str((report_root / "probe_fit.json").relative_to(root)),
+                "run_id": args.run_id,
+            },
         )
         out = Storage.open(StorageSettings.from_config(target), root, args.run_id)
         try:
             from curation.storage.base import write_bytes
 
-            write_bytes(out.backend, probe.calibrator_artifact, json.dumps(doc, sort_keys=True).encode("utf-8"))
+            write_bytes(
+                out.backend, probe.calibrator_artifact, json.dumps(doc, sort_keys=True).encode("utf-8")
+            )
         finally:
             out.close(args.run_id)
     print(json.dumps({"calibration": fit.calibration.get("status"), "values": fit.values}, sort_keys=True))

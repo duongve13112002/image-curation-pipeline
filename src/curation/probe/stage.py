@@ -124,7 +124,9 @@ def build_plan(
             pos.append(True)
             folds.append(fold_of(cluster_of.get(c, c), probe.seed, probe.folds))
         groups = {cluster_of.get(c, c) for c in own}
-        drawn = negatives(folder, order, set(own), groups, cluster_of, probe.seed, probe.negatives_per_concept)
+        drawn = negatives(
+            folder, order, set(own), groups, cluster_of, probe.seed, probe.negatives_per_concept
+        )
         for c in sorted(drawn):
             ords.append(o)
             cids.append(c)
@@ -247,7 +249,9 @@ def run_block(store: Storage, task: ProbeTask, backend_name: str, device: str) -
                 vectors[c] = v
     lost = [c for c in contents if c not in vectors]
     if lost:
-        raise ProbeStale(f"{len(lost)} probe plan content(s) have no S2 vector (first {lost[0]}): rerun score")
+        raise ProbeStale(
+            f"{len(lost)} probe plan content(s) have no S2 vector (first {lost[0]}): rerun score"
+        )
     xs = unit_rows(np.stack([vectors[c] for c in contents])) if contents else np.zeros((0, task.dim))
     models = block_models(plan, ordinals, row_of, task.probe)
     fitted = [m for m in models if m.fitted]

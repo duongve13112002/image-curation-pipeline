@@ -11,20 +11,20 @@ from typing import Any, cast
 
 import numpy as np
 import pytest
+from probe_values import probe_values
 
 from c_helpers import ThreadLauncher, build_project, factory_for, idle_probe
 from curation.concepts.inputs import read_listed_table
 from curation.concepts.run import run_concepts
-from curation.probe import stage as stage_mod
 from curation.probe import reader as reader_mod
 from curation.probe import run as run_mod
+from curation.probe import stage as stage_mod
 from curation.probe.errors import ProbeConfigError, ProbeStale
 from curation.probe.reader import ProbeScores
 from curation.probe.settings import ProbeSettings
 from curation.probe.solver import TorchSolver
 from curation.probe.tables import FILE_MODELS, STAGE_BLOCK, STAGE_PLAN
 from gp_doubles import FaultPlan
-from probe_values import probe_values
 
 NO_DEDUP = cast(Any, None)  # S4 is replaced by the fixed cluster map below (test seam)
 
@@ -85,7 +85,11 @@ def test_probe_scores_every_positive_out_of_fold_and_resumes(project: Any) -> No
     # the one-image folder has no training positive in its only fold: a null logit, never a made-up score
     assert any(v is None for v in logits.values()) and any(v is not None for v in logits.values())
     again = next(iter(_run(project, probe).sources.values()))
-    assert again["plan_resumed"] == 1 and again["blocks_queued"] == 0 and again["blocks_resumed"] == src["blocks_queued"]
+    assert (
+        again["plan_resumed"] == 1
+        and again["blocks_queued"] == 0
+        and again["blocks_resumed"] == src["blocks_queued"]
+    )
     # one block's state deleted: only that shard runs again (resume per shard)
     _states(project, STAGE_BLOCK)[0].unlink()
     third = next(iter(_run(project, probe).sources.values()))

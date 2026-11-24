@@ -5,15 +5,18 @@ test values, never fitted ones."""
 from __future__ import annotations
 
 import pytest
+from test_s8_policy import facts, policy, route
 
 from curation.decision import decide
 from curation.probe.settings import ClassCuts, DecisionProbe
-from test_s8_policy import facts, policy, route
 
 KEEP = {"uncertain_concept": "keep_flagged", "folder_unhealthy": "keep_flagged", "unrouted": "keep_flagged"}
 
 
-def probe(doubt: tuple[float | None, float | None] = (None, None), confirm: tuple[float | None, float | None] = (None, None)) -> DecisionProbe:
+def probe(
+    doubt: tuple[float | None, float | None] = (None, None),
+    confirm: tuple[float | None, float | None] = (None, None),
+) -> DecisionProbe:
     return DecisionProbe(ClassCuts(*doubt), ClassCuts(*confirm))
 
 
@@ -32,7 +35,12 @@ def test_b_flags_a_present_keep_at_or_below_the_doubt_cut() -> None:
 def test_c_confirms_an_uncertain_own_concept_at_or_above_the_confirm_cut() -> None:
     p = policy(probe=probe(confirm=(0.9, None)), uncertain_action=KEEP)
     d = decide(facts(route("uncertain", probe_p=0.9)), p)
-    assert (d.outcome, d.tags, d.reasons, d.uncertain) == ("keep", ("Cat", "Feline"), ("PROBE_CONFIRMED",), False)
+    assert (d.outcome, d.tags, d.reasons, d.uncertain) == (
+        "keep",
+        ("Cat", "Feline"),
+        ("PROBE_CONFIRMED",),
+        False,
+    )
     below = decide(facts(route("uncertain", probe_p=0.89)), p)
     assert (below.outcome, below.tags, below.uncertain) == ("keep", ("Cat", "Feline"), True)
     assert "PROBE_CONFIRMED" not in below.reasons
@@ -43,8 +51,16 @@ def test_c_clears_the_folder_flag_only_with_the_unhealthy_cut() -> None:
     healthy_cut_only = decide(facts(sure), policy(probe=probe(confirm=(0.9, None)), uncertain_action=KEEP))
     assert healthy_cut_only.uncertain and "FOLDER_UNHEALTHY" in healthy_cut_only.reasons
     d = decide(facts(sure), policy(probe=probe(confirm=(None, 0.9)), uncertain_action=KEEP))
-    assert (d.outcome, d.tags, d.reasons, d.uncertain) == ("keep", ("Cat", "Feline"), ("PROBE_CONFIRMED",), False)
-    unsure = decide(facts(route("present", folder_review=True, probe_p=0.5)), policy(probe=probe(confirm=(None, 0.9)), uncertain_action=KEEP))
+    assert (d.outcome, d.tags, d.reasons, d.uncertain) == (
+        "keep",
+        ("Cat", "Feline"),
+        ("PROBE_CONFIRMED",),
+        False,
+    )
+    unsure = decide(
+        facts(route("present", folder_review=True, probe_p=0.5)),
+        policy(probe=probe(confirm=(None, 0.9)), uncertain_action=KEEP),
+    )
     assert unsure.uncertain and "FOLDER_UNHEALTHY" in unsure.reasons
 
 
@@ -63,10 +79,13 @@ def test_inert_without_settings_or_fitted_cuts(band: str, p_probe: float) -> Non
 
 
 def test_decision_probe_refuses_a_doubt_cut_at_or_above_the_confirm_cut() -> None:
-    from curation.probe.errors import ProbeConfigError
     from probe_values import decision_probe_values, probe_values
+
+    from curation.probe.errors import ProbeConfigError
 
     cuts = decision_probe_values()
     cuts["doubt_p_max"]["unhealthy"], cuts["confirm_p_min"]["unhealthy"] = 0.7, 0.7
     with pytest.raises(ProbeConfigError, match=r"doubt_p_max\.unhealthy"):
-        DecisionProbe.from_values({"concepts": {"probe": probe_values(enabled=True)}, "decision": {"probe": cuts}})
+        DecisionProbe.from_values(
+            {"concepts": {"probe": probe_values(enabled=True)}, "decision": {"probe": cuts}}
+        )
