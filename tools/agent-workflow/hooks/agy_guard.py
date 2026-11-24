@@ -1,0 +1,393 @@
+"""Fail-closed PreToolUse/PostToolUse guard for Antigravity (`agy`) jobs started by `cli_worker.py --backend agy`.
+
+agy 1.5.16 runs headless tool calls that have no allow rule (measured, T-AGYPEER probe log), so this hook is the only
+enforcement layer (decision 482: no restricted OS account). agy runs it from `<workspace>/.agents/hooks.json`:
+
+    <python> -B -I agy_guard.py pre  --policy <state_dir>/policy.json   (PreToolUse: prints allow or deny)
+    <python> -B -I agy_guard.py post --policy <state_dir>/policy.json   (PostToolUse: re-checks, records only)
+
+Rules (policy written by `agy_backend.write_policy`, never by the job):
+- only `read_file{Path}`, `write_file{Path,Content[,Overwrite]}` and `run_command{CommandLine[,WaitMsBeforeAsync,
+  toolSummary]}` are known; a tool the role does not allow, an unknown tool name, an unknown argument key, input outside
+  the measured stdin contract, a policy error or any exception prints `deny` (an empty reply would let the call run);
+- a path passes only when it is absolute, lexically inside the workspace, has no `..`, `.`, `~` (short name), trailing
+  dot or space, no `:` after the drive (NTFS alternate data streams), no protected name (`.secrets`), and every existing
+  component below the workspace is a plain directory or file that is not a link or reparse point; a file must have one
+  link (no hard links) and its real path must equal the checked path; writes never touch write-protected names;
+- a command passes only as one configured prefix followed by plain arguments (`check_command`);
+- each decision writes a receipt (conversation id, step index, tool-call id, argument digest) into the state directory
+  outside the workspace; the backend binds them one-to-one to the steps agy records. The PostToolUse hook re-checks
+  the same path after the call ran: a different answer is a violation receipt and fails the turn.
+Residual risk (documented in README "Antigravity workers"): the hook cannot hold the file agy later opens, so a process
+outside the job that swaps a path between the check and the use is not stopped; the post-check reports it afterwards.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import stat
+import sys
+import uuid
+from pathlib import Path
+from typing import Any
+
+POLICY_SCHEMA = 1  # artifact-bound: the policy file version written by agy_backend
+MAX_INPUT_BYTES = (
+    4 * 1024 * 1024
+)  # bound: a hook input larger than this is denied unread (write_file carries content)
+MAX_PATH_CHARS = 4096  # bound: longer paths are denied
+MAX_COMMAND_CHARS = 4096  # bound: longer command lines are denied
+# protocol-bound: tool names and argument keys measured on agy 1.5.16 (required, optional). Anything else is denied.
+TOOL_ARGS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
+    "read_file": (frozenset({"Path"}), frozenset()),
+    "write_file": (frozenset({"Path", "Content"}), frozenset({"Overwrite"})),
+    "run_command": (frozenset({"CommandLine"}), frozenset({"WaitMsBeforeAsync", "toolSummary"})),
+}
+# protocol-bound: the measured PreToolUse stdin keys (agy 1.5.16); PostToolUse may add result keys (recorded, unused).
+INPUT_REQUIRED = frozenset(
+    {"conversationId", "hookEventName", "stepIdx", "toolCall", "cwd", "workspacePaths"}
+)
+INPUT_OPTIONAL = frozenset(
+    {"artifactDirectoryPath", "lastUserInput", "modelName", "transcriptPath"}
+)
+EVENTS = {"pre": "PreToolUse", "post": "PostToolUse"}  # protocol-bound: hook event names
+SAFE_ARG = re.compile(
+    r"[A-Za-z0-9_.=,+-][A-Za-z0-9_./=,+-]*"
+)  # safety-bound: a plain command argument
+RECEIPTS = "receipts"  # artifact-bound: receipt folder below the state directory
+PIN = "conversation.txt"  # artifact-bound: the conversation this job is bound to
+
+
+class Denied(Exception):
+    """The call is refused; the message is the reason agy shows the model."""
+
+
+def strict_json(raw: bytes) -> Any:
+    def pairs(items: list[tuple[str, Any]]) -> dict[str, Any]:
+        seen: dict[str, Any] = {}
+        for key, value in items:
+            if key in seen:
+                raise Denied(f"duplicate JSON key {key!r}")
+            seen[key] = value
+        return seen
+
+    try:
+        return json.loads(raw.decode("utf-8"), object_pairs_hook=pairs)
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise Denied(f"unparsable input: {exc.__class__.__name__}") from exc
+
+
+def norm(path: str) -> str:
+    return os.path.normcase(os.path.normpath(path))
+
+
+def is_reparse(st: os.stat_result) -> bool:
+    attrs = getattr(st, "st_file_attributes", 0)
+    return stat.S_ISLNK(st.st_mode) or bool(attrs & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def components(path: str) -> tuple[str, list[str]]:
+    drive, rest = os.path.splitdrive(path)
+    parts = [p for p in re.split(r"[\\/]", rest) if p]
+    return drive, parts
+
+
+def check_workspace(workspace: str) -> None:
+    """The workspace root itself: a plain directory whose real path is the configured one."""
+    try:
+        st = os.lstat(workspace)
+    except OSError as exc:
+        raise Denied("the workspace is missing") from exc
+    if is_reparse(st) or not stat.S_ISDIR(st.st_mode):
+        raise Denied("the workspace is a link or not a directory")
+    if norm(os.path.realpath(workspace)) != norm(workspace):
+        raise Denied("the workspace resolves elsewhere")
+
+
+def check_path(raw: object, policy: dict[str, Any], write: bool) -> str:
+    """The checked absolute path, or Denied. Pure function of the path, the policy and the file system state."""
+    if not isinstance(raw, str) or not raw or len(raw) > MAX_PATH_CHARS:
+        raise Denied("path missing or too long")
+    if any(ord(ch) < 32 for ch in raw):
+        raise Denied("control character in path")
+    if raw.startswith(("\\\\", "//")):
+        raise Denied("UNC or device path")
+    if not os.path.isabs(raw):
+        raise Denied("path is not absolute")
+    drive, parts = components(raw)
+    if ":" in raw[len(drive) :]:
+        raise Denied("alternate data stream or colon in path")
+    for part in parts:
+        if part in (".", "..") or part.endswith((".", " ")) or "~" in part:
+            raise Denied("dot, trailing dot or space, or short name in path")
+        if part.casefold() in policy["protected_names"]:
+            raise Denied(f"{part} is never read or written")
+    workspace = policy["workspace"]
+    ws_drive, ws_parts = components(workspace)
+    if os.path.normcase(drive) != os.path.normcase(ws_drive) or [
+        os.path.normcase(p) for p in parts[: len(ws_parts)]
+    ] != [os.path.normcase(p) for p in ws_parts]:
+        raise Denied("path outside the workspace")
+    below = parts[len(ws_parts) :]
+    if not below:
+        raise Denied("path is the workspace itself")
+    if write and any(p.casefold() in policy["write_protected_names"] for p in below):
+        raise Denied("write to a protected folder")
+    check_workspace(workspace)
+    current = workspace
+    for index, part in enumerate(below):
+        current = os.path.join(current, part)
+        last = index == len(below) - 1
+        try:
+            st = os.lstat(current)
+        except FileNotFoundError:
+            if write and last:
+                break  # a new file in an existing plain directory
+            raise Denied("path does not exist") from None
+        except OSError as exc:
+            raise Denied(f"cannot inspect path: {exc.__class__.__name__}") from exc
+        if is_reparse(st):
+            raise Denied("link or reparse point in path")
+        if not last and not stat.S_ISDIR(st.st_mode):
+            raise Denied("a path component is not a directory")
+        if last and (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1):
+            raise Denied("not a plain single-link file")
+    real = os.path.realpath(current if os.path.lexists(current) else os.path.dirname(current))
+    expected = current if os.path.lexists(current) else os.path.dirname(current)
+    if norm(real) != norm(expected):
+        raise Denied("path resolves elsewhere")
+    return str(current)
+
+
+def check_command(raw: object, prefixes: list[str]) -> str:
+    """A command passes only as one configured prefix, alone or followed by plain arguments (SAFE_ARG, no `..`, no
+    absolute path); no shell syntax can pass, because every allowed character is outside it."""
+    if not isinstance(raw, str) or not raw.strip() or len(raw) > MAX_COMMAND_CHARS:
+        raise Denied("command missing or too long")
+    if any(ord(ch) < 32 for ch in raw):
+        raise Denied("control character in command")
+    text = raw.strip()
+    for prefix in prefixes:
+        if text == prefix:
+            return text
+        if text.startswith(prefix + " "):
+            args = text[len(prefix) :].split(" ")
+            if all(
+                not a or (SAFE_ARG.fullmatch(a) and ".." not in a and "=/" not in a) for a in args
+            ):
+                return text
+            raise Denied("command arguments are not plain")
+    raise Denied("command is not on the role allowlist")
+
+
+def load_policy(path: Path) -> dict[str, Any]:
+    data = strict_json(path.read_bytes())
+    keys = {
+        "schema",
+        "workspace",
+        "state_dir",
+        "conversation_id",
+        "protected_names",
+        "write_protected_names",
+        "tools",
+    }
+    if not isinstance(data, dict) or set(data) != keys or data["schema"] != POLICY_SCHEMA:
+        raise Denied("policy file has an unexpected shape")
+    tools = data["tools"]
+    if not isinstance(tools, dict) or set(tools) != set(TOOL_ARGS):
+        raise Denied("policy tools have an unexpected shape")
+    if not all(isinstance(tools[k], bool) for k in ("read_file", "write_file")):
+        raise Denied("policy tool flags are not booleans")
+    if not isinstance(tools["run_command"], list) or not all(
+        isinstance(c, str) and c for c in tools["run_command"]
+    ):
+        raise Denied("policy run_command is not a list of prefixes")
+    for key in ("workspace", "state_dir"):
+        if not isinstance(data[key], str) or not os.path.isabs(data[key]):
+            raise Denied(f"policy {key} is not absolute")
+    for key in ("protected_names", "write_protected_names"):
+        if not isinstance(data[key], list) or not all(isinstance(n, str) and n for n in data[key]):
+            raise Denied(f"policy {key} is not a list of names")
+        data[key] = [n.casefold() for n in data[key]]
+    if data["conversation_id"] is not None and not canonical(data["conversation_id"]):
+        raise Denied("policy conversation id is not canonical")
+    return data
+
+
+def canonical(text: object) -> bool:
+    try:
+        return isinstance(text, str) and str(uuid.UUID(text)) == text
+    except ValueError:
+        return False
+
+
+def check_input(
+    data: Any, mode: str, policy: dict[str, Any]
+) -> tuple[str, int, str, str, dict[str, Any]]:
+    """The measured stdin contract: returns (conversation, step, call id, tool name, args)."""
+    if not isinstance(data, dict):
+        raise Denied("hook input is not an object")
+    keys = set(data)
+    if not INPUT_REQUIRED <= keys or (mode == "pre" and keys - INPUT_REQUIRED - INPUT_OPTIONAL):
+        raise Denied("hook input outside the measured contract")
+    if data["hookEventName"] != EVENTS[mode]:
+        raise Denied("unexpected hook event")
+    conversation, step, call = data["conversationId"], data["stepIdx"], data["toolCall"]
+    if not canonical(conversation):
+        raise Denied("conversation id is not canonical")
+    if policy["conversation_id"] is not None and conversation != policy["conversation_id"]:
+        raise Denied("another conversation than the recorded one")
+    if not isinstance(step, int) or isinstance(step, bool) or step < 0:
+        raise Denied("step index is not a non-negative integer")
+    ws = norm(policy["workspace"])
+    paths = data["workspacePaths"]
+    if not isinstance(data["cwd"], str) or norm(data["cwd"]) != ws:
+        raise Denied("hook cwd is not the job workspace")
+    if not isinstance(paths, list) or [norm(p) if isinstance(p, str) else None for p in paths] != [
+        ws
+    ]:
+        raise Denied("workspace paths are not exactly the job workspace")
+    if not isinstance(call, dict) or set(call) != {"id", "name", "args"}:
+        raise Denied("tool call has an unexpected shape")
+    name, args, call_id = call["name"], call["args"], call["id"]
+    if not isinstance(call_id, str) or not call_id or len(call_id) > 200:
+        raise Denied("tool call id missing")
+    if not isinstance(name, str) or name not in TOOL_ARGS:
+        raise Denied(f"tool {str(name)[:60]!r} is not allowed for this run")
+    if not isinstance(args, dict):
+        raise Denied("tool arguments are not an object")
+    required, optional = TOOL_ARGS[name]
+    if not required <= set(args) or set(args) - required - optional:
+        raise Denied(f"{name} arguments outside the measured contract")
+    return conversation, step, call_id, name, args
+
+
+def decide(name: str, args: dict[str, Any], policy: dict[str, Any]) -> str:
+    """The binding value (checked path or command) of an allowed call, or Denied."""
+    tools = policy["tools"]
+    if name == "read_file":
+        if not tools["read_file"]:
+            raise Denied("tool 'read_file' is not allowed for this run")
+        return check_path(args["Path"], policy, write=False)
+    if name == "write_file":
+        if not tools["write_file"]:
+            raise Denied("tool 'write_file' is not allowed for this run")
+        if not isinstance(args["Content"], str) or not isinstance(
+            args.get("Overwrite", False), bool
+        ):
+            raise Denied("write_file arguments have unexpected types")
+        return check_path(args["Path"], policy, write=True)
+    if not tools["run_command"]:
+        raise Denied("tool 'run_command' is not allowed for this run")
+    wait = args.get("WaitMsBeforeAsync", 0)
+    if (
+        not isinstance(wait, int)
+        or isinstance(wait, bool)
+        or not isinstance(args.get("toolSummary", ""), str)
+    ):
+        raise Denied("run_command arguments have unexpected types")
+    return check_command(args["CommandLine"], tools["run_command"])
+
+
+def digest(args: Any) -> str:
+    return hashlib.sha256(
+        json.dumps(args, sort_keys=True, ensure_ascii=True).encode("ascii")
+    ).hexdigest()
+
+
+def pin_conversation(state: Path, conversation: str) -> None:
+    """Bind the job to the first conversation id its hook sees; later events of another id are denied."""
+    pin = state / PIN
+    try:
+        fd = os.open(pin, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        if pin.read_text(encoding="ascii").strip() != conversation:
+            raise Denied("another conversation than the pinned one") from None
+        return
+    with os.fdopen(fd, "w", encoding="ascii") as fh:
+        fh.write(conversation)
+
+
+def write_receipt(state: Path, row: dict[str, Any]) -> None:
+    folder = state / RECEIPTS
+    folder.mkdir(exist_ok=True)
+    name = f"{row['event']}-{row['step']:06d}-{hashlib.sha256(row['call_id'].encode()).hexdigest()[:16]}"
+    fd = os.open(folder / f"{name}.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="ascii") as fh:
+        fh.write(json.dumps(row, sort_keys=True, ensure_ascii=True))
+
+
+def load_receipts(state: Path) -> list[dict[str, Any]]:
+    folder = state / RECEIPTS
+    if not folder.is_dir():
+        return []
+    rows = []
+    for path in sorted(folder.iterdir()):
+        if path.is_symlink() or not path.is_file() or path.suffix != ".json":
+            raise ValueError(f"unexpected entry in receipts: {path.name}")
+        row = strict_json(path.read_bytes())
+        if not isinstance(row, dict):
+            raise ValueError(f"receipt is not an object: {path.name}")
+        rows.append(row)
+    return rows
+
+
+def run(mode: str, policy_path: Path, raw: bytes) -> dict[str, Any]:
+    """One hook call: the reply agy reads. Every failure is a deny (pre) or a violation receipt (post)."""
+    policy = load_policy(policy_path)
+    state = Path(policy["state_dir"])
+    row: dict[str, Any] = {"event": mode, "step": -1, "call_id": "", "conversation_id": None}
+    try:
+        if len(raw) > MAX_INPUT_BYTES:
+            raise Denied("hook input too large")
+        conversation, step, call_id, name, args = check_input(strict_json(raw), mode, policy)
+        row.update(
+            step=step,
+            call_id=call_id,
+            conversation_id=conversation,
+            tool=name,
+            args_digest=digest(args),
+        )
+        pin_conversation(state, conversation)
+        row["binding"] = decide(name, args, policy)
+        row["decision"] = "allow"
+    except Denied as exc:
+        row.update(decision="deny", reason=str(exc))
+    if row["step"] < 0:
+        row["call_id"] = uuid.uuid4().hex  # unbound input: a unique violation receipt
+    write_receipt(state, row)
+    if mode == "post":
+        return {}
+    if row["decision"] == "allow":
+        return {"decision": "allow"}
+    return {"decision": "deny", "reason": f"agy_guard: {row['reason']}"}
+
+
+def main(argv: list[str] | None = None) -> int:
+    reply: dict[str, Any]
+    mode = "pre"
+    try:
+        ap = argparse.ArgumentParser(allow_abbrev=False)
+        ap.add_argument("mode", choices=sorted(EVENTS))
+        ap.add_argument("--policy", required=True)
+        a = ap.parse_args(argv)
+        mode = a.mode
+        raw = sys.stdin.buffer.read(MAX_INPUT_BYTES + 1)
+        reply = run(mode, Path(a.policy), raw)
+    except BaseException as exc:  # fail closed: any error, including a bad policy or argv, denies
+        reply = (
+            {}
+            if mode == "post"
+            else {"decision": "deny", "reason": f"agy_guard: error {exc.__class__.__name__}"}
+        )
+    sys.stdout.write(json.dumps(reply))
+    sys.stdout.flush()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

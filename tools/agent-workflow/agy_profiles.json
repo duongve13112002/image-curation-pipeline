@@ -1,0 +1,37 @@
+{
+  "_comment": "Antigravity (agy) worker roles for cli_worker.py --backend agy (T-AGYPEER, decisions 477, 478, 482, 484). Validated by agy_backend.load_agy_config; every field is required. Model identifiers were listed by `agy models` on agy 1.5.16 (2026-11-24, .tmp/T-AGYPEER/agy-models.txt); a model outside allowed_models is refused. Roles do QA, docs checks and approach notes only, no builds (decision 477). run_command entries are command prefixes; a command passes only as one prefix followed by plain arguments (agy_guard.check_command).",
+  "schema_version": 1,
+  "agy": {
+    "tested_version": "1.5.16",
+    "hook_timeout_seconds": 20,
+    "max_concurrent_jobs": 2,
+    "prompt_template": "Reply in English. Your task is in the file {brief} inside your workspace: read it with the file read tool and follow it. Read and write only inside your workspace; never read or mention .secrets; no web, URL, browser or subagent tools; run no command unless the task file allows it; put your whole result in your final reply.",
+    "stop_markers": ["RESOURCE_EXHAUSTED", "quota reached", "PERMISSION_DENIED", "403"],
+    "protected_names": [".secrets"],
+    "write_protected_names": [".agents", ".git"],
+    "allowed_models": [
+      "gemini-4-neon-low", "gemini-4-neon-medium", "gemini-4-neon-high", "gemini-4-neon-xhigh",
+      "gemini-4-carbon-low", "gemini-4-carbon-medium", "gemini-4-carbon-high",
+      "gemini-4-hydrogen-low", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-high", "gemini-4-hydrogen-xhigh"
+    ]
+  },
+  "roles": {
+    "agy-review": {"model": "gemini-4-neon-medium", "timeout_minutes": 20, "tools": {"read_file": true, "write_file": false, "run_command": []}},
+    "agy-scout": {"model": "gemini-4-neon-medium", "timeout_minutes": 20, "tools": {"read_file": true, "write_file": false, "run_command": []}},
+    "agy-docs-check": {"model": "gemini-4-neon-low", "timeout_minutes": 15, "tools": {"read_file": true, "write_file": false, "run_command": []}},
+    "agy-digest": {"model": "gemini-4-hydrogen-medium", "timeout_minutes": 15, "tools": {"read_file": true, "write_file": false, "run_command": []}},
+    "agy-security": {"model": "gemini-4-carbon-high", "timeout_minutes": 30, "tools": {"read_file": true, "write_file": false, "run_command": []}},
+    "agy-retest": {
+      "model": "gemini-4-hydrogen-medium",
+      "timeout_minutes": 30,
+      "tools": {
+        "read_file": true,
+        "write_file": false,
+        "run_command": [
+          ".venv/Scripts/python.exe -B tools/agent-workflow/test_slot.py -- .venv/Scripts/python.exe -m pytest -p no:cacheprovider -q",
+          ".venv/bin/python -B tools/agent-workflow/test_slot.py -- .venv/bin/python -m pytest -p no:cacheprovider -q"
+        ]
+      }
+    }
+  }
+}

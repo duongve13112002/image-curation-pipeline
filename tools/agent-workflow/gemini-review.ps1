@@ -8,7 +8,7 @@ param(
     [Parameter(Mandatory = $true)][string]$PromptPath,
     [Parameter(Mandatory = $true)][string]$JobId,
     [int]$TimeoutMinutes = 20,
-    [ValidatePattern('^[A-Za-z0-9._-]{1,64}$')][string]$Model = 'gemini-3.8-flash-high',
+    [ValidatePattern('^[A-Za-z0-9._-]{1,64}$')][string]$Model = 'gemini-4-neon-medium',
     [string]$LintWaive = ''
 )
 $ErrorActionPreference = 'Stop'
