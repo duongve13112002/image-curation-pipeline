@@ -68,8 +68,8 @@ class DecisionSettings:
     verdict_schema: str
     config_hash: str  # of the whole profile (written to every decision)
     stage_hash: str  # of the keys S8 reads and of the policy version
-    # T-032 (decision 461): `decision.probe` (uses B and C); None while `concepts.probe.enabled` is false. The keys enter
-    # `stage_hash_input("S8")` through their read rule, so the hash moves with them (no salt change needed)
+    # T-032 (decision 461): `decision.probe` (uses B and C); None while `concepts.probe.enabled` is false or every cut
+    # holds its sentinel. Fitted cuts enter `stage_hash_input("S8")` through their read rule, with the probe salt
     probe: DecisionProbe | None = None
 
     @classmethod
@@ -138,8 +138,12 @@ class DecisionSettings:
             probe = DecisionProbe.from_values(values)
         except ProbeConfigError as exc:
             raise DecisionConfigError(str(exc)) from None
-        # T-032 step 7: with the probe on, a judged item gets the probe-off decision (`decide_reviewed`), a code rule the
-        # keys do not show, so the probe salt joins the hash only then and every probe-off profile keeps its hash bytes
+        if probe is not None and not probe.any_fitted:
+            # every B and C cut holds its sentinel: S8 decides exactly as with the probe off (RV2-2)
+            probe = None
+        # T-032 step 7: with a use on, a judged item gets the probe-off decision (`decide_reviewed`), a code rule the
+        # keys do not show, so the probe salt joins the hash only then; an off or inert probe keeps the hash bytes of
+        # `e1300ca5` (its keys leave the S8 view through `profile.config.hashed_values`)
         salt = POLICY_SALT if probe is None else POLICY_SALT + b"\0" + PROBE_POLICY_SALT
         stage_hash = "sha256:" + hashlib.sha256(salt + b"\0" + stage_input).hexdigest()
         return cls(

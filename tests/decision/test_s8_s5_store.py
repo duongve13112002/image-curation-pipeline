@@ -83,7 +83,9 @@ def test_s8_the_global_digest_binds_the_verdicts_and_every_vlm_chunk(
     from curation.decision.verdicts import REVIEWS_SCHEMA
     from curation.vlm.stage_tables import STAGE as VLM_STAGE
 
-    monkeypatch.setattr(decision_inputs, "RoutingReader", lambda store, ids: lambda: ([], "sha256:routing"))
+    monkeypatch.setattr(
+        decision_inputs, "RoutingReader", lambda store, ids, probe=None: lambda: ([], "sha256:routing")
+    )
     store = committed_store(root)
     digests = [reader(store, root).global_digest()]
     commit(store, VLM_STAGE, shard_id_for("vlm", "0"))

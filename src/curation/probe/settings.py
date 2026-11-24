@@ -177,6 +177,12 @@ class DecisionProbe:
     def view(self) -> dict[str, Any]:
         return {"doubt_p_max": self.doubt_p_max.view(), "confirm_p_min": self.confirm_p_min.view()}
 
+    @property
+    def any_fitted(self) -> bool:
+        """Some use B or C cut holds a value; while none does, no probe rule of S8 can fire."""
+        cuts = (self.doubt_p_max, self.confirm_p_min)
+        return any(v is not None for c in cuts for v in (c.healthy, c.unhealthy))
+
     @classmethod
     def from_values(cls, values: Mapping[str, Any]) -> DecisionProbe | None:
         """None when `concepts.probe.enabled` is false (S8 then decides exactly as before T-032)."""

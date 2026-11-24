@@ -4,7 +4,9 @@ rerun `score`). Memory: one entry per scored pair of the source (about 100 bytes
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Mapping
+from types import MappingProxyType
 
 from curation.concepts.inputs import read_listed_table
 from curation.concepts.settings import ConceptsSettings
@@ -31,6 +33,9 @@ class ProbeScores:
         self.stage_hash = stage_hash(concepts.main.identity(), probe.view())
         self._clusters: str | None = None
         self._states: dict[str, list[tuple[str, str]]] = {}
+        self._logits: dict[str, Mapping[tuple[str, int], float | None]] = {}
+        self._lock = threading.Lock()
+        self._locks: dict[str, threading.Lock] = {}
 
     def _src(self, source_id: str) -> SourceInputs:
         if self._clusters is None:
@@ -64,6 +69,17 @@ class ProbeScores:
         return digest_of("probe", self.stage_hash, *(a for _, a in self._blocks(source_id)))
 
     def logits(self, source_id: str) -> Mapping[tuple[str, int], float | None]:
+        """The pairs of the source, read from its blocks once per reader (RV2-5): every routing shard of the source,
+        on any S6 worker thread, shares the one read-only mapping instead of reading every block again."""
+        with self._lock:  # one lock per source, so two sources still read their blocks at the same time
+            lock = self._locks.setdefault(source_id, threading.Lock())
+        with lock:
+            pairs = self._logits.get(source_id)
+            if pairs is None:
+                pairs = self._logits[source_id] = MappingProxyType(self._read_logits(source_id))
+            return pairs
+
+    def _read_logits(self, source_id: str) -> dict[tuple[str, int], float | None]:
         out: dict[tuple[str, int], float | None] = {}
         for shard, attempt in self._blocks(source_id)[1:]:
             state = self._store.read_state(STAGE_BLOCK, shard)

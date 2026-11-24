@@ -91,10 +91,25 @@ def test_the_probe_salt_moves_only_a_probe_on_stage_hash(monkeypatch: pytest.Mon
     old rule are recomputed); a probe-off profile never reads it, so every shipped profile keeps its hash."""
     import curation.decision.settings as s8
 
-    on, off = probe_settings().stage_hash, settings().stage_hash
+    b_on = {"doubt_p_max.healthy": 0.2}
+    on, off, inert = probe_settings(**b_on).stage_hash, settings().stage_hash, probe_settings().stage_hash
     monkeypatch.setattr(s8, "PROBE_POLICY_SALT", b"other")
-    assert probe_settings().stage_hash != on
+    assert probe_settings(**b_on).stage_hash != on
     assert settings().stage_hash == off
+    # fix round 1 (RV2-2): enabled with every B and C cut at its sentinel is inert, so it carries no salt either
+    assert probe_settings().stage_hash == inert
+
+
+def test_a_b_only_review_applies_two_independent_rejects(root: Path) -> None:
+    """Fix round 1 (RV2-1): use B alone sent the item to review; the probe-off decision keeps it, which no verdict can
+    reach, so the full decision (in review) takes the stored verdicts like any other review: two families reject."""
+    route = {"band": "present", "probe_p": 0.1}
+    s = probe_settings(**{"doubt_p_max.healthy": 0.2})
+    d = run(root / "v", s, two_rejects(), **route)
+    assert (d["outcome"], d["reasons"]) == ("reject", ["REVIEW_REJECT"]), d
+    # the same item with the probe off is a plain keep the verdicts never reach (unchanged behaviour)
+    off = run(root / "o", settings(), two_rejects(), **route)
+    assert (off["outcome"], off["reasons"]) == ("keep", []), off
 
 
 def test_a_stored_keep_wins_over_a_probe_doubt(root: Path) -> None:

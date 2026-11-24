@@ -211,8 +211,10 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("concepts.references.**", ("S3",), tolerant_in=("score", "tree")),
     ReadRule("concepts.tree.**", ("S3",)),
     # T-032 (decision 461): the probe stage runs in `score` after S3 and S4; S6 reads its scores and settings (the
-    # calibrator is bound to them), S8 the switch; the fit trains the calibrator on its scores
-    ReadRule("concepts.probe.**", ("S3", "S6", "S8", "FIT")),
+    # calibrator is bound to them); the fit trains the calibrator on its scores. S8 reads only `decision.probe`: the switch
+    # reaches it through the probe salt (`decision.settings`), so an inert S8 keeps its `e1300ca5` view (RV2-2). While the
+    # probe is off, `config.hashed_values` leaves every probe key out of every view
+    ReadRule("concepts.probe.**", ("S3", "S6", "FIT")),
     ReadRule("concepts.max_tags", ("S8",)),
     ReadRule("concepts.add_parent_tag", ("S8",)),
     # dedup

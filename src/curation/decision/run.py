@@ -246,6 +246,11 @@ def _queue_row(
     }
 
 
+def _queued(d: Decision) -> bool:
+    """A stored verdict may resolve the decision: in review, or kept in doubt (a sampled monitoring item)."""
+    return d.outcome == REVIEW or d.uncertain
+
+
 def decide_shard(data: ShardData, source_id: str, ctx: _Ctx) -> tuple[pa.Table, pa.Table, dict[str, int]]:
     """The `decisions` and `review_queue` tables of one decode shard and its counts. Pure in the shard's inputs."""
     paths = [r["relative_path"] for r in data.files]
@@ -259,13 +264,19 @@ def decide_shard(data: ShardData, source_id: str, ctx: _Ctx) -> tuple[pa.Table, 
         facts, route = _facts(row, data, cluster, rep_content, ctx)
         path_key = (row["source_id"], row["relative_path"])
         v_rows = ctx.verdicts.get((*path_key, row["content_id"]), ())
-        # a stored verdict always wins over a probe outcome (T-032 step 7): a judged item gets the probe-off decision
-        d = decide_reviewed(facts, ctx.policy) if v_rows else decide(facts, ctx.policy)
+        d = decide(facts, ctx.policy)
+        if v_rows:
+            # a stored verdict always wins over a probe outcome (T-032 step 7): a judged item gets the probe-off decision
+            # whenever that one queues it (A and C cannot settle a judged item). When it does not, a review that came
+            # from use B alone keeps its verdict (RV2-1): only B queues an item the probe-off decision settles, and a
+            # hard decision is never queued by either, so it keeps its priority
+            off = decide_reviewed(facts, ctx.policy)
+            d = off if _queued(off) or not _queued(d) else d
         # a verdict names this path but judged other bytes: it says nothing about these pixels, so it is reported and the
         # item stays queued (a re-crawl must never turn an old `reject` into a removal of a new image)
         other_content = not v_rows and path_key in ctx.verdict_paths
         # a verdict may resolve it (kept in doubt: a sampled monitoring item)
-        queued = d.outcome == REVIEW or d.uncertain
+        queued = _queued(d)
         warnings: list[str] = [ORPHAN_VERDICT] if other_content and queued else []
         if other_content:
             counts[f"warning:{ORPHAN_VERDICT}"] += 1

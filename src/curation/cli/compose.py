@@ -757,6 +757,7 @@ def _score(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], 
 def _route(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], list[Step]]:
     from curation.concepts import ConceptsSettings
     from curation.router import RouterSettings, RoutingReader, StorageInputs
+    from curation.router.run import probe_identity
     from curation.vlm.client import check_requests
     from curation.vlm.stage import StorageStageInputs
     from curation.vlm.stage_settings import StageSettings
@@ -779,7 +780,8 @@ def _route(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], 
         )
         attach_probe(store, config, concepts, inputs)
         # S7 reads the router index through one reader: it refuses an index built for other sources and pins the attempt
-        reader: Any = RoutingReader(store, concepts.gpu.source_ids)
+        # T-032 (RV2-3): and one made with other probe settings than the profile's, on-to-off included
+        reader: Any = RoutingReader(store, concepts.gpu.source_ids, probe_identity(router))
         if hooks is not None:
             reader = current_routing(store, router, inputs)(reader)
         s7_inputs = StorageStageInputs(store, stage, reader, inputs.concepts)
@@ -836,17 +838,20 @@ def decision_inputs(
     `rep_stage_hash` once at composition time and pass it, so an S5 key refusal surfaces before the store is opened; a
     caller that passes none (the apply command) gets it computed here."""
     from curation.decision import StorageDecisionInputs
+    from curation.router import RouterSettings
+    from curation.router.run import probe_identity
 
     hooks = lazy_hooks(store, config)  # None under eager: the reader is then exactly the one it was
     rep = _rep_stage_hash(config) if rep_stage_hash is None else rep_stage_hash
+    router = RouterSettings.from_config(config)
     routing = None
     if hooks is not None:
         # lazy: S8 reads the routing through the same current-routing reader as S7, over the S6 inputs of this profile
-        from curation.router import RouterSettings, StorageInputs
+        from curation.router import StorageInputs
 
         s6_inputs = StorageInputs(store, concepts, rep, election=hooks.election)
         attach_probe(store, config, concepts, s6_inputs)
-        routing = current_routing(store, RouterSettings.from_config(config), s6_inputs)
+        routing = current_routing(store, router, s6_inputs)
     return StorageDecisionInputs(
         store,
         [s.id for s in ds.sources],
@@ -855,6 +860,8 @@ def decision_inputs(
         rep_stage_hash=rep,
         lazy=None if hooks is None else hooks.decided,
         routing=routing,
+        # T-032 (RV2-3): eager too, the index must have been made with the profile's probe settings, on-to-off included
+        routing_probe=probe_identity(router),
     )
 
 

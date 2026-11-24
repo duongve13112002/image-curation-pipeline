@@ -190,6 +190,7 @@ class StorageDecisionInputs:
         rep_stage_hash: str,
         lazy: Callable[[], tuple[ShardState, ShardState]] | None = None,
         routing: Callable[[RoutingReader], Callable[[], tuple[list[pa.Table], str]]] | None = None,
+        routing_probe: str | None = None,
     ) -> None:
         """`rep_stage_hash` is the stage hash S5 commits the representative table under for THIS profile (`rep_hash`,
         `flags/run.py`); the table is data-root wide, so it is read only when its state carries that hash (R-031).
@@ -197,7 +198,8 @@ class StorageDecisionInputs:
         whole lazy chain is current, or raises; the two tables are then read only from those attempts. `routing`
         (required with `lazy`): wraps this reader's `RoutingReader` into the current-routing reader S7 uses
         (`router.run.CurrentRoutingReader`), so S8 and every consumer of its digest refuse a routing older than
-        the election."""
+        the election. `routing_probe` (`router.run.probe_identity` of the profile, None while its probe is off): the
+        router index must have been made with these probe settings (T-032, RV2-3; eager and lazy)."""
         if (lazy is None) != (routing is None):
             raise DecisionInputError(
                 "the lazy chain check and the current-routing reader are given together (lazy) or not at all (eager)"
@@ -208,7 +210,7 @@ class StorageDecisionInputs:
         self.rep_stage_hash = rep_stage_hash
         self._relations = relations
         # one reader per run: the first read of the router index is checked and pinned, later reads must be that attempt
-        reader = RoutingReader(store, self.source_ids)
+        reader = RoutingReader(store, self.source_ids, routing_probe)
         self._routing: Callable[[], tuple[list[pa.Table], str]] = (
             reader if routing is None else routing(reader)
         )

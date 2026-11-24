@@ -16,6 +16,7 @@ from typing import Any
 import pytest
 
 from curation.profile import MODES, Config, FrozenDict, reads, thaw
+from curation.profile.config import hashed_values
 from profile_helpers import load_data, set_path
 
 STAGES = tuple(sorted({s for stages in MODES.values() for s in stages} | set(reads.PIPELINE_STAGES)))
@@ -169,13 +170,16 @@ def test_changing_a_key_changes_its_owner_stage_input_and_no_other_stage(variant
     assert set(STAGES) <= set(baseline)
     failures: list[str] = []
     for path, value in leaves:
-        # Operational clocks are validated by CORE and change only the full profile identity.
+        changed = _with_leaf(variant, path, _changed(value))
+        # Operational clocks are validated by CORE and change only the full profile identity; an inert key that
+        # `hashed_values` leaves out before and after the change (T-032: a probe key while the probe is off) moves none
         owners = (
             set()
             if path in ("runtime.teardown_timeout_s", "storage.map_timeout_s")
+            or _left_out_of_hashes(variant, changed, path)
             else reads.readers(path, variant.values)
         )
-        after = _with_leaf(variant, path, _changed(value)).stage_hash_inputs()
+        after = changed.stage_hash_inputs()
         for stage in STAGES:
             moved = after[stage] != baseline[stage]
             if stage in owners and not moved:
@@ -219,8 +223,16 @@ def test_the_review_reject_rules_move_s8_only(variant: Config, path: str, value:
 
 
 def _rebinds(path: str) -> bool:
-    """Changing which backend a role uses (or the storage backend) legitimately moves other keys between stages."""
-    return path.endswith(".backend") or path == "storage.backend"
+    """Changing which backend a role uses (or the storage backend) legitimately moves other keys between stages; so does
+    the probe switch (T-032), which brings the fitted `decision.probe` cuts into the S8 view."""
+    return path.endswith(".backend") or path in ("storage.backend", "concepts.probe.enabled")
+
+
+def _left_out_of_hashes(before: Config, after: Config, path: str) -> bool:
+    def hashed(c: Config) -> set[str]:
+        return {p for p, _ in reads.iter_leaves(hashed_values(c.values))}
+
+    return path not in hashed(before) and path not in hashed(after)
 
 
 def test_stage_inputs_are_independent_of_unrelated_keys(variant: Config) -> None:

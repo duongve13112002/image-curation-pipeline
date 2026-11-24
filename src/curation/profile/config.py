@@ -99,10 +99,57 @@ def hashed_values(values: Mapping[str, Any]) -> Mapping[str, Any]:
     artifact-bound: `gpu_pass.schedule.mode: eager` is the behaviour every root had before the key existed, so the block
     is left out and an eager profile keeps its `config_hash`, stage views and stage hash inputs byte for byte (no stage
     of an existing root reruns, no paid call is repeated). Any other mode is hashed like every key."""
+    values = _probe_hashed(values)
     if schedule_mode(values) != SCHEDULE_EAGER:
         return values
     gp = values["gpu_pass"]
     return {**values, "gpu_pass": {k: v for k, v in gp.items() if k != "schedule"}}
+
+
+# artifact-bound (T-032, RV2-2): the probe blocks and where they sit; while the probe is off, or a use's block holds only
+# sentinels, no stage behaves differently from a profile without the block, so it is left out of every hash
+PROBE_SWITCH = ("concepts", "probe", "enabled")
+PROBE_STAGE_BLOCK = ("concepts", "probe")
+PROBE_USE_BLOCKS = (("router", "probe"), ("decision", "probe"))
+PROBE_FIT_KEY = ("fit", "false_flag_budget", "probe_doubt")
+
+
+def _probe_hashed(values: Mapping[str, Any]) -> Mapping[str, Any]:
+    """`values` without the inert probe keys: all four while `concepts.probe.enabled` is not true (the fit refuses a
+    disabled probe and S3, S6 and S8 skip it), and a use block (`router.probe`, `decision.probe`) whose leaves are all
+    sentinels (the use never fires). So an off or inert probe hashes like `e1300ca5`, before the keys existed."""
+    drop: list[tuple[str, ...]]
+    if _at(values, PROBE_SWITCH) is True:
+        drop = [b for b in PROBE_USE_BLOCKS if _all_sentinels(_at(values, b))]
+    else:
+        drop = [PROBE_STAGE_BLOCK, *PROBE_USE_BLOCKS, PROBE_FIT_KEY]
+    out: Mapping[str, Any] = values
+    for path in drop:
+        out = _without(out, path)
+    return out
+
+
+def _at(values: Mapping[str, Any], path: tuple[str, ...]) -> Any:
+    cur: Any = values
+    for part in path:
+        cur = cur.get(part) if isinstance(cur, Mapping) else None
+    return cur
+
+
+def _all_sentinels(node: Any) -> bool:
+    if isinstance(node, Mapping):
+        return all(_all_sentinels(v) for v in node.values())
+    return isinstance(node, Sentinel)
+
+
+def _without(values: Mapping[str, Any], path: tuple[str, ...]) -> Mapping[str, Any]:
+    """A shallow copy of `values` without the key at `path`; unchanged when the path is absent."""
+    head, *rest = path
+    if not isinstance(values, Mapping) or head not in values:
+        return values
+    if not rest:
+        return {k: v for k, v in values.items() if k != head}
+    return {**values, head: _without(values[head], tuple(rest))}
 
 
 @dataclass(frozen=True, slots=True)

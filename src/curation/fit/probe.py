@@ -363,6 +363,11 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(
             "concepts.probe.enabled is false in the fit profile: there are no probe scores to fit"
         )
+    target = None
+    if args.write_artifact:
+        # RV2-4: checked before anything is written; S6 of the destination reads its own file name
+        target = load_profile(args.artifact_profile or args.profile, project_root=root)
+        target_probe = destination_probe(config, target, probe)
     cal = CalSettings.from_config(config, router=True, vlm=False)
     from curation.profile import thaw
 
@@ -393,10 +398,9 @@ def main(argv: list[str] | None = None) -> int:
         json.dumps(report, indent=2, sort_keys=True, default=_json), "utf-8"
     )
     (report_root / "probe_overlay.yaml").write_text(_overlay(fit.values, args.run_id), "utf-8")
-    if args.write_artifact and fit.a is not None and fit.b is not None:
+    if target is not None and fit.a is not None and fit.b is not None:
         from curation.probe.calibrator import build_doc
 
-        target = load_profile(args.artifact_profile or args.profile, project_root=root)
         doc = build_doc(
             fit.a,
             fit.b,
@@ -412,12 +416,36 @@ def main(argv: list[str] | None = None) -> int:
             from curation.storage.base import write_bytes
 
             write_bytes(
-                out.backend, probe.calibrator_artifact, json.dumps(doc, sort_keys=True).encode("utf-8")
+                out.backend,
+                target_probe.calibrator_artifact,
+                json.dumps(doc, sort_keys=True).encode("utf-8"),
             )
         finally:
             out.close(args.run_id)
     print(json.dumps({"calibration": fit.calibration.get("status"), "values": fit.values}, sort_keys=True))
     return 0
+
+
+def destination_probe(source: Any, target: Any, probe: ProbeSettings) -> ProbeSettings:
+    """The destination profile's validated probe settings, refused (`SystemExit`, before any write) when its S6 would
+    refuse or never read the calibrator: the probe is off there, its result settings (`ProbeSettings.view`, which
+    `probe.calibrator.parse_doc` compares) differ, or it scores with another embedding model."""
+    from curation.concepts.settings import ConceptsSettings
+
+    dest = ProbeSettings.from_config(target)
+    where = "the --artifact-profile destination"
+    if not dest.enabled:
+        raise SystemExit(f"{where} has concepts.probe.enabled false: its S6 would never read the calibrator")
+    if dest.view() != probe.view():
+        raise SystemExit(
+            f"{where} has other concepts.probe result settings than the fit profile: its S6 would refuse the calibrator"
+        )
+    model = ConceptsSettings.from_config(source).main.identity()
+    if ConceptsSettings.from_config(target).main.identity() != model:
+        raise SystemExit(
+            f"{where} scores with another embedding model than the fit profile (R-004: refit there)"
+        )
+    return dest
 
 
 def _model_id(store: Any, config: Any) -> str:

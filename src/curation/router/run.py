@@ -413,7 +413,7 @@ def run_router(
     if unrouted:
         results.append(route_orphans(store, settings, ctxs, shash, base_digest, unrouted, jobs))
         warnings.append(REPRESENTATIVE_UNROUTED)
-    write_index(store, shash, jobs)
+    write_index(store, shash, jobs, probe_identity(settings))
     return RouterSummary(shash, results, warnings, [r["cluster_id"] for r in unrouted])
 
 
@@ -461,9 +461,27 @@ def route_orphans(
     return ShardResult(shard_id, ORPHAN_SOURCE, "done", dict(counts))
 
 
-def write_index(store: Storage, shash: str, jobs: list[tuple[str, str | None, str, str]]) -> None:
+# protocol-bound: the index state's hash part that names the probe settings (T-032, RV2-3)
+PROBE_PART = "probe"
+
+
+def probe_identity(settings: RouterSettings) -> str | None:
+    """The probe settings the routing was made with, or None while the probe is off: what an eager S7 or S8 compares
+    with the index it reads (`RoutingReader(probe=...)`), since an eager reader never recomputes the S6 stage hash."""
+    if settings.probe is None:
+        return None
+    import hashlib
+
+    body = {**settings.probe.view(), "code_version": PROBE_HOOK_VERSION}
+    return "sha256:" + hashlib.sha256(canonical(body)).hexdigest()
+
+
+def write_index(
+    store: Storage, shash: str, jobs: list[tuple[str, str | None, str, str]], probe: str | None = None
+) -> None:
     """The index of the committed routing shards (the reader of S7 and S8 follows it, like the decode-pass index): one
-    row per shard with the attempt that holds it. Committed last, so a reader never sees a half-finished run."""
+    row per shard with the attempt that holds it. Committed last, so a reader never sees a half-finished run. `probe`
+    (`probe_identity`) is recorded as a hash part only while the probe is on, so an off index keeps its bytes."""
     entries = []
     for sid, _, shard_id, _ in jobs:
         state = store.read_state(STAGE, shard_id)
@@ -474,7 +492,8 @@ def write_index(store: Storage, shash: str, jobs: list[tuple[str, str | None, st
     if store.resume_check(INDEX_STAGE, INDEX_SHARD, shash, digest).done:
         return
     table = pa.Table.from_pylist(entries, schema=INDEX_SCHEMA)
-    with store.shard_writer(INDEX_STAGE, INDEX_SHARD, shash, digest) as writer:
+    parts = None if probe is None else {PROBE_PART: probe}
+    with store.shard_writer(INDEX_STAGE, INDEX_SHARD, shash, digest, hash_parts=parts) as writer:
         writer.write_parquet(INDEX_FILE, table)
 
 
@@ -490,10 +509,13 @@ class RoutingReader:
     that index); when that cannot be read the source is refused by name.
 
     `current` (a lazy profile, `CurrentRoutingReader`): the index must be the one of the routing `routing_current`
-    just validated, see `_check_current`; None (eager) reads as before Part 3."""
+    just validated, see `_check_current`; None (eager) reads as before Part 3.
 
-    def __init__(self, store: Storage, source_ids: Sequence[str]) -> None:
-        self.store, self.source_ids = store, tuple(source_ids)
+    `probe` (T-032, RV2-3): the profile's `probe_identity` (None while its probe is off); the index must have been made
+    with the same probe settings, on-to-off included, else `RouterInputError`."""
+
+    def __init__(self, store: Storage, source_ids: Sequence[str], probe: str | None = None) -> None:
+        self.store, self.source_ids, self.probe = store, tuple(source_ids), probe
         self._pinned: str | None = None
 
     def __call__(self, current: CurrentRouting | None = None) -> tuple[list[pa.Table], str]:
@@ -503,6 +525,12 @@ class RoutingReader:
         index_state = store.read_state(INDEX_STAGE, INDEX_SHARD)
         if index_state is None:
             raise RouterInputError("the router has no committed index: run stage S6 first")
+        made = (index_state.parts() or {}).get(PROBE_PART)
+        if made != self.probe:
+            raise RouterInputError(
+                "the router index was made with other concepts.probe / router.probe settings than this profile's "
+                f"(index {made or 'probe off'}, profile {self.probe or 'probe off'}); {RERUN_S6}"
+            )
         entries = read_listed_table(store, index_state, INDEX_FILE).to_pylist()
         if current is not None:
             self._check_current(index_state, entries, current)
@@ -599,11 +627,14 @@ class RoutingReader:
         return None
 
 
-def read_routing(store: Storage, source_ids: Sequence[str]) -> tuple[list[pa.Table], str]:
+def read_routing(
+    store: Storage, source_ids: Sequence[str], probe: str | None = None
+) -> tuple[list[pa.Table], str]:
     """One checked read of the current `routing` tables (one per committed shard, in index order) and a digest of the
     attempts they come from; see `RoutingReader` (a run that reads more than once uses one reader, which pins the
-    attempt). A shard replaced after the index was written, a missing index or an index for other sources raises."""
-    return RoutingReader(store, source_ids)()
+    attempt). A shard replaced after the index was written, a missing index, an index for other sources or one made
+    with other probe settings than `probe` (`probe_identity`) raises."""
+    return RoutingReader(store, source_ids, probe)()
 
 
 def free_row(settings: RouterSettings, ctxs: dict[str, SourceCtx], rep: dict[str, Any]) -> RoutingRow:
