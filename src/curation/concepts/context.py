@@ -39,6 +39,7 @@ from typing import Any
 
 import pyarrow as pa
 
+from curation import cancel
 from curation.decode import STAGE as DECODE_STAGE
 from curation.naturalorder import natural_key
 from curation.profile.enums import CONTEXT_OUTPUTS, CONTEXT_PROMPT_ID, CONTEXT_SCHEMA_ID
@@ -536,9 +537,15 @@ def run_concept_context(
         if report.stopped:
             rep.notes.append("not started: an earlier source stopped the stage")
             continue
+        # safe point: a recorded stop admits no further source, before any of its planning reads (a stop recorded
+        # during the previous source's last block never ends as this source's planning failure)
+        cancel.check(f"{STAGE_CONTEXT} {source.id}")
         plan = plan_source(store, settings, ctx, source)
         _run_source(store, settings, ctx, role, client, plan, hash_, template, budget, rep)
     _ = run_id  # the run id names no artifact of this stage (rows are per folder key)
+    # safe point on every return path (no target, every block resumed, a budget stop, a stop that withheld a later
+    # wave after its block committed): a recorded stop is the shared interruption, never a successful step
+    cancel.check(f"{STAGE_CONTEXT} report")
     return report
 
 
@@ -572,9 +579,12 @@ def _run_source(
     blocks = blocks_of(len(plan.targets), ctx.block_folders)
     rep.n_blocks = len(blocks)
     for index, (lo, hi) in enumerate(blocks):
+        shard = block_shard_id(plan.source.id, index)
+        # safe point (`curation.cancel`, decision 466): a recorded stop admits no further block; the blocks committed
+        # stay, the client is closed by its owner (`run_context_stage`) and the step reports the shared interruption
+        cancel.check(f"{STAGE_CONTEXT} {shard}")
         block = plan.targets[lo:hi]
         keys = [plan.chosen[c.folder].key(c.folder, c.folder_name) for c in block]
-        shard = block_shard_id(plan.source.id, index)
         digest = digest_of("context.block.v1", *keys)
         verdict = store.resume_check(STAGE_CONTEXT, shard, hash_, digest)
         if verdict.done and verdict.state is not None:
@@ -670,6 +680,16 @@ def _block_rows(
     paid = False
     stopped: str | None = None
     while ask:
+        # safe point immediately before a wave is admitted (the first one too: its images were read above, after the
+        # block's own safe point; then the requests past `room` and the re-asks): a recorded stop admits none. After
+        # a paid wave the rows go back to be committed and the next safe point leaves through `Cancelled`; with
+        # nothing paid there is nothing to keep
+        try:
+            cancel.check(f"{STAGE_CONTEXT} wave")
+        except cancel.Cancelled:
+            if not paid:
+                raise
+            break
         room = budget.room()
         if room == 0:
             stopped = f"input.folder_mode.create_context.max_calls {budget.cap} reached"

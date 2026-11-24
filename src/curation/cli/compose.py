@@ -204,6 +204,10 @@ CONTEXT_STEP = "S3 concept_context"  # protocol-bound: the step label of the T-C
 TREE_STEP = "S3 concept_tree"  # protocol-bound: the step label of the `tree` mode (T-023) in the run report
 INTERRUPTED = "interrupted"  # protocol-bound: the word of the outcome detail the run guide documents
 RUN_KEY = "run"  # protocol-bound: the stage label of an outcome that belongs to the whole run
+VLM_STEP = "S7 vlm"  # protocol-bound: the step label of S7 in the run report
+# protocol-bound: the steps that own a VLM client and spend paid requests (decision 466), the members of the
+# step-level stop rule of `_stage_result`; the other steps keep the run-level rule (`docs/execution.md`, one recorded state)
+VLM_STEPS = frozenset({VLM_STEP, CONTEXT_STEP, TREE_STEP})
 
 
 def execute(
@@ -303,7 +307,14 @@ def _stage_result(
     step: Step, clock: dict[str, float], publish: Callable[[BaseException], None]
 ) -> _StageResult:
     try:
-        return _StageResult(tuple(_guarded(step, clock, publish)))
+        outcomes = tuple(_guarded(step, clock, publish))
+        if step.name in VLM_STEPS and not any(o.status == oc.FAILED for o in outcomes):
+            # The completion cutoff of the step-level stop rule (decision 466): the last read before the body
+            # publishes completion (`Body.ended`), after the owned client closed and the timing was recorded. A stop
+            # recorded before this read turns any outcome that is not a failure (`done`, `resumed`, the partial
+            # `not_run`) into the interruption below; one recorded after it keeps the outcome for the run-level rule.
+            cancel.check(f"{step.name} completion")
+        return _StageResult(outcomes)
     except KeyboardInterrupt as exc:
         publish(exc)
         return _StageResult((oc.interrupted(step.name, exc, INTERRUPTED),), True)
@@ -467,7 +478,8 @@ def _gpu_pass_late_step(r: Runners, store: Any, gpu: Any, flags: Any, s4: Any, r
 def _guarded(step: Step, clock: dict[str, float], publish: Callable[[BaseException], None]) -> list[Outcome]:
     """A stage's failure is an outcome. Only `Exception` is caught; an `Exception` that hides a terminal exception
     on its `__context__` or `__cause__` chain is routed as that terminal one, with the step's report and the hiding
-    error as a note (H4): the run stops instead of going on. A terminal exception passes to the body's record."""
+    error as a note (H4): the run stops instead of going on. A terminal exception passes to the body's record.
+    The step-level stop rule of the VLM steps is decided by the caller, `_stage_result`, after this returned."""
     started = time.monotonic()
     try:
         return [Outcome.detached(value) for value in step.run()]
@@ -613,9 +625,13 @@ def _score(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], 
     ctx_vlm: Any = None
     if ctx is not None and ctx.enabled:
         from curation.concepts.context import ROLE
+        from curation.vlm.client import check_requests
         from curation.vlm.settings import VlmSettings
 
         ctx_vlm = VlmSettings.from_config(config, root, (ROLE,))
+        # the client's own pure checks (decision 466, as in `_tree`): a refused wire setting exits 1 before
+        # `Storage.open`; the key file, the ledger and the transport stay with the step's client
+        check_requests(ctx_vlm)
 
     def steps(store: Any) -> list[Step]:
         from curation.concepts import tables as ct
@@ -741,10 +757,14 @@ def _score(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], 
 def _route(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], list[Step]]:
     from curation.concepts import ConceptsSettings
     from curation.router import RouterSettings, RoutingReader, StorageInputs
+    from curation.vlm.client import check_requests
     from curation.vlm.stage import StorageStageInputs
     from curation.vlm.stage_settings import StageSettings
 
     router, stage = RouterSettings.from_config(config), StageSettings.from_config(config, root)
+    # the S7 client's own pure checks (decision 466, as in `_tree`): a refused wire setting exits 1 before
+    # `Storage.open`; the key files, the ledger and the transport stay with the client S7 builds at run time
+    check_requests(stage.vlm)
     concepts = ConceptsSettings.from_config(config)
     # the hash S5 commits the representative table under for this profile: S6 refuses a table written for other sources
     rep_stage_hash = _rep_stage_hash(config)
@@ -770,7 +790,7 @@ def _route(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], 
         return [
             Step("S6 router", lambda: [oc.from_router(r.router(store, router, inputs))], stages=(ROUTER,)),
             Step(
-                "S7 vlm",
+                VLM_STEP,
                 lambda: [oc.from_adjudication(r.adjudication(store, stage, s7_inputs))],
                 ("S6 router",),
                 (VLM_CALLS, VLM_ANSWERS),
