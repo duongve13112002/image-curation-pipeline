@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import errno
 import os
 import shutil
 import signal
@@ -251,15 +252,25 @@ def _group_members(pgid: int) -> list[int]:
 
 
 class _Custody:
-    """The handle the hard supervisor (`cancel.children`) holds for a POSIX review child. Its exit is observed without
-    reaping (`WNOWAIT`): the runner reaps only after its own group sweep, so the group id stays reserved. Its kill ends the
-    whole group, and only while the root is not reaped (afterwards the id may name another group). N211."""
+    """The handle the hard supervisor (`cancel.children`) holds for a POSIX review child: the whole process group. Its
+    exit is observed without reaping (`WNOWAIT`): the runner reaps only after its own group sweep, so the group id stays
+    reserved. It counts as exited only when the root has exited AND no live process of its group remains, because the
+    supervisor reads an exit as "nothing left to kill". Its kill ends the whole group, and only while the root is not
+    reaped (afterwards the id may name another group, so the reaped code is the answer). N211."""
 
     def __init__(self, proc: subprocess.Popen[bytes]) -> None:
         self._proc = proc
         self.pid = proc.pid
 
     def _observe(self, block: bool) -> int | None:
+        code = self._root_code(block)
+        while code is not None and self._proc.returncode is None and _group_members(self.pid):
+            if not block:
+                return None
+            time.sleep(POLL_S)
+        return code
+
+    def _root_code(self, block: bool) -> int | None:
         if self._proc.returncode is not None:
             return self._proc.returncode
         # test-only route (`_Group` is not the win32 scope): never blocks, fail closed
@@ -294,11 +305,17 @@ def _resolve(argv: Sequence[str], cwd: Path, env: Mapping[str, str] | None) -> l
     """`argv` with the executable found as `Popen` would find it (the child's `PATH`, or a path relative to `cwd`), so
     the parent-death guard of `cancel.external_argv` starts the same file. A name that is not found stays as given."""
     name = argv[0]
-    if os.sep in name or (os.altsep is not None and os.altsep in name):
-        found: str | None = name if os.path.isabs(name) else str(cwd / name)
+    if _is_path(name):
+        # absolute: the guard `execv`s it after `Popen` already changed into `cwd`
+        found: str | None = name if os.path.isabs(name) else os.path.abspath(cwd / name)
     else:
         found = shutil.which(name, path=os.pathsep.join(os.get_exec_path(None if env is None else dict(env))))
     return [found or name, *argv[1:]]
+
+
+def _is_path(name: str) -> bool:
+    """Whether `Popen` takes this executable name as a path (it holds a separator), not as a name to search for."""
+    return os.sep in name or (os.altsep is not None and os.altsep in name)
 
 
 class _Group:
@@ -307,10 +324,12 @@ class _Group:
     moment `Popen` returns. Inside a command the start is listed with the hard supervisor before it happens and adopted
     the moment `Popen` returns (before `on_start`, the identity write), so a forced exit kills the group; at the Linux
     hard entry the child also arms the parent death signal before it runs the agent (`cancel.external_argv`), so a
-    launcher that dies abruptly takes the root with it (N211)."""
+    launcher that dies abruptly takes the root with it (N211). The root is kept (`root`) from the instant `Popen`
+    returns, so `run_child` ends and reaps it when a later step of `spawn` (the adoption) raises."""
 
     def __init__(self) -> None:
         self._pgid: int | None = None
+        self.root: subprocess.Popen[bytes] | None = None
 
     def spawn(
         self,
@@ -322,11 +341,16 @@ class _Group:
         stdout: IO[bytes],
         stderr: IO[bytes],
     ) -> Child:
+        if not argv:
+            raise ValueError("the command is empty")  # `spawn_failed`, as the Windows scope reports it
         resolved = _resolve(argv, cwd, env)
         # `Uncontained` (an OSError) refuses the launch: `spawn_failed`
         launch = cancel.external_argv(resolved)
         if launch == resolved:  # no guard (not the hard entry): the argv exactly as given, as before
             launch = list(argv)
+        elif resolved[0] == argv[0] and not _is_path(argv[0]):
+            # not on the child's PATH: the guard would search this process's PATH instead; refused as `Popen` would
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), argv[0])
         with cancel.children.starting("review agent", Path(resolved[0]).name) as slot:
             proc = subprocess.Popen(
                 launch,
@@ -337,8 +361,9 @@ class _Group:
                 stderr=stderr,
                 start_new_session=True,
             )
-            self._pgid = proc.pid
-            # admission closed meanwhile: `adopt` kills the group and raises `Cancelled`
+            self.root, self._pgid = proc, proc.pid
+            # admission closed meanwhile: `adopt` requests the group kill and raises `Cancelled`; that, or a failed
+            # adoption, leaves `spawn` with the root alive: `run_child` ends and reaps it (`root`)
             slot.adopt(_Custody(proc))
         return proc
 
@@ -524,10 +549,20 @@ def run_child(
             err = stack.enter_context(stderr_file.open("wb"))
             try:
                 proc = container.spawn(argv, cwd=cwd, env=env, stdin=stdin, stdout=out, stderr=err)
-            except ContainmentError as exc:
-                return _spawn_failed(f"ContainmentError: {exc}")
-            except (OSError, ValueError) as exc:
-                return _spawn_failed(f"{type(exc).__name__}: {exc}")
+            except BaseException as exc:
+                # The POSIX scope can raise after its root exists (the adoption): the child is ended and reaped like
+                # one whose `on_start` raised, and the exception is the caller's, never a spawn failure. The Windows
+                # job raises nothing after the creation, and its close below ends whatever it holds.
+                started = container.root if isinstance(container, _Group) else None
+                if started is not None:
+                    with contextlib.suppress(Exception):
+                        _teardown(started, container, kill_wait_s)
+                    raise
+                if isinstance(exc, ContainmentError):
+                    return _spawn_failed(f"ContainmentError: {exc}")
+                if isinstance(exc, (OSError, ValueError)):
+                    return _spawn_failed(f"{type(exc).__name__}: {exc}")
+                raise
             outcome = EXIT
             try:
                 created = own_start(proc.pid)

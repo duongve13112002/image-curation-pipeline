@@ -5,6 +5,7 @@ an agent CLI."""
 
 from __future__ import annotations
 
+import _thread
 import contextlib
 import os
 import subprocess
@@ -31,10 +32,13 @@ STUB = (
     "pathlib.Path(sys.argv[1]).write_text(str(p.pid))\n"
     "time.sleep(120)\n"
 )
+# labelled stub provider whose root exits at once and leaves its descendant sleeper in the group (F2 of review 2)
+STUB_EARLY = STUB.rpartition("time.sleep(120)\n")[0]
 # a hard-entry launcher: containment as `curate` installs it, one review call on a thread, then by mode
 # `sweep`: identity write stalls, forced route (close, sweep inside the published cutoff), `os._exit`
 # `exit`: identity write stalls, `os._exit` at once (the parent dies; only the parent death signal acts)
 # `stop`: a normal stop (the cancel event) and a clean exit
+# `early`: as `sweep`, after the root has exited (unreaped) while its descendant still runs
 LAUNCHER = (
     "import os, sys, threading, time\n"
     "from pathlib import Path\n"
@@ -64,7 +68,12 @@ LAUNCHER = (
     "if mode == 'stop':\n"
     "    stop.set(); t.join(60); r = out.get('r')\n"
     "    (root / 'result').write_text('none' if r is None else f'{r.outcome} {r.gone}'); os._exit(0)\n"
-    "if mode == 'sweep':\n"
+    "if mode == 'early':\n"
+    "    pid, end = int((root / 'root').read_text()), time.monotonic() + 30\n"
+    "    while os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None and time.monotonic() < end:\n"
+    "        time.sleep(0.05)\n"
+    "    time.sleep(0.5)\n"  # the supervisor's exit observer has seen the root's exit
+    "if mode in ('sweep', 'early'):\n"
     "    deadline = cancel.forced_deadline(); cancel.children.close()\n"
     "    (root / 'sweep').write_text('\\n'.join(cancel.children.sweep(deadline)))\n"
     "os._exit(3)\n"
@@ -98,8 +107,9 @@ def _end(pid: int) -> None:
 
 
 def _launch(tmp_path: Path, mode: str) -> tuple[subprocess.Popen[bytes], float]:
+    stub = STUB_EARLY if mode == "early" else STUB
     launcher = subprocess.Popen(
-        [sys.executable, "-X", "faulthandler", "-c", LAUNCHER, str(tmp_path), mode, str(CUTOFF_S), STUB],
+        [sys.executable, "-X", "faulthandler", "-c", LAUNCHER, str(tmp_path), mode, str(CUTOFF_S), stub],
         env={**os.environ, "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)},
     )
     return launcher, time.monotonic()
@@ -119,7 +129,7 @@ def _settle(launcher: subprocess.Popen[bytes], tmp_path: Path) -> int:
 @pytest.mark.skipif(
     not LINUX, reason="Linux parent-death containment (PR_SET_PDEATHSIG); win32 uses the Job Object"
 )
-@pytest.mark.parametrize("mode", ["sweep", "exit"])
+@pytest.mark.parametrize("mode", ["sweep", "exit", "early"])
 def test_a_forced_exit_during_a_stalled_identity_write_leaves_no_review_child(
     tmp_path: Path, mode: str
 ) -> None:
@@ -132,7 +142,8 @@ def test_a_forced_exit_during_a_stalled_identity_write_leaves_no_review_child(
         # listed before the identity write
         assert str(root) in (tmp_path / "listed").read_text(encoding="utf-8").split()
         assert _gone_within(root, CUTOFF_S + SLACK_S)
-        if mode == "sweep":  # the forced sweep ends the whole group, the descendant included
+        # the forced sweep ends the whole group, the descendant included, also after the root's own exit (`early`)
+        if mode in ("sweep", "early"):
             assert "killed and confirmed" in (tmp_path / "sweep").read_text(encoding="utf-8")
             assert _gone_within(grand, CUTOFF_S + SLACK_S)
     finally:
@@ -236,3 +247,170 @@ def test_the_executable_is_resolved_as_popen_would_resolve_it(tmp_path: Path) ->
     tool.write_bytes(b"")
     tool.chmod(0o755)
     assert process._resolve([tool.name], tmp_path, {"PATH": str(bin_dir)}) == [str(tool)]
+    # a relative cwd: the path is absolute (the guard `execv`s it after `Popen` changed into `cwd`)
+    assert process._resolve(["sub/tool"], Path("rel"), env) == [os.path.abspath(Path("rel") / "sub/tool")]
+
+
+def test_an_empty_command_is_a_spawn_failure_in_the_posix_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(process, "open_container", process._Group)
+    result = run_child(
+        [],
+        cwd=tmp_path,
+        env=None,
+        stdin_file=None,
+        stdout_file=tmp_path / "out",
+        stderr_file=tmp_path / "err",
+        timeout_s=60,
+        kill_wait_s=10,
+        max_capture_bytes=100,
+    )
+    assert result.outcome == process.SPAWN_FAILED and result.error and result.error.startswith("ValueError")
+
+
+def test_under_the_guard_a_name_not_on_the_childs_path_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(process, "open_container", process._Group)
+    # labelled double of the hard-entry guard, which would search this process's PATH for an unresolved name
+    monkeypatch.setattr(cancel, "external_argv", lambda argv: ["guard", *argv])
+    starts: list[Any] = []
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kw: starts.append(args))
+    result = run_child(
+        ["no-such-tool-revlinux"],
+        cwd=tmp_path,
+        env={"PATH": str(tmp_path)},
+        stdin_file=None,
+        stdout_file=tmp_path / "out",
+        stderr_file=tmp_path / "err",
+        timeout_s=60,
+        kill_wait_s=10,
+        max_capture_bytes=100,
+    )
+    assert result.outcome == process.SPAWN_FAILED and starts == []
+    assert result.error and result.error.startswith("FileNotFoundError")
+
+
+FAULTS = ["thread", "closed"]
+RAISED: dict[str, type[BaseException]] = {"thread": RuntimeError, "closed": cancel.Cancelled}
+
+
+def _adoption_fault(
+    monkeypatch: pytest.MonkeyPatch, fault: str, ready: Path | None
+) -> list[subprocess.Popen[bytes]]:
+    """Labelled doubles of the two faults after `Popen` inside the POSIX scope (F1 of review 2): the exit observer's
+    thread start fails (`thread`), or the forced exit closes admission while the start is in flight (`closed`).
+    `ready`: a file the root writes once its descendant runs, waited for before the fault. Returns the started roots."""
+    started: list[subprocess.Popen[bytes]] = []
+    real_popen, real_thread = subprocess.Popen, _thread.start_new_thread
+
+    def wait_ready() -> None:
+        end = time.monotonic() + 30
+        while ready is not None and not ready.exists() and time.monotonic() < end:
+            time.sleep(0.05)
+
+    def popen(args: list[str], **kw: Any) -> subprocess.Popen[bytes]:
+        proc = real_popen(args, **kw)
+        started.append(proc)
+        if fault == "closed":
+            wait_ready()
+            cancel.children.close()
+        return proc
+
+    def start_thread(func: Any, args: Any, *rest: Any) -> int:
+        if fault == "thread" and getattr(func, "__name__", "") == "_observe":
+            wait_ready()
+            raise RuntimeError("can't start new thread (test double)")
+        return int(real_thread(func, args, *rest))
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    monkeypatch.setattr(_thread, "start_new_thread", start_thread)  # `cancel` calls it through the module
+    return started
+
+
+@pytest.mark.parametrize("fault", FAULTS)
+def test_a_fault_after_the_start_in_the_posix_scope_reaps_the_child_and_records_the_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    # the POSIX scope on every platform; a root that ends by itself, since win32 has no group to kill
+    monkeypatch.setattr(process, "open_container", process._Group)
+    started = _adoption_fault(monkeypatch, fault, None)
+    seen: list[int] = []
+    with cancel.scope():
+        with pytest.raises(RAISED[fault]):
+            run_child(
+                [sys.executable, "-c", "import time; time.sleep(1)"],
+                cwd=tmp_path,
+                env=None,
+                stdin_file=None,
+                stdout_file=tmp_path / "out",
+                stderr_file=tmp_path / "err",
+                timeout_s=60,
+                kill_wait_s=30,
+                max_capture_bytes=100,
+                on_start=lambda pid, created: seen.append(pid),
+            )
+        entries = cancel.children.snapshot()
+    assert seen == [] and len(started) == 1
+    assert started[0].returncode is not None  # reaped before the exception left `run_child`
+    # the adoption was taken back: the start is recorded as failed, its kill thread released
+    if fault == "thread":
+        assert [(c.state, c.handle, c.pid) for c in entries] == [(cancel.START_FAILED, None, None)]
+        assert entries[0].ticket.is_set()
+
+
+@pytest.mark.skipif(
+    not LINUX, reason="POSIX process group of a review child; win32 holds the tree in a Job Object"
+)
+@pytest.mark.parametrize("fault", FAULTS)
+def test_a_fault_after_the_start_kills_the_whole_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    monkeypatch.setattr(process, "open_container", process._Group)
+    started = _adoption_fault(monkeypatch, fault, tmp_path / "grand")
+    grand = 0
+    try:
+        with cancel.scope(), pytest.raises(RAISED[fault]):
+            run_child(
+                [sys.executable, "-c", STUB, str(tmp_path / "grand")],
+                cwd=tmp_path,
+                env=None,
+                stdin_file=None,
+                stdout_file=tmp_path / "out",
+                stderr_file=tmp_path / "err",
+                timeout_s=60,
+                kill_wait_s=10,
+                max_capture_bytes=100,
+            )
+        grand = _pids(tmp_path, "grand")
+        assert grand and len(started) == 1 and started[0].returncode is not None
+        assert _gone_within(grand, SLACK_S)
+    finally:
+        for proc in started:
+            _end(proc.pid)
+        _end(grand)
+
+
+def test_the_custody_counts_the_child_as_exited_only_when_its_group_is_empty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # F2 of review 2: labelled doubles of an exited, unreaped root and of the procfs group listing
+    class Root:
+        pid: int = 7
+        returncode: int | None = None
+
+    answers = [[7], [7], []]
+    monkeypatch.setattr(
+        process, "_group_members", lambda pgid: answers.pop(0) if len(answers) > 1 else answers[0]
+    )
+    custody = process._Custody(Root())  # type: ignore[arg-type]
+    monkeypatch.setattr(custody, "_root_code", lambda block: 0)
+    # the root exited, a member still runs: a forced sweep still kills the group
+    assert custody.poll() is None
+    assert custody.wait() == 0 and answers == [[]]  # polled until the group is empty
+    # reaped by the runner (after its own group kill): the id may name another group, the reaped code is the answer
+    answers[:] = [[7]]
+    Root.returncode = -9
+    monkeypatch.setattr(custody, "_root_code", lambda block: -9)
+    assert custody.poll() == -9 and custody.wait() == -9

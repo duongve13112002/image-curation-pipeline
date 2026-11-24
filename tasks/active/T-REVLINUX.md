@@ -81,3 +81,84 @@ QA feedback round (2026-11-24):
 - **What must not be repeated:** do not run the whole importer set again (it passed on the current source bytes; only the new test file changed after it); do not call `subprocess.run(timeout=600)` around `test_slot.py` while the shared slot is busy.
 
 Noticed, not done: descendants of a root that the parent death signal kills (an abrupt SIGKILL of the launcher, with no sweep) stay (stated in N211 and N170); a fix would need a subreaper, which is out of scope.
+
+## Fix round 1 (review 2, Gemini Carbon: F1, F2 P2; F3-F5 P3)
+
+### Step 0: root cause (S31)
+
+- **F1 root cause.** `run_child` guarantees `_teardown` only for statements after `container.spawn` returned. The branch moved fallible custody work (`slot.adopt` -> `Children.adopt` -> `Child.capture`) inside `_Group.spawn`, after `Popen`, so a child exists before the guarantee starts and the caller never receives its handle. Second half: `Child.capture` publishes `handle` before its last fallible step (the observer thread start), so `starting`'s `finally` cannot tell a failed adoption from a finished one.
+- **F2 root cause.** `_Custody` is the handle of the whole process group, but it answers "exited" (`poll`, `wait`) from the root alone. Every supervisor consumer of `Child.code` (kill, signal, sweep wait, forget) reads that as "nothing left to kill", which holds only for a single-process handle.
+
+### Class audit (a): statements between `Popen` returning and the teardown guarantee (`f23acc46`)
+
+| Site | Can raise | Teardown and reap still happen on `f23acc46`? |
+|---|---|---|
+| `process.py:340` `self._pgid = proc.pid` | nothing | n/a |
+| `process.py:342` `_Custody(proc)` | nothing (attribute stores) | n/a |
+| `cancel.py:571-572` `Slot.adopt` | what `Children.adopt` raises | no |
+| `cancel.py:478-483` `capture`: `pidfd_open` | `OSError` (not reached for `_Custody`: not a `Popen`; reached for sampler/probe `Popen` handles) | review: n/a; if reached, `run_child` would return `spawn_failed` with the child running and no teardown |
+| `cancel.py:484` publish pid/handle/state | nothing | n/a |
+| `cancel.py:485-486` `self.kill()` when revoked | nothing (flag and event stores) | n/a |
+| `cancel.py:487` `_thread.start_new_thread(self._observe)` | `RuntimeError` | **no**: group not killed, root not reaped, `START_FAILED` not set (handle already published), `_signal` thread left waiting (F1a) |
+| `cancel.py:697-704` `Children.adopt` closed admission | `Cancelled` (after `child.kill()`, asynchronous) | **no**: kill only requested, root never reaped, group members not confirmed gone (F1b) |
+| `cancel.py:673-679` `starting` `finally` | nothing new | sees a handle: no `START_FAILED` |
+| `process.py:343` `return proc`; `process.py:526` assignment | nothing | n/a |
+| `process.py:527-530` `except ContainmentError / OSError / ValueError` | returns `spawn_failed` | an `OSError` raised after `Popen` would be reported as a spawn failure with a live child |
+| `process.py:531-532` `outcome = EXIT`; `try:` | nothing | guarantee starts here |
+| `winjob.py:385-404` `Job.spawn` (comparison) | `_WinChild`, `append` | **yes**: `_owned(release, drop_unowned)` is registered before `CreateProcessW`, the child is inside the job from creation, and `run_child`'s `finally: container.close()` closes the job (kill on close); no zombie to reap on Windows |
+
+### Class audit (b): where the supervisor treats a review child as finished
+
+| Site | Reads | Live group member can remain on `f23acc46`? |
+|---|---|---|
+| `process.py:262-275` `_Custody._observe` (`poll`, `wait`) | root `waitid(WNOWAIT)` | **yes**: the source of the defect |
+| `cancel.py:516-519` `Child._observe` `handle.wait()` -> `code` | `_Custody.wait` | yes (inherits) |
+| `cancel.py:530` follow-up `exit_code(handle)` | `_Custody.poll` | yes (inherits) |
+| `cancel.py:440` `_signal` returns when `code is not None` | `code` | yes: no `killpg` |
+| `cancel.py:555` `Child.kill` issues only while `code is None` | `code` | yes: F2 |
+| `cancel.py:724-729` `sweep` wait loop | `code` | yes: stops waiting |
+| `cancel.py:739-747` `sweep` report lines | `exit_code()`, `kill_returned` | reports only (no kill decision); wrong only through `code` |
+| `cancel.py:611-630` `_forget_finished` | `exit_code()` | yes: drops the record, so a later sweep cannot see it |
+| `cancel.py:417` `_publish` exit-record `exited` bit | `code` | report only, wrong through `code` |
+| `process.py:288` `_Custody.kill` `returncode is None` | the runner's reap | no: the runner reaps only after its own group kill (`_teardown`); afterwards the id is not ours (F3 is the race inside this row) |
+| `process.py:272` `ChildProcessError` -> `returncode` | the runner's reap | same as the row above |
+
+### Fix (one per class)
+
+- **(a)** `_Group` keeps the root it started (`root`) from the instant `Popen` returns; `run_child` catches every exception of `spawn` and, when the scope has a root, runs `_teardown` on it (kill the group, reap, check empty, bounded by `kill_wait_s`) and re-raises, as it already does for an `on_start` failure; only an exception with no root becomes `spawn_failed`. `Child.capture` publishes the handle and starts the observer under `publications`, and rolls the publication back (closing a pidfd it opened) when the thread start fails, so `starting` records `START_FAILED`; the revoked kill runs after the commit.
+- **(b)** `_Custody` answers "exited" only when the root has exited AND its group holds no live member, while the root is unreaped (after the runner's reap the id is not ours: the reap's code is the answer). `wait` polls the group every `POLL_S` after the root exit; `poll` answers None while a member lives.
+- F3: not fixed, reason below. F4, F5: fixed (small).
+
+### Progress
+
+- Step 1: RCA and class audit written (above). Step 2: fix in `process.py` (`_Custody._observe` / `_root_code`, `_Group.root`, `run_child` spawn handler, `_resolve` abspath, `_is_path`, empty-command and guard refusal) and `cancel.py` (`Child.capture` publish-with-observer and take-back). Step 3: tests; lint, format, mypy clean. Step 4: old-code check, 8 mutants, importer set.
+
+### Findings handled
+
+| Finding | Result | Where |
+|---|---|---|
+| F1 (P2) | fixed: every exception of `spawn` after the root exists ends (group kill), reaps and checks the scope within `kill_wait_s`, then re-raises; a failed observer start takes the adoption back, so `starting` records `START_FAILED` and releases the kill thread; a pidfd it opened is closed | `process.py` `_Group.__init__`/`spawn`, `run_child`; `cancel.py` `Child.capture` |
+| F2 (P2) | fixed: `_Custody` answers exited only once the root exited and its group holds no live member (while unreaped); every supervisor reader of `code` (audit b) inherits it | `process.py` `_Custody._observe` |
+| F3 (P3) | **not fixed**: closing the window needs the reap and the supervisor kill under one lock; the reap is `Popen.wait`, whose own serialization is the private `Popen._waitpid_lock` (CPython internals), or a reap routed through `_Custody`, which changes the `Container`/`Child` protocol of all callers. The window is the microseconds between `waitpid` and `returncode`, and a hit needs the kernel to hand the same PID to a new group leader inside it (sequential PID allocation: a full wrap). Recorded as a residual | - |
+| F4 (P3) | fixed: a relative path is made absolute against `cwd`; under the guard an unresolved bare name is refused (`FileNotFoundError` -> `spawn_failed`) instead of being searched on this process's PATH; an empty command is `spawn_failed` (`ValueError`), as on Windows | `process.py` `_resolve`, `_Group.spawn` |
+| F5 (P3) | fixed for `execution.md:74` (exit counts only an empty group; a listing failure ends and reaps), `:77` (POSIX review calls refused as `spawn_failed`), `:94` and N170:40 (Linux hard entry: the root ends with the launcher, descendants stay). Not changed: the claim that a first-press stop during a stalled identity write ends by the death signal only; not verified on current bytes in this round | `docs/execution.md`, N170 |
+
+### Tests (fix round 1)
+
+- New or changed in `tests/review/test_rvw_hard_exit.py`: `early` mode of the Linux launcher test (F2: the root exits, the descendant runs, a forced sweep kills it); `test_a_fault_after_the_start_in_the_posix_scope_reaps_the_child_and_records_the_start[thread|closed]` (both platforms; F1); `test_a_fault_after_the_start_kills_the_whole_group[thread|closed]` (Linux only, skip reason given); `test_the_custody_counts_the_child_as_exited_only_when_its_group_is_empty` (both; F2); `test_an_empty_command_is_a_spawn_failure_in_the_posix_scope`, `test_under_the_guard_a_name_not_on_the_childs_path_is_refused` and a relative-cwd row in the resolve test (F4).
+- On `f23acc46` sources (scratch copy, `-o pythonpath=` pointing at it): the 6 platform-neutral new tests fail, the 3 earlier ones pass (`6 failed, 3 passed, 5 skipped`). On the fix: `9 passed, 5 skipped`.
+- Mutants (scratch copy, `.tmp/f1/mutants-report.txt`): 8 of 8 killed (no teardown of a started root; root not kept; handle not taken back; poll ignores the group; group asked after the reap; relative resolved path; no empty-command guard; no guard refusal).
+- `ruff check`, `ruff format --check`, `mypy --platform win32` and `--platform linux` on the 3 changed Python files: `All checks passed!`, `3 files already formatted`, `Success: no issues found in 3 source files` (twice).
+- Importer set once after the last fix (`tests/review/`, every `test_*.py` that imports `curation.cancel` or `curation.review.process`, `tests/test_unbounded_waits.py`, `tests/cli/test_fix3_structure.py`; `-n 2`, through `test_slot.py`, free RAM 13.6 GB, commit 18.4 GB): `967 passed, 11 skipped, 2 warnings in 1122.52s`. `tests/test_hang_bounds.py` with `PYTHONPATH` unset: `23 passed in 16.30s`.
+- `not_run`: the Linux reproduction (`[sweep|exit|early]` launcher modes, the Linux group-kill tests) on this win32 host; CI `ubuntu-latest` runs it (batch CI 28/11). The configs sweep, `test_config_key_effect` and the digest-pin suites: no `configs/` key, comment or pinned digest input changed.
+
+### Configuration audit (fix round 1)
+
+No new or changed profile key. Retained literals in the changed lines: `POLL_S` (existing, safety-bound), `errno.ENOENT` (protocol-bound), the refusal texts (protocol-bound, report text), test sleeps and the 30 s ready wait of the doubles (test-only). `kill_wait_s` (configurable, existing `review.agents.kill_wait_s`) now also bounds the post-start failure teardown; its existing override and refusal tests are unchanged.
+
+### Handoff (fix round 1)
+
+- **Current status:** F1, F2, F4, F5 fixed; F3 recorded as a residual with its reason; tests, old-code check and 8/8 mutants done on win32; Linux paths `not_run` (CI `ubuntu-latest`).
+- **What was already done:** RCA and class audit; the fix in `review/process.py` and `cancel.py`; tests in `tests/review/test_rvw_hard_exit.py`; `docs/execution.md` and N170.
+- **What the next agent must do:** confirm on CI `ubuntu-latest` the `early` launcher mode and `test_a_fault_after_the_start_kills_the_whole_group`; review the delta only; decide whether F3 needs the protocol change; delete `.tmp/f1/mutants-report.txt` after review.
+- **What must not be repeated:** do not rerun the importer set on the same bytes; do not point PYTHONPATH alone at a scratch copy (the ini `pythonpath = ["src"]` wins; use `-o pythonpath=`).
