@@ -20,7 +20,7 @@ The orchestrator is whatever session the user opens; this policy does not choose
 
 | Role | Claude Code (`cli_worker.py`) | Codex (`--backend codex`) | Antigravity (`agy`) |
 | --- | --- | --- | --- |
-| Read, search, digest logs and diffs, research reading, checker | Haiku 5.5 `low` | `gpt-6-luna` `low` | `gemini-4-hydrogen-medium` (digests, diff retests; roles `agy-digest`, `agy-retest`) |
+| Read, search, digest logs and diffs, research reading, checker | Haiku 5.5 `low` | `gpt-6-luna` `low` | `gemini-4-hydrogen-medium` (digests; role `agy-digest`; `agy-retest` is not dispatched until T-AGYRETEST probes the parsed run_command allow-list) |
 | Pre-mortem, edge-case scout, approach note | Haiku 5.5 `medium` | `gpt-6.1-terra` `medium` | **`gemini-4-neon-medium`** (approach scout, first choice) |
 | Implement: easy or medium, clear spec | Sonnet 5.5 `medium` | **`gpt-6.1-terra` `medium`** | - (no builds, decision 477) |
 | Implement: moderately hard, multi-file | **Sonnet 5.5 `high`** | **`gpt-6.2-sol` `high`** | - |
