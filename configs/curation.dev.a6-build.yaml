@@ -1,0 +1,26 @@
+# T-002b A6 scenario build overlay (decision 465): one `split_folder` instance on the dev machine, CPU only.
+# Smoke values copied from curation.dev.smoke.yaml (decision 308; none measured); the fitted cuts of the parent stay.
+schema_version: 1
+extends: curation.dev.fitted.yaml
+status: ready
+purpose: smoke
+storage:
+  data_root: data/a6-gt-split_folder-1
+  posix: {replace_retries: {max: 5, backoff_s: 0.05}}
+  scratch: {tier: node_local, path: .tmp/a6-scratch, max_gb: 20, claim_stale_s: 600, claim_poll_s: 5}
+  read: {parallel_reads: 4, prefetch_shards: 2, range_read_mb: 8}
+  write: {shard_target_mb: 64, parallel_writes: 4, orphan_min_age_s: 3600}
+ground_truth:
+  scenarios:   # only split_folder, one instance; the other blocks are switched off (maps merge, so no other key changes)
+    merged_folders: {enabled: false}
+    wrong_folder: {enabled: false}
+    split_folder: {enabled: true, instances: 1, parts: 2}
+    near_duplicates: {enabled: false}
+    no_text_file: {enabled: false}
+    csv_mapping: {enabled: false}
+    free_style_mix: {enabled: false}
+    composite_receives_single: {enabled: false}
+    composite_split_by_keyword: {enabled: false}
+    shared_keyword_folders: {enabled: false}
+    defect_positives: {enabled: false}
+    composed_crawl: {enabled: false}

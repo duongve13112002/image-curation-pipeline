@@ -111,6 +111,109 @@ def _canonical(value: Any) -> bytes:
     ).encode("utf-8")
 
 
+Schemas = dict[str, tuple[dict[str, Any], str]]  # schema id -> (schema, its hash)
+
+
+def check_requests(settings: VlmSettings) -> None:
+    """Every construction check of a client that needs no storage, transport or credential: the adapter of every
+    backend, the output schema of every role and the exact dry build of every role's first request (`_dry_build`).
+    Raises the client's own `VlmError` (`VlmConfigError`, `ImageTransportUnsupported`, a schema error). A run mode
+    calls it at composition, so a refused wire setting precedes `Storage.open`; `VlmClient` runs the same checks."""
+    _checked(settings)
+
+
+def _checked(settings: VlmSettings) -> tuple[dict[str, Adapter], Schemas]:
+    adapters = {b.name: get_adapter(b.provider) for b in settings.backends.values()}
+    schemas: Schemas = {}
+    for role in settings.roles.values():
+        _check_role(settings, adapters, schemas, role)
+    return adapters, schemas
+
+
+def _check_role(
+    settings: VlmSettings, adapters: Mapping[str, Adapter], schemas: Schemas, role: RoleSettings
+) -> None:
+    backend = settings.backends[role.backend]
+    if (
+        role.image is not None
+        and role.image.transport == "file_url"
+        and backend.provider != "openai_compatible"
+    ):
+        raise ImageTransportUnsupported(
+            f"vlm.roles.{role.name}.image.transport: file_url names a path on the server's own disk, which "
+            f"the {backend.provider} cloud API cannot read; use data_uri"
+        )
+    adapter_types = adapters[backend.name].media_types
+    if adapter_types is not None:
+        for name in backend.accepted_image_formats:
+            if MIME_BY_NAME[name] not in adapter_types:
+                raise VlmConfigError(
+                    f"vlm.backends.{backend.name}.accepted_image_formats: the {backend.provider} API does not "
+                    f"take {MIME_BY_NAME[name]} (it takes {', '.join(sorted(adapter_types))})"
+                )
+    needs_schema = (
+        role.mode in ("score_first_token", "structured_answer") or role.output.get("format") != "none"
+    )
+    if needs_schema:
+        schema_id = role.output["schema_id"]
+        if schema_id not in schemas:
+            schemas[schema_id] = scoring.load_schema(
+                settings.project_root,
+                schema_id,
+                profile_path=f"vlm.roles.{role.name}.output.schema_id",
+            )
+    _dry_build(adapters[backend.name], schemas, role, backend, needs_schema)
+
+
+def _dry_build(
+    adapter: Adapter, schemas: Schemas, role: RoleSettings, backend: BackendSettings, needs_schema: bool
+) -> None:
+    """Build the role's request once with no image and no text. Nothing is sent: the adapter raises
+    `VlmConfigError` here when the profile's `extra_body` would replace a field the request cannot do without
+    (the thinking-off switch, `max_tokens`, the model, the messages), so the profile is refused at construction
+    and not after a counted call. It builds the form the role will send first: a first-token role on a backend
+    that is `unsupported` (or whose API has no logprobs) starts on the structured answer, so that is the request
+    checked (T-LOGPROBFB)."""
+    schema_id = role.output["schema_id"]
+    schema = schemas[schema_id][0] if needs_schema else None
+    plan = _initial_plan(role, backend, "")
+    if plan.mode == MODE_FIRST_TOKEN:
+        output_format, schema_use = "none", None
+    elif plan.mode == MODE_STRUCTURED:
+        output_format, schema_use = "json_schema", schema
+    else:
+        output_format = str(role.output["format"])
+        schema_use = schema if output_format == "json_schema" else None
+    adapter.build(
+        BuildInput(
+            backend=backend,
+            role=role,
+            image=None,
+            image_path=None,
+            prompt_text="",
+            effective_mode=plan.mode,
+            max_tokens=backend.structured_max_tokens if plan.mode == MODE_STRUCTURED else role.max_tokens,
+            logprobs_requested=plan.logprobs,
+            output_format=output_format,
+            schema=schema_use,
+            schema_name=schema_id,
+            dropped={},
+        )
+    )
+
+
+def _initial_plan(role: RoleSettings, backend: BackendSettings, shape: str) -> Plan:
+    # the mode the answers carry comes from the one rule shared with the S7 start check (`answer_modes`)
+    mode = expected_modes_of(role, backend)[0]
+    if mode == MODE_GENERATE:
+        return Plan(MODE_GENERATE, False, bool(role.logprobs["enabled"]), {}, shape)
+    if mode == MODE_STRUCTURED:
+        # a structured role, or a first-token role on a provider whose API has no token logprobs (static, N127) or a
+        # model the profile says returns none (`unsupported`, T-LOGPROBFB): no call is spent to find out
+        return Plan(MODE_STRUCTURED, role.mode == MODE_FIRST_TOKEN, False, {}, shape)
+    return Plan(MODE_FIRST_TOKEN, False, True, {}, shape)
+
+
 class VlmClient:
     def __init__(
         self,
@@ -130,11 +233,10 @@ class VlmClient:
         self._ledger = CallLedger(
             ledger_store, settings.ledger_folder, serialize_local=serialize_local_admission, sleep=sleep
         )
-        self._adapters: dict[str, Adapter] = {}
+        # the pure request checks first (`check_requests`): a refused profile reads no key file
+        self._adapters, self._schemas = _checked(settings)
         self._secrets: dict[str, Secret | None] = {}
-        self._schemas: dict[str, tuple[dict[str, Any], str]] = {}
         for backend in settings.backends.values():
-            self._adapters[backend.name] = get_adapter(backend.provider)
             self._secrets[backend.name] = (
                 None
                 if backend.api_key_file is None
@@ -144,8 +246,6 @@ class VlmClient:
                     profile_path=f"vlm.backends.{backend.name}.api_key_file",
                 )
             )
-        for role in settings.roles.values():
-            self._check_role(role)
         total = sum(b.max_concurrency for b in settings.backends.values())
         self._transport = transport or Transport(max_connections=total)
         self._owns_transport = transport is None
@@ -173,73 +273,6 @@ class VlmClient:
         self._pools: dict[str, ThreadPoolExecutor] = {}
         self._users = 0
         self._closed = False
-
-    # ---- construction checks --------------------------------------------------------------------------------
-    def _check_role(self, role: RoleSettings) -> None:
-        backend = self.settings.backends[role.backend]
-        if (
-            role.image is not None
-            and role.image.transport == "file_url"
-            and backend.provider != "openai_compatible"
-        ):
-            raise ImageTransportUnsupported(
-                f"vlm.roles.{role.name}.image.transport: file_url names a path on the server's own disk, which "
-                f"the {backend.provider} cloud API cannot read; use data_uri"
-            )
-        adapter_types = self._adapters[backend.name].media_types
-        if adapter_types is not None:
-            for name in backend.accepted_image_formats:
-                if MIME_BY_NAME[name] not in adapter_types:
-                    raise VlmConfigError(
-                        f"vlm.backends.{backend.name}.accepted_image_formats: the {backend.provider} API does not "
-                        f"take {MIME_BY_NAME[name]} (it takes {', '.join(sorted(adapter_types))})"
-                    )
-        needs_schema = (
-            role.mode in ("score_first_token", "structured_answer") or role.output.get("format") != "none"
-        )
-        if needs_schema:
-            schema_id = role.output["schema_id"]
-            if schema_id not in self._schemas:
-                self._schemas[schema_id] = scoring.load_schema(
-                    self.settings.project_root,
-                    schema_id,
-                    profile_path=f"vlm.roles.{role.name}.output.schema_id",
-                )
-        self._dry_build(role, backend, needs_schema)
-
-    def _dry_build(self, role: RoleSettings, backend: BackendSettings, needs_schema: bool) -> None:
-        """Build the role's request once with no image and no text. Nothing is sent: the adapter raises
-        `VlmConfigError` here when the profile's `extra_body` would replace a field the request cannot do without
-        (the thinking-off switch, `max_tokens`, the model, the messages), so the profile is refused at construction
-        and not after a counted call. It builds the form the role will send first: a first-token role on a backend
-        that is `unsupported` (or whose API has no logprobs) starts on the structured answer, so that is the request
-        checked (T-LOGPROBFB)."""
-        schema_id = role.output["schema_id"]
-        schema = self._schemas[schema_id][0] if needs_schema else None
-        plan = self._initial_plan(role, backend, "")
-        if plan.mode == MODE_FIRST_TOKEN:
-            output_format, schema_use = "none", None
-        elif plan.mode == MODE_STRUCTURED:
-            output_format, schema_use = "json_schema", schema
-        else:
-            output_format = str(role.output["format"])
-            schema_use = schema if output_format == "json_schema" else None
-        self._adapters[backend.name].build(
-            BuildInput(
-                backend=backend,
-                role=role,
-                image=None,
-                image_path=None,
-                prompt_text="",
-                effective_mode=plan.mode,
-                max_tokens=backend.structured_max_tokens if plan.mode == MODE_STRUCTURED else role.max_tokens,
-                logprobs_requested=plan.logprobs,
-                output_format=output_format,
-                schema=schema_use,
-                schema_name=schema_id,
-                dropped={},
-            )
-        )
 
     # ---- public ---------------------------------------------------------------------------------------------
     def close(self) -> None:
@@ -431,15 +464,7 @@ class VlmClient:
         return True
 
     def _initial_plan(self, role: RoleSettings, backend: BackendSettings, shape: str) -> Plan:
-        # the mode the answers carry comes from the one rule shared with the S7 start check (`answer_modes`)
-        mode = expected_modes_of(role, backend)[0]
-        if mode == MODE_GENERATE:
-            return Plan(MODE_GENERATE, False, bool(role.logprobs["enabled"]), {}, shape)
-        if mode == MODE_STRUCTURED:
-            # a structured role, or a first-token role on a provider whose API has no token logprobs (static, N127) or a
-            # model the profile says returns none (`unsupported`, T-LOGPROBFB): no call is spent to find out
-            return Plan(MODE_STRUCTURED, role.mode == MODE_FIRST_TOKEN, False, {}, shape)
-        return Plan(MODE_FIRST_TOKEN, False, True, {}, shape)
+        return _initial_plan(role, backend, shape)
 
     def _plan_from_record(self, role: RoleSettings, rec: ProbeRecord) -> Plan:
         allowed = {
