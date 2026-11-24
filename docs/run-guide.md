@@ -75,7 +75,9 @@ python -m curation timings --profile configs/curation.server.local.yaml --projec
 
 `timings` runs no stage: it reads the timing files the passes of run `run-001` wrote at their end, one per pass (listing committed shards with no timing as missing), writes `data_root/timings/run-001/timings.parquet` and prints items/s, the S2 decode-bound share and the lazy-scoring bound per model ([gpu-execution](gpu-execution.md)).
 
-`route` reads the concept tree as absent (the tree has no mode yet): candidates stay unfiltered, which costs calls, never a concept (the router prints the `relations_absent` warning).
+`tree` (T-023) builds the S3 concept tree of every folder-mode source over a finished `score` run: `python -m curation tree --profile <file> --project-root <dir> --run-id <id>`. It needs `concepts.tree.*` and the `relation_labeler` role on a backend with a call budget; it reports one line per source (pairs, blocks committed before and run, labelled and unlabelled pairs, requests sent, contradictions by kind, review batches) and exits 0 (`done` or `resumed`; an unchanged rerun sends no request), 1 refused, 3 failed (S3 not current for a source) or 4 (`not_run`: a budget, quota, key or backend stop left a block uncommitted; the rerun asks it again).
+
+`route` reads the concept tree as absent (S6 does not read the tree the `tree` mode writes yet): candidates stay unfiltered, which costs calls, never a concept (the router prints the `relations_absent` warning).
 
 ### `fit` and folder health: when `concepts.health.*` stays a sentinel
 

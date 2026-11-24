@@ -2,7 +2,7 @@
 neighbour pairs by concept text embedding, one labelling request per pair through the S7 client, contradictions, agent
 review batches and verdicts, and the tag rules of decision 68 as a pure function of the tables.
 
-The entry is `run_concept_tree` (no command-line entry yet). Importing this package needs no GPU library and sends
+The entry is `run_concept_tree`; the command-line entry is the `tree` mode (`python -m curation tree`, T-023). Importing this package needs no GPU library and sends
 nothing: only `run_concept_tree` calls the client."""
 
 from __future__ import annotations

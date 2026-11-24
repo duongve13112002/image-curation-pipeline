@@ -62,7 +62,7 @@ def test_empty_command_line_and_help(capsys: pytest.CaptureFixture[str]) -> None
     out = capsys.readouterr().out
     assert (
         helped.value.code == 0
-        and "score, route, decide, review-export, review-import, review-run, context-export, fit".replace(
+        and "score, route, decide, review-export, review-import, review-run, context-export, tree, fit".replace(
             " ", ""
         )
         in out.replace("\n", "").replace(" ", "")

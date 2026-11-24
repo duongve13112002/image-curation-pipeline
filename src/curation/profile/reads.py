@@ -47,6 +47,8 @@ MODES: dict[str, tuple[str, ...]] = {
     "score": ("CORE", "S0", "S1", "S2", "S3", "S4", "S5"),
     "fit": ("CORE", "FIT"),
     "route": ("CORE", "S6", "S7"),
+    # T-023: the S3 concept tree alone (neighbour pairs, relation labels, review batches) over a finished `score` run
+    "tree": ("CORE", "S3"),
     "review-export": ("CORE", "RX"),
     "review-run": ("CORE", "RV"),
     "silver-judge": ("CORE", "SJ"),
@@ -201,8 +203,9 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("concepts.query_text.**", ("S3",)),
     ReadRule("concepts.stats.**", ("S3",)),
     ReadRule("concepts.run.**", ("S3",)),
-    ReadRule("concepts.health.**", ("S3", "S6"), tolerant_in=("score",), pending=_PEND_S3),
-    ReadRule("concepts.references.**", ("S3",), tolerant_in=("score",)),
+    # `tree` (T-023) never reads the health or reference cuts: it tolerates their sentinels as `score` does
+    ReadRule("concepts.health.**", ("S3", "S6"), tolerant_in=("score", "tree"), pending=_PEND_S3),
+    ReadRule("concepts.references.**", ("S3",), tolerant_in=("score", "tree")),
     ReadRule("concepts.tree.**", ("S3",)),
     ReadRule("concepts.max_tags", ("S8",)),
     ReadRule("concepts.add_parent_tag", ("S8",)),

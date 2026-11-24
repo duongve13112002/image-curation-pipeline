@@ -46,6 +46,8 @@ PROFILE_MODES: dict[str, tuple[str, ...]] = {
     # T-CTXGEN: writes the stored generated concept texts out (mirror or in place); it reads only the S3 settings, which
     # refuse what they read, so no mode's sentinels are refused (a `score` refusal of an unfitted S5 key would block it)
     "context-export": (),
+    # T-023: the concept tree reads the S3 settings, `concepts.tree.*` and its role (`curation.profile.MODES["tree"]`)
+    "tree": ("tree",),
 }
 MODES: tuple[str, ...] = (*PROFILE_MODES, "fit", "timings")  # `timings` runs no stage (T-030 summary)
 
@@ -80,6 +82,8 @@ class Runners:
     gpu_pass_late: Callable[..., Any] | None = None
     # (store, flags settings, s4 check) -> PhaseResult, `flags` from the early and the late scores
     lazy_flags: Callable[..., Any] | None = None
+    # T-023 `tree` mode: (store, tree inputs, *, run_id) -> TreeReport
+    concept_tree: Callable[..., Any] | None = None
 
 
 def lazy_hooks(store: Any, config: Any) -> Any:
@@ -124,6 +128,18 @@ def run_context_stage(store: Any, settings: Any, ctx: Any, vlm: Any, *, run_id: 
         client.close()
 
 
+def run_tree_stage(store: Any, inputs: Any, *, run_id: str) -> Any:
+    """`run_concept_tree` with a client owned here: built for the run and closed after any outcome (lifecycle rule)."""
+    from curation.concepts.tree import run_concept_tree
+    from curation.vlm import VlmClient
+
+    client = VlmClient(inputs.vlm, store)
+    try:
+        return run_concept_tree(store, inputs, client, run_id=run_id)
+    finally:
+        client.close()
+
+
 def default_runners() -> Runners:
     from curation.concepts import run_concepts
     from curation.concepts.context import export_concept_context
@@ -157,6 +173,7 @@ def default_runners() -> Runners:
         election=run_lazy_election,
         gpu_pass_late=run_late_pass,
         lazy_flags=run_lazy_flags,
+        concept_tree=run_tree_stage,
     )
 
 
@@ -184,6 +201,7 @@ class Plan:
 
 AESTHETIC_STEP = "S9 aesthetic_vlm"  # protocol-bound: the step label of the `aesthetic.source: vlm` stage in the run report
 CONTEXT_STEP = "S3 concept_context"  # protocol-bound: the step label of the T-CTXGEN stage in the run report
+TREE_STEP = "S3 concept_tree"  # protocol-bound: the step label of the `tree` mode (T-023) in the run report
 INTERRUPTED = "interrupted"  # protocol-bound: the word of the outcome detail the run guide documents
 RUN_KEY = "run"  # protocol-bound: the stage label of an outcome that belongs to the whole run
 
@@ -713,7 +731,7 @@ def _route(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], 
     rep_stage_hash = _rep_stage_hash(config)
 
     def steps(store: Any) -> list[Step]:
-        # `relations` stays None: the concept tree has no mode yet
+        # `relations` stays None: S6 does not read the concept tree yet (the `tree` mode writes it, T-023)
         # lazy schedule (T-030 Part 3): S6 reads the election only when the chain is current through it, and S7 the
         # routing only when it is what S6 would compute now; None under eager, whose readers are unchanged
         hooks = lazy_hooks(store, config)
@@ -940,6 +958,36 @@ def _context_export(config: Any, root: Path, run_id: str, r: Runners) -> Callabl
     return steps
 
 
+def _tree(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], list[Step]]:
+    """T-023: one step, the S3 concept tree of every folder-mode source over a finished `score` run. Every setting (S3,
+    `concepts.tree.*`, the tree's role, its backend and the role checks of `TreeInputs.build`) is read here, so a
+    refusal precedes `Storage.open`; S3 not current for a source is the stage's own `failed`, as in `route`."""
+    from curation.concepts import ConceptsSettings
+    from curation.concepts.tree import TreeInputs, TreeSettings
+    from curation.vlm.settings import VlmSettings
+
+    if r.concept_tree is None:
+        raise Refused("the stage runners have no concept tree runner")
+    run_tree = r.concept_tree
+    tree = TreeSettings.from_config(config)
+    inputs = TreeInputs.build(
+        ConceptsSettings.from_config(config), tree, VlmSettings.from_config(config, root, (tree.role,))
+    )
+
+    def steps(store: Any) -> list[Step]:
+        from curation.concepts.tree.relations import STAGE_PAIRS, STAGE_RELATIONS
+
+        return [
+            Step(
+                TREE_STEP,
+                lambda: [oc.from_tree(run_tree(store, inputs, run_id=run_id))],
+                stages=(STAGE_PAIRS, STAGE_RELATIONS),
+            )
+        ]
+
+    return steps
+
+
 _CHAINS: dict[str, Callable[[Any, Path, str, Runners], Callable[[Any], list[Step]]]] = {
     "score": _score,
     "route": _route,
@@ -948,4 +996,5 @@ _CHAINS: dict[str, Callable[[Any, Path, str, Runners], Callable[[Any], list[Step
     "review-import": _review("review-import"),
     "review-run": _review_run,
     "context-export": _context_export,
+    "tree": _tree,
 }
