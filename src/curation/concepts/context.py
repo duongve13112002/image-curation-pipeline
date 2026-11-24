@@ -537,6 +537,9 @@ def run_concept_context(
         if report.stopped:
             rep.notes.append("not started: an earlier source stopped the stage")
             continue
+        # safe point: a recorded stop admits no further source, before any of its planning reads (a stop recorded
+        # during the previous source's last block never ends as this source's planning failure)
+        cancel.check(f"{STAGE_CONTEXT} {source.id}")
         plan = plan_source(store, settings, ctx, source)
         _run_source(store, settings, ctx, role, client, plan, hash_, template, budget, rep)
     _ = run_id  # the run id names no artifact of this stage (rows are per folder key)

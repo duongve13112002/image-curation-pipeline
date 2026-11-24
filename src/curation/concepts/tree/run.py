@@ -179,6 +179,8 @@ def run_concept_tree(store: Storage, inputs: TreeInputs, client: VlmClient, *, r
         if report.stopped:
             rep.notes.append("not started: an earlier source stopped the stage")
             continue
+        # safe point: a recorded stop admits no further source, before its pairs are built or read
+        cancel.check(f"{STAGE_RELATIONS} {source.id}")
         _run_source(store, inputs, client, src, rep, run_id, proof)
     # safe point on every return path (every block done, a single-concept source, a budget stop, a stop recorded
     # during the last block or the review step): a recorded stop is the shared interruption, never a successful step

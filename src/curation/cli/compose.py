@@ -204,6 +204,10 @@ CONTEXT_STEP = "S3 concept_context"  # protocol-bound: the step label of the T-C
 TREE_STEP = "S3 concept_tree"  # protocol-bound: the step label of the `tree` mode (T-023) in the run report
 INTERRUPTED = "interrupted"  # protocol-bound: the word of the outcome detail the run guide documents
 RUN_KEY = "run"  # protocol-bound: the stage label of an outcome that belongs to the whole run
+VLM_STEP = "S7 vlm"  # protocol-bound: the step label of S7 in the run report
+# protocol-bound: the steps that own a VLM client and spend paid requests (decision 466), the members of the
+# step-level stop rule of `_guarded`; the other steps keep the run-level rule (`docs/execution.md`, one recorded state)
+VLM_STEPS = frozenset({VLM_STEP, CONTEXT_STEP, TREE_STEP})
 
 
 def execute(
@@ -467,10 +471,23 @@ def _gpu_pass_late_step(r: Runners, store: Any, gpu: Any, flags: Any, s4: Any, r
 def _guarded(step: Step, clock: dict[str, float], publish: Callable[[BaseException], None]) -> list[Outcome]:
     """A stage's failure is an outcome. Only `Exception` is caught; an `Exception` that hides a terminal exception
     on its `__context__` or `__cause__` chain is routed as that terminal one, with the step's report and the hiding
-    error as a note (H4): the run stops instead of going on. A terminal exception passes to the body's record."""
+    error as a note (H4): the run stops instead of going on. A terminal exception passes to the body's record.
+
+    The step-level stop rule of the VLM steps (`VLM_STEPS`, decision 466): such a step during which a stop was
+    recorded never reports `done` or `resumed`. After `step.run()` returned (its owned client closed, its lease
+    released) and before a successful outcome leaves, one safe point turns a recorded stop into the shared
+    interruption; a failure the step returned or raised keeps its own outcome. The stages' own safe points decide
+    only what is not admitted."""
     started = time.monotonic()
     try:
-        return [Outcome.detached(value) for value in step.run()]
+        outcomes = [Outcome.detached(value) for value in step.run()]
+        if (
+            step.name in VLM_STEPS
+            and any(o.status in (oc.DONE, oc.RESUMED) for o in outcomes)
+            and not any(o.status == oc.FAILED for o in outcomes)
+        ):
+            cancel.check(f"{step.name} outcome")
+        return outcomes
     except Exception as exc:  # noqa: BLE001  a stage's failure is an outcome; the rest of the chain decides what to skip
         hidden = terminal_in(exc)
         if hidden is None:
@@ -758,7 +775,7 @@ def _route(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], 
         return [
             Step("S6 router", lambda: [oc.from_router(r.router(store, router, inputs))], stages=(ROUTER,)),
             Step(
-                "S7 vlm",
+                VLM_STEP,
                 lambda: [oc.from_adjudication(r.adjudication(store, stage, s7_inputs))],
                 ("S6 router",),
                 (VLM_CALLS, VLM_ANSWERS),

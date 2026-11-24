@@ -197,3 +197,103 @@ No row changes: the added checks read the cancellation token only; the safe-poin
 - **What was already done:** class audit; 5 regressions failing on `7be28989` and passing after; 7 mutants killed; lint, format, mypy clean; importer tests of the changed modules; `docs/execution.md:66`.
 - **What the next agent must do:** re-review the delta only (`git diff 7be28989 -- src docs tests`); confirm the A6 tree change (decision 460 scope).
 - **What must not be repeated:** the broad importer suite on unchanged bytes; mutant harnesses that do not repoint package re-exports (check an identity control and a known kill first).
+
+## Fix round 2 (Codex re-review FAIL on `3689bd1b`: F3, F4)
+
+### Step 0: class audit (S31), on the bytes of `3689bd1b`
+
+(a) Where a VLM step's successful outcome is built, relative to its last safe point and its owned client's close:
+
+| # | Step | Last stage check | Owned client closes | Outcome built | Member? |
+| --- | --- | --- | --- | --- | --- |
+| W1 | S7 `route` | `vlm/stage.py:857` (after the close) | `vlm/stage.py:845-846` (`run_adjudication`'s `finally`) | `cli/compose.py:762` (`oc.from_adjudication`), then `_guarded` `:473` | narrow: a stop after `:857` (summary build, projection) still yields `done` |
+| W2 | S3 `concept_context` | `concepts/context.py:545` | after it: `cli/compose.py:127-128` (`run_context_stage`) | `cli/compose.py:640` (`oc.from_context`), then `:473` | **yes (F3)** |
+| W3 | S3 `concept_tree` | `concepts/tree/run.py:185` | after it: `cli/compose.py:139-140` (`run_tree_stage`) | `cli/compose.py:995` (`oc.from_tree`), then `:473` | **yes (F3)** |
+| W4 | S9 `aesthetic_vlm` (report only) | none read for this audit | inside `aesthetic/vlm_stage.py` (`:289` builds it) | `cli/compose.py:862-864`, then `:473` | yes (no step-level check) |
+| R1 | `run_steps` | `cli/compose.py:272` reads `cancel.requested()` only before a wave | n/a | never: it stores what `_stage_result` returns | after the last wave nothing reads the stop: a stop recorded in the last wave whose steps return `done` ends the run as a success |
+| R2 | `cli/outcome.py` `from_context`, `from_tree`, `from_adjudication` | none | n/a | pure projections of a returned report | not the owner (no stop read) |
+
+The one place every step's outcome is built is `_guarded` (`cli/compose.py:467-497`), called by `_stage_result` (`:306`) on the step's body thread, after `step.run()` (which includes the owned client's `finally: close` and the store lease, `:539-541`) returned.
+
+(b) Planning of a further source or block after the last block of a source:
+
+| # | Stage | Interval | Member? |
+| --- | --- | --- | --- |
+| P1 | `concept_context` | after the last block's `commit_shard` (`concepts/context.py:602`) `_run_source` returns; the next source's `plan_source` (`:540`, storage reads) runs before any check (the block head `:582` is after it); a planning error replaces the stop | **yes (F4)** |
+| P2 | `tree` | after the last block commit (`tree/run.py:261`) and the source's review step, the next source's `_run_source` runs `_ensure_pairs` (`:199`, reads, may commit a pairs shard), `read_listed_table` (`:230`), `_reask_plan` (`:244`) before the block head check `:249` (`locate` of every source runs up front, `:172`) | **yes (same class)** |
+| P3 | S7 | every chunk is planned (`vlm/stage.py:814-842`) before `run.ask` (`:843`); nothing is planned after a send | no |
+
+### Plan
+
+1. Regression tests first: F3 context and tree (stop recorded in the transport's close, after a complete first run: `failed: interrupted`, 1 close), F4 (two sources, stop from the first source's reply, the second's planning raises `OSError`: first block committed, only `main` entered planning, `failed: interrupted`), P2 (tree, two sources, stop during the first source's last block: the second source's pairs never built), the run-level case of R1 (one step returning `done` with a stop recorded in it). Show them failing on the complete `3689bd1b` modules.
+2. The step-level rule in `_guarded`: after `step.run()` returned, when its outcomes claim success (`done` or `resumed`) and none failed, `cancel.check(f"{step.name} outcome")`; `Cancelled` then takes the existing interrupt path of `_stage_result` (`oc.interrupted`). A returned failure or a raised exception keeps its own outcome. The stage-level return checks stay for direct callers.
+3. F4 and P2: the safe point moves to where a source is admitted: `cancel.check` at the head of the source loops (`context.py:535`, `tree/run.py:177`), before any planning of that source. Deviation from the brief's "restore the post-commit check": with the source-head check, the post-commit check decides nothing (after a commit the next action is either the next block head, the next source head or the report check, each a check), so its mutant would survive; the source-head check also covers a stop recorded after the commit, which the post-commit check does not (PM to confirm).
+4. Mutants, lint, format, mypy; `tests/cli/` and the importers of the changed modules; `docs/execution.md` one sentence; audit and handoff.
+
+No configuration impact: no profile key is added, removed or read differently; the check reads the cancellation token only.
+
+### Steps (fix round 2)
+
+- Step 1 (regressions first): `tests/concepts/test_vlmgate_fix2.py` (R1 x2 statuses, failure-kept control, no-stop control, F3 context, F3 tree, F4 context, P2 tree); socket-free plugin `.tmp/vlmgate/nosock.py` (bind, connect, `getaddrinfo`, `sendto`, `socketpair` refused; `waits._ask_socket` given the test-only positive answer). The old-revision run uses a full copy of the unchanged `src` (4.6 MB, `.tmp/vlmgate/old/src`, `git diff --quiet 3689bd1b -- src` true when copied) through the normal import names (origin asserted). A first attempt was killed while queued on the shared slot (limit 1, held by another session); its two queued processes were stopped by PID. Next: fixes.
+- Step 2 (fixes): the rule in `compose._guarded` (check after `step.run()` when an outcome is `done`/`resumed` and none failed); source-head checks in `context.run_concept_context` and `tree.run_concept_tree`; `docs/execution.md:66`. Next: old run result, new run, mutants.
+- Step 3 (old versus new): a first "old" run was invalid: `pyproject.toml:75` (`pythonpath = ["src"]`) makes pytest prepend the worktree `src`, so it ran the new code (its one failure was the F4 test's own rerun hitting the injected `OSError`; the test now injects it only while a stop is recorded and its rerun runs in a fresh scope). Rerun with `-o pythonpath=<old src>`, origin printed inside pytest by the plugin (`.tmp/vlmgate/old/src/curation/__init__.py`): **6 failed, 6 passed** (R1 `done` and `resumed` returned `done`/`resumed`; F3 context and tree `done`; F4 and P2 `OSError: test: second source storage read failed`; the two controls and the 4 round-1 tests passed). New `src`: **12 passed**. Next: mutants, importer suite.
+- Step 4 (scope correction): the first importer run (rule applied to every step) gave **610 passed, 2 failed**: `tests/cli/test_curate_cancel.py::test_j1_a_press_recorded_while_the_supervisor_is_held_counts_at_the_result_cutoff` and `tests/cli/test_curate_fup3.py::test_the_first_ctrl_c_in_a_parallel_wave_waits_for_the_stages_then_stops_with_a_failed_outcome` (`S3 concepts`, `S5 flags` became `interrupted`): non-VLM steps keep the documented run-level rule (`docs/execution.md:70`). The rule is now limited to the VLM steps, still decided in `_guarded` only, membership in one protocol-bound set `compose.VLM_STEPS` = {`VLM_STEP` ("S7 vlm", the existing label now named), `CONTEXT_STEP`, `TREE_STEP`}. Tests: R1 parametrized over the three names and both statuses, a non-VLM control, a mixed `done`+`failed` case (added after mutant K2 survived the first pass).
+- Step 5 (final bytes, `.tmp/vlmgate/final2.sh`, log `final2.out`): static checks clean; old 10 failed / 7 passed, new 17 passed; mutants K0-K8 below; importer suite below.
+
+### Final regression evidence (fix round 2)
+
+| Test (`tests/concepts/test_vlmgate_fix2.py`) | Old modules (`3689bd1b`, full `src` copy, origin printed in pytest) | New |
+| --- | --- | --- |
+| `test_a_vlm_step_that_returns_success_after_a_stop_is_the_interruption` x6 (S7, context, tree x `done`, `resumed`) | 6 FAILED (outcome `done`/`resumed`) | pass |
+| `test_context_a_stop_during_the_owned_client_close_is_the_interruption` (F3) | FAILED (`done`) | pass: 2 sends, 1 close, `failed: interrupted`; rerun 0 sends, `resumed` |
+| `test_tree_a_stop_during_the_owned_client_close_is_the_interruption` (F3) | FAILED (`done`) | pass: 1 close; rerun 0 sends |
+| `test_context_a_stop_in_the_last_block_of_a_source_plans_no_further_source` (F4) | FAILED (`OSError: test: second source storage read failed`) | pass: planning entered `["main"]` only, 2 sends, 1 close, `failed: interrupted`; rerun sends only the second source's 2 |
+| `test_tree_a_stop_after_the_first_source_plans_no_further_source` (P2) | FAILED (same `OSError`) | pass: `_ensure_pairs` entered `["main"]` only |
+| controls: non-VLM step keeps `done`; failure returned, mixed or raised keeps its outcome | pass | pass |
+
+Socket-free: `.tmp/vlmgate/nosock.py` refuses bind, connect, `connect_ex`, `sendto`, `getaddrinfo`, `socketpair`; `curation.profile.waits._ask_socket` gets the test-only positive answer (the Windows loopback `socketpair` probe); the transport is the in-process double.
+
+### Mutants (fix round 2; full-`src` scratch copy `.tmp/vlmgate/m/src`, driver `.tmp/vlmgate/mutants2.py`)
+
+| ID | Mutation | Result |
+| --- | --- | --- |
+| K0 | identity control | 13 passed |
+| K1 | `_guarded` check removed | KILLED (8 failed) |
+| K2 | the "none failed" exclusion dropped | KILLED (1 failed: mixed case) |
+| K3 | `resumed` not a success status | KILLED (3 failed) |
+| K4 | check moved before `step.run()` | KILLED (8 failed) |
+| K5 | context source-head check removed | KILLED (1 failed: F4) |
+| K6 | tree source-head check removed | KILLED (1 failed: P2) |
+| K7 | membership condition dropped (every step) | KILLED (1 failed: non-VLM control) |
+| K8 | `TREE_STEP` removed from `VLM_STEPS` | KILLED (3 failed) |
+
+### Deviation, behaviour notes (PM to confirm)
+
+- **Post-commit check not restored** (brief item 2): the source-head checks (`concepts/context.py`, `concepts/tree/run.py`, before any planning of a source) are the safe point that decides "no source is planned after a stop"; after a block commit the next action is always a block-head, a source-head or the report check, so a restored post-commit check would decide nothing (its mutant would survive), and it would not cover a stop recorded just after the commit, which the source-head check does.
+- **The rule is limited to VLM steps** (Step 4): applied to every step it broke two documented run-level behaviours. Non-VLM steps are unchanged.
+- S7 has no "plan the next source after the last block" interval (P3): every chunk is planned before the first send.
+- The stage-level return checks (`vlm/stage.py:857`, `context.py` report, `tree/run.py` report) stay for direct callers.
+- S9 `aesthetic_vlm` (W4) is not in `VLM_STEPS` (outside decision 466; it has no safe point at all): noticed, not done.
+
+### Configuration audit (fix round 2)
+
+| Operational value or behavior | Validated configuration path | Validation | Example/profile | Override and refusal test | Retained-literal class |
+| --- | --- | --- | --- | --- | --- |
+| Step-level stop rule membership `VLM_STEPS` | none (step identity) | n/a | n/a | K7, K8 | protocol-bound (the run-report labels of the steps that own a VLM client) |
+| `VLM_STEP = "S7 vlm"` | none | n/a | n/a | existing route tests (label unchanged) | protocol-bound (existing report label, now named) |
+| Safe-point labels `f"{step.name} outcome"`, `f"{STAGE_CONTEXT} {source.id}"`, `f"{STAGE_RELATIONS} {source.id}"` | none | n/a | n/a | n/a | protocol-bound (diagnostic text of `Cancelled`) |
+
+No profile key added, removed or read differently: the configs sweep and `tests/profile/test_config_key_effect.py` are not required; no pinned digest input changed.
+
+### Checks (fix round 2; `.venv` of the main checkout, Python 3.12.10, `PYTHONNOUSERSITE=1`, `PYTHONDONTWRITEBYTECODE=1`, `TEMP`/`TMP` and basetemps under the worktree `.tmp/`; every pytest through `test_slot.py`, `-n 2`, one at a time; free RAM 13.4 GB, commit 20.9 GB)
+
+- `ruff check --no-cache` (3 src files and `test_vlmgate_fix2.py`): `All checks passed!`; `ruff format --check`: `4 files already formatted`; mypy win32 and `--platform linux` on `cli/compose.py`, `concepts/context.py`, `concepts/tree/run.py`: `Success: no issues found in 3 source files` each.
+- Importer suite (normal fixtures, worktree `src`): the whole `tests/cli/` plus `test_vlmgate_fix2.py` and the 23 files outside `tests/cli/` that import a changed module, a `curation.cli` module or the stop-test helpers (`.tmp/vlmgate/imp2b.txt`): **625 passed, 1 skipped, 0 failed**, 7 min 28 s. No-stop evidence inside it (unchanged): `tests/concepts/test_ctxgen_stage.py`, `test_ctxgen_cli_e2e.py`, `test_s3t_cli_stage.py`, `tests/vlm/test_vlmgate_stop.py`, `tests/cli/test_route_population.py`, `tests/cli/test_curate_tree_mode.py`, and the two cancel tests of Step 4.
+- Not run: the broad importer set of `curation.vlm` (`vlm/stage.py` unchanged this round); configs sweep and `test_config_key_effect.py` (no `configs/` key changed); digest-pin suites (no pinned digest input changed); Linux execution (mypy `--platform linux` only); live runs (out of scope).
+
+### Handoff (fix round 2)
+
+- **Current status:** F3, F4 and the tree member P2 fixed in worktree `vlmgate` (head `3689bd1b` plus uncommitted changes), not committed.
+- **What was already done:** class audit (W1-W4, R1-R2, P1-P3); the step-level rule for VLM steps in `compose._guarded` (`VLM_STEPS`); source-head checks in `concept_context` and `tree`; `docs/execution.md:66`; 13 tests in `tests/concepts/test_vlmgate_fix2.py`, 10 failing on the complete `3689bd1b` modules; 8 mutants killed; lint, format, mypy clean; importer suite green.
+- **What the next agent must do:** re-review the delta only (`git diff 3689bd1b -- src docs tests`); the PM confirms the two deviations (post-commit check replaced by the source-head check; rule limited to VLM steps) and whether S9 `aesthetic_vlm` joins `VLM_STEPS`.
+- **What must not be repeated:** the importer suite on these bytes; an old-revision run without `-o pythonpath=<old src>` (`pyproject.toml:75` prepends the worktree `src`); applying the rule to every step (breaks the documented run-level rule).
