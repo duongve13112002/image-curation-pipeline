@@ -206,7 +206,7 @@ INTERRUPTED = "interrupted"  # protocol-bound: the word of the outcome detail th
 RUN_KEY = "run"  # protocol-bound: the stage label of an outcome that belongs to the whole run
 VLM_STEP = "S7 vlm"  # protocol-bound: the step label of S7 in the run report
 # protocol-bound: the steps that own a VLM client and spend paid requests (decision 466), the members of the
-# step-level stop rule of `_guarded`; the other steps keep the run-level rule (`docs/execution.md`, one recorded state)
+# step-level stop rule of `_stage_result`; the other steps keep the run-level rule (`docs/execution.md`, one recorded state)
 VLM_STEPS = frozenset({VLM_STEP, CONTEXT_STEP, TREE_STEP})
 
 
@@ -307,7 +307,14 @@ def _stage_result(
     step: Step, clock: dict[str, float], publish: Callable[[BaseException], None]
 ) -> _StageResult:
     try:
-        return _StageResult(tuple(_guarded(step, clock, publish)))
+        outcomes = tuple(_guarded(step, clock, publish))
+        if step.name in VLM_STEPS and not any(o.status == oc.FAILED for o in outcomes):
+            # The completion cutoff of the step-level stop rule (decision 466): the last read before the body
+            # publishes completion (`Body.ended`), after the owned client closed and the timing was recorded. A stop
+            # recorded before this read turns any outcome that is not a failure (`done`, `resumed`, the partial
+            # `not_run`) into the interruption below; one recorded after it keeps the outcome for the run-level rule.
+            cancel.check(f"{step.name} completion")
+        return _StageResult(outcomes)
     except KeyboardInterrupt as exc:
         publish(exc)
         return _StageResult((oc.interrupted(step.name, exc, INTERRUPTED),), True)
@@ -472,22 +479,10 @@ def _guarded(step: Step, clock: dict[str, float], publish: Callable[[BaseExcepti
     """A stage's failure is an outcome. Only `Exception` is caught; an `Exception` that hides a terminal exception
     on its `__context__` or `__cause__` chain is routed as that terminal one, with the step's report and the hiding
     error as a note (H4): the run stops instead of going on. A terminal exception passes to the body's record.
-
-    The step-level stop rule of the VLM steps (`VLM_STEPS`, decision 466): such a step during which a stop was
-    recorded never reports `done` or `resumed`. After `step.run()` returned (its owned client closed, its lease
-    released) and before a successful outcome leaves, one safe point turns a recorded stop into the shared
-    interruption; a failure the step returned or raised keeps its own outcome. The stages' own safe points decide
-    only what is not admitted."""
+    The step-level stop rule of the VLM steps is decided by the caller, `_stage_result`, after this returned."""
     started = time.monotonic()
     try:
-        outcomes = [Outcome.detached(value) for value in step.run()]
-        if (
-            step.name in VLM_STEPS
-            and any(o.status in (oc.DONE, oc.RESUMED) for o in outcomes)
-            and not any(o.status == oc.FAILED for o in outcomes)
-        ):
-            cancel.check(f"{step.name} outcome")
-        return outcomes
+        return [Outcome.detached(value) for value in step.run()]
     except Exception as exc:  # noqa: BLE001  a stage's failure is an outcome; the rest of the chain decides what to skip
         hidden = terminal_in(exc)
         if hidden is None:

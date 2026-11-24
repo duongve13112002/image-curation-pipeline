@@ -1,5 +1,5 @@
 """T-VLMGATE fix round 2 (re-review F3, F4 and their class): a step during which a stop was recorded never reports
-`done` or `resumed` (the step-level rule of `compose._guarded`), and no further source is planned after a stop.
+`done` or `resumed` (the step-level rule of `compose._stage_result`), and no further source is planned after a stop.
 `concept_context` and `tree` run for real with the client their step owns, against the in-process transport double
 `tests/vlm/inproc_transport.py` (a LABELLED TEST DOUBLE: no socket is bound or connected, never live evidence of a
 model). Counted: requests sent, client closes, the sources that entered planning, and the step outcome."""

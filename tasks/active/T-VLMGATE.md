@@ -297,3 +297,100 @@ No profile key added, removed or read differently: the configs sweep and `tests/
 - **What was already done:** class audit (W1-W4, R1-R2, P1-P3); the step-level rule for VLM steps in `compose._guarded` (`VLM_STEPS`); source-head checks in `concept_context` and `tree`; `docs/execution.md:66`; 13 tests in `tests/concepts/test_vlmgate_fix2.py`, 10 failing on the complete `3689bd1b` modules; 8 mutants killed; lint, format, mypy clean; importer suite green.
 - **What the next agent must do:** re-review the delta only (`git diff 3689bd1b -- src docs tests`); the PM confirms the two deviations (post-commit check replaced by the source-head check; rule limited to VLM steps) and whether S9 `aesthetic_vlm` joins `VLM_STEPS`.
 - **What must not be repeated:** the importer suite on these bytes; an old-revision run without `-o pythonpath=<old src>` (`pyproject.toml:75` prepends the worktree `src`); applying the rule to every step (breaks the documented run-level rule).
+
+## Fix round 3 (Codex re-review 2 FAIL on `559a796d`: F5, F6)
+
+### Step 0: outcome and bookkeeping table (S31), on the bytes of `559a796d`
+
+(a) Every outcome a VLM step (`compose.VLM_STEPS`) can produce:
+
+| # | Outcome | Produced at | Round-2 rule (`compose.py:484-489`) | Required |
+| --- | --- | --- | --- | --- |
+| O1 | `done` | `outcome.py:292` (context), `:336` (tree), S7 `from_adjudication` after `:390` | checked | interrupted if a stop precedes the cutoff |
+| O2 | `resumed` | same lines | checked | same |
+| O3 | `not_run` (budget or backend stop, a normal partial return) | `outcome.py:283-287` (context), `:325-330` (tree), `:374-388` (S7, two branches) | **not checked (F5)** | same as O1 |
+| O4 | `failed` returned (alone or with other outcomes) | stage projections; a returned list with one `failed` | excluded | kept |
+| O5 | raised `Exception` | `compose.py:491-498` (`oc.failed`, or `unrenderable_line`) | n/a (the check is in the `try` body only) | kept |
+| O6 | raised terminal (`KeyboardInterrupt`/`Cancelled`, `SystemExit`, a hidden terminal) | `compose.py:499-512` re-raise; `_stage_result` `:311-336` | n/a | kept (already the interrupt/exit path) |
+| O7 | `skipped` | never returned by a VLM step body (only `run_steps` `:264`, `:283` writes it, outside `_guarded`) | n/a | treated as a non-failure if it ever appears |
+
+(b) Every operation after `step.run()` returned, until completion is published:
+
+| # | Operation | file:line | Before the round-2 check? |
+| --- | --- | --- | --- |
+| B1 | `Outcome.detached(value)` over the returned values | `compose.py:483` | before |
+| B2 | the round-2 check `cancel.check(f"{step.name} outcome")` | `compose.py:489` | (the check) |
+| B3 | timing sample `clock[step.name] = time.monotonic() - started` (`finally`) | `compose.py:514` | **after (F6)** |
+| B4 | `tuple(...)`, `_StageResult(...)` | `compose.py:310` | after |
+| B5 | `self.result = ...` (result stored) | `teardown.py:650` | after |
+| B6 | `self._target = _spent` | `teardown.py:655` | after |
+| B7 | **completion published**: `self.ended.set()`; from here `cancel.outstanding()` no longer lists the step (`cancel.py:317`) and `_run_wave` may read the record | `teardown.py:656` | after |
+| B8 | `publications.notify_all()` | `teardown.py:657-658` | after |
+
+### Plan (fix round 3)
+
+1. Regression tests first (`tests/concepts/test_vlmgate_fix3.py`): F5 (context, two targets, `max_calls=1`, `block_folders=1`, stop recorded in the transport's close: `failed: interrupted`; resume with budget asks only the second target), F6 (context, stop recorded during the timing sample B3 while `outstanding()` still lists the step: `failed: interrupted`; resume 0 sends), the `not_run` case of R1 for the three names, the completed-wave control (a stop after the cutoff, before the next wave: `done` kept, next step `skipped: interrupted`, run `failed: interrupted`, resume 0 sends). Show F5/F6/R1-`not_run` failing on the complete `559a796d` modules (`.tmp/vlmgate/old/src`, `diff -rq` equal to `src` when copied).
+2. Fix: move the check out of `_guarded` into `_stage_result`, after `_guarded` returned (B1, B3 done), as the last operation before B4-B7, the completion cutoff: for a `VLM_STEPS` step whose outcomes contain no `failed` (O1, O2, O3, O7), `cancel.check(f"{step.name} completion")`; `Cancelled` takes the existing `except KeyboardInterrupt` path (`oc.interrupted`, published). O4-O6 unchanged. The cutoff is the read of the recorder itself (`requested()`): a stop appended before the read is before the cutoff; one appended after it keeps the outcome and counts at the run level (`run_steps` wave gap `:276`, command `cancel.cutoff()`). B4-B6 are the result object and its storage; they hold no bookkeeping.
+3. `docs/execution.md:66` exact rule; `_guarded` docstring and the `VLM_STEPS` comment; mutants, lint, format, mypy; `tests/cli/` and the importers; audit and handoff.
+
+No configuration impact: no profile key is added, removed or read differently.
+
+### Steps (fix round 3)
+
+- Step 1 (regressions first): `tests/concepts/test_vlmgate_fix3.py` (7 tests). Old modules: `.tmp/vlmgate/old/src`, a full copy of the unchanged `src` at `559a796d` (`git diff --quiet 559a796d -- src` true, `diff -rq` equal, 4.6 MB), origin printed inside pytest by `nosock.py`: **5 failed, 2 passed** (F5 `not_run`, F6 `done`, R1-`not_run` x3; the non-VLM and completed-wave controls passed). Next: fix.
+- Step 2 (fix): the check moved from `_guarded` to `_stage_result` (after `_guarded` returned: projection B1 and timing B3 done), condition "VLM step and no `failed`"; `_guarded` docstring, `VLM_STEPS` comment, `docs/execution.md:66`, fix2 docstring. New: fix1+fix2+fix3 **24 passed**; lint, format, mypy clean. Next: mutants L0-L6, final run, importers.
+- Step 3 (final bytes, `.tmp/vlmgate/final3.sh`, log `final3.out`): static checks clean; old 5 failed / 2 passed on the final test bytes; mutants L0-L6 below; importer suite 632 passed. Scratch removed (`m3`, `old`, basetemps `o`, `m`, `i`, mypy cache: about 334 MB); small logs and scripts kept under `.tmp/vlmgate/`.
+
+### Final regression evidence (fix round 3)
+
+| Test (`tests/concepts/test_vlmgate_fix3.py`) | Old modules (`559a796d`, full `src` copy, origin printed in pytest) | New |
+| --- | --- | --- |
+| `test_a_vlm_step_that_returns_not_run_after_a_stop_is_the_interruption` x3 (S7, context, tree) | 3 FAILED (`not_run` kept) | pass |
+| `test_context_a_stop_during_the_close_of_a_budget_limited_run_is_the_interruption` (F5) | FAILED (`not_run`, "max_calls 1 reached") | pass: 1 send, 1 close, `failed: interrupted`; resume (`max_calls=5`) sends only the second target (2 total), `done` |
+| `test_context_a_stop_during_the_timing_sample_is_the_interruption` (F6) | FAILED (`done`; `outstanding()` listed `step not ended: S3 concept_context` when the stop was recorded) | pass: `failed: interrupted`; resume 0 sends, `resumed` |
+| `test_context_a_stop_after_completion_keeps_done_and_stops_the_run` (completed-wave control: stop after `ended`, `outstanding()` lists no step) | pass | pass: step `done`, next step `skipped` and never started, `run` `failed: interrupted`; resume 0 sends, `resumed` |
+| `test_a_non_vlm_step_that_returns_not_run_after_a_stop_keeps_it` | pass | pass |
+
+Socket-free as in round 2 (`.tmp/vlmgate/nosock.py`: bind, connect, `connect_ex`, `sendto`, `getaddrinfo`, `socketpair` refused; `waits._ask_socket` given the test-only positive answer); the transport is the in-process double (LABELLED TEST DOUBLE). F6 injects the stop through a copy of the `time` namespace bound to `compose.time` only, on the step's body thread after its body returned.
+
+### Mutants (fix round 3; full-`src` scratch copy `.tmp/vlmgate/m3/src`, driver `.tmp/vlmgate/mutants3.py`, tests fix2 + fix3)
+
+| ID | Mutation | Result |
+| --- | --- | --- |
+| L0 | identity control | 20 passed |
+| L1 | cutoff check removed | KILLED (13 failed) |
+| L2 | "no failure" exclusion dropped | KILLED (1: failure-kept control) |
+| L3 | round-2 `done`/`resumed` filter restored (F5) | KILLED (4: F5, `not_run` x3) |
+| L4 | round-2 position restored, check in `_guarded` before the timing sample (F6) | KILLED (1: F6) |
+| L5 | `VLM_STEPS` membership dropped | KILLED (2: non-VLM controls) |
+| L6 | `not_run` counted as a failure | KILLED (4: F5, `not_run` x3) |
+
+### Behaviour notes (PM to confirm)
+
+- **The cutoff is the read itself.** `cancel.check` reads the shared recorder (`requested()`, the lists the handler and `request` append to) once; a stop appended before that read is before the cutoff. A separate timestamp comparison was not added: a monotonic stamp is taken just before its append, so "stamp before a cutoff stamp" could miss a stop whose append lands after the read, while the read has no such gap.
+- **Residual window, by definition after the cutoff:** between the read (`compose.py:316`) and `Body.ended.set()` (`teardown.py:656`) only the result object is built and stored (B4-B6, no bookkeeping). A stop recorded there keeps the outcome and counts at the run level (wave gap or command `cancel.cutoff()`), as the brief defines; `outstanding()` can list the step for that instant. Closing it fully would need a completion hook in the generic `teardown.Body` (broader scope; not done).
+- `skipped` (O7) is never returned by a VLM body; if it were, it is treated as a non-failure (checked).
+- S9 `aesthetic_vlm` stays outside `VLM_STEPS` (decision 471).
+
+### Configuration audit (fix round 3)
+
+| Operational value or behavior | Validated configuration path | Validation | Example/profile | Override and refusal test | Retained-literal class |
+| --- | --- | --- | --- | --- | --- |
+| Step-level stop rule membership `VLM_STEPS` (unchanged set) | none (step identity) | n/a | n/a | L5; fix2 K8 | protocol-bound |
+| Status selection "no `oc.FAILED`" (was "`done`/`resumed` and no `failed`") | none (existing outcome identities, `outcome.py:17`) | n/a | n/a | L2, L3, L6 | protocol-bound |
+| Safe-point label `f"{step.name} completion"` (was `outcome`) | none | n/a | n/a | n/a | protocol-bound (diagnostic text of `Cancelled`) |
+
+No profile key added, removed or read differently: configs sweep and `tests/profile/test_config_key_effect.py` not required; no pinned digest input changed.
+
+### Checks (fix round 3; `.venv` of the main checkout, `PYTHONNOUSERSITE=1`, `PYTHONDONTWRITEBYTECODE=1`, `TEMP`/`TMP` and basetemps under the worktree `.tmp/`; every pytest through `test_slot.py`, `-n 2`, one at a time; free RAM 14.4-14.7 GB, commit 20.3-22.4 GB)
+
+- `ruff check --no-cache` (`cli/compose.py`, `test_vlmgate_fix2.py`, `test_vlmgate_fix3.py`): `All checks passed!`; `ruff format --check`: `3 files already formatted`; mypy win32 and `--platform linux` on `cli/compose.py`: `Success: no issues found in 1 source file` each; `git diff --check` clean.
+- Importer suite (normal fixtures, worktree `src`): whole `tests/cli/` plus 25 files (`.tmp/vlmgate/imp3u.txt`: `git grep -l` importers of `curation.cli.compose`/`curation.cli.outcome` outside `tests/cli/`, union the round-2 list, plus `test_vlmgate_fix3.py`): **632 passed, 1 skipped, 0 failed**, 7 min 12 s (2 warnings: an existing `PytestRemovedIn10Warning` on a non-collection `parametrize`, not in the changed tests).
+- Not run: configs sweep, `test_config_key_effect.py`, digest-pin suites (inapplicable, see audit); Linux execution (mypy `--platform linux` only); live runs (out of scope).
+
+### Handoff (fix round 3)
+
+- **Current status:** F5 and F6 fixed in worktree `vlmgate` (head `559a796d` plus uncommitted changes), not committed.
+- **What was already done:** outcome and bookkeeping table (O1-O7, B1-B8); the step-level rule moved from `_guarded` to `_stage_result` as the completion cutoff, after the timing sample, for every non-failure outcome of a `VLM_STEPS` step; `docs/execution.md:66`; 7 tests in `tests/concepts/test_vlmgate_fix3.py`, 5 failing on the complete `559a796d` modules; 6 mutants killed; lint, format, mypy clean; importer suite green.
+- **What the next agent must do:** re-review the delta only (`git diff 559a796d -- src docs tests`); the PM confirms the two behaviour notes (cutoff = the recorder read; the result-storage window counts as after the cutoff).
+- **What must not be repeated:** the importer suite on these bytes; an old-revision run without `-o pythonpath=<old src>`; patching the global `time.monotonic` for F6 (it moves `cancel`'s stamps too; patch `compose.time` only).
