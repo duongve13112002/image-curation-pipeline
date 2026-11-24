@@ -30,7 +30,7 @@ from curation import cancel, exit_record, teardown
 from curation.profile import ProfileError, load_profile
 from curation.profile.paths import run_id_problem
 from curation.profile.problems import Problem
-from curation.teardown import Body, detached_exit, detached_line, first_terminal
+from curation.teardown import Body, detached_describe, detached_exit, first_terminal
 
 from . import outcome as oc
 from .compose import INTERRUPTED, MODES, PROFILE_MODES, RUN_KEY, Refused, Runners, default_runners, run_mode
@@ -240,6 +240,11 @@ def _supervise(command: Callable[[], int], *, hard: bool) -> int:
             _hard_end(exc, body)  # never returns; the recorder stays installed, as on the forced route
         restore()
         raise
+    if hard and body.error is not None and type(body.error) is not SystemExit:
+        # T-HANG F3: the crash route first, so the exit record is sealed once, from it, with its notice writer and
+        # its cutoff, and an abandonment cannot end the process before the crash notice (before `cancel.end()`,
+        # which drops the published clock)
+        _hard_end(body.error, body)
     if hard and cancel.children.report is not None:
         status = body.result if body.error is None else 1
         if type(body.error) is SystemExit:
@@ -249,9 +254,10 @@ def _supervise(command: Callable[[], int], *, hard: bool) -> int:
         )
         # An abandoned executor worker (`teardown.await_settled`) would hold the interpreter's exit join (N210).
         # The exit record and the notice writer are written above; `_exit` skips every `atexit` handler, so the
-        # `logging` one is run here first (the project registers none; the skipped library ones: N210).
+        # `logging` one is run first, bounded by the published cutoff (the project registers none; the skipped
+        # library ones: N210).
         if teardown.abandoned():
-            logging.shutdown()
+            _flush_logging(cancel.forced_deadline())
             _exit(status)
         if any(
             child.state != cancel.START_FAILED
@@ -263,8 +269,6 @@ def _supervise(command: Callable[[], int], *, hard: bool) -> int:
             for child in cancel.children.snapshot()
         ):
             _exit(status)
-    if hard and body.error is not None and type(body.error) is not SystemExit:
-        _hard_end(body.error, body)  # before `cancel.end()`, which drops the published clock
     cancel.end()
     with _LOCK:
         _pending = None
@@ -278,12 +282,16 @@ def _hard_end(exc: BaseException, body: Body) -> NoReturn:
     """T-HANG G1: the hard entry never re-raises a non-`SystemExit` exception, because the interpreter's exit then
     joins every non-daemon thread and executor worker without a timeout (docs/note N210). Inside the one forced
     cutoff (`cancel.forced_deadline()`): close child admission and sweep, write one owner-rendered line through a
-    notice writer, publish the exit record, end with the existing code of a command exception (1)."""
+    notice writer, publish the exit record, flush `logging` in what is left of the cutoff, end with the existing
+    code of a command exception (1). The line is rendered from the detached record (`detached_describe`): no code
+    of the received exception runs here (T-HANG F2)."""
     deadline = cancel.forced_deadline()
     cancel.children.close()
     swept = cancel.children.sweep(deadline)
     notices = cancel.Notices()
-    lines = [f"curate: the command raised {detached_line(exc)}; the process ends without waiting for threads"]
+    lines = [
+        f"curate: the command raised {detached_describe(exc)}; the process ends without waiting for threads"
+    ]
     lines += [f"  {line}" for line in swept]
     notices.put("\n".join(lines))
     delivered = notices.drain(deadline)
@@ -295,9 +303,24 @@ def _hard_end(exc: BaseException, body: Body) -> NoReturn:
         delivered=delivered,
         deadline=deadline,
     )
-    logging.shutdown()  # the `atexit` handler of `logging`, which `_exit` skips (N210)
+    _flush_logging(deadline)
     _exit(oc.EXIT_REFUSED)
     raise AssertionError("unreachable: os._exit returned")  # only a labelled test seam returns
+
+
+def _flush_logging(deadline: float) -> None:
+    """The `atexit` handler of `logging`, which `_exit` skips (N210), on a disposable lane (T-HANG F1).
+    `logging.shutdown` takes every handler lock and the module lock with no timeout and runs handler I/O (CPython
+    `Lib/logging/__init__.py` `shutdown`, `Handler.acquire`), so a handler held by another thread or blocked on its
+    stream must not keep the process past the published cutoff: the lane is waited for until `deadline` (absolute
+    monotonic, fixed by the caller), then the caller exits whether the flush ended, failed or is still held. A flush
+    that ends in time keeps the order record, notices, `logging`, `_exit`."""
+    lane = Body("curate-logging-flush", logging.shutdown)
+    try:
+        lane.start_disposable()
+    except BaseException:  # noqa: BLE001 - no lane, no flush: the exit must still happen
+        return
+    teardown.wait_ended([lane], deadline=deadline)
 
 
 def _notify(count: int, notices: cancel.Notices) -> None:

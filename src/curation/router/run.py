@@ -10,9 +10,10 @@ shard commits through the storage layer (state file last, decision 92): one writ
 from __future__ import annotations
 
 import json
+import time
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -20,6 +21,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from curation import cancel, teardown
 from curation.concepts.tables import FOUND_ANN
 from curation.dedup.stagehash import library_versions
 from curation.source_mode import is_concept_folder
@@ -366,14 +368,51 @@ def run_router(
             )
         return ShardResult(shard_id, sid, "done", dict(counts))
 
-    with ThreadPoolExecutor(max_workers=max(1, min(settings.workers, len(jobs) or 1))) as pool:
-        results = list(pool.map(work, jobs))
+    results = _route_jobs(work, jobs, settings.workers)
     unrouted = unrouted_representatives(store, reps, jobs)
     if unrouted:
         results.append(route_orphans(store, settings, ctxs, shash, base_digest, unrouted, jobs))
         warnings.append(REPRESENTATIVE_UNROUTED)
     write_index(store, shash, jobs)
     return RouterSummary(shash, results, warnings, [r["cluster_id"] for r in unrouted])
+
+
+def _route_jobs(
+    work: Callable[[tuple[str, str | None, str, str]], ShardResult],
+    jobs: list[tuple[str, str | None, str, str]],
+    workers: int,
+) -> list[ShardResult]:
+    """The shards on a worker pool, results in job order, the first failure in that order raised (as `pool.map`).
+    T-HANG F5, the G2 rule of `dedup/run.py`: a shard is waited for with no cutoff until a stop is recorded (no
+    watchdog, decision 467), then until stop + `runtime.teardown_timeout_s` (the published command clock); a failure
+    cancels the queued shards and waits for the running ones only until the teardown cutoff (committed shards stay
+    valid, a rerun resumes). Outside a command (no clock) both waits are for the shards, as before."""
+    seconds = cancel.teardown_seconds()
+    pool = ThreadPoolExecutor(max_workers=max(1, min(workers, len(jobs) or 1)))
+    futures: list[Future[ShardResult]] = []
+    results: list[ShardResult] = []
+    try:
+        for job in jobs:
+            futures.append(pool.submit(work, job))
+            futures[-1].add_done_callback(teardown.wake)
+        for future in futures:
+            teardown.await_settled(STAGE, "routing shard", future.done, lambda: cancel.stop_cutoff(seconds))
+            results.append(future.result())  # done: returns or raises at once
+    except BaseException as exc:
+        pool.shutdown(wait=False, cancel_futures=True)
+        entered = time.monotonic()
+        teardown.exit_settled(
+            exc,
+            lambda: teardown.await_settled(
+                STAGE,
+                "running routing shards",
+                lambda: all(f.done() for f in futures),
+                lambda: None if seconds is None else teardown.close_deadline(seconds, entered),
+            ),
+        )
+        raise
+    pool.shutdown(wait=False)  # every task is done: the idle workers end on their own
+    return results
 
 
 def unrouted_representatives(

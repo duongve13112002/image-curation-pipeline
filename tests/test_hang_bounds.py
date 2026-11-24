@@ -257,6 +257,8 @@ def test_an_abandoned_worker_ends_the_hard_entry_after_record_and_logging(
 
     def command() -> int:
         cancel.children.report = report  # type: ignore[assignment]
+        # published as the CLI does before any stage: the bounded `logging` flush (fix round 1, F1) has a budget
+        cancel.bind_teardown(SECONDS)
         return 0
 
     row = teardown.Abandoned("stage", "op", 0, 0.0, 0.0)
@@ -307,3 +309,132 @@ def test_g1_hard_entry_process_does_not_hang_on_a_stuck_non_daemon_thread(tmp_pa
     assert done.returncode == 1, done.stderr[-2000:]
     assert "the process ends without waiting for threads" in done.stderr
     assert time.monotonic() - start < 30
+
+
+# Fix round 1 (Codex review F1-F3): each review reproduction as a subprocess of the real hard supervisor.
+EXIT_CHILD = Path(__file__).with_name("hang_exit_child.py")
+# test-only: a child alive past this did not take the cutoff (the review killed its probes at 5 s)
+BOUND = 10.0
+
+
+def _exit_child(
+    tmp_path: Path, scenario: str
+) -> tuple[subprocess.CompletedProcess[str], float, tuple[Any, ...]]:
+    """Run one scenario; return the process, its wall time and the sealed `command.bin` header (all zero if none)."""
+    from curation import exit_record
+
+    start = time.monotonic()
+    done = subprocess.run(
+        [sys.executable, "-X", "faulthandler", "-B", str(EXIT_CHILD), scenario, str(tmp_path), str(SECONDS)],
+        capture_output=True,
+        text=True,
+        timeout=20,  # subprocess.run kills its own child at the timeout
+        cwd=tmp_path,
+    )
+    elapsed = time.monotonic() - start
+    records = sorted((tmp_path / ".tmp" / "teardown" / "probe").glob("*/command.bin"))
+    assert len(records) == 1, records
+    header = exit_record.HEADER.unpack(records[0].read_bytes()[: exit_record.HEADER.size])
+    return done, elapsed, header
+
+
+def test_f1_a_crash_ends_past_a_held_logging_handler(tmp_path: Path) -> None:
+    done, elapsed, header = _exit_child(tmp_path, "crash-held-lock")
+    assert done.returncode == 1, done.stderr[-2000:]
+    assert elapsed < BOUND and header[0] == 1
+    assert "the process ends without waiting for threads" in done.stderr
+
+
+def test_f1_an_abandonment_ends_past_a_held_logging_handler(tmp_path: Path) -> None:
+    done, elapsed, header = _exit_child(tmp_path, "abandon-held-lock")
+    assert done.returncode == 0, done.stderr[-2000:]
+    assert elapsed < BOUND and header[0] == 1 and "RETURNED" not in done.stdout
+
+
+def test_f1_a_flush_that_settles_still_runs_before_the_exit(tmp_path: Path) -> None:
+    """Control of the two above: with no held handler the flush ends inside the cutoff and its marker is written."""
+    done, elapsed, header = _exit_child(tmp_path, "abandon-flush")
+    assert done.returncode == 0, done.stderr[-2000:]
+    assert "LOGGING-FLUSHED" in done.stdout and header[0] == 1 and elapsed < BOUND
+
+
+def test_f2_a_blocking_received_formatter_never_runs_on_the_exit_path(tmp_path: Path) -> None:
+    done, elapsed, header = _exit_child(tmp_path, "hostile-str")
+    assert done.returncode == 1, done.stderr[-2000:]
+    assert "HOSTILE-STR-ENTERED" not in done.stderr
+    assert "the command raised Hostile: received" in done.stderr
+    assert elapsed < BOUND and header[0] == 1
+
+
+def test_f3_a_crash_seals_the_record_with_its_notice_writer_and_cutoff(tmp_path: Path) -> None:
+    done, _, header = _exit_child(tmp_path, "crash-record")
+    marker, forced, ended, delivered, status, deadline, _sealed_at, writer_id = header
+    assert done.returncode == 1, done.stderr[-2000:]
+    assert (marker, forced, ended, delivered, status) == (1, 0, 1, 1, 1)
+    assert deadline > 0.0 and writer_id != 0
+    assert "the command raised Boom: received" in done.stderr
+
+
+def test_f3_a_crash_after_an_abandonment_keeps_its_notice(tmp_path: Path) -> None:
+    done, _, header = _exit_child(tmp_path, "abandon-then-crash")
+    assert done.returncode == 1, done.stderr[-2000:]
+    assert "the command raised Boom: received" in done.stderr
+    assert header[0] == 1 and header[5] > 0.0 and header[7] != 0
+
+
+def test_f5_router_shards_after_a_stop_are_bounded_by_the_command_clock() -> None:
+    from curation.router import run as router_run
+
+    release = threading.Event()
+
+    def work(job: Any) -> Any:  # TEST DOUBLE of a routing shard held in a storage write
+        release.wait()
+        return job
+
+    start = time.monotonic()
+    try:
+        with cancel.scope():
+            cancel.bind_teardown(SECONDS)
+            cancel.request("test stop")
+            with pytest.raises(cancel.Cancelled):
+                router_run._route_jobs(work, [("s", None, "a", "d")], 1)
+    finally:
+        release.set()
+    assert time.monotonic() - start < SECONDS + SLACK
+
+
+def test_f5_a_router_failure_does_not_wait_for_a_stuck_shard() -> None:
+    from curation.router import run as router_run
+
+    release, running = threading.Event(), threading.Event()
+
+    def work(job: Any) -> Any:  # TEST DOUBLE: shard a fails once shard b, stuck, runs
+        if job[2] == "a":
+            running.wait(5.0)
+            raise ValueError("shard a failed")
+        running.set()
+        release.wait()
+        return job
+
+    start = time.monotonic()
+    try:
+        with cancel.scope():
+            cancel.bind_teardown(SECONDS)
+            with pytest.raises(ValueError, match="shard a failed") as caught:
+                router_run._route_jobs(work, [("s", None, "a", "d"), ("s", None, "b", "d")], 2)
+    finally:
+        release.set()
+    assert time.monotonic() - start < SECONDS + SLACK
+    assert any("running routing shards" in note for note in caught.value.__notes__)
+
+
+def test_f5_router_results_keep_job_order() -> None:
+    from curation.router import run as router_run
+
+    def work(job: Any) -> Any:  # TEST DOUBLE: later jobs finish first
+        time.sleep(0.05 * (3 - int(job[2])))
+        return job[2]
+
+    jobs: list[Any] = [("s", None, str(i), "d") for i in range(3)]
+    results: list[Any] = router_run._route_jobs(work, jobs, 3)
+    assert results == ["0", "1", "2"]

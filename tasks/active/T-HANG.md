@@ -1,6 +1,6 @@
 # T-HANG: blocking waits without a timeout (T-030 open item 10, decision 464)
 
-Status: **build done, waiting for review** (turns 1 and 2 below; checkpoint `6a18c46d` plus the turn-2 delta, not committed). Step 0 written on base `59620f7` (branch `hang`), 2026-11-24.
+Status: **fix round 1 done, waiting for re-review of the delta** (on head `65cdb9ee`, not committed; see "Fix round 1"). Step 0 written on base `59620f7` (branch `hang`), 2026-11-24.
 R-IDs: R-031, R-040. Decisions: 92, 418, 445, 464.
 
 ## Brief header
@@ -194,3 +194,96 @@ T-032 merge re-check list: every file branch `t032` adds or changes under `src/c
 - **What was already done:** helper and fixes G1, G2, G4, G5, G7; G3/G6 classified; gate + 50-row allowlist; stuck-peer tests per G1-G5, G7 and the (b) exit; R1/R3/R4 hostile tests (no defect); N210; docs; Configuration audit; 10/10 mutants; ruff, format, mypy win32 + linux clean.
 - **What the next agent must do:** review the delta `6a18c46d..` and turn 1 (`8bbf7333..6a18c46d`) as one change (high-risk: process lifecycle, so pre-mortem and two reviewers); at the T-032 merge, run the gate and classify new rows.
 - **What must not be repeated:** do not add a key or type a value; do not re-derive the CPython claims (N210); do not re-scan by hand (the gate is the list); run mutants with `-o pythonpath=<copy>` (pyproject `pythonpath` otherwise tests the worktree).
+
+## Fix round 1 (2026-11-24, head `65cdb9ee`; Codex review FAIL F1-F4 P2, F5 P3)
+
+R-IDs R-031, R-040; decisions 445, 464, 467, 470. Review: `.tmp/pm-state/reviews/T-HANG.review-codex.md` (main checkout).
+
+### Step 0: class audit (S31), on `65cdb9ee` bytes
+
+Root cause: the bounded exit path runs unbounded or misordered work between the cutoff and `_exit`, and the gate matches only the plain spelling of a call. Installed CPython 3.12.10 (source-verified): `Lib/logging/__init__.py:2245-2275` `shutdown` calls `h.acquire()` (`:968-973`, `self.lock.acquire()` of an `RLock`, no timeout), `h.flush()` and `h.close()` (which takes the module `_lock`, `:232-240`, no timeout) for every handler; `Lib/threading.py:1575-1625` `_shutdown` joins non-daemon threads without a timeout (N210).
+
+Hard-exit and supervisor paths (`cli/main.py`, `teardown.py`, `cancel.py`), every call that can block between the cutoff and `_exit`:
+
+| ID | file:line | Call | Blocks on | Verdict |
+|---|---|---|---|---|
+| H1 | `cli/main.py:254` | `logging.shutdown()` (abandoned-worker branch) | handler locks, handler I/O, module `_lock` | **defect F1** |
+| H2 | `cli/main.py:298` | `logging.shutdown()` in `_hard_end` | same | **defect F1** |
+| H3 | `cli/main.py:286` -> `teardown.py:308` | `detached_line(exc)` -> `describe(exc)` -> received `__str__` | foreign code | **defect F2**; owner-safe `detached_describe` (`teardown.py:293`, snapshot through built-in descriptors, `_builtin_text` renders a built-in base) exists |
+| H4 | `cli/main.py:243-267` | normal `_publish_exit` (writer 0, deadline 0) and the abandoned `_exit(status)` before the body-error route `:266` | ordering | **defect F3** |
+| H5 | `cli/main.py:248`, `:289` | `notices.drain(deadline)` | `wait_due` on the writer lock | bounded (`cancel.py:1015`) |
+| H6 | `cli/main.py:284` | `children.sweep(deadline)` | `wait_due(publications, deadline)` | bounded (`cancel.py:714-748`) |
+| H7 | `cli/main.py:328-341` | `_publish_exit`: `cancel.publications`, `report.freeze/seal`, `child.publish` | project condition; writes to pre-mapped memory (`exit_record.py:136-154`, `cancel.py:397-421`) | protocol-bound: `publications` is held by project code only around state reads and `wait` (`await_settled` `done` is project or stdlib state) |
+| H8 | `cli/main.py:283`, `cancel.py:706-712` | `children.close()`, `snapshot()` | `Children._lock`, held for list ops only | protocol-bound |
+| H9 | `cli/main.py:285-288`, `cancel.py:951-959` | `Notices()`, `put` | writer `_lock` (queue ops only), `_thread.start_new_thread` (no bootstrap wait) | protocol-bound |
+| H10 | `cli/main.py:174-185`, `:236` | `_LOCK` | module lock, held for record ops | protocol-bound |
+| H11 | `cli/main.py:219-223` | `_await(notices.settled)` | writer end, no time bound | protocol-bound by design (R6-2): a third press forces (B12) |
+| H12 | `teardown.py:719-721` | `abandoned()` | `publications` | protocol-bound (H7) |
+| H13 | `cli/main.py:271`, `:105` | `raise body.error` / `sys.exit` after no abandonment and no unsettled child | interpreter `_shutdown` joins | existing contract (N210): only tracked abandonments are known; untracked non-daemon threads are out of this task |
+
+Gate blind spots (`tests/test_unbounded_waits.py`):
+
+| ID | line | Blind spot | Verdict |
+|---|---|---|---|
+| S1 | `:39-43` | aliased bound method (`g = fut.result; g()`): only `ast.Attribute` calls are read | **defect F4**: fix (simple local and module aliases) |
+| S2 | `:51` | `timeout=None` keyword counts as a bound | **defect F4**: fix |
+| S3 | `:51` | a positional literal `None` (`fut.result(None)`, `t.join(None)`) counts as a bound | defect, same class: fix |
+| S4 | `:45`, `:51` | positional `block=True` (`q.get(True)`, `q.get(True, None)`), `lock.acquire(True)`, `acquire(timeout=-1)` | defect, same class: fix |
+| S5 | `:48` | `shutdown(True)`: any positional is read as `wait=False` | defect, same class: fix |
+| S6 | `:51` | `*args` spreading counts as a bound | defect, same class: fix (an unprovable bound is flagged) |
+| S7 | `:44` | `**kwargs` spreading | already flagged (no `timeout` key); kept, control added |
+| S8 | n/a | residual, structural limits recorded, not fixed: `functools.partial(fut.result)`, `getattr(obj, "result")()`, the unbound form `Future.result(fut)`, a timeout variable whose runtime value is None, bare `concurrent.futures.wait(fs)` / `as_completed(fs)`, attribute aliases (`self._get = q.get`), a bound method passed as a callback, waits inside library code | residual (Noticed, not done) |
+
+F5 sites: `ground_truth/voc_import.py` `import_voc` (`with ThreadPoolExecutor`): the separate `python -m curation.ground_truth import-voc` tool (`ground_truth/__main__.py:196,253-260`), no stop path and no command clock; deferred (off the run path, like the C2 apply rows). `router/run.py:369-370` `run_router` (`with ThreadPoolExecutor` + `pool.map`): S6 on the `route` run path, workers write shards through `store.shard_writer`; the audit missed it (the gate found it); **in scope, fixed** with the G2 helpers and the published command clock.
+
+Plan (fix in one attempt, no new key, no typed value): (1) `cli/main.py`: `_flush_logging(deadline)` runs `logging.shutdown` on a disposable `Body` lane waited for by `teardown.wait_ended` up to the remaining published cutoff (`cancel.forced_deadline()` fixed at entry), `_exit` whatever it did; `_hard_end` renders with `detached_describe`; the body-error route moves before the normal seal. (2) gate: literal-aware bound reading, alias map, controls. (3) router: ordered `await_settled` + bounded failure path. (4) regression tests (subprocess child, `-X faulthandler`, test timeouts), shown failing on `65cdb9ee` bytes. (5) N210, `docs/execution.md`, allowlist, audit, checks.
+
+### Configuration audit (fix round 1 delta)
+
+| Key | Validated by | Example profile | Non-default override test | Refusal test | Reach added in this round |
+|---|---|---|---|---|---|
+| `runtime.teardown_timeout_s` | unchanged (`local_interval`, `waits.py` `WAIT_KEYS` `lock`, `bind_teardown`) | unchanged (`curation.example.yaml:42` `deploy_required`; dev 0.3) | `tests/test_hang_bounds.py` `test_f1_*`, `test_f2_*`, `test_f3_*` (child publishes 0.3 s through `cancel.bind_teardown`, the clock `cancel.forced_deadline()` reads), `test_f5_*` (0.3 s published clock bounds `_route_jobs`) | unchanged (turn-2 rows: `test_worker_boundary.py::test_local_interval_refuses`, `test_wait_limits.py[runtime.teardown_timeout_s]`, `test_t030p3_schedule_profile.py:65`) | the `logging` flush lane of both non-forced `_exit` routes (remaining `forced_deadline()`); S6 `_route_jobs` settles (published command clock) |
+| `storage.map_timeout_s` | unchanged | unchanged | unchanged | unchanged | none (not touched) |
+| new keys / typed values | none | n/a | n/a | n/a | none; no `configs/` key or comment changed |
+
+Retained literals in the changed path: none added to `src/`. Test-only: `BOUND = 10.0` (wall limit of a child), `timeout=20` (subprocess), `0.05` (child cutoff and sleep doubles), the scenario markers. `EXIT_REFUSED` (protocol-bound exit 1) and the record's zero `deadline` on the normal route ("absent", `exit_record.py:15`) are existing.
+PM decision pending user review (conservative, reversible): with no published clock (a crash before `bind_teardown`), `forced_deadline()` is now, so the flush lane gets no wait and the process exits at once; a healthy flush may then be lost.
+
+### Result per finding
+
+- **F1** fixed: `cli/main.py` `_flush_logging(deadline)`: `logging.shutdown` on a disposable `Body` lane (`start_disposable`, no bootstrap wait), waited for by `teardown.wait_ended` until the caller's fixed cutoff, then `_exit` whether it ended, failed or is held. `_hard_end` passes its `forced_deadline()`; the abandoned-worker branch passes `cancel.forced_deadline()` read once. When the flush ends in time the order record, notices, `logging`, `_exit` is unchanged (control test).
+- **F2** fixed: `_hard_end` renders with `teardown.detached_describe` (snapshot via built-in descriptors; text from a built-in base): no received code runs. Rejected: a bounded formatting lane (unneeded, the record gives the text).
+- **F3** fixed: the non-`SystemExit` body-error route now runs before the normal seal and the abandonment branch, so the record is sealed once, from `_hard_end`, with its notice writer and cutoff; a crash after an abandonment keeps its notice.
+- **F4** fixed (gate, `tests/test_unbounded_waits.py`): literal-aware reading per method (`timeout=None` / positional None, `block`/`blocking=True`, `acquire` -1, `shutdown(True)`, `*args`, `**kwargs`), simple local and module bound-method aliases (keyed by the aliased callee), nested scopes see enclosing aliases. A positional non-literal `shutdown` stays unflagged (`socket.shutdown(how)`, `vlm/transport.py` `_shut`, found by the first run). Controls: `test_the_scan_sees_the_review_bypasses` (the 3 review controls), `test_the_scan_reads_each_literal_bound` (15 unbounded, 12 bounded forms, 3 alias cases). The scan of `src/` found no new site under the stricter rules besides that false positive.
+- **F5**: open items below. Router in scope and fixed: `router/run.py` `_route_jobs` (ordered `await_settled` per shard, stop-relative to the published command clock; failure path `shutdown(wait=False, cancel_futures=True)` + settle to `close_deadline`, cutoff noted on the in-flight error; no clock: waits as before). Allowlist row now `_route_jobs` `future.result` protocol-bound.
+
+### Open items (F5)
+
+- O1 `ground_truth/voc_import.py` `import_voc` `with ThreadPoolExecutor` (allowlist `defect`): the separate `python -m curation.ground_truth import-voc` tool, not a pipeline mode; no stop path or command clock. Deferred: bounding it needs a stop path in that tool first (same as the C2 apply rows). Not in this task's scope.
+- O2 the C2 rows (apply, undo, decision, fit, review export): unchanged, `defect`, listed in turn 1.
+- O3 residual gate limits (S8) and H13 (untracked non-daemon threads at a normal return).
+
+### Checks (exact)
+
+- `ruff check` (5 code files): `All checks passed!`; `ruff format --check`: `5 files already formatted` (after `ruff format` and 4 manual comment moves); `mypy --platform win32` and `--platform linux`: `Success: no issues found in 5 source files` (both; re-run on the 2 test files after the last edit: `Success: no issues found in 2 source files`, both). `eol_check`: clean.
+- Stage A, current bytes (`test_slot.py` -> `.tmp/T-HANG/run_r1.py`, `-n 2`): `tests/cli tests/router tests/test_hang_bounds.py tests/test_unbounded_waits.py` + every other test importing `curation.cli` or `curation.router` (17 files, list in `run_r1.py`): **730 passed, 1 skipped, 3 failed** in 406.63 s. Failures: (a) the in-process abandonment test published no clock, so the bounded flush had no budget (the test now publishes 0.3 s as the CLI does); (b) the router failure test raced (shard b still queued, correctly cancelled; made deterministic); (c) the gate flagged `socket.shutdown(how)` (rule fixed). Delta rerun D: `tests/test_hang_bounds.py tests/test_unbounded_waits.py`: **28 passed** in 7.49 s. Log: `.tmp/T-HANG/r1.log`, `r2.log`.
+- Stage B, on `65cdb9ee` bytes (overlay: current `src/curation` with `cli/main.py`, `router/run.py` from `65cdb9ee`, 6.5 MB, removed): the new tests `-k "f1_ or f2_ or f3_ or f5_"`: **8 failed, 1 passed** (the passing one is the F1 flush control, as intended); the `65cdb9ee` gate with the new controls: **2 failed** (both controls), 1 passed (old control).
+- Mutants (`.tmp/T-HANG/mutants_r1.py`, copy of `src/curation`, `-o pythonpath=<copy>`): M1 `_hard_end` flush unbounded, M2 abandoned flush unbounded, M3 `detached_line` back, M4 crash route skipped, M5 lane not waited, M6 router settle removed (timeout), M7 router failure `shutdown(wait=True)` (timeout; re-run after the test fix), M8 gate alias off, M9 gate accepts `timeout=None`, M10 gate accepts `*args`, M11 gate flags positional `shutdown`: **11/11 killed**.
+- not_run: project-wide suite and PM importer suites (by brief); configs sweep and `tests/profile/test_config_key_effect.py` (no `configs/` key or comment changed); digest-pin suites (no pinned input changed); `teardown` importers (teardown unchanged this round); doc budget check (session hooks); Linux runtime (Win32 host); the review's own probe scripts (deleted by the reviewer; their scenarios are the new subprocess tests).
+
+### Noticed, not done
+
+- `docs/stages/S6-router.md` does not describe the shard wait (no line claimed otherwise; not changed).
+- Gate residuals S8 (bare `concurrent.futures.wait(fs)` would add the B6/B8 rows if detected).
+- The in-process `test_g1_hard_entry_ends_on_a_non_systemexit_base_exception` runs the real `logging.shutdown` inside pytest (pre-existing, unchanged).
+
+### Handoff (fix round 1)
+
+- **Current status:** F1-F4 fixed, F5 recorded (router fixed, VOC deferred); delta checks green; not committed.
+- **What was already done:** class audit H1-H13 and S1-S8; fixes; 9 new regression tests (6 subprocess, 3 router) failing on `65cdb9ee`; 2 gate control tests failing on the old gate; 11/11 mutants; docs (N210, `docs/execution.md`, implementation notes); Configuration audit delta.
+- **What the next agent must do:** re-review the delta only (`git diff 65cdb9ee`: `cli/main.py`, `router/run.py`, gate, allowlist, tests, 3 docs); PM: rule on the zero-budget flush with no published clock; run the importer suites at the checkpoint.
+- **What must not be repeated:** do not run a full suite in the worktree; slot max is 1, so batch checks in one slot command; run mutants against a passing target only (M7 was re-run for that reason).
+
+### Progress
+
+- P1: fixes written: `cli/main.py` (`_flush_logging`, `detached_describe`, crash route first), `router/run.py` `_route_jobs`, gate rewrite + 2 control tests, allowlist (48 rows: 2 `logging.shutdown` rows gone, router row now `_route_jobs` `future.result` protocol-bound, VOC row reason), docs (N210 claims 1 and 5, `docs/execution.md` hard-entry bullet, implementation notes). ruff, format, mypy win32/linux clean on the 5 changed code files. Mutant driver `.tmp/T-HANG/mutants_r1.py` written (10 mutants, one slot command). Next: tests through the slot (slot max is 1, shared), old-bytes run on the overlay `.tmp/T-HANG/old` (6.5 MB: current `src/curation` with `cli/main.py`, `router/run.py` and the gate from `65cdb9ee`).
