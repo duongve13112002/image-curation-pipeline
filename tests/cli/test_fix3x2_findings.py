@@ -527,6 +527,7 @@ def test_r3_prefetch_release_ranks_hostile_failures_without_their_code() -> None
         raise _hostile()
 
     pool = ThreadPoolExecutor(2)
+    pool.progress = time.monotonic  # type: ignore[attr-defined]  # T-MAPTO: queued-load progress of the double
     layer = SimpleNamespace(
         settings=SimpleNamespace(
             map_timeout_s=5.0, teardown_timeout_s=0.3, read=SimpleNamespace(prefetch_shards=3)

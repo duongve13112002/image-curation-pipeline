@@ -559,16 +559,36 @@ class Storage:
 
     def prefetch(self, items: Sequence[T], load: Callable[[T], R]) -> Generator[R, None, None]:
         """Transfer results in order. Only the producing lane releases values the caller never received."""
-        deadline = time.monotonic() + self.settings.map_timeout_s
+        # `storage.map_timeout_s` bounds each unit, never the whole stream (decision 468): the consumer gives up when
+        # no unit (a source step, a load start or end, a delivery, a consumer pop) progresses within the window, and
+        # a head load still queued in the shared read pool also counts the pool's progress.
+        window = self.settings.map_timeout_s
         depth = self.settings.read.prefetch_shards
         ready: deque[R] = deque()
         stopped = False
         ended = False
         error: BaseException | None = None
         release_errors: list[BaseException] = []
+        progress = time.monotonic()
+        begun = taken = 0  # loads started; loads the producer took from `pending` (both in submission order)
+        waiting = False  # the producer waits for the head load
+        gave_up: float | None = None  # the unit cutoff the consumer observed, if any
+
+        def timed(item: T) -> R:
+            nonlocal begun, progress
+            with cancel.publications:
+                begun += 1
+                progress = time.monotonic()
+                cancel.publications.notify_all()
+            return load(item)
+
+        def due() -> float:  # the caller holds `cancel.publications`
+            if waiting and begun <= taken:
+                return max(progress, self.read_pool.progress()) + window
+            return progress + window
 
         def produce() -> None:
-            nonlocal ended, error
+            nonlocal ended, error, progress, taken, waiting
             pending: deque[Future[R]] = deque()
             try:
                 with self.lease():
@@ -583,11 +603,21 @@ class Storage:
                                     exhausted = True
                                 else:
                                     if not stopped:
-                                        pending.append(self.read_pool.submit(load, item))
+                                        pending.append(self.read_pool.submit(timed, item))
+                                with cancel.publications:
+                                    progress = time.monotonic()
                             if pending:
-                                result = pending.popleft().result()
+                                with cancel.publications:
+                                    waiting = True
+                                try:
+                                    result = pending.popleft().result()
+                                finally:
+                                    with cancel.publications:
+                                        waiting = False
+                                        taken += 1
                                 with cancel.publications:
                                     ready.append(result)
+                                    progress = time.monotonic()
                                     cancel.publications.notify_all()
                             elif exhausted:
                                 break
@@ -632,19 +662,23 @@ class Storage:
             while True:
                 with cancel.publications:
                     while not ready and not ended:
-                        if not cancel.wait_due(cancel.publications, deadline):
+                        cutoff = due()
+                        if not cancel.wait_due(cancel.publications, cutoff):
+                            gave_up = cutoff
                             self._abandon()
-                            raise Unsettled(f"unsettled prefetch at cutoff {deadline}")
+                            raise Unsettled(f"unsettled prefetch at cutoff {cutoff}")
                     if not ready:
                         return
                     result = ready.popleft()
+                    progress = time.monotonic()
                     cancel.publications.notify_all()
                 yield result
         finally:
             with cancel.publications:
                 stopped = True
                 cancel.publications.notify_all()
-                cutoff = min(deadline, time.monotonic() + self.settings.teardown_timeout_s)
+                # After a unit cutoff the stuck producer is abandoned at once; an early exit gives it the teardown.
+                cutoff = time.monotonic() + self.settings.teardown_timeout_s if gave_up is None else gave_up
                 while not ended:
                     if not cancel.wait_due(cancel.publications, cutoff):
                         self._abandon()
@@ -712,7 +746,7 @@ class Storage:
         return ReadOnlyView(backend, block)
 
     def read_ahead(self, name: str, action: Callable[[], R], clock: StopClock) -> Completion[R]:
-        record: Completion[R] = Completion(name, clock, time.monotonic() + self.settings.map_timeout_s)
+        record: Completion[R] = Completion(name, clock, self.settings.map_timeout_s, self.read_pool.progress)
 
         def leased() -> R:
             with self.lease():

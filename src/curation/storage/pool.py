@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import _thread
+import math
 import mmap
 import threading
 import time
 import weakref
 from collections import defaultdict, deque
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import Future
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field
@@ -245,6 +246,9 @@ class _Workers:
         self.stopped = False
         self.borrows: set[Borrow] = set()
         self.close_deadline: float | None = None
+        # Last time a job was queued, started or ended: queued work is bounded by `storage.map_timeout_s` of no
+        # progress of the pool (a worker held by an abandoned item never ends, so nothing behind it starts).
+        self.progress = time.monotonic()
 
     def stop(self) -> None:
         with self.condition:
@@ -263,6 +267,7 @@ class _Workers:
                     future, action = self.jobs.popleft()
                     stopped = self.stopped
                     self.running += 1
+                    self.progress = time.monotonic()
                 try:
                     if stopped:
                         future.cancel()
@@ -279,6 +284,7 @@ class _Workers:
                     del action, future
                     with self.condition:
                         self.running -= 1
+                        self.progress = time.monotonic()
                         self.condition.notify_all()
         finally:
             with self.condition:
@@ -301,6 +307,7 @@ class _Workers:
                     self.count -= 1
                     raise
             self.jobs.append((future, partial(context.run, action)))
+            self.progress = time.monotonic()
             self.condition.notify_all()
         return future
 
@@ -325,6 +332,11 @@ class BoundedPool:
     def submit(self, fn: Callable[..., R], *args: object) -> Future[R]:
         return self._state.submit(partial(fn, *args))
 
+    def progress(self) -> float:
+        """The last time this pool queued, started or ended a job (monotonic seconds)."""
+        with self._state.condition:
+            return self._state.progress
+
     def map(
         self, fn: Callable[[T], R], items: Iterable[T], *, preserve: tuple[type[Exception], ...] = ()
     ) -> list[R]:
@@ -342,26 +354,33 @@ class BoundedPool:
     def _map(
         self, fn: Callable[[T], R], items: Iterable[T], preserve: tuple[type[Exception], ...]
     ) -> list[R]:
+        # `storage.map_timeout_s` bounds each unit of the map, never the whole map (decision 468): one call of `fn`
+        # from its start, one source step (`iter`, each `next`), and queued work by no progress of the pool. A map of
+        # any length that keeps progressing never times out; a stuck unit fails within the window. A nested map is
+        # also capped by its parent unit; stops and closes keep their own cutoffs (`runtime.teardown_timeout_s`).
         state = self._state
+        window = self.map_timeout_s
         parent = borrow.get()
-        now = time.monotonic()
-        deadline = now + self.map_timeout_s
-        if parent is not None:
-            deadline = min(parent.deadline, deadline)
-        scope = Borrow(f"{state.name} map", deadline, parent)
+        limit = parent.deadline if parent is not None else math.inf
+        scope = Borrow(f"{state.name} map", limit, parent)
         if getattr(state.local, "worker", False):
             token = borrow.set(scope)
             try:
-                return [self._item(scope, fn, item) for item in items]
+                return [self._unit(state, window, scope, i, fn, item, None) for i, item in enumerate(items)]
             finally:
                 borrow.reset(token)
 
         values: dict[int, R] = {}
         errors: dict[int, BaseException] = {}
         published: dict[int, float] = {}
+        due: dict[int, float] = {}  # end of each started item's unit
+        running: dict[int, float] = {}  # the started, unpublished subset of `due` (at most the pool size)
         pending: set[int] = set()
         scheduled: dict[int, Future[R]] = {}
         exhausted = False
+        stepping: float | None = None  # end of the current source step while the producer reads the source
+        # A publication inside `next` sees the current step's end.
+        source = Borrow(f"{scope.name} source", limit, scope)
 
         def complete(index: int, future: Future[R]) -> None:
             # Only disposable submitters/workers invoke callbacks. Project before publishing the index.
@@ -388,22 +407,39 @@ class BoundedPool:
                 published[index] = time.monotonic()
                 pending.remove(index)
                 scheduled.pop(index, None)
+                running.pop(index, None)
                 if exhausted and not pending:
                     state.borrows.discard(scope)
                 state.condition.notify_all()
 
+        def started(index: int, end: float) -> None:
+            due[index] = running[index] = end  # the caller holds the condition
+
         def produce() -> None:
-            nonlocal exhausted
-            token = borrow.set(scope)
+            nonlocal exhausted, stepping
+            token = borrow.set(source)
             index = 0
+            iterator: Iterator[T] | None = None
             try:
-                for item in items:
+                while True:
                     with state.condition:
+                        source.deadline = stepping = min(limit, time.monotonic() + window)
+                        state.condition.notify_all()  # the owner's wait now ends at this step's end
+                    try:
+                        if iterator is None:
+                            iterator = iter(items)
+                        item = next(iterator)
+                    except StopIteration:
+                        break
+                    with state.condition:
+                        stepping = None
                         scope.check()
                         if errors:
                             break
                         pending.add(index)
-                    future = state.submit(partial(self._item, scope, fn, item))
+                    future = state.submit(
+                        partial(BoundedPool._unit, state, window, scope, index, fn, item, started)
+                    )
                     with state.condition:
                         scheduled[index] = future
                         skip = any(i < index for i in errors)
@@ -424,6 +460,7 @@ class BoundedPool:
                 borrow.reset(token)
                 with state.condition:
                     exhausted = True
+                    stepping = None
                     if not pending:
                         state.borrows.discard(scope)
                     state.condition.notify_all()
@@ -439,22 +476,30 @@ class BoundedPool:
                 raise
             interrupted: BaseException | None = None
             while True:
-                cutoff = min(deadline, state.close_deadline or deadline)
+                cutoff = min(limit, state.close_deadline or limit)
                 stop = cancel.first_stop()
                 if stop is not None:
                     cutoff = min(cutoff, stop + self.teardown_timeout_s)
                 if exhausted and not pending:
                     break
+                bound = min(cutoff, min(running.values(), default=cutoff), stepping or cutoff)
+                if len(pending) > len(running):  # queued work: no job of the pool queued, started or ended
+                    bound = min(bound, state.progress + window)
                 try:
-                    if not cancel.wait_due(state.condition, cutoff):
+                    if not cancel.wait_due(state.condition, bound if bound < math.inf else None):
+                        cutoff = bound
                         break
                 except (KeyboardInterrupt, SystemExit) as exc:
                     if interrupted is None:
                         interrupted = exc
-                        deadline = min(deadline, time.monotonic() + self.teardown_timeout_s)
+                        limit = min(limit, time.monotonic() + self.teardown_timeout_s)
                         scope.revoked = True
-            late = sorted(pending.union(i for i, stamp in published.items() if stamp > cutoff))
-            failures = [i for i in errors if i in published and published[i] <= cutoff]
+
+            def settled(i: int) -> bool:  # published by the cutoff and within its own unit
+                return i in published and published[i] <= min(cutoff, due.get(i, math.inf))
+
+            late = sorted(pending.union(i for i in published if not settled(i)))
+            failures = [i for i in errors if settled(i)]
             if late or not exhausted:
                 scope.revoked = True
                 if self.writer_gate is not None:
@@ -475,9 +520,28 @@ class BoundedPool:
             return [values[i] for i in sorted(values)]
 
     @staticmethod
-    def _item(scope: Borrow, fn: Callable[[T], R], item: T) -> R:
-        scope.check()
-        return fn(item)
+    def _unit(
+        state: _Workers,
+        window: float,
+        scope: Borrow,
+        index: int,
+        fn: Callable[[T], R],
+        item: T,
+        started: Callable[[int, float], None] | None,
+    ) -> R:
+        """One item from its start; a writer claim inside `fn` records this unit's end (`authority.claim`)."""
+        with state.condition:
+            end = min(scope.deadline, time.monotonic() + window)
+            unit = Borrow(f"{scope.name} index {index}", end, scope)
+            if started is not None:
+                started(index, unit.deadline)
+                state.condition.notify_all()  # the owner's wait now ends at this unit's end
+        unit.check()
+        token = borrow.set(unit)
+        try:
+            return fn(item)
+        finally:
+            borrow.reset(token)
 
     def fence(self, deadline: float) -> None:
         state = self._state

@@ -11,7 +11,8 @@ storage:
   read: {parallel_reads: 4, prefetch_shards: 2, range_read_mb: 8}
   write: {shard_target_mb: 64, parallel_writes: 4, orphan_min_age_s: 3600}
   # stopgap (decision 468): the whole-map bound of 1.7 s refused the 1,417-file build; 60 s is an estimate
-  # (about 240 files/s measured once, so about 6 s, times 10), smoke-only, measured in this run
+  # (about 240 files/s measured once, so about 6 s, times 10), smoke-only, measured in this run; since decision
+  # 468 the key bounds one unit (an item, a source step, queued work with no pool progress), not the whole map
   map_timeout_s: 60
 ground_truth:
   scenarios:   # only split_folder, one instance; the other blocks are switched off (maps merge, so no other key changes)

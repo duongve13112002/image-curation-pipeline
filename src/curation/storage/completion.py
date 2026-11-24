@@ -30,8 +30,17 @@ class StopClock:
 
 
 class Completion(Generic[T]):
-    def __init__(self, name: str, clock: StopClock, deadline: float | None = None) -> None:
-        self.name, self.clock, self.deadline = name, clock, deadline
+    def __init__(
+        self,
+        name: str,
+        clock: StopClock,
+        window: float | None = None,
+        progress: Callable[[], float] | None = None,
+    ) -> None:
+        """`window` (`storage.map_timeout_s`) bounds the action from its start; before it starts, `progress` (the
+        last time its pool queued, started or ended a job) plus `window` bounds the wait (decision 468)."""
+        self.name, self.clock, self.window, self.progress = name, clock, window, progress
+        self.deadline: float | None = None
         self.started = False
         self.finished = False
         self.discarded = False
@@ -58,6 +67,9 @@ class Completion(Generic[T]):
             if self.discarded:
                 return
             self.started = True
+            if self.window is not None:
+                self.deadline = time.monotonic() + self.window
+                cancel.publications.notify_all()  # a waiter's bound now ends at the action's end
         try:
             value = action()
         except BaseException as exc:
@@ -90,7 +102,10 @@ class Completion(Generic[T]):
                     # and would outrank it, T-CIFIX6 F4).
                     self.discard()
                     raise Unsettled(f"{self.name} abandoned: its owner stopped after a failure")
-                limits = [d for d in (self.deadline, self.clock.cutoff) if d is not None]
+                queued = None
+                if not self.started and self.window is not None and self.progress is not None:
+                    queued = self.progress() + self.window
+                limits = [d for d in (self.deadline, queued, self.clock.cutoff) if d is not None]
                 if stop is not None:
                     limits.append(stop + self.clock.interval)
                 due = cancel.earliest(*limits)

@@ -127,7 +127,9 @@ fit:
       source: "tasks/active/T-014-RCA.md line 71; runs/fit/rebuild-cal-router-v1-1/curve_concepts.health.parquet"
 
 storage:
-  # Decision 445: Win32 CPU peak plus one observed range, rounded up to 0.1 s (.tmp/T-030PP/t3-durations.json).
+  # Decision 445: Win32 CPU peak plus one observed range, rounded up to 0.1 s (.tmp/T-030PP/t3-durations.json),
+  # measured as whole-map durations; since decision 468 the key bounds one unit (an item from its start, a source
+  # step, or queued work with no pool progress), so the value is a whole-map measurement pending a per-unit one.
   map_timeout_s: 1.7
   data_root: data
   backend: posix
