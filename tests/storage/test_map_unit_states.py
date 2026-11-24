@@ -8,6 +8,7 @@ labelled test doubles: they impose an ordering, they are not live evidence."""
 
 from __future__ import annotations
 
+import itertools
 import threading
 import time
 from collections.abc import Callable
@@ -334,3 +335,237 @@ def test_a_late_load_that_is_not_the_head_is_refused_and_closed_by_the_producer(
     finally:
         clock.offset.clear()
         store.close()
+
+
+# ---- fix round 3 (re-review F10, F11): the exact boundary and the first latched expiry ----------------------------
+
+EDGE_PROGRESS = 32766.0  # test-only private-clock times where `(a + WINDOW) - WINDOW` rounds below `a` (F10)
+EDGE_ADMISSION = 32767.9999997
+
+
+def _private_waits(
+    clock: _Clock, first: Callable[[threading.Condition], None], bounds: list[float | None]
+) -> Any:
+    """Labelled double of `cancel.wait_due` on the private clock: the owner's first wait runs `first` (the test's
+    ordering); every later wait records its bound and reports it due once the private clock reached it, else polls."""
+
+    def wait(condition: threading.Condition, cutoff: float | None, **kwargs: Any) -> bool:
+        bounds.append(cutoff)
+        if len(bounds) == 1:
+            first(condition)
+            return True
+        if cutoff is not None and clock.monotonic() >= cutoff:
+            return False
+        condition.wait(0.01)
+        return True
+
+    return wait
+
+
+def _owner_of(path: str, store: Storage | None, pool: BoundedPool, ran: list[object]) -> Callable[[], object]:
+    def action(i: object = None) -> str:
+        ran.append(i)
+        return "too late"
+
+    if path == "map":
+        return lambda: pool.map(action, [0])
+    assert store is not None
+    if path == "read-ahead":
+        return lambda: store.read_ahead("latched read", action, StopClock(5)).value()
+    return lambda: list(store.prefetch([0], action))
+
+
+def _pool_of(store: Storage | None, name: str) -> BoundedPool:
+    if store is not None:
+        return store.read_pool
+    return BoundedPool(1, name, map_timeout_s=WINDOW, teardown_timeout_s=1)
+
+
+@pytest.mark.parametrize("path", ["map", "read-ahead", "prefetch"])
+def test_a_unit_whose_window_ends_exactly_at_the_latching_event_never_runs(
+    monkeypatch: pytest.MonkeyPatch, root: Path, posix_values: dict[str, Any], path: str
+) -> None:
+    """F10: the holder ends at exactly `admission + window` (float sum); the queued unit is expired then, on every
+    owner path, although `now - window` rounds below its admission."""
+    assert (EDGE_ADMISSION + WINDOW) - WINDOW < EDGE_ADMISSION  # the rounding case itself
+    modules = {"map": [], "read-ahead": [completion_mod], "prefetch": [layer_mod]}[path]
+    clock = _install(monkeypatch, _Clock(), pool_mod, *modules)
+    clock.now = EDGE_PROGRESS
+    store = None if path == "map" else _store(root, posix_values, f"edge-{path}", 1, 1)
+    pool = _pool_of(store, "edge")
+    state = pool._state
+    produced = _track_producer(monkeypatch)
+    ready = {"map": produced.is_set, "read-ahead": lambda: True, "prefetch": lambda: bool(state.jobs)}[path]
+    release, held = threading.Event(), threading.Event()
+    ran: list[object] = []
+    bounds: list[float | None] = []
+    calls: list[bool] = []  # prefetch: each `queued_due` call, True when made by the consumer (this thread)
+    consumer = threading.get_ident()
+    if path == "prefetch":
+        real_due = pool.queued_due
+
+        def spy(admitted: float) -> float:
+            calls.append(threading.get_ident() == consumer)
+            return real_due(admitted)
+
+        monkeypatch.setattr(pool, "queued_due", spy)
+    settled = {
+        "map": lambda: not state.jobs and not state.running,
+        "read-ahead": lambda: not state.jobs and not state.running,
+        "prefetch": lambda: not all(calls),  # the worker's start check ran: the load was refused
+    }[path]
+    refused_at: list[int] = []
+
+    def first(condition: threading.Condition) -> None:
+        _until(condition, ready)
+        condition.wait(0.05)  # a prefetch producer reaches its wait for the head load
+        clock.now = EDGE_ADMISSION + WINDOW  # the unit's own cutoff, exactly
+        release.set()  # the holder ends (latches the gap), then the unit's start is refused
+        _until(condition, settled)
+        refused_at.append(len(calls))
+
+    try:
+        pool.submit(_hold, held, release)  # its start is the last progress, at EDGE_PROGRESS
+        assert held.wait(5)
+        clock.now = EDGE_ADMISSION
+        owner = _owner_of(path, store, pool, ran)
+        with monkeypatch.context() as patch:
+            patch.setattr(cancel, "wait_due", _private_waits(clock, first, bounds))
+            with pytest.raises(Unsettled):  # cd428aa0: each action ran once and returned 'too late'
+                owner()
+        assert ran == []
+        # the consumer's bound for a refused load is the expiry it recorded, never a re-read of the pool's latches
+        assert not any(calls[refused_at[0] :])
+    finally:
+        release.set()
+        clock.frozen = False
+        if store is not None:
+            store.close()
+        else:
+            pool.close()
+
+
+@pytest.mark.parametrize("path", ["map", "read-ahead", "prefetch"])
+def test_a_second_gap_never_moves_the_first_latched_expiry(
+    monkeypatch: pytest.MonkeyPatch, root: Path, posix_values: dict[str, Any], path: str
+) -> None:
+    """F11: the unit queues behind three held jobs; two gaps of twice the window pass (each ended by one holder,
+    then the next holder starts) before its owner wakes. The owner's bound is the first expiry, admission + window."""
+    modules = {"map": [], "read-ahead": [completion_mod], "prefetch": [layer_mod]}[path]
+    clock = _install(monkeypatch, _Clock(), pool_mod, *modules)
+    store = None if path == "map" else _store(root, posix_values, f"twogap-{path}", 1, 1)
+    pool = _pool_of(store, "twogap")
+    state = pool._state
+    produced = _track_producer(monkeypatch)
+    ready = {
+        "map": produced.is_set,
+        "read-ahead": lambda: True,
+        "prefetch": lambda: len(state.jobs) >= 3,
+    }[path]
+    releases, helds = [threading.Event() for _ in range(3)], [threading.Event() for _ in range(3)]
+    ran: list[object] = []
+    bounds: list[float | None] = []
+    admitted = clock.now
+
+    def first(condition: threading.Condition) -> None:
+        _until(condition, ready)
+        condition.wait(0.05)  # a prefetch producer reaches its wait for the head load
+        for k in (0, 1):  # gap k ends with holder k's end, then holder k + 1 starts
+            clock.now += JUMP
+            releases[k].set()
+            _until(condition, helds[k + 1].is_set)
+
+    try:
+        for release, held in zip(releases, helds, strict=True):
+            pool.submit(_hold, held, release)
+        assert helds[0].wait(5)
+        owner = _owner_of(path, store, pool, ran)
+        with monkeypatch.context() as patch:
+            patch.setattr(cancel, "wait_due", _private_waits(clock, first, bounds))
+            with pytest.raises(Unsettled):
+                owner()
+        assert len(bounds) >= 2 and bounds[1] == admitted + WINDOW  # cd428aa0: admitted + 3 * WINDOW
+        assert ran == []
+    finally:
+        for release in releases:
+            release.set()
+        clock.frozen = False
+        if store is not None:
+            store.close()
+        else:
+            pool.close()
+
+
+def _reference_due(events: list[float], admitted: float, after: int, window: float) -> float:
+    """The queued deadline by direct simulation: renewed by each later event while live, fixed once expired."""
+    due = max(admitted, events[after - 1]) + window
+    for event in events[after:]:
+        if event >= due:
+            return due
+        due = max(admitted, event) + window
+    return due
+
+
+def test_the_queued_deadline_matches_a_direct_simulation_for_every_short_event_sequence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every sequence of up to four worker events with gaps of half, one or two windows or ending exactly at the
+    unit's own cutoff (`EDGE`, a float sum), and an admission after any event at any of three offsets, from the
+    rounding-prone base time: `queued_due` equals the simulation."""
+    clock = _install(monkeypatch, _Clock(), pool_mod)
+    edge = -1.0  # marker: the event lands at exactly `admitted + WINDOW`
+    steps, offsets = (0.5 * WINDOW, WINDOW, JUMP, edge), (0.0, 0.5 * WINDOW, EDGE_ADMISSION - EDGE_PROGRESS)
+    checked = 0
+    for length in range(5):
+        for gaps in itertools.product(steps, repeat=length):
+            for after, offset in itertools.product(range(1, length + 2), offsets):
+                clock.now = EDGE_PROGRESS
+                state = pool_mod._Workers(1, "reference", WINDOW)
+                state.running = 1  # a worker is busy throughout: nothing drains the latches
+                events, admitted, valid = [clock.now], -1.0, True
+                for k, gap in enumerate(gaps):
+                    if k + 1 == after:
+                        admitted = clock.now + offset
+                    if gap == edge:
+                        valid = valid and admitted >= 0 and admitted + WINDOW > clock.now
+                        clock.now = admitted + WINDOW
+                    else:
+                        valid = valid and not (k + 1 == after and offset >= gap)
+                        clock.now = events[-1] + gap
+                    state.renew()
+                    events.append(clock.now)
+                if after == length + 1:
+                    admitted = clock.now + offset
+                if not valid:
+                    continue  # the admission must come before the next event, and an `EDGE` after it
+                expected = _reference_due(events, admitted, after, WINDOW)
+                assert state.queued_due(admitted) == expected, (gaps, after, offset)
+                checked += 1
+    assert checked > 300
+
+
+def test_a_drained_pool_drops_its_latches(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The latch list holds one entry per gap within a busy period and is cleared when the pool drains."""
+    clock = _install(monkeypatch, _Clock(), pool_mod)
+    pool = BoundedPool(1, "drain", map_timeout_s=WINDOW, teardown_timeout_s=1)
+    state = pool._state
+    release, held, release2, held2 = (threading.Event() for _ in range(4))
+    try:
+        pool.submit(_hold, held, release)
+        assert held.wait(5)
+        pool.submit(_hold, held2, release2)
+        began = clock.now
+        clock.now += JUMP
+        release.set()
+        assert held2.wait(5)
+        with state.condition:  # the holder's end latched the gap while a job was still queued
+            assert state.lapse_to == [clock.now] and state.lapse_from == [began]
+        release2.set()
+        with state.condition:
+            _until(state.condition, lambda: not state.running and not state.jobs)
+            assert state.lapse_from == [] and state.lapse_to == []
+    finally:
+        release.set()
+        release2.set()
+        clock.frozen = False
+        pool.close()

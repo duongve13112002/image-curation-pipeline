@@ -73,6 +73,7 @@ class _Load:
     admitted: float
     started: float | None = None
     sealed: float | None = None
+    expired: float | None = None  # the latched queue expiry of a load refused at its start (never started)
 
 
 def _resolve_dir(project_root: Path, text: str, what: str) -> Path:
@@ -598,6 +599,7 @@ class Storage:
             with cancel.publications:
                 now, queued = time.monotonic(), self.read_pool.queued_due(unit.admitted)
                 if now >= queued:  # a latched queue expiry (review F8): the load never runs
+                    unit.expired = queued  # kept: the pool drops its latches once it drains (review F11)
                     cancel.publications.notify_all()
                     raise Unsettled(f"prefetch load expired in the queue at {queued}")
                 unit.started = now
@@ -632,7 +634,9 @@ class Storage:
                 head = loads[0]
                 # queued: renewed by a start or end in the pool only while live, then latched; running, or sealed
                 # after its window: its fixed deadline; sealed in its window: the producer's handoff phase
-                if head.started is None:
+                if head.expired is not None:
+                    bounds.append(head.expired)
+                elif head.started is None:
                     bounds.append(self.read_pool.queued_due(head.admitted))
                 elif head.sealed is None or late(head):
                     bounds.append(head.started + window)

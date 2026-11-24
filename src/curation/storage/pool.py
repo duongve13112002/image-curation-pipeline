@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import _thread
+import bisect
 import math
 import mmap
 import threading
@@ -251,24 +252,36 @@ class _Workers:
         # its own admission and only this extends it (a worker held by an abandoned item never ends, so nothing behind
         # it starts).
         self.progress = time.monotonic()
-        # Latched queue expiry (review F8): at each worker start or end, a gap of at least `window` since the previous
-        # one has expired every unit then queued that was admitted by `lapsed`; that expiry is kept, never revived by
-        # this or a later event. `lapse_from` is the event before that gap.
-        self.lapsed = -math.inf
-        self.lapse_from = -math.inf
+        # Latched queue expiry (reviews F8, F10, F11): every gap of at least `window` between two worker events, as
+        # the pair (`lapse_from[k]`, `lapse_to[k]`), in order. A unit admitted at `a` and still queued expired in the
+        # first such gap with `max(a, from) + window <= to`: the same forward sum as every expiry check (a subtracted
+        # threshold rounds), and a later gap never replaces it. Cleared when the pool drains (`renew`).
+        self.lapse_from: list[float] = []
+        self.lapse_to: list[float] = []
 
     def renew(self) -> None:
-        """A genuine worker start or end (the caller holds the condition): latch a lapsed queue, then renew."""
+        """A genuine worker start or end (the caller holds the condition): latch a lapsed queue, then renew. A drained
+        pool (an end with no queued job and no running worker) holds no queued unit, so its latches are dropped:
+        at most one entry per gap within one busy period."""
         now = time.monotonic()
-        if now >= self.progress + self.window:
-            self.lapsed, self.lapse_from = now - self.window, self.progress
+        if self.progress + self.window <= now:
+            self.lapse_from.append(self.progress)
+            self.lapse_to.append(now)
         self.progress = now
+        if not self.jobs and not self.running:
+            self.lapse_from.clear()
+            self.lapse_to.clear()
 
     def queued_due(self, admitted: float) -> float:
         """The deadline of a unit admitted at `admitted` and not started yet (the caller holds the condition): the
-        moment it expired if a gap latched it, else `window` after its admission or the last worker start or end."""
-        if admitted <= self.lapsed:
-            return max(admitted, self.lapse_from) + self.window
+        moment it expired in its first latching gap, else `window` after its admission or the last worker event."""
+        k = bisect.bisect_left(self.lapse_to, admitted)  # the first gap that ends at or after the admission
+        if k < len(self.lapse_to):
+            expiry = max(admitted, self.lapse_from[k]) + self.window
+            if expiry <= self.lapse_to[k]:
+                return expiry
+            if k + 1 < len(self.lapse_to):  # a gap that starts after the admission always latches it
+                return self.lapse_from[k + 1] + self.window
         return max(admitted, self.progress) + self.window
 
     def stop(self) -> None:

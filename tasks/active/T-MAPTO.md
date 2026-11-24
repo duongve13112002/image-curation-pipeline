@@ -269,3 +269,91 @@ Stage hashes: the key stays excluded (`profile/reads.py:579`, `experiments/e2ela
 - **What the next agent must do:** the delta review of `pool.py` (`renew`, `queued_due`, `_unit`, the owner bound), `completion.py` (`queue`, the `run` check), `layer.py` (`timed`, `due()`/`awaiting`, `read_ahead`) and the new tests. Run `tests/test_hang_bounds.py` with `PYTHONPATH` unset once there is at least 8 GB of RAM and commit memory free. PM: run the importer set at premerge (decision 493) with `-v`, so an intermittent failure is named.
 - **What must not be repeated:** in `run.ps1`, pass `-Src src` explicitly (a test path given first binds to `-Src`). Its `*>` log is UTF-16: read it with `Get-Content -Encoding Unicode`, not grep. Don't launch the importer set with a 90-minute background limit while the slot is contended: it gets stopped. Use `-v` (or `--tb=line`) so a stopped run has already named its failures. Don't rerun the first importer files or the configs sweep on these bytes (green above). Don't run the whole importer set in a fix round (decision 493).
 - **Noticed, not done:** `[eol-warning]` that `tasks/STATUS.md` has CRLF line endings (PM-owned; I did not touch it).
+
+## Fix round 3
+
+Brief: fix Codex re-review 2 F10 (P2) and F11 (P3) (FAIL on `cd428aa0`; review `.tmp/mapto-rv/review3.md`, kept). Last counted round. Step 0 is the RCA and class audit below (fix round of an approved task: no stop).
+
+### Root cause (S31, on `cd428aa0` bytes, before any edit)
+
+- **F10:** the latch and the expiry test use different arithmetic. `_Workers.renew` (`pool.py:263-264`) detects the gap by addition (`now >= progress + window`) but stores the membership threshold by subtraction (`lapsed = now - window`), and `queued_due` (`:270`) tests membership as `admitted <= lapsed`. Every start check and owner wait (`pool.py:584`, `completion.py:83`, `layer.py:600`, `cancel.wait_due` `cancel.py:243`) tests expiry by addition (`now >= admitted + window`). For `admitted + window == now` in float, `now - window` can round below `admitted` (32768.9999997 - 1.0 = 32767.999999699998 < 32767.9999997), so the unit is not latched, `queued_due` falls through to `max(admitted, progress) + window` with `progress = now`, and the expired unit runs. The fix must state membership and expiry with the same forward sum: a unit admitted at `a` is expired by a gap from `f` to `t` iff `max(a, f) + window <= t`. Float addition is monotonic, so this also agrees with the gap test `f + window <= t` (if `a > f` then `fl(a + w) >= fl(f + w)`).
+- **F11:** one `(lapsed, lapse_from)` pair holds only the latest lapse. A second gap overwrites it (`:264`), and `queued_due` then answers a unit latched by the first gap from the second gap's start (`max(a, lapse_from_2) + window`), so the reported cutoff moves later (1.000 s to 3.000 s). A latched expiry is a property of the unit (its first latching gap after admission), so the pool must keep every latching gap that a still-queued unit can need, in order, and answer with the first one.
+
+### Class audit: every comparison of a time with a deadline or cutoff (on `cd428aa0`)
+
+Clock: `time.monotonic()` everywhere (each module's `time`); latch read and written under the pool condition (`cancel.publications`). Expected rules: a unit at or past its deadline never starts (`now >= due` refuses); an end exactly at its deadline is in time (`<=` accepted, `>` refused); a latched cutoff never moves; a stop cutoff only moves earlier.
+
+| # | file:line | Comparison | Rule | Verdict |
+|---|---|---|---|---|
+| 1 | `pool.py:107` | `Borrow.check`: `now >= deadline` (or revoked) | start/use at deadline refused | ok |
+| 2 | `pool.py:263` | gap test `now >= progress + window` (sum) | latch at equality | ok |
+| 3 | `pool.py:264` | `lapsed = now - window` (difference), single pair overwritten | same sum as the expiry test; first latch kept | **defect F10, F11** |
+| 4 | `pool.py:270-272` | membership `admitted <= lapsed`; answer from the latest pair | `max(a, f) + window <= t`, first latching gap | **defect F10, F11** |
+| 5 | `pool.py:457`, `:463` | source step `end = min(limit, now + window)`; refused if `now > end` | end at deadline in time | ok |
+| 6 | `pool.py:524-527`, `:542` | owner cutoff `min(limit, close_deadline)`, `stop + teardown`, `now + teardown` (min only) | stop cutoff only earlier | ok |
+| 7 | `pool.py:530-534` | owner bound: `min(cutoff, running, stepping, queued_due(oldest queued))` | reads the latch (row 4) | ok once row 4 is fixed |
+| 8 | `pool.py:536`, `:618`; `completion.py:129`; `layer.py:736`, `:760` | `cancel.wait_due`: `now >= deadline` returns False (`cancel.py:243`) | expiry at equality | ok |
+| 9 | `pool.py:546` | `settled`: `published <= min(cutoff, due)` | end at deadline in time | ok |
+| 10 | `pool.py:584-588` | `_unit` start: `now >= queued_due(admission)` refuses; `end = min(scope.deadline, now + window)` | reads the latch (row 4) | ok once row 4 is fixed |
+| 11 | `pool.py:603`, `:612` | close deadline `min(existing, new)`; `min(now, first_stop) + teardown` | only earlier | ok |
+| 12 | `completion.py:26-27` | `StopClock.stop`: `min(now, first_stop) + interval`, kept by `min` | only earlier | ok |
+| 13 | `completion.py:76` | `queued_due`: `queue(admitted)` or `admitted + window` | reads the latch (row 4) | ok once row 4 is fixed |
+| 14 | `completion.py:82-90` | `run`: `now >= queued` refuses; `deadline = now + window` | start at deadline refused | ok |
+| 15 | `completion.py:124-128` | owner limits: `deadline`, `queued_due` while not started, `clock.cutoff`, `stop + interval` | reads the latch (row 4); a refused record is `finished`, so it is not re-read | ok once row 4 is fixed |
+| 16 | `completion.py:140` | `value()`: `sealed > deadline` refused | end at deadline in time | ok |
+| 17 | `layer.py:599-603` | `timed`: `now >= queued_due(admitted)` refuses; `started = now` | start at deadline refused | ok, but a refused load keeps `started = None`, so the consumer's `due()` (row 20) re-reads the pool latch for it after the refusal: the fix must not let that answer move (see changes) |
+| 18 | `layer.py:613` | `late`: `sealed > started + window` (or never started/sealed) | end at deadline in time | ok |
+| 19 | `layer.py:618`, `:626` | step `end = now + window`; refused if `between > end` | end at deadline in time | ok |
+| 20 | `layer.py:629-644` | consumer `due()`: `stepping`, `between + window`, `queued_due(head)`, `started + window`, `max(awaiting, sealed) + window`, `stop + teardown`, `begun + window` | reads the latch (row 4) | ok once rows 4 and 17 are fixed |
+| 21 | `layer.py:753-760` | release cutoff `now + teardown`, `min(gave_up)`, `min(stop + teardown)` | only earlier | ok |
+
+Fix for the class (rows 3, 4, 17): `_Workers` keeps the latching gaps as an ordered list of `(from, to)` event pairs (append only, under the condition). `queued_due(a)` takes the first gap with `to >= a` (bisect on `to`): if `max(a, from) + window <= to` it is the expiry; otherwise the next gap (its `from >= a`, so it always latches). With no latching gap, `max(a, progress) + window`, as before. A latched answer is a function of its first gap only, so later gaps never move it. Bound: the list is cleared when the pool drains (a worker end with no queued job and no running worker: no unit of this pool is queued or between its pop and its start check), so it holds at most one entry per gap within one busy period. A refused prefetch load records its expiry on the `_Load`, so the consumer's bound for it never re-reads the pool after the pool drains.
+
+### Progress (round 3)
+
+1. Research re-read on `cd428aa0` (review3, "Fix round 2", pool, completion, layer, `cancel.wait_due`, the three test files); RCA and class audit above. Fix: `pool.py` (`_Workers.lapse_from`/`lapse_to`, `renew`, `queued_due`), `layer.py` (`_Load.expired`, `timed`, `due()`). Tests appended to `test_map_unit_states.py`: F10 exact boundary x3, F11 two gaps x3, drained-pool latch clearing. Runner `.tmp/m3/run.ps1` (copy of round 2's, `.tmp/m3/` scratch). Next: run on the fix, then on a base copy.
+2. Added an exhaustive reference test (every sequence of up to four events with gaps of 0.5, 1 or 2 windows or exactly at the unit's cutoff, three admission offsets, rounding-prone base time; `queued_due` against a direct simulation) and a spy assertion that the prefetch consumer never re-reads the pool for a refused load. ruff and format on the three files: `All checks passed!`, `1 file already formatted` (after one reformat of `_owner_of`); mypy win32 and linux on pool and layer: `Success: no issues found in 2 source files`. Base copy `.tmp/m3/base/src` (4.7 MB, pool and layer from `cd428aa0`), mutant copy `.tmp/m3/mut/src` (4.7 MB), 7 mutants in `.tmp/m3/mutants.py`. The first pytest is queued behind another session's slot (limit 1). Next: fix run, base run, mutants.
+3. `.tmp/m3/seq.ps1` (log `.tmp/m3/seq.log`): fix set 81 passed; new tests on base 8 failed; mutants 7 of 7 killed. The hang run in that sequence was mis-bound: without `-Src` the test path bound to `-Src` (the round-2 warning, repeated by me), so pytest collected the whole tree with `PYTHONPATH` unset: 113 collection errors in 881 s, no test of `test_hang_bounds.py` run. Rerun with `-Src src -NoPath` (`.tmp/m3/hang.log`).
+
+### Changes and reasons (round 3)
+
+- **F10, F11** (`pool.py` `_Workers`): the single `(lapsed, lapse_from)` pair is replaced by the ordered lists `lapse_from`/`lapse_to` of every latching gap. `renew()` appends a gap when `progress + window <= now` (forward sum, unchanged test). `queued_due(a)` bisects for the first gap ending at or after `a`: its expiry `max(a, from) + window` counts when it is `<= to` (the forward sum the start checks and `cancel.wait_due` use, so a unit due exactly at the event is latched); otherwise the next gap answers (`from + window`, it starts after `a`); with none, `max(a, progress) + window` as before. A later gap never changes an earlier answer, so the first latched cutoff stays. Rejected: keeping a subtracted threshold with an epsilon (still a second arithmetic), and per-unit expiry scans at each latch (O(queue) per gap).
+- **Bound** (`renew()`): the lists are cleared when the pool drains (an end with no queued job and no running worker). At that point no unit of the pool is queued or between its pop and its start check (`running` counts popped jobs, raised under the same condition). Residual, an assumption: a unit whose owner recorded its admission but had not yet submitted it when the pool drained, and that stays unsubmitted for a whole window, loses its latch; its owner's own timed wait still ends at that unit's bound. This needs a stall of one window between two adjacent statements of the producer.
+- **Refused prefetch load** (`layer.py`): `_Load.expired` records the latched expiry when `timed` refuses the load. The consumer's `due()` uses it instead of re-reading the pool (which may have drained and dropped its latches), so that cutoff never moves either.
+- **Tests** (`tests/storage/test_map_unit_states.py`, appended): F10 exact boundary on map, read-ahead and prefetch (progress 32766.0 s, admission 32767.9999997 s, holder ends at `admission + 1.0`; the prefetch case also asserts that the consumer makes no `queued_due` call after the refusal); F11 two gaps on all three paths (the owner's bound is exactly `admission + window`); an exhaustive reference test of `queued_due` against a direct simulation (every event sequence up to length four over four gap kinds, including events at exactly the unit's cutoff; the test asserts more than 300 valid cases); the drained pool clears its latches. Doubles: the private clock, the private-clock wait, the thread hook and the spy are labelled in the file.
+- Docs: none changed. `docs/execution.md` and `profile/waits.py` say "an expired queue is latched", which stays true; no value or key changed.
+
+### Configuration audit (fix round 3)
+
+| Operational value or behavior | Validated configuration path | Validation | Example/profile | Non-default override test and refusal test | Retained-literal class |
+|---|---|---|---|---|---|
+| Queued-unit latch: first latching gap kept, forward-sum membership, cleared on drain | `storage.map_timeout_s` (unchanged; the pool's window) | unchanged: `storage/settings.py:189` `local_interval` | values unchanged (base `deploy_required`, dev 1.7, A6 overlays 60) | override: the new tests (1.0 s via `BoundedPool(map_timeout_s=...)` and `replace(settings, map_timeout_s=...)`); refusal: unchanged sentinel and invalid-wait tests (round 2, 112 passed, not rerun: no profile value or pinned input changed) | configurable |
+| Empty latch lists, `_Load.expired = None` | n/a | n/a | n/a | n/a | protocol-bound (absence of a latch) |
+| `EDGE_PROGRESS`, `EDGE_ADMISSION`, the reference steps and offsets, `edge` marker | tests only | n/a | n/a | n/a | test-only |
+
+No new key. The configs sweep, `test_config_key_effect`, `test_evidence_hash_scopes`, `test_json_depth` and the digest-pin suites are not needed: no profile value, comment or pinned input changed in this round.
+
+### Result and evidence (round 3)
+
+Every pytest through `.tmp/m3/run.ps1` (memory gate, import origin asserted, `TEMP`/`TMP` `.tmp/m3/t`, `--basetemp .tmp/m3/<x>`, `test_slot.py`, serial).
+
+| Check | Result |
+|---|---|
+| New tests on the fix (first run, `-k` new boundary, two-gap, drain) | **7 passed** (RAM 10.9 GB, commit 16.8 GB) |
+| Scoped set on the fix: the 3 storage files, `test_fix3x2_findings.py`, `test_unbounded_waits.py`, `test_fix3_structure.py` | **81 passed** in 58.38 s (RAM 12.7 GB, commit 19.2 GB) |
+| The 8 new tests on the base copy of `cd428aa0` | **8 failed**: F10 x3 (each action ran), F11 x3 (bound `admission + 3.0`), reference (e.g. `32769.9999997 != 32768.9999997` for an event exactly at the cutoff), drain test (`AttributeError: lapse_to`, white-box: it has no behaviour on base) |
+| Mutants (7, scratch copy `.tmp/m3/mut/src`) | **7 killed**: M1 subtracted membership, M2 latest gap only, M3 no next-gap fallback, M4 latches never dropped, M5 dropped at a start, M6 refused load's expiry ignored, M7 strict gap test |
+| ruff / format (pool, layer, the test file) | `All checks passed!`; first `1 file would be reformatted, 2 files already formatted` (the test file), after the fix `1 file already formatted` |
+| mypy `--platform win32` / `linux` (pool, layer) | `Success: no issues found in 2 source files`, both |
+| `tests/test_hang_bounds.py`, `PYTHONPATH` unset (`-Src src -NoPath`) | **23 passed** in 12.89 s (RAM 11.4 GB, commit 17 GB) |
+
+`not_run`: the importer set (decision 493: the PM, at premerge); the configs sweep, config-key effect, evidence-hash, JSON-depth and digest-pin suites (no value or pinned input changed); Linux runtime, CI, live A6 (out of scope).
+
+Scratch: `.tmp/m3/base` and `.tmp/m3/mut` (4.7 MB each) and the pytest basetemps removed; kept `.tmp/m3/` scripts and logs (`run.ps1`, `seq.ps1`, `mutants.py`, `seq.log`, `hang.log`).
+
+### Handoff (round 3)
+
+- **Current status:** F10 and F11 fixed, uncommitted on `mapto` (`pool.py`, `layer.py`, `test_map_unit_states.py`, this file), ready for the delta review.
+- **What was already done:** RCA and the 21-row class audit; one arithmetic for latch membership and expiry; every latching gap kept in order and the first one answering; the drain bound; the refused prefetch load keeping its expiry; 8 regression tests failing on `cd428aa0`; 7 of 7 mutants killed; lint, format, mypy clean on both platforms.
+- **What the next agent must do:** review the delta of `_Workers.renew`/`queued_due`, `_Load.expired` and `due()`, and the residual (an admitted but unsubmitted unit across a drain). PM: the importer set at premerge (decision 493).
+- **What must not be repeated:** in `run.ps1`, always pass `-Src` explicitly, also with `-NoPath` (a test path binds to `-Src`, and pytest then collects the whole tree: 881 s lost). Don't rerun the configs sweep or digest pins for this delta (no value changed).
