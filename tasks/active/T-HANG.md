@@ -1,6 +1,6 @@
 # T-HANG: blocking waits without a timeout (T-030 open item 10, decision 464)
 
-Status: **fix round 1 done, waiting for re-review of the delta** (on head `65cdb9ee`, not committed; see "Fix round 1"). Step 0 written on base `59620f7` (branch `hang`), 2026-11-24.
+Status: **fix round 2 done, waiting for re-review of the delta** (on head `72175849`, not committed; see "Fix round 2"). Step 0 written on base `59620f7` (branch `hang`), 2026-11-24.
 R-IDs: R-031, R-040. Decisions: 92, 418, 445, 464.
 
 ## Brief header
@@ -287,3 +287,138 @@ PM decision pending user review (conservative, reversible): with no published cl
 ### Progress
 
 - P1: fixes written: `cli/main.py` (`_flush_logging`, `detached_describe`, crash route first), `router/run.py` `_route_jobs`, gate rewrite + 2 control tests, allowlist (48 rows: 2 `logging.shutdown` rows gone, router row now `_route_jobs` `future.result` protocol-bound, VOC row reason), docs (N210 claims 1 and 5, `docs/execution.md` hard-entry bullet, implementation notes). ruff, format, mypy win32/linux clean on the 5 changed code files. Mutant driver `.tmp/T-HANG/mutants_r1.py` written (10 mutants, one slot command). Next: tests through the slot (slot max is 1, shared), old-bytes run on the overlay `.tmp/T-HANG/old` (6.5 MB: current `src/curation` with `cli/main.py`, `router/run.py` and the gate from `65cdb9ee`).
+
+## Fix round 2 (2026-11-24, head `72175849`; Codex re-review 1 FAIL F4a P2, D1 P3, T1 P3)
+
+R-IDs R-006, R-031, R-040; decisions 445, 464, 467, 470. Review: `.tmp/pm-state/reviews/T-HANG.review2-codex.md` (main checkout).
+
+### Step 0: class audit (S31), on `72175849` bytes
+
+Class: an owner wait whose only bound is a later per-request or per-job timeout, so a stop recorded before that timeout starts is not honoured within `runtime.teardown_timeout_s`. Also every `concurrent.futures.wait` / `as_completed` the gate misses. The installed CPython 3.12.10 `Lib/concurrent/futures/_base.py` (source-verified) defines `as_completed(fs, timeout=None)` (`:199`) and `wait(fs, timeout=None, return_when=ALL_COMPLETED)` (`:263`). Both wait on a private `_Waiter` event with `waiter.event.wait(timeout)`, where None means forever, and neither observes a project stop. `rg as_completed src` finds no call.
+
+| ID | file:line | Wait | Its claimed bound | Work before that bound starts | Stop recorded then honoured within the cutoff? | Verdict |
+|---|---|---|---|---|---|---|
+| W1 | `vlm/client.py:1173` `Dispatch.__next__` `wait(inflight, FIRST_COMPLETED)` | in-flight `_guard` futures | `vlm.backends.<n>.timeout_s` (transport `Timer`) | `_guard` -> `_draw` -> `CallLedger.reserve` (`ledger.py:278-320`: `write_new`, `list_keys`, `delete`, under the `_local` lock); `Lease.draw` `_cond.wait()` (`ledger.py:470`) behind a refiller in that I/O; the `_needs_probe` record read | no: `client.py` never reads `cancel`. Reproduced by the review (child killed at 5.031 s against a 0.3 s cutoff) | **defect F4a** |
+| W2 | `vlm/client.py:1187` `Dispatch.drain` `wait(inflight)` | same, all of them | same | same | no (S7 `_salvage` and the `dispatch()` `finally` both drain) | **defect F4a** |
+| W3 | `vlm/client.py:284` `VlmClient.close` `pool.shutdown(wait=True, cancel_futures=True)` | the worker of an abandoned request | same | same | no: once W1/W2 are bounded, close would join the held worker | **defect F4a** (allowlisted as B6) |
+| W4 | `review/run.py:450` `dispatch` `wait(futures, FIRST_COMPLETED)` | agent jobs (`_attempt`) | `providers.<n>.timeout_s` + `kill_wait_s` (`review/process.py:504-537`, sliced on the runner's `cancel` Event) | `_attempt` (`run.py:524-600`): the `_put_record` storage write, scratch `mkdir`, the sheet and prompt writes | no: in the CLI mode a press never sets the runner's Event (`compose.py:930` passes none), and the owner wait reads no stop. Source-traced, not run | **defect, same class** |
+| W5 | `review/run.py:480` `finally: pool.shutdown(wait=True, cancel_futures=True)` | a job still in pre-child I/O | same | same | no | **defect, same class** (allowlisted as B8) |
+| W6 | `vlm/ledger.py:470` `Lease.draw` `_cond.wait()` | a peer's block refill (ledger I/O) | none | n/a | runs on a request worker, never the owner: covered once W1-W3 abandon that worker | protocol-bound (stays listed) |
+| W7 | `vlm/images.py:226` `waiting.result()` | a peer's `prepare()` | none (CPU work) | n/a | request worker, covered by W1-W3 | protocol-bound (stays listed, G6) |
+| W8 | `profile/waits.py:136` `wait([reader], timeout=seconds)` | `concurrent.futures.wait` with a variable timeout | its `timeout` | n/a | bounded (platform-limit probe) | bounded: the gate must not flag it |
+| W9 | `gpu_pass/run.py:627`, `concepts/schedule.py:580` `results.get(timeout=next_worker_wait(...))` | worker results | `shard_timeout_s` | n/a | yes: `next_worker_wait` is capped by `QUEUE_POLL_S` (`gpu_pass/run.py:534`), and the loop re-reads the stop every poll | out of class (safety-bound) |
+| W10 | `review/process.py:521,537` `proc.wait(timeout=)` | child exit | provider timeout, sliced by `CANCEL_POLL_S` on the Event | n/a | yes once the Event is set (the W4 fix sets it on a recorded stop) | out of class |
+| W11 | `vlm/client.py:288` `_release_leases` refund; `stage.py` `_commit` | direct storage I/O on the owner, not a wait on a peer | the storage backend's own timeouts | n/a | no stop bound (the Q1 class of Step 0: no per-operation watchdog) | out of class, Noticed |
+
+The gate (`tests/test_unbounded_waits.py`) reads only method names. It misses a bare `wait(...)` / `as_completed(...)` imported from `concurrent.futures` (under any `as` name), and `concurrent.futures.wait`, `cf.wait` or `futures.wait` called through a module alias. Fix: resolve those imports per module, then flag a call whose `timeout` (slot 1 or keyword) is absent, literal None or a spread.
+
+Plan: one attempt, no new key, no typed value.
+1. `vlm/client.py`:
+   - Every request future gets the done callback `teardown.wake`.
+   - W1: `await_settled` (any done; deadline `stop_cutoff` of the published clock). At the cutoff the finished requests are recorded and the rest abandoned (kept on the client and never waited for again), then the `Cancelled` leaves.
+   - W2: the same over all requests. The cutoff is kept and raised by the `dispatch()` exit (as a note when an error is in flight, via `exit_settled`), so `drain()` always returns the settled outcomes for S7 salvage.
+   - W3: wait only for the requests that were not abandoned (stop-relative), and never join a pool that holds an abandoned worker.
+   - With no clock or no stop, every wait behaves as before.
+2. `review/run.py`: W4 uses the same helper, and a recorded stop sets the runner's Event (which stops the children). W5's failure path becomes `shutdown(wait=False)` plus a settle to `close_deadline`.
+3. Gate, its controls, and the allowlist rows B6/B8.
+4. T1: check the exit time against the sealed cutoff plus an explicit slack.
+5. D1: the docs and N210.
+
+Progress 1: fixes written (`vlm/client.py`, `review/run.py`, gate + control, allowlist reasons of B6/B8 rows, `tests/test_hang_bounds.py` T1, new `tests/vlm/test_hang_dispatch.py`). Delta tests 32 passed. Old bytes: 3/3 new tests fail, new gate finds the 3 sites. Next: mutants, docs, importer set.
+
+### Result per finding
+
+- **F4a fixed.**
+  - `vlm/client.py` `Dispatch`:
+    - Each request future is tracked on the client, with a done callback that wakes `cancel.publications`.
+    - `_await` replaces both futures waits with `teardown.await_settled` (any done or every done; deadline `cancel.stop_cutoff(teardown_seconds())`, the published clock).
+    - At the cutoff the finished requests go to `_ready` and the rest are abandoned (`Dispatch.abandoned` positions, the client's `_abandoned` set, an `Abandoned` row), then `Cancelled` leaves.
+    - `drain()` keeps a cutoff it meets and still returns every settled outcome, so S7 `_salvage` (`stage.py:1160`, unchanged) stores them and commits.
+    - `settle()` (called by the `dispatch()` exit) raises that cutoff, or names it on the error already leaving the block (`teardown.exit_settled`).
+  - `VlmClient.close`:
+    - `shutdown(wait=False, cancel_futures=True)`, then a stop-relative settle of the requests that were not abandoned.
+    - It joins the pools (idle by then) only when no abandoned request holds a worker. Leases and transport are released in `finally`.
+  - With no clock or no stop every wait is as before. Request semantics, budgets, the ledger contract and `cli/compose.py` / `cli/outcome.py` are unchanged.
+  - `review/run.py` `dispatch` (W4, W5, the same class):
+    - The same helper, with a done-callback wake per job.
+    - A recorded stop sets the runner's `cancel` Event, so the children stop at once (in the CLI mode a press never reached it before).
+    - The failure path is `shutdown(wait=False, cancel_futures=True)` plus a settle to `close_deadline`.
+    - The normal-exit join stays, because every job is done there.
+  - The gate now resolves `concurrent.futures` `wait` / `as_completed` imports (any `as` name, any depth) and module aliases.
+- **D1 fixed.**
+  - `docs/execution.md`: crash-line delivery is best-effort within the cutoff (the exit record's `delivered` reports it). The unsettled-child `_exit` branch flushes no `logging`. The gate claim is limited to the recognized call forms, and the stop-relative rule now names the S7 and review-run dispatches.
+  - N210: names the flushing branches (`_hard_end` crash, abandoned-worker) and the non-flushing unsettled-child branch.
+  - Task-file corrections, kept as history rather than rewritten: Fix round 1's "the scan of `src/` found no new site" held only for the forms the gate read then (it missed W1, W2 and W4), and F3's "keeps its notice" means the notice is queued and sealed, not that it is delivered once the cutoff is spent.
+- **T1 fixed.** `_exit_child` returns how far past the published cutoff the child was reaped. The cutoff is the sealed `deadline` on the crash routes, else `sealed_at + SECONDS` on the abandonment branch, which reads `forced_deadline()` after its seal with no stop. All six subprocess tests assert `past < EXIT_SLACK = 0.75` (explicit, test-only, the review's slack). `time.monotonic()` is system-wide on Windows (QueryPerformanceCounter) and Linux (CLOCK_MONOTONIC): an assumption from the CPython docs, not re-read this round.
+
+### Checks (exact)
+
+- `ruff check` (5 code files): `All checks passed!`. `ruff format --check`: 2 files needed 3 manual reflows. Final result in `.tmp/T-HANG/fmt.log` (see the handoff). `mypy --platform win32` and `--platform linux` (5 files): `Success: no issues found in 5 source files` (both, before the comment-only reflows).
+- Delta, current bytes (`test_slot.py`, `-n 2`): `tests/vlm/test_hang_dispatch.py tests/test_unbounded_waits.py tests/test_hang_bounds.py`: **32 passed** in 7.51 s. The first run failed one test because the held-store double also counted probe-record writes; the double was fixed to count only `/calls/` admissions.
+- Old bytes (`.tmp/T-HANG/r2.py old`: overlay of current `src/curation` with `vlm/client.py` and `review/run.py` from `72175849`): the 3 new tests **3 failed** (each bounded call still waiting at its join bound). The new gate over the old sources finds `review/run.py dispatch wait`, `vlm/client.py __next__ wait` and `vlm/client.py drain wait`: the review's 3 sites, none on the allowlist, so the gate test fails.
+- Mutants (`r2.py mutants`, copy of `src/curation`, `-o pythonpath=<copy>`, child `PYTHONPATH=<copy>`):
+
+  | Mutant | Change | Result |
+  |---|---|---|
+  | M1 | dispatch deadline `lambda: None` | killed |
+  | M2 | close `shutdown(wait=True)` | killed |
+  | M3 | close always joins | killed |
+  | M4 | cutoff path never records finished requests | **survived** (see below) |
+  | M5 | review deadline `lambda: None` | killed |
+  | M6 | review stop not passed to the Event | killed |
+  | M7 | review failure path `shutdown(wait=True)` | killed |
+  | M8 | `_flush_logging` waits to cutoff + 1.2 s (the T1 overrun) | killed by the new assertion |
+  | M9 | gate ignores futures waits | killed |
+  | M10 | gate ignores `as` names | killed |
+
+  **9/10 killed.**
+  - M4 survives because its branch only covers a request that finishes between the cutoff check and the abandonment, a window no deterministic test reaches. It was kept, as the record of salvage.
+  - M8's old assertion (`elapsed < 10`) passes with a 1.2 s overrun, by arithmetic; that was not run.
+  - M8 first "survived" because the child imported the worktree, not the copy (driver fixed, rerun killed).
+- Importer set (after the last fix, `test_slot.py`, `-n 2`): `tests/vlm tests/review tests/test_unbounded_waits.py` plus every other `tests/**/test_*.py` that `git grep -l` lists as importing `curation.vlm` or `curation.review` (34 files, the list is in the command): **2 failed, 2405 passed, 4 skipped** in 873.30 s (`.tmp/T-HANG/imp.log`).
+  - Both failures, `tests/review/test_noise_cli_settings.py::test_pair_runner_joins_owned_worker_on_interrupt` and `::test_pair_runner_stops_owned_subprocess_on_interrupt`, patched the removed module seam `run_module.wait` (`AttributeError`).
+  - The seam moved to the new owner wait (`_interrupt_owner_wait`: the "agent jobs" `teardown.await_settled` raises; the failure-path settle stays real). Assertions are unchanged: on an interrupt with no clock, the owned worker is still joined and the child cancelled.
+  - Rerun after that last change (test-only; no `src/` byte changed since the full run): `tests/review tests/vlm/test_hang_dispatch.py`: **619 passed, 3 skipped** in 214.16 s. `ruff check` / `ruff format --check` on the edited test: `All checks passed!` / `1 file already formatted`. Final format check of the 5 round files: `5 files already formatted`, `All checks passed!`.
+- not_run:
+  - configs sweep and `tests/profile/test_config_key_effect.py`: no `configs/` key or comment changed.
+  - digest-pin suites: no pinned digest input changed.
+  - full suite: by the brief.
+  - Linux runtime: Win32 host.
+  - the review CLI end to end: W4 is covered by the dispatch-level double only.
+
+### Configuration audit (fix round 2 delta)
+
+| Key | Validated by | Example profile | Non-default override test | Refusal test | Reach added in this round |
+|---|---|---|---|---|---|
+| `runtime.teardown_timeout_s` | unchanged (`local_interval`, `waits.py` `WAIT_KEYS` `lock`, `cancel.bind_teardown`) | unchanged (`curation.example.yaml:42` `deploy_required`; dev 0.3) | `tests/vlm/test_hang_dispatch.py` (3 tests publish 0.3 s through `cancel.bind_teardown`, and each bounded end is checked against stop + 0.3 s + slack); `tests/test_hang_bounds.py` (T1, exit against the sealed cutoff) | unchanged (turn-2 rows: `test_worker_boundary.py::test_local_interval_refuses`, `test_wait_limits.py[runtime.teardown_timeout_s]`, `test_t030p3_schedule_profile.py:65`) | S7 `Dispatch` waits and `VlmClient.close`; the review-run dispatch (published command clock) |
+| `vlm.backends.<n>.timeout_s`, budgets, admission keys | unchanged | unchanged | unchanged (`tests/vlm`) | unchanged | none: request semantics untouched |
+| `review.agents.providers.<n>.timeout_s`, `kill_wait_s` | unchanged | unchanged | unchanged (`tests/review`) | unchanged | none |
+| new keys / typed values | none | n/a | n/a | n/a | none; no `configs/` change |
+
+Retained literals in the changed path:
+- In `src/`: the stage labels `"VLM client"` and `"review-run"`, and the operation labels (diagnostic protocol text of `Abandoned`). Nothing else was added.
+- Test-only: `SECONDS = 0.3`, `SLACK = 1.5`, `EXIT_SLACK = 0.75`, the `30.0` / `10.0` double waits and the `OVER` concurrency and block-call overrides.
+
+### Noticed, not done
+
+- W11: owner-side storage I/O (lease refunds in `close`, S7 `_commit`, probe-record reads) has no stop bound. This is the Step 0 Q1 class, and needs a per-operation watchdog.
+- `test_g1_hard_entry_process_does_not_hang_on_a_stuck_non_daemon_thread` still asserts a 30 s wall time (its child seals no record to read a cutoff from). T1 named only the `_exit_child` tests.
+- The gate still misses the attribute alias `w = concurrent.futures.wait` and the other S8 residuals.
+- An abandoned S7 request's paid answer is lost; the next run asks again, and the ledger still counts it, so the budget is over-counted, never under-counted.
+
+### Handoff (fix round 2)
+
+- **Current status:** F4a, D1 and T1 fixed; delta checks green; importer set green after one test-seam move (2405 passed + 2 seam failures fixed, review rerun 619 passed); not committed.
+- **What was already done:**
+  - Class audit W1-W11.
+  - Bounded S7 dispatch and close, and the review-run dispatch.
+  - The gate now covers futures waits, with a control test.
+  - 3 regression tests, failing on `72175849`; T1 assertions coupled to the cutoff.
+  - 9/10 mutants killed; docs and N210 corrected.
+- **What the next agent must do:**
+  - Re-review the delta `72175849..` only: `vlm/client.py`, `review/run.py`, the gate and allowlist, `tests/test_hang_bounds.py`, `tests/vlm/test_hang_dispatch.py` (new), the seam in `tests/review/test_noise_cli_settings.py`, `docs/execution.md`, N210.
+  - PM: note that branch `vlmgate` is not touched (`cli/compose.py` and `cli/outcome.py` are unchanged). A press now reaches review-run's children through the dispatch, not through `compose.py`.
+- **What must not be repeated:**
+  - Do not re-derive the futures `wait` defaults (Step 0 above).
+  - Run subprocess-child mutants with the child's `PYTHONPATH` set to the copy.
+  - Count only `/calls/` writes in a ledger hold double, because probe records are writes too.

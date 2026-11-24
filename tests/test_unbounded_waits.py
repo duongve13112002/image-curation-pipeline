@@ -4,11 +4,12 @@ The scan is structural (`ast`, no word list over source text): a call of a block
 `acquire`, `wait`, `join`, `join_thread`) whose bound is not provable from the call (no timeout, a literal `None`
 timeout or `-1` for `acquire`, `block=True` / `blocking=True` without one, a `*args` or `**kwargs` spread); a
 `shutdown` that waits (no literal `wait=False`); a `with` over an executor (its exit is `shutdown(wait=True)`); the
-same calls through a simple local or module alias of the bound method (`g = fut.result; g()`, T-HANG F4). Each
-finding is keyed by file, enclosing function and the waited-on callee text. An unlisted finding fails, and so does a
-stale allowlist row, so a fixed site leaves the list. Structural limits (not seen): `functools.partial`,
-`getattr`, the unbound form `Future.result(fut)`, a timeout variable that is None at run time, bare
-`concurrent.futures.wait(fs)`, attribute aliases (`self._get = q.get`), waits inside library code."""
+same calls through a simple local or module alias of the bound method (`g = fut.result; g()`, T-HANG F4); a
+`concurrent.futures` `wait` / `as_completed` without a provable `timeout`, imported under any name or called through
+the module (T-HANG F4a). Each finding is keyed by file, enclosing function and the waited-on callee text. An unlisted
+finding fails, and so does a stale allowlist row, so a fixed site leaves the list. Structural limits (not seen):
+`functools.partial`, `getattr`, the unbound form `Future.result(fut)`, a timeout variable that is None at run time,
+attribute aliases (`self._get = q.get`, `w = concurrent.futures.wait`), waits inside library code."""
 
 from __future__ import annotations
 
@@ -91,6 +92,46 @@ def _unbounded(call: ast.Call, method: ast.Attribute | None) -> bool:
     return timeout is _ABSENT or timeout is None
 
 
+# concurrent.futures: wait(fs, timeout=None, ...), as_completed(fs, timeout=None)
+FUTURES_WAITS = {"wait", "as_completed"}
+
+
+def _futures_names(tree: ast.Module) -> tuple[set[str], set[str]]:
+    """The names a module binds to `concurrent.futures.wait` / `as_completed` (any `as` name, at any depth), and
+    the dotted names it binds to the `concurrent.futures` module itself (`import concurrent.futures [as cf]`,
+    `from concurrent import futures [as f]`). T-HANG F4a: these waits were not seen."""
+    functions: set[str] = set()
+    modules: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.level == 0:
+            for alias in node.names:
+                if node.module == "concurrent.futures" and alias.name in FUTURES_WAITS:
+                    functions.add(alias.asname or alias.name)
+                elif node.module == "concurrent" and alias.name == "futures":
+                    modules.add(alias.asname or alias.name)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "concurrent.futures":
+                    modules.add(alias.asname or alias.name)
+    return functions, modules
+
+
+def _futures_wait(call: ast.Call, functions: set[str], modules: set[str]) -> bool:
+    """A futures `wait` / `as_completed` call with no provable `timeout` (slot 1 or keyword; absent, literal None
+    or behind a spread)."""
+    func = call.func
+    named = isinstance(func, ast.Name) and func.id in functions
+    dotted = (
+        isinstance(func, ast.Attribute) and func.attr in FUTURES_WAITS and ast.unparse(func.value) in modules
+    )
+    if not (named or dotted):
+        return False
+    if any(isinstance(a, ast.Starred) for a in call.args):
+        return True
+    timeout = _argument(call, 1, "timeout")
+    return timeout is _ABSENT or timeout is None
+
+
 def _aliases(node: ast.AST, inherited: dict[str, ast.Attribute]) -> dict[str, ast.Attribute]:
     """Simple aliases of a waiting bound method in one scope (`g = fut.result`), nested scopes excluded; a scope
     sees its enclosing scopes' aliases. Over-approximate: a later rebinding of the name is not tracked."""
@@ -142,6 +183,7 @@ def _visit(
     contexts: set[str],
     found: set[tuple[str, str, str]],
     aliases: dict[str, ast.Attribute],
+    futures: tuple[set[str], set[str]] = (set(), set()),
 ) -> None:
     for child in ast.iter_child_nodes(node):
         scope = (
@@ -159,7 +201,9 @@ def _visit(
             method = func if isinstance(func, ast.Attribute) else None
             if isinstance(func, ast.Name) and func.id in aliases:
                 method = aliases[func.id]  # `g()` after `g = fut.result` is keyed as `fut.result`
-            if _unbounded(child, method):
+            if _futures_wait(child, *futures):
+                found.add((rel, scope, ast.unparse(func)))
+            elif _unbounded(child, method):
                 receiver = ast.unparse(method.value) if method is not None else ""
                 if receiver not in contexts:
                     found.add((rel, scope, ast.unparse(method if method is not None else func)))
@@ -168,7 +212,7 @@ def _visit(
                 expr = item.context_expr
                 if _executor_with(item) and isinstance(expr, ast.Call):
                     found.add((rel, scope, f"with {ast.unparse(expr.func)}"))
-        _visit(child, scope, rel, contexts, found, inner)
+        _visit(child, scope, rel, contexts, found, inner, futures)
 
 
 def scan(root: Path = SRC) -> set[tuple[str, str, str]]:
@@ -176,7 +220,7 @@ def scan(root: Path = SRC) -> set[tuple[str, str, str]]:
     for path in sorted(root.rglob("*.py")):
         rel = path.relative_to(ROOT).as_posix()
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
-        _visit(tree, "<module>", rel, _context_vars(tree), found, _aliases(tree, {}))
+        _visit(tree, "<module>", rel, _context_vars(tree), found, _aliases(tree, {}), _futures_names(tree))
     return found
 
 
@@ -307,3 +351,41 @@ def test_the_scan_reads_each_literal_bound(tmp_path: Path) -> None:
     expected = {(f"u{i}", form.split("(")[0]) for i, form in enumerate(UNBOUNDED_FORMS)}
     expected |= {("module_alias", "queue_obj.get"), ("inner", "fut.result")}
     assert found == expected
+
+
+def test_the_scan_sees_futures_wait_and_as_completed(tmp_path: Path) -> None:
+    """T-HANG F4a: the three review sites' form (`wait` imported from `concurrent.futures`), an `as` name, a
+    function-level import and the module forms are unbounded without a timeout; a timeout given (positional,
+    keyword, a variable) is bounded, and a `wait` that is not the futures one is read as a method or not at all."""
+    found = _scan_source(
+        tmp_path,
+        "import concurrent.futures\n"
+        "import concurrent.futures as cf\n"
+        "from concurrent import futures as fx\n"
+        "from concurrent.futures import FIRST_COMPLETED, wait, as_completed as ac\n"
+        "def u1(fs):\n    done, _ = wait(list(fs), return_when=FIRST_COMPLETED)\n"
+        "def u2(fs):\n    wait(fs)\n"
+        "def u3(fs):\n    for f in ac(fs):\n        pass\n"
+        "def u4(fs):\n    concurrent.futures.wait(fs)\n"
+        "def u5(fs):\n    cf.as_completed(fs, None)\n"
+        "def u6(fs):\n    fx.wait(fs, timeout=None)\n"
+        "def u7(fs, a):\n    wait(*a)\n"
+        "def u8(fs):\n    from concurrent.futures import wait as w\n    w(fs)\n"
+        "def b1(fs, s):\n    wait(fs, s)\n"
+        "def b2(fs):\n    wait(fs, timeout=2, return_when=FIRST_COMPLETED)\n"
+        "def b3(fs, s):\n    ac(fs, timeout=s)\n"
+        "def b4(fs, s):\n    cf.wait(fs, s)\n"
+        "def b5(ev, fs):\n    ev.wait(5)\n",
+    )
+    assert found == {
+        ("u1", "wait"),
+        ("u2", "wait"),
+        ("u3", "ac"),
+        ("u4", "concurrent.futures.wait"),
+        ("u5", "cf.as_completed"),
+        ("u6", "fx.wait"),
+        ("u7", "wait"),
+        ("u8", "w"),
+    }
+    # without the import, a free function named `wait` is not the futures one
+    assert _scan_source(tmp_path, "def f(fs):\n    wait(fs)\n") == set()

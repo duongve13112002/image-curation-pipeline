@@ -313,17 +313,20 @@ def test_g1_hard_entry_process_does_not_hang_on_a_stuck_non_daemon_thread(tmp_pa
 
 # Fix round 1 (Codex review F1-F3): each review reproduction as a subprocess of the real hard supervisor.
 EXIT_CHILD = Path(__file__).with_name("hang_exit_child.py")
-# test-only: a child alive past this did not take the cutoff (the review killed its probes at 5 s)
-BOUND = 10.0
+# test-only (T-HANG T1): the child must be gone by its published cutoff plus this platform slack (process exit,
+# pipe drain and reap on a loaded Windows or Linux CI host); the review's probe used 0.75 s
+EXIT_SLACK = 0.75
 
 
 def _exit_child(
     tmp_path: Path, scenario: str
 ) -> tuple[subprocess.CompletedProcess[str], float, tuple[Any, ...]]:
-    """Run one scenario; return the process, its wall time and the sealed `command.bin` header (all zero if none)."""
+    """Run one scenario; return the process, how far past its published cutoff it was reaped (seconds, negative
+    when before) and the sealed `command.bin` header. The cutoff is the sealed deadline (`_hard_end`), else the
+    seal time + `SECONDS` (the abandonment branch reads `forced_deadline()` after its seal, no stop recorded).
+    `time.monotonic()` is one system-wide clock on Windows and Linux, so the child's values compare with ours."""
     from curation import exit_record
 
-    start = time.monotonic()
     done = subprocess.run(
         [sys.executable, "-X", "faulthandler", "-B", str(EXIT_CHILD), scenario, str(tmp_path), str(SECONDS)],
         capture_output=True,
@@ -331,53 +334,58 @@ def _exit_child(
         timeout=20,  # subprocess.run kills its own child at the timeout
         cwd=tmp_path,
     )
-    elapsed = time.monotonic() - start
+    reaped = time.monotonic()
     records = sorted((tmp_path / ".tmp" / "teardown" / "probe").glob("*/command.bin"))
     assert len(records) == 1, records
     header = exit_record.HEADER.unpack(records[0].read_bytes()[: exit_record.HEADER.size])
-    return done, elapsed, header
+    deadline, sealed_at = header[5], header[6]
+    assert sealed_at > 0.0, header
+    cutoff = deadline if deadline > 0.0 else sealed_at + SECONDS
+    return done, reaped - cutoff, header
 
 
 def test_f1_a_crash_ends_past_a_held_logging_handler(tmp_path: Path) -> None:
-    done, elapsed, header = _exit_child(tmp_path, "crash-held-lock")
+    done, past, header = _exit_child(tmp_path, "crash-held-lock")
     assert done.returncode == 1, done.stderr[-2000:]
-    assert elapsed < BOUND and header[0] == 1
+    assert past < EXIT_SLACK and header[0] == 1
     assert "the process ends without waiting for threads" in done.stderr
 
 
 def test_f1_an_abandonment_ends_past_a_held_logging_handler(tmp_path: Path) -> None:
-    done, elapsed, header = _exit_child(tmp_path, "abandon-held-lock")
+    done, past, header = _exit_child(tmp_path, "abandon-held-lock")
     assert done.returncode == 0, done.stderr[-2000:]
-    assert elapsed < BOUND and header[0] == 1 and "RETURNED" not in done.stdout
+    assert past < EXIT_SLACK and header[0] == 1 and "RETURNED" not in done.stdout
 
 
 def test_f1_a_flush_that_settles_still_runs_before_the_exit(tmp_path: Path) -> None:
     """Control of the two above: with no held handler the flush ends inside the cutoff and its marker is written."""
-    done, elapsed, header = _exit_child(tmp_path, "abandon-flush")
+    done, past, header = _exit_child(tmp_path, "abandon-flush")
     assert done.returncode == 0, done.stderr[-2000:]
-    assert "LOGGING-FLUSHED" in done.stdout and header[0] == 1 and elapsed < BOUND
+    assert "LOGGING-FLUSHED" in done.stdout and header[0] == 1 and past < EXIT_SLACK
 
 
 def test_f2_a_blocking_received_formatter_never_runs_on_the_exit_path(tmp_path: Path) -> None:
-    done, elapsed, header = _exit_child(tmp_path, "hostile-str")
+    done, past, header = _exit_child(tmp_path, "hostile-str")
     assert done.returncode == 1, done.stderr[-2000:]
     assert "HOSTILE-STR-ENTERED" not in done.stderr
     assert "the command raised Hostile: received" in done.stderr
-    assert elapsed < BOUND and header[0] == 1
+    assert past < EXIT_SLACK and header[0] == 1
 
 
 def test_f3_a_crash_seals_the_record_with_its_notice_writer_and_cutoff(tmp_path: Path) -> None:
-    done, _, header = _exit_child(tmp_path, "crash-record")
+    done, past, header = _exit_child(tmp_path, "crash-record")
     marker, forced, ended, delivered, status, deadline, _sealed_at, writer_id = header
     assert done.returncode == 1, done.stderr[-2000:]
+    assert past < EXIT_SLACK
     assert (marker, forced, ended, delivered, status) == (1, 0, 1, 1, 1)
     assert deadline > 0.0 and writer_id != 0
     assert "the command raised Boom: received" in done.stderr
 
 
 def test_f3_a_crash_after_an_abandonment_keeps_its_notice(tmp_path: Path) -> None:
-    done, _, header = _exit_child(tmp_path, "abandon-then-crash")
+    done, past, header = _exit_child(tmp_path, "abandon-then-crash")
     assert done.returncode == 1, done.stderr[-2000:]
+    assert past < EXIT_SLACK
     assert "the command raised Boom: received" in done.stderr
     assert header[0] == 1 and header[5] > 0.0 and header[7] != 0
 
