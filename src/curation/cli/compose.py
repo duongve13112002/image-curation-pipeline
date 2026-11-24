@@ -205,9 +205,9 @@ TREE_STEP = "S3 concept_tree"  # protocol-bound: the step label of the `tree` mo
 INTERRUPTED = "interrupted"  # protocol-bound: the word of the outcome detail the run guide documents
 RUN_KEY = "run"  # protocol-bound: the stage label of an outcome that belongs to the whole run
 VLM_STEP = "S7 vlm"  # protocol-bound: the step label of S7 in the run report
-# protocol-bound: the steps that own a VLM client and spend paid requests (decision 466), the members of the
+# protocol-bound: the steps that own a VLM client and spend paid requests (decisions 466, 471), the members of the
 # step-level stop rule of `_stage_result`; the other steps keep the run-level rule (`docs/execution.md`, one recorded state)
-VLM_STEPS = frozenset({VLM_STEP, CONTEXT_STEP, TREE_STEP})
+VLM_STEPS = frozenset({VLM_STEP, CONTEXT_STEP, TREE_STEP, AESTHETIC_STEP})
 
 
 def execute(
@@ -845,6 +845,12 @@ def _decide(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any],
     ds, concepts = _decision_parts(config)
     export = ExportSettings.from_config(config, root)
     rep_stage_hash = _rep_stage_hash(config)  # composition time: a refusal precedes `Storage.open`
+    if export.aesthetic is not None and export.aesthetic.vlm is not None:
+        from curation.aesthetic.vlm_stage import client_settings
+
+        # the aesthetic client's pure checks (decision 471, as in `_route`): a refused wire setting or a budget
+        # sentinel exits 1 before `Storage.open`; the key file, the ledger and the transport stay with the stage's client
+        client_settings(config, export, root)
 
     def steps(store: Any) -> list[Step]:
         from curation.decision.tables import STAGE as DECISIONS
