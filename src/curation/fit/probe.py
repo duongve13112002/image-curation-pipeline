@@ -13,7 +13,9 @@ folder-mode representative with a gold own-concept label (a labels Parquet: `sou
    - use B `decision.probe.doubt_p_max.<class>`: the recall cut at `1 - fit.false_flag_budget.probe_doubt` (at most that
      share of present images flagged `PROBE_DOUBT`);
    - use C `decision.probe.confirm_p_min.<class>`: the loosest precision cut at `router.precision_target` (a wrong
-     image it unflags counts as missed, so precision is the guard).
+     image it unflags counts as missed, so precision is the guard); its precision is measured on the items at or above
+     the cut, so fewer than `ground_truth.min_items_per_class` of them on dev or on test leaves it `unconfirmed`
+     (decision 469: the floor A and B apply to their populations applies to the evidence of C's cut too).
 
 Writes the evidence report (`<fit.report_root>/<run id>/probe_fit.json`), an overlay fragment with only the confirmed
 keys (`probe_overlay.yaml`, for the run's profile layer) and, with `--write-artifact`, the calibrator file under the data
@@ -27,7 +29,7 @@ import math
 import sys
 import unicodedata
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +42,7 @@ from .cal_cuts import Point, precision_cut, recall_cut, small_reason
 from .cal_settings import CalSettings
 from .calibration import CalibrationRefused, PlattMap, apply_platt, ece_confirms, fit_logistic, reliability
 from .result import DEV, FITTED, NOT_RUN, TEST, UNCONFIRMED, FitResult
+from .soft import at_cut
 
 # protocol-bound: the labels Parquet contract
 LABEL_COLUMNS = ("source_id", "relative_path", "label", "split")
@@ -252,7 +255,25 @@ def _confirm(rows: Sequence[ProbeRow], cls: str, s: CalSettings, p_of: Any, floo
     dev, test = _points(rows, DEV, p_of), _points(rows, TEST, p_of)
     if floor is not None:
         dev, test = [q for q in dev if q[0] > floor], [q for q in test if q[0] > floor]
-    return precision_cut(name, key, dev, test, s.precision_target, s, what=f"probe confirm ({cls})")
+    result = precision_cut(name, key, dev, test, s.precision_target, s, what=f"probe confirm ({cls})")
+    if result.status != FITTED:
+        return result
+    # `precision_cut` floors the classes of the whole population; the precision itself rests on the items past the cut,
+    # so the same floor applies to them on both splits (decision 469; step 5 shipped 0.997 on 11 test items)
+    cut = result.values[key]
+    n_dev, n_test = at_cut(dev, cut)[0], at_cut(test, cut)[0]
+    if min(n_dev, n_test) >= s.min_items_per_class:
+        return result
+    return replace(
+        result,
+        status=UNCONFIRMED,
+        reason=(
+            f"cut {cut:.6g} rests on {n_dev} dev and {n_test} test items at or above it, minimum "
+            f"ground_truth.min_items_per_class {s.min_items_per_class} on each split"
+        ),
+        values={},
+        counts={**result.counts, "dev_at_or_above_cut": n_dev, "test_at_or_above_cut": n_test},
+    )
 
 
 # ---- the command -------------------------------------------------------------------------------------------------

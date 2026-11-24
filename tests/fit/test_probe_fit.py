@@ -93,6 +93,57 @@ def test_too_few_rows_keep_every_sentinel() -> None:
     assert fit.calibration["status"] == NOT_RUN and fit.values == {}
 
 
+def _few_above(cls: str, top_dev: int, top_test: int) -> list[ProbeRow]:
+    """Per split: `top` present rows at the top (the only cut reaching precision 0.99), then 40 absent rows, then 40 present
+    rows at the bottom, so both classes clear a floor of 30 while the chosen cut rests on `top` items only (step 5's C
+    unhealthy shape: 0.997 on 11 test items). The test top rows are packed inside the dev top span, so all `top_test` of
+    them sit at or above the dev cut. The logit doubles as the probability (`p_of` below)."""
+    healthy = cls == "healthy"
+    rows: list[ProbeRow] = []
+    for split, top, step in (("dev", top_dev, 1e-4), ("test", top_test, (top_dev - 1) * 1e-4 / top_test)):
+        values = [(0.99 - i * step, True) for i in range(top)]
+        values += [(0.5 - i * 1e-3, False) for i in range(40)] + [(0.05 - i * 1e-4, True) for i in range(40)]
+        rows += [
+            ProbeRow("s", f"{split}/{i}.jpg", split, y, healthy, 1, 0.5, v) for i, (v, y) in enumerate(values)
+        ]
+    return rows
+
+
+@pytest.mark.parametrize("cls", ["healthy", "unhealthy"])
+@pytest.mark.parametrize(
+    ("top_dev", "top_test", "floor", "expected"),
+    [
+        # the step 5 case: a cut on fewer items than the floor (fails on the checkpoint 2 bytes)
+        (10, 10, 30, UNCONFIRMED),
+        (10, 10, 10, FITTED),  # at the floor, on both splits (a non-default override of the key)
+        (12, 10, 11, UNCONFIRMED),  # dev clears the floor, test does not
+        (10, 12, 11, UNCONFIRMED),  # test clears the floor, dev does not
+    ],
+)
+def test_confirm_cut_needs_the_item_floor_past_the_cut(
+    cls: str, top_dev: int, top_test: int, floor: int, expected: str
+) -> None:
+    from curation.fit.probe import _confirm
+
+    s = cal_settings(**{"ground_truth.min_items_per_class": floor, "router.precision_target": 0.99})
+    got = _confirm(_few_above(cls, top_dev, top_test), cls, s, lambda r: r.logit, None)
+    assert got.status == expected, got.reason
+    key = f"decision.probe.confirm_p_min.{cls}"
+    if expected == FITTED:
+        assert got.values == {key: pytest.approx(0.99 - (top_dev - 1) * 1e-4)}
+    else:
+        assert got.values == {} and "ground_truth.min_items_per_class" in got.reason
+        assert (got.counts["dev_at_or_above_cut"], got.counts["test_at_or_above_cut"]) == (top_dev, top_test)
+
+
+@pytest.mark.parametrize("bad", [0, -1, 2.5, True, "30", None])
+def test_the_item_floor_key_refuses_a_bad_value(bad: object) -> None:
+    from curation.fit.errors import FitConfigError
+
+    with pytest.raises(FitConfigError, match="ground_truth.min_items_per_class"):
+        cal_settings(**{"ground_truth.min_items_per_class": bad})
+
+
 def test_multi_keyword_rows_never_fit_use_a() -> None:
     rows = [replace(r, n_keywords=2) for r in world()]
     fit = fit_probe(rows, cal_settings(), false_flag_budget=0.05)
@@ -124,7 +175,9 @@ def test_calibrator_round_trip_and_refusals() -> None:
     Draft202012Validator.check_schema(schema)
     Draft202012Validator(schema).validate(doc)  # the writer's document matches the contract
     cal = parse_doc(doc, probe, model_id="m1")
-    assert (cal.a, cal.b) == (1.5, -0.25) and cal.p(None) is None and abs(cal.p(0.25 / 1.5) - 0.5) < 1e-12
+    mid = cal.p(0.25 / 1.5)
+    assert cal.p(None) is None and mid is not None and abs(mid - 0.5) < 1e-12
+    assert (cal.a, cal.b) == (1.5, -0.25)
     with pytest.raises(ProbeCalibratorError, match="embedding model"):
         parse_doc(doc, probe, model_id="m2")
     with pytest.raises(ProbeCalibratorError, match="other concepts.probe settings"):
