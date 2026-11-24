@@ -51,7 +51,7 @@ models:
 model_store:
   download:
     max_total_gb: 40                     # decision 87: model downloads on the dev machine are capped at 40 GB
-    token_key_file: null                 # decision 87: set to the file under .secrets/ that holds the user's Hugging Face token (only project Python reads it) before downloading a gated model (a refusal by the hub says so)
+    token_key_file: .secrets/hf.token    # decisions 87, 480: the user's Hugging Face token file (only project Python reads it, and only when a hub file must be downloaded)
     timeouts: {connect_s: 15, read_s: 60}   # smoke-run resource bounds
     retries: {max: 3, backoff_s: 2}      # smoke-run resource bounds
     claim: {stale_s: 120, poll_s: 2, wait_timeout_s: 3600}   # smoke-run resource bounds; wait_timeout_s covers the 4.5 GB checkpoint on a slow link
@@ -180,9 +180,9 @@ vlm:
       structured_max_tokens: 128         # test value for the dev machine: the structured-answer fallback (T-012a)
       max_request_image_bytes: 16777216  # T-CTXGEN: EXAMPLE value (16 MiB), not measured; llama-server states no byte limit, its context size binds first (N198)
     cloud_claude:
-      api_key_file: .secrets/claude.api-key   # the user's key file name (decision 233); overrides the base example's name
+      api_key_file: .secrets/claude.api-key   # the user's key file name (decision 233); the base example names the same file (decision 480)
     cloud_gemini:
-      api_key_file: .secrets/gemini.api-key   # the user's key file name (decision 236); overrides the base example's name
+      api_key_file: .secrets/gemini.api-key   # the user's key file name (decision 236); the base example names the same file (decision 480)
       logprobs: unsupported              # experiment (N128): gemini-3.1-flash-lite answered 400 "Logprobs is not enabled for this model" in T-ROW8B row8g-route-1 (one request); a first-token role goes straight to the structured answer, no call spent to find out
   image_max_side: 1024                  # decision 89: the dev machine currently sends images no larger than 1024 on the longest side
   image_memo_bytes: 268435456           # T-RESOPT-VLM: prepared-image memo bound; EXAMPLE value (256 MiB), not measured on the dev machine

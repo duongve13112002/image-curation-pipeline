@@ -485,7 +485,7 @@ vlm:
     cloud_claude:
       provider: anthropic
       dialect: null                      # a cloud provider has no dialect
-      api_key_file: .secrets/anthropic.key
+      api_key_file: .secrets/claude.api-key   # the user's key file name (decisions 233, 480)
       model: {id: claude-haiku-5-5, revision: null}   # a cloud API has no revision to pin
       extra_headers: {anthropic-version: "2026-10-21"}   # the value of the documented request example (N127); the client sends no version of its own
       extra_body: {}
@@ -508,7 +508,7 @@ vlm:
     cloud_gemini:
       provider: gemini
       dialect: null
-      api_key_file: .secrets/gemini.key
+      api_key_file: .secrets/gemini.api-key   # the user's key file name (decisions 236, 480)
       model: {id: gemini-3.1-flash-lite, revision: null}
       extra_headers: {}
       extra_body: {}

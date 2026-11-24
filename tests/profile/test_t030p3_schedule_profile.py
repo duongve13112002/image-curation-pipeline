@@ -27,13 +27,30 @@ PINNED = {
 }
 
 
-# Full profile identity includes the deployment clocks. Decision 445 sets only the dev family.
+# Full profile identity includes the deployment clocks (decision 445 sets only the dev family) and, since decision 480,
+# the user's credential file names; measured after decision 480 with `config_hash()`.
 WITH_CLOCKS = {
-    "configs/curation.example.yaml": "sha256:1a99591cc426f6b626aa1da73201eede2a9795485ea250e888bfd5ed6d7f9071",
-    "configs/curation.dev.example.yaml": "sha256:46c25604d2459124bc657faa56b9479c91e7ce5eb1f48439857a9b9bd9c0dfa2",
-    "configs/curation.server.proposal.yaml": "sha256:8416c23f28ff1cc50fba1c0595f61ee38068b31e675290e34163f38e10f7668b",
-    "configs/curation.dev.e2elarge.yaml": "sha256:7695f8023efbeca51d903c500073512901554b0b70747c35d2fde34f055d811d",
+    "configs/curation.example.yaml": "sha256:c789169f6f9dd53f30ccf55572e47ef9083920c253f1104a572558fcc28af29b",
+    "configs/curation.dev.example.yaml": "sha256:4da6f25f5c20dcb151c5399e9d34102e384d862da72d9a337992a7bd5571e582",
+    "configs/curation.server.proposal.yaml": "sha256:9698feb25065e547d5ddb94e87050f38f17fd262d587ad0cb8a6490d020a10f0",
+    "configs/curation.dev.e2elarge.yaml": "sha256:7e9840248a5fa50674a05111b8cabb64e381059d95664179b5c000b77369bbf4",
 }
+
+# Decision 480 renamed the credential files after the 4abaf2a pins; the legacy check restores the earlier names, so
+# any other change still moves PINNED. The dev family already named the user's cloud key files (decisions 233, 236).
+PRE_480_BASE = {
+    ("vlm", "backends", "cloud_claude", "api_key_file"): ".secrets/anthropic.key",
+    ("vlm", "backends", "cloud_gemini", "api_key_file"): ".secrets/gemini.key",
+}
+PRE_480_DEV = {("model_store", "download", "token_key_file"): None}
+
+
+def _restore_pre_480(legacy: dict[str, Any], name: str) -> None:
+    for path, old in (PRE_480_DEV if "curation.dev." in name else PRE_480_BASE).items():
+        node = legacy
+        for part in path[:-1]:
+            node = node[part]
+        node[path[-1]] = old
 
 
 @pytest.mark.parametrize("name", sorted(PINNED))
@@ -63,6 +80,7 @@ def test_a_shipped_profile_is_eager_and_keeps_its_hash(name: str) -> None:
     assert config.config_hash() == WITH_CLOCKS[name]
     legacy = thaw(hashed_values(config.values))
     del legacy["runtime"]["teardown_timeout_s"], legacy["storage"]["map_timeout_s"]
+    _restore_pre_480(legacy, name)
     assert "sha256:" + hashlib.sha256(canonical_bytes(legacy)).hexdigest() == PINNED[name]
 
 
