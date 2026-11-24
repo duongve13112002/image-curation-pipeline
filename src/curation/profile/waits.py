@@ -218,8 +218,9 @@ WAIT_KEYS: tuple[WaitKey, ...] = (
     WaitKey(
         "storage.map_timeout_s",
         "wait",
-        "local ordered map, prefetch and read-ahead notification, per unit (decision 468): one item from its start,"
-        " one source step, or queued work with no pool progress; never the whole map",
+        "local ordered map, prefetch and read-ahead notification, per unit (decision 468): one item or load from its"
+        " start, one source step from its call, or queued work from its admission until a worker starts or ends a"
+        " job; never the whole map",
         primitive="lock",
     ),
     # ---- a sleep (`wait_problem(sleep=True)`, `sleep_limit_s`) or an event wait (`TIMEOUT_MAX`) --------------------

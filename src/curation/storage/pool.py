@@ -35,6 +35,7 @@ from .errors import ReadOnlyError, StorageError
 
 T = TypeVar("T")
 R = TypeVar("R")
+S = TypeVar("S")
 
 
 class Counters:
@@ -246,8 +247,9 @@ class _Workers:
         self.stopped = False
         self.borrows: set[Borrow] = set()
         self.close_deadline: float | None = None
-        # Last time a job was queued, started or ended: queued work is bounded by `storage.map_timeout_s` of no
-        # progress of the pool (a worker held by an abandoned item never ends, so nothing behind it starts).
+        # Last time a worker started or ended a job (never a submission, review F1): a queued unit's window starts at
+        # its own admission and only this extends it (a worker held by an abandoned item never ends, so nothing behind
+        # it starts).
         self.progress = time.monotonic()
 
     def stop(self) -> None:
@@ -307,7 +309,6 @@ class _Workers:
                     self.count -= 1
                     raise
             self.jobs.append((future, partial(context.run, action)))
-            self.progress = time.monotonic()
             self.condition.notify_all()
         return future
 
@@ -333,7 +334,7 @@ class BoundedPool:
         return self._state.submit(partial(fn, *args))
 
     def progress(self) -> float:
-        """The last time this pool queued, started or ended a job (monotonic seconds)."""
+        """The last time a worker of this pool started or ended a job (monotonic seconds); submissions never count."""
         with self._state.condition:
             return self._state.progress
 
@@ -355,9 +356,11 @@ class BoundedPool:
         self, fn: Callable[[T], R], items: Iterable[T], preserve: tuple[type[Exception], ...]
     ) -> list[R]:
         # `storage.map_timeout_s` bounds each unit of the map, never the whole map (decision 468): one call of `fn`
-        # from its start, one source step (`iter`, each `next`), and queued work by no progress of the pool. A map of
-        # any length that keeps progressing never times out; a stuck unit fails within the window. A nested map is
-        # also capped by its parent unit; stops and closes keep their own cutoffs (`runtime.teardown_timeout_s`).
+        # from its start, one source step from its own call (`iter`, then each `next`), and a queued item from its
+        # own admission, extended only by an actual worker start or end in the pool. A unit that ends after its own
+        # cutoff is refused whenever the owner observes it. A map of any length that keeps progressing never times
+        # out; a stuck unit fails within the window. A nested map is also capped by its parent unit; stops and closes
+        # keep their own cutoffs (`runtime.teardown_timeout_s`).
         state = self._state
         window = self.map_timeout_s
         parent = borrow.get()
@@ -376,6 +379,7 @@ class BoundedPool:
         due: dict[int, float] = {}  # end of each started item's unit
         running: dict[int, float] = {}  # the started, unpublished subset of `due` (at most the pool size)
         pending: set[int] = set()
+        admitted: deque[tuple[int, float]] = deque()  # (index, admission time), oldest first
         scheduled: dict[int, Future[R]] = {}
         exhausted = False
         stepping: float | None = None  # end of the current source step while the producer reads the source
@@ -415,20 +419,30 @@ class BoundedPool:
         def started(index: int, end: float) -> None:
             due[index] = running[index] = end  # the caller holds the condition
 
+        def step(call: Callable[[], S]) -> S:
+            # One source step from its own call (review F3). Its end is checked under the condition before the
+            # result is used, so an overrun step (a terminal `StopIteration` or an error included) is refused even
+            # when the owner wakes only after it returned.
+            nonlocal stepping
+            with state.condition:
+                end = source.deadline = stepping = min(limit, time.monotonic() + window)
+                state.condition.notify_all()  # the owner's wait now ends at this step's end
+            try:
+                return call()
+            finally:
+                with state.condition:
+                    if time.monotonic() > end:
+                        raise Unsettled(f"{source.name} step overran its cutoff {end}")
+
         def produce() -> None:
             nonlocal exhausted, stepping
             token = borrow.set(source)
             index = 0
-            iterator: Iterator[T] | None = None
             try:
+                iterator: Iterator[T] = step(lambda: iter(items))
                 while True:
-                    with state.condition:
-                        source.deadline = stepping = min(limit, time.monotonic() + window)
-                        state.condition.notify_all()  # the owner's wait now ends at this step's end
                     try:
-                        if iterator is None:
-                            iterator = iter(items)
-                        item = next(iterator)
+                        item = step(lambda: next(iterator))
                     except StopIteration:
                         break
                     with state.condition:
@@ -437,6 +451,7 @@ class BoundedPool:
                         if errors:
                             break
                         pending.add(index)
+                        admitted.append((index, time.monotonic()))
                     future = state.submit(
                         partial(BoundedPool._unit, state, window, scope, index, fn, item, started)
                     )
@@ -483,8 +498,10 @@ class BoundedPool:
                 if exhausted and not pending:
                     break
                 bound = min(cutoff, min(running.values(), default=cutoff), stepping or cutoff)
-                if len(pending) > len(running):  # queued work: no job of the pool queued, started or ended
-                    bound = min(bound, state.progress + window)
+                while admitted and (admitted[0][0] in due or admitted[0][0] not in pending):
+                    admitted.popleft()  # started or published: no longer queued (amortized, no scan)
+                if admitted:  # oldest queued item: its admission, extended only by a worker start or end
+                    bound = min(bound, max(admitted[0][1], state.progress) + window)
                 try:
                     if not cancel.wait_due(state.condition, bound if bound < math.inf else None):
                         cutoff = bound

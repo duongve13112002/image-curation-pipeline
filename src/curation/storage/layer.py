@@ -16,6 +16,7 @@ from collections import deque
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from concurrent.futures import Future
 from contextlib import contextmanager
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from typing import IO, Any, TypeVar
@@ -61,6 +62,17 @@ from .state import FileEntry, ShardState, state_key
 
 T = TypeVar("T")
 R = TypeVar("R")
+S = TypeVar("S")
+
+
+@dataclass(slots=True)
+class _Load:
+    """One prefetch load: its admission, start and seal (publication) times, monotonic; written under
+    `cancel.publications`. Its window is `storage.map_timeout_s` from `started` (from `admitted` while queued)."""
+
+    admitted: float
+    started: float | None = None
+    sealed: float | None = None
 
 
 def _resolve_dir(project_root: Path, text: str, what: str) -> Path:
@@ -559,76 +571,119 @@ class Storage:
 
     def prefetch(self, items: Sequence[T], load: Callable[[T], R]) -> Generator[R, None, None]:
         """Transfer results in order. Only the producing lane releases values the caller never received."""
-        # `storage.map_timeout_s` bounds each unit, never the whole stream (decision 468): the consumer gives up when
-        # no unit (a source step, a load start or end, a delivery, a consumer pop) progresses within the window, and
-        # a head load still queued in the shared read pool also counts the pool's progress.
+        # `storage.map_timeout_s` bounds each unit, never the whole stream (decision 468): one source step from its own
+        # call, one load from its own start, a load still queued in the shared read pool from its own admission
+        # (extended only by an actual worker start or end there), and the producer between units from that phase's
+        # start. A load or step sealed after its own cutoff is refused whenever it is observed (the producer closes a
+        # refused value). Consumer think time is no unit. The consumer and release waits also end at the first
+        # recorded stop plus `runtime.teardown_timeout_s` (T-HANG); the release keeps an earlier consume cutoff.
         window = self.settings.map_timeout_s
+        teardown = self.settings.teardown_timeout_s
         depth = self.settings.read.prefetch_shards
         ready: deque[R] = deque()
+        loads: deque[_Load] = deque()  # submitted loads the producer has not taken yet, in submission order
         stopped = False
         ended = False
         error: BaseException | None = None
         release_errors: list[BaseException] = []
-        progress = time.monotonic()
-        begun = taken = 0  # loads started; loads the producer took from `pending` (both in submission order)
-        waiting = False  # the producer waits for the head load
-        gave_up: float | None = None  # the unit cutoff the consumer observed, if any
+        stepping: float | None = None  # end of the producer's current source step
+        between: float | None = time.monotonic()  # start of the producer's phase outside a step or load wait
+        room = False  # the producer waits for the consumer to take a value
+        gave_up: float | None = None  # the cutoff the consumer observed, if any
 
-        def timed(item: T) -> R:
-            nonlocal begun, progress
+        def timed(item: T, unit: _Load) -> R:
             with cancel.publications:
-                begun += 1
-                progress = time.monotonic()
-                cancel.publications.notify_all()
-            return load(item)
+                unit.started = time.monotonic()
+                cancel.publications.notify_all()  # the consumer's bound is now this load's own window
+            try:
+                return load(item)
+            finally:
+                with cancel.publications:
+                    unit.sealed = time.monotonic()
 
-        def due() -> float:  # the caller holds `cancel.publications`
-            if waiting and begun <= taken:
-                return max(progress, self.read_pool.progress()) + window
-            return progress + window
+        def late(unit: _Load) -> bool:  # the caller holds `cancel.publications`
+            return unit.started is None or unit.sealed is None or unit.sealed > unit.started + window
+
+        def step(call: Callable[[], S]) -> S:
+            nonlocal stepping, between
+            with cancel.publications:
+                end = stepping = time.monotonic() + window
+                between = None
+                cancel.publications.notify_all()
+            try:
+                return call()
+            finally:
+                with cancel.publications:
+                    stepping, between = None, time.monotonic()
+                    if between > end:  # a terminal `StopIteration` or an error included (review F3)
+                        raise Unsettled(f"prefetch source step overran its cutoff {end}")
+
+        def due(begun: float) -> float:  # the caller holds `cancel.publications`; `begun`: this wait's start
+            bounds = [d for d in (stepping, None if between is None else between + window) if d is not None]
+            if loads:
+                head = loads[0]
+                if head.started is None:  # queued: own admission, extended only by a start or end in the pool
+                    bounds.append(max(head.admitted, self.read_pool.progress()) + window)
+                else:
+                    bounds.append(head.started + window)
+            stop = cancel.first_stop()
+            if stop is not None:
+                bounds.append(stop + teardown)
+            return min(bounds, default=begun + window)  # no unit in force: the wait itself is one
 
         def produce() -> None:
-            nonlocal ended, error, progress, taken, waiting
+            nonlocal ended, error, between, room
             pending: deque[Future[R]] = deque()
+            orphans: list[R] = []
             try:
                 with self.lease():
                     try:
-                        source = iter(items)
+                        source = step(lambda: iter(items))
                         exhausted = False
                         while not stopped:
                             while not exhausted and not stopped and len(pending) + len(ready) < depth:
                                 try:
-                                    item = next(source)
+                                    item = step(lambda: next(source))
                                 except StopIteration:
                                     exhausted = True
                                 else:
                                     if not stopped:
-                                        pending.append(self.read_pool.submit(timed, item))
-                                with cancel.publications:
-                                    progress = time.monotonic()
+                                        unit = _Load(time.monotonic())
+                                        pending.append(self.read_pool.submit(timed, item, unit))
+                                        with cancel.publications:
+                                            loads.append(unit)
                             if pending:
                                 with cancel.publications:
-                                    waiting = True
+                                    between = None  # the head load's own window bounds this wait
                                 try:
                                     result = pending.popleft().result()
-                                finally:
+                                except BaseException as exc:
                                     with cancel.publications:
-                                        waiting = False
-                                        taken += 1
+                                        between = time.monotonic()
+                                        if late(loads.popleft()):
+                                            raise Unsettled("prefetch load failed after its cutoff") from exc
+                                    raise
                                 with cancel.publications:
+                                    between = time.monotonic()
+                                    if late(loads.popleft()):
+                                        orphans.append(result)  # refused: the producer owns and closes it
+                                        raise Unsettled("prefetch load ended after its cutoff")
                                     ready.append(result)
-                                    progress = time.monotonic()
                                     cancel.publications.notify_all()
+                                del result
                             elif exhausted:
                                 break
                             else:
                                 with cancel.publications:
+                                    between, room = None, True
                                     while not stopped and len(ready) >= depth:
                                         cancel.publications.wait()
+                                    room = False
+                                    if between is None:
+                                        between = time.monotonic()
                     except BaseException as exc:
                         error = detached_failure(exc)
                     finally:
-                        orphans: list[R] = []
                         for future in pending:
                             future.cancel()
                         for future in pending:
@@ -661,8 +716,9 @@ class Storage:
         try:
             while True:
                 with cancel.publications:
+                    begun = time.monotonic()
                     while not ready and not ended:
-                        cutoff = due()
+                        cutoff = due(begun)
                         if not cancel.wait_due(cancel.publications, cutoff):
                             gave_up = cutoff
                             self._abandon()
@@ -670,16 +726,23 @@ class Storage:
                     if not ready:
                         return
                     result = ready.popleft()
-                    progress = time.monotonic()
+                    if room:  # this take ends the producer's wait for room: its next phase starts now
+                        between = time.monotonic()
                     cancel.publications.notify_all()
                 yield result
         finally:
             with cancel.publications:
                 stopped = True
                 cancel.publications.notify_all()
-                # After a unit cutoff the stuck producer is abandoned at once; an early exit gives it the teardown.
-                cutoff = time.monotonic() + self.settings.teardown_timeout_s if gave_up is None else gave_up
+                # An early exit gives the producer the teardown from the first stop (or now, if earlier); after a
+                # consume cutoff it keeps that earlier cutoff, so a stuck producer is abandoned at once (review F5).
+                cutoff = time.monotonic() + teardown
+                if gave_up is not None:
+                    cutoff = min(cutoff, gave_up)
                 while not ended:
+                    stop = cancel.first_stop()
+                    if stop is not None:  # read on every wake: a later stop only moves it earlier
+                        cutoff = min(cutoff, stop + teardown)
                     if not cancel.wait_due(cancel.publications, cutoff):
                         self._abandon()
                         raise Unsettled(f"unsettled prefetch release at cutoff {cutoff}")

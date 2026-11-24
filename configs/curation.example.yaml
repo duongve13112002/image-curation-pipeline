@@ -52,7 +52,7 @@ runtime:                                 # R-033: no fixed hardware
   redo_undecided_shards: true            # a resume redoes a decode shard that holds an unprocessed row with problem read_failed, worker_crash or decode_timeout; false keeps such a shard as committed (PM decision pending review)
 
 storage:                                 # decision 60, docs/storage-backends.md
-  map_timeout_s: deploy_required         # per unit of an ordered map: one item from its start, one source step, or queued work with no pool progress (decision 468)
+  map_timeout_s: deploy_required         # per unit (decision 468): an item or load from its start, a source step from its call, queued work from its admission until a worker starts or ends a job
   data_root: data                        # decision 56: inside the repository (Git-ignored) by default; any path or s3:// URI
   backend: posix                         # posix | object; capabilities probed at start
   object:

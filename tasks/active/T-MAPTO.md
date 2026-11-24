@@ -114,3 +114,79 @@ Stage hashes: the key stays excluded (`profile/reads.py:579`, `experiments/e2ela
 - **What the next agent must do:** fresh review (GPU/process lifecycle class: consider the second reviewer); PM: record that values stay pending a per-unit measurement, and decide whether to keep the 60 s stopgap.
 - **What must not be repeated:** don't run the base check against the worktree `src` (it is changed now: use a scratch copy); don't judge scratch-copy runs by exit code alone (copy-only teardown ERROR); the importer set takes 25 min with `-n 2`, so don't rerun it on these bytes.
 
+## Fix round 1
+
+Brief: fix Codex review F1-F5 (FAIL on `8fcc296a`; review `.tmp/mapto-rv/review.md`), head `0f3007f9` (main `1340c052` merged). Scope approved (decision 468), so no Step 0 stop.
+
+### Class audit (S31, on `0f3007f9` bytes)
+
+| Timed wait | file:line | What starts its clock | What may legitimately advance it | Late result accepted? |
+|---|---|---|---|---|
+| Ordered map owner wait | `storage/pool.py:489` | running item: its `_unit` start (`:534`); source step: `stepping` set before `iter()` **and** the first `next()` together (`:426`); queued: `_Workers.progress` | only an actual worker start or end (`serve`, `:270,287`); **defect F1**: `submit` (`:310`) also refreshes it, so any submission keeps a starved queued map alive; **F3**: `iter` and the first `next` share one window | items: no (`settled` checks `published <= due`, `:499`); source step: **yes, F3**: an overrun step is scheduled when the owner wakes after publication (`:434-448`) |
+| Pool close | `pool.py:564` | `close_deadline = min(now, first_stop) + teardown_timeout_s`, shared by closers (`:558`, `fence`) | nothing (fixed) | n/a (abandon at cutoff) |
+| Worker idle, `wait_released` | `pool.py:264,579` | none (untimed by design, listed in `tests/unbounded_waits.json`) | n/a | n/a |
+| `Completion._wait` (read-ahead `value`, `wait_release`) | `storage/completion.py:112` | started: `run` start + window (`:71`); queued: `progress() + window` (`:107`); stop + interval; `clock.cutoff` | queued: only pool starts and ends; **F1**: `progress()` also moved by submissions, and the record's own admission is no floor | **yes, F4**: `value()` returns a result once `finished` is seen, whatever its publication time (`:119-125`); no seal time |
+| Prefetch consumer wait | `storage/layer.py:666` | one shared `progress` (`:572`) | **F2**: moved by every load start (`:581`), every producer step (`:608`), deliveries (`:620`) and consumer pops (`:673`), so a blocked head load lives on while later loads start or the source steps; queued head: `read_pool.progress()` (submissions, F1) | loads: no seal or own deadline (a head load published after its window is delivered); steps: not checked |
+| Prefetch release wait | `layer.py:683` | `now + teardown_timeout_s`, or the unit cutoff if the consumer gave up (`:681`) | **F5**: ignores `first_stop + teardown_timeout_s`; the consumer wait has no stop cutoff at all (base too) | n/a |
+| Prefetch producer waits | `layer.py:613,627,637` | none (detached producer, listed `unbounded_waits.json:38-40`) | n/a; the consumer bounds them | n/a |
+| Callers | `concepts/compute.py:200` (prefetch), `decode/shard.py:169`, `vlm/stage.py:967,1016` (read-ahead), `flags/inputs.py:129`, `layer.map_reads/map_writes` (ordered map) | inherit the rows above | | |
+
+Shared activity clocks deriving deadlines: `_Workers.progress` (pool, read-ahead, prefetch queued head) and prefetch `progress`. Rule applied: each unit owns its deadline from its own start (an item; a source step from its own call; a load); a queued unit from its own admission, extended only by an actual worker start or end in its pool; every result or error sealed with its completion time and refused past its unit deadline whenever observed; consumer and release waits also end at `first_stop + runtime.teardown_timeout_s`, the release keeping the earlier consume cutoff. F6: confirmed fixed on main (`Dispatch.settle` raises `copy_diagnostic(self._cutoff)`, `vlm/client.py`); nothing done.
+
+### Progress
+
+1. Research re-read on `0f3007f9` (review, task file, pool, completion, layer prefetch and read-ahead, cancel, callers, docs, test double). Class audit written. Next: code.
+2. Code in `pool.py`, `completion.py`, `layer.py`; ruff and mypy clean. New `tests/storage/test_map_unit_cutoffs.py`: 22 passed together with `test_map_unit_bound.py` on the fix; on a scratch copy of `0f3007f9` `src` (`.tmp/m1/base/src`, the only `src` diff is the three storage files): **11 failed, 2 passed** (the passing ones are the kept M4 test, already killed on base, and the in-window sanity test). Next: mutants.
+3. Mutants (`.tmp/m1/mutants.py`, scratch copy `.tmp/m1/mut/src`, 4.7 MB): 7 of 8 killed on the first pass. M10 survived because it was equivalent: the release loop re-reads the stop on every wake, so the first-stop term in the initial cutoff did nothing. I removed that term and its replacement mutant M10b (the in-loop stop removed) is killed. Next: importer set.
+
+### Changes and reasons
+
+- **F1** `pool.py`: `_Workers.submit` no longer moves `progress` (only `serve` starts and ends do). The ordered map keeps an `admitted` deque of (index, admission time). Its oldest queued entry bounds the wait at `max(admission, pool progress) + window`. Started or published entries drop off the front (amortized, no scan). `Completion` gains `admitted` and bounds a queued record at `max(admitted, progress()) + window`.
+- **F3** `pool.py` `step()`: `iter()` and each `next()` own a window from their own call. The overrun check runs under the condition in a `finally`, before the item is admitted or scheduled. A late `StopIteration` or late error therefore becomes `Unsettled ... step overran`, whenever the owner wakes. Late items were already refused through `settled` (own `due`); the reviewer's M4 test is kept.
+- **F4** `completion.py`: `publish` and `fail` seal `sealed = time.monotonic()`. `value()` refuses a record with a window whose seal is past `deadline`: it discards the record and raises `Unsettled`. A record without a window (generic use) is unchanged.
+- **F2** `layer.py` `prefetch`: the shared `progress` clock is gone. Each load is a `_Load` record (admitted, started, sealed), and the consumer's bound is the earliest of these:
+  - the current source step's end;
+  - the head load's own end (`started + window`, or while queued `max(admitted, read_pool.progress()) + window`);
+  - the producer's in-between phase from its own start;
+  - the first stop plus the teardown.
+
+  When the producer waits for room, the consumer's take ends that wait, so the next phase starts at the take. Consumer think time is never a unit. A head load sealed after its window is refused (`Unsettled`), and a refused value becomes an orphan that the producer closes. Delivery stays in order.
+- **F5** `layer.py`: the consumer wait includes `first_stop + teardown_timeout_s`. The release cutoff starts at `now + teardown`, takes the consume cutoff (`gave_up`) if one was observed, and re-reads the stop on every wake.
+- Text: `docs/execution.md` "Teardown clocks", `profile/waits.py` registry text, the comments in `configs/curation.example.yaml`, `curation.dev.example.yaml`, `curation.dev.a6.yaml` and `curation.dev.a6-build.yaml`. Values are unchanged (1.7 s dev, 60 s overlays; decision 445).
+- Call forms of the listed producer waits are unchanged (`tests/unbounded_waits.json:38-40` stay exact).
+
+4. Importer set green (below); `test_hang_bounds.py` green with `PYTHONPATH` unset. Scratch removed. Done.
+
+### Result and evidence
+
+All pytest runs go through `.tmp/m1/run.ps1`. It checks free RAM and commit memory (>= 8 GB each; actual 11.7-12.8 GB RAM and 15.8-18.9 GB commit), then asserts the import origin under the given `src`. It sets `TEMP`/`TMP` to `.tmp/m1/t`, `--basetemp .tmp/m1/<x>`, `PYTHONNOUSERSITE`, `PYTHONDONTWRITEBYTECODE` and `-p no:cacheprovider`, and runs one pytest at a time through `test_slot.py`. Logs: `.tmp/m1/{importers,mutants,mutants2}.log` (cited, 42 KB with scripts).
+
+| Check | Result |
+|---|---|
+| `test_map_unit_cutoffs.py` + `test_map_unit_bound.py`, fix | 22 passed (later 23 with the admission test, inside the importer run) |
+| `test_map_unit_cutoffs.py` on `0f3007f9` scratch `src` | **11 failed**, 2 passed (kept M4 test; in-window keep test). Failures cover F1 (progress on submit, starved map under traffic), F2 (head load 2.0 s window), F3 (shared `iter`+`next` window; overrun iter/next/stop accepted), F4 (late value and late error returned), F5 (consumer waited the 2 s window; release took a fresh 0.4 s) |
+| Mutants on changed lines (scratch copy) | 8 run, 7 killed (M1 submit moves progress, M2 no admission floor, M3 no step overrun check, M5 no seal check, M7 newest load as head, M9 consumer ignores stop, M10b release ignores stop); M10 equivalent, removed from the code (above) |
+| Importer set: every `tests/` file that imports `curation.storage`, `storage.pool/layer/completion` or `profile.waits` (`git grep -l`, `.tmp/m1/importers.args`), plus `tests/storage`, `tests/concepts`, `test_unbounded_waits.py`, `test_hang_bounds.py`, `cli/test_fix3_structure.py`, `profile/test_examples_and_modes.py` (configs sweep), `profile/test_config_key_effect.py`; `--numprocesses=2` | **3622 passed, 7 skipped** in 2528 s |
+| `tests/test_hang_bounds.py`, `PYTHONPATH` unset | 23 passed in 8.67 s |
+| `ruff check`, `ruff format --check` (pool, layer, completion, waits, new test) | `All checks passed!`; `5 files already formatted` |
+| mypy `--platform win32` / `linux` (same 5 files) | `Success: no issues found in 5 source files`, both |
+| F6 | `tests/cli/test_fix3_structure.py` green in the importer run (fixed on main, `vlm/client.py:1253`) |
+
+`not_run`: digest-pin suites (no pinned input changed: YAML edits are comments, the key stays out of every stage hash); Linux runtime, CI, live A6 (out of scope).
+
+### Configuration audit (fix round 1)
+
+| Operational value or behavior | Validated configuration path | Validation | Example/profile | Non-default override test and refusal test | Retained-literal class |
+|---|---|---|---|---|---|
+| Per-unit deadline of items, source steps, loads, queued units (admission-relative) and the late-seal refusal | `storage.map_timeout_s` | unchanged: `storage/settings.py:189` `local_interval`, `profile/model.py:668`, schema `:302` | values unchanged: base `deploy_required`, dev 1.7, A6 overlays 60; comments updated | override: `test_map_unit_cutoffs.py` (0.5 s, 1 s, 2 s via `BoundedPool(map_timeout_s=...)`, `Completion(window=...)`, `replace(settings, map_timeout_s=...)`); refusal: `test_examples_and_modes.py` (sentinel), `test_e2elarge_profiles.py`, invalid-wait tests, green in the importer run | configurable |
+| Stop-relative cutoff of the prefetch consumer and release | `runtime.teardown_timeout_s` | unchanged `local_interval` | dev 0.3, deployment values elsewhere | override: F5 tests (0.2 s, 0.4 s via `replace(settings, teardown_timeout_s=...)`); refusal: same pre-existing wait tests | configurable |
+| No finite bound; `min(..., default=begun + window)` | `math.inf`, `None`, the wait's own start | n/a | n/a | n/a | protocol-bound |
+| `WINDOW`, `SLACK`, `HOLD`, step and clock-advance literals in tests | n/a | n/a | n/a | n/a | test-only |
+
+### Handoff
+
+- **Current status:** fix round 1 is done and uncommitted on `mapto`: 9 files modified, `tests/storage/test_map_unit_cutoffs.py` new, plus this file. Not reviewed.
+- **What was already done:** class audit; F1-F5 fixed with one rule; 13 regression tests (11 fail on `0f3007f9`); 7 of 8 mutants killed (one equivalent, removed); importer set, hang bounds, lint, format and mypy on both platforms clean; F6 confirmed fixed on main.
+- **What the next agent must do:** delta re-review of `pool.py` (`step`, `admitted`), `completion.py` (seal), `layer.py` `prefetch`, and the new tests. PM: values stay pending a per-unit measurement (decision 445).
+- **What must not be repeated:** don't rerun the 42-minute importer set on these bytes. In `run.ps1`, pass `--numprocesses=2`, not `-n 2`: PowerShell binds `-n` to `-NoPath`. Write mutant files as bytes: `write_text` turns LF into CRLF on Windows.
+- **Noticed, not done:** a prefetch source step that overruns has no dedicated deterministic test; the mutant that removes its check (`layer.py` `step`) was not run. Same for a late non-head prefetch load (`late()` always False).

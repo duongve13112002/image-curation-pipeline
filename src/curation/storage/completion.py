@@ -37,10 +37,14 @@ class Completion(Generic[T]):
         window: float | None = None,
         progress: Callable[[], float] | None = None,
     ) -> None:
-        """`window` (`storage.map_timeout_s`) bounds the action from its start; before it starts, `progress` (the
-        last time its pool queued, started or ended a job) plus `window` bounds the wait (decision 468)."""
+        """`window` (`storage.map_timeout_s`) bounds the action from its start; before it starts, the wait ends
+        `window` after this record's admission, extended only by `progress` (the last time a worker of its pool
+        started or ended a job, decision 468). A result or error is sealed with its publication time, and `value()`
+        refuses one sealed after the action's deadline. Without `window` (generic use) none of this applies."""
         self.name, self.clock, self.window, self.progress = name, clock, window, progress
+        self.admitted = time.monotonic()
         self.deadline: float | None = None
+        self.sealed: float | None = None  # publication time of the result or error
         self.started = False
         self.finished = False
         self.discarded = False
@@ -51,6 +55,7 @@ class Completion(Generic[T]):
         with cancel.publications:
             if not self.discarded:
                 self.values.append(value)
+            self.sealed = time.monotonic()
             self.finished = True
             cancel.publications.notify_all()
 
@@ -59,6 +64,7 @@ class Completion(Generic[T]):
         with cancel.publications:
             if not self.discarded:
                 self.error = error
+            self.sealed = time.monotonic()
             self.finished = True
             cancel.publications.notify_all()
 
@@ -103,8 +109,9 @@ class Completion(Generic[T]):
                     self.discard()
                     raise Unsettled(f"{self.name} abandoned: its owner stopped after a failure")
                 queued = None
-                if not self.started and self.window is not None and self.progress is not None:
-                    queued = self.progress() + self.window
+                if not self.started and self.window is not None:
+                    last = self.progress() if self.progress is not None else self.admitted
+                    queued = max(self.admitted, last) + self.window
                 limits = [d for d in (self.deadline, queued, self.clock.cutoff) if d is not None]
                 if stop is not None:
                     limits.append(stop + self.clock.interval)
@@ -118,6 +125,11 @@ class Completion(Generic[T]):
 
     def value(self) -> T:
         self._wait(consuming=True)
+        with cancel.publications:  # review F4: late whenever observed, even if `finished` was seen first
+            deadline, sealed = self.deadline, self.sealed
+            if deadline is not None and sealed is not None and sealed > deadline:
+                self.discard()
+                raise Unsettled(f"unsettled {self.name}: published at {sealed}, after its cutoff {deadline}")
         if self.error is not None:
             raise copy_diagnostic(self.error)
         if self.discarded:
