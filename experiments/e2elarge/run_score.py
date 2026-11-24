@@ -393,6 +393,19 @@ def score_run(
 
 
 # ---- export of a run's tables (reads the run's Storage through the pipeline's own readers) --------------------------
+def routing_bands(store: Any, config: Any, sources: Sequence[str]) -> list[dict[str, Any]]:
+    """(cluster id, band) of every routing row, read with the profile's own probe identity (None while its probe is
+    off), as S8 reads it: a probe-on store is read under a probe-on profile (T-032 RR2-2, decision 473) and refused
+    under another probe setting or calibrator file."""
+    from curation.router.run import probe_identity_of, read_routing
+
+    return [
+        row
+        for t in read_routing(store, sources, probe_identity_of(config))[0]
+        for row in t.select(["cluster_id", "band"]).to_pylist()
+    ]
+
+
 def refuse_lazy(values: Mapping[str, Any]) -> None:
     """T-030 Part 3: the export reads the scores of every content (`StorageFlagInputs`). A lazy root holds the late
     heads' scores for the representatives only, so its export would be a biased subset: refused, naming the key."""
@@ -421,7 +434,6 @@ def export_run(
     from curation.flags.settings import FlagsSettings
     from curation.flags.tables import REP_FILE, REP_STAGE, rep_shard_id
     from curation.profile import load_profile, thaw
-    from curation.router.run import read_routing
     from curation.vlm.ledger import StorageLedgerStore, _model_folder, count_names
     from curation.vlm.stage_answers import AnswerStore
 
@@ -459,11 +471,7 @@ def export_run(
         ]  # fmt: skip
         values = thaw(config.values)
         sources = [s["id"] for s in values["input"]["sources"]]
-        routing = [
-            row
-            for t in read_routing(store, sources)[0]
-            for row in t.select(["cluster_id", "band"]).to_pylist()
-        ]
+        routing = routing_bands(store, config, sources)
         calls = _vlm_calls(store, run_id, chunk_set)
         loader = AnswerStore(store)
         loader.load()

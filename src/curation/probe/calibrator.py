@@ -9,7 +9,7 @@ import math
 from dataclasses import dataclass
 from typing import Any
 
-from curation.router.artifact import body_sha256, is_number, load_json
+from curation.router.artifact import body_sha256, is_number, missing_artifact, parse_json
 from curation.storage import ObjectNotFound, Storage
 
 from .errors import ProbeCalibratorError
@@ -74,11 +74,28 @@ def load_probe_calibrator(
 ) -> ProbeCalibrator | None:
     """The calibrator, or None when the file is absent and no probe cut is fitted (`required` False): then every
     `p_probe` is null and every probe use inert."""
-    if not required:
-        try:
-            store.backend.read(probe.calibrator_artifact)
-        except ObjectNotFound:
-            return None
+    return probe_calibrator_from(
+        read_probe_artifact(store, probe), probe, model_id=model_id, required=required
+    )
+
+
+def read_probe_artifact(store: Storage, probe: ProbeSettings) -> bytes | None:
+    """The bytes of `concepts.probe.calibrator_artifact` in the store, or None without the file: the ONE read a caller
+    parses and hashes (T-032 RR2-1, S6 records the identity of exactly what it routed with)."""
+    try:
+        return store.backend.read(probe.calibrator_artifact)
+    except ObjectNotFound:
+        return None
+
+
+def probe_calibrator_from(
+    raw: bytes | None, probe: ProbeSettings, *, model_id: str, required: bool
+) -> ProbeCalibrator | None:
+    """`load_probe_calibrator` on bytes already read (`read_probe_artifact`)."""
     key = "concepts.probe.calibrator_artifact"
-    doc = load_json(store, probe.calibrator_artifact, key, ProbeCalibratorError)
+    if raw is None:
+        if not required:
+            return None
+        raise missing_artifact(probe.calibrator_artifact, key, ProbeCalibratorError)
+    doc = parse_json(raw, probe.calibrator_artifact, key, ProbeCalibratorError)
     return parse_doc(doc, probe, model_id=model_id)

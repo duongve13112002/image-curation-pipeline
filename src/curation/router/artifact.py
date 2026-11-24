@@ -34,9 +34,18 @@ def load_json(store: Storage, key: str, what: str, error: type[Exception]) -> di
     try:
         raw = store.backend.read(key)
     except ObjectNotFound:
-        raise error(
-            f"{what}: no file {key!r} under the data root; run the fit mode (it writes this file)"
-        ) from None
+        raise missing_artifact(key, what, error) from None
+    return parse_json(raw, key, what, error)
+
+
+def missing_artifact(key: str, what: str, error: type[Exception]) -> Exception:
+    """The refusal for an artifact file that is not in the store (one message for every loader)."""
+    return error(f"{what}: no file {key!r} under the data root; run the fit mode (it writes this file)")
+
+
+def parse_json(raw: bytes, key: str, what: str, error: type[Exception]) -> dict[str, Any]:
+    """The bytes of the artifact at `key`, already read, as a mapping (T-032 RR2-1: a caller that must also hash the
+    bytes it parsed reads them once and passes them here)."""
     try:
         doc = json.loads(raw.decode("utf-8"), parse_constant=_no_constant)
     except (UnicodeDecodeError, ValueError, RecursionError) as exc:

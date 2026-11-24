@@ -23,10 +23,10 @@ import pyarrow.compute as pc
 
 from curation.concepts.tables import FOUND_ANN
 from curation.dedup.stagehash import library_versions
-from curation.probe.calibrator import ProbeCalibrator, load_probe_calibrator
+from curation.probe.calibrator import ProbeCalibrator, probe_calibrator_from, read_probe_artifact
 from curation.probe.settings import ProbeSettings, RouterProbe
 from curation.source_mode import is_concept_folder
-from curation.storage import ObjectNotFound, ShardState, Storage
+from curation.storage import ShardState, Storage
 from curation.storage.keys import shard_id_for
 
 from .artifact import canonical
@@ -225,6 +225,9 @@ class RoutingPlan:
     jobs: list[tuple[str, str | None, str, str]]  # (source, S3 shard or None, route shard id, input digest)
     # T-032: None while the probe is off or its calibrator is not fitted
     probe_cal: ProbeCalibrator | None = None
+    # T-032 RR2-1: the identity of the calibrator bytes read once at planning (`artifact_identity`), the bytes
+    # `probe_cal` was parsed from; the index records this, never a later read. None while the probe is off
+    probe_artifact: str | None = None
 
 
 def plan_routing(
@@ -248,15 +251,20 @@ def plan_routing(
         if settings.reference is not None:
             refcal = load_reference_calibrator(store, settings, model_id=inputs.model_id())
     probe_cal: ProbeCalibrator | None = None
+    probe_artifact: str | None = None
     if settings.probe is not None:
         if probe_source(inputs) is None:
             raise RouterInputError(
                 "concepts.probe.enabled is true but S6 was given no probe scores (StorageInputs.probe): a wiring "
                 "defect, never a silent run without the probe"
             )
+        # RR2-1: ONE read of the calibrator file; the routing parses these bytes and the index records their identity
+        # (or the absence from this same read), so a refit during the run leaves an index every reader refuses
+        raw = read_probe_artifact(store, settings.probe.stage)
+        probe_artifact = artifact_identity(raw)
         if folder_sources:
-            probe_cal = load_probe_calibrator(
-                store,
+            probe_cal = probe_calibrator_from(
+                raw,
                 settings.probe.stage,
                 model_id=inputs.model_id(),
                 required=settings.probe_calibrator_required,
@@ -299,7 +307,18 @@ def plan_routing(
         else:
             jobs.append((src.id, None, free_shard_id(src.id), digest_parts(base_digest, src.id, "free")))
     return RoutingPlan(
-        ctxs, cal, refcal, shash, base_digest, reps, dict(reps_by_source), related, warnings, jobs, probe_cal
+        ctxs,
+        cal,
+        refcal,
+        shash,
+        base_digest,
+        reps,
+        dict(reps_by_source),
+        related,
+        warnings,
+        jobs,
+        probe_cal,
+        probe_artifact,
     )
 
 
@@ -424,7 +443,7 @@ def run_router(
     if unrouted:
         results.append(route_orphans(store, settings, ctxs, shash, base_digest, unrouted, jobs))
         warnings.append(REPRESENTATIVE_UNROUTED)
-    write_index(store, shash, jobs, probe_identity(settings))
+    write_index(store, shash, jobs, probe_identity(settings), plan.probe_artifact)
     return RouterSummary(shash, results, warnings, [r["cluster_id"] for r in unrouted])
 
 
@@ -485,14 +504,18 @@ class RoutingProbe:
     """The probe evidence a routing index must have been made with (T-032, RR1-1 to RR1-3): the one freshness rule of
     the S6 writer and of every reader (eager and lazy S7 and S8, the probe fit), since an eager reader never recomputes
     the S6 stage hash. `settings` names the probe settings S6 routes with (`RouterProbe.view()`, the hook version and
-    whether a fitted cut requires the calibrator); `parts(store)` adds the identity of the calibrator file as it is in
-    the store NOW, so a refit, a deleted file or a newly required one refuses an index made before it."""
+    whether a fitted cut requires the calibrator); `parts(store)` (readers) adds the identity of the calibrator file as
+    it is in the store NOW, so a refit, a deleted file or a newly required one refuses an index made before it;
+    `recorded(artifact)` (the writer) adds the identity S6 planned with (`RoutingPlan.probe_artifact`, RR2-1)."""
 
     stage: ProbeSettings
     settings: str
 
     def parts(self, store: Storage) -> dict[str, str]:
-        return {PROBE_PART: self.settings, PROBE_ARTIFACT_PART: probe_artifact_identity(store, self.stage)}
+        return self.recorded(probe_artifact_identity(store, self.stage))
+
+    def recorded(self, artifact: str) -> dict[str, str]:
+        return {PROBE_PART: self.settings, PROBE_ARTIFACT_PART: artifact}
 
 
 def routing_probe(probe: RouterProbe | None, required: bool) -> RoutingProbe | None:
@@ -529,11 +552,12 @@ def probe_identity_of(config: Any) -> RoutingProbe | None:
 def probe_artifact_identity(store: Storage, stage: ProbeSettings) -> str:
     """sha256 of the bytes of `concepts.probe.calibrator_artifact` in the store, or `ARTIFACT_ABSENT` without the file. The bytes, not
     the parsed document: the identity of whatever S6 found, whether or not S6 used it (a source without concepts)."""
-    try:
-        data = store.backend.read(stage.calibrator_artifact)
-    except ObjectNotFound:
-        return ARTIFACT_ABSENT
-    return "sha256:" + hashlib.sha256(data).hexdigest()
+    return artifact_identity(read_probe_artifact(store, stage))
+
+
+def artifact_identity(raw: bytes | None) -> str:
+    """The `probe_calibrator` hash part of calibrator bytes already read (`read_probe_artifact`; None: no file)."""
+    return ARTIFACT_ABSENT if raw is None else "sha256:" + hashlib.sha256(raw).hexdigest()
 
 
 def _probe_parts(state: ShardState) -> dict[str, str]:
@@ -545,12 +569,20 @@ def write_index(
     shash: str,
     jobs: list[tuple[str, str | None, str, str]],
     probe: RoutingProbe | None = None,
+    artifact: str | None = None,
 ) -> None:
     """The index of the committed routing shards (the reader of S7 and S8 follows it, like the decode-pass index): one
     row per shard with the attempt that holds it. Committed last, so a reader never sees a half-finished run. `probe`
-    (`probe_identity`): its `parts` are recorded as hash parts only while the probe is on, so an off index keeps its
-    bytes. A committed index of the same shards is kept only when it records the same probe parts; else (an index of an
-    older writer, or one made before the calibrator changed) it is published again, so rerunning S6 repairs it (RR1-2)."""
+    (`probe_identity`) and `artifact` (`RoutingPlan.probe_artifact`, the calibrator bytes the shards were routed with):
+    recorded as hash parts only while the probe is on, so an off index keeps its bytes. The file is never read again
+    here (RR2-1): a refit between planning and this call leaves the identity of the old bytes, which every reader then
+    refuses. A committed index of the same shards is kept only when it records the same probe parts; else (an index of
+    an older writer, or one made before the calibrator changed) it is published again, so rerunning S6 repairs it
+    (RR1-2)."""
+    if probe is not None and artifact is None:
+        raise RouterInputError(
+            "write_index got the probe settings without the calibrator identity S6 planned with: a wiring defect"
+        )
     entries = []
     for sid, _, shard_id, _ in jobs:
         state = store.read_state(STAGE, shard_id)
@@ -558,7 +590,7 @@ def write_index(
             raise RouterInputError(f"routing shard {shard_id} has no committed state after the run")
         entries.append({"shard_id": shard_id, "source_id": sid, "attempt_id": state.attempt_id})
     digest = digest_parts(shash, *(e["attempt_id"] for e in entries))
-    parts = None if probe is None else probe.parts(store)
+    parts = None if probe is None or artifact is None else probe.recorded(artifact)
     if store.resume_check(INDEX_STAGE, INDEX_SHARD, shash, digest).done:
         committed = store.read_state(INDEX_STAGE, INDEX_SHARD)
         if committed is not None and _probe_parts(committed) == (parts or {}):

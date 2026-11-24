@@ -15,12 +15,25 @@ from s6_helpers import s6_settings
 
 import curation.probe.reader as reader_mod
 from curation.router import RouterInputError
-from curation.router.run import RoutingReader, probe_identity, read_routing, write_index
+from curation.router.run import (
+    RoutingProbe,
+    RoutingReader,
+    probe_artifact_identity,
+    probe_identity,
+    read_routing,
+    write_index,
+)
 from curation.router.tables import INDEX_SHARD, INDEX_STAGE
+from curation.storage import Storage
 from stage_helpers import open_store
 
 ON = {"concepts.probe.enabled": True}
 A_ON = {**ON, "router.probe.absent.healthy.p_own_max": 0.3, "router.probe.absent.healthy.p_probe_max": 0.2}
+
+
+def artifact_of(store: Storage, ident: RoutingProbe | None) -> str | None:
+    # what S6 planning records (RR2-1: the writer is given the snapshot, it never reads the file itself)
+    return None if ident is None else probe_artifact_identity(store, ident.stage)
 
 
 def test_probe_identity_is_none_while_off_and_moves_with_every_probe_setting() -> None:
@@ -43,7 +56,7 @@ def test_a_routing_index_of_other_probe_settings_is_refused(
 ) -> None:
     ids = {"on": probe_identity(s6_settings(**ON)), "a": probe_identity(s6_settings(**A_ON)), None: None}
     store = open_store(root / f"{made}-{profile}")
-    write_index(store, "sha256:" + "0" * 64, [], ids[made])
+    write_index(store, "sha256:" + "0" * 64, [], ids[made], artifact_of(store, ids[made]))
     with pytest.raises(RouterInputError, match=r"other concepts\.probe / router\.probe settings"):
         RoutingReader(store, (), ids[profile])()
     with pytest.raises(RouterInputError, match="probe"):
@@ -54,7 +67,7 @@ def test_a_routing_index_of_other_probe_settings_is_refused(
 def test_a_routing_index_of_the_same_probe_settings_is_read(root: Path, made: str | None) -> None:
     ident = None if made is None else probe_identity(s6_settings(**ON))
     store = open_store(root / f"same-{made}")
-    write_index(store, "sha256:" + "0" * 64, [], ident)
+    write_index(store, "sha256:" + "0" * 64, [], ident, artifact_of(store, ident))
     tables, digest = RoutingReader(store, (), ident)()
     assert tables == [] and digest
     state = store.read_state(INDEX_STAGE, INDEX_SHARD)
