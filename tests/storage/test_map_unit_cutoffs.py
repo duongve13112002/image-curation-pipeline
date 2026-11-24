@@ -157,6 +157,21 @@ def test_later_prefetch_loads_and_source_steps_never_extend_a_blocked_head_load(
         store.close()
 
 
+def test_a_head_load_sealed_in_its_window_never_expires_while_the_producer_fills_the_batch(
+    root: Path, posix_values: dict[str, Any]
+) -> None:
+    """Healthy control of the blocked-head test (re-review F7): the same source, every load returns at once. The head
+    is sealed inside its window, so its deadline stops; the seven later steps (about 1.05 s in all, each 0.15 s)
+    are the producer's own phases."""
+    values = override(override(posix_values, "read.prefetch_shards", 8), "read.parallel_reads", 8)
+    store = Storage.open(replace(settings_of(values), map_timeout_s=WINDOW), root, "healthy-head")
+    try:
+        # 5c13dad7: `unsettled prefetch` about WINDOW after the head's start, no value delivered
+        assert list(store.prefetch(_SlowSource(8), lambda i: i)) == list(range(8))  # type: ignore[arg-type]
+    finally:
+        store.close()
+
+
 # ---- F3: each source step owns its window and an overrun is refused ---------------------------------------------
 
 
@@ -250,7 +265,7 @@ def test_a_result_sealed_after_its_window_is_refused_once_observed(
     monkeypatch: pytest.MonkeyPatch, outcome: str
 ) -> None:
     clock = _clock(monkeypatch, completion_mod)
-    record: Completion[str] = Completion("late read", StopClock(5), 1.0, lambda: clock.now)
+    record: Completion[str] = Completion("late read", StopClock(5), 1.0, lambda admitted: admitted + 1.0)
 
     def action() -> str:
         clock.now += 2  # the action overruns its one-second window
@@ -269,7 +284,7 @@ def test_a_result_inside_its_window_and_a_record_without_window_are_kept(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     clock = _clock(monkeypatch, completion_mod)
-    timed: Completion[str] = Completion("timed read", StopClock(5), 1.0, lambda: clock.now)
+    timed: Completion[str] = Completion("timed read", StopClock(5), 1.0, lambda admitted: admitted + 1.0)
 
     def action() -> str:
         clock.now += 0.5

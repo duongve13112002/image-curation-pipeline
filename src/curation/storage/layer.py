@@ -572,10 +572,12 @@ class Storage:
     def prefetch(self, items: Sequence[T], load: Callable[[T], R]) -> Generator[R, None, None]:
         """Transfer results in order. Only the producing lane releases values the caller never received."""
         # `storage.map_timeout_s` bounds each unit, never the whole stream (decision 468): one source step from its own
-        # call, one load from its own start, a load still queued in the shared read pool from its own admission
-        # (extended only by an actual worker start or end there), and the producer between units from that phase's
-        # start. A load or step sealed after its own cutoff is refused whenever it is observed (the producer closes a
-        # refused value). Consumer think time is no unit. The consumer and release waits also end at the first
+        # call, one load from its own start (a fixed deadline), a load still queued in the shared read pool from its
+        # own admission (renewed by an actual worker start or end there only while it is still live; an expired queue
+        # is latched and the load never runs), and the producer between units from that phase's start. A load sealed
+        # inside its window stops its deadline; handing it to the consumer is the producer's own phase (review F7). A
+        # load or step sealed after its own cutoff is refused whenever it is observed (the producer closes a refused
+        # value). Consumer think time is no unit. The consumer and release waits also end at the first
         # recorded stop plus `runtime.teardown_timeout_s` (T-HANG); the release keeps an earlier consume cutoff.
         window = self.settings.map_timeout_s
         teardown = self.settings.teardown_timeout_s
@@ -589,17 +591,23 @@ class Storage:
         stepping: float | None = None  # end of the producer's current source step
         between: float | None = time.monotonic()  # start of the producer's phase outside a step or load wait
         room = False  # the producer waits for the consumer to take a value
+        awaiting: float | None = None  # start of the producer's wait for the head load's future
         gave_up: float | None = None  # the cutoff the consumer observed, if any
 
         def timed(item: T, unit: _Load) -> R:
             with cancel.publications:
-                unit.started = time.monotonic()
+                now, queued = time.monotonic(), self.read_pool.queued_due(unit.admitted)
+                if now >= queued:  # a latched queue expiry (review F8): the load never runs
+                    cancel.publications.notify_all()
+                    raise Unsettled(f"prefetch load expired in the queue at {queued}")
+                unit.started = now
                 cancel.publications.notify_all()  # the consumer's bound is now this load's own window
             try:
                 return load(item)
             finally:
                 with cancel.publications:
                     unit.sealed = time.monotonic()
+                    cancel.publications.notify_all()  # an in-window seal stops this load's deadline (review F7)
 
         def late(unit: _Load) -> bool:  # the caller holds `cancel.publications`
             return unit.started is None or unit.sealed is None or unit.sealed > unit.started + window
@@ -622,17 +630,21 @@ class Storage:
             bounds = [d for d in (stepping, None if between is None else between + window) if d is not None]
             if loads:
                 head = loads[0]
-                if head.started is None:  # queued: own admission, extended only by a start or end in the pool
-                    bounds.append(max(head.admitted, self.read_pool.progress()) + window)
-                else:
+                # queued: renewed by a start or end in the pool only while live, then latched; running, or sealed
+                # after its window: its fixed deadline; sealed in its window: the producer's handoff phase
+                if head.started is None:
+                    bounds.append(self.read_pool.queued_due(head.admitted))
+                elif head.sealed is None or late(head):
                     bounds.append(head.started + window)
+                elif awaiting is not None:
+                    bounds.append(max(awaiting, head.sealed) + window)
             stop = cancel.first_stop()
             if stop is not None:
                 bounds.append(stop + teardown)
             return min(bounds, default=begun + window)  # no unit in force: the wait itself is one
 
         def produce() -> None:
-            nonlocal ended, error, between, room
+            nonlocal ended, error, between, room, awaiting
             pending: deque[Future[R]] = deque()
             orphans: list[R] = []
             try:
@@ -654,17 +666,19 @@ class Storage:
                                             loads.append(unit)
                             if pending:
                                 with cancel.publications:
-                                    between = None  # the head load's own window bounds this wait
+                                    # the head load's own state bounds this wait: queued, running, or the
+                                    # handoff phase from now once it is sealed in its window
+                                    between, awaiting = None, time.monotonic()
                                 try:
                                     result = pending.popleft().result()
                                 except BaseException as exc:
                                     with cancel.publications:
-                                        between = time.monotonic()
+                                        between, awaiting = time.monotonic(), None
                                         if late(loads.popleft()):
                                             raise Unsettled("prefetch load failed after its cutoff") from exc
                                     raise
                                 with cancel.publications:
-                                    between = time.monotonic()
+                                    between, awaiting = time.monotonic(), None
                                     if late(loads.popleft()):
                                         orphans.append(result)  # refused: the producer owns and closes it
                                         raise Unsettled("prefetch load ended after its cutoff")
@@ -809,7 +823,8 @@ class Storage:
         return ReadOnlyView(backend, block)
 
     def read_ahead(self, name: str, action: Callable[[], R], clock: StopClock) -> Completion[R]:
-        record: Completion[R] = Completion(name, clock, self.settings.map_timeout_s, self.read_pool.progress)
+        queue = self.read_pool.queued_due
+        record: Completion[R] = Completion(name, clock, self.settings.map_timeout_s, queue)
 
         def leased() -> R:
             with self.lease():

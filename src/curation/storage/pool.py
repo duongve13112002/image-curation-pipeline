@@ -235,8 +235,8 @@ def same_record(projected: BaseException, reserved: BaseException) -> bool:
 class _Workers:
     """No executor exit hook. A dropped pool wakes its idle daemons through the weakref finalizer."""
 
-    def __init__(self, size: int, name: str) -> None:
-        self.size, self.name = size, name
+    def __init__(self, size: int, name: str, window: float) -> None:
+        self.size, self.name, self.window = size, name, window
         self.local = threading.local()
         self.condition = cancel.publications
         self.jobs: deque[tuple[Future[Any], Callable[[], Any]]] = deque()
@@ -251,6 +251,25 @@ class _Workers:
         # its own admission and only this extends it (a worker held by an abandoned item never ends, so nothing behind
         # it starts).
         self.progress = time.monotonic()
+        # Latched queue expiry (review F8): at each worker start or end, a gap of at least `window` since the previous
+        # one has expired every unit then queued that was admitted by `lapsed`; that expiry is kept, never revived by
+        # this or a later event. `lapse_from` is the event before that gap.
+        self.lapsed = -math.inf
+        self.lapse_from = -math.inf
+
+    def renew(self) -> None:
+        """A genuine worker start or end (the caller holds the condition): latch a lapsed queue, then renew."""
+        now = time.monotonic()
+        if now >= self.progress + self.window:
+            self.lapsed, self.lapse_from = now - self.window, self.progress
+        self.progress = now
+
+    def queued_due(self, admitted: float) -> float:
+        """The deadline of a unit admitted at `admitted` and not started yet (the caller holds the condition): the
+        moment it expired if a gap latched it, else `window` after its admission or the last worker start or end."""
+        if admitted <= self.lapsed:
+            return max(admitted, self.lapse_from) + self.window
+        return max(admitted, self.progress) + self.window
 
     def stop(self) -> None:
         with self.condition:
@@ -269,7 +288,7 @@ class _Workers:
                     future, action = self.jobs.popleft()
                     stopped = self.stopped
                     self.running += 1
-                    self.progress = time.monotonic()
+                    self.renew()
                 try:
                     if stopped:
                         future.cancel()
@@ -286,7 +305,7 @@ class _Workers:
                     del action, future
                     with self.condition:
                         self.running -= 1
-                        self.progress = time.monotonic()
+                        self.renew()
                         self.condition.notify_all()
         finally:
             with self.condition:
@@ -327,7 +346,7 @@ class BoundedPool:
         self.writer_gate = writer_gate
         self.map_timeout_s = map_timeout_s
         self.teardown_timeout_s = teardown_timeout_s
-        self._state = _Workers(size, name)
+        self._state = _Workers(size, name, map_timeout_s)
         weakref.finalize(self, self._state.stop)
 
     def submit(self, fn: Callable[..., R], *args: object) -> Future[R]:
@@ -337,6 +356,13 @@ class BoundedPool:
         """The last time a worker of this pool started or ended a job (monotonic seconds); submissions never count."""
         with self._state.condition:
             return self._state.progress
+
+    def queued_due(self, admitted: float) -> float:
+        """The deadline of a job admitted at `admitted` (monotonic) that has not started: `map_timeout_s` after its
+        admission, renewed by each worker start or end of this pool only while it is still live; once a gap expired
+        it, the expiry is latched and returned for good (review F8)."""
+        with self._state.condition:
+            return self._state.queued_due(admitted)
 
     def map(
         self, fn: Callable[[T], R], items: Iterable[T], *, preserve: tuple[type[Exception], ...] = ()
@@ -356,9 +382,10 @@ class BoundedPool:
         self, fn: Callable[[T], R], items: Iterable[T], preserve: tuple[type[Exception], ...]
     ) -> list[R]:
         # `storage.map_timeout_s` bounds each unit of the map, never the whole map (decision 468): one call of `fn`
-        # from its start, one source step from its own call (`iter`, then each `next`), and a queued item from its
-        # own admission, extended only by an actual worker start or end in the pool. A unit that ends after its own
-        # cutoff is refused whenever the owner observes it. A map of any length that keeps progressing never times
+        # from its start (a fixed deadline), one source step from its own call (`iter`, then each `next`), and a
+        # queued item from its own admission, renewed by an actual worker start or end in the pool only while it is
+        # still live (an expired queue is latched: `_Workers.queued_due`). A unit that ends after its own cutoff, or
+        # starts after its queue expired, is refused whenever the owner observes it. A map of any length that keeps progressing never times
         # out; a stuck unit fails within the window. A nested map is also capped by its parent unit; stops and closes
         # keep their own cutoffs (`runtime.teardown_timeout_s`).
         state = self._state
@@ -369,7 +396,9 @@ class BoundedPool:
         if getattr(state.local, "worker", False):
             token = borrow.set(scope)
             try:
-                return [self._unit(state, window, scope, i, fn, item, None) for i, item in enumerate(items)]
+                return [
+                    self._unit(state, window, scope, i, fn, item, None, None) for i, item in enumerate(items)
+                ]
             finally:
                 borrow.reset(token)
 
@@ -451,9 +480,10 @@ class BoundedPool:
                         if errors:
                             break
                         pending.add(index)
-                        admitted.append((index, time.monotonic()))
+                        admission = time.monotonic()
+                        admitted.append((index, admission))
                     future = state.submit(
-                        partial(BoundedPool._unit, state, window, scope, index, fn, item, started)
+                        partial(BoundedPool._unit, state, window, scope, index, fn, item, started, admission)
                     )
                     with state.condition:
                         scheduled[index] = future
@@ -500,8 +530,8 @@ class BoundedPool:
                 bound = min(cutoff, min(running.values(), default=cutoff), stepping or cutoff)
                 while admitted and (admitted[0][0] in due or admitted[0][0] not in pending):
                     admitted.popleft()  # started or published: no longer queued (amortized, no scan)
-                if admitted:  # oldest queued item: its admission, extended only by a worker start or end
-                    bound = min(bound, max(admitted[0][1], state.progress) + window)
+                if admitted:  # oldest queued item: renewed only while live, latched once expired
+                    bound = min(bound, state.queued_due(admitted[0][1]))
                 try:
                     if not cancel.wait_due(state.condition, bound if bound < math.inf else None):
                         cutoff = bound
@@ -545,10 +575,17 @@ class BoundedPool:
         fn: Callable[[T], R],
         item: T,
         started: Callable[[int, float], None] | None,
+        admission: float | None,
     ) -> R:
-        """One item from its start; a writer claim inside `fn` records this unit's end (`authority.claim`)."""
+        """One item from its start; a writer claim inside `fn` records this unit's end (`authority.claim`). An item
+        whose queue expired before this start (latched by the worker start that runs it at the latest) never runs."""
         with state.condition:
-            end = min(scope.deadline, time.monotonic() + window)
+            now = time.monotonic()
+            if admission is not None and now >= state.queued_due(admission):
+                raise Unsettled(
+                    f"unsettled {scope.name} index {index}: expired in the queue at {state.queued_due(admission)}"
+                )
+            end = min(scope.deadline, now + window)
             unit = Borrow(f"{scope.name} index {index}", end, scope)
             if started is not None:
                 started(index, unit.deadline)
