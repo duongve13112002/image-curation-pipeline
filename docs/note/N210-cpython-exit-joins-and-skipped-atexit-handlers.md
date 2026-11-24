@@ -1,6 +1,6 @@
 # N210: CPython interpreter exit joins every executor worker and non-daemon thread without a timeout; `os._exit` skips `atexit`
 
-Class: **source-verified** (installed CPython 3.12.10, `C:\Users\ADMIN\AppData\Local\Programs\Python\Python312\Lib`; the project `.venv` reads it, `pyvenv.cfg` `version = 3.12.10`). Site-package claims: source-verified in the project `.venv`. Not measured on Linux (the same pure-Python files ship on every platform; assumption for other CPython builds).
+Class: **source-verified** (installed CPython 3.12.10, the base interpreter's `Lib` directory named by `pyvenv.cfg` `home`; the project `.venv` reads it, `pyvenv.cfg` `version = 3.12.10`). Site-package claims: source-verified in the project `.venv`. Not measured on Linux (the same pure-Python files ship on every platform; assumption for other CPython builds).
 Used by: T-HANG G1 and the abandoned-worker exit (`src/curation/cli/main.py` `_hard_end` and the `teardown.abandoned()` branch), `src/curation/teardown.py` (`await_settled`, `_ABANDONED`).
 
 ## Claims
