@@ -13,10 +13,11 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from curation.fit.inputs import KIND_NEAR_DUP
 from curation.fspath import is_under, resolve
 from curation.ground_truth import LoadedScenario, load_scenario
 from curation.ground_truth.build import (
@@ -129,6 +130,32 @@ def digest(loaded: LoadedScenario, defect: Sequence[Mapping[str, Any]] = ()) -> 
     return hashlib.sha256(json.dumps(parts, sort_keys=True, default=str).encode("utf-8")).hexdigest()
 
 
+def as_near_duplicates(
+    loaded: Mapping[str, LoadedScenario | None], ids: Collection[str]
+) -> dict[str, LoadedScenario]:
+    """The scenarios `ids` re-kinded `KIND_NEAR_DUP` (T-NDREFIT, decision 458): the dedup fit reads true pairs only from
+    scenarios of that kind (`fit/inputs.py` `dup_data`), and a scenario id is a decoded source id, so the key of an
+    existing source is installed under its own id with ONLY the scenario row's and the report's `kind` changed (labels,
+    files, fingerprint stay the build's; `near_dup_group` is read from the existing label rows, no new rule). A scenario
+    without a group row is a legitimate all-negative member (its pairs count as foreign); at least one id must carry a
+    group, else the fit would see no true pair. Refused: an id the build lacks."""
+    missing = sorted(set(ids) - set(loaded))
+    if missing:
+        raise InstallError(f"--as-near-duplicates names scenarios the build's key store lacks: {missing}")
+    out: dict[str, LoadedScenario] = {}
+    for sid in sorted(ids):
+        sc = loaded[sid]
+        assert sc is not None  # the caller refused a missing scenario before
+        out[sid] = dataclasses.replace(
+            sc, scenario={**sc.scenario, "kind": KIND_NEAR_DUP}, report={**sc.report, "kind": KIND_NEAR_DUP}
+        )
+    if out and not any(r["near_dup_group"] is not None for sc in out.values() for r in sc.labels):
+        raise InstallError(
+            f"none of the scenarios {sorted(out)} has a `near_dup_group` row: no true pair to fit on"
+        )
+    return out
+
+
 def _write(
     store: Storage, loaded: LoadedScenario, stage_hash: str, defect: Sequence[Mapping[str, Any]] = ()
 ) -> None:
@@ -153,6 +180,7 @@ def install_key_tables(
     run_id: str = "e2e-install-key",
     dry_run: bool = False,
     replace: bool = False,
+    near_duplicates: Collection[str] = (),
 ) -> list[Mapping[str, Any]]:
     """Copy every scenario key of `side` into the data root of `settings` (a run profile's storage). Returns one row per scenario:
     `scenario_id`, `kind`, `rows`, `status` (`installed`, `already_installed`, `would_install`, and with `replace`:
@@ -161,7 +189,11 @@ def install_key_tables(
     `replace` (explicit, never a default) lets an installed scenario whose key table differs be rewritten from the build:
     one new `ground_truth` shard attempt for that scenario and nothing else. Only the fit readers load that shard (the
     pipeline stages S0-S7 keep their own stage state), so no stage state is invalidated; an identical table is still
-    left as it is."""
+    left as it is.
+
+    `near_duplicates` (explicit, empty by default) installs those scenario ids with kind `near_duplicates` (see
+    `as_near_duplicates`); it differs from an installed table of the build's kind, so it needs `replace`, and the build's
+    own kind comes back by installing again with `replace` and no `near_duplicates`."""
     if side not in (CALIBRATION, HELD_OUT):
         raise InstallError(f"side must be {CALIBRATION!r} or {HELD_OUT!r}, got {side!r}")
     src_root, scenarios = read_index(built, side, project_root)
@@ -177,6 +209,7 @@ def install_key_tables(
     missing = sorted(sid for sid, v in loaded.items() if v is None or states[sid] is None)
     if missing:
         raise InstallError(f"the build's key store lacks the scenarios {missing}")
+    loaded.update(as_near_duplicates(loaded, near_duplicates))
     dst = open_store(settings, project_root, run_id)
     out: list[Mapping[str, Any]] = []
     try:
@@ -201,7 +234,9 @@ def install_key_tables(
             else:
                 _write(dst, sc, states[sid].stage_hash, defects[sid])  # type: ignore[union-attr]
                 status = "installed"
-            out.append({"scenario_id": sid, "kind": scenarios[sid], "rows": len(sc.labels), "status": status})
+            out.append(
+                {"scenario_id": sid, "kind": sc.scenario["kind"], "rows": len(sc.labels), "status": status}
+            )
     finally:
         dst.close(run_id)
     return out
