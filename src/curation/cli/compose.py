@@ -960,10 +960,11 @@ def _context_export(config: Any, root: Path, run_id: str, r: Runners) -> Callabl
 
 def _tree(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], list[Step]]:
     """T-023: one step, the S3 concept tree of every folder-mode source over a finished `score` run. Every setting (S3,
-    `concepts.tree.*`, the tree's role, its backend and the role checks of `TreeInputs.build`) is read here, so a
-    refusal precedes `Storage.open`; S3 not current for a source is the stage's own `failed`, as in `route`."""
+    `concepts.tree.*`, the tree's role, its backend, the role checks of `TreeInputs.build` and the client's request
+    checks) is read here, so a refusal precedes `Storage.open`; S3 not current for a source is the stage's own `failed`, as in `route`."""
     from curation.concepts import ConceptsSettings
     from curation.concepts.tree import TreeInputs, TreeSettings
+    from curation.vlm.client import check_requests
     from curation.vlm.settings import VlmSettings
 
     if r.concept_tree is None:
@@ -973,6 +974,9 @@ def _tree(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], l
     inputs = TreeInputs.build(
         ConceptsSettings.from_config(config), tree, VlmSettings.from_config(config, root, (tree.role,))
     )
+    # the client's own pure checks (adapter, schema, the exact dry build of the request), so a refused wire setting
+    # exits 1 here, before `Storage.open`; the key file, the ledger and the transport stay with the run's client
+    check_requests(inputs.vlm)
 
     def steps(store: Any) -> list[Step]:
         from curation.concepts.tree.relations import STAGE_PAIRS, STAGE_RELATIONS

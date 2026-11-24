@@ -121,6 +121,30 @@ def test_a_bad_tree_value_is_refused_before_anything_runs(
     assert named in capsys.readouterr().err and calls.log == []
 
 
+def test_a_refused_wire_setting_exits_1_before_storage_opens(
+    project: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F2 (fix round 1): `extra_body` replacing the protected model field passes the schema; the client's exact dry
+    build refuses it. Composition runs that build, so the mode exits 1 and no storage is opened."""
+    from curation.storage import Storage
+
+    opens: list[int] = []
+    real_open = Storage.open
+
+    def counting_open(*a: Any, **k: Any) -> Any:
+        opens.append(1)
+        return real_open(*a, **k)
+
+    monkeypatch.setattr(Storage, "open", staticmethod(counting_open))
+    calls = Calls()
+    runners = make_runners(calls, concept_tree=_tree_double(calls, _report(blocks_ran=1)))
+    profile = _profile(project, **{"vlm.backends.main.extra_body": {"model": "test-override"}})
+    assert (main(_argv(profile, project), runners=runners), opens) == (1, [])
+    assert "model" in capsys.readouterr().err and calls.log == []
+    control = main(_argv(_profile(project), project), runners=runners)  # the same counter sees a valid run
+    assert (control, opens) == (0, [1])
+
+
 def test_a_runner_set_without_the_tree_is_refused(project: Path, capsys: pytest.CaptureFixture[str]) -> None:
     calls = Calls()
     assert main(_argv(_profile(project), project), runners=make_runners(calls)) == 1

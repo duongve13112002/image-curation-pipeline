@@ -203,7 +203,10 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("concepts.query_text.**", ("S3",)),
     ReadRule("concepts.stats.**", ("S3",)),
     ReadRule("concepts.run.**", ("S3",)),
-    # `tree` (T-023) never reads the health or reference cuts: it tolerates their sentinels as `score` does
+    # `tree` (T-023) tolerates the fit sentinels of the health and reference cuts as `score` does: the shared S3 settings
+    # parse them (to None) and its source preparation hashes their views, but the tree locates only the `concept_text`
+    # and `concepts` shards, whose stage hashes hold neither cut, so they never enter its text, concept or request
+    # identities (`tests/concepts/test_s3t_cli_stage.py`); any other sentinel there stays refused
     ReadRule("concepts.health.**", ("S3", "S6"), tolerant_in=("score", "tree"), pending=_PEND_S3),
     ReadRule("concepts.references.**", ("S3",), tolerant_in=("score", "tree")),
     ReadRule("concepts.tree.**", ("S3",)),

@@ -52,7 +52,7 @@ purpose: smoke
 storage: {data_root: data/t023-tree-smoke/work}
 apply: {output_root: data/t023-tree-smoke/apply-output, quarantine_root: data/t023-tree-smoke/quarantine, journal: data/t023-tree-smoke/journal}
 concepts:
-  tree: {agent_review: false, pair_block: 10}   # 43 concepts x 10 neighbours: at most 430 pairs, 43 to 215 blocks
+  tree: {agent_review: false, pair_block: 10, rejected_reasks: 0}   # 43 concepts x 10 neighbours: at most 430 pairs, 43 to 215 blocks; no re-ask, so run 7's zero-request criterion holds (F5)
 vlm:
   backends: {main: {base_urls: ["http://127.0.0.1:8089/v1"]}}
   budget_calls: {main: 60}                       # run 1: a small pair budget; the stop leaves the open block uncommitted
@@ -61,15 +61,17 @@ vlm:
 ```
 (If `apply.journal` is not a key of this schema, drop it; check with `python -m curation.profile --help` then `--mode tree` on the overlay before the go.)
 
+Fix round 1 (F3): the approval gate takes a project-relative profile under `configs/` only (`run_approval_gate.py record --help`), so the overlay above is written by the PM at the go as `configs/curation.dev.tree-smoke.yaml` (extends rebased to `../.tmp/T-RCON-SMOKE/rc.yaml`; PM decision pending user review), and `<P>` below names it. No job starts unless the check of the step before it printed a pass; a refusal stops the plan there.
+
 Commands (project root, `.venv` python, `-B`; PIDs recorded; run guide `docs/run-guide.md`):
-0. `python -B -m curation.profile <overlay> --project-root . --mode tree` (exit 0 expected); `python -B tools/agent-workflow/run_approval_gate.py check --run t023-tree-smoke --profile .tmp/T-023/tree-smoke.yaml` (expect REFUSED for a scratch profile, as T-RCON-SMOKE line 33; record/approve only with the user's go).
+0. `python -B -m curation.profile <P> --project-root . --mode tree` (exit 0 expected). With the user's go only: `python -B tools/agent-workflow/run_approval_gate.py record --run t023-tree-smoke --profile <P> --approved-by "<date, the user's words>"` (budget 60), then `run_approval_gate.py check --run t023-tree-smoke --profile <P>`: **must pass** before step 1; a refusal stops the plan.
 1. Preflight: `nvidia-smi` (VRAM per device, compute apps), port 8089 free, `verify_models.py` as T-RCON-SMOKE b.
-2. `python -B -m curation score --profile .tmp/T-023/tree-smoke.yaml --project-root . --run-id t023-score-1` with `vram_sampler.py`; teardown check (VRAM back to baseline).
+2. `python -B -m curation score --profile <P> --project-root . --run-id t023-score-1` with `vram_sampler.py`; teardown check (VRAM back to baseline).
 3. `llama-server -m <gguf> --mmproj <mmproj> --host 127.0.0.1 --port 8089 -ngl 99 -c 8192 -np 1 --reasoning off --no-webui --cache-ram 0` (N171; the paths verified in step 1), PID recorded, `/health` 200.
-4. Run 1: `python -B -m curation tree --profile .tmp/T-023/tree-smoke.yaml --project-root . --run-id t023-tree-1` with the sampler: expect `S3 concept_tree: not_run: stopped (folder_src: BudgetExhausted ...)`, exit 4 (the budget stop = the killed block).
-5. Raise `vlm.budget_calls.main` to 600 in the overlay (no other change: `pair_block` or a tree value would re-ask every block); run 2 `--run-id t023-tree-2` and press Ctrl-C once when about half of the pairs have been asked (server log): expect exit 3 with `interrupted`, the committed blocks kept.
-6. Run 3 `--run-id t023-tree-3`: expect `done`, "N committed before" > 0 (resumed at the first uncommitted block), exit 0.
-7. Unchanged rerun `--run-id t023-tree-4`: expect `resumed`, "0 request(s) sent", exit 0, and no new request in the server log.
+4. Run 1: `python -B -m curation tree --profile <P> --project-root . --run-id t023-tree-1` with the sampler: expect `S3 concept_tree: not_run: stopped (folder_src: BudgetExhausted ...)`, exit 4 (the budget stop = the killed block).
+5. Budget change, authorized before its run: the user's authorization of 600 calls is recorded first, `run_approval_gate.py approve --run t023-tree-smoke --key /vlm/budget_calls/main --to 600 --source "<date, the user's words>"`; then edit `vlm.budget_calls.main` to 600 in `<P>` (no other change: `pair_block` or a tree value would re-ask every block), and `run_approval_gate.py check --run t023-tree-smoke --profile <P>` **must pass** (it lists only that approved difference). Then run 2 `--run-id t023-tree-2` and press Ctrl-C once when about half of the pairs have been asked (server log): expect exit 3 with `interrupted` (the block in flight finishes and commits; no further block or proof request is admitted, fix round 1 F1), the committed blocks kept.
+6. `run_approval_gate.py check` again (unchanged profile; must pass), then run 3 `--run-id t023-tree-3`: expect `done`, "N committed before" > 0 (resumed at the first uncommitted block), exit 0.
+7. Unchanged rerun `--run-id t023-tree-4` (check passes as in 6): expect `resumed`, "0 request(s) sent", exit 0, and no new request in the server log; this holds because the overlay sets `concepts.tree.rejected_reasks: 0` (F5: with re-asks left, a `provider_rejected` pair is asked again, `run.py` `_reask_due`).
 8. Stop `llama-server` by recorded PID; port free; `nvidia-smi` back to baseline; no process of the run alive.
 
 Report (from the `S3 concept_tree` lines and the tables `concept_pairs`, `concept_relations`, `concept_relation_calls`): pairs, labelled, unlabelled by status, requests sent per run (run 5: 0), contradictions by kind (`same_conflict` expected 0, `unmeasured`), VRAM (server resident; text-call VRAM `unmeasured` until sampled), requests/s = requests sent / step elapsed seconds (the facts line), a measurement of one run.
@@ -81,11 +83,13 @@ No profile key was added. The mode reads existing keys; the rows are the values 
 | Value | Where validated | Example profile | Non-default override test | Refusal test | Class |
 | --- | --- | --- | --- | --- | --- |
 | mode `tree` refuses the S3 sentinels (`reads.MODES["tree"]`) | `Config.check_mode` | both examples (tree keys `design_required` in `curation.example.yaml`, filled in the dev example) | `test_tree_tolerates_..._and_refuses_a_tree_sentinel` (a ready profile runs) | same test: `concepts.tree.pair_block: design_required` -> exit 1 "in mode 'tree'" | protocol-bound (mode table) |
-| `concepts.health.**`, `concepts.references.**` tolerated in `tree` | `reads.refusals` | example: `fit_from_gt`, `fit_from_reference_outliers` | same test: both sentinels set, `tree` exit 0, `route` still refuses health | M7 mutant (killed) | protocol-bound |
+| `concepts.health.**`, `concepts.references.**` tolerated in `tree` (corrected, F4: the shared S3 settings parse the fit sentinels to None and `prepare_source` hashes their views; they never enter the tree's text, concept, pair or relation identities, nor any request) | `reads.refusals`; `ConceptsSettings.from_config` | example: `fit_from_gt`, `fit_from_reference_outliers` | same test: both sentinels set, `tree` exit 0, `route` still refuses health; fix round 1 `test_the_tolerated_health_and_reference_sentinels_change_no_tree_identity` (production `locate`: health hash differs, text/concepts attempt, digest, pair and relation hashes equal, every block reused, 0 requests) | M7 mutant (killed); `design_required` still refused | protocol-bound |
 | `concepts.tree.pair_block` (and every `concepts.tree.*`) reaches the stage | `TreeSettings.from_config` | dev example 20 | `test_tree_runs_one_step_...`: 7 reaches `inputs.tree.pair_block` | `pair_block: 0` -> exit 1 | configurable (existing key) |
 | `concepts.tree.role` | `VlmSettings.from_config` / `TreeInputs.build` | `relation_labeler` | the double sees `inputs.role.name` | `no_such_role` -> exit 1 | configurable (existing key) |
 | `vlm.roles.<role>.prompt_id`, `.output.format` | `check_role` | example `concept_relation_v0`, `json_schema` | n/a (artifact binding) | `other_prompt_v0`, `text` -> exit 1 | artifact-bound (existing) |
 | backend, budget of the role | `VlmSettings` | dev example | stage test budget 7 then 200 | budget stop -> `not_run` exit 4 | configurable (existing) |
+| backend wire settings (`extra_body`, sampling, reasoning) against the exact request build (fix round 1, F2) | `check_requests` in `_tree`, before `Storage.open` (same code as `VlmClient.__init__`) | dev example | control run of the same test exits 0 with one storage open | `extra_body: {model: test-override}` -> exit 1, 0 storage opens, `test_a_refused_wire_setting_exits_1_before_storage_opens` | configurable (existing) |
+| cooperative stop at the tree's spend boundaries (fix round 1, F1) | `cancel.check` (shared token) | n/a | n/a | `test_a_stop_recorded_after_a_block_...`, `test_a_stop_before_a_proof_request_sends_nothing` | protocol-bound (safe-point names) |
 | `TREE_STEP = "S3 concept_tree"` | n/a | n/a | n/a | n/a | protocol-bound (report label) |
 | status mapping in `from_tree` (stopped -> `not_run`, nothing written -> `resumed`) | n/a | n/a | stage and CLI tests | M1, M2 (killed) | protocol-bound (exit-code contract) |
 
@@ -109,3 +113,62 @@ Retained literals in the changed path: `"tree"` mode names (protocol-bound), the
 Noticed, not done: S6 still reads `relations=None` (`compose.py` `_route`); `implementation-notes.md` entry for the two proposals (docs once, at acceptance).
 
 - Step 2: three new/extended test files; first run 24 passed, 1 failed (my precondition: the smoke profile has no health sentinel); test now sets the sentinels itself. Next: affected suites.
+
+## Fix round 1 (2026-11-24; review `.tmp/pm-state/reviews/T-023.review-codex.md`, FAIL on `6d9a126`, F1-F5)
+
+### Step 0: class audit (S31), on the bytes of `6d9a126`
+
+Spend boundaries of the tree stage (each one admits paid VLM requests):
+
+| # | Boundary | file:line | Cancellation check on `6d9a126` |
+| --- | --- | --- | --- |
+| T1 | a new relation block (`_label_block` from the block loop) | `concepts/tree/run.py:240-243` | none (F1) |
+| T2 | a re-ask block (`_reask_block`) | `concepts/tree/run.py:244-247` | none (F1) |
+| T3 | each proof request before the first answer (`_prove` loop) | `concepts/tree/run.py:528-533` | none (F1) |
+| T4 | the rest of a block after its proof (`client.run` of the block) | `concepts/tree/run.py:435-436` | the block in flight: finishes by design, no check needed |
+| T5 | the next source (`run_concept_tree` loop) | `concepts/tree/run.py:174-179` | none; covered once T1-T3 are checked (a source spends only through them) |
+| T6 | the client's own dispatch | `vlm/client.py:319-351` | none; the client never reads the stop (the stage owns the boundary) |
+
+Other run modes that call the VLM:
+
+| Mode / stage | Cancellation at spend boundaries | Adapter request build before storage opens |
+| --- | --- | --- |
+| `route` S7 (`run_adjudication`) | **gap**: the dispatch loop `vlm/stage.py:1062-1084` (`client.dispatch` over the whole feeder) reads no `cancel` state; `grep cancel src/curation/vlm` finds none. The client drains what is in flight only on an exception. | **gap**: `_route` (`cli/compose.py:722-760`) builds `StageSettings` (VLM settings) only; the client and its dry build are made inside the stage at `vlm/stage.py:800`, after `Storage.open` (`cli/compose.py:530`). |
+| `score` S3 `concept_context` (`run_context_stage`) | **gap**: the block loop `concepts/context.py:574-595` and the wave loop `:672-682` read no `cancel` state. | **gap**: `ctx_vlm = VlmSettings.from_config` at `cli/compose.py:615`; the client is built at `cli/compose.py:124`, inside the step, after storage opens. |
+| `context-export` | no VLM call (`export_concept_context`, `concepts/context.py:833`): not in the class | n/a |
+| `score` aesthetic VLM (`aesthetic/vlm_stage.py:289`) | outside the brief's list; same construction-in-stage pattern seen, not audited further | client built in stage: same pattern, not audited |
+
+Reproduction of the gaps outside `tree` (source-verified; not executed here, the PM files them): (a) cancellation: with `cancel.scope()`, `cancel.request()` after the first `client.dispatch` yield of S7 (or after the first block of `concept_context`): the loop keeps admitting requests from the feeder (next block), since no code between yields reads `cancel.requested()`; (b) request build: a ready `route` (or `score` with `create_context.enabled`) profile with `vlm.backends.main.extra_body: {model: x}` passes composition and exits 3 after `Storage.open`, as F2 does for `tree`.
+
+Plan (user-approved scope, decision 460; building without stopping):
+1. F1: `cancel.check` (shared primitive) at T1, T2 (block loop head) and T3 (before each proof request after the first of a block). Test: counted requests and closes, the committed block kept, the interrupted outcome through `run_tree_stage` and the step wrapper.
+2. F2: a pure `check_requests(settings)` in `vlm/client.py` (adapters, schemas, dry build; no ledger, transport or key file), used by `VlmClient.__init__` and by `_tree` before storage opens. Test: exit 1 and zero storage opens.
+3. F3, F5: the smoke plan gets a passing gate check before the first job and after the budget change, the budget change recorded under the user's authorization first, `rejected_reasks: 0` in the overlay; run guide line qualified.
+4. F4: comments and audit corrected; a test through the production `locate` with the tolerated sentinels.
+5. Checks, mutants, audit, handoff.
+
+Progress:
+- Steps 1-4 built: `cancel.check` at T1/T2/T3 (`run.py` block loop head, `_prove` before each request); `check_requests` (module-level `_checked`, `_check_role`, `_dry_build`, `_initial_plan` moved out of `VlmClient`, which now calls them; the key files are read after the checks, not before) called in `_tree`; smoke plan, overlay, run guide, `reads.py` comment and audit corrected; 4 new tests. ruff, format, mypy win32 and linux clean. Next: tests (waiting for the one machine slot).
+- Tree tests on current bytes (`tests/concepts/test_s3t_cli_stage.py tests/cli/test_curate_tree_mode.py`, slot): 16 passed. Old bytes and mutants (`.tmp/t023/swapdefs.py`, a scratch plugin that execs the named functions of another file into the loaded module; `-k "stop or wire or tolerated"`, 6 selected): on `6d9a126` (`run._run_source`, `run._prove`, `compose._tree` from `git show 6d9a126`) 4 failed, 2 passed: the three F1 tests and the F2 test fail; the F4 test passes there by design (F4 is an accuracy fix: it pins that the behaviour already held), as does the existing budget test. Mutants M1 (no block safe point), M2 (no proof safe point), M3 (`_tree` skips `check_requests`), M4 (dry build never calls the adapter), M5 (`_checked` checks no role): all KILLED (1, 1, 1, 1, 4 failed). Next: importer suite.
+
+### Fix round 1 checks (`.venv` of the main checkout, Python 3.12; `PYTHONNOUSERSITE=1`, `PYTHONDONTWRITEBYTECODE=1`, `PYTHONPATH` = worktree `src`; `TEMP`/`TMP` and basetemp under the worktree `.tmp/`; free RAM 13.2 GB, commit 19.5 GB; every pytest through `test_slot.py`, slot limit 1)
+
+- Importer suite (`.tmp/t023/run.sh i -q -n 2 --tb=line`, basetemp `<worktree>/.tmp/i`): `tests/cli tests/concepts tests/profile tests/vlm` plus the 15 test files outside them that import `curation.vlm`, `curation.cli` or `curation.concepts.tree` (aesthetic 2, apply 1, decision 1, fit 6, gpu_pass 2, router 1, stages 2; list in the command of the log `.tmp/t023/imp.log`): **4471 passed, 4 skipped, 0 failed**, 2 warnings (the existing pytest iterator deprecation), 28 min. The shorter basetemp cleared the review's six 259-character path cases.
+- Not run: the configs sweep and `tests/profile/test_config_key_effect.py` (no `configs/` key changed); importers of `curation.profile` only outside `tests/profile` (`reads.py` changed by a comment only); digest-pin suites beyond those inside the importer set (no pinned digest input changed; S3 and VLM request pins ran inside it); Linux execution (mypy `--platform linux` only); live smoke (STOP, needs the user's go and a passing gate).
+- `ruff check --no-cache` (6 changed Python files): `All checks passed!`; `ruff format --check --no-cache`: `6 files already formatted`; mypy `--platform win32` and `--platform linux` on the 4 source files: `Success: no issues found in 4 source files`; `git diff --check`: clean.
+- Scratch: removed basetemps and copies (10 test junctions unlinked first, link only, all pointing inside the basetemp); kept small logs and scripts in `.tmp/t023/` (`probes.log`, `old.log`, `m1-5.log`, `new.log`, `imp.log`, `swapdefs.py`, `make_mutants.py`, `probes.sh`, `run.sh`, `clean.ps1`).
+
+### Fix round 1 configuration audit (delta)
+
+Rows updated above: health/reference tolerance (F4 corrected), wire settings before storage (F2), the cooperative stop (F1). No profile key added or changed. New retained literals: the safe-point names `f"{STAGE_RELATIONS} {shard}"` and `f"{STAGE_RELATIONS} proof"` (protocol-bound, diagnostic text of `Cancelled`); `Schemas` type alias (not a value). `check_requests` adds no default and no fallback: it raises the client's own errors, which `build` turns into `Refused` (exit 1).
+
+### Fix round 1 handoff
+
+- **Current status:** F1-F5 fixed in the worktree (uncommitted); tests, mutants, lint and types pass; ready for a delta review.
+- **What was already done:** class audit (above); F1 `cancel.check` before each block and proof request (`concepts/tree/run.py`); F2 `check_requests` (pure adapter, schema and dry-build checks, shared with `VlmClient.__init__`) in `_tree` before `Storage.open` (`vlm/client.py`, `cli/compose.py`); F3/F5 smoke plan (a passing gate check before the first job and after each change, the budget raise recorded through `approve` before its run, overlay `rejected_reasks: 0`, the overlay must live under `configs/` for the gate); F5 `docs/run-guide.md` qualified; F4 `reads.py` comment, audit row and a production-lookup test. 5 new tests; 4 of them fail on `6d9a126`.
+- **What the next agent must do:** reviewer: re-review the delta only (`git diff 6d9a126`). PM: file the confirmed cross-mode gaps as their own task (S7 `route` and `score` `concept_context`: no cooperative stop at their spend boundaries, and the request build after storage opens; `aesthetic/vlm_stage.py:289` has the same build-in-stage pattern, not audited); decide the `configs/curation.dev.tree-smoke.yaml` location for the gate (PM decision pending user review); run the smoke only with the user's go and a passing gate.
+- **What must not be repeated:** the importer suite on these bytes; the old-bytes probe and M1-M5; a basetemp longer than `<worktree>/.tmp/<1-2 chars>` on Windows (path limit); passing MSYS `/d/...` paths to Windows Python (the first probe run failed on that, fixed).
+
+Behaviour change to note: `VlmClient` now runs its request checks before reading key files (before: key files first), so a profile that is wrong in both places reports the request error first.
+
+Noticed, not done: the S7/`concept_context`/aesthetic gaps above (PM files them); `answer_modes.py:3` still names `VlmClient._initial_plan`, which now delegates to the module function (accurate, not updated).
