@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 from test_ctxgen_stage import Rig, files, writer
 
+import curation.concepts.context as context
 from c_helpers import build_project
 from curation import cancel
 from curation.cli import compose
@@ -67,16 +68,28 @@ def test_a_stop_after_a_block_admits_no_further_block_and_reports_the_interrupti
 
 
 def test_a_stop_before_the_first_block_sends_nothing(
-    root: Path, make_double: Any, tmp_path_factory: pytest.TempPathFactory, closes: list[int]
+    root: Path,
+    make_double: Any,
+    tmp_path_factory: pytest.TempPathFactory,
+    closes: list[int],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """C1: the first wave of a block is admitted by the block's safe point."""
+    """C1: the block's safe point admits no block, so not even its images are prepared."""
     rig = Rig(build_project(root, files()), make_double(writer()), tmp_path_factory.mktemp("v"))
     s, vlm = rig.parts()
+    prepared: list[int] = []
+    real_request = context._request
+
+    def counting_request(*a: Any, **k: Any) -> Any:
+        prepared.append(1)
+        return real_request(*a, **k)
+
+    monkeypatch.setattr(context, "_request", counting_request)
     with cancel.scope():
         cancel.request("test: Ctrl-C before the stage")
         with pytest.raises(cancel.Cancelled):
             compose.run_context_stage(rig.p.store, s, s.create_context, vlm, run_id="r1")
-    assert (rig.double.count, closes) == (0, [1])
+    assert (rig.double.count, closes, prepared) == (0, [1], [])
 
 
 def test_a_stop_after_a_paid_wave_admits_no_further_wave_and_keeps_the_paid_answers(

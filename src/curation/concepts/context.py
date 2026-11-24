@@ -540,6 +540,9 @@ def run_concept_context(
         plan = plan_source(store, settings, ctx, source)
         _run_source(store, settings, ctx, role, client, plan, hash_, template, budget, rep)
     _ = run_id  # the run id names no artifact of this stage (rows are per folder key)
+    # safe point on every return path (no target, every block resumed, a budget stop, a stop that withheld a later
+    # wave after its block committed): a recorded stop is the shared interruption, never a successful step
+    cancel.check(f"{STAGE_CONTEXT} report")
     return report
 
 
@@ -605,8 +608,6 @@ def _run_source(
             {FILE_CONTEXT: pa.Table.from_pylist(rows, schema=CONTEXT_SCHEMA)},
         )
         rep.blocks_ran += 1
-        # a stop that withheld a later wave of this block: its paid answers are committed above, now it leaves
-        cancel.check(f"{STAGE_CONTEXT} {shard}")
         if (
             stopped is not None
         ):  # the paid answers are committed above; the unsettled rows wait for the next run
@@ -675,19 +676,17 @@ def _block_rows(
         rows[i] = base
     paid = False
     stopped: str | None = None
-    waves = 0
     while ask:
-        if waves:
-            # safe point before a later wave (the requests past `room`, the re-asks; the first wave is admitted by the
-            # block's own safe point): a recorded stop admits none. After a paid wave the rows go back to be
-            # committed and `_run_source` leaves through `Cancelled`; with nothing paid there is nothing to keep
-            try:
-                cancel.check(f"{STAGE_CONTEXT} wave")
-            except cancel.Cancelled:
-                if not paid:
-                    raise
-                break
-        waves += 1
+        # safe point immediately before a wave is admitted (the first one too: its images were read above, after the
+        # block's own safe point; then the requests past `room` and the re-asks): a recorded stop admits none. After
+        # a paid wave the rows go back to be committed and the next safe point leaves through `Cancelled`; with
+        # nothing paid there is nothing to keep
+        try:
+            cancel.check(f"{STAGE_CONTEXT} wave")
+        except cancel.Cancelled:
+            if not paid:
+                raise
+            break
         room = budget.room()
         if room == 0:
             stopped = f"input.folder_mode.create_context.max_calls {budget.cap} reached"

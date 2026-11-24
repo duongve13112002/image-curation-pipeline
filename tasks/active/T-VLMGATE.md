@@ -123,3 +123,77 @@ No profile key added, removed or read differently: the configs sweep and `tests/
 - **What was already done:** class re-audit (Step 0); 7 gap tests, 6 failing on the base; fixes in `vlm/stage.py`, `concepts/context.py`, `cli/compose.py`; `docs/execution.md`; 8 mutants killed; lint, format, mypy clean; importer suite (below).
 - **What the next agent must do:** review the delta (`git diff 350ed367 -- src docs tests`); the PM decides whether A1 (`aesthetic/vlm_stage.py:289`) becomes a task.
 - **What must not be repeated:** the importer suite on the same bytes; the whole-module exec harness for `compose` (it fails its identity control: use the function swap).
+
+## Fix round 1 (Codex review FAIL on `7be28989`: F1, F2)
+
+### Step 0: class audit (S31), on the bytes of `7be28989`
+
+(a) Work between the last cancellation check and the first send of a wave or request:
+
+| # | Stage | Last check | Work before the send | Send | Member? |
+| --- | --- | --- | --- | --- | --- |
+| A1 | `concept_context` first wave | block head `concepts/context.py:579` | `_block_rows` builds every request, reading its images (`_request` `:670` -> `:765`, storage reads) | `client.run` `:700` (the wave check `:680-685` skips wave 1) | **yes (F1)** |
+| A2 | `concept_context` later wave | wave check `:685` | `budget.room()`, slicing (memory) | `:700` | no |
+| A3 | S7 request admission | feeder `vlm/stage.py:993`, before each yield | `_take` (buffer), `_submit` (memory) | `Dispatch._submit` `vlm/client.py:1252` | no |
+| A4 | S7 buffered request at the next pull | after each outcome `vlm/stage.py:1083` | none (`__next__` -> `_fill` -> `_submit`); within one `__next__` every `wait` return yields an outcome first (`_finish` appends, `client.py:1269`) | `client.py:1252` | no |
+| A5 | `tree` proof request | `tree/run.py:538` | prompt build (memory) | `:539` | no |
+| A6 | `tree` the rest of a block after its proof | proof check `:538` (before the proof request) | the proof request's whole round trip (`_prove`, network) | `client.run` `:441` | **yes**: a stop recorded while the proof is answered still sends the other `pair_block - 1` pairs (T-023 rated it "the block in flight, by design"; under this class rule it is a separate wave) |
+| A7 | `tree` a block whose proof is already answered | block head `:245` | prompt build (memory) | `:441` | no (covered by the A6 fix too) |
+
+(b) Paths that return a successful outcome without passing a safe point while a stop may be recorded:
+
+| # | Stage | Path | Member? |
+| --- | --- | --- | --- |
+| B1 | S7 | no leaders (empty queue, or every chunk resumed or answered) `vlm/stage.py:1070`; a dispatch with zero outcomes (every read failed); a stop recorded after the last outcome's check (`_commit`, `_write_ready`) | **yes (F2)** |
+| B2 | `concept_context` | no source, no target, every block resumed, a `_Stop` return (nothing paid) then `return report` `concepts/context.py:543`; a stop during the last block's final wave | **yes** (same class as F2; the post-commit check `:609` covers only a committed block) |
+| B3 | `tree` | `run_concept_tree` `return report` `tree/run.py:182` after: every block done, a single-concept source (`:198-200`), a `_Stop`, or a stop recorded during the last block's `client.run` followed by `_contradictions_and_review` | **yes** |
+
+### Plan
+
+1. Regression tests first (in-process transport double, no sockets): F1 (stop from the first image preparation: 0 sends, 1 close, interrupted outcome), F2 (empty S7 queue, stop from the routing read: `failed: interrupted`, 0 sends, 1 close), B2 (context, no target), A6 (tree, stop while the proof is answered), B3 (tree, stop during the last block); show them failing on `7be28989`.
+2. Fixes, `cancel.check` only: A1 the wave check on every wave (the `waves` counter goes; the paid branch stays); B1 a final check in `run_adjudication` after the owned client closes; B2 a final check in `run_concept_context` (the post-commit check `:609` then is redundant and goes); A6 a check right before the block's `client.run` in `_label_block`; B3 a final check in `run_concept_tree`.
+3. Mutants, lint, format, mypy; tests of the importers of the changed modules; `docs/execution.md:66`; audit and handoff.
+
+No configuration impact: no profile key added, removed or read differently.
+
+### Steps (fix round 1)
+
+- Step 1 (regressions first, in-process transport double `tests/vlm/inproc_transport.py`: no socket; it patches the `Transport` name `VlmClient.__init__` resolves, so stage-owned clients use it): F2 in `tests/vlm/test_vlmgate_stop.py`; F1, B2, A6, B3 in `tests/concepts/test_vlmgate_fix1.py`. On `7be28989` src: **5 failed** (F1 `(2, [1]) != (0, [1])`; B2 outcome `resumed`; A6 `(5, [1]) != (1, [1])`; B3 first form `DID NOT RAISE`; F2 outcome `done`). Next: fixes.
+- Step 2 (fixes, `cancel.check` only): `context._block_rows` checks immediately before every wave, the first included (the `waves` counter is gone; the paid branch breaks so the block commits); `run_concept_context` checks before it returns, so the post-commit check is redundant and removed (a paid-wave break now leaves at the next block head or at the return check); `run_adjudication` checks before it returns, after the owned client closed; tree `_label_block` checks right before the block's `client.run`, and `run_concept_tree` before it returns. Module docstring of `tree/run.py` and `docs/execution.md:66` updated. 19 tests of the stop files and `test_s3t_cli_stage.py` pass.
+- Step 3 (mutants): the first B3 form (stop in `_contradictions_and_review`) did not isolate the return check: the review writer path passes another safe point (`teardown.py:650`, seen by the probe `.tmp/vlmgate/probeplug.py`). Rewritten to the every-block-done rerun (stop from `_ensure_pairs`): passes on the fix, fails on `7be28989`'s `run_concept_tree` (function swap) and under N5. The harness also missed the package re-export `curation.concepts.tree.run_concept_tree`; fixed (every loaded `curation` module's re-export is repointed), then every mutant rerun.
+
+### Mutants (fix round 1; harness `.tmp/vlmgate/mutplug.py`, identity control M0t: unmutated `tree/run.py`, 4 passed)
+
+| ID | Mutation | Tests | Result |
+| --- | --- | --- | --- |
+| N1 | S7 return check removed | `tests/vlm/test_vlmgate_stop.py` | KILLED (1 failed: F2) |
+| N2 | context wave check removed (`pass`) | `tests/concepts/test_vlmgate_fix1.py` | KILLED (1 failed: F1) |
+| N3 | context return check removed | same | KILLED (1 failed: B2) |
+| N4 | tree block-wave check removed | same | KILLED (1 failed: A6) |
+| N5 | tree return check removed | same | KILLED (1 failed: B3) |
+| N6 | context wave check always raises (paid answers dropped) | `tests/concepts/test_ctxgen_stop.py` | KILLED (1 failed: C2) |
+| N7 | context block-head check removed | same | KILLED (1 failed: images prepared after a stop) |
+
+The T-023 tree block-head check (`tree/run.py:249`) is kept unchanged: with the new block-wave check it no longer decides any send (it still avoids the re-ask plan and prompt work of a block), so a mutant of it would survive; not mutated (not a changed line).
+
+### Checks (fix round 1)
+
+- ruff check on the 3 src and 4 test files: `All checks passed!`; `ruff format --check`: `7 files already formatted`; mypy win32 and `--platform linux` on `vlm/stage.py`, `concepts/context.py`, `concepts/tree/run.py`: `Success: no issues found in 3 source files` each.
+- Importer tests of the modules this round changed (`.tmp/vlmgate/importers1.sh`: 32 test files importing `curation.vlm.stage`, `curation.concepts.context`, `curation.concepts.tree` or the stop-test helpers; free RAM 14.4 GB, commit 22.3 GB): **719 passed, 0 failed**, 7 min 50 s (log `.tmp/vlmgate/imp1.log`). Unchanged tests inside it as no-stop evidence: `tests/vlm/test_resopt_vlm.py`, `tests/vlm/test_s7s_stage.py`, `tests/concepts/test_ctxgen_stage.py`, `tests/concepts/test_ctxgen_cli_e2e.py`, `tests/concepts/test_s3t_cli_stage.py`.
+- Not run: the broad importer suite (unchanged bytes outside these modules, per brief); configs sweep and `test_config_key_effect.py` (no `configs/` key changed); digest-pin suites outside the set (no pinned digest input changed); Linux execution; live runs.
+
+### Configuration audit (fix round 1)
+
+No row changes: the added checks read the cancellation token only; the safe-point labels `f"{STAGE} summary"`, `f"{STAGE_CONTEXT} report"`, `f"{STAGE_RELATIONS} block"`, `f"{STAGE_RELATIONS} report"` are protocol-bound diagnostic text; the `waves` counter is gone. No profile key added, removed or read differently.
+
+### Behaviour notes
+
+- A tree stop recorded while the proof request is answered leaves the block uncommitted: the rerun pays that one proof request again (the tree's existing rule for a stopped block, module docstring "the calls already paid for that block are paid again on the rerun"). The alternative, sending the other `pair_block - 1` pairs after the stop, spends more; this reverses T-023's "T4 by design" rating under the class rule of this round (PM to confirm).
+- A stop recorded after a stage's last request still makes that step `failed: interrupted` (the return checks), as for every other stage with a safe point.
+
+### Handoff (fix round 1)
+
+- **Current status:** F1, F2 and class members B2, A6, B3 fixed in worktree `vlmgate` (head `7be28989` plus uncommitted changes), not committed.
+- **What was already done:** class audit; 5 regressions failing on `7be28989` and passing after; 7 mutants killed; lint, format, mypy clean; importer tests of the changed modules; `docs/execution.md:66`.
+- **What the next agent must do:** re-review the delta only (`git diff 7be28989 -- src docs tests`); confirm the A6 tree change (decision 460 scope).
+- **What must not be repeated:** the broad importer suite on unchanged bytes; mutant harnesses that do not repoint package re-exports (check an identity control and a known kill first).

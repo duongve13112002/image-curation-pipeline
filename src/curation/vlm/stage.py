@@ -852,6 +852,9 @@ def run_adjudication(
         run.peak,
         run.idle_waits,
     )
+    # safe point on every return path, after the owned client closed (an empty queue, every chunk resumed, a dispatch
+    # with no outcome, a stop recorded after the last outcome): a recorded stop is the shared interruption, never `done`
+    cancel.check(f"{STAGE} summary")
     return StageSummary(
         shash,
         results,

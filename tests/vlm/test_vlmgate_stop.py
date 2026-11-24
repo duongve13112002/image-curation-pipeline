@@ -10,9 +10,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from inproc_transport import install
 from s7s_helpers import OK, S7Inputs, settings_for, uncertain
 
 from curation import cancel
+from curation.cli import compose
+from curation.cli import outcome as oc
 from curation.storage import Storage
 from curation.vlm.client import VlmClient
 from curation.vlm.stage import run_adjudication
@@ -83,3 +86,27 @@ def test_a_stop_recorded_before_the_first_request_is_admitted_sends_nothing(
         with pytest.raises(cancel.Cancelled):
             run_adjudication(posix_store, s, inputs)
     assert (d.count, closes, _answers(posix_store)) == (0, [1], 0)
+
+
+def test_a_stop_during_the_routing_reads_of_an_empty_queue_is_the_interruption(
+    root: Path, posix_store: Storage, monkeypatch: pytest.MonkeyPatch, closes: list[int]
+) -> None:
+    """Fix round 1, review F2: an empty queue has no request, so neither dispatch safe point is passed; a stop
+    recorded while the routing is read must still make the S7 step `failed: interrupted`, not `done`. In-process
+    transport double (`inproc_transport`, no socket)."""
+    double = install(monkeypatch, OK)
+    s = settings_for(root, posix_store, double)  # type: ignore[arg-type]
+    inputs = S7Inputs(uncertain(0))
+    real_routing = inputs.routing
+
+    def routing_then_stop() -> Any:
+        cancel.request("test: Ctrl-C during the routing read")
+        return real_routing()
+
+    monkeypatch.setattr(inputs, "routing", routing_then_stop)
+    step = compose.Step("S7 vlm", lambda: [oc.from_adjudication(run_adjudication(posix_store, s, inputs))])
+    with cancel.scope():
+        by_name = compose.run_steps([step], parallel=False, teardown_s=5.0)
+    (out,) = by_name["S7 vlm"]
+    assert out.status == oc.FAILED and out.detail.startswith(compose.INTERRUPTED)
+    assert (double.count, closes) == (0, [1])
