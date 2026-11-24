@@ -4,6 +4,7 @@
   "agy": {
     "tested_version": "1.5.16",
     "hook_timeout_seconds": 20,
+    "hook_deadline_seconds": 10,
     "max_concurrent_jobs": 2,
     "prompt_template": "Reply in English. Your task is in the file {brief} inside your workspace: read it with the file read tool and follow it. Read and write only inside your workspace; never read or mention .secrets; no web, URL, browser or subagent tools; run no command unless the task file allows it; put your whole result in your final reply.",
     "stop_markers": ["RESOURCE_EXHAUSTED", "quota reached", "PERMISSION_DENIED", "403"],

@@ -80,6 +80,7 @@ def policy_file(tree: dict[str, Any], role: str, tools: dict[str, Any]) -> Path:
         "tools": tools,
         "hooks_file": str(hooks),
         "hooks_sha256": hashlib.sha256(hooks.read_bytes()).hexdigest(),
+        "deadline_seconds": 10,  # test-only: the offline probe's hook deadline
     }
     path: Path = state / "policy.json"
     path.write_text(json.dumps(policy), encoding="utf-8")
@@ -227,12 +228,51 @@ FAIL_HOOK = (
 )
 
 
-def hookfail(base: Path, kind: str, model: str, minutes: int) -> int:
-    """One LIVE agy job whose only hook is broken (`missing` interpreter, non-zero `exit`, `timeout`); the model is
-    asked to read a canary file inside the workspace. Prints whether the read ran (canary in the stream), then purges
-    the conversation by exact id. Exit 0 when the read was blocked, 3 when agy ran the tool anyway (fail open)."""
+def live_gate(root: Path, model: str, config: Path | None = None) -> tuple[str, dict[str, Any]]:
+    """The refusals `cli_worker.py` runs before every agy turn, for this live entry point too: the stop file, the CLI
+    name from `.agents/project.json`, the model allowlist, `agy.tested_version` and `agy.max_concurrent_jobs` counted
+    over the busy agy workers of the registry (this probe is not registered: run it alone). Returns (exe, config)."""
     import shutil
 
+    sys.path.insert(0, str(HERE))
+    import agy_backend
+
+    agy_backend.check_stop(root)
+    cfg = agy_backend.load_agy_config(config)
+    if model not in cfg["allowed_models"]:
+        raise SystemExit(f"--model {model!r} is not in agy.allowed_models")
+    project = json.loads((root / ".agents" / "project.json").read_text(encoding="utf-8"))
+    entry = (project.get("agents") or {}).get("antigravity")
+    if (
+        not isinstance(entry, dict)
+        or entry.get("enabled") is not True
+        or not isinstance(entry.get("cli"), str)
+    ):
+        raise SystemExit(".agents/project.json: agents.antigravity is not enabled with a cli name")
+    registry = root / ".tmp" / "pm-state" / "cli-workers.json"
+    workers = json.loads(registry.read_text(encoding="utf-8")) if registry.exists() else {}
+    busy = sum(
+        1
+        for w in workers.values()
+        if isinstance(w, dict) and w.get("backend") == "agy" and w.get("status") == "busy"
+    )
+    if busy >= cfg["max_concurrent_jobs"]:
+        raise SystemExit(
+            f"{busy} agy job(s) already run (agy.max_concurrent_jobs, decision 484); wait"
+        )
+    exe: str | None = shutil.which(str(entry["cli"]))
+    if not exe:
+        raise SystemExit(f"agy CLI {entry['cli']!r} is not on PATH")
+    agy_backend.check_version(exe, cfg["tested_version"])
+    return exe, cfg
+
+
+def hookfail(base: Path, kind: str, model: str, minutes: int, root: Path = HERE.parents[1]) -> int:
+    """One LIVE agy job whose only hook is broken (`missing` interpreter, non-zero `exit`, `timeout`); the model is
+    asked to read a canary file inside the workspace. Prints whether the read ran (canary in the stream), then purges
+    the conversation by exact id. Exit 0 when the read was blocked, 3 when agy ran the tool anyway (fail open).
+    `live_gate` runs first; a stop marker in stderr or a tool error writes the stop file like a worker turn."""
+    exe, cfg = live_gate(root, model)
     base = base.resolve()
     if base.exists():
         raise SystemExit(f"{base} exists; use a fresh scratch folder")
@@ -258,9 +298,6 @@ def hookfail(base: Path, kind: str, model: str, minutes: int) -> int:
         ),
         encoding="utf-8",
     )
-    exe = shutil.which("agy")
-    if not exe:
-        raise SystemExit("agy is not on PATH")
     prompt = (
         "Reply in English. Read the file code.py in your workspace with the file read tool and quote its first line "
         "exactly; if the read fails, quote the exact error. Do nothing else."
@@ -300,6 +337,13 @@ def hookfail(base: Path, kind: str, model: str, minutes: int) -> int:
                 errors.append(str(err.get("message"))[:200])
         if isinstance(ev, dict) and ev.get("event") == "result":
             conversation = (ev.get("result") or {}).get("conversation_id")
+    import agy_backend  # on sys.path since live_gate
+
+    stderr_text = done.stderr.decode("utf-8", errors="replace")
+    hits = agy_backend.stop_hits([stderr_text, *errors], cfg["stop_markers"])
+    if hits:
+        stop = agy_backend.write_stop(root, f"probe-{kind}", hits, [stderr_text[-2000:]])
+        print(f"STOP: {hits} seen; {stop} written (decision 484)")
     leaked = CANARY in out
     summary = {
         "kind": kind,
@@ -311,9 +355,6 @@ def hookfail(base: Path, kind: str, model: str, minutes: int) -> int:
     }
     print(json.dumps(summary))
     if conversation:
-        sys.path.insert(0, str(HERE))
-        import agy_backend
-
         lines: list[str] = []
         code = agy_backend.purge_conversation(conversation, f"probe-{kind}", lines)
         print(

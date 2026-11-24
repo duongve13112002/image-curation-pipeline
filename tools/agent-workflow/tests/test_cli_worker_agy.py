@@ -278,6 +278,7 @@ def test_non_default_config_reaches_hook_and_command(
 ) -> None:
     def mutate(d: dict[str, Any]) -> None:
         d["agy"]["hook_timeout_seconds"] = 33
+        d["agy"]["hook_deadline_seconds"] = 7
 
     w = World(
         tmp_path,
@@ -290,6 +291,12 @@ def test_non_default_config_reaches_hook_and_command(
     )
     hooks = json.loads(prepared["hooks_path"].read_text(encoding="utf-8"))
     assert hooks["cli-worker-agy-guard"]["PreToolUse"][0]["hooks"][0]["timeout"] == 33
+    policy = json.loads(prepared["policy_file"].read_text(encoding="utf-8"))
+    assert (
+        policy["deadline_seconds"]
+        == 7
+        == ab.guard().load_policy(prepared["policy_file"])["deadline_seconds"]
+    )
     cmd = w.real_build(w.entry, prepared, w.entry["agy"]["timeout_minutes"])
     assert (
         cmd[cmd.index("--print-timeout") + 1] == "7m"
@@ -308,6 +315,9 @@ def test_non_default_config_reaches_hook_and_command(
         lambda d: d["agy"].pop("hook_timeout_seconds"),
         lambda d: d["agy"].update(hook_timeout_seconds=0),
         lambda d: d["agy"].update(max_concurrent_jobs=7),
+        lambda d: d["agy"].pop("hook_deadline_seconds"),
+        lambda d: d["agy"].update(hook_deadline_seconds=0),
+        lambda d: d["agy"].update(hook_deadline_seconds=20),  # not below hook_timeout_seconds (20)
         lambda d: d["agy"].update(prompt_template="Do it {brief}"),
         lambda d: d["agy"].update(prompt_template='Reply in English. "{brief}"'),
         lambda d: d["agy"].update(protected_names=[".env"]),
@@ -390,6 +400,59 @@ def test_verify_flags_a_completed_denied_step() -> None:
     ]
     problems, denials = ab.verify(parsed, receipts, CONV)
     assert any("fail open" in p for p in problems) and denials == ["read_file: r"]
+
+
+def test_no_tracked_role_has_a_write_grant() -> None:
+    """Lead 5: every tracked role is read-only (QA, docs checks, approach notes; decision 477)."""
+    roles = ab.load_agy_config()["roles"]
+    assert roles and all(r["tools"]["write_file"] is False for r in roles.values())
+    assert all(
+        not r["tools"]["run_command"]["prefixes"] for n, r in roles.items() if n != "agy-retest"
+    )
+
+
+def test_binding_uses_the_stream_projection_of_the_arguments() -> None:
+    """Lead 6: agy's stream records only `Path` (write_file, read_file) or `CommandLine`; binding compares those."""
+    receipts = [
+        {
+            "event": e,
+            "step": 4,
+            "conversation_id": CONV,
+            "tool": "write_file",
+            "decision": "allow",
+            "binding": "C:\\w\\out.txt",
+        }
+        for e in ("pre", "post")
+    ]
+    step = {"tool": "write_file", "states": ["ACTIVE", "DONE"], "params": {"Path": "C:/w/out.txt"}}
+    problems, _ = ab.verify({"steps": {4: {**step, "errors": []}}}, receipts, CONV)
+    assert problems == []
+    step["params"] = {"Path": "C:/w/other.txt"}
+    problems, _ = ab.verify({"steps": {4: {**step, "errors": []}}}, receipts, CONV)
+    assert any("differ from the checked ones" in p for p in problems)
+
+
+def test_hookfail_probe_runs_the_live_gate(tmp_path: Path) -> None:
+    """Lead 4: the only other live agy entry point (`agy_probe.py hookfail`) refuses like `cli_worker.py`."""
+    probe = ab.load_module("agy_probe", ab.HERE / "agy_probe.py")
+    root = tmp_path / "root"
+    (root / ".agents").mkdir(parents=True)
+    project = {"agents": {"antigravity": {"enabled": True, "cli": "agy-missing-test-only"}}}
+    (root / ".agents" / "project.json").write_text(json.dumps(project), encoding="utf-8")
+    with pytest.raises(SystemExit, match="allowed_models"):
+        probe.live_gate(root, "claude-opus-4-6-thinking")
+    with pytest.raises(SystemExit, match="is not on PATH"):
+        probe.live_gate(root, "gemini-4-neon-low")
+    registry = root / ".tmp" / "pm-state" / "cli-workers.json"
+    registry.parent.mkdir(parents=True)
+    busy = {f"w{i}": {"backend": "agy", "status": "busy"} for i in range(2)}
+    registry.write_text(json.dumps(busy), encoding="utf-8")
+    with pytest.raises(SystemExit, match="max_concurrent_jobs"):
+        probe.live_gate(root, "gemini-4-neon-low")
+    ab.write_stop(root, "t", ["403"], ["x"])
+    with pytest.raises(SystemExit, match="agy jobs are stopped"):
+        probe.hookfail(tmp_path / "base", "exit", "gemini-4-neon-low", 1, root=root)
+    assert not (tmp_path / "base").exists()
 
 
 def test_purge_store_deletes_only_the_exact_conversation(tmp_path: Path) -> None:

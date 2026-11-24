@@ -54,6 +54,7 @@ ROLE_KEYS = {"model", "timeout_minutes", "tools"}
 AGY_KEYS = {
     "tested_version",
     "hook_timeout_seconds",
+    "hook_deadline_seconds",
     "max_concurrent_jobs",
     "prompt_template",
     "stop_markers",
@@ -185,6 +186,9 @@ def load_agy_config(path: Path | None = None) -> dict[str, Any]:
         "hook_timeout_seconds": _int(
             "agy.hook_timeout_seconds", agy["hook_timeout_seconds"], 1, 300
         ),
+        "hook_deadline_seconds": _int(
+            "agy.hook_deadline_seconds", agy["hook_deadline_seconds"], 1, 299
+        ),
         "max_concurrent_jobs": _int("agy.max_concurrent_jobs", agy["max_concurrent_jobs"], 1, 6),
         "prompt_template": validate_prompt_template(agy["prompt_template"]),
         "stop_markers": _names("agy.stop_markers", agy["stop_markers"]),
@@ -192,6 +196,9 @@ def load_agy_config(path: Path | None = None) -> dict[str, Any]:
         "write_protected_names": _names("agy.write_protected_names", agy["write_protected_names"]),
         "allowed_models": allowed,
     }
+    if cfg["hook_deadline_seconds"] >= cfg["hook_timeout_seconds"]:
+        # the guard must answer and exit before agy's timeout, which leaves a hook process running
+        refuse("agy.hook_deadline_seconds must be below agy.hook_timeout_seconds")
     if ".secrets" not in [n.casefold() for n in cfg["protected_names"]]:
         refuse("agy.protected_names must include .secrets")
     if ".agents" not in [n.casefold() for n in cfg["write_protected_names"]]:
@@ -388,6 +395,7 @@ def prepare_turn(
         "tools": ag["tools"],
         "hooks_file": str(hooks_path),
         "hooks_sha256": hashlib.sha256(data).hexdigest(),
+        "deadline_seconds": cfg["hook_deadline_seconds"],
     }
     policy_file.write_text(json.dumps(policy, indent=1), encoding="utf-8")
     os.chmod(policy_file, stat.S_IREAD)  # read-only during the turn (restored in finish_turn)

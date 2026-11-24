@@ -7,10 +7,11 @@ enforcement layer (decision 482: no restricted OS account). agy runs it from `<w
     <python> -B -I agy_guard.py post --policy <state_dir>/policy.json   (PostToolUse: re-checks, records only)
 
 Rules (policy written by `agy_backend.write_policy`, never by the job):
-- only `read_file{Path}`, `write_file{Path,Content[,Overwrite]}` and `run_command{CommandLine[,WaitMsBeforeAsync,
+- only `read_file{Path[,StartLine[,EndLine]]}`, `write_file{Path,Content[,Overwrite]}` and `run_command{CommandLine[,WaitMsBeforeAsync,
   toolSummary]}` are known; a tool the role does not allow, an unknown tool name, an unknown argument key, input outside
   the measured stdin contract, a policy error or any exception prints `deny` (an empty reply would let the call run);
-- a path passes only when it is absolute, lexically inside the workspace, has no `..`, `.`, `~` (short name), trailing
+- a path passes only when it is absolute, not UNC or device-namespace syntax (a string test before any file call),
+  lexically inside the workspace, has no `..`, `.`, `~` (short name), trailing
   dot or space, no `:` after the drive (NTFS alternate data streams), no protected name (`.secrets`), and every existing
   component below the workspace is a plain directory or file that is not a link or reparse point; a file must have one
   link (no hard links) and its real path must equal the checked path; writes never touch write-protected names;
@@ -31,7 +32,9 @@ import os
 import re
 import stat
 import sys
+import threading
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -41,9 +44,14 @@ MAX_INPUT_BYTES = (
 )  # bound: a hook input larger than this is denied unread (write_file carries content)
 MAX_PATH_CHARS = 4096  # bound: longer paths are denied
 MAX_COMMAND_CHARS = 4096  # bound: longer command lines are denied
+MAX_LINE_NUMBER = (
+    2**31 - 1
+)  # bound: a larger read_file StartLine/EndLine is denied (parser limit, no config exists)
 # protocol-bound: tool names and argument keys measured on agy 1.5.16 (required, optional). Anything else is denied.
+# read_file `StartLine` and `{StartLine, EndLine}`: paged reads of files over 800 lines (peer AGY-1 live jobs
+# agy1-carbon-1/2, Gemini 4 Carbon); a page selects lines of a file the path check already allowed.
 TOOL_ARGS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
-    "read_file": (frozenset({"Path"}), frozenset()),
+    "read_file": (frozenset({"Path"}), frozenset({"StartLine", "EndLine"})),
     "write_file": (frozenset({"Path", "Content"}), frozenset({"Overwrite"})),
     "run_command": (frozenset({"CommandLine"}), frozenset({"WaitMsBeforeAsync", "toolSummary"})),
 }
@@ -91,6 +99,10 @@ class Denied(Exception):
     """The call is refused; the message is the reason agy shows the model."""
 
 
+class DeadlinePassed(Exception):
+    """The Deadline already answered this call: no receipt may follow."""
+
+
 def strict_json(raw: bytes) -> Any:
     def pairs(items: list[tuple[str, Any]]) -> dict[str, Any]:
         seen: dict[str, Any] = {}
@@ -134,7 +146,16 @@ def check_workspace(workspace: str) -> None:
 
 
 def is_device(part: str) -> bool:
+    """A Windows reserved device name: the stem before the first dot, trailing spaces stripped (`NUL .txt`, `CON.`)."""
     return part.split(".", 1)[0].rstrip(" ").casefold() in DEVICE_STEMS
+
+
+def is_unc_or_device(text: str) -> bool:
+    """`\\\\host\\share`, `//host`, mixed `/\\host`, `\\\\?\\`, `\\\\.\\` and the NT `\\??\\` prefix: a pure string test,
+    run before any file system call so the unsandboxed hook never opens an SMB connection or a device namespace."""
+    return (len(text) >= 2 and text[0] in "\\/" and text[1] in "\\/") or text.startswith(
+        ("\\??\\", "/??/")
+    )
 
 
 def check_path(raw: object, policy: dict[str, Any], write: bool, allow_dir: bool = False) -> str:
@@ -144,7 +165,7 @@ def check_path(raw: object, policy: dict[str, Any], write: bool, allow_dir: bool
         raise Denied("path missing or too long")
     if any(ord(ch) < 32 for ch in raw):
         raise Denied("control character in path")
-    if raw.startswith(("\\\\", "//")):
+    if is_unc_or_device(raw):
         raise Denied("UNC or device path")
     if not os.path.isabs(raw):
         raise Denied("path is not absolute")
@@ -200,6 +221,8 @@ def check_path(raw: object, policy: dict[str, Any], write: bool, allow_dir: bool
 def check_test_arg(arg: str, policy: dict[str, Any]) -> None:
     """A positional test path: relative, plain components, below a configured test root, existing inside the workspace
     with no link, never a protected or write-protected name."""
+    if is_unc_or_device(arg):
+        raise Denied("UNC or device path in command")
     if arg.startswith("-"):
         raise Denied(f"option {arg[:40]!r} is not a configured read-only flag")
     parts = [p for p in re.split(r"[\\/]", arg) if p]
@@ -235,6 +258,9 @@ def check_command(raw: object, policy: dict[str, Any]) -> str:
             return text
         if text.startswith(prefix + " "):
             for arg in text[len(prefix) :].split(" "):
+                # a string test, before SAFE_ARG and any file system call
+                if arg and is_unc_or_device(arg):
+                    raise Denied("UNC or device path in command")
                 if not arg or arg in commands["flags"]:
                     continue
                 if not SAFE_ARG.fullmatch(arg) or ".." in arg:
@@ -270,9 +296,13 @@ def load_policy(path: Path) -> dict[str, Any]:
         "tools",
         "hooks_file",
         "hooks_sha256",
+        "deadline_seconds",
     }
     if not isinstance(data, dict) or set(data) != keys or data["schema"] != POLICY_SCHEMA:
         raise Denied("policy file has an unexpected shape")
+    deadline = data["deadline_seconds"]  # agy.hook_deadline_seconds, validated again by the backend
+    if not isinstance(deadline, int) or isinstance(deadline, bool) or not 1 <= deadline <= 299:
+        raise Denied("policy deadline_seconds is not an integer 1-299")
     tools = data["tools"]
     if not isinstance(tools, dict) or set(tools) != set(TOOL_ARGS):
         raise Denied("policy tools have an unexpected shape")
@@ -353,12 +383,28 @@ def check_input(
     return conversation, step, call_id, name, args
 
 
+def check_pages(args: dict[str, Any]) -> None:
+    """The measured paged-read shapes only: `{Path, StartLine}` and `{Path, StartLine, EndLine}`, each line an int
+    (never a bool) in 0..MAX_LINE_NUMBER, EndLine >= StartLine. `EndLine` alone is an unmeasured shape: denied."""
+    for key in ("StartLine", "EndLine"):
+        value = args.get(key, 0)
+        if (
+            not isinstance(value, int)
+            or isinstance(value, bool)
+            or not 0 <= value <= MAX_LINE_NUMBER
+        ):
+            raise Denied(f"read_file {key} is not an integer 0-{MAX_LINE_NUMBER}")
+    if "EndLine" in args and ("StartLine" not in args or args["EndLine"] < args["StartLine"]):
+        raise Denied("read_file EndLine without StartLine or below it")
+
+
 def decide(name: str, args: dict[str, Any], policy: dict[str, Any]) -> str:
     """The binding value (checked path or command) of an allowed call, or Denied."""
     tools = policy["tools"]
     if name == "read_file":
         if not tools["read_file"]:
             raise Denied("tool 'read_file' is not allowed for this run")
+        check_pages(args)
         return check_path(args["Path"], policy, write=False)
     if name == "write_file":
         if not tools["write_file"]:
@@ -423,8 +469,12 @@ def load_receipts(state: Path) -> list[dict[str, Any]]:
     return rows
 
 
-def run(mode: str, policy_path: Path, raw: bytes) -> dict[str, Any]:
-    """One hook call: the reply agy reads. Every failure is a deny (pre) or a violation receipt (post)."""
+def run(
+    mode: str, policy_path: Path, raw: bytes, claim: Callable[[], bool] = lambda: True
+) -> dict[str, Any]:
+    """One hook call: the reply agy reads. Every failure is a deny (pre) or a violation receipt (post).
+    `claim` (the Deadline of `main`) is asked before the receipt is written: when the deadline already answered,
+    no receipt is written, so the backend sees a step without a matching receipt and fails the turn."""
     policy = load_policy(policy_path)
     state = Path(policy["state_dir"])
     row: dict[str, Any] = {"event": mode, "step": -1, "call_id": "", "conversation_id": None}
@@ -447,6 +497,8 @@ def run(mode: str, policy_path: Path, raw: bytes) -> dict[str, Any]:
         row.update(decision="deny", reason=str(exc))
     if row["step"] < 0:
         row["call_id"] = uuid.uuid4().hex  # unbound input: a unique violation receipt
+    if not claim():
+        raise DeadlinePassed("the hook deadline answered first")
     write_receipt(state, row)
     if mode == "post":
         return {}
@@ -455,25 +507,68 @@ def run(mode: str, policy_path: Path, raw: bytes) -> dict[str, Any]:
     return {"decision": "deny", "reason": f"agy_guard: {row['reason']}"}
 
 
+def emit(reply: dict[str, Any]) -> None:
+    sys.stdout.write(json.dumps(reply))
+    sys.stdout.flush()
+
+
+def failed(mode: str, why: str) -> dict[str, Any]:
+    return {} if mode == "post" else {"decision": "deny", "reason": f"agy_guard: {why}"}
+
+
+class Deadline:
+    """One answer per hook call (T-AGYPEER fix round 1 part 2, lead 8). Every syscall of the call (stdin, policy, hook
+    file, `lstat`s, receipt) is unbounded in time and agy 1.5.16 leaves a timed-out hook running (probe: 33 s). When
+    `seconds` (policy `deadline_seconds` = `agy.hook_deadline_seconds`, below agy's own hook timeout) pass before
+    the decision claimed the answer, a watchdog thread prints the fail-closed answer (deny; post: `{}`) without a
+    receipt, so the backend fails the turn, and ends the process."""
+
+    def __init__(self, seconds: int, mode: str) -> None:
+        self._lock = threading.Lock()
+        self._owner: str | None = None
+        self._done = threading.Event()
+        self._mode = mode
+        self.thread = threading.Thread(target=self._expire, args=(seconds,), daemon=True)
+        self.thread.start()
+
+    def claim(self, owner: str = "decision") -> bool:
+        with self._lock:
+            if self._owner is None:
+                self._owner = owner
+            return self._owner == owner
+
+    def finish(self) -> None:
+        self._done.set()
+
+    def _expire(self, seconds: int) -> None:
+        if self._done.wait(seconds) or not self.claim("deadline"):
+            return
+        emit(failed(self._mode, "hook deadline passed"))
+        # the main thread may sit in a blocked syscall; nothing of this call is left running
+        os._exit(0)
+
+
 def main(argv: list[str] | None = None) -> int:
     reply: dict[str, Any]
     mode = "pre"
+    deadline: Deadline | None = None
     try:
         ap = argparse.ArgumentParser(allow_abbrev=False)
         ap.add_argument("mode", choices=sorted(EVENTS))
         ap.add_argument("--policy", required=True)
         a = ap.parse_args(argv)
         mode = a.mode
+        deadline = Deadline(load_policy(Path(a.policy))["deadline_seconds"], mode)
         raw = sys.stdin.buffer.read(MAX_INPUT_BYTES + 1)
-        reply = run(mode, Path(a.policy), raw)
+        reply = run(mode, Path(a.policy), raw, deadline.claim)
     except BaseException as exc:  # fail closed: any error, including a bad policy or argv, denies
-        reply = (
-            {}
-            if mode == "post"
-            else {"decision": "deny", "reason": f"agy_guard: error {exc.__class__.__name__}"}
-        )
-    sys.stdout.write(json.dumps(reply))
-    sys.stdout.flush()
+        reply = failed(mode, f"error {exc.__class__.__name__}")
+    if deadline is not None:
+        if not deadline.claim():
+            deadline.thread.join()  # the deadline answered and ends the process
+            return 0
+        deadline.finish()
+    emit(reply)
     return 0
 
 

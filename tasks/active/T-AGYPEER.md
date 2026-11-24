@@ -92,6 +92,58 @@ The guard checked the *syntax* of what it allowed (shell-safe characters, a path
 7. Full importer set after the last fix: see `.tmp/T-AGYPEER/pytest-fix1.txt` (result below in the handoff).
 5. Scratch removed without following links (`.tmp/T-AGYPEER/rm_nofollow.py`): `.tmp/ar` (3570 files, 12 links removed as entries), `.tmp/ag`, `ag2`, `ag3`, `ag-t`, `b1`, `b1t`, `b2`, the probe trees.
 
+## Fix round 1 part 2 (peer leads from prompt-enhancer AGY-1, on `78eb3c5e`)
+
+### Step 0
+
+| Lead | Here before the fix | Action |
+|---|---|---|
+| 1 paged reads | `TOOL_ARGS["read_file"]` = `{Path}` only: `StartLine`/`EndLine` denied | code: optional non-negative ints (not bool), `EndLine >= StartLine`, `EndLine` only with `StartLine` (the unmeasured shape stays denied), parser bound `MAX_LINE_NUMBER`; no configured bound exists |
+| 2 review read model | reads: any plain single-link file in the workspace (no manifest, no content pin); other tools denied; stream tool steps bound 1:1 to receipts, a gap fails the turn (ERROR) | report only: not at least as strict on the read set (no snapshot manifest / content hash); porting needs a PM snapshot step + manifest schema + backend changes, not cheaper; PM decision |
+| 3 UNC / device paths | `check_path` denies a `\\` or `//` start before any FS call; mixed `/\host` and `\/host` pass that test (ntpath reads them as UNC, then denied only by the drive compare); command tokens are denied by `SAFE_ARG` or the absolute rule, no explicit test | code: one `is_unc_or_device` string rule (first two chars both separators, `\??\`) in `check_path` and on every command token before `check_test_arg`; tests |
+| 4 entry points | `agy_backend.py` has no `__main__`/`turn`; `cli_worker` start/send run stop file, version, preflight, cap; **`agy_probe.py hookfail` runs live agy with none of them** (PATH `agy`, free model) | code: `hookfail` gate (stop file, project CLI name, model allowlist, version, cap from the registry, stop markers write the stop file); tests |
+| 5 role grants | every tracked role has `write_file: false` | holds; test pins it |
+| 6 stream binding | `binding_of` uses only `Path` / `CommandLine`, `same_binding` compares only those | holds; existing fake-stream tests use the projection; one test with a `Path`-only `write_file` param stream |
+| 7 DOS aliases | `DEVICE_STEMS` has `conin$`, `conout$`, superscripts; `is_device` strips the extension and trailing spaces | holds; tests for each listed name |
+| 8 per-call deadline | no scan over tracked files; work = one policy read, one hook-file read, <= path-length `lstat`s, one receipt; each syscall is unbounded in time | code: `agy.hook_deadline_seconds` (< `hook_timeout_seconds`), in the policy; a watchdog thread in the hook replies deny (post: `{}`) and exits at the deadline without a receipt, so the turn fails closed |
+
+### Steps (part 2)
+
+1. Research on current bytes: guard, backend, profiles, both test files, `agy_probe.py`, `cli_worker.py` agy gate (stop file, version, preflight, cap at 2318-2345 and 2476-2492); peer patch read-only (`AGY1-p1-fix2.patch` lines 13-15, 264-311, 695-716: manifest read model, paging keys `StartLine`/`EndLine` min 1, `ByteOffset` model-reported only). Next: code.
+2. Code: guard `check_pages`, `MAX_LINE_NUMBER`, `is_unc_or_device` (check_path, every command token before `SAFE_ARG`, `check_test_arg`), policy `deadline_seconds`, `Deadline` watchdog + `run(claim=)` + `DeadlinePassed`; backend `agy.hook_deadline_seconds` (1-299, < timeout) into the policy; profile value 10; `agy_probe.live_gate` + stop markers in `hookfail`; README line 148. From the peer (decision 483, facts only, no code copied): the paging shapes and their live source; our minimum is 0 (brief: non-negative), `ByteOffset` stays denied (unmeasured), `EndLine` alone denied (unmeasured shape).
+3. Checks (final bytes): ruff check "All checks passed!"; `ruff format --check` "5 files already formatted"; mypy win32 and linux "Success: no issues found in 3 source files" (guard, backend, probe). Pytest (slot; free RAM 10.3 GB, commit 14.2 GB; basetemp `.tmp/p2c`): `test_agy_guard.py` + `test_cli_worker_agy.py` **90 passed, 1 skipped** (real symlink test, no privilege here; Linux CI).
+4. Mutants (scratch copies under `.tmp/T-AGYPEER/mut2/`, loaded by a pytest plugin, through the slot): M1 `EndLine < StartLine` check removed, M2 mixed-separator UNC (`text[1] == text[0]`), M3 command-token UNC test removed, M4 deadline claim ignored before the receipt, M5 backend `>=` -> `>` (deadline equal to timeout), M6 watchdog returns instead of exiting: **6 of 6 KILLED** (rc 1, real assertion or the 30 s wait). Scratch and basetemps removed with `rm_nofollow.py` (links removed as entries).
+
+### Lead answers
+
+- **1** closed: `test_paged_reads_are_allowed_with_bounds` (both shapes allowed; `EndLine < StartLine`, `EndLine` alone, -1, bool, str, `MAX_LINE_NUMBER + 1`, `ByteOffset` denied).
+- **2** not at least as strict: same on other tools (review roles: no write, no command, unknown names denied; `test_review_role_denies_everything_but_reads`) and on 1:1 binding (a tool step without a receipt, a receipt without a step, a post without a pre fail the turn; `verify`); weaker on the read set: any plain single-link file in the workspace except protected names, no snapshot manifest and no content hash. Not ported: it needs a PM-built snapshot step, a manifest schema and backend install/verify changes, not cheaper than this round. PM decision pending.
+- **3** closed: `test_unc_and_device_namespace_paths_deny_before_any_file_call` (8 shapes incl. mixed `/\` and `\/`, `\??\`; `os.lstat`, `stat`, `realpath`, `exists`, `lexists`, `isdir` patched to fail; read, write, command token, `check_test_arg`). Before: mixed separators reached the drive compare (string only, no FS call either).
+- **4** closed: `agy_backend.py` has no standalone entry point (holds); `agy_probe.py hookfail` ran live agy with no gate, now `live_gate` (stop file, project CLI name, model allowlist, version, registry cap) and stop markers write the stop file: `test_hookfail_probe_runs_the_live_gate`. The probe is not itself registered (counted cap excludes it; run it alone).
+- **5** holds: `test_no_tracked_role_has_a_write_grant` (and only `agy-retest` has command prefixes).
+- **6** holds: `binding_of` reads only `Path` / `CommandLine`; `test_binding_uses_the_stream_projection_of_the_arguments` (Path-only `write_file` stream binds; another path fails).
+- **7** holds: `test_dos_device_aliases_are_denied` (`CONIN$`, `conout$`, `COM¹`, `LPT²`, `COM³`, `NUL .txt`, `CON.`, `CON .. txt`; read and write).
+- **8** closed: no scan over tracked files; per call one policy read, one stdin read, one hook-file read, at most path-length `lstat`s and one receipt, each unbounded in time. `Deadline`: `test_a_blocked_hook_answers_at_its_deadline_and_exits` (stdin held open, deadline 1 s: pre deny, post `{}`, exit 0, no receipt), `test_a_lost_deadline_claim_writes_no_receipt`, `test_policy_deadline_refusals`; config override/refusal in `test_non_default_config_reaches_hook_and_command` (7) and `test_config_refusals` (missing, 0, 20 = timeout).
+
+### Configuration audit (part 2 rows)
+
+| Operational value | Validated path | Validation | Example | Override / refusal test | Class |
+|---|---|---|---|---|---|
+| hook deadline | `agy.hook_deadline_seconds` -> policy `deadline_seconds` | int 1-299 and < `hook_timeout_seconds` (backend); int 1-299 (guard) | 10 | `test_non_default_config_reaches_hook_and_command` (7 reaches the policy) / `test_config_refusals` (missing, 0, 20), `test_policy_deadline_refusals` (0, 300, bool, str, null, missing) | configurable |
+| `MAX_LINE_NUMBER` | `agy_guard` | - | 2**31-1 | `test_paged_reads_are_allowed_with_bounds` (+1 denied) | protocol-bound (parser limit) |
+| read_file `StartLine`/`EndLine` keys | `agy_guard.TOOL_ARGS` | shapes measured by the peer on 1.5.16 | - | same test | protocol-bound |
+| UNC / device prefixes | `agy_guard.is_unc_or_device` | - | - | UNC test | safety-bound |
+| probe offline `deadline_seconds` | `agy_probe.policy_file` | - | 10 | `test_probe_harness_finds_no_escape` | test-only |
+
+### Handoff (fix round 1 part 2, uncommitted on `78eb3c5e`)
+
+- **Current status:** leads 1, 3, 4, 8 closed with code and tests; 5, 6, 7 hold (tests pin them); 2 answered (weaker read set, not ported: PM decision). Ready for delta review (`git diff 78eb3c5e`).
+- **What was already done:** the code, tests, README line, 6 of 6 mutants killed, 90 passed / 1 skipped, lint/format/mypy clean, scratch removed.
+- **What the next agent must do:** PM premerge suites (decision 493: importers of the changed modules, configs sweep, `test_config_key_effect`, `test_evidence_hash_scopes`, `test_json_depth`, digest pins); decide lead 2 (port the manifest read model or accept the workspace read set); first live use, where the 10 s deadline and paged reads meet real agy.
+- **What must not be repeated:** the lead verification above; the peer patch reading; part 1's live probes.
+- **not_run:** live agy (out of scope); Linux (real-symlink test); premerge suites (PM, decision 493); live paged read (shapes from the peer, not re-measured here).
+- **Noticed, not done:** `hookfail` is not registered in the worker registry, so two probes at once are not counted against the cap.
+
 ## Completion report
 
 - **Work completed:** `cli_worker.py start|send|status|retire --backend agy` (registry row, brief lint, `NNN.jsonl/.stderr.txt/.result.md/.guard/` under `.tmp/cli-jobs/<name>/`, timeout, ledger with stream token counts and agy usage snapshot, concurrency cap, stop file, `--purge-transcript` through `agy_purge.purge_store`); `agy_backend.py`; `hooks/agy_guard.py`; `agy_profiles.json`; `agy_probe.py`; tests `test_agy_guard.py`, `test_cli_worker_agy.py`, double `tests/fake_agy.py`; PM_POLICY rows and Antigravity worker rules; ORCHESTRATION section 4 and 8 lines; README "Antigravity workers"; note N213 + index; `gemini_prompt_header.txt` starts "Reply in English."; `gemini-review.ps1 -Model` default `gemini-4-neon-medium` (listed by `agy models`).

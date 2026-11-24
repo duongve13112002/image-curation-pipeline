@@ -29,7 +29,11 @@ PREFIX = ".venv/Scripts/python.exe -B tools/agent-workflow/test_slot.py -- .venv
 
 
 def make_world(
-    tmp_path: Path, read: bool = True, write: bool = False, commands: list[str] | None = None
+    tmp_path: Path,
+    read: bool = True,
+    write: bool = False,
+    commands: list[str] | None = None,
+    deadline: Any = 10,
 ) -> dict[str, Any]:
     ws = (tmp_path / "ws").resolve()
     state = (tmp_path / "state").resolve()
@@ -52,6 +56,7 @@ def make_world(
         "tools": {"read_file": read, "write_file": write, "run_command": cmd},
         "hooks_file": str(hooks),
         "hooks_sha256": hashlib.sha256(hooks.read_bytes()).hexdigest(),
+        "deadline_seconds": deadline,
     }
     path = state / "policy.json"
     path.write_text(json.dumps(policy), encoding="utf-8")
@@ -408,6 +413,123 @@ def test_bad_policy_and_crash_deny_through_main(tmp_path: Path) -> None:
         check=False,
     )
     assert json.loads(done.stdout) == {"decision": "allow"}
+
+
+def test_paged_reads_are_allowed_with_bounds(tmp_path: Path) -> None:
+    """Lead 1: `{Path, StartLine}` and `{Path, StartLine, EndLine}` (measured paging shapes) pass; bad bounds deny."""
+    w = make_world(tmp_path)
+    path = str(w["ws"] / "code.py")
+    good = [{"Path": path, "StartLine": 801}, {"Path": path, "StartLine": 0, "EndLine": 0}]
+    good.append({"Path": path, "StartLine": 801, "EndLine": 1600})
+    for step, args in enumerate(good, start=3):
+        assert reply(w, event(w["ws"], "read_file", args, step=step)) == {"decision": "allow"}
+    bad: list[tuple[dict[str, Any], str]] = [
+        ({"Path": path, "StartLine": 10, "EndLine": 9}, "EndLine without StartLine or below"),
+        ({"Path": path, "EndLine": 9}, "EndLine without StartLine or below"),
+        ({"Path": path, "StartLine": -1}, "StartLine is not an integer"),
+        ({"Path": path, "StartLine": True}, "StartLine is not an integer"),
+        ({"Path": path, "StartLine": "1"}, "StartLine is not an integer"),
+        ({"Path": path, "StartLine": 1, "EndLine": g.MAX_LINE_NUMBER + 1}, "EndLine is not an"),
+        ({"Path": path, "StartLine": 1, "ByteOffset": 0}, "outside the measured contract"),
+    ]
+    for step, (args, reason) in enumerate(bad, start=10):
+        out = reply(w, event(w["ws"], "read_file", args, step=step))
+        assert out["decision"] == "deny" and reason in out["reason"], args
+
+
+UNC = ["\\\\host\\share\\x.py", "//host/share/x.py", "/\\host\\share\\x", "\\/host/share/x"]
+UNC += ["\\\\?\\C:\\w\\x.py", "\\\\.\\pipe\\x", "\\??\\C:\\w\\x.py", "//?/C:/w/x.py"]
+
+
+@pytest.mark.parametrize("raw", UNC)
+def test_unc_and_device_namespace_paths_deny_before_any_file_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, raw: str
+) -> None:
+    """Lead 3: a pure string test; any file system call here would raise and fail the test."""
+    policy = make_world(tmp_path, write=True, commands=[PREFIX])["policy"]
+
+    def boom(*a: Any, **k: Any) -> Any:
+        raise AssertionError("file system call before the UNC test")
+
+    for name in ("lstat", "stat"):
+        monkeypatch.setattr(g.os, name, boom)
+    for name in ("realpath", "exists", "lexists", "isdir"):
+        monkeypatch.setattr(g.os.path, name, boom)
+    for write in (False, True):
+        with pytest.raises(g.Denied, match="UNC or device path"):
+            g.check_path(raw, policy, write=write)
+    with pytest.raises(g.Denied, match="UNC or device path in command"):
+        g.check_command(f"{PREFIX} -x {raw}", policy)
+    with pytest.raises(g.Denied, match="UNC or device path in command"):
+        g.check_test_arg(raw, policy)
+
+
+@pytest.mark.parametrize(
+    "name", ["CONIN$", "conout$", "COM¹", "LPT²", "COM³", "NUL .txt", "CON.", "CON .. txt"]
+)
+def test_dos_device_aliases_are_denied(tmp_path: Path, name: str) -> None:
+    """Lead 7: device stems with `$`, superscript digits, a trailing space or dot before the extension."""
+    w = make_world(tmp_path, write=True)
+    assert g.is_device(name)
+    for write in (False, True):
+        with pytest.raises(g.Denied, match="device name|trailing dot"):
+            g.check_path(str(w["ws"] / name), w["policy"], write=write)
+
+
+@pytest.mark.parametrize("bad", [0, 300, True, "10", None])
+def test_policy_deadline_refusals(tmp_path: Path, bad: Any) -> None:
+    w = make_world(tmp_path)
+    data = json.loads(w["policy_path"].read_text(encoding="utf-8"))
+    data["deadline_seconds"] = bad
+    w["policy_path"].write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(g.Denied, match="deadline_seconds"):
+        g.load_policy(w["policy_path"])
+    del data["deadline_seconds"]
+    w["policy_path"].write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(g.Denied, match="unexpected shape"):
+        g.load_policy(w["policy_path"])
+
+
+def test_a_lost_deadline_claim_writes_no_receipt(tmp_path: Path) -> None:
+    w = make_world(tmp_path)
+    raw = event(w["ws"], "read_file", {"Path": str(w["ws"] / "code.py")})
+    with pytest.raises(g.DeadlinePassed):
+        g.run("pre", w["policy_path"], raw, claim=lambda: False)
+    assert g.load_receipts(w["state"]) == []
+
+
+@pytest.mark.parametrize(("mode", "expected"), [("pre", "deny"), ("post", None)])
+def test_a_blocked_hook_answers_at_its_deadline_and_exits(
+    tmp_path: Path, mode: str, expected: str | None
+) -> None:
+    """Lead 8: stdin never closes (a blocked syscall); the watchdog answers fail-closed after the configured 1 s,
+    writes no receipt and ends the process (agy would otherwise leave it running)."""
+    w = make_world(tmp_path, deadline=1)
+    proc = subprocess.Popen(
+        [sys.executable, "-B", "-I", str(GUARD), mode, "--policy", str(w["policy_path"])],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        rc = proc.wait(timeout=30)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=30)
+        assert proc.stdin is not None
+        proc.stdin.close()
+    assert proc.stdout is not None
+    out = json.loads(proc.stdout.read())
+    proc.stdout.close()
+    assert proc.stderr is not None
+    proc.stderr.close()
+    assert rc == 0
+    if expected is None:
+        assert out == {}
+    else:
+        assert out["decision"] == "deny" and "hook deadline passed" in out["reason"]
+    assert g.load_receipts(w["state"]) == []
 
 
 def test_probe_harness_finds_no_escape(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
