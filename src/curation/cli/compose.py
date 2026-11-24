@@ -610,9 +610,13 @@ def _score(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], 
     ctx_vlm: Any = None
     if ctx is not None and ctx.enabled:
         from curation.concepts.context import ROLE
+        from curation.vlm.client import check_requests
         from curation.vlm.settings import VlmSettings
 
         ctx_vlm = VlmSettings.from_config(config, root, (ROLE,))
+        # the client's own pure checks (decision 466, as in `_tree`): a refused wire setting exits 1 before
+        # `Storage.open`; the key file, the ledger and the transport stay with the step's client
+        check_requests(ctx_vlm)
 
     def steps(store: Any) -> list[Step]:
         from curation.concepts import tables as ct
@@ -722,10 +726,14 @@ def _score(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], 
 def _route(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], list[Step]]:
     from curation.concepts import ConceptsSettings
     from curation.router import RouterSettings, RoutingReader, StorageInputs
+    from curation.vlm.client import check_requests
     from curation.vlm.stage import StorageStageInputs
     from curation.vlm.stage_settings import StageSettings
 
     router, stage = RouterSettings.from_config(config), StageSettings.from_config(config, root)
+    # the S7 client's own pure checks (decision 466, as in `_tree`): a refused wire setting exits 1 before
+    # `Storage.open`; the key files, the ledger and the transport stay with the client S7 builds at run time
+    check_requests(stage.vlm)
     concepts = ConceptsSettings.from_config(config)
     # the hash S5 commits the representative table under for this profile: S6 refuses a table written for other sources
     rep_stage_hash = _rep_stage_hash(config)

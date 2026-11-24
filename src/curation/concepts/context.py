@@ -39,6 +39,7 @@ from typing import Any
 
 import pyarrow as pa
 
+from curation import cancel
 from curation.decode import STAGE as DECODE_STAGE
 from curation.naturalorder import natural_key
 from curation.profile.enums import CONTEXT_OUTPUTS, CONTEXT_PROMPT_ID, CONTEXT_SCHEMA_ID
@@ -572,9 +573,12 @@ def _run_source(
     blocks = blocks_of(len(plan.targets), ctx.block_folders)
     rep.n_blocks = len(blocks)
     for index, (lo, hi) in enumerate(blocks):
+        shard = block_shard_id(plan.source.id, index)
+        # safe point (`curation.cancel`, decision 466): a recorded stop admits no further block; the blocks committed
+        # stay, the client is closed by its owner (`run_context_stage`) and the step reports the shared interruption
+        cancel.check(f"{STAGE_CONTEXT} {shard}")
         block = plan.targets[lo:hi]
         keys = [plan.chosen[c.folder].key(c.folder, c.folder_name) for c in block]
-        shard = block_shard_id(plan.source.id, index)
         digest = digest_of("context.block.v1", *keys)
         verdict = store.resume_check(STAGE_CONTEXT, shard, hash_, digest)
         if verdict.done and verdict.state is not None:
@@ -601,6 +605,8 @@ def _run_source(
             {FILE_CONTEXT: pa.Table.from_pylist(rows, schema=CONTEXT_SCHEMA)},
         )
         rep.blocks_ran += 1
+        # a stop that withheld a later wave of this block: its paid answers are committed above, now it leaves
+        cancel.check(f"{STAGE_CONTEXT} {shard}")
         if (
             stopped is not None
         ):  # the paid answers are committed above; the unsettled rows wait for the next run
@@ -669,7 +675,19 @@ def _block_rows(
         rows[i] = base
     paid = False
     stopped: str | None = None
+    waves = 0
     while ask:
+        if waves:
+            # safe point before a later wave (the requests past `room`, the re-asks; the first wave is admitted by the
+            # block's own safe point): a recorded stop admits none. After a paid wave the rows go back to be
+            # committed and `_run_source` leaves through `Cancelled`; with nothing paid there is nothing to keep
+            try:
+                cancel.check(f"{STAGE_CONTEXT} wave")
+            except cancel.Cancelled:
+                if not paid:
+                    raise
+                break
+        waves += 1
         room = budget.room()
         if room == 0:
             stopped = f"input.folder_mode.create_context.max_calls {budget.cap} reached"
