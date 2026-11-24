@@ -16,6 +16,8 @@ from curation.decode import DecodePool  # noqa: E402
 if __name__ == "__main__":
     root = Path(sys.argv[1])
     settings = h.settings_of(h.profile_values(root, root / "in"))
-    pool = DecodePool(settings, workers=2)
+    pool = DecodePool(
+        settings, workers=2, scratch=Path(sys.argv[2])
+    )  # a per-test folder, never the checkout's `.tmp`
     print(json.dumps(pool.started_pids()), flush=True)
     time.sleep(600)

@@ -9,7 +9,6 @@ import copy
 import random
 import shutil
 import sys
-import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +20,9 @@ REPO = Path(__file__).resolve().parents[2]
 _GT_TESTS = REPO / "tests" / "ground_truth"
 if str(_GT_TESTS) not in sys.path:
     sys.path.insert(0, str(_GT_TESTS))
+if str(REPO / "tests") not in sys.path:
+    sys.path.insert(0, str(REPO / "tests"))
+from scratch_dirs import make_scratch_dir  # noqa: E402  (T-N209: a directory its parent's ACL covers, not `mkdtemp`'s)
 
 # One short project-local base for every fixture that builds a corpus. A key store path is about 173 characters
 # below the project root (`o/key/calibration/shards/<32 hex>/ground_truth/<32 hex>/<name>.parquet` plus the
@@ -32,8 +34,7 @@ SHORT_ROOTS: list[Path] = []
 
 def short_project_root() -> Path:
     """A fresh, empty project root `<repo>/.tmp/e2e/<8 characters>`; removed at the end of the session (conftest)."""
-    SHORT_BASE.mkdir(parents=True, exist_ok=True)
-    root = Path(tempfile.mkdtemp(prefix="", dir=SHORT_BASE))
+    root = make_scratch_dir(SHORT_BASE, project_root=REPO, name_chars=8)
     SHORT_ROOTS.append(root)
     return root
 

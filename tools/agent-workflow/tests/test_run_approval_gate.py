@@ -7,13 +7,13 @@ import importlib.util
 import json
 import shutil
 import sys
-import tempfile
 from collections.abc import Iterator
 from pathlib import Path
 from types import ModuleType
 from typing import Any
 
 import pytest
+from aw_helpers import load_scratch_dirs
 from hypothesis import given
 from hypothesis import strategies as st
 
@@ -45,7 +45,7 @@ def area() -> Iterator[Path]:
     """A scratch directory inside the project root (the gate refuses manifests outside it)."""
     parent = REPO / ".tmp" / "approval-gate-tests"
     parent.mkdir(parents=True, exist_ok=True)
-    path = Path(tempfile.mkdtemp(dir=parent))
+    path = load_scratch_dirs().make_scratch_dir(parent, project_root=REPO)
     yield path
     shutil.rmtree(path, ignore_errors=True)
 
