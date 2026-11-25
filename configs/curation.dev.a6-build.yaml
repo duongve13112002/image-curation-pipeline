@@ -14,7 +14,9 @@ storage:
   # (about 240 files/s measured once, so about 6 s, times 10), smoke-only, measured in this run.
   # 25/11: 60 s refused the composed_crawl-1 build at 1,412 of 1,417 files (23.5 files/s, cause unmeasured;
   # tasks/active/T-002b-A6.md "Widening, step 4"); 300 s is about 5x that map at that rate. PM decision pending
-  # user review, smoke-only, until T-MAPTO (decision 498) changes the bound to per-unit progress.
+  # user review, smoke-only. Since decision 468 the key bounds one unit (an item or load from its start, fixed;
+  # a source step; queued work, renewed by a same-pool worker start or end only while still live), a looser bound
+  # than the whole map, so 300 s is kept until it is re-measured per unit.
   map_timeout_s: 300
 ground_truth:
   scenarios:   # only split_folder, one instance; the other blocks are switched off (maps merge, so no other key changes)

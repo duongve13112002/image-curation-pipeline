@@ -215,7 +215,14 @@ WAIT_KEYS: tuple[WaitKey, ...] = (
         " (`teardown.await_settled`), the hard-entry sweep (`cli/main.py` `_hard_end`)",
         primitive="lock",
     ),
-    WaitKey("storage.map_timeout_s", "wait", "local ordered map completion notification", primitive="lock"),
+    WaitKey(
+        "storage.map_timeout_s",
+        "wait",
+        "local ordered map, prefetch and read-ahead notification, per unit (decision 468): one item or load from its"
+        " start (fixed), one source step from its call, or queued work from its admission, renewed by a same-pool"
+        " worker start or end only while still live (an expired queue is latched); never the whole map",
+        primitive="lock",
+    ),
     # ---- a sleep (`wait_problem(sleep=True)`, `sleep_limit_s`) or an event wait (`TIMEOUT_MAX`) --------------------
     WaitKey(
         "runtime.vram_check.poll_s",
