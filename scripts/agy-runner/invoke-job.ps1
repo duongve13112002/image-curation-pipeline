@@ -20,7 +20,7 @@ param(
     [Parameter(Mandatory = $true)][ValidatePattern('^[A-Za-z0-9._-]{1,64}$')][string]$Workspace,
     [Parameter(Mandatory = $true)][string]$PromptPath,
     [Parameter(Mandatory = $true)][ValidatePattern('^[A-Za-z0-9._-]{1,64}$')][string]$JobId,
-    [ValidatePattern('^[A-Za-z0-9._-]{1,64}$')][string]$Model = 'gemini-3.8-flash-high',
+    [ValidatePattern('^[A-Za-z0-9._-]{1,64}$')][string]$Model = 'gemini-4-neon-medium',
     [ValidateRange(1, 110)][int]$TimeoutMinutes = 30,
     [ValidatePattern('^$|^[0-9a-f-]{36}$')][string]$Conversation = '',
     [string]$ProjectRoot = '',

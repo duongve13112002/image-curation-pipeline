@@ -16,6 +16,8 @@ extend-ignore = ["E501"]
 # hooks/tool_monitor.py). Hook modules are not listed: they were never first-party. A drift test
 # (tests/test_ruff_config.py) keeps this list equal to the top-level `*.py` files.
 known-first-party = [
+    "agy_backend",
+    "agy_probe",
     "agy_purge",
     "agy_sanitize",
     "anchored_fs",

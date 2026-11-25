@@ -11,6 +11,9 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import replace
 
+from curation.profile.enums import VLM_ARTIFACT_KEY as _VLM_ARTIFACT_KEY
+from curation.profile.enums import VLM_CUT_KEYS, VLM_DIGEST_KEY
+
 from .result import EVIDENCE_VALUES, FitResult, evidence_only
 
 # protocol-bound: {profile key: the only result name allowed to adopt it}
@@ -29,7 +32,10 @@ REFERENCE_ARTIFACT_KEY = "router.reference.artifact"
 # The VLM fit writes the file named by `fit.vlm_artifact` and adopts that name as the overlay value of this key, which is the
 # file S7 reads (T-VLMKINDS); the collection file name in the base profile is never written by the fit. One file holds every
 # request kind's entry, so a refit that changes any entry changes the hash and releases every VLM cut (coarser than a kind, safe).
-VLM_ARTIFACT_KEY = "vlm.stage.calibration_artifact"  # protocol-bound: names the VLM calibration file S7 reads
+# protocol-bound: names the VLM calibration file S7 reads (`profile/enums.py`)
+VLM_ARTIFACT_KEY = _VLM_ARTIFACT_KEY
+# T-VLMCAL (decision 513): {artifact key: the key of its canonical-body digest}; the router keys get theirs in a follow-up
+DIGEST_OF: dict[str, str] = {VLM_ARTIFACT_KEY: VLM_DIGEST_KEY}  # protocol-bound
 SCALE_BOUND: dict[str, str] = {  # protocol-bound: profile key -> key of the artifact it is on the scale of
     "router.present_p_min": ROUTER_ARTIFACT_KEY,
     "router.keyword_present_p_min": ROUTER_ARTIFACT_KEY,
@@ -40,11 +46,8 @@ SCALE_BOUND: dict[str, str] = {  # protocol-bound: profile key -> key of the art
     "router.reference.present_p_min": REFERENCE_ARTIFACT_KEY,
     "router.reference.absent_p_max": REFERENCE_ARTIFACT_KEY,
     "router.reference.candidate_p_min": REFERENCE_ARTIFACT_KEY,
-    "decision.vlm_present_p_min": VLM_ARTIFACT_KEY,
-    "decision.vlm_absent_p_max": VLM_ARTIFACT_KEY,
-    "decision.vlm_candidate_present_p_min": VLM_ARTIFACT_KEY,
-    "decision.vlm_candidate_absent_p_max": VLM_ARTIFACT_KEY,
-    "vlm.keyword_verification.p_min": VLM_ARTIFACT_KEY,
+    # the VLM cuts (one list, `profile/enums.py`: the profile loader checks them against the bound digest, F3)
+    **dict.fromkeys(VLM_CUT_KEYS, VLM_ARTIFACT_KEY),
 }
 
 

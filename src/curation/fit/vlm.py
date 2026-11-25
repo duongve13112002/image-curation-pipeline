@@ -308,19 +308,32 @@ def _kind_fit(
     fits: Mapping[Key, KeyFit], kind: str, role: str, identity: RoleIdentity, group: str
 ) -> tuple[KeyFit | None, str]:
     """The one fitted key of the kind's calibration group in the role's configured mode, or why there is none (never a pool
-    across modes, kinds or groups)."""
-    found = [
-        f
-        for f in fits.values()
-        if f.role == role and f.key[0] == identity.mode and f.key[KEY_FIELDS.index("request_kind")] == group
-    ]
-    if len(found) == 1:
-        return found[0], ""
-    return None, (
-        f"{len(found)} calibrated keys for the {kind!r} requests (calibration group {group!r}, role {role!r}, configured "
-        f"mode {identity.mode!r}); the limit needs exactly one (a limit is never fitted across modes, providers, models "
-        "or request kinds)"
-    )
+    across modes, kinds or groups). Fix round 1 (F4): every other mode S7 expects the answers in (`answer_modes`, a
+    `probe` backend may answer in either) needs its own key too, or S7 refuses the adopted file."""
+
+    def of(mode: str) -> list[KeyFit]:
+        return [
+            f
+            for f in fits.values()
+            if f.role == role and f.key[0] == mode and f.key[KEY_FIELDS.index("request_kind")] == group
+        ]
+
+    found = of(identity.mode)
+    if len(found) != 1:
+        return None, (
+            f"{len(found)} calibrated keys for the {kind!r} requests (calibration group {group!r}, role {role!r}, "
+            f"configured mode {identity.mode!r}); the limit needs exactly one (a limit is never fitted across modes, "
+            "providers, models or request kinds)"
+        )
+    short = [m for m in identity.answer_modes if m != identity.mode and len(of(m)) != 1]
+    if short:
+        return None, (
+            f"no single calibrated key for the {kind!r} requests (calibration group {group!r}, role {role!r}) in the "
+            f"answer mode(s) {', '.join(short)}: S7 expects answers in {', '.join(identity.answer_modes)} and refuses "
+            "a file without an exact entry for each under 'adjudicate'; collect answers in each mode, or resolve the "
+            "backend's vlm.backends.<name>.logprobs so one mode is expected"
+        )
+    return found[0], ""
 
 
 def _group_reasons(left_out: Sequence[Mapping[str, Any]], group: str) -> str:

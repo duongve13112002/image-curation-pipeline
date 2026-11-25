@@ -146,7 +146,7 @@ PROFILES = Path(__file__).resolve().parent / "worker_profiles.json"
 PROFILE_REQUIRED = ("autocompact_window", "ctx_nudge", "cache_ttl")
 PROFILE_OPTIONAL = ("model", "effort")
 CACHE_TTLS = ("5m", "1h")
-BACKENDS = ("claude", "codex")
+BACKENDS = ("claude", "codex", "agy")
 # One JSONL row per worker turn (usage_snapshot.append_ledger); same state directory as the registry.
 LEDGER = ROOT / ".tmp" / "pm-state" / "worker-ledger.jsonl"
 # Turn limit of a Claude worker when `--timeout-minutes` is not given (a Codex worker takes its role's value).
@@ -1291,6 +1291,8 @@ def status_rows(include_retired: bool) -> list[dict[str, Any]]:
             continue
         if w.get("backend") == "codex" and w.get("status") != "retired":
             sibling("codex_backend").require_worker(w)
+        if w.get("backend") == "agy" and w.get("status") != "retired":
+            sibling("agy_backend").require_worker(w)
         row: dict[str, Any] = {
             "name": name,
             "backend": w.get("backend", "claude"),
@@ -1343,7 +1345,8 @@ def format_row(row: dict[str, Any]) -> str:
                 f"active {row['log_idle_minutes']} min ago" + live
             )
     return (
-        f"{row['name']}: {'codex:' if row.get('backend') == 'codex' else ''}{row['model']}/{row['effort']}"
+        f"{row['name']}: {row['backend'] + ':' if row.get('backend') in ('codex', 'agy') else ''}"
+        f"{row['model']}/{row['effort']}"
         f"{'+advisor:' + row['advisor'] if row.get('advisor') else ''} {row['status']} {idle} ctx={context} "
         f"window={window} turns={row['turns']} task={row['label']}"
         f"{' profile=' + row['profile'] if row.get('profile') else ''}{live}"
@@ -1358,20 +1361,27 @@ def launch_turn(
     log: Path,
     timeout_minutes: float,
     stdin_file: Path | None = None,
+    stderr_path: Path | None = None,
 ) -> int:
-    """Run one worker turn's process, its output in `log`; returns the exit code (-9 after a timeout kill).
+    """Run one worker turn's process, its output in `log` (stderr too unless `stderr_path` names its own file);
+    returns the exit code (-9 after a timeout kill).
 
     The recorded PID and creation time make `send` refuse while the child runs, even if this launcher is killed;
     a timeout or an interrupted launcher stops the child's whole process tree (sandbox children included)."""
     try:
         with log.open("w", encoding="utf-8") as out, contextlib.ExitStack() as stack:
             stdin = stack.enter_context(stdin_file.open("rb")) if stdin_file else subprocess.DEVNULL
+            err: Any = (
+                stack.enter_context(stderr_path.open("w", encoding="utf-8"))
+                if stderr_path
+                else subprocess.STDOUT
+            )
             proc = subprocess.Popen(
                 cmd,
                 cwd=worker["cwd"],
                 env=env,
                 stdout=out,
-                stderr=subprocess.STDOUT,
+                stderr=err,
                 stdin=stdin,
                 start_new_session=os.name != "nt",
             )
@@ -1660,6 +1670,153 @@ def run_codex_turn(
     return 0 if ok else 1
 
 
+def agy_cli() -> str:
+    """The agy CLI name from `.agents/project.json` (`agents.antigravity`), refused when disabled or absent."""
+    data = json.loads((ROOT / ".agents" / "project.json").read_text(encoding="utf-8"))
+    entry = (data.get("agents") or {}).get("antigravity")
+    if (
+        not isinstance(entry, dict)
+        or entry.get("enabled") is not True
+        or not isinstance(entry.get("cli"), str)
+    ):
+        raise SystemExit(".agents/project.json: agents.antigravity is not enabled with a cli name")
+    return str(entry["cli"])
+
+
+def agy_busy_elsewhere(data: dict[str, Any], name: str) -> int:
+    return sum(
+        1
+        for other, w in data.items()
+        if other != name
+        and isinstance(w, dict)
+        and w.get("backend") == "agy"
+        and w.get("status") == "busy"
+    )
+
+
+def run_agy_turn(
+    name: str,
+    worker: dict[str, Any],
+    message: str,
+    timeout_minutes: float,
+    log_number: int,
+) -> int:
+    """One agy turn under the guard hook (agy_backend): the turn is ok only when the reply, the exit code and the
+    binding of every recorded tool step to a guard receipt all hold. A stop marker stops every later agy turn."""
+    backend, snap = sibling("agy_backend"), sibling("usage_snapshot")
+    backend.require_worker(worker)
+    ag = worker["agy"]
+    cfg = backend.load_agy_config(Path(ag["config_path"]))
+    job_dir = JOBS / name
+    job_dir.mkdir(parents=True, exist_ok=True)
+    turn = worker.get("turns", 0) + 1
+    log = job_dir / f"{log_number:03d}.jsonl"
+    stderr_log = job_dir / f"{log_number:03d}.stderr.txt"
+    result_file = job_dir / f"{log_number:03d}.result.md"
+    (job_dir / f"{log_number:03d}.prompt.md").write_text(message, encoding="utf-8")
+    try:
+        prepared = backend.prepare_turn(worker, job_dir, log_number, message, ROOT, cfg)
+    except (SystemExit, OSError, ValueError):
+        mark_error(name, "error refused", worker["session_id"])
+        raise
+    settings = worker.get("_usage") or {}
+    before = snap.ledger_usage(
+        snap.antigravity_snapshot(
+            settings.get("antigravity_command"), settings.get("command_timeout_seconds")
+        )
+    )
+    started = time.monotonic()
+    try:
+        cmd = backend.build_command(worker, prepared, timeout_minutes)
+        rc = launch_turn(
+            name,
+            worker,
+            cmd,
+            backend.child_env(os.environ),
+            log,
+            timeout_minutes,
+            stderr_path=stderr_log,
+        )
+    finally:
+        cleanup = backend.finish_turn(prepared)  # the hook file never outlives the turn
+    seconds = time.monotonic() - started
+    parsed = backend.parse_stream(log.read_text(encoding="utf-8", errors="replace"))
+    problems, conversation, reply = backend.judge(rc, parsed, ag["conversation_id"])
+    problems += cleanup
+    denials: list[str] = []
+    try:
+        bound, denials = backend.verify(
+            parsed, backend.guard().load_receipts(prepared["state"]), conversation
+        )
+        problems += bound
+    except (OSError, ValueError) as exc:
+        problems.append(f"guard receipts unreadable: {exc}")
+    if denials:
+        problems.append(f"the guard denied {len(denials)} tool call(s): " + "; ".join(denials))
+    stderr_text = (
+        stderr_log.read_text(encoding="utf-8", errors="replace") if stderr_log.is_file() else ""
+    )
+    errors = [e for s in parsed["steps"].values() for e in s["errors"]]
+    # Never the reply: a review that quotes "403" or "quota" is not an account signal.
+    hits = backend.stop_hits([stderr_text, *parsed["other"], *errors], cfg["stop_markers"])
+    if hits:
+        stop = backend.write_stop(ROOT, name, hits, [stderr_text[-2000:], *parsed["other"][-3:]])
+        problems.append(
+            f"STOP marker {hits} seen: every agy job is stopped ({stop}); report to the user"
+        )
+    if "partial output" in stderr_text:
+        problems.append("partial output reported")
+    ok = not problems
+    result_file.write_text(
+        reply or f"(no agent reply; {'; '.join(problems) or 'empty'}; see {log.name})",
+        encoding="utf-8",
+    )
+    after = snap.ledger_usage(
+        snap.antigravity_snapshot(
+            settings.get("antigravity_command"), settings.get("command_timeout_seconds")
+        )
+    )
+    with RegistryLock():
+        data = load()
+        w = data.get(name)
+        if not isinstance(w, dict) or w.get("session_id") != worker["session_id"]:
+            print(f"worker {name}: registry entry changed during the turn; result not recorded")
+            print(f"result file: {result_file}")
+            return 0 if ok else 1
+        for key in PROCESS_KEYS:
+            w.pop(key, None)
+        w.pop("current_log", None)
+        if conversation and not w["agy"].get("conversation_id"):
+            w["agy"]["conversation_id"] = (
+                conversation  # recorded even for a failed turn: retire purges it
+            )
+        w.update(
+            turns=turn,
+            last_used=now(),
+            status="idle" if ok else f"error rc={rc}",
+            minutes_last_turn=round(seconds / 60, 1),
+            last_problems=problems,
+        )
+        save(data)
+    record_ledger(
+        worker,
+        name,
+        turn,
+        seconds,
+        "ok" if ok else "error: " + "; ".join(problems),
+        backend.ledger_tokens(parsed["usage"]),
+        before,
+        after,
+        "turn",
+    )
+    print(
+        f"worker {name} turn {turn} rc={rc} {'ok' if ok else 'ERROR ' + '; '.join(problems)} "
+        f"conversation={conversation}"
+    )
+    print(f"result file: {result_file}")
+    return 0 if ok else 1
+
+
 def run_turn(
     name: str,
     worker: dict[str, Any],
@@ -1670,6 +1827,8 @@ def run_turn(
 ) -> int:
     if worker.get("backend") == "codex":
         return run_codex_turn(name, worker, message, resume, timeout_minutes, log_number)
+    if worker.get("backend") == "agy":
+        return run_agy_turn(name, worker, message, timeout_minutes, log_number)
     job_dir = JOBS / name
     job_dir.mkdir(parents=True, exist_ok=True)
     turn = worker.get("turns", 0) + 1
@@ -1763,6 +1922,11 @@ def notify(name: str, message: str) -> int:
                 f"worker {name} is a Codex worker: Codex has no PostToolUse hook, so nothing can deliver a message "
                 "during a turn; wait for the turn to end and use send"
             )
+        if w.get("backend") == "agy":
+            raise SystemExit(
+                f"worker {name} is an agy worker: its only hook is the guard, so nothing can deliver a message "
+                "during a turn; wait for the turn to end and use send"
+            )
         hooks = w.get("hooks") or {}
         if hooks.get("ctx_nudge", "off") == "off" and not hooks.get("loop_window"):
             raise SystemExit(
@@ -1801,6 +1965,10 @@ def main() -> int:
     s.add_argument(
         "--codex-config",
         help="codex backend: a local copy of codex_profiles.json (default: the tracked file, whose placeholders are refused)",
+    )
+    s.add_argument(
+        "--agy-config",
+        help="agy backend: a local copy of agy_profiles.json (default: the tracked file; README 'Antigravity workers')",
     )
     s.add_argument(
         "--profile",
@@ -1932,9 +2100,14 @@ def main() -> int:
     if a.cmd in ("start", "send") and a.timeout_minutes is not None and a.timeout_minutes <= 0:
         ap.error("--timeout-minutes must be positive")
     codex_start: dict[str, Any] | None = None
+    agy_start: dict[str, Any] | None = None
     if a.cmd == "start":
+        if a.agy_config and a.backend != "agy":
+            ap.error("--agy-config needs --backend agy")
         if a.backend == "codex":
             codex_start = codex_start_fields(ap, a)
+        elif a.backend == "agy":
+            agy_start = agy_start_fields(ap, a)
         else:
             apply_profile(ap, a)
 
@@ -1993,7 +2166,9 @@ def main() -> int:
                             entry["codex"], str(entry["cwd"]), drop_directory=True
                         ),
                     )
-            if a.purge_transcript:
+            if entry.get("backend") == "agy":
+                failed += agy_retire_cleanup(entry, a.purge_transcript)
+            elif a.purge_transcript:
                 mark = len(
                     failed
                 )  # "no ... found" is printed only when the step recorded no failure
@@ -2038,7 +2213,8 @@ def main() -> int:
 
     message = Path(a.message_file).read_text(encoding="utf-8-sig")
     lint_gate(a.cmd, a.name, message, a.lint_waive)
-    usage_settings = turn_usage_settings(a, codex_start)
+    agy_usage = agy_gates(a, agy_start)  # None unless this is an agy start or send
+    usage_settings = agy_usage if agy_usage is not None else turn_usage_settings(a, codex_start)
     with RegistryLock():
         data = load()
         if a.cmd == "start":
@@ -2067,7 +2243,23 @@ def main() -> int:
                     raise SystemExit(
                         f"--git-guard merge needs --cwd inside a worktree under {worktrees}"
                     )
-            if codex_start is not None:
+            if agy_start is not None:
+                # A fresh binding: no conversation id until the first turn reports one.
+                data[a.name] = {
+                    "backend": "agy",
+                    "session_id": str(uuid.uuid4()),
+                    "model": agy_start["model"],
+                    "effort": sibling("agy_backend").effort_of(agy_start["model"]),
+                    "cwd": str(cwd),
+                    "created": now(),
+                    "turns": 0,
+                    "profile": a.profile,
+                    "timeout_minutes": agy_start["timeout_minutes"],
+                    "autocompact_window": None,
+                    "hooks": {"ctx_nudge": "off", "loop_window": 0, "task_file": task_file},
+                    "agy": agy_start,
+                }
+            elif codex_start is not None:
                 # A fresh binding: new registry id, no thread id until the first turn reports one (a retired name
                 # restarted never resumes its predecessor's thread).
                 data[a.name] = {
@@ -2093,6 +2285,16 @@ def main() -> int:
                 raise SystemExit(f"worker {a.name} is not available")
             if w.get("backend") == "codex":
                 sibling("codex_backend").require_worker(w)
+            if w.get("backend") == "agy":
+                sibling("agy_backend").require_worker(w)
+                if not w["agy"].get("conversation_id"):
+                    raise SystemExit(
+                        f"worker {a.name} recorded no conversation id: not resumable; retire it"
+                    )
+                if a.effort:
+                    raise SystemExit(
+                        "--effort does not apply to agy workers: the model id carries the effort"
+                    )
             running = live_processes(w)
             if running:
                 raise SystemExit(
@@ -2114,7 +2316,7 @@ def main() -> int:
                     else a.effort
                 )
             ttl_minutes = 60 if w.get("cache_ttl", "1h") == "1h" else 5
-            if w.get("last_used") and w.get("backend") != "codex":
+            if w.get("last_used") and w.get("backend") not in ("codex", "agy"):
                 idle_minutes = (
                     dt.datetime.now() - dt.datetime.fromisoformat(w["last_used"])
                 ).total_seconds() / 60
@@ -2126,6 +2328,16 @@ def main() -> int:
                         f"resume rewrites about {w.get('context_tokens')} tokens"
                     )
         w = data[a.name]
+        if w.get("backend") == "agy":
+            limit = sibling("agy_backend").load_agy_config(Path(w["agy"]["config_path"]))[
+                "max_concurrent_jobs"
+            ]
+            if agy_busy_elsewhere(data, a.name) >= limit:
+                if a.cmd == "start":
+                    del data[a.name]
+                raise SystemExit(
+                    f"{limit} agy job(s) already run (agy.max_concurrent_jobs, decision 484); wait"
+                )
         log_number = next_log_number(JOBS / a.name, w.get("turns", 0))
         for key in (
             PROCESS_KEYS
@@ -2234,6 +2446,79 @@ def codex_gates(worker: dict[str, Any]) -> None:
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
     backend.startup_check(worker, ROOT, env)
+
+
+def agy_start_fields(ap: argparse.ArgumentParser, a: argparse.Namespace) -> dict[str, Any]:
+    """Validated `agy` block of a new agy worker: a role of agy_profiles.json, --model/--timeout-minutes on top."""
+    backend = sibling("agy_backend")
+    for attr, default in (*CLAUDE_ONLY_FLAGS, ("codex_config", None)):
+        if getattr(a, attr) != default:
+            ap.error(f"--{attr.replace('_', '-')} does not apply to agy workers")
+    if a.effort:
+        ap.error("--effort does not apply to agy workers: the model id carries the effort")
+    if not a.profile:
+        ap.error("--backend agy needs --profile <role of agy_profiles.json>")
+    config_path = Path(a.agy_config).resolve() if a.agy_config else None
+    cfg = backend.load_agy_config(config_path)
+    cwd = Path(a.cwd).resolve()
+    overrides = {"model": a.model, "timeout_minutes": a.timeout_minutes}
+    return dict(backend.resolve_worker(cfg, a.profile, cwd, config_path, agy_cli(), overrides))
+
+
+def agy_gates(a: argparse.Namespace, agy_start: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Refusals of an agy start or send before any registry change: the stop file (decision 484), the tested CLI
+    version, a clean workspace. Returns the ledger settings (the tracked `usage` block), or None for other workers."""
+    backend = sibling("agy_backend")
+    if agy_start is not None:
+        worker: dict[str, Any] = {"agy": agy_start}
+    else:
+        entry = load().get(a.name) if a.cmd == "send" else None
+        if (
+            not isinstance(entry, dict)
+            or entry.get("backend") != "agy"
+            or entry.get("status") == "retired"
+        ):
+            return None
+        backend.require_worker(entry)
+        worker = entry
+    backend.check_stop(ROOT)
+    cfg = backend.load_agy_config(Path(worker["agy"]["config_path"]))
+    backend.check_version(worker["agy"]["exe"], cfg["tested_version"])
+    backend.preflight(worker, ROOT, JOBS)
+    try:
+        return dict(sibling("codex_backend").load_usage_settings(None))
+    except SystemExit as exc:
+        print(f"WARNING: no ledger for this turn ({exc})", file=sys.stderr)
+        return {}
+
+
+def agy_retire_cleanup(entry: dict[str, Any], purge: bool) -> list[str]:
+    """Retire of an agy worker: a leftover hook file or brief folder of an interrupted turn is reported (never
+    deleted blindly: it may not be ours); with --purge-transcript the recorded conversation is deleted by exact id."""
+    backend = sibling("agy_backend")
+    failed: list[str] = []
+    try:
+        backend.require_worker(entry)
+    except SystemExit as exc:
+        print(f"agy cleanup skipped: {exc}")
+        return failed
+    ws = Path(entry["agy"]["workspace"])
+    for parts in (backend.HOOKS_FILE, backend.BRIEF_DIR):
+        if os.path.lexists(ws.joinpath(*parts)):
+            failed.append(
+                f"{ws.joinpath(*parts)}: left by an interrupted turn; check and remove it by hand"
+            )
+    if purge:
+        conversation = entry["agy"].get("conversation_id")
+        if not conversation:
+            print("no agy conversation recorded; nothing to purge")
+            return failed
+        out: list[str] = []
+        code = backend.purge_conversation(conversation, entry.get("session_id", ""), out)
+        print("\n".join(out))
+        if code not in (0, 1):
+            failed.append(f"agy conversation {conversation}: purge exit {code}")
+    return failed
 
 
 def turn_usage_settings(

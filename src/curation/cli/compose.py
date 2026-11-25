@@ -801,8 +801,22 @@ def decision_inputs(
     check (d) share, so the three cannot hash different inputs (T-E2EAPPLY). `decide` and the review chains compute
     `rep_stage_hash` once at composition time and pass it, so an S5 key refusal surfaces before the store is opened; a
     caller that passes none (the apply command) gets it computed here."""
-    from curation.decision import StorageDecisionInputs
+    from curation.decision import DecisionInputError, StorageDecisionInputs
+    from curation.vlm.errors import VlmConfigError
+    from curation.vlm.stage import expected_stage_hash
+    from curation.vlm.stage_calibration import USE_COLLECT, VLM_USE_KEY
+    from curation.vlm.stage_settings import StageSettings, vlm_binding_of
 
+    try:
+        binding = vlm_binding_of(config)
+    except VlmConfigError as exc:
+        raise DecisionInputError(str(exc)) from exc
+    if binding.use == USE_COLLECT:
+        # T-VLMCAL (decision 513): a collection profile's S7 rows carry no probability; decisions never stand on them
+        raise DecisionInputError(
+            f"{VLM_USE_KEY} is {USE_COLLECT!r}: decisions read only an adjudicating profile (the fit overlay sets the "
+            "fitted file, its digest and 'adjudicate'); read-only replays of the collection profile run in `fit`"
+        )
     hooks = lazy_hooks(store, config)  # None under eager: the reader is then exactly the one it was
     rep = _rep_stage_hash(config) if rep_stage_hash is None else rep_stage_hash
     routing = None
@@ -820,6 +834,10 @@ def decision_inputs(
         rep_stage_hash=rep,
         lazy=None if hooks is None else hooks.decided,
         routing=routing,
+        vlm_binding=binding,
+        # fix round 1 (F1/G1): every committed S7 chunk is checked against the stage hash this profile's S7 settings give
+        # (the project root is the store's; the settings' root enters no hash)
+        vlm_stage_hash=lambda: expected_stage_hash(StageSettings.from_config(config, store.project_root)),
     )
 
 
