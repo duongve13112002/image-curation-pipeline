@@ -26,6 +26,7 @@ from curation.external import ExternalCommand
 from curation.gpu_pass import channel as channels
 from curation.gpu_pass import devices
 from curation.gpu_pass import run as run_mod
+from curation.gpu_pass.bounds import WorkerBounds
 from curation.gpu_pass.channel import ResultChannel
 from curation.gpu_pass.devices import VramReading
 from curation.gpu_pass.errors import DeviceBusy, DeviceUnavailable, GpuPassError, VramNotReturned
@@ -416,7 +417,7 @@ def _teardown_on_a_thread(
     results: Any, launcher: Any
 ) -> tuple[teardown.Body, run_mod.PassReport, ResultChannel]:
     report = run_mod.PassReport("hash")
-    channel = ResultChannel(results, STOP_S, 0.5)
+    channel = ResultChannel(results, WorkerBounds(0.5, STOP_S, 0.5, 0.5))
     body = teardown.Body("r4-teardown", lambda: run_mod.teardown({}, channel, launcher, STOP_S, report))
     body.start()
     return body, report, channel
@@ -458,7 +459,7 @@ def test_r4_the_configured_worker_stop_bounds_each_wait_for_the_late_read() -> N
     results = TornQueue(ends=False)
     started = time.monotonic()
     try:
-        channel = ResultChannel(results, STOP_S, stop_s)
+        channel = ResultChannel(results, WorkerBounds(stop_s, STOP_S, stop_s, stop_s))
         with pytest.raises(GpuPassError, match=str(channel.reader_id)):
             run_mod.teardown({}, channel, ProcessLauncher(), STOP_S, run_mod.PassReport("hash"))
         elapsed = time.monotonic() - started
@@ -1071,7 +1072,7 @@ def test_d2_received_values_are_opaque_through_the_return_of_teardown(terminal: 
 
     results.get_nowait = get_message  # type: ignore[method-assign]
     report = run_mod.PassReport("hash")
-    channel = ResultChannel(results, STOP_S, 0.5)
+    channel = ResultChannel(results, WorkerBounds(0.5, STOP_S, 0.5, 0.5))
     calls.clear()
     try:
         run_mod.teardown({}, channel, ProcessLauncher(), STOP_S, report)

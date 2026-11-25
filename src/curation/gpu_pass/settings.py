@@ -33,6 +33,8 @@ from curation.profile.paths import secret_may_travel
 from curation.profile.sentinels import Sentinel
 from curation.profile.waits import local_interval
 
+from .bounds import WorkerBounds
+
 # protocol-bound: the slots of this task (docs/stages/S2-gpu-pass.md) and what each one writes. `signal` is the
 # `scores.signal` value of a head (contracts/README.md); the main embedding and the copy descriptor have their own tables.
 EMBEDDING_ADAPTERS = GPU_VECTOR_ADAPTERS  # the text adapters are S3's, never a slot of S2
@@ -263,6 +265,9 @@ class GpuPassSettings:
     profiling_sample_s: float | None
     teardown_timeout_s: float
     worker_stop_s: float
+    # T-GPUSTART (decision 520): worker admission to adoption, and kill or exit to reaped with VRAM back
+    worker_start_timeout_s: float
+    worker_exit_timeout_s: float
     shard_timeout_s: float
     slots: tuple[SlotSpec, ...]
     # `gpu_pass.schedule.mode` (T-030 Part 3). eager: `slots` holds every enabled slot. lazy: `slots` holds the early
@@ -361,6 +366,8 @@ class GpuPassSettings:
                 runtime.get("teardown_timeout_s"), "runtime.teardown_timeout_s", GpuPassConfigError
             ),
             worker_stop_s=_number(gp, "gpu_pass", "worker_stop_s"),
+            worker_start_timeout_s=_number(gp, "gpu_pass", "worker_start_timeout_s"),
+            worker_exit_timeout_s=_number(gp, "gpu_pass", "worker_exit_timeout_s"),
             shard_timeout_s=_number(gp, "gpu_pass", "shard_timeout_s"),
             slots=early,
             schedule_mode=mode,
@@ -396,6 +403,13 @@ class GpuPassSettings:
         for slot in self.slots:
             seen.setdefault(slot.model.model_id, slot.model)
         return tuple(seen.values())
+
+    @property
+    def worker_bounds(self) -> WorkerBounds:
+        """The lifecycle bounds of the S2 workers (T-GPUSTART): never the CPU clock alone."""
+        return WorkerBounds(
+            self.worker_start_timeout_s, self.worker_stop_s, self.worker_exit_timeout_s, self.teardown_timeout_s
+        )
 
     def hash_view(self) -> dict[str, Any]:
         """The values that change a result; hashed into the stage hash (docs/execution.md#stage-hash). Devices,

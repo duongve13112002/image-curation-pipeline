@@ -20,6 +20,7 @@ from curation.storage.pool import detached_failure
 from curation.teardown import copy_diagnostic
 
 from . import stdio
+from .bounds import WorkerBounds
 from .errors import GpuPassError
 from .launch import WorkerLauncher, launch_slot
 
@@ -54,21 +55,21 @@ class WorkerLane:
         self.ended = False
         self.revoked = False
         self.retire_at: float | None = None
-        self.interval = 0.0
+        self.bounds: WorkerBounds | None = None
         self.closing = False
         self.error: BaseException | None = None
         self.thread_id = 0
         self.release_failure: BaseException | None = None
         self.release_error = ""
 
-    def start(self, make_args: Callable[[], Any], results: Any, interval: float) -> None:
-        self.interval = interval
+    def start(self, make_args: Callable[[], Any], results: Any, bounds: WorkerBounds) -> None:
+        # T-GPUSTART: admission + `worker_start_timeout_s`; a recorded stop shortens it to stop + the CPU clock
+        self.bounds = bounds
         admitted = time.monotonic()
         self.thread_id = _thread.start_new_thread(self._serve, (make_args, results))
         with cancel.publications:
             while not self.started and not self.ended:
-                cutoff = cancel.stop_cutoff(interval, admitted=admitted)
-                assert cutoff is not None
+                cutoff = bounds.start_cutoff(admitted)
                 if not cancel.wait_due(cancel.publications, cutoff):
                     self.retire_at = cutoff
                     self.kill()
@@ -188,7 +189,7 @@ class WorkerLane:
         if not self.relay_pending():
             return True
         assert self.child is not None and self.child.exit_observed_at is not None
-        cutoff = self.child.exit_observed_at + self.interval
+        cutoff = self.child.exit_observed_at + self._exit_s()
         self.retire_at = min(cutoff, self.retire_at) if self.retire_at is not None else cutoff
         if time.monotonic() >= self.retire_at:
             raise GpuPassError(f"unsettled result relay for worker {self.wid} pid {self.pid}")
@@ -196,12 +197,16 @@ class WorkerLane:
 
     def kill(self) -> None:
         if self.retire_at is None:
-            self.retire_at = time.monotonic() + self.interval
+            self.retire_at = time.monotonic() + self._exit_s()
         self.revoked = True
         if self.child is not None:
             self.child.limit_status(self.retire_at)
             self.child.kill()
         self.release()
+
+    def _exit_s(self) -> float:
+        # kill or exit to reaped and relay drained (`worker_exit_timeout_s`); a lane never started has no window
+        return self.bounds.exit_s if self.bounds is not None else 0.0
 
     def retirement_expired(self) -> bool:
         return self.retire_at is not None and time.monotonic() >= self.retire_at and self.is_alive()

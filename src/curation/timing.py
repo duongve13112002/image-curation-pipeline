@@ -209,6 +209,8 @@ class UtilizationSampler:
     early_exit: int | None = None  # the return code when the child had exited before `stop` (never expected)
 
     teardown_timeout_s: float | None = None
+    # T-GPUSTART (decision 520): the stage start key (`gpu_pass.worker_start_timeout_s`) bounds the spawn
+    start_timeout_s: float | None = None
     _command: ExternalCommand | None = None
     _sealed: ExternalSnapshot | None = None
     _stop_deadline: float | None = None
@@ -264,6 +266,8 @@ class UtilizationSampler:
             raise RuntimeError("the sampler is already started")
         if self.teardown_timeout_s is None:
             raise ValueError("runtime.teardown_timeout_s must be supplied before sampler start")
+        if self.start_timeout_s is None:
+            raise ValueError("gpu_pass.worker_start_timeout_s must be supplied before sampler start")
         argv = self.argv()
         command = ExternalCommand(
             "GPU utilization sampler", {"stdout": partial(self._samples.read, self.clock)}
@@ -271,7 +275,7 @@ class UtilizationSampler:
         self._command = command
         popen = self.popen
         command.start(argv[0], lambda: popen(external_argv(argv)))
-        command.wait_started(self.teardown_timeout_s)
+        command.wait_started(self.teardown_timeout_s, start_s=self.start_timeout_s)
         self.pid = command.snapshot(0.0).pid
 
     @property

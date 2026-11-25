@@ -212,6 +212,8 @@ def gp_values(root: Path, **overrides: Any) -> dict[str, Any]:
             "schedule": {"mode": "eager"},
             "shard_timeout_s": 300,  # test-only: the clock includes a cold spawned worker's model load, 60 s flaked under load
             "worker_stop_s": 10,
+            "worker_start_timeout_s": 10,  # test-only: generous, a loaded CI spawn stays inside it
+            "worker_exit_timeout_s": 10,  # test-only
             "heads": {
                 "iqa": {"enabled": True, "model": "topiq-nr"},
                 "nsfw_level": {"enabled": True, "model": "freepik-nsfw"},

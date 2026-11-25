@@ -1101,11 +1101,14 @@ def test_d1_an_interrupted_worker_join_never_skips_another_worker_and_a_live_wor
             return handles[args.worker_id]
 
     launcher = Launcher()
-    results = ResultChannel.open("fixture", launcher, 0.01, 0.25)
+    from curation.gpu_pass.bounds import WorkerBounds
+
+    bounds = WorkerBounds(0.25, 0.01, 0.25, 0.25)  # test-only: start, stop, exit, teardown
+    results = ResultChannel.open("fixture", launcher, bounds)
     workers = {}
     for wid in range(len(handles)):
         lane = WorkerLane("fixture", "fixture", wid, launcher)
-        lane.start(partial(SimpleNamespace, worker_id=wid), results.raw, 0.25)
+        lane.start(partial(SimpleNamespace, worker_id=wid), results.raw, bounds)
         workers[wid] = gp_run.Worker(lane, lane)
     report = gp_run.PassReport("h")
     with pytest.raises(KeyboardInterrupt):

@@ -15,7 +15,6 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 
-from curation import cancel
 from curation.gpu_pass import devices
 from curation.gpu_pass.devices import VramProbe, VramReading
 from curation.gpu_pass.errors import GpuPassError
@@ -82,9 +81,8 @@ def vram_guard(
         if check.after_must_match_baseline:
             gc.collect()  # a searcher in a reference cycle would otherwise still hold its device memory
             try:
-                now = time.monotonic()
-                stop = cancel.first_stop()
-                deadline = (min(now, stop) if stop is not None else now) + gpu.teardown_timeout_s
+                # T-GPUSTART (decision 520): the VRAM return window is the GPU exit key, never the CPU clock
+                deadline = time.monotonic() + gpu.worker_exit_timeout_s
                 record.after = devices.observe_probe(
                     "dedup",
                     "VRAM return query",

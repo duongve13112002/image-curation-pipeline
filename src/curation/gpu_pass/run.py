@@ -299,9 +299,7 @@ def _run_pass(
     else:
         chosen = [None] * min(settings.cpu_processes, len(pending))
     the_launcher = launcher or ProcessLauncher()
-    results = ResultChannel.open(
-        spec.stage, the_launcher, settings.worker_stop_s, settings.teardown_timeout_s
-    )
+    results = ResultChannel.open(spec.stage, the_launcher, settings.worker_bounds)
     workers: dict[int, Worker] = {}
     primary: BaseException | None = None
     sampler: UtilizationSampler | None = None
@@ -330,7 +328,7 @@ def _run_pass(
                 spec=spec if spec.selected_only else None,
                 writer_session=store.authority.session,
             )
-            lane.start(make_args, results.raw, settings.teardown_timeout_s)
+            lane.start(make_args, results.raw, settings.worker_bounds)
             if lane.pid is not None:
                 report.pids.append(lane.pid)
         drive(
@@ -356,12 +354,15 @@ def _run_pass(
             and bool(baseline)
             and the_probe is not None
         )
-        now = time.monotonic()
-        origin = cancel.first_stop()
-        deadline = min(now, origin if origin is not None else now) + settings.teardown_timeout_s
+        # T-GPUSTART: the worker step is bounded by the stage keys (`WorkerBounds`); the VRAM return gets
+        # `worker_exit_timeout_s` from its own start; the CPU steps after the worker step share one CPU clock
+        # (`runtime.teardown_timeout_s`) anchored where the worker step ended, as the whole sequence was before
+        anchor: list[float] = []
 
         def cutoff() -> float:
-            return min(deadline, results.settle_deadline) if results.settle_deadline is not None else deadline
+            if not anchor:
+                anchor.append(time.monotonic() + settings.teardown_timeout_s)
+            return anchor[0]
 
         seq = Teardown(primary, report.secondary)
         try:
@@ -376,7 +377,11 @@ def _run_pass(
                         "VRAM check",
                         lambda: (
                             check_vram_returned(
-                                report, the_probe, baseline, check.tolerance_mb, deadline=cutoff()
+                                report,
+                                the_probe,
+                                baseline,
+                                check.tolerance_mb,
+                                deadline=time.monotonic() + settings.worker_exit_timeout_s,
                             )
                             if vram
                             else None
@@ -692,6 +697,7 @@ def _make_sampler(
         return None
     if sampler is not None:
         sampler.teardown_timeout_s = settings.teardown_timeout_s
+        sampler.start_timeout_s = settings.worker_start_timeout_s  # decision 520: the stage start key
     else:
         report.sampler_note = "gpu_pass.profiling.sample_s is set but nvidia-smi was not found: no samples"
     return sampler
@@ -824,11 +830,12 @@ def _settle_stage(
     workers: dict[int, Worker], results: ResultChannel, launcher: WorkerLauncher, report: PassReport
 ) -> None:
     """Issue every eligible signal before observing any individual outcome."""
-    now = time.monotonic()
-    origin = cancel.first_stop()
-    deadline = min(origin, now) + results.interval if origin is not None else now + results.interval
+    # T-GPUSTART: a live worker is killed at the graceful cutoff (`worker_stop_s`, or stop + the CPU clock), then
+    # reaped, its relay drained and the queue released within `worker_exit_timeout_s` after it
+    # (a lane killed earlier keeps its own `retire_at`, which is earlier than this deadline)
+    graceful = results.bounds.graceful_cutoff(time.monotonic())
+    deadline = graceful + results.bounds.exit_s
     lanes = [w.handle for w in workers.values() if isinstance(w.handle, WorkerLane)]
-    deadline = min([deadline, *(lane.retire_at for lane in lanes if lane.retire_at is not None)])
     with results.condition:
         if results.settle_deadline is not None:
             while not results.settled:
@@ -839,7 +846,7 @@ def _settle_stage(
             return
         results.settle_deadline = deadline
     try:
-        _finish_stage(lanes, results, launcher, report, deadline)
+        _finish_stage(lanes, results, launcher, report, graceful, deadline)
     except BaseException as exc:
         # custody keeps a detached copy, never the raised instance
         results.settle_failure = copy_diagnostic(exc)
@@ -855,9 +862,9 @@ def _finish_stage(
     results: ResultChannel,
     launcher: WorkerLauncher,
     report: PassReport,
+    graceful: float,
     deadline: float,
 ) -> None:
-    graceful = min(deadline, time.monotonic() + results.grace)
     for lane in lanes:
         if lane.started and not lane.revoked:
             lane.put_stop()

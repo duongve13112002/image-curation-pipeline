@@ -181,9 +181,8 @@ def _run(argv: list[str], timeout_s: float, *, teardown_s: float | None = None) 
         stop_interval = teardown_s
         stop = cancel.first_stop()
         if scope is not None and scope.cleanup and stop is not None:
-            # A return check admitted during cleanup may read in its remaining absolute budget.
-            if teardown_s is not None:
-                deadline = min(deadline, stop + teardown_s)
+            # A return check admitted during cleanup may read in its remaining absolute budget: the caller's close
+            # deadline (the GPU exit key, T-GPUSTART decision 520), never shortened to stop + the CPU clock.
             if time.monotonic() >= deadline:
                 raise DeviceUnavailable("VRAM query was not started before the teardown cutoff")
             stop_interval = None

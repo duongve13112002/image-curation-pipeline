@@ -269,6 +269,32 @@ WAIT_KEYS: tuple[WaitKey, ...] = (
         primitive="process",
     ),
     WaitKey(
+        "gpu_pass.worker_start_timeout_s",
+        "process",
+        "worker admission to adoption (`WorkerLane.start`, gpu_pass/custody.py) and the sampler spawn"
+        " (`ExternalCommand.wait_started`); T-GPUSTART",
+        primitive="process",
+    ),
+    WaitKey(
+        "gpu_pass.worker_exit_timeout_s",
+        "process",
+        "kill or exit to reaped, result relay drained and queue released (`_finish_stage`, gpu_pass/run.py), then"
+        " the VRAM return check (S2 and S4 `dedup/vram.py`); T-GPUSTART",
+        primitive="process",
+    ),
+    WaitKey(
+        "concepts.run.worker_start_timeout_s",
+        "process",
+        "the same start as gpu_pass.worker_start_timeout_s (concepts/schedule.py)",
+        primitive="process",
+    ),
+    WaitKey(
+        "concepts.run.worker_exit_timeout_s",
+        "process",
+        "the same exit and VRAM return as gpu_pass.worker_exit_timeout_s (concepts/schedule.py)",
+        primitive="process",
+    ),
+    WaitKey(
         "review.agents.providers.<n>.timeout_s",
         "process",
         "`Popen.wait(timeout=)` of one agent CLI job (review/process.py)",

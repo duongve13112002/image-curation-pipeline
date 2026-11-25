@@ -68,7 +68,9 @@ def received_exit(index: int) -> None:
             payloads = [None, 0, 7, False, True, Integer(7), "fixture exit diagnostic", Hostile()]
             raise SystemExit(payloads[index])
 
-    channel = ResultChannel(RawExit(), 5, 5)
+    from curation.gpu_pass.bounds import WorkerBounds
+
+    channel = ResultChannel(RawExit(), WorkerBounds(5, 5, 5, 5))  # test-only bounds
     try:
         channel.drain(time.monotonic() + 5)
     finally:

@@ -43,6 +43,9 @@ class RunSettings:
     score_block: int
     shard_timeout_s: float
     worker_stop_s: float
+    # T-GPUSTART (decision 520): worker admission to adoption, and kill or exit to reaped with VRAM back
+    worker_start_timeout_s: float
+    worker_exit_timeout_s: float
     # T-RESOPT-CONCEPTS (decision 296): true runs every S3 node as soon as the nodes it reads are done; false runs one
     # node at a time in the canonical (source, phase) order on the same pool (the serial reference)
     overlap: bool
@@ -220,6 +223,8 @@ class ConceptsSettings:
                 score_block=_int(run, "concepts.run", "score_block", 1),
                 shard_timeout_s=_number(run, "concepts.run", "shard_timeout_s"),
                 worker_stop_s=_number(run, "concepts.run", "worker_stop_s"),
+                worker_start_timeout_s=_number(run, "concepts.run", "worker_start_timeout_s"),
+                worker_exit_timeout_s=_number(run, "concepts.run", "worker_exit_timeout_s"),
                 overlap=_bool(run, "concepts.run", "overlap"),
                 parent_threads=_int(run, "concepts.run", "parent_threads", 1),
             ),

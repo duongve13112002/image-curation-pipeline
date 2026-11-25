@@ -168,7 +168,9 @@ def test_teardown_keeps_done_once() -> None:
 
     raw = Tail()
     raw.put(("done", 0, ShardResult("test-shard", "s", 0, attempt_id="a" * 32)))
-    results = ResultChannel(raw, 0.05, 0.2)
+    from curation.gpu_pass.bounds import WorkerBounds
+
+    results = ResultChannel(raw, WorkerBounds(0.2, 0.05, 0.2, 0.2))  # test-only bounds
     launcher = SimpleNamespace(close_queue=lambda raw: None)
     report = PassReport("test")
     try:
