@@ -26,6 +26,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tomllib
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -416,26 +417,48 @@ def _relativized(value: Any, subs: list[tuple[re.Pattern[str], str]]) -> Any:
     return value
 
 
-def interpreter_identity(cx: dict[str, Any], wt: Path) -> dict[str, Any]:
-    """R4-2: the test interpreter as it runs, which the root limiter starts UNSANDBOXED: the venv entry, the file it
-    resolves to (links followed) and its bytes, and the venv's launcher targets (`pyvenv.cfg` `home` and
-    `executable`, PEP 405; the Windows venv redirector starts `home`'s interpreter). Each resolves outside the
-    workspace, else refused. Checked at admission (in the digest) and again just before each launch."""
-    venv = Path(cx["venv_dir"])
-    _, python = codex().venv_layout(venv)
-    real = Path(os.path.realpath(python))
-    outside_worktree(real, wt, "test interpreter")
+def _started_file(path: Path, wt: Path, owner: str) -> dict[str, Any]:
+    """R5-2: a file the test launch starts, bound as it runs: links followed (`realpath`), outside the workspace, a
+    regular file, its size and bytes."""
+    real = Path(os.path.realpath(path))
+    outside_worktree(real, wt, owner)
     try:
         st = os.stat(real)
     except OSError as exc:
-        refuse(f"test interpreter {python}: not inspectable ({type(exc).__name__})")
+        refuse(f"{owner} {path}: not inspectable ({type(exc).__name__})")
     if not stat.S_ISREG(st.st_mode):
-        refuse(f"test interpreter {python}: not a regular file")
+        refuse(f"{owner} {path}: not a regular file")
+    return {"path": str(path), "real": str(real), "size": st.st_size, "sha256": _sha256(real)}
+
+
+def _absent(path: Path, owner: str) -> bool:
+    """Only `FileNotFoundError` is absence; any other inspection error refuses (the R4-3 rule)."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return True
+    except OSError as exc:
+        refuse(f"{owner} {path}: not inspectable ({type(exc).__name__})")
+    return False
+
+
+def interpreter_identity(cx: dict[str, Any], wt: Path) -> dict[str, Any]:
+    """R4-2, R5-2: the test interpreter as it runs, which the root limiter starts UNSANDBOXED: the venv entry and
+    every file it starts, each by `_started_file` (realpath outside the workspace, size, sha256). The venv's
+    launcher targets (`pyvenv.cfg` `home` and `executable`, PEP 405) resolve outside the workspace; on Windows the
+    venv redirector starts `home\\<entry name>` (experiment, task file "Fix round 5"), a file bound like the entry;
+    an `executable` target is bound the same way. A `pyvenv.cfg` beside the entry, which `site.py` reads first
+    (CPython 3.12 `Lib/site.py:517-524`) and `venv` never writes, is refused. Checked at admission (in the digest)
+    and again just before each launch (`recheck_launch`)."""
+    venv = Path(cx["venv_dir"])
+    _, python = codex().venv_layout(venv)
+    entry = _started_file(python, wt, "test interpreter")
+    if not _absent(python.parent / "pyvenv.cfg", "test interpreter pyvenv.cfg"):
+        refuse(f"test interpreter: a pyvenv.cfg beside {python} is never inspected; remove it")
     config = venv / "pyvenv.cfg"
     targets: list[str] = []
-    try:
-        os.lstat(config)
-    except FileNotFoundError:
+    started: list[dict[str, Any]] = []
+    if _absent(config, "test interpreter pyvenv.cfg"):
         config_sha = None
     else:
         _plain_file(config, "test interpreter pyvenv.cfg")
@@ -443,19 +466,39 @@ def interpreter_identity(cx: dict[str, Any], wt: Path) -> dict[str, Any]:
         config_sha = hashlib.sha256(data).hexdigest()
         for line in data.decode("utf-8", "replace").splitlines():
             key, sep, value = line.partition("=")
+            key = key.strip().casefold()
             # protocol-bound: the PEP 405 keys a venv launcher reads to find the interpreter it starts
-            if sep and key.strip().casefold() in VENV_LAUNCHER_KEYS:
+            if sep and key in VENV_LAUNCHER_KEYS:
                 target = Path(value.strip())
                 target = (target if target.is_absolute() else venv / target).resolve()
                 outside_worktree(target, wt, "test interpreter launcher target")
                 targets.append(str(target))
+                owner = "test interpreter launcher target"
+                if key == "executable":
+                    started.append(_started_file(target, wt, owner))
+                # protocol-bound: the Windows venv redirector starts `home` joined with its own file name
+                elif os.name == "nt":
+                    started.append(_started_file(target / python.name, wt, owner))
     return {
         "python": str(python),
-        "real": str(real),
-        "sha256": _sha256(real),
+        "real": entry["real"],
+        "sha256": entry["sha256"],
+        "size": entry["size"],
         "pyvenv_sha256": config_sha,
         "targets": targets,
+        "started": started,
     }
+
+
+def recheck_launch(
+    cfg: dict[str, Any], root: Path, cx: dict[str, Any], wt: Path, launch: dict[str, Any]
+) -> None:
+    """R4-2, R5 (X5): just before the probe and before every test step, the files that launch starts unsandboxed
+    (interpreter) and the sandbox itself (Codex executable and config) must still be the admitted bytes."""
+    if interpreter_identity(cx, wt) != launch["interpreter"]:
+        refuse("the test interpreter changed after admission (R4-2); the cycle stopped")
+    if _codex_binding(cfg, root, cx) != launch["codex"]:
+        refuse("the Codex executable or config changed after admission (R5); the cycle stopped")
 
 
 def launch_form(cfg: dict[str, Any], root: Path, cx: dict[str, Any], wt: Path) -> dict[str, Any]:
@@ -497,13 +540,27 @@ def policy_sha256(
         "export_home",
         "scratch_root",
     )
-    # the filesystem item stands in by its structured rows (deny/read/write below), so siblings can collapse
     table = f"permissions.{cx['permission_profile']}.filesystem="
-    prefix = [FILESYSTEM_MARK if a.startswith(table) else a for a in launch["prefix"]]
-    if prefix.count(FILESYSTEM_MARK) != 1:
+    items = [a for a in launch["prefix"] if a.startswith(table)]
+    if len(items) != 1:
         refuse("the test launch prefix has no single filesystem table")
+    prefix = [FILESYSTEM_MARK if a.startswith(table) else a for a in launch["prefix"]]
     # R4-5: each row naming a listed sibling `.secrets` (the workspace's own included) is one marker, explicitly
     siblings = {os.path.normcase(str(p)) for p in worktree_secrets(root)}
+    # R5-1: the filesystem item is hashed as SENT, parsed into its ordered rows; only a `deny` row on a listed
+    # sibling `.secrets` becomes the marker, every other row stays as it is
+    try:
+        sent = tomllib.loads("t=" + items[0][len(table) :])["t"]
+    except tomllib.TOMLDecodeError as exc:
+        refuse(f"the test launch filesystem table does not parse ({exc})")
+    if not isinstance(sent, dict):
+        refuse("the test launch filesystem item is not a table")
+    rows = [
+        [SIBLING_MARK, access]
+        if access == "deny" and os.path.normcase(path) in siblings
+        else [path, access]
+        for path, access in sent.items()
+    ]
     session = session_settings(worker, root, cfg)["permissions"]
     session["deny"] = [
         f"read_file({SIBLING_MARK})"
@@ -519,6 +576,7 @@ def policy_sha256(
         "session": session,
         "agy_env": child_env(environ, cfg["env_allow"]),
         "launch": {**launch, "prefix": prefix},
+        "filesystem": rows,
         "sandbox": sandbox,
         "codex_env": {k: v for k, v in environ.items() if k.upper() in allowed},
     }
@@ -537,6 +595,11 @@ def policy_sha256(
         rel["session"][key] = list(dict.fromkeys(rel["session"][key]))
     for key in ("deny", "read", "write"):
         rel["sandbox"][key] = list(dict.fromkeys(rel["sandbox"][key]))
+    # rows dedupe after relativizing (sibling markers collapse); a row's value may be a nested table
+    unique: dict[str, Any] = {}
+    for row in rel["filesystem"]:
+        unique.setdefault(json.dumps(row, sort_keys=True), row)
+    rel["filesystem"] = list(unique.values())
     return hashlib.sha256(json.dumps(rel, sort_keys=True).encode("utf-8")).hexdigest()
 
 
@@ -2242,6 +2305,8 @@ def test_cycle(
             runner = SANDBOX_RUNNER or contained_runner(job_dir / f"{number:03d}.probe", wt)
             # the probe gets the admitted prefix's own `-c` values (R4-1)
             overrides = [prefix[i + 1] for i, a in enumerate(prefix[:-1]) if a == "-c"]
+            # X5: the probe launches the admitted bytes too
+            recheck_launch(cfg, root, cx, wt, launch)
             codex().startup_check(
                 sandboxed, root, env, runner, check_dir=check, overrides=overrides
             )
@@ -2250,9 +2315,9 @@ def test_cycle(
         record["startup_check"] = "passed"
         states = []
         for index, test in enumerate(worker["tests"], 1):
-            # the limiter's interpreter runs unsandboxed: its identity is re-checked just before launch (R4-2)
-            if interpreter_identity(cx, wt) != launch["interpreter"]:
-                refuse("the test interpreter changed after admission (R4-2); the cycle stopped")
+            # the limiter's interpreter runs unsandboxed and Codex is the sandbox: both re-checked just before
+            # launch (R4-2, X5); the window between this check and process creation is the residual X14
+            recheck_launch(cfg, root, cx, wt, launch)
             argv = test_step_argv(root, launch, list(test))
             out = job_dir / f"{number:03d}.tests-{index}.log"
             step = run_test_step(argv, env, wt, cfg["test_timeout_seconds"], out)

@@ -143,6 +143,8 @@ def test_interpreter_changed_after_admission_is_refused(
     b = TB.Build(tmp_path, monkeypatch)
     other = tmp_path / "other-python"
     other.mkdir()
+    # round 5 (R5-2): on Windows the interpreter `home` names must exist; a placeholder, never run
+    (other / venv_python(b).name).write_bytes(b"placeholder")
     cfg = b.cx.venv_dir / "pyvenv.cfg"
     after_prepare(monkeypatch, lambda: cfg.write_text(f"home = {other}\n", encoding="utf-8"))
     assert b.turn() != 0
@@ -159,6 +161,7 @@ def test_interpreter_changed_between_steps_is_refused_before_launch(
     b.w.entry["tests"] = [TB.TEST_ARGV, TB.TEST_ARGV]
     other = tmp_path / "other-python"
     other.mkdir()
+    (other / venv_python(b).name).write_bytes(b"placeholder")  # round 5 (R5-2), never run
     real = ab.run_test_step
 
     def then_change(*a: Any, **k: Any) -> Any:

@@ -349,7 +349,8 @@ def test_capture_exit_code_mapping(
 def test_hookfail_exit_requires_an_attempted_read(
     leaked: bool, states: list[str], code: int
 ) -> None:
-    assert probe.hookfail_exit(leaked, states) == code
+    # every recorded hook PID was queried (round 5 adds `unverified`, test_agy_fix5.py)
+    assert probe.hookfail_exit(leaked, states, unverified=[]) == code
 
 
 def test_live_gate_reads_the_stop_file_of_the_canonical_checkout(
@@ -481,8 +482,9 @@ def test_the_worker_gate_ignores_the_probe_override() -> None:
     assert params == ["exe", "tested", "timeout", "runner"]
 
 
-def test_pid_alive_reads_without_signalling() -> None:
+def test_pid_state_reads_without_signalling() -> None:
     import os
 
-    assert probe.pid_alive(os.getpid()) is True
-    assert probe.pid_alive(2**22 + 12345) is False
+    # round 5 (R5-5): a tri-state query; `unknown` is never read as an exit (test_agy_fix5.py)
+    assert probe.pid_state(os.getpid()) == probe.ALIVE
+    assert probe.pid_state(2**22 + 12345) == probe.EXITED
