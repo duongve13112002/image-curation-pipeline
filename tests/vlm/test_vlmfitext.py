@@ -1,24 +1,29 @@
 """T-VLMFITEXT (T-VLMCAL re-review 2, P3-A): when the S7 extent exists, the fit reads the pool only if every chunk carries the
 extent's stage hash and all `n` chunks the extent counts are committed. With no extent (a set written before extents) the
-rows read are unchanged. LABELLED DOUBLES: the S7 client never sends (`NoSend`), answers are stored by hand, a kill is
-`Storage.shard_writer` raising on one commit (a call-budget stop leaves the same committed state); 0 VLM calls."""
+rows read are unchanged. Fix round 1 (F1, F1b): a pool with a `retryable` row is refused with or without an extent. LABELLED
+DOUBLES: the S7 client never sends (`NoSend`), answers are stored by hand, a kill is `Storage.shard_writer` raising on one
+commit (a call-budget stop leaves the same committed state); the budget-stop test uses the loopback HTTP double of
+`doubles.py` (no network, no real model); 0 real VLM calls."""
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
-from s7s_helpers import S7Inputs, s7s_bind, s7s_write_calibration, uncertain
+from s7s_helpers import OK, S7Inputs, calls, s7s_bind, s7s_write_calibration, settings_for, uncertain
 from test_vlmcal_fix1 import _NO_SEND, _answer_all, _base, _doc, _store
 from test_vlmcal_fix2 import _round0_writer
 
 from curation.fit.cal_inputs import _check_request, _vlm_calls
 from curation.fit.errors import FitInputError
 from curation.storage import Storage
-from curation.vlm.chunk_sets import chunk_extent_shard, chunk_shard_id
+from curation.vlm.chunk_sets import chunk_extent_digest, chunk_extent_shard, chunk_shard_id
 from curation.vlm.stage import request_identity, run_adjudication
+from doubles import Double
+from vlm_helpers import image_bytes
 
 STAGE = "vlm_calls"
 
@@ -119,3 +124,73 @@ def test_a_set_with_no_extent_reads_the_same_rows_as_before(
         assert _vlm_calls(store, "run", None) == legacy
     finally:
         store.close()
+
+
+_UNREADABLE = r"(?i)run 'run'.*2 of 2 row.*retryable.*IMAGE_READ_FAILED x2.*run S7 to its end"
+
+
+@pytest.mark.parametrize("budget", [1, 2])
+def test_a_chunk_committed_on_a_budget_stop_is_refused_naming_its_retryable_rows(
+    root: Path, posix_store: Storage, make_double: Callable[..., Double], budget: int
+) -> None:
+    """F1 (review 2 probe 1): one chunk of 3 requests and a budget below it. S7 stops with the chunk committed under the
+    extent's hash and its count (n=1), holding rows with no answer. The fit took them as a finished run (counted
+    `no_raw_probability`). Budget 2: some rows answered, the rest retryable; budget 1: fewer answered, more retryable."""
+    d = make_double(OK)
+    inputs = S7Inputs(uncertain(3))
+    over = {"vlm.stage.chunk_requests": 3}
+    tight = settings_for(root, posix_store, d, budget=budget, over=over)
+    run = run_adjudication(posix_store, tight, inputs)
+    assert run.stopped == "BUDGET_EXHAUSTED"
+    extent = posix_store.read_state(STAGE, chunk_extent_shard(tight.chunk_set))
+    chunk0 = posix_store.read_state(STAGE, chunk_shard_id(tight.chunk_set, 0))
+    assert extent is not None and chunk0 is not None and extent.stage_hash == chunk0.stage_hash
+    assert extent.input_digest == chunk_extent_digest(
+        1
+    )  # the chunk is the whole extent: the count check passes
+    held = calls(posix_store, tight.chunk_set)
+    retryable = sum(r["retryable"] for r in held)
+    assert len(held) == 3 and 0 < retryable < 4 and d.count == 3 - retryable
+    pattern = (
+        rf"(?i)run 'run'.*{retryable} of 3 row.*retryable.*BUDGET_EXHAUSTED x{retryable}.*run S7 to its end"
+    )
+    with pytest.raises(FitInputError, match=pattern):
+        _vlm_calls(posix_store, "run", tight.chunk_set)
+    # S7 runs to its end (stored answers are reused): the same reader returns every row, none retryable
+    roomy = settings_for(root, posix_store, d, budget=50, over=over)
+    assert run_adjudication(posix_store, roomy, inputs).stopped is None
+    rows = _vlm_calls(posix_store, "run", roomy.chunk_set)
+    assert len(rows) == 3 and not any(r["retryable"] for r in rows)
+
+
+def test_a_run_with_no_stop_whose_originals_are_unreadable_is_refused(
+    root: Path, posix_store: Storage, make_double: Callable[..., Double]
+) -> None:
+    """F1b (review 2 probe 2): no stop, 0 sends, every original unreadable: S7 commits a chunk of `IMAGE_READ_FAILED` rows
+    (retryable) under an extent whose count and hash match. The fit accepted it; the refusal does not depend on a stop."""
+    d = make_double(OK)
+    s = settings_for(root, posix_store, d, over={"vlm.stage.chunk_requests": 2})
+    inputs = S7Inputs(uncertain(2), images={})
+    run = run_adjudication(posix_store, s, inputs)
+    assert run.stopped is None and run.n_sent == 0 and d.count == 0
+    assert posix_store.read_state(STAGE, chunk_extent_shard(s.chunk_set)) is not None
+    with pytest.raises(FitInputError, match=_UNREADABLE):
+        _vlm_calls(posix_store, "run", s.chunk_set)
+    inputs.images.update({r.relative_path: image_bytes() for r in inputs.rows})  # the storage error is gone
+    assert run_adjudication(posix_store, s, inputs).stopped is None
+    assert len(_vlm_calls(posix_store, "run", s.chunk_set)) == 2
+
+
+def test_a_set_with_no_extent_and_a_retryable_row_is_refused_too(
+    root: Path, posix_store: Storage, make_double: Callable[..., Double], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F1b, the no-extent path: a set written before extents existed with retryable rows is refused the same way (the
+    column is in every S7 chunk since the first commit); a finished set of that layout is still read (the test above)."""
+    d = make_double(OK)
+    s = settings_for(root, posix_store, d, over={"vlm.stage.chunk_requests": 2})
+    original = _round0_writer(monkeypatch, s)
+    run_adjudication(posix_store, s, S7Inputs(uncertain(2), images={}))
+    monkeypatch.setattr(Storage, "shard_writer", original)
+    assert posix_store.read_state(STAGE, chunk_extent_shard(s.chunk_set)) is None
+    with pytest.raises(FitInputError, match=_UNREADABLE):
+        _vlm_calls(posix_store, "run", s.chunk_set)

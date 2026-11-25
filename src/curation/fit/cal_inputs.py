@@ -6,6 +6,7 @@ output is a `FitInputError` naming the stage (R-031). The S7 rows are the raw an
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -197,7 +198,10 @@ def _vlm_calls(
     the unnamed `vlm/N` layout; a name: `vlm/<name>/N`, T-VLMFITID). Another set's chunks are never read.
 
     Refused: no chunk; chunks of more than one stage hash (an earlier, longer run left its chunks behind a newer one, so
-    reading them all would pool two runs, T-VLMKINDS); a call id twice (the same cause with an equal stage hash)."""
+    reading them all would pool two runs, T-VLMKINDS); a chunk set that is not the latest run's whole queue (T-VLMFITEXT:
+    another stage hash than the extent's, fewer chunks than its count); a `retryable` row, with or without an extent
+    (the run stopped or could not read an original: no final answer, fix round 1); a call id twice (the same cause with an
+    equal stage hash)."""
     from curation.concepts.inputs import read_listed_table
     from curation.vlm.stage_tables import CALLS_FILE, STAGE
 
@@ -247,6 +251,18 @@ def _vlm_calls(
                 "a part of it. Run S7 to its end (stored answers are reused; raise vlm.budget_calls if the budget stopped "
                 "it), then fit"
             )
+    # T-VLMFITEXT fix round 1 (F1, F1b): a `retryable` row has no final answer: the stage stopped before asking it (a call
+    # budget, a provider stop, contention), or the original could not be read. S7 itself retries such a chunk instead of
+    # resuming it (`vlm/stage.py`, the resume check), so a pool holding one is not a finished run, with an extent or without
+    # (a stop in the extent's last chunk leaves the count complete). A final no-answer (`retryable` false) stays counted
+    pending = Counter(str(r["reason"]) for r in rows if r["retryable"])
+    if pending:
+        raise FitInputError(
+            f"stage S7 (vlm_calls), run {run_id!r}: {sum(pending.values())} of {len(rows)} row(s) are retryable, with no final "
+            f"answer ({', '.join(f'{reason} x{n}' for reason, n in sorted(pending.items()))}): the run stopped before asking "
+            "them (a call budget, a provider stop) or could not read an original, so the rows read would be a biased part of "
+            "it. Run S7 to its end (stored answers are reused; raise vlm.budget_calls if the budget stopped it), then fit"
+        )
     call_ids = [r["call_id"] for r in rows]
     if len(set(call_ids)) != len(call_ids):
         raise FitInputError(
