@@ -6,6 +6,7 @@ output is a `FitInputError` naming the stage (R-031). The S7 rows are the raw an
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -164,7 +165,17 @@ def _families(config: Any) -> dict[str, str]:
     return dict(families)
 
 
-def _run_chunks(store: Any, chunk_set: str | None) -> list[Any]:
+@dataclass(frozen=True)
+class _RunChunks:
+    """The chunks of the latest S7 run of a set: its `extent` state (None: written before extents existed) and `reached`,
+    whether the chunks read end exactly at the extent's queue length."""
+
+    states: list[Any]
+    extent: Any
+    reached: bool
+
+
+def _run_chunks(store: Any, chunk_set: str | None) -> _RunChunks:
     """The committed chunk states of the latest S7 run of `chunk_set`: chunk 0, 1, ... until a state is missing, and never
     past the extent that run committed (fix round 2, P3-2: a chunk an earlier, longer run left behind is not this run's).
     A set written before the extent existed has none; its chunks are read until one is missing."""
@@ -175,9 +186,9 @@ def _run_chunks(store: Any, chunk_set: str | None) -> list[Any]:
     while extent is None or extent.input_digest != chunk_extent_digest(len(out)):
         state = store.read_state(STAGE, chunk_shard_id(chunk_set, len(out)))
         if state is None:
-            break
+            return _RunChunks(out, extent, False)
         out.append(state)
-    return out
+    return _RunChunks(out, extent, True)
 
 
 def _vlm_calls(
@@ -187,13 +198,17 @@ def _vlm_calls(
     the unnamed `vlm/N` layout; a name: `vlm/<name>/N`, T-VLMFITID). Another set's chunks are never read.
 
     Refused: no chunk; chunks of more than one stage hash (an earlier, longer run left its chunks behind a newer one, so
-    reading them all would pool two runs, T-VLMKINDS); a call id twice (the same cause with an equal stage hash)."""
+    reading them all would pool two runs, T-VLMKINDS); a chunk set that is not the latest run's whole queue (T-VLMFITEXT:
+    another stage hash than the extent's, fewer chunks than its count); a `retryable` row, with or without an extent
+    (the run stopped or could not read an original: no final answer, fix round 1); a call id twice (the same cause with an
+    equal stage hash)."""
     from curation.concepts.inputs import read_listed_table
     from curation.vlm.stage_tables import CALLS_FILE, STAGE
 
     rows: list[dict[str, Any]] = []
     hashes: dict[str, int] = {}
-    states = _run_chunks(store, chunk_set)
+    run = _run_chunks(store, chunk_set)
+    states = run.states
     for state in states:
         hashes[state.stage_hash] = hashes.get(state.stage_hash, 0) + 1
         rows += read_listed_table(store, state, CALLS_FILE).to_pylist()
@@ -218,6 +233,36 @@ def _vlm_calls(
             "a newer one. Collect each run under its own vlm.stage.chunk_set (or in a data root of its own), run the collection "
             "to its end, and list each run in fit.vlm_runs"
         )
+    # T-VLMFITEXT: the extent is the latest run's queue (stage hash and length); with one, the pool is that run's whole
+    # queue or it is refused. A set written before extents existed has none and is read as before
+    if run.extent is not None:
+        got = next(iter(hashes))  # the one hash: `index > 0` and more than one was refused above
+        if got != run.extent.stage_hash:
+            raise FitInputError(
+                f"stage S7 (vlm_calls), run {run_id!r}: its {index} chunk(s) were committed under stage hash {got[:19]}, "
+                f"but the latest S7 run of this set (its extent) was committed under {run.extent.stage_hash[:19]}: that "
+                "run stopped before rebuilding them (a call-budget stop, a kill, a changed setting), so these rows are an "
+                "earlier run's. Run S7 to its end under the profile of the fit (stored answers are reused), then fit"
+            )
+        if not run.reached:
+            raise FitInputError(
+                f"stage S7 (vlm_calls), run {run_id!r}: only {index} chunk(s) are committed and the extent of the latest "
+                "S7 run is longer: it stopped inside its queue (for example on the call budget), so the rows read would be "
+                "a part of it. Run S7 to its end (stored answers are reused; raise vlm.budget_calls if the budget stopped "
+                "it), then fit"
+            )
+    # T-VLMFITEXT fix round 1 (F1, F1b): a `retryable` row has no final answer: the stage stopped before asking it (a call
+    # budget, a provider stop, contention), or the original could not be read. S7 itself retries such a chunk instead of
+    # resuming it (`vlm/stage.py`, the resume check), so a pool holding one is not a finished run, with an extent or without
+    # (a stop in the extent's last chunk leaves the count complete). A final no-answer (`retryable` false) stays counted
+    pending = Counter(str(r["reason"]) for r in rows if r["retryable"])
+    if pending:
+        raise FitInputError(
+            f"stage S7 (vlm_calls), run {run_id!r}: {sum(pending.values())} of {len(rows)} row(s) are retryable, with no final "
+            f"answer ({', '.join(f'{reason} x{n}' for reason, n in sorted(pending.items()))}): the run stopped before asking "
+            "them (a call budget, a provider stop) or could not read an original, so the rows read would be a biased part of "
+            "it. Run S7 to its end (stored answers are reused; raise vlm.budget_calls if the budget stopped it), then fit"
+        )
     call_ids = [r["call_id"] for r in rows]
     if len(set(call_ids)) != len(call_ids):
         raise FitInputError(
@@ -234,7 +279,7 @@ def _check_request(store: Any, run_id: str, chunk_set: str | None, request: str)
     identity would be keyed as this one's."""
     from curation.vlm.stage_calibration import PART_REQUEST
 
-    for index, state in enumerate(_run_chunks(store, chunk_set)):
+    for index, state in enumerate(_run_chunks(store, chunk_set).states):
         got = (state.parts() or {}).get(PART_REQUEST)
         if got != request:
             raise FitInputError(
@@ -245,7 +290,6 @@ def _check_request(store: Any, run_id: str, chunk_set: str | None, request: str)
                 "with that profile (a finished chunk is committed again from its stored rows: no request is sent and no "
                 "key file is read)"
             )
-        index += 1
 
 
 def _open_run_store(store: Any, config: Any, project_root: Path, data_root: str, run_id: str) -> Any:
