@@ -1,0 +1,129 @@
+"""T-032 Part 3 (RV2-4): the legacy probe fit (`fit.probe_confirm.rule: precision`) keeps its bytes.
+
+The digests below were recorded on the bytes BEFORE any Part 3 source edit (head `d000ed3a`, worktree t032): the
+legacy CLI `curation.fit.probe.main` on a fixed synthetic world with fixed `--profile`, `--labels`, `--run-id` and
+report root, and the probe-on profile identity of the shipped e2elarge profile. The store reads are replaced by the
+synthetic rows (labelled double: this pins the writer, not the reader). The calibrator embeds the report path, whose
+separator is the platform's, and an inner sha256 over that body, so the calibrator is pinned through its posix form."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+from test_probe_fit import world
+
+import curation.fit.probe as fit_probe_module
+from curation.profile import Config, FrozenDict, load_profile, thaw
+
+REPO = Path(__file__).resolve().parents[2]
+E2E = "configs/curation.dev.e2elarge.yaml"
+RUN_ID = "pin-run"
+
+# recorded at d000ed3a before any Part 3 edit (the first run of this file; tasks/active/T-032.md Part 3 build B1)
+PIN_FIT_JSON = "sha256:c97461d48401107cc28d3f858214921aa60b5752f1c1638095c3794c57596907"
+PIN_OVERLAY = "sha256:1d77a7f75f80be3f7bc732b7bfac6c7c96a8bcb26d7b1b646b91e8760b42f4dd"
+PIN_CALIBRATOR_POSIX = "sha256:602fbad4f7b333bb1b8149b15e0e7dc99ddc535ac587a088f67132b8b62b32ad"
+PIN_CONFIG_HASH = "sha256:04a9de4cd0903af200fe401c654c9e919bb5b2d04ca914ceca0ffd4ad244f405"
+PIN_STAGE_INPUTS = "sha256:e84a893b9cfc0c60e32d2df58252caead6ad5e72ea7276d3d79a2924dc9c0de6"
+
+
+def _sha(data: bytes) -> str:
+    return "sha256:" + hashlib.sha256(data).hexdigest()
+
+
+def _with(config: Config, **keys: Any) -> Config:
+    data = thaw(config.values)
+    for dotted, value in keys.items():
+        *head, last = dotted.split("__")
+        cur = data
+        for part in head:
+            cur = cur.setdefault(part, {})
+        cur[last] = value
+    return replace(config, values=FrozenDict(data))
+
+
+def probe_on() -> Config:
+    """The shipped e2elarge profile with the probe on and use B fitted (arm (a) values): the calibrator is required."""
+    return _with(
+        load_profile(REPO / E2E, project_root=REPO),
+        concepts__probe__enabled=True,
+        decision__probe__doubt_p_max__healthy=0.8783049174225087,
+        decision__probe__doubt_p_max__unhealthy=0.777448370378961,
+    )
+
+
+def stage_inputs_digest(config: Config) -> str:
+    inputs = config.stage_hash_inputs()
+    return _sha(json.dumps({k: _sha(v) for k, v in sorted(inputs.items())}, sort_keys=True).encode("ascii"))
+
+
+class _Store:
+    backend = None
+
+    def close(self, *_: Any) -> None:
+        return None
+
+
+def run_legacy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, config: Config) -> dict[str, bytes]:
+    """`curation.fit.probe.main` with `--write-artifact`, its reads replaced by the synthetic world."""
+    monkeypatch.chdir(tmp_path)
+    config = _with(config, fit__report_root="reports", storage__data_root="data")
+    written: dict[str, bytes] = {}
+    import curation.profile.load as load_mod
+    import curation.storage as storage_mod
+    import curation.storage.base as base_mod
+
+    monkeypatch.setattr(load_mod, "load_profile", lambda *_a, **_k: config)
+    monkeypatch.setattr(storage_mod.Storage, "open_read_only", staticmethod(lambda *_a, **_k: _Store()))
+    monkeypatch.setattr(storage_mod.Storage, "open", staticmethod(lambda *_a, **_k: _Store()))
+    monkeypatch.setattr(base_mod, "write_bytes", lambda _b, key, data: written.__setitem__(key, data))
+    monkeypatch.setattr(fit_probe_module, "collect_rows", lambda *_a, **_k: world(n=300, gap=1.0))
+    monkeypatch.setattr(fit_probe_module, "_model_id", lambda *_a, **_k: "model@rev:pin")
+    labels = tmp_path / "labels.parquet"
+    pq.write_table(
+        pa.table({"source_id": ["s"], "relative_path": ["a.jpg"], "label": [True], "split": ["dev"]}), labels
+    )
+    argv = ["--profile", "cal.yaml", "--labels", "labels.parquet", "--run-id", RUN_ID, "--write-artifact"]
+    assert fit_probe_module.main(argv) == 0
+    out = tmp_path / "reports" / RUN_ID
+    (key,) = written
+    return {
+        "fit": (out / "probe_fit.json").read_bytes(),
+        "overlay": (out / "probe_overlay.yaml").read_bytes(),
+        "calibrator": written[key],
+    }
+
+
+def posix_calibrator(data: bytes) -> bytes:
+    """The calibrator bytes as written, with only the report path in posix form and the inner sha256 recomputed by the
+    writer's own rule (`body_sha256`); the written body must verify first."""
+    from curation.probe.calibrator import body_sha256
+
+    doc = json.loads(data)
+    assert doc["sha256"] == body_sha256(doc)
+    assert json.dumps(doc, sort_keys=True).encode("utf-8") == data
+    doc["evidence"]["report"] = doc["evidence"]["report"].replace("\\", "/")
+    doc["sha256"] = body_sha256(doc)
+    return json.dumps(doc, sort_keys=True).encode("utf-8")
+
+
+def test_legacy_precision_fit_bytes_are_pinned(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    out = run_legacy(tmp_path, monkeypatch, probe_on())
+    got = {
+        "fit": _sha(out["fit"]),
+        "overlay": _sha(out["overlay"]),
+        "calibrator": _sha(posix_calibrator(out["calibrator"])),
+    }
+    assert got == {"fit": PIN_FIT_JSON, "overlay": PIN_OVERLAY, "calibrator": PIN_CALIBRATOR_POSIX}
+
+
+def test_probe_on_profile_identity_is_pinned() -> None:
+    config = probe_on()
+    assert (config.config_hash(), stage_inputs_digest(config)) == (PIN_CONFIG_HASH, PIN_STAGE_INPUTS)

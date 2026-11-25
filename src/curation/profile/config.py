@@ -119,6 +119,10 @@ PROBE_INERT_OPTIONS: tuple[tuple[tuple[str, ...], Callable[[Any], bool]], ...] =
     (("concepts", "probe", "hard_negatives"), lambda b: isinstance(b, Mapping) and b.get("count") == 0),
     (("router", "probe", "priority"), lambda v: v == "p_own"),
 )
+# artifact-bound (T-032 Part 3, F4): the C estimator keys. `rule: precision` is the fit as it was before the keys
+# existed, so both leave every hash then (and always while the probe is off); `false_clear` hashes both (FIT view)
+PROBE_CONFIRM_RULE = ("fit", "probe_confirm", "rule")
+PROBE_CONFIRM_FIT_KEYS = (("fit", "probe_confirm"), ("fit", "false_clear_budget"))
 
 
 def _probe_hashed(values: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -131,10 +135,12 @@ def _probe_hashed(values: Mapping[str, Any]) -> Mapping[str, Any]:
     if _at(values, PROBE_SWITCH) is True:
         # T-032X: an option at its inert value acts as if it were absent, so it leaves the hash like a sentinel does
         drop = [p for p, inert in PROBE_INERT_OPTIONS if inert(_at(values, p))]
+        if _at(values, PROBE_CONFIRM_RULE) == "precision":
+            drop.extend(PROBE_CONFIRM_FIT_KEYS)
         values = _without_all(values, drop)
         drop = [b for b in PROBE_USE_BLOCKS if _all_sentinels(_at(values, b))]
     else:
-        drop = [PROBE_STAGE_BLOCK, *PROBE_USE_BLOCKS, PROBE_FIT_KEY]
+        drop = [PROBE_STAGE_BLOCK, *PROBE_USE_BLOCKS, PROBE_FIT_KEY, *PROBE_CONFIRM_FIT_KEYS]
     return _without_all(values, drop)
 
 

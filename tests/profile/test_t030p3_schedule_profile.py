@@ -42,6 +42,8 @@ LATER_KEYS = (
     ("router", "probe"),
     ("decision", "probe"),
     ("fit", "false_flag_budget", "probe_doubt"),
+    ("fit", "probe_confirm"),  # T-032 Part 3: hash-inert under `rule: precision` and while the probe is off
+    ("fit", "false_clear_budget"),
 )
 
 

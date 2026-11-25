@@ -1307,6 +1307,12 @@ def build_profile_spec() -> Obj:
                 silver=fraction(),
                 probe_doubt=fraction(),
             ),
+            # T-032 Part 3 (decisions 499, 500): the estimator of use C's cut. `precision` = the legacy precision cut of
+            # `curation.fit.probe` (hash-inert: both keys leave every hash); `false_clear` = `curation.fit.probe_confirm`
+            # on the acting population, at most `false_clear_budget.probe_confirm` of its absent pairs cleared.
+            # Required, no sentinel (R-004: the budget is a user policy value, the cut is fitted)
+            probe_confirm=obj(rule=enum("precision", "false_clear")),
+            false_clear_budget=obj(probe_confirm=fraction(lo_open=True, hi_open=True)),
             min_folders_per_class=integer(DES, min=1),
             confirm=enum("point_estimate", "ci_lower"),
             # where `confirm` is applied: `test_split` = fit on dev, confirm on test (the default); `folds` = the router

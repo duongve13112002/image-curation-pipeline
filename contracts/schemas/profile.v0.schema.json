@@ -2041,6 +2041,8 @@
       "required": [
         "dup_merge_precision_min",
         "false_flag_budget",
+        "probe_confirm",
+        "false_clear_budget",
         "min_folders_per_class",
         "confirm",
         "report_root",
@@ -2099,6 +2101,18 @@
             "silver": {"type": "number", "minimum": 0, "maximum": 1},
             "probe_doubt": {"type": "number", "minimum": 0, "maximum": 1}
           }
+        },
+        "probe_confirm": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["rule"],
+          "properties": {"rule": {"enum": ["precision", "false_clear"]}}
+        },
+        "false_clear_budget": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["probe_confirm"],
+          "properties": {"probe_confirm": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1}}
         },
         "min_folders_per_class": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["design_required"]}]},
         "confirm": {"enum": ["point_estimate", "ci_lower"]},

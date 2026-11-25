@@ -46,6 +46,9 @@ from .soft import at_cut
 
 # protocol-bound: the labels Parquet contract
 LABEL_COLUMNS = ("source_id", "relative_path", "label", "split")
+# protocol-bound: the values of `fit.probe_confirm.rule` (profile/model.py) and the C status under `false_clear`
+PRECISION_RULE, FALSE_CLEAR_RULE = "precision", "false_clear"
+FALSE_CLEAR_ELSEWHERE = "fit.probe_confirm.rule is false_clear: C is fitted by curation.fit.probe_confirm"
 
 
 @dataclass(frozen=True)
@@ -101,8 +104,12 @@ def platt_on_logits(logits: Sequence[float], labels: Sequence[bool], s: CalSetti
     return PlattMap(model.coef[0], model.intercept)
 
 
-def fit_probe(rows: Sequence[ProbeRow], s: CalSettings, *, false_flag_budget: float) -> ProbeFit:
-    """The pure fit (module docstring). `rows` with a null logit carry no probe evidence and are left out."""
+def fit_probe(
+    rows: Sequence[ProbeRow], s: CalSettings, *, false_flag_budget: float, confirm_rule: str = PRECISION_RULE
+) -> ProbeFit:
+    """The pure fit (module docstring). `rows` with a null logit carry no probe evidence and are left out. Under
+    `fit.probe_confirm.rule: false_clear` (`confirm_rule`), C is left `not_run` here: `curation.fit.probe_confirm` fits it
+    on the population it acts on, with this fit's Platt map and B frozen (T-032 Part 3)."""
     scored = [r for r in rows if r.logit is not None and math.isfinite(r.logit)]
     dev = [(float(r.logit), r.label) for r in scored if r.split == DEV]  # type: ignore[arg-type]
     test = [(float(r.logit), r.label) for r in scored if r.split == TEST]  # type: ignore[arg-type]
@@ -155,7 +162,10 @@ def fit_probe(rows: Sequence[ProbeRow], s: CalSettings, *, false_flag_budget: fl
         # C is chosen strictly above B's fitted cut (the settings refuse doubt >= confirm): where the two would
         # overlap, the flagging use keeps its cut and the unflagging one moves up (R-001)
         floor = doubt.values.get(f"decision.probe.doubt_p_max.{cls}") if doubt.status == FITTED else None
-        results.append(_confirm(part, cls, s, p_of, floor))
+        if confirm_rule == PRECISION_RULE:
+            results.append(_confirm(part, cls, s, p_of, floor))
+        else:
+            results.append(FitResult(f"probe_confirm_{cls}", NOT_RUN, FALSE_CLEAR_ELSEWHERE))
     return ProbeFit(calibration, results, m.a, m.b)
 
 
@@ -381,7 +391,9 @@ def main(argv: list[str] | None = None) -> int:
         model_id = _model_id(store, config)
     finally:
         store.close()
-    fit = fit_probe(rows, cal, false_flag_budget=float(budget))
+    fit = fit_probe(
+        rows, cal, false_flag_budget=float(budget), confirm_rule=values["fit"]["probe_confirm"]["rule"]
+    )
     report = {
         "schema": "probe_fit_report.v0",
         "run_id": args.run_id,

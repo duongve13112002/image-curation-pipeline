@@ -14,8 +14,8 @@ import json
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
-from typing import Any
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -54,6 +54,9 @@ from .tables import (
 )
 from .tags import TagBook
 from .verdicts import REFUSED, bound_key, judge_of, key_of, panel
+
+if TYPE_CHECKING:
+    from curation.probe.settings import DecisionProbe
 
 # protocol-bound: warning codes of the S8 report and of a queue row (contracts/README.md, Warnings)
 RELATIONS_ABSENT = "RELATIONS_ABSENT"
@@ -356,6 +359,74 @@ def committed_shards(
     return out
 
 
+def bound_context(
+    settings: DecisionSettings, inputs: DecisionInputs, run_id: str
+) -> tuple[_Ctx | None, list[str], str]:
+    """The policy, bound routes and S7 answers, flags, clusters and verdict panel S8 decides every shard with (one
+    construction for `run_decisions` and the read-only `replay_decisions`, so the two cannot drift). Returns
+    `(context, construction warnings, "")`, or `(None, warnings, reason)` when a named chunk set is missing."""
+    policy, built = build_policy(settings, inputs)
+    routes, binding = bind_routes(
+        inputs.routing(),
+        inputs.vlm_rows(),
+        max_calls=settings.max_calls_per_cluster,
+        scorer_prompt=settings.scorer_prompt_id,
+        keyword_prompt=settings.keyword_prompt_id,
+        keyword_auto_accept=settings.keyword_auto_accept,
+    )
+    if binding["queued"]:
+        # T-VLMFITP3: a named chunk set S7 never wrote (a wrong name) would read as "every request unadjudicated";
+        # refused here, before any shard is written, so it is never mistaken for a run without answers
+        try:
+            inputs.require_chunk_set()
+        except DecisionNotRun as exc:
+            return None, built, str(exc)
+    verdict_rows = inputs.verdicts()
+    ctx = _Ctx(
+        settings,
+        policy,
+        bind_flags(inputs.flags()),
+        routes,
+        inputs.clusters(),
+        panel(verdict_rows, key=bound_key),
+        frozenset(key_of(r) for r in verdict_rows),
+        run_id,
+        binding,
+    )
+    return ctx, built, ""
+
+
+def replay_decisions(
+    settings: DecisionSettings,
+    inputs: DecisionInputs,
+    probes: Mapping[str, DecisionProbe | None],
+    *,
+    run_id: str = "replay",
+) -> dict[str, pa.Table]:
+    """Read-only S8 replay (T-032 Part 3, RV2-2): the `decisions` table of every decode shard under each named variant
+    of the run's policy, where a variant replaces only `Policy.probe` (uses B and C). Every variant shares one bound
+    context (`bound_context`), so they differ in the probe cuts alone. Nothing is written: no shard, state or log.
+    A missing named chunk set raises `DecisionNotRun`."""
+    ctx, _, refused = bound_context(settings, inputs, run_id)
+    if ctx is None:
+        raise DecisionNotRun(refused)
+    refs = inputs.shards()
+    variants = {name: replace(ctx, policy=replace(ctx.policy, probe=p)) for name, p in probes.items()}
+
+    def one(ref: ShardRef) -> dict[str, pa.Table]:
+        data = inputs.shard(ref)
+        return {name: decide_shard(data, ref.source_id, c)[0] for name, c in variants.items()}
+
+    parts: dict[str, list[pa.Table]] = {name: [] for name in variants}
+    with ThreadPoolExecutor(max_workers=max(1, min(settings.workers, len(refs) or 1))) as pool:
+        for res in pool.map(one, refs):
+            for name, t in res.items():
+                parts[name].append(t)
+    return {
+        name: pa.concat_tables(ts) if ts else table_of(DECISIONS_SCHEMA, []) for name, ts in parts.items()
+    }
+
+
 def run_decisions(
     store: Storage, settings: DecisionSettings, inputs: DecisionInputs, *, run_id: str
 ) -> DecideSummary:
@@ -382,35 +453,11 @@ def run_decisions(
     binding: dict[str, int] = {}
     results: dict[str, ShardResult] = {p[0].shard_id: p[3] for p in plan if p[3] is not None}
     if todo:
-        policy, built = build_policy(settings, inputs)
+        bound, built, refused = bound_context(settings, inputs, run_id)
         warnings.update(dict.fromkeys(built, 1))
-        routes, binding = bind_routes(
-            inputs.routing(),
-            inputs.vlm_rows(),
-            max_calls=settings.max_calls_per_cluster,
-            scorer_prompt=settings.scorer_prompt_id,
-            keyword_prompt=settings.keyword_prompt_id,
-            keyword_auto_accept=settings.keyword_auto_accept,
-        )
-        if binding["queued"]:
-            # T-VLMFITP3: a named chunk set S7 never wrote (a wrong name) would read as "every request unadjudicated";
-            # refused here, before any shard is written, so it is never mistaken for a run without answers
-            try:
-                inputs.require_chunk_set()
-            except DecisionNotRun as exc:
-                return DecideSummary("not_run", str(exc))
-        verdict_rows = inputs.verdicts()
-        ctx = _Ctx(
-            settings,
-            policy,
-            bind_flags(inputs.flags()),
-            routes,
-            inputs.clusters(),
-            panel(verdict_rows, key=bound_key),
-            frozenset(key_of(r) for r in verdict_rows),
-            run_id,
-            binding,
-        )
+        if bound is None:
+            return DecideSummary("not_run", refused)
+        ctx, binding = bound, bound.binding
 
         def one(item: tuple[ShardRef, str, str, ShardResult | None]) -> ShardResult:
             ref, shard, digest, _ = item
@@ -455,8 +502,10 @@ __all__ = [
     "NO_MATCH",
     "DecideSummary",
     "ShardResult",
+    "bound_context",
     "build_policy",
     "decide_shard",
+    "replay_decisions",
     "run_decisions",
     "shard_id",
 ]

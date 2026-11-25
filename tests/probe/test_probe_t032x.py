@@ -209,6 +209,31 @@ def test_nearest_concepts_exact_below_the_cut_and_faiss_at_it_agree(monkeypatch:
     assert nearest_concepts({3: cents[0]}, _with_cut(cents, 7)) == {3: []}
 
 
+def test_nearest_concepts_use_faiss_exactly_at_the_cut(monkeypatch: pytest.MonkeyPatch) -> None:
+    """T-032 Part 3 (mutant M7): 6 concepts at `exact_below_concepts` 6 take the approximate engine, never the exact
+    one, and its row indices map back to the concept ordinals."""
+    import curation.concepts.tree.neighbors as nb
+
+    rng = np.random.default_rng(1)
+    centres = rng.normal(size=(6, 16))
+    cents = {o * 10: (v / np.linalg.norm(v)) for o, v in enumerate(centres)}
+    calls: list[tuple[int, int]] = []
+
+    def exact(*a: Any, **k: Any) -> Any:
+        raise AssertionError("the exact engine at the cut")
+
+    def approx(vectors: Any, k: int, search: Any) -> Any:  # labelled double: deterministic neighbours
+        calls.append((len(vectors), k))
+        ids = np.array([[(i + 1) % 6, (i + 2) % 6] for i in range(6)], dtype=np.int64)
+        return np.zeros(ids.shape, dtype=np.float32), ids
+
+    monkeypatch.setattr(nb, "exact_neighbors", exact)
+    monkeypatch.setattr(nb, "approximate_neighbors", approx)
+    got = nearest_concepts(cents, _with_cut(cents, 6))
+    assert calls == [(6, 2)]
+    assert got == {o * 10: [((o + 1) % 6) * 10, ((o + 2) % 6) * 10] for o in range(6)}
+
+
 def _with_cut(cents: dict[int, Any], cut: int) -> ProbeSettings:
     v = _values(hard={"count": 1, "neighbors": 2})
     v["concepts"]["tree"]["search"]["exact_below_concepts"] = cut
