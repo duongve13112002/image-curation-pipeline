@@ -607,7 +607,8 @@ def test_r4_the_score_outcome_shows_the_sampler_pid_key_and_notes(
     assert pq.read_schema(io.BytesIO(store.backend.read(report.sampler_key))).metadata[b"pid"] == b"4242"
     _redo(store)
     missing = _run(store, on, log, sampler_factory=lambda i, g: None)
-    assert oc.from_gpu_pass(missing).lines == (
+    # T-GPUSTART: the evidence-only durations line is asserted in test_gpustart; the sampler lines are the subject here
+    assert tuple(ln for ln in oc.from_gpu_pass(missing).lines if not ln.startswith("worker lifecycle")) == (
         "warning: GPU utilization sampler: gpu_pass.profiling.sample_s is set but nvidia-smi was not found: no samples",
     )
 
@@ -1312,7 +1313,9 @@ def test_d3_secondary_errors_and_an_outranked_primary_reach_score(
     out = _score_step(store, root, log, probe, lambda argv: stuck, FailingLauncher())
     assert [o.status for o in out] == [oc.FAILED] and out[0].detail == "OSError: spawn failed"
     assert ALIVE_LINE in out[0].lines  # the PID on this path too
-    assert any("VRAM" in line and "not verified" in line for line in out[0].lines)
+    # T-GPUSTART: the return check has its own window (`worker_exit_timeout_s`), no longer what the stuck sampler
+    # left of the CPU clock, so it reads and reports the excess instead of "not verified"; either way it has a line
+    assert any("VRAM" in line and "above the baseline" in line for line in out[0].lines)
     stuck._exited.set()
 
     # Ctrl-C during teardown outranks that primary: the run stops and the primary is still shown

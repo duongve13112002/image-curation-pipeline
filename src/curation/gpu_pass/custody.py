@@ -61,11 +61,16 @@ class WorkerLane:
         self.thread_id = 0
         self.release_failure: BaseException | None = None
         self.release_error = ""
+        # T-GPUSTART section 5: evidence-only monotonic marks (`PassReport.durations`); no decision reads them
+        self.admitted_at: float | None = None
+        self.adopted_at: float | None = None
+        self.ready_at: float | None = None
+        self.killed_at: float | None = None
 
     def start(self, make_args: Callable[[], Any], results: Any, bounds: WorkerBounds) -> None:
         # T-GPUSTART: admission + `worker_start_timeout_s`; a recorded stop shortens it to stop + the CPU clock
         self.bounds = bounds
-        admitted = time.monotonic()
+        admitted = self.admitted_at = time.monotonic()
         self.thread_id = _thread.start_new_thread(self._serve, (make_args, results))
         with cancel.publications:
             while not self.started and not self.ended:
@@ -115,6 +120,7 @@ class WorkerLane:
                     handle = self.launcher.start(args, raw_jobs, results)
                 slot.adopt(handle)
                 with cancel.publications:
+                    self.adopted_at = time.monotonic()
                     self.started = True
                     if self.revoked:
                         self.kill()
@@ -198,11 +204,24 @@ class WorkerLane:
     def kill(self) -> None:
         if self.retire_at is None:
             self.retire_at = time.monotonic() + self._exit_s()
+        if self.killed_at is None:
+            self.killed_at = time.monotonic()
         self.revoked = True
         if self.child is not None:
             self.child.limit_status(self.retire_at)
             self.child.kill()
         self.release()
+
+    def feeder_cutoff(self, after: float, deadline: float) -> float | None:
+        """When only this lane's job feeder/writer thread is left (its worker reaped, the relay drained, no signal
+        pending), that parent thread is released within `worker_stop_s` of the later of `after` (the graceful cutoff)
+        and the observed exit, never the GPU exit window (T-GPUSTART, PM decision pending user review); else None."""
+        child = self.child
+        if self.ended or child is None or child.code is None or child.signal_pending or self.relay_pending():
+            return None
+        assert self.bounds is not None
+        observed = child.exit_observed_at if child.exit_observed_at is not None else after
+        return min(deadline, max(after, observed) + self.bounds.stop_s)
 
     def _exit_s(self) -> float:
         # kill or exit to reaped and relay drained (`worker_exit_timeout_s`); a lane never started has no window

@@ -408,22 +408,35 @@ def check_returned(
     tolerance_mb: float,
     *,
     deadline: float | None = None,
+    poll_s: float | None = None,
 ) -> dict[int, VramReading]:
     """After the pass: used VRAM may exceed the baseline by at most `tolerance_mb`, else `VramNotReturned`. Less
-    than the baseline is fine (another session may have freed memory). Returns the readings."""
+    than the baseline is fine (another session may have freed memory). Returns the readings.
+
+    With `deadline` and `poll_s` (T-GPUSTART, decision 520: the window is `worker_exit_timeout_s`, the pause
+    `runtime.vram_check.poll_s`) a reading above the baseline is read again after each pause until it is back within
+    tolerance or the next pause would pass `deadline`; then the last excess is raised. The driver frees a CUDA
+    context seconds after the process exit, so one read right after the exit is not evidence of a leak. A device that
+    disappears is never waited for."""
     read_until = getattr(probe, "read_until", None)
-    after: dict[int, VramReading] = read_until(deadline) if read_until is not None else probe.read()
-    grown = {
-        d: after[d].used_mb - base.used_mb
-        for d, base in baseline.items()
-        if d in after and after[d].used_mb - base.used_mb > tolerance_mb
-    }
-    gone = [d for d in baseline if d not in after]
-    if gone:
-        raise VramNotReturned(f"device(s) {gone} are no longer listed by nvidia-smi after the pass")
-    if grown:
-        detail = ", ".join(f"GPU {d}: +{g:.0f} MiB" for d, g in sorted(grown.items()))
-        raise VramNotReturned(
-            f"VRAM is above the baseline after the pass ({detail}; tolerance {tolerance_mb} MiB)"
-        )
-    return {d: after[d] for d in baseline}
+    while True:
+        after: dict[int, VramReading] = read_until(deadline) if read_until is not None else probe.read()
+        gone = [d for d in baseline if d not in after]
+        if gone:
+            raise VramNotReturned(f"device(s) {gone} are no longer listed by nvidia-smi after the pass")
+        grown = {
+            d: after[d].used_mb - base.used_mb
+            for d, base in baseline.items()
+            if after[d].used_mb - base.used_mb > tolerance_mb
+        }
+        if not grown:
+            return {d: after[d] for d in baseline}
+        if deadline is None or poll_s is None or time.monotonic() + poll_s >= deadline:
+            detail = ", ".join(f"GPU {d}: +{g:.0f} MiB" for d, g in sorted(grown.items()))
+            raise VramNotReturned(
+                f"VRAM is above the baseline after the pass ({detail}; tolerance {tolerance_mb} MiB)"
+            )
+        pause = time.monotonic() + poll_s
+        with cancel.publications:  # a bounded pause: every wake re-reads the clock, never past `pause`
+            while cancel.wait_due(cancel.publications, pause):
+                pass

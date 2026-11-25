@@ -23,7 +23,10 @@ def test_the_qwen_dev_profile_switches_the_main_embedding_through_s2_and_s3(root
         child = root / f"ready-{Path(parent).name}"
         child.write_text(
             f"schema_version: 1\nextends: {parent}\nstatus: ready\npurpose: smoke\n"
-            f"runtime: {{teardown_timeout_s: {READY_VALUES['runtime.teardown_timeout_s']}}}\n",
+            f"runtime: {{teardown_timeout_s: {READY_VALUES['runtime.teardown_timeout_s']}}}\n"
+            # T-GPUSTART: the lifecycle bounds the dev example leaves `deploy_required` (test-only values)
+            "gpu_pass: {worker_start_timeout_s: 30, worker_exit_timeout_s: 30}\n"
+            "concepts: {run: {worker_start_timeout_s: 30, worker_exit_timeout_s: 30}}\n",
             encoding="utf-8",
         )
         return child

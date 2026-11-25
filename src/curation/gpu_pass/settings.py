@@ -408,7 +408,10 @@ class GpuPassSettings:
     def worker_bounds(self) -> WorkerBounds:
         """The lifecycle bounds of the S2 workers (T-GPUSTART): never the CPU clock alone."""
         return WorkerBounds(
-            self.worker_start_timeout_s, self.worker_stop_s, self.worker_exit_timeout_s, self.teardown_timeout_s
+            self.worker_start_timeout_s,
+            self.worker_stop_s,
+            self.worker_exit_timeout_s,
+            self.teardown_timeout_s,
         )
 
     def hash_view(self) -> dict[str, Any]:

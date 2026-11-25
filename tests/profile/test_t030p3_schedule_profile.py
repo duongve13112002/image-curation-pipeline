@@ -28,13 +28,16 @@ PINNED = {
 
 
 # Full profile identity includes the deployment clocks (decision 445 sets only the dev family) and, since decision 480,
-# the user's credential file names; measured after decision 480 with `config_hash()`.
+# the user's credential file names; measured after decision 480 with `config_hash()`. T-GPUSTART (decisions 520, 521)
+# re-measured every row with `python -B -m curation.profile <file> --project-root .` after adding the four GPU worker
+# lifecycle keys; the legacy pin below still holds once those keys are removed too (no other value moved).
 WITH_CLOCKS = {
-    "configs/curation.example.yaml": "sha256:c789169f6f9dd53f30ccf55572e47ef9083920c253f1104a572558fcc28af29b",
-    "configs/curation.dev.example.yaml": "sha256:4da6f25f5c20dcb151c5399e9d34102e384d862da72d9a337992a7bd5571e582",
-    "configs/curation.server.proposal.yaml": "sha256:9698feb25065e547d5ddb94e87050f38f17fd262d587ad0cb8a6490d020a10f0",
-    "configs/curation.dev.e2elarge.yaml": "sha256:7e9840248a5fa50674a05111b8cabb64e381059d95664179b5c000b77369bbf4",
+    "configs/curation.example.yaml": "sha256:36e4ff061fcf6ff68d0b57b3f2e04d991694d64f7c20965b7b2deb21bd476ec2",
+    "configs/curation.dev.example.yaml": "sha256:661a172e4939bd4b15328d04d1e94719fc54cb3d7090c45663458d03236994ee",
+    "configs/curation.server.proposal.yaml": "sha256:a5b2b03d8201446613d1a5db431c72eed9183aedebc74097ac4e9c0216451759",
+    "configs/curation.dev.e2elarge.yaml": "sha256:e79579a377bf9d6be34b631aea45db1e734a832382dc3b3c576f3331a3c15f07",
 }
+GPU_LIFECYCLE = (("gpu_pass",), ("concepts", "run"))  # T-GPUSTART: blocks holding the two new keys each
 
 # Decision 480 renamed the credential files after the 4abaf2a pins; the legacy check restores the earlier names, so
 # any other change still moves PINNED. The dev family already named the user's cloud key files (decisions 233, 236).
@@ -80,6 +83,11 @@ def test_a_shipped_profile_is_eager_and_keeps_its_hash(name: str) -> None:
     assert config.config_hash() == WITH_CLOCKS[name]
     legacy = thaw(hashed_values(config.values))
     del legacy["runtime"]["teardown_timeout_s"], legacy["storage"]["map_timeout_s"]
+    for block in GPU_LIFECYCLE:
+        node = legacy
+        for part in block:
+            node = node[part]
+        del node["worker_start_timeout_s"], node["worker_exit_timeout_s"]
     _restore_pre_480(legacy, name)
     assert "sha256:" + hashlib.sha256(canonical_bytes(legacy)).hexdigest() == PINNED[name]
 

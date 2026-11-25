@@ -355,7 +355,14 @@ def test_cancel_stops_workers_before_the_parent_settles(
             raise KeyboardInterrupt("labelled cancellation")
 
     run = NS(
-        overlap=True, parent_threads=1, compute="cpu", cpu_processes=1, worker_stop_s=0.01, shard_timeout_s=60
+        overlap=True,
+        parent_threads=1,
+        compute="cpu",
+        cpu_processes=1,
+        worker_stop_s=0.01,
+        shard_timeout_s=60,
+        worker_start_timeout_s=5,  # T-GPUSTART test-only bounds
+        worker_exit_timeout_s=5,
     )
     gpu = NS(
         cache_dir=".cache",

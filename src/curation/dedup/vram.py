@@ -88,7 +88,7 @@ def vram_guard(
                     "VRAM return query",
                     gpu.teardown_timeout_s,
                     lambda: devices.check_returned(
-                        the_probe, record.baseline, check.tolerance_mb, deadline=deadline
+                        the_probe, record.baseline, check.tolerance_mb, deadline=deadline, poll_s=check.poll_s
                     ),
                     close_deadline=deadline,
                 )

@@ -182,6 +182,10 @@ def _evidence_lines(report: Any) -> tuple[str, ...]:
         lines.append("error: the pipe of the GPU utilization sampler was not closed (its child exited)")
     for wid, worker_pid in sorted(getattr(report, "workers_alive", {}).items()):
         lines.append(f"error: worker {wid} (pid {worker_pid}) is still running: stop it by that PID")
+    durations = getattr(report, "durations", {})
+    if durations:  # T-GPUSTART section 5: evidence only, every sample (seconds), never a decision input
+        samples = "; ".join(f"{k} " + " ".join(f"{s:.3f}" for s in v) for k, v in sorted(durations.items()))
+        lines.append(f"worker lifecycle durations (s): {samples}")
     # what did not become the headline: a VRAM check or teardown step that failed under another error, the pass's
     # own error when an interrupt outranked it
     lines.extend(f"error: {text}" for text in getattr(report, "secondary", ()))

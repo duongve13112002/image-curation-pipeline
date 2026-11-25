@@ -27,6 +27,9 @@ def write_child(root: Path, over: dict[str, Any], name: str = "run.yaml") -> Pat
         "input": dict(SOURCES),
         "runtime": {"teardown_timeout_s": 5},
         "storage": {"map_timeout_s": 30},
+        # T-GPUSTART: test-only lifecycle bounds (the shipped dev value is `deploy_required` until measured)
+        "gpu_pass": {"worker_start_timeout_s": 30, "worker_exit_timeout_s": 30},
+        "concepts": {"run": {"worker_start_timeout_s": 30, "worker_exit_timeout_s": 30}},
     }
     for dotted, value in over.items():
         set_path(data, dotted, value)

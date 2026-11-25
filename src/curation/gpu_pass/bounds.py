@@ -15,7 +15,7 @@ from curation import cancel
 class WorkerBounds:
     start_s: float  # `worker_start_timeout_s`: admission of one worker to its adoption (custody start)
     stop_s: float  # `worker_stop_s`: the graceful-exit window after the stop message at a normal close
-    exit_s: float  # `worker_exit_timeout_s`: kill or exit to reaped, relay drained and VRAM back within tolerance
+    exit_s: float  # `worker_exit_timeout_s`: kill or exit to reaped, relay drained, VRAM back
     teardown_s: float  # `runtime.teardown_timeout_s`: the stop-relative CPU clock
 
     def start_cutoff(self, admitted: float) -> float:

@@ -170,11 +170,8 @@ def test_changing_a_key_changes_its_owner_stage_input_and_no_other_stage(variant
     failures: list[str] = []
     for path, value in leaves:
         # Operational clocks are validated by CORE and change only the full profile identity.
-        owners = (
-            set()
-            if path in ("runtime.teardown_timeout_s", "storage.map_timeout_s")
-            else reads.readers(path, variant.values)
-        )
+        # T-GPUSTART: the GPU worker lifecycle bounds are operational clocks too (`reads.UNHASHED_CLOCKS`)
+        owners = set() if path in reads.UNHASHED_CLOCKS else reads.readers(path, variant.values)
         after = _with_leaf(variant, path, _changed(value)).stage_hash_inputs()
         for stage in STAGES:
             moved = after[stage] != baseline[stage]

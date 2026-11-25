@@ -854,7 +854,8 @@ def build_profile_spec() -> Obj:
                     DES, min=0, min_open=True
                 ),  # a worker alive this long after stop is killed
                 worker_start_timeout_s=number(DEP, min=0, min_open=True),  # T-GPUSTART: admission to adoption
-                worker_exit_timeout_s=number(DEP, min=0, min_open=True),  # T-GPUSTART: kill/exit to reaped, VRAM back
+                # T-GPUSTART: kill or exit to reaped, VRAM back
+                worker_exit_timeout_s=number(DEP, min=0, min_open=True),
                 overlap=Bool(),  # true: every S3 node starts when what it reads is done; false: one node at a time
                 parent_threads=integer(
                     min=1

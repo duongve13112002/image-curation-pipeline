@@ -57,7 +57,13 @@ def test_abandoned_parent_cannot_publish(tmp_path: Path) -> None:
         vram_check=SimpleNamespace(after_must_match_baseline=False),
     )
     run = SimpleNamespace(
-        overlap=True, worker_stop_s=short, parent_threads=1, compute="cpu", shard_timeout_s=10
+        overlap=True,
+        worker_stop_s=short,
+        parent_threads=1,
+        compute="cpu",
+        shard_timeout_s=10,
+        worker_start_timeout_s=short,
+        worker_exit_timeout_s=short,  # T-GPUSTART test-only bounds
     )
     report = SimpleNamespace(executions=[])
     ex = Execution(
@@ -175,7 +181,8 @@ def test_teardown_keeps_done_once() -> None:
     report = PassReport("test")
     try:
         with pytest.raises(GpuPassError, match="unsettled worker result drain"):
-            _finish_stage([], results, cast(Any, launcher), report, time.monotonic() + 0.2)
+            now = time.monotonic()
+            _finish_stage([], results, cast(Any, launcher), report, now, now + 0.2)  # graceful, then deadline
         assert entered.is_set() and not results.items and not results.reader_done.is_set()
         assert [(r.shard_id, r.attempt_id) for r in report.shards] == [("test-shard", "a" * 32)]
     finally:
@@ -214,7 +221,13 @@ def test_losing_parent_formatter_is_disposable(tmp_path: Path) -> None:
         vram_check=SimpleNamespace(after_must_match_baseline=False),
     )
     run = SimpleNamespace(
-        overlap=True, worker_stop_s=short, parent_threads=2, compute="cpu", shard_timeout_s=10
+        overlap=True,
+        worker_stop_s=short,
+        parent_threads=2,
+        compute="cpu",
+        shard_timeout_s=10,
+        worker_start_timeout_s=short,
+        worker_exit_timeout_s=short,  # T-GPUSTART test-only bounds
     )
     report = SimpleNamespace(executions=[])
     ex = Execution(

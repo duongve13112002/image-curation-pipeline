@@ -56,6 +56,7 @@ from curation.gpu_pass.run import (
     check_vram_returned,
     name_owned_probes,
     next_worker_wait,
+    note_ready,
     teardown,
     worker_exited,
     workers_alive_text,
@@ -471,6 +472,8 @@ class _Scheduler:
         self.report.record_message(message)
         wid = message[1]
         if kind == "ready":
+            if wid in self.workers:
+                note_ready(self.workers[wid].handle)
             if wid in self.alive:
                 self.idle.add(wid)
         elif kind == "done":
@@ -673,6 +676,7 @@ class _Scheduler:
                                     self.baseline,
                                     check.tolerance_mb,
                                     deadline=time.monotonic() + run.worker_exit_timeout_s,
+                                    poll_s=check.poll_s,
                                 )
                                 if vram
                                 else None

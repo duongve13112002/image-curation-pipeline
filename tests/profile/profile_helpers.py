@@ -57,6 +57,11 @@ _SAMPLING = {
 READY_VALUES: dict[str, Any] = {
     "runtime.teardown_timeout_s": 5,
     "storage.map_timeout_s": 30,
+    # T-GPUSTART: the GPU worker lifecycle keys (`deploy_required` in the dev example until measured)
+    "gpu_pass.worker_start_timeout_s": 30,
+    "gpu_pass.worker_exit_timeout_s": 30,
+    "concepts.run.worker_start_timeout_s": 30,
+    "concepts.run.worker_exit_timeout_s": 30,
     "deployment.gpu_pods": "separate_jobs",
     "paths.thumb_long_side": 256,
     "paths.thumb_jpeg_quality": 85,
