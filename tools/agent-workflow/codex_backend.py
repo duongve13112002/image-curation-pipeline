@@ -810,6 +810,9 @@ PERMISSION_KEY = re.compile(
     r"^permissions\.(?P<name>[A-Za-z][A-Za-z0-9_-]*)\.(?P<field>extends|filesystem)$"
 )
 QUOTED_WORD = re.compile(r'^"(?P<word>[A-Za-z][A-Za-z0-9_-]*)"$')
+# protocol-bound: `PermissionProfileToml.network` / `NetworkToml.enabled` of the installed Codex (0.172.0 binary
+# strings, T-AGYBUILD step 1); only the restricting value `false` is accepted.
+NETWORK_KEY = re.compile(r"^permissions\.[A-Za-z][A-Za-z0-9_-]*\.network\.enabled$")
 
 
 def _deny_only(value: object) -> bool:
@@ -848,6 +851,8 @@ def check_override(
         ok = word is not None and word["word"] not in REFUSED_EFFORTS
     elif key == "web_search":
         ok = word is not None and word["word"] in WEB_SEARCH
+    elif NETWORK_KEY.match(key):
+        ok = value == "false"
     elif permission is not None and permission["field"] == "extends":
         ok = value == '":workspace"'
     elif permission is not None:
@@ -1155,8 +1160,16 @@ def startup_check(
     root: Path,
     env: Mapping[str, str],
     runner: Callable[..., Any] = subprocess.run,
+    *,
+    check_dir: Path | None = None,
+    overrides: Sequence[str] | None = None,
 ) -> None:
     """Fail closed: the effective profile must deny `.secrets` before a job starts.
+
+    Seams for the agy builder's test runner (T-AGYBUILD B'): `check_dir` names an existing empty plain folder the
+    caller created outside every worktree (default: the worker scratch `check/`, as before); `overrides` are the
+    exact `-c` items of the caller's payload (default: `permission_overrides(cx)`), so probe and payload share one
+    prefix.
 
     Through `codex sandbox` with the exact permission overrides of the job: (1) a control read of a project file
     must succeed (the sandbox and the reader work), (2) a read of each existing tracked `.secrets/README.md` must
@@ -1182,14 +1195,17 @@ def startup_check(
             "codex startup check: no tracked .secrets/README.md to probe; the check cannot prove the deny"
         )
     check_prefix(cx["command"])
-    check_dir = prepare_scratch(cx, cwd) / "check"
-    check_dir.mkdir(exist_ok=True)
+    if check_dir is None:
+        check_dir = prepare_scratch(cx, cwd) / "check"
+        check_dir.mkdir(exist_ok=True)
+    elif is_link(check_dir) or not check_dir.is_dir() or any(check_dir.iterdir()):
+        refuse(f"codex startup check: check_dir {check_dir} is not an existing empty plain folder")
     control = check_dir / "control.txt"
     control.write_text(CONTROL_TOKEN, encoding="utf-8")
     reader_script = check_dir / "reader.py"
     reader_script.write_text(READER_SOURCE, encoding="utf-8")
     prefix = [*cx["command"], "sandbox", "-C", str(cwd)]
-    for item in permission_overrides(cx):
+    for item in permission_overrides(cx) if overrides is None else overrides:
         prefix += ["-c", item]
     prefix += ["-P", cx["permission_profile"]]
 

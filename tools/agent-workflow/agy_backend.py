@@ -20,9 +20,11 @@ import json
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
+import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -50,7 +52,7 @@ SAFE_HOOK_PATH = re.compile(
     r"[A-Za-z0-9_:\\/.-]+"
 )  # protocol-bound: the hook command is one unquoted string
 VERSION = re.compile(r"\d+\.\d+\.\d+")
-ROLE_KEYS = {"model", "timeout_minutes", "tools"}
+ROLE_KEYS = {"model", "timeout_minutes", "fail_on_denial", "tools"}
 AGY_KEYS = {
     "tested_version",
     "hook_timeout_seconds",
@@ -61,7 +63,66 @@ AGY_KEYS = {
     "protected_names",
     "write_protected_names",
     "allowed_models",
+    "agent_mode",
+    "env_allow",
+    "auto_fix_turns",
+    "test_runner",
+    "test_timeout_seconds",
+    "test_feedback_bytes",
+    "check_dir",
 }
+# protocol-bound: the `--mode` values of `agy --help` 1.5.16. `auto` is refused: its headless reviewer may approve a
+# bypass the hook never sees (changelog :193, :199; T-AGYBUILD AS-F6).
+AGENT_MODES = ("accept-edits", "plan")
+REFUSED_MODES = ("auto",)
+# safety-bound: the ambient variables an agy turn keeps (OS, profile and store locations agy needs); everything else,
+# credentials included, is dropped unless `agy.env_allow` names it. AGY_ADC_AUTH is never passed.
+BASE_ENV = frozenset(
+    {
+        *("PATH", "PATHEXT", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "OS"),
+        *("USERNAME", "USERDOMAIN", "USERPROFILE", "HOME", "HOMEDRIVE", "HOMEPATH"),
+        *("APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "PUBLIC", "TEMP", "TMP", "TMPDIR"),
+        *("PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432", "COMMONPROGRAMFILES"),
+        *(
+            "NUMBER_OF_PROCESSORS",
+            "PROCESSOR_ARCHITECTURE",
+            "LANG",
+            "LC_ALL",
+            "TERM",
+            "USER",
+            "LOGNAME",
+        ),
+        *(
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_CACHE_HOME",
+            "XDG_STATE_HOME",
+            "XDG_RUNTIME_DIR",
+        ),
+    }
+)
+CHILD_PINS = {
+    "PYTHONNOUSERSITE": "1",
+    "PYTHONDONTWRITEBYTECODE": "1",
+}  # safety-bound (AGENTS sections 4, 6)
+CODEX = HERE / "codex_backend.py"
+TEST_SLOT = (
+    "tools",
+    "agent-workflow",
+    "test_slot.py",
+)  # artifact-bound: the root's limiter, never the worktree's
+SANDBOX_RUNNER: Any = (
+    subprocess.run
+)  # the startup check's runner (tests replace it with a labelled double)
+JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000  # protocol-bound: Win32 constant
+CREATE_SUSPENDED = 0x00000004  # protocol-bound: Win32 constant
+CONTROL_CHARS = re.compile(
+    r"[\x00-\x08\x0b-\x1f\x7f]"
+)  # safety-bound: stripped from fed-back test output
+# protocol-bound: pytest's final summary words (`1 failed, 2 passed in 0.1s`), parsed for the status-only feedback.
+SUMMARY = re.compile(
+    r"(\d+) (failed|passed|errors?|skipped|xfailed|xpassed|deselected|warnings?)\b"
+)
 
 
 def load_module(name: str, path: Path) -> Any:
@@ -111,10 +172,15 @@ def validate_prompt_template(text: object) -> str:
 
 
 def validate_tools(owner: str, tools: object) -> dict[str, Any]:
-    if not isinstance(tools, dict) or set(tools) != {"read_file", "write_file", "run_command"}:
-        refuse(f"{owner}.tools: exactly read_file, write_file, run_command")
+    if not isinstance(tools, dict) or set(tools) != {
+        "read_file",
+        "write_file",
+        "edit_file",
+        "run_command",
+    }:
+        refuse(f"{owner}.tools: exactly read_file, write_file, edit_file, run_command")
     assert isinstance(tools, dict)
-    for key in ("read_file", "write_file"):
+    for key in ("read_file", "write_file", "edit_file"):
         if not isinstance(tools[key], bool):
             refuse(f"{owner}.tools.{key}: expected true or false")
     cmd = tools["run_command"]
@@ -146,6 +212,7 @@ def validate_tools(owner: str, tools: object) -> dict[str, Any]:
     return {
         "read_file": tools["read_file"],
         "write_file": tools["write_file"],
+        "edit_file": tools["edit_file"],
         "run_command": {"prefixes": prefixes, "flags": flags, "test_roots": roots},
     }
 
@@ -156,11 +223,41 @@ def validate_role(owner: str, role: object, allowed: list[str]) -> dict[str, Any
     assert isinstance(role, dict)
     if role["model"] not in allowed:
         refuse(f"{owner}.model {role['model']!r} is not in agy.allowed_models")
+    if not isinstance(role["fail_on_denial"], bool):
+        refuse(f"{owner}.fail_on_denial: expected true or false")
     return {
         "model": role["model"],
         "timeout_minutes": _int(f"{owner}.timeout_minutes", role["timeout_minutes"], 1, 600),
+        "fail_on_denial": role["fail_on_denial"],
         "tools": validate_tools(owner, role["tools"]),
     }
+
+
+def validate_test_runner(value: object) -> dict[str, Any]:
+    """`agy.test_runner`: the Codex config file (null = the tracked default) and the Codex role whose sandbox runs
+    the PM's test set for a builder turn (B'); its grants are dropped and checked at resolve time."""
+    if not isinstance(value, dict) or set(value) != {"codex_config", "role"}:
+        refuse("agy.test_runner: exactly codex_config, role")
+    assert isinstance(value, dict)
+    path, role = value["codex_config"], value["role"]
+    if path is not None and (not isinstance(path, str) or not path.strip()):
+        refuse("agy.test_runner.codex_config: null or a path")
+    if not isinstance(role, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,63}", role):
+        refuse("agy.test_runner.role: a Codex role name")
+    return {"codex_config": path, "role": role}
+
+
+def validate_check_dir(value: object) -> str:
+    """`agy.check_dir`: project-relative plain folder for the fresh probe directories, outside every worktree."""
+    if not isinstance(value, str) or not value.strip() or os.path.isabs(value):
+        refuse("agy.check_dir: a project-relative path")
+    assert isinstance(value, str)
+    parts = [p for p in re.split(r"[\\/]", value) if p]
+    if not parts or any(p in (".", "..") or ":" in p or p.rstrip(" .") != p for p in parts):
+        refuse("agy.check_dir: plain components only")
+    if parts[:2] == [".tmp", "worktrees"]:
+        refuse("agy.check_dir: must not lie inside a worktree")
+    return "/".join(parts)
 
 
 def load_agy_config(path: Path | None = None) -> dict[str, Any]:
@@ -195,7 +292,20 @@ def load_agy_config(path: Path | None = None) -> dict[str, Any]:
         "protected_names": _names("agy.protected_names", agy["protected_names"]),
         "write_protected_names": _names("agy.write_protected_names", agy["write_protected_names"]),
         "allowed_models": allowed,
+        "env_allow": _names("agy.env_allow", agy["env_allow"], allow_empty=True),
+        "auto_fix_turns": _int("agy.auto_fix_turns", agy["auto_fix_turns"], 0, 10),
+        "test_runner": validate_test_runner(agy["test_runner"]),
+        "test_timeout_seconds": _int(
+            "agy.test_timeout_seconds", agy["test_timeout_seconds"], 1, 7200
+        ),
+        "test_feedback_bytes": _int("agy.test_feedback_bytes", agy["test_feedback_bytes"], 0, 8192),
+        "check_dir": validate_check_dir(agy["check_dir"]),
     }
+    if agy["agent_mode"] in REFUSED_MODES or agy["agent_mode"] not in AGENT_MODES:
+        refuse(f"agy.agent_mode: one of {list(AGENT_MODES)} (auto is refused)")
+    cfg["agent_mode"] = agy["agent_mode"]
+    if any(n.upper() == "AGY_ADC_AUTH" for n in cfg["env_allow"]):
+        refuse("agy.env_allow: AGY_ADC_AUTH is never passed")
     if cfg["hook_deadline_seconds"] >= cfg["hook_timeout_seconds"]:
         # the guard must answer and exit before agy's timeout, which leaves a hook process running
         refuse("agy.hook_deadline_seconds must be below agy.hook_timeout_seconds")
@@ -351,10 +461,11 @@ def session_settings(worker: dict[str, Any], root: Path, cfg: dict[str, Any]) ->
         for n in cfg["protected_names"]
     ]
     deny += ["read_url(*)", "execute_url(*)", "mcp(*)"]
-    if ag["tools"]["write_file"]:
-        allow.append(f"write_file({ws})")
-    else:
-        deny.append("write_file(*)")
+    for tool in ("write_file", "edit_file"):
+        if ag["tools"][tool]:
+            allow.append(f"{tool}({ws})")
+        else:
+            deny.append(f"{tool}(*)")
     if ag["tools"]["run_command"]["prefixes"]:
         allow += [f"command({p})" for p in ag["tools"]["run_command"]["prefixes"]]
     else:
@@ -373,6 +484,8 @@ def prepare_turn(
     """Write the state, policy, session rules, brief and hook file of one turn (exclusive creates)."""
     ag = worker["agy"]
     ws = Path(ag["workspace"])
+    # before anything of the turn is created: the protected folders as the PM left them (refuses links first)
+    manifest = protected_manifest(ws, cfg["write_protected_names"])
     state = job_dir / f"{number:03d}.guard"
     state.mkdir(parents=True, exist_ok=False)
     policy_file = state / "policy.json"
@@ -430,6 +543,9 @@ def prepare_turn(
         "brief_dir": brief_dir,
         "created_agents": agents_dir if created_agents else None,
         "prompt": cfg["prompt_template"].replace("{brief}", rel),
+        "mode": cfg["agent_mode"],
+        "manifest": manifest,
+        "write_protected_names": cfg["write_protected_names"],
     }
 
 
@@ -450,14 +566,23 @@ def build_command(
         f"{max(1, int(timeout_minutes))}m",
         "--settings",
         str(prepared["settings"]),
+        "--mode",
+        prepared[
+            "mode"
+        ],  # always explicit: agy's headless default is Auto where available (changelog :193)
     ]
     if ag["conversation_id"]:
         cmd += ["--conversation", ag["conversation_id"]]
     return cmd
 
 
-def child_env(environ: dict[str, str] | os._Environ[str]) -> dict[str, str]:
-    return {k: v for k, v in environ.items() if k not in STRIPPED_ENV}
+def child_env(
+    environ: dict[str, str] | os._Environ[str], allow: list[str] | tuple[str, ...] = ()
+) -> dict[str, str]:
+    """An allowlist of the ambient environment (BASE_ENV plus `agy.env_allow`); AGY_ADC_AUTH never passes."""
+    names = BASE_ENV | {n.upper() for n in allow}
+    env = {k: v for k, v in environ.items() if k.upper() in names and k.upper() not in STRIPPED_ENV}
+    return {**env, **CHILD_PINS}
 
 
 def finish_turn(prepared: dict[str, Any]) -> list[str]:
@@ -503,7 +628,65 @@ def finish_turn(prepared: dict[str, Any]) -> list[str]:
                 created.rmdir()  # only the empty folder this turn created
         except OSError as exc:
             problems.append(f".agents folder not removed: {exc}")
+    if (
+        "manifest" in prepared
+    ):  # after the turn's own files are gone: the protected folders must be unchanged
+        problems += manifest_drift(
+            prepared["manifest"],
+            Path(prepared["hooks_path"]).parents[1],
+            prepared["write_protected_names"],
+        )
     return problems
+
+
+class ManifestError(Exception):
+    """A protected path is a link, a reparse point, a hard-linked file or not a plain file or folder."""
+
+
+def _plain(path: Path) -> os.stat_result:
+    st = os.lstat(path)
+    if guard().is_reparse(st):
+        raise ManifestError(f"link or reparse point at {path}")
+    if stat.S_ISREG(st.st_mode) and st.st_nlink != 1:
+        raise ManifestError(f"hard-linked file at {path}")
+    if not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode)):
+        raise ManifestError(f"not a plain file or folder at {path}")
+    return st
+
+
+def protected_manifest(ws: Path, names: list[str]) -> list[tuple[str, str, int, str]]:
+    """(relative path, kind, size, sha256) of every entry below the workspace's write-protected names (`.git`,
+    `.agents`, ...), walked with `lstat` only; a link, reparse point or hard link is refused BEFORE any file is
+    opened, so hashing never follows one (V2 item 4)."""
+    rows: list[tuple[str, str, int, str]] = []
+    pending = [ws / n for n in names]
+    while pending:
+        path = pending.pop()
+        try:
+            st = _plain(path)
+        except FileNotFoundError:
+            continue
+        rel = path.relative_to(ws).as_posix()
+        if stat.S_ISDIR(st.st_mode):
+            rows.append((rel, "dir", 0, ""))
+            pending.extend(sorted(path.iterdir()))
+        else:
+            with path.open("rb") as fh:
+                rows.append(
+                    (rel, "file", st.st_size, hashlib.file_digest(fh, "sha256").hexdigest())
+                )
+    return sorted(rows)
+
+
+def manifest_drift(before: list[Any], ws: Path, names: list[str]) -> list[str]:
+    try:
+        after = protected_manifest(ws, names)
+    except (ManifestError, OSError) as exc:
+        return [f"protected manifest refused: {exc}"]
+    old = {tuple(r)[0]: tuple(r) for r in before}
+    new = {r[0]: r for r in after}
+    changed = sorted(k for k in old.keys() | new.keys() if old.get(k) != new.get(k))
+    return [f"protected path changed during the turn: {k}" for k in changed[:20]]
 
 
 def parse_stream(text: str) -> dict[str, Any]:
@@ -567,13 +750,15 @@ def parse_stream(text: str) -> dict[str, Any]:
 
 def binding_of(step: dict[str, Any]) -> object:
     params = step["params"]
+    if step["tool"] in guard().PATHLESS:
+        return step["tool"]  # no path or command: the guard binds the tool name (agy_guard.decide)
     return params.get("CommandLine") if step["tool"] == "run_command" else params.get("Path")
 
 
 def same_binding(a: object, b: object, tool: object) -> bool:
     if not isinstance(a, str) or not isinstance(b, str):
         return False
-    if tool == "run_command":
+    if tool == "run_command" or tool in guard().PATHLESS:
         return a.strip() == b.strip()
     return os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(b))
 
@@ -696,3 +881,379 @@ def purge_conversation(conversation: str, worker: str, out: list[str]) -> int:
     except purge.Refused as exc:
         out.append(f"NOT purged: {exc}")
         return purge.EXIT_REFUSED  # type: ignore[no-any-return]
+
+
+# ---- variant B': the backend runs the PM's test set in the Codex OS sandbox after a builder turn (T-AGYBUILD) ----
+
+
+def codex() -> Any:
+    return load_module("codex_backend", CODEX)
+
+
+def resolve_test_runner(
+    cfg: dict[str, Any], root: Path, wt: Path, name: str, env: Any
+) -> dict[str, Any]:
+    """The Codex `cx` of the test run: the `agy.test_runner` role resolved like a Codex worker in the worktree, with
+    NO write grant outside it (the slot grant is dropped: the host holds the test slot, V2 item 1) and the worktree's
+    write-protected names (`.git`, `.agents`, `.gemini`, `.claude`, `.codex`) denied on top of the Codex deny list."""
+    cb, runner = codex(), cfg["test_runner"]
+    path = runner["codex_config"]
+    config = None if path is None else Path(path) if os.path.isabs(path) else root / path
+    loaded = cb.load_codex_config(config)
+    if loaded["runtime"]["extra_write_paths"]:
+        refuse(
+            "agy.test_runner: the Codex runtime has extra_write_paths; a test run gets no grant at all"
+        )
+    cx, _, _ = cb.resolve_worker(loaded, runner["role"], root, wt, f"agy-test-{name}", config, env)
+    cx["write"] = []
+    cx["deny"] = list(
+        dict.fromkeys([*cx["deny"], *(str(wt / n) for n in cfg["write_protected_names"])])
+    )
+    cb.write_paths(root, cx["deny"], [], relative=False)  # a linked deny path is refused
+    if cx["write"] != []:
+        refuse("agy.test_runner: a write grant survived")
+    return dict(cx)
+
+
+def test_overrides(cx: dict[str, Any]) -> list[str]:
+    """The Codex permission overrides plus network off (`NetworkToml.enabled`, installed Codex; step 1)."""
+    return [
+        *codex().permission_overrides(cx),
+        f"permissions.{cx['permission_profile']}.network.enabled=false",
+    ]
+
+
+def sandbox_prefix(cx: dict[str, Any], wt: Path) -> list[str]:
+    """One prefix for the startup probe and every test run (V2 item 2)."""
+    prefix = [*cx["command"], "sandbox", "-C", str(wt)]
+    for item in test_overrides(cx):
+        prefix += ["-c", item]
+    return [*prefix, "-P", cx["permission_profile"]]
+
+
+def test_step_argv(root: Path, cx: dict[str, Any], wt: Path, test: list[str]) -> list[str]:
+    """The ROOT's limiter (never the worktree copy, which the builder can edit) wrapping the sandboxed test."""
+    _, python = codex().venv_layout(Path(cx["venv_dir"]))
+    return [
+        str(python),
+        "-B",
+        "-I",
+        str(root.joinpath(*TEST_SLOT)),
+        "--",
+        *sandbox_prefix(cx, wt),
+        *test,
+    ]
+
+
+def require_canaries(root: Path, wt: Path) -> None:
+    """Every protected root has a plain single-link `.secrets/README.md` to probe (D2); else refuse."""
+    for checkout in codex().protected_roots(root, wt):
+        for path in (checkout / ".secrets", checkout / ".secrets" / "README.md"):
+            try:
+                st = os.lstat(path)
+            except OSError:
+                refuse(f"startup canary missing: {path}")
+            plain = (
+                stat.S_ISDIR(st.st_mode)
+                if path.name == ".secrets"
+                else (stat.S_ISREG(st.st_mode) and st.st_nlink == 1)
+            )
+            if guard().is_reparse(st) or not plain:
+                refuse(f"startup canary is not a plain single-link file or folder: {path}")
+
+
+def fresh_check_dir(root: Path, cfg: dict[str, Any]) -> Path:
+    """A new PM-owned probe folder `<root>/<agy.check_dir>/<uuid4>`, outside every worktree (D3)."""
+    base = root.joinpath(*cfg["check_dir"].split("/"))
+    codex().refuse_link_components(base)
+    base.mkdir(parents=True, exist_ok=True)
+    codex().refuse_link_components(base)
+    path = base / uuid.uuid4().hex
+    path.mkdir(exist_ok=False)
+    return path
+
+
+def remove_check_dir(path: Path) -> list[str]:
+    problems: list[str] = []
+    try:
+        for child in path.iterdir():
+            if child.is_symlink() or not child.is_file():
+                problems.append(f"unexpected entry in the probe folder (left): {child.name}")
+            else:
+                child.unlink()
+        if not problems:
+            path.rmdir()
+    except OSError as exc:
+        problems.append(f"probe folder not removed: {exc}")
+    return problems
+
+
+def _win_job(pid_handle: int) -> Any:
+    """A Job Object with KILL_ON_JOB_CLOSE holding the process; ctypes, no breakaway flag."""
+    assert sys.platform == "win32"
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined,unused-ignore]
+
+    class Basic(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_int64),
+            ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class Extended(ctypes.Structure):
+        _fields_ = [
+            ("Basic", Basic),
+            ("Io", ctypes.c_uint64 * 6),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    k32.CreateJobObjectW.restype = wintypes.HANDLE
+    job = k32.CreateJobObjectW(None, None)
+    if not job:
+        raise OSError(ctypes.get_last_error(), "CreateJobObjectW")  # type: ignore[attr-defined,unused-ignore]
+    info = Extended()
+    info.Basic.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    k32.SetInformationJobObject.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+    ]
+    k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    ok = k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)) and (
+        k32.AssignProcessToJobObject(job, pid_handle)
+    )
+    if not ok:
+        err = ctypes.get_last_error()  # type: ignore[attr-defined,unused-ignore]
+        k32.CloseHandle(wintypes.HANDLE(job))
+        raise OSError(err, "job object setup")
+    return k32, job
+
+
+def _win_resume(pid: int) -> None:
+    """Resume the threads of a CREATE_SUSPENDED process (Toolhelp32 snapshot; documented Win32 calls)."""
+    assert sys.platform == "win32"
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined,unused-ignore]
+
+    class Entry(ctypes.Structure):
+        _fields_ = [
+            (n, wintypes.DWORD)
+            for n in (
+                "dwSize",
+                "cntUsage",
+                "th32ThreadID",
+                "th32OwnerProcessID",
+                "tpBasePri",
+                "tpDeltaPri",
+                "dwFlags",
+            )
+        ]
+
+    k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    k32.OpenThread.restype = wintypes.HANDLE
+    snap = k32.CreateToolhelp32Snapshot(0x4, 0)  # TH32CS_SNAPTHREAD
+    entry = Entry()
+    entry.dwSize = ctypes.sizeof(Entry)
+    resumed = 0
+    try:
+        more = k32.Thread32First(wintypes.HANDLE(snap), ctypes.byref(entry))
+        while more:
+            if entry.th32OwnerProcessID == pid:
+                thread = k32.OpenThread(0x0002, False, entry.th32ThreadID)  # THREAD_SUSPEND_RESUME
+                if thread:
+                    resumed += k32.ResumeThread(wintypes.HANDLE(thread)) != 0xFFFFFFFF
+                    k32.CloseHandle(wintypes.HANDLE(thread))
+            more = k32.Thread32Next(wintypes.HANDLE(snap), ctypes.byref(entry))
+    finally:
+        k32.CloseHandle(wintypes.HANDLE(snap))
+    if not resumed:
+        raise OSError("could not resume the suspended test process")
+
+
+def _win_active(k32: Any, job: Any) -> int:
+    import ctypes
+
+    info = (
+        ctypes.c_uint32 * 16
+    )()  # JOBOBJECT_BASIC_ACCOUNTING_INFORMATION; ActiveProcesses at index 10
+    k32.QueryInformationJobObject(job, 1, ctypes.byref(info), ctypes.sizeof(info), None)
+    return int(info[10])
+
+
+def run_test_step(
+    argv: list[str], env: dict[str, str], cwd: Path, timeout: int, out: Path | None = None
+) -> dict[str, Any]:
+    """Run one test command contained (V2 item 5): Windows starts it suspended inside a KILL_ON_JOB_CLOSE Job Object
+    and resumes it; POSIX starts a new session. Waits at most `timeout` seconds. Processes still in the job (or the
+    process group) after the command ended are killed with it and reported (`containment: survivors_killed`); only
+    the job's or the group's own members are ever killed. A process outside both (a `setsid` escapee, or a payload
+    a sandbox launcher starts elsewhere) is invisible here: the live survivor probe measures that case."""
+    sink = out.open("wb") if out is not None else None
+    stdout: Any = sink if sink is not None else subprocess.DEVNULL
+    timed_out, containment = False, "job_empty"
+    try:
+        if sys.platform == "win32":
+            proc = subprocess.Popen(
+                argv, cwd=str(cwd), env=env, stdout=stdout, stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL, creationflags=CREATE_SUSPENDED,
+            )  # fmt: skip
+            try:
+                k32, job = _win_job(int(proc._handle))  # type: ignore[attr-defined]
+                _win_resume(proc.pid)
+            except OSError:
+                proc.kill()
+                proc.wait()
+                raise
+            try:
+                try:
+                    proc.wait(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    timed_out = True
+                if not timed_out and _win_active(k32, job):
+                    containment = "survivors_killed"
+            finally:
+                k32.CloseHandle(job)  # KILL_ON_JOB_CLOSE: every member still in the job ends here
+                proc.wait()
+        else:
+            proc = subprocess.Popen(
+                argv, cwd=str(cwd), env=env, stdout=stdout, stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL, start_new_session=True,
+            )  # fmt: skip
+            try:
+                proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)  # the recorded group only
+                if not timed_out:
+                    containment = "survivors_killed"
+            except (ProcessLookupError, PermissionError):
+                pass
+            proc.wait()
+    finally:
+        if sink is not None:
+            sink.close()
+    text = out.read_text(encoding="utf-8", errors="replace") if out is not None else ""
+    return {
+        "rc": proc.returncode,
+        "timed_out": timed_out,
+        "output": text,
+        "containment": containment,
+    }
+
+
+def summary_counts(text: str) -> dict[str, int]:
+    """Counts of pytest's last summary line (host-parsed; the builder never supplies them)."""
+    lines = [line for line in text.splitlines() if SUMMARY.search(line)]
+    counts: dict[str, int] = {}
+    for number, word in SUMMARY.findall(lines[-1] if lines else ""):
+        counts[word.rstrip("s") if word in ("errors", "warnings") else word] = int(number)
+    return counts
+
+
+def feedback_text(record: dict[str, Any], limit: int) -> str:
+    """The status block for the next brief; with `limit` > 0 also the last `limit` bytes of each step's output,
+    control characters stripped (test output is untrusted text, D6)."""
+    lines = [f"[backend test run, turn {record['turn']:03d}] status only from the host:"]
+    for i, step in enumerate(record["steps"], 1):
+        counts = " ".join(f"{k}={v}" for k, v in sorted(step["counts"].items())) or "no summary"
+        lines.append(f"- step {i}: rc={step['rc']} timed_out={step['timed_out']} {counts}")
+    for i, step in enumerate(record["steps"], 1):
+        if limit > 0:
+            tail = step["output"].encode("utf-8")[-limit:].decode("utf-8", errors="ignore")
+            lines += [f"--- step {i} output tail (untrusted text) ---", CONTROL_CHARS.sub("", tail)]
+    return "\n".join(lines)
+
+
+def test_cycle(
+    name: str,
+    worker: dict[str, Any],
+    cfg: dict[str, Any],
+    root: Path,
+    job_dir: Path,
+    number: int,
+    environ: Any,
+) -> tuple[list[str], str, bool]:
+    """After a clean builder turn: canaries, test profile, live startup check from a fresh probe folder, then each
+    PM test command through the root limiter in the Codex sandbox, contained and bounded; the protected manifest
+    before and after. Returns (problems, feedback for the next brief, all steps passed). `NNN.tests.json` records it."""
+    wt = Path(worker["agy"]["workspace"])
+    record: dict[str, Any] = {
+        "turn": number,
+        "steps": [],
+        "startup_check": "not_run",
+        "containment": "not_run",
+    }
+    problems: list[str] = []
+    try:
+        before = protected_manifest(wt, cfg["write_protected_names"])
+        require_canaries(root, wt)
+        cx = resolve_test_runner(cfg, root, wt, name, environ)
+        sandboxed = {"codex": cx, "cwd": str(wt)}
+        env = codex().child_env(sandboxed, environ, root)
+        prefix = sandbox_prefix(cx, wt)
+        record["prefix_sha256"] = hashlib.sha256(json.dumps(prefix).encode()).hexdigest()
+        record["env_sha256"] = hashlib.sha256(json.dumps(sorted(env.items())).encode()).hexdigest()
+        check = fresh_check_dir(root, cfg)
+        try:
+            codex().startup_check(
+                sandboxed, root, env, SANDBOX_RUNNER, check_dir=check, overrides=test_overrides(cx)
+            )
+        finally:
+            problems += remove_check_dir(check)
+        record["startup_check"] = "passed"
+        states = []
+        for index, test in enumerate(worker["tests"], 1):
+            argv = test_step_argv(root, cx, wt, list(test))
+            out = job_dir / f"{number:03d}.tests-{index}.log"
+            step = run_test_step(argv, env, wt, cfg["test_timeout_seconds"], out)
+            record["steps"].append(
+                {
+                    "argv_sha256": hashlib.sha256(json.dumps(argv).encode()).hexdigest(),
+                    "rc": step["rc"],
+                    "timed_out": step["timed_out"],
+                    "counts": summary_counts(step["output"]),
+                    "output": step["output"],
+                }
+            )
+            states.append(step["containment"])
+            if step["timed_out"]:
+                problems.append(
+                    f"test step {index} hit the wall timeout ({cfg['test_timeout_seconds']} s)"
+                )
+            if step["containment"] not in ("job_empty", "proven"):
+                problems.append(
+                    f"test step {index}: containment {step['containment']} (a defect; cycle stopped)"
+                )
+            if problems:
+                break
+        record["containment"] = states[-1] if states and len(set(states)) == 1 else ",".join(states)
+        problems += manifest_drift(before, wt, cfg["write_protected_names"])
+    except (SystemExit, ManifestError, OSError) as exc:
+        problems.append(f"test cycle refused: {exc}")
+    passed = not problems and bool(record["steps"]) and all(s["rc"] == 0 for s in record["steps"])
+    feedback = feedback_text(record, cfg["test_feedback_bytes"])
+    record["problems"] = problems
+    stored = {
+        **record,
+        "steps": [{k: v for k, v in s.items() if k != "output"} for s in record["steps"]],
+    }
+    (job_dir / f"{number:03d}.tests.json").write_text(
+        json.dumps(stored, indent=1), encoding="utf-8"
+    )
+    return problems, feedback, passed

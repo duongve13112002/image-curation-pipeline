@@ -45,7 +45,15 @@ class World:
         self.ws = self.root / "ws"
         self.ws.mkdir(parents=True)
         (self.ws / "code.py").write_text("x = 1\n", encoding="utf-8")
-        self.config = write_config(tmp_path / "agy_profiles.local.json", over.get("mutate"))
+
+        def mutate(data: dict[str, Any]) -> None:
+            data["agy"]["env_allow"] = [
+                "FAKE_AGY_SCRIPT"
+            ]  # the labelled double's script (env allowlist)
+            if over.get("mutate"):
+                over["mutate"](data)
+
+        self.config = write_config(tmp_path / "agy_profiles.local.json", mutate)
         self.cfg = ab.load_agy_config(self.config)
         self.registry: dict[str, Any] = {}
         self.ledger: list[tuple[Any, ...]] = []

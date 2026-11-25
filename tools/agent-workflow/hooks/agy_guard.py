@@ -54,7 +54,21 @@ TOOL_ARGS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     "read_file": (frozenset({"Path"}), frozenset({"StartLine", "EndLine"})),
     "write_file": (frozenset({"Path", "Content"}), frozenset({"Overwrite"})),
     "run_command": (frozenset({"CommandLine"}), frozenset({"WaitMsBeforeAsync", "toolSummary"})),
+    # T-AGYBUILD schema capture (agy 1.5.16, job agyschema): the stream projects `edit_file` to `{Path}` and
+    # `update_steps` to `{steps}`. The hook-side key sets beyond these are unmeasured, so any other key is denied
+    # (fail closed) and every receipt records the key names (`arg_keys`, no values) to measure them.
+    "edit_file": (frozenset({"Path"}), frozenset()),
+    "update_steps": (frozenset({"steps"}), frozenset()),
 }
+PATHLESS = frozenset(
+    {"update_steps"}
+)  # protocol-bound: a plan display, no path or command; binds its own name
+POLICY_TOOLS = (
+    "read_file",
+    "write_file",
+    "edit_file",
+    "run_command",
+)  # artifact-bound: policy `tools` keys
 # protocol-bound: the measured PreToolUse stdin keys (agy 1.5.16); PostToolUse may add result keys (recorded, unused).
 INPUT_REQUIRED = frozenset(
     {"conversationId", "hookEventName", "stepIdx", "toolCall", "cwd", "workspacePaths"}
@@ -304,9 +318,9 @@ def load_policy(path: Path) -> dict[str, Any]:
     if not isinstance(deadline, int) or isinstance(deadline, bool) or not 1 <= deadline <= 299:
         raise Denied("policy deadline_seconds is not an integer 1-299")
     tools = data["tools"]
-    if not isinstance(tools, dict) or set(tools) != set(TOOL_ARGS):
+    if not isinstance(tools, dict) or set(tools) != set(POLICY_TOOLS):
         raise Denied("policy tools have an unexpected shape")
-    if not all(isinstance(tools[k], bool) for k in ("read_file", "write_file")):
+    if not all(isinstance(tools[k], bool) for k in ("read_file", "write_file", "edit_file")):
         raise Denied("policy tool flags are not booleans")
     cmd = tools["run_command"]
     if not isinstance(cmd, dict) or set(cmd) != {"prefixes", "flags", "test_roots"}:
@@ -414,7 +428,15 @@ def decide(name: str, args: dict[str, Any], policy: dict[str, Any]) -> str:
         ):
             raise Denied("write_file arguments have unexpected types")
         return check_path(args["Path"], policy, write=True)
-    if not tools["run_command"]["prefixes"]:
+    if name == "edit_file":  # changes an existing file: the write rules, the file must exist
+        if not tools["edit_file"]:
+            raise Denied("tool 'edit_file' is not allowed for this run")
+        return check_path(args["Path"], policy, write=True)
+    if name in PATHLESS:
+        if not isinstance(args["steps"], list):
+            raise Denied("update_steps arguments have unexpected types")
+        return name
+    if name != "run_command" or not tools["run_command"]["prefixes"]:
         raise Denied("tool 'run_command' is not allowed for this run")
     wait = args.get("WaitMsBeforeAsync", 0)
     if (
@@ -424,6 +446,15 @@ def decide(name: str, args: dict[str, Any], policy: dict[str, Any]) -> str:
     ):
         raise Denied("run_command arguments have unexpected types")
     return check_command(args["CommandLine"], policy)
+
+
+def arg_keys(data: Any) -> list[str]:
+    """`name:key:type` of the call's arguments, never a value (schema measurement, T-AGYBUILD); bounded."""
+    call = data.get("toolCall") if isinstance(data, dict) else None
+    if not isinstance(call, dict) or not isinstance(call.get("args"), dict):
+        return []
+    name = str(call.get("name"))[:60]
+    return sorted(f"{name}:{str(k)[:60]}:{type(v).__name__}" for k, v in call["args"].items())[:40]
 
 
 def digest(args: Any) -> str:
@@ -481,7 +512,9 @@ def run(
     try:
         if len(raw) > MAX_INPUT_BYTES:
             raise Denied("hook input too large")
-        conversation, step, call_id, name, args = check_input(strict_json(raw), mode, policy)
+        data = strict_json(raw)
+        row["arg_keys"] = arg_keys(data)
+        conversation, step, call_id, name, args = check_input(data, mode, policy)
         row.update(
             step=step,
             call_id=call_id,

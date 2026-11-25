@@ -53,7 +53,7 @@ def make_world(
         "conversation_id": None,
         "protected_names": [".secrets"],
         "write_protected_names": [".agents", ".git"],
-        "tools": {"read_file": read, "write_file": write, "run_command": cmd},
+        "tools": {"read_file": read, "write_file": write, "edit_file": write, "run_command": cmd},
         "hooks_file": str(hooks),
         "hooks_sha256": hashlib.sha256(hooks.read_bytes()).hexdigest(),
         "deadline_seconds": deadline,

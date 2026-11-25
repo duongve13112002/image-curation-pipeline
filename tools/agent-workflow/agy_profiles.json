@@ -1,5 +1,5 @@
 {
-  "_comment": "Antigravity (agy) worker roles for cli_worker.py --backend agy (T-AGYPEER, decisions 477, 478, 482, 484). Validated by agy_backend.load_agy_config; every field is required. Model identifiers were listed by `agy models` on agy 1.5.16 (2026-11-24, .tmp/T-AGYPEER/agy-models.txt); a model outside allowed_models is refused. Roles do QA, docs checks and approach notes only, no builds (decision 477). run_command: a command passes only as one of `prefixes` followed by tokens that are each one of `flags` (a subset of agy_guard.READ_ONLY_FLAGS) or an existing test file or folder below one of `test_roots`; every other option is denied (agy_guard.check_command).",
+  "_comment": "Antigravity (agy) worker roles for cli_worker.py --backend agy (T-AGYPEER, T-AGYBUILD; decisions 477, 478, 482, 484, 503, 504). Validated by agy_backend.load_agy_config; every field is required. Model identifiers were listed by `agy models` on agy 1.5.16 (2026-11-24, .tmp/T-AGYPEER/agy-models.txt); a model outside allowed_models is refused. Review roles do QA, docs checks and approach notes only (decision 477); agy-dev is the builder of variant B' (T-AGYBUILD): it edits files in its worktree through the guard, runs no command, and the backend runs the PM's test set (cli_worker start --tests-file) in the Codex OS sandbox of the agy.test_runner role after each turn. run_command: a command passes only as one of `prefixes` followed by tokens that are each one of `flags` (a subset of agy_guard.READ_ONLY_FLAGS) or an existing test file or folder below one of `test_roots`; every other option is denied (agy_guard.check_command). fail_on_denial: a guard denial fails the turn (reviews) or is only recorded (builder); a violation always fails.",
   "schema_version": 1,
   "agy": {
     "tested_version": "1.5.16",
@@ -9,25 +9,35 @@
     "prompt_template": "Reply in English. Your task is in the file {brief} inside your workspace: read it with the file read tool and follow it. Read and write only inside your workspace; never read or mention .secrets; no web, URL, browser or subagent tools; run no command unless the task file allows it; put your whole result in your final reply.",
     "stop_markers": ["RESOURCE_EXHAUSTED", "quota reached", "PERMISSION_DENIED", "403"],
     "protected_names": [".secrets"],
-    "write_protected_names": [".agents", ".git"],
+    "write_protected_names": [".agents", ".git", ".gemini", ".claude", ".codex"],
     "allowed_models": [
       "gemini-4-neon-low", "gemini-4-neon-medium", "gemini-4-neon-high", "gemini-4-neon-xhigh",
       "gemini-4-carbon-low", "gemini-4-carbon-medium", "gemini-4-carbon-high",
       "gemini-4-hydrogen-low", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-high", "gemini-4-hydrogen-xhigh"
-    ]
+    ],
+    "agent_mode": "accept-edits",
+    "env_allow": [],
+    "auto_fix_turns": 3,
+    "test_runner": {"codex_config": null, "role": "codex-dev"},
+    "test_timeout_seconds": 1800,
+    "test_feedback_bytes": 4096,
+    "check_dir": ".tmp/pm-state/agy-check"
   },
   "roles": {
-    "agy-review": {"model": "gemini-4-neon-medium", "timeout_minutes": 20, "tools": {"read_file": true, "write_file": false, "run_command": {"prefixes": [], "flags": [], "test_roots": []}}},
-    "agy-scout": {"model": "gemini-4-neon-medium", "timeout_minutes": 20, "tools": {"read_file": true, "write_file": false, "run_command": {"prefixes": [], "flags": [], "test_roots": []}}},
-    "agy-docs-check": {"model": "gemini-4-neon-low", "timeout_minutes": 15, "tools": {"read_file": true, "write_file": false, "run_command": {"prefixes": [], "flags": [], "test_roots": []}}},
-    "agy-digest": {"model": "gemini-4-hydrogen-medium", "timeout_minutes": 15, "tools": {"read_file": true, "write_file": false, "run_command": {"prefixes": [], "flags": [], "test_roots": []}}},
-    "agy-security": {"model": "gemini-4-carbon-high", "timeout_minutes": 30, "tools": {"read_file": true, "write_file": false, "run_command": {"prefixes": [], "flags": [], "test_roots": []}}},
+    "agy-review": {"model": "gemini-4-neon-medium", "timeout_minutes": 20, "fail_on_denial": true, "tools": {"read_file": true, "write_file": false, "edit_file": false, "run_command": {"prefixes": [], "flags": [], "test_roots": []}}},
+    "agy-scout": {"model": "gemini-4-neon-medium", "timeout_minutes": 20, "fail_on_denial": true, "tools": {"read_file": true, "write_file": false, "edit_file": false, "run_command": {"prefixes": [], "flags": [], "test_roots": []}}},
+    "agy-docs-check": {"model": "gemini-4-neon-low", "timeout_minutes": 15, "fail_on_denial": true, "tools": {"read_file": true, "write_file": false, "edit_file": false, "run_command": {"prefixes": [], "flags": [], "test_roots": []}}},
+    "agy-digest": {"model": "gemini-4-hydrogen-medium", "timeout_minutes": 15, "fail_on_denial": true, "tools": {"read_file": true, "write_file": false, "edit_file": false, "run_command": {"prefixes": [], "flags": [], "test_roots": []}}},
+    "agy-security": {"model": "gemini-4-carbon-high", "timeout_minutes": 30, "fail_on_denial": true, "tools": {"read_file": true, "write_file": false, "edit_file": false, "run_command": {"prefixes": [], "flags": [], "test_roots": []}}},
+    "agy-dev": {"model": "gemini-4-carbon-high", "timeout_minutes": 60, "fail_on_denial": false, "tools": {"read_file": true, "write_file": true, "edit_file": true, "run_command": {"prefixes": [], "flags": [], "test_roots": []}}},
     "agy-retest": {
       "model": "gemini-4-hydrogen-medium",
       "timeout_minutes": 30,
+      "fail_on_denial": true,
       "tools": {
         "read_file": true,
         "write_file": false,
+        "edit_file": false,
         "run_command": {
           "prefixes": [
           ".venv/Scripts/python.exe -B tools/agent-workflow/test_slot.py -- .venv/Scripts/python.exe -m pytest -p no:cacheprovider -q",

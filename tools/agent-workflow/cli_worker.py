@@ -1694,19 +1694,44 @@ def agy_busy_elsewhere(data: dict[str, Any], name: str) -> int:
     )
 
 
+def load_tests_file(path: str) -> list[list[str]]:
+    """`--tests-file`: a non-empty JSON list of non-empty argv lists of plain strings (no control characters)."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"--tests-file {path}: {exc}") from exc
+    if (
+        not isinstance(data, list)
+        or not data
+        or not all(isinstance(argv, list) and argv for argv in data)
+        or not all(
+            isinstance(t, str) and t and not any(ord(c) < 32 for c in t)
+            for argv in data
+            for t in argv
+        )
+    ):
+        raise SystemExit(f"--tests-file {path}: expected a non-empty list of non-empty argv lists")
+    return [list(argv) for argv in data]
+
+
 def run_agy_turn(
     name: str,
     worker: dict[str, Any],
     message: str,
     timeout_minutes: float,
     log_number: int,
+    auto_left: int | None = None,
 ) -> int:
     """One agy turn under the guard hook (agy_backend): the turn is ok only when the reply, the exit code and the
-    binding of every recorded tool step to a guard receipt all hold. A stop marker stops every later agy turn."""
+    binding of every recorded tool step to a guard receipt all hold. A stop marker stops every later agy turn.
+    A worker with a PM test set (`tests`, variant B') then gets the backend test cycle; failing tests start the next
+    turn with the host's feedback, at most `agy.auto_fix_turns` times, the worker staying busy in between."""
     backend, snap = sibling("agy_backend"), sibling("usage_snapshot")
     backend.require_worker(worker)
     ag = worker["agy"]
     cfg = backend.load_agy_config(Path(ag["config_path"]))
+    if auto_left is None:
+        auto_left = cfg["auto_fix_turns"]
     job_dir = JOBS / name
     job_dir.mkdir(parents=True, exist_ok=True)
     turn = worker.get("turns", 0) + 1
@@ -1732,7 +1757,7 @@ def run_agy_turn(
             name,
             worker,
             cmd,
-            backend.child_env(os.environ),
+            backend.child_env(os.environ, cfg["env_allow"]),
             log,
             timeout_minutes,
             stderr_path=stderr_log,
@@ -1751,7 +1776,8 @@ def run_agy_turn(
         problems += bound
     except (OSError, ValueError) as exc:
         problems.append(f"guard receipts unreadable: {exc}")
-    if denials:
+    # A role without the key (or unknown now) fails on a denial: fail closed. A violation is a problem either way.
+    if denials and cfg["roles"].get(ag["role"], {}).get("fail_on_denial", True):
         problems.append(f"the guard denied {len(denials)} tool call(s): " + "; ".join(denials))
     stderr_text = (
         stderr_log.read_text(encoding="utf-8", errors="replace") if stderr_log.is_file() else ""
@@ -1766,7 +1792,14 @@ def run_agy_turn(
         )
     if "partial output" in stderr_text:
         problems.append("partial output reported")
+    feedback, passed = None, True
+    if not problems and worker.get("tests"):
+        cycle, feedback, passed = backend.test_cycle(
+            name, worker, cfg, ROOT, job_dir, log_number, os.environ
+        )
+        problems += cycle
     ok = not problems
+    again = ok and not passed and auto_left > 0
     result_file.write_text(
         reply or f"(no agent reply; {'; '.join(problems) or 'empty'}; see {log.name})",
         encoding="utf-8",
@@ -1793,11 +1826,14 @@ def run_agy_turn(
         w.update(
             turns=turn,
             last_used=now(),
-            status="idle" if ok else f"error rc={rc}",
+            status="busy" if again else "idle" if ok else f"error rc={rc}",
             minutes_last_turn=round(seconds / 60, 1),
             last_problems=problems,
+            last_denials=denials,
+            last_tests_passed=passed if worker.get("tests") else None,
         )
         save(data)
+        fresh = dict(w)
     record_ledger(
         worker,
         name,
@@ -1814,6 +1850,21 @@ def run_agy_turn(
         f"conversation={conversation}"
     )
     print(f"result file: {result_file}")
+    if again and feedback is not None:
+        follow = (
+            f"{feedback}\n\nThe backend ran the PM's test set after your last turn and it did not pass. Fix the "
+            "code in your workspace (file tools only; you run no command), then reply with what you changed."
+        )
+        return run_agy_turn(
+            name,
+            {**fresh, "_usage": worker.get("_usage")},
+            follow,
+            timeout_minutes,
+            log_number + 1,
+            auto_left - 1,
+        )
+    if worker.get("tests") and not passed:
+        return 1
     return 0 if ok else 1
 
 
@@ -1971,6 +2022,14 @@ def main() -> int:
         help="agy backend: a local copy of agy_profiles.json (default: the tracked file; README 'Antigravity workers')",
     )
     s.add_argument(
+        "--tests-file",
+        help=(
+            "agy backend (variant B'): a JSON list of argv lists, each one test or lint command the backend runs after "
+            "every turn through the root test_slot.py inside the Codex sandbox of agy.test_runner (PM-chosen, never "
+            "agent text); the result feeds the next turn, at most agy.auto_fix_turns times"
+        ),
+    )
+    s.add_argument(
         "--profile",
         help=(
             "worker role from worker_profiles.json (normal path, decision 379): supplies the auto-compact window, "
@@ -2102,8 +2161,9 @@ def main() -> int:
     codex_start: dict[str, Any] | None = None
     agy_start: dict[str, Any] | None = None
     if a.cmd == "start":
-        if a.agy_config and a.backend != "agy":
-            ap.error("--agy-config needs --backend agy")
+        if (a.agy_config or a.tests_file) and a.backend != "agy":
+            ap.error("--agy-config and --tests-file need --backend agy")
+        agy_tests = load_tests_file(a.tests_file) if a.tests_file else None
         if a.backend == "codex":
             codex_start = codex_start_fields(ap, a)
         elif a.backend == "agy":
@@ -2258,6 +2318,7 @@ def main() -> int:
                     "autocompact_window": None,
                     "hooks": {"ctx_nudge": "off", "loop_window": 0, "task_file": task_file},
                     "agy": agy_start,
+                    "tests": agy_tests,
                 }
             elif codex_start is not None:
                 # A fresh binding: new registry id, no thread id until the first turn reports one (a retired name
