@@ -37,6 +37,10 @@ def write_config(path: Path, mutate: Any = None) -> Path:
     return path
 
 
+# the effective turn timeout argument of prepare_turn (T-AGYBUILD R2-4); older bytes take none (red runs)
+TIMEOUT = (5,) if "timeout_minutes" in ab.prepare_turn.__code__.co_varnames else ()
+
+
 class World:
     def __init__(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, role: str = "agy-review", **over: Any
@@ -209,7 +213,7 @@ def test_hook_and_policy_are_read_only_during_the_turn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     w = World(tmp_path, monkeypatch)
-    prepared = ab.prepare_turn(w.entry, tmp_path / "jobs", 1, "brief", w.root, w.cfg)
+    prepared = ab.prepare_turn(w.entry, tmp_path / "jobs", 1, "brief", w.root, w.cfg, *TIMEOUT)
     for path in (prepared["hooks_path"], prepared["policy_file"]):
         assert not os.access(path, os.W_OK), path
     assert ab.finish_turn(prepared) == []
@@ -296,7 +300,7 @@ def test_non_default_config_reaches_hook_and_command(
         overrides={"model": "gemini-4-carbon-high", "timeout_minutes": 7},
     )
     prepared = ab.prepare_turn(
-        w.entry, tmp_path / "jobs", 1, "brief", w.root, ab.load_agy_config(w.config)
+        w.entry, tmp_path / "jobs", 1, "brief", w.root, ab.load_agy_config(w.config), *TIMEOUT
     )
     hooks = json.loads(prepared["hooks_path"].read_text(encoding="utf-8"))
     assert hooks["cli-worker-agy-guard"]["PreToolUse"][0]["hooks"][0]["timeout"] == 33

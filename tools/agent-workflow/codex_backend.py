@@ -775,8 +775,12 @@ SANDBOX_READ_ONLY_NAMES = (".agents", ".git", "AGENTS.md", "CLAUDE.md", "GEMINI.
 SANDBOX_READ_ONLY = frozenset(n.casefold() for n in SANDBOX_READ_ONLY_NAMES)
 
 
-def _read_only_entry(path: object, access: object) -> bool:
-    if access != "read" or not isinstance(path, str):
+def _read_only_entry(path: object, access: object, read_grants: Sequence[str]) -> bool:
+    """A `"read"` entry only for one of the caller's approved absolute paths (T-AGYBUILD R2-5), whose leaf is a
+    SANDBOX_READ_ONLY name and which has no `.secrets` component; a relative path never matches."""
+    if access != "read" or not isinstance(path, str) or path not in read_grants:
+        return False
+    if not os.path.isabs(path):
         return False
     parts = [p.casefold() for p in re.split(r"[\\/]", path) if p]
     return bool(parts) and parts[-1] in SANDBOX_READ_ONLY and ".secrets" not in parts
@@ -836,7 +840,10 @@ def _deny_only(value: object) -> bool:
 
 
 def check_override(
-    item: str, write_grants: Sequence[str] = (), hooks_table: str | None = None
+    item: str,
+    write_grants: Sequence[str] = (),
+    hooks_table: str | None = None,
+    read_grants: Sequence[str] = (),
 ) -> tuple[str, str]:
     """One `-c key=value` of the allowlist: the key must be known and the value must have its exact safe shape.
     Returns (key, value). Anything else is refused, so no equivalent spelling of a forbidden setting gets through."""
@@ -880,7 +887,7 @@ def check_override(
             and all(
                 _deny_only(access)
                 or (path in write_grants and access == "write")
-                or _read_only_entry(path, access)
+                or _read_only_entry(path, access, read_grants)
                 for path, access in table.items()
             )
         )
@@ -893,7 +900,11 @@ def check_override(
 
 
 def check_argv(
-    args: Sequence[str], mode: str, write_grants: Sequence[str] = (), hooks_table: str | None = None
+    args: Sequence[str],
+    mode: str,
+    write_grants: Sequence[str] = (),
+    hooks_table: str | None = None,
+    read_grants: Sequence[str] = (),
 ) -> int:
     """Fail-closed grammar of the arguments after the executable. `mode` is `exec`, `resume` or `sandbox`.
 
@@ -921,7 +932,7 @@ def check_argv(
             )
         value = args[index + 1]
         if flag == "-c":
-            key, _ = check_override(value, write_grants, hooks_table)
+            key, _ = check_override(value, write_grants, hooks_table, read_grants)
             if key in keys:
                 refuse(f"refused arguments: -c {key} is given twice")
             keys[key] = value
@@ -1120,6 +1131,10 @@ def child_env(worker: Mapping[str, Any], base: Mapping[str, str], root: Path) ->
     scratch = prepare_scratch(cx, Path(worker["cwd"]))
     tmp = scratch / "tmp"
     tmp.mkdir(exist_ok=True)
+    # sandboxed code can plant a link here between turns: a linked or foreign `tmp` is never exported (T-AGYBUILD
+    # R2-6), since TEMP through it would send the next payload's files outside the scratch folder
+    if is_link(tmp) or not tmp.is_dir() or tmp.resolve() != tmp:
+        refuse(f"scratch directory {tmp} is a link or not a plain folder; it is never used")
     for key in ("TEMP", "TMP", "TMPDIR"):
         env[key] = str(tmp)
     # Tool caches default to the checkout root (`.pytest_cache`, `.ruff_cache`, `.hypothesis`, `.mypy_cache`), where
@@ -1227,7 +1242,8 @@ def startup_check(
 
     def read(path: Path, echo: bool = False) -> tuple[int, str, str]:
         argv = [*prefix, *reader_argv(interpreter, reader_script, path, echo)]
-        check_argv(argv[len(cx["command"]) :], "sandbox", cx["write"])
+        # `read`: the approved read-only paths of an agy test runner (T-AGYBUILD R2-5); a Codex worker has none
+        check_argv(argv[len(cx["command"]) :], "sandbox", cx["write"], None, cx.get("read", ()))
         try:
             done = runner(
                 argv,

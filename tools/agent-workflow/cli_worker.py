@@ -1760,7 +1760,11 @@ def run_agy_turn(
     result_file = job_dir / f"{log_number:03d}.result.md"
     (job_dir / f"{log_number:03d}.prompt.md").write_text(message, encoding="utf-8")
     try:
-        prepared = backend.prepare_turn(worker, job_dir, log_number, message, ROOT, cfg)
+        # every turn, the auto-fix recursion included, re-checks the builder gate on the profile it loaded (R2-1)
+        backend.turn_gate(ROOT, cfg, worker)
+        prepared = backend.prepare_turn(
+            worker, job_dir, log_number, message, ROOT, cfg, timeout_minutes
+        )
     except (SystemExit, OSError, ValueError, backend.ManifestError):  # a linked path too (F5)
         mark_error(name, "error refused", worker["session_id"])
         raise
@@ -1792,6 +1796,10 @@ def run_agy_turn(
     parsed = backend.parse_stream(log.read_text(encoding="utf-8", errors="replace"))
     problems, conversation, reply = backend.judge(rc, parsed, ag["conversation_id"])
     problems += cleanup
+    builder = backend.is_builder(ag["tools"])
+    for state in agy_containment:  # every containment result is a decision input (R2-3)
+        if state != "job_empty" and (builder or state != "unverified"):
+            problems.append(f"agy process containment {state}")
     denials: list[str] = []
     try:
         bound, denials = backend.verify(
@@ -1806,10 +1814,9 @@ def run_agy_turn(
     stderr_text = (
         stderr_log.read_text(encoding="utf-8", errors="replace") if stderr_log.is_file() else ""
     )
-    # Never the reply, nor the guard's own denial text (a tool or file named `...403...`, G7): a review that quotes
-    # "403" or "quota" is not an account signal.
-    errors = [e for s in parsed["steps"].values() for e in s["errors"] if "agy_guard:" not in e]
-    hits = backend.stop_hits([stderr_text, *parsed["other"], *errors], cfg["stop_markers"])
+    # Account diagnostics only (R2-8): agy's stderr and stream records outside the tool steps. Never the reply nor
+    # a tool step's error text (a file or tool named `...403...`, a test log quoting "quota", G7).
+    hits = backend.stop_hits([stderr_text, *parsed["other"]], cfg["stop_markers"])
     if hits:
         stop = backend.write_stop(ROOT, name, hits, [stderr_text[-2000:], *parsed["other"][-3:]])
         problems.append(
@@ -1820,12 +1827,13 @@ def run_agy_turn(
     tested = bool(worker.get("tests"))
     feedback, passed = None, not tested  # a test set that did not run never counts as passed (G4)
     if not problems and tested:
-        cycle, feedback, passed = backend.test_cycle(
-            name, worker, cfg, ROOT, job_dir, log_number, os.environ
-        )
-        problems += cycle
-        # G5: nothing of a test run is left
-        problems += agy_clean_test_scratch(name, worker, drop=False)
+        try:
+            cycle, feedback, passed = backend.test_cycle(
+                name, worker, cfg, ROOT, job_dir, log_number, os.environ
+            )
+            problems += cycle
+        finally:  # G5, R2-6: nothing of a test run is left, also after an exception
+            problems += agy_clean_test_scratch(name, worker, drop=False)
     ok = not problems
     again = ok and not passed and auto_left > 0
     # a clean turn whose PM test set still fails after the last auto-fix turn: its own status, never idle/ok (F6)
@@ -2580,7 +2588,8 @@ def agy_gates(a: argparse.Namespace, agy_start: dict[str, Any] | None) -> dict[s
     version, a clean workspace. Returns the ledger settings (the tracked `usage` block), or None for other workers."""
     backend = sibling("agy_backend")
     if agy_start is not None:
-        worker: dict[str, Any] = {"agy": agy_start}
+        tests = load_tests_file(a.tests_file) if getattr(a, "tests_file", None) else None
+        worker: dict[str, Any] = {"agy": agy_start, "tests": tests}
     else:
         entry = load().get(a.name) if a.cmd == "send" else None
         if (
@@ -2594,13 +2603,10 @@ def agy_gates(a: argparse.Namespace, agy_start: dict[str, Any] | None) -> dict[s
     backend.check_stop(ROOT)
     cfg = backend.load_agy_config(Path(worker["agy"]["config_path"]))
     backend.check_version(worker["agy"]["exe"], cfg["tested_version"])
-    tools = worker["agy"]["tools"]
-    # a builder runs only after a passing live matrix (F1)
-    if tools["write_file"] or tools["edit_file"]:
-        backend.check_matrix_record(
-            ROOT, cfg, Path(worker["agy"]["config_path"]), worker["agy"]["exe"]
-        )
-    backend.preflight(worker, ROOT, JOBS)
+    # PM custody and workspace admission first, then the builder gate: platform, test set on every turn (an entry
+    # from before F1 included) and a passing live matrix (F1, R2-1, R2-2)
+    backend.preflight(worker, ROOT, JOBS, cfg)
+    backend.turn_gate(ROOT, cfg, worker)
     try:
         return dict(sibling("codex_backend").load_usage_settings(None))
     except SystemExit as exc:

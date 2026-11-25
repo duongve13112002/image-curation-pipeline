@@ -337,7 +337,7 @@ def load_policy(path: Path) -> dict[str, Any]:
     }
     if not isinstance(data, dict) or set(data) != keys or data["schema"] != POLICY_SCHEMA:
         raise Denied("policy file has an unexpected shape")
-    wait = data["command_min_wait_ms"]  # the role's turn timeout in ms (agy_backend.prepare_turn)
+    wait = data["command_min_wait_ms"]  # effective turn timeout in ms (prepare_turn)
     if not isinstance(wait, int) or isinstance(wait, bool) or not 0 <= wait <= MAX_LINE_NUMBER:
         raise Denied("policy command_min_wait_ms is not an integer")
     deadline = data["deadline_seconds"]  # agy.hook_deadline_seconds, validated again by the backend
@@ -438,6 +438,13 @@ def check_pages(args: dict[str, Any]) -> None:
         raise Denied("read_file EndLine below StartLine")
 
 
+def _step_value(value: object) -> bool:
+    """An `update_steps` item value: a string of at most MAX_COMMAND_CHARS, an int or a bool (G1)."""
+    if isinstance(value, str):
+        return len(value) <= MAX_COMMAND_CHARS
+    return isinstance(value, int)  # bool is an int subclass: both admitted
+
+
 def decide(name: str, args: dict[str, Any], policy: dict[str, Any]) -> str:
     """The binding value (checked path or command) of an allowed call, or Denied."""
     tools = policy["tools"]
@@ -453,6 +460,9 @@ def decide(name: str, args: dict[str, Any], policy: dict[str, Any]) -> str:
             isinstance(args.get(k, False), bool) for k in ("Overwrite", "Append")
         ):
             raise Denied("write_file arguments have unexpected types")
+        # contradictory: never guess which one agy applies (G1)
+        if args.get("Overwrite") and args.get("Append"):
+            raise Denied("write_file Overwrite and Append together")
         return check_path(args["Path"], policy, write=True)
     if name == "edit_file":  # changes an existing file: the write rules, the file must exist
         if not tools["edit_file"]:
@@ -466,6 +476,8 @@ def decide(name: str, args: dict[str, Any], policy: dict[str, Any]) -> str:
             not isinstance(steps, list)
             or len(steps) > MAX_STEPS
             or not all(isinstance(s, dict) and all(isinstance(k, str) for k in s) for s in steps)
+            # nested values are scalars only (G1): a plan line carries text, a number or a flag, no structure
+            or not all(_step_value(v) for s in steps for v in s.values())
         ):
             raise Denied("update_steps arguments have unexpected types")
         return name

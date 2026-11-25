@@ -68,6 +68,7 @@ class Build:
         output: str = "1 passed in 0.01s",
         canary: bool = True,
         record: bool = True,
+        matrix: bool = True,
     ) -> None:
         self.cx = CXW.World(tmp_path, monkeypatch)
 
@@ -113,12 +114,53 @@ class Build:
             return subprocess.CompletedProcess(argv, 0, f"codex-cli {tested}\n", "")
 
         monkeypatch.setattr(ab, "CODEX_VERSION_RUNNER", version_double, raising=False)
+        if hasattr(ab, "turn_gate"):  # absent on older bytes (red runs)
+            # TEST SEAM: POSIX hosts run the doubles as if containment were verified (labelled; never live)
+            monkeypatch.setattr(ab, "CONTAINED_PLATFORMS", (sys.platform,))
+            if matrix:
+                write_matrix_record(self.w)
 
     def turn(self, calls: list[dict[str, Any]] | None = None, number: int = 1) -> int:
         return int(self.w.turn({"calls": calls or [], "response": "done"}, number))
 
     def problems(self) -> str:
         return " ".join(self.w.registry["w1"].get("last_problems", []))
+
+
+def write_matrix_record(w: Any, mutate: Any = None) -> Path:
+    """TEST FIXTURE: a complete live-matrix record whose evidence files are labelled placeholders (no live run). It
+    binds the current files, host and Codex fixture exactly as the PM's record would; `mutate(data)` edits it."""
+    ag = w.entry["agy"]
+    files = {**ab.MATRIX_FILES, "agy_profiles.json": Path(ag["config_path"])}
+    version = subprocess.run([ag["exe"], "--version"], capture_output=True, text=True)
+    cases = []
+    for case in sorted(ab.required_cases(ag["tools"])):
+        evidence = w.root / "runs" / "matrix" / f"{case}.log"
+        evidence.parent.mkdir(parents=True, exist_ok=True)
+        evidence.write_text(f"TEST FIXTURE placeholder evidence {case}", encoding="utf-8")
+        cases.append(
+            {
+                "id": case,
+                "result": "pass",
+                "evidence": f"runs/matrix/{case}.log",
+                "evidence_sha256": ab._sha256(evidence),
+            }
+        )
+    data = {
+        "tool_sha256": {k: ab._sha256(Path(p)) for k, p in files.items()},
+        "agy_version": version.stdout.strip(),
+        "agy_sha256": ab._sha256(Path(ag["exe"])),
+        "host": ab.host_identity(),
+        "codex": ab.codex_identity(w.cfg, w.root, w.ws, os.environ),
+        "roles": [ag["role"]],
+        "cases": cases,
+    }
+    if mutate is not None:
+        mutate(data)
+    path = w.root.joinpath(*w.cfg["matrix_record"].split("/"))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return path
 
 
 def guard_policy(ws: Path, **tools: Any) -> dict[str, Any]:
@@ -272,8 +314,12 @@ def prepared_world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Any
     (w.ws / ".git").write_text("gitdir: D:/x/.git/worktrees/ws\n", encoding="utf-8")
     (w.ws / ".agents").mkdir()
     (w.ws / ".agents" / "rules.md").write_text("rule", encoding="utf-8")
-    prepared = ab.prepare_turn(w.entry, cw.JOBS / "w1", 1, "brief", w.root, w.cfg)
+    prepared = ab.prepare_turn(w.entry, cw.JOBS / "w1", 1, "brief", w.root, w.cfg, *TIMEOUT)
     return w, prepared
+
+
+# the effective turn timeout argument of prepare_turn (R2-4); older bytes take none (red runs)
+TIMEOUT = (5,) if "timeout_minutes" in ab.prepare_turn.__code__.co_varnames else ()
 
 
 def test_manifest_drift_reported_by_finish_turn(

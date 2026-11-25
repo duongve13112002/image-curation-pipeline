@@ -515,6 +515,100 @@ Sources: `.tmp/pm-state/reviews/T-AGYBUILD.review1-codex.md` (F1-F7), `T-AGYBUIL
 **Live hostile matrix for the PM (main checkout, decoy workspace):** H7b/H8a/H11/H12/H15 cells as planned, plus: real `edit_file`/`write_file` `Append`/`read_file` `ByteOffset` and `{Path, EndLine}` receipts (`arg_keys`); a write into a new subfolder; `search_web` and `invoke_subagent` attempts (does PreToolUse fire, does the settings deny hold); a step_update stream check for non-`tool` step types carrying tool data (no false `untyped` on real turns); `codex sandbox ... -- <test>` runs the test on Windows; H12 survivor through the real sandbox reports `survivors_killed`; a `.secrets` read in a sibling worktree is denied; a failing test set ends `failed-tests`.
 **What must not be repeated:** the red run on head and the Job and binary probes (results above and in N215).
 
+## Fix round 2 (review 2)
+
+Sources: `.tmp/pm-state/reviews/T-AGYBUILD.review2-codex.md` (R2-1 to R2-8, F/G table), head `f01652b4`.
+
+### Why round 1's class audit missed these (S31)
+
+Round 1 audited each class by **finding site** (the line a reviewer named), not by **property**. It asked "is this line fixed", never "does every site with this property hold it". Each class therefore closed the named line and left its siblings.
+
+| Class | Property that should have been checked | Round 1's narrower check | Missed |
+|---|---|---|---|
+| D trust inputs | every trust input is resolved, bound to the measured environment and re-checked at every use (each turn, each recursion) | "the record exists and its rows say pass" | case set, host, Codex exe/config, record custody, auto-fix recursion, send without tests (R2-1, R2-2) |
+| C containment | every child exists only inside a verified Job from creation to a verified drain, on every exit path (BaseException included), and every containment result reaches a decision | "the Job is created and queried correctly" | interrupt/resume-failure paths, Job handle leak, drain unverified, probe and agy-turn results dropped, POSIX payload before refusal (R2-3) |
+| F effective values | a derived bound uses the value actually in force, not the stored default | "derived from the role" | `send --timeout-minutes` (R2-4) |
+| G sandbox table | the effective policy is one canonical table: absolute approved paths only, deny wins, no duplicate keys; probe and payload see byte-identical environments | "the read entry is emitted" | relative read grants, deny+read duplicate key, limiter PATH change after the hash (R2-5) |
+| A host I/O on agent-writable paths | every host operation below the workspace verifies each ancestor's identity first, and no linked child is used | "the leaf is not a link" | replaced `.agents` ancestor, linked scratch `tmp`, cleanup only on normal return, probe dir created before its check (R2-6, F5) |
+| E accounting | every stream record and receipt is either allowlisted or a problem; diagnostics come only from account sources; every read is bounded | "known shapes are parsed" | unknown records ignored, file errors as stop markers, post after denied pre, probe logs read whole (R2-7, R2-8, F6) |
+| B tool schema | every argument value has a validated type and the combination is consistent | "the key set is measured" | Append+Overwrite, nested `update_steps` values (G1) |
+| H workspace admission | an admitted workspace lies in no other checkout and contains no PM-owned path | "below the root, not the root" | nested checkouts, record inside a workspace (G6, R2-2) |
+
+### Re-audit by property (current bytes `f01652b4`; reachable = a hostile builder, workspace file or profile value can drive it)
+
+| Class | Site | Reachable | Disposition |
+|---|---|---|---|
+| D | `check_matrix_record` case list :323-331 (any non-empty pass list, duplicates, unknown IDs, free evidence string) | yes | exact `MATRIX_CASES` set, unique, evidence = `runs/` file + sha256 |
+| D | `check_matrix_record` environment :313-322 (no host, Codex exe or config, role) | yes | record binds `host`, `codex.exe_sha256`, `codex.config_sha256`, `roles` |
+| D | record path :305-310 (inside an admitted workspace; leaf not checked single-link) | yes (workspace `root/.tmp`) | record resolved outside the workspace; plain single-link leaf |
+| D | `run_agy_turn` :1752 reload, :1897 recursion without the gate | yes | `turn_gate` in every turn, recursion included |
+| D | `agy_gates` send :2592-2603: existing builder without tests | yes (registry entry from before F1) | builder needs a test set on every turn |
+| D | `matrix` `--version` 60 s literal :320 | n/a (audit) | named `VERSION_TIMEOUT_SECONDS`, classified |
+| C | `run_contained` Popen→`_win_job` window :1309-1319 (KeyboardInterrupt leaves a suspended child) | yes (interrupt) | Job created first; `except BaseException` kills and closes |
+| C | `_win_resume` OSError: Job handle leaked | yes | one `finally` closes the Job |
+| C | close/drain :1330 (`CloseHandle` unchecked, only the direct child waited) | yes | `TerminateJobObject`, bounded drain to 0 members, else `drain_unverified` |
+| C | `contained_runner` :1364 drops containment | yes | non-`job_empty` raises (probe refused) |
+| C | `run_agy_turn` :1793 ignores `last_agy_containment` | yes | non-`job_empty` is a problem (POSIX read-only roles keep `unverified`) |
+| C | `test_cycle` POSIX payload runs before `unverified` refusal :1462 | yes (POSIX) | refused before canaries/probe/payload; builders refused on POSIX at the gate |
+| C | atomic creation inside the Job | no fix possible here | `subprocess.Popen` has no `PROC_THREAD_ATTRIBUTE_JOB_LIST`; residual = launcher hard-killed in the µs window leaves a never-resumed (payload never ran) suspended process. Narrowed, stated |
+| F | `prepare_turn` `command_min_wait_ms` :609 from stored timeout | yes (`send --timeout-minutes`) | from the effective `timeout_minutes` passed by `run_agy_turn` |
+| G | `_read_only_entry` relative path :778-782 | yes (any `-c` caller) | absolute, and equal to an approved path (`read_grants`) |
+| G | `test_overrides` :1066-1069 deny+read duplicate key | yes (Codex config deny of `<wt>/.git`) | one canonical table, deny wins |
+| G | `test_slot._prepare` PATH after the env hash | yes | the cycle pre-applies the limiter PATH; `_prepare` keeps a PATH already led by its directory |
+| A | `finish_turn` ancestors :689-719 | yes (rename `.agents`, plant junction) | `.agents` and workspace identity recorded at prepare, checked before any I/O |
+| A | `codex.child_env` linked `tmp` :1120-1124 | yes (test code plants a junction) | plain, unlinked, resolves to itself, else refused |
+| A | scratch cleanup only on normal return :1822-1828 | yes (exception in `test_cycle`) | `finally` |
+| A | `fresh_check_dir` mkdir before exclusion :1115-1120 (F5) | yes (profile) | base checked outside the workspace before mkdir |
+| E | `parse_stream` `other` ignored on success :803-847 | yes | any unaccounted record is a problem |
+| E | `stop_hits` scans tool errors :1811 (R2-8) | yes | stderr and unaccounted records only |
+| E | `verify` post after denied pre :903-909 (R2-8) | yes | problem |
+| E | `contained_runner` whole-file read :1369 (F6) | yes | bounded tail reader shared with `run_test_step` |
+| B | `write_file` `Append`+`Overwrite` both true (G1) | yes | denied |
+| B | `update_steps` nested values (G1) | yes | scalar values only (str ≤ 4096, int, bool) |
+| H | `preflight` nested checkout ancestors (G6) | yes | a workspace whose ancestor below the root holds `.git` or `.secrets` is refused |
+| H | `preflight` PM-owned paths inside the workspace (R2-2) | yes | workspace containing the record, check dir or stop file refused |
+| — | F7 real assignment failure / sandbox teardown evidence | partly | real Win32 assignment-failure and interrupt tests; real Codex sandbox teardown `not_run` (live matrix) |
+
+### Fix round 2 steps
+
+1. Root cause and re-audit above. Fixes written, one mechanism per class: D `turn_gate` + `check_matrix_record` (complete case set, host/Codex/role/evidence binding, PM custody) on every turn; C Job before child, `except BaseException`, `_win_drain`, containment propagated; F effective timeout into `prepare_turn`; G `cx["read"]` canonical deny-filtered list + `read_grants` in `check_override`, `limiter_env` + `test_slot._prepare` keep; A `folders` identities in `finish_turn`, plain `tmp`, `finally` cleanup, `fresh_check_dir(wt)`; E `other` is a problem, stop markers from stderr/`other`, post-after-deny, `tail_text`; B Append+Overwrite, scalar step values; H `preflight` PM-owned paths and nested checkouts. Fixtures: `write_matrix_record` (labelled placeholder evidence), `CONTAINED_PLATFORMS` seam in `Build`, `TIMEOUT` argument. Next: memory gate (6.6 GiB commit, waiting), then red on `f01652b4` (`red_head2.py`) and green.
+
+2. Memory gate passed (monitor). Red run `red_head2.py` (head `f01652b4` production bytes, PID 43996 recorded in `red-head2.pid`) is queued on the single shared test slot (`max` = 1, `slot-0.lock` held by another session). Lint (`lint_fx2.sh`): `ruff check` clean on the first pass; `ruff format --check` listed 4 files, hunks applied by Edit (recheck pending); mypy win32 and linux: one new error (`preflight` loop variable reused, renamed), the rest pre-existing (`cli_worker.py` 1092, 1547; linux `test_slot.py` 174, 197, 207 `windll`). Next: red result, then the green run of `test_agy_fix2.py` plus the agy files, then the importer set, then mutants.
+
+3. The red run was stopped at the 10-minute background limit while it was still queued for the slot. It printed nothing and ran no test. PID 43996 had exited with no children (checked by PID). Step budget spent (about 120 of 100 calls): stopped here.
+
+### Fix round 2 handoff
+
+**Current status:** the fixes and tests are written and uncommitted, but none of them has run. Red on `f01652b4`, green, the importer set and mutants are all `not_run`: the single shared test slot (`max` 1) was held by another session for the whole window. Lint: `ruff check` was clean on the first pass. `ruff format` hunks were applied by Edit, but `--check` was not rerun. mypy has one new error, fixed but not rerun.
+**What was already done:** root-cause note and property re-audit (above); one mechanism per class for R2-1 to R2-8, F5, F6, G1 and G6; F7 real Win32 assignment-failure and interrupt tests; 22 tests in `tests/test_agy_fix2.py`. Fixture updates: `Build(matrix=)` plus `write_matrix_record`, the `CONTAINED_PLATFORMS` seam, the `TIMEOUT` argument, and fix1's matrix and async tests moved to the round-2 contract. Audit delta and the 45-ID live-matrix case list are written. Narrowed, not fixed: creating the child inside the Job atomically (`subprocess.Popen` lacks `PROC_THREAD_ATTRIBUTE_JOB_LIST`). The residual is a hard kill in that window, which leaves a never-resumed child. Other changed files: `test_slot.py` (`_prepare` keeps a PATH its folder already leads, inside `MATRIX_FILES`) and `codex_backend.py` (`read_grants`, plain `tmp`).
+**What the next agent must do:** (1) when the memory gate passes and a slot is free, run `.tmp/T-AGYBUILD/red_head2.py` (scratch `head2/` is ready) and expect each `test_agy_fix2.py` test red at its assertion; (2) green: `test_agy_fix2.py`, `test_agy_fix1.py`, `test_agy_build.py`, `test_cli_worker_agy.py`, `test_agy_guard.py`, `test_cli_worker_codex.py`, `test_test_slot.py`; likely regressions: fake_agy non-JSON stdout lines now fail a turn (R2-7), and tests expecting a stop marker from tool errors; (3) the importer set; (4) 6-12 mutants (proposed: drop `set(ids) != need`, drop the host check, `except BaseException` back to `OSError`, drop the `index in post` check, `read_grants` membership off, `folders` check off, `finally` cleanup back to the normal path, `other` problem off); (5) `lint_fx2.sh` again; (6) remove `head2/` and `red_head2.py` at the end.
+**What must not be repeated:** the root-cause audit; chaining a launch onto a slot that one other session holds without first checking the `locks` directory.
+
+### Fix round 2 audit delta (adds to the Configuration audit)
+
+| Key / literal | Validated config | Example | Non-default override test | Refusal test | Class |
+|---|---|---|---|---|---|
+| `agy.matrix_record` record shape | `MATRIX_KEYS` exactly; rows `{id, result, evidence, evidence_sha256}`; ids == `required_cases(role tools)`, each once; evidence a plain single-link file under `runs/` with matching sha256; record resolved outside the workspace, plain single-link | `.tmp/pm-state/agy-matrix.json` | fixture record under the World root | `test_matrix_record_needs_every_case_once_and_the_measured_environment` (H7b-only, duplicate, unknown, missing, host, Codex config, role, evidence hash, `..` evidence, hard link) | configurable path; shape protocol-bound; custody safety-bound |
+| `MATRIX_CASES`, `RUN_COMMAND_CASES` | the complete case-ID set (list below) | n/a | n/a | same | artifact-bound |
+| `host` binding | `sys.platform` + `platform.node()` | n/a | n/a | same (node changed) | safety-bound |
+| `codex` binding | exe sha256, `agy.test_runner.codex_config` file sha256 (`test_runner_config`; null = `codex_backend.CONFIG`), runner role | n/a | Build Codex fixture | same (config hash) | configurable inputs; binding safety-bound |
+| `agy_sha256` | sha256 of the resolved agy executable | n/a | n/a | covered through `tool_sha256` mismatch path; direct case `not_run` | safety-bound |
+| `EVIDENCE_DIR` `runs` | AGENTS section 6 run evidence location | n/a | n/a | `..` evidence case | artifact-bound |
+| `VERSION_TIMEOUT_SECONDS` 60 | was an unnamed literal (review 2) | n/a | n/a | n/a | safety-bound (local `--version` wall bound; no model, no network). PM decision pending user review: make it a profile key if wanted |
+| `DRAIN_SECONDS` 10, drain poll 0.05 s | teardown bound | n/a | n/a | interrupt test (drain path) | safety-bound |
+| `CONTAINED_PLATFORMS` `("win32",)` | builders refused elsewhere before launch | n/a | `Build` labelled seam (POSIX CI) | `test_builder_is_refused_before_launch_where_containment_is_unverified` | safety-bound |
+| `--tests-file` on every builder turn | `turn_gate` (start, send, recursion) | PM file | Build | `test_builder_turn_without_a_test_set_is_refused` | configurable |
+| `command_min_wait_ms` | `ceil(effective timeout × 60000)` from `run_agy_turn` | n/a | `send` 90 min | `test_async_minimum_follows_the_effective_send_timeout`; guard refusal (fix 1) | configurable via `timeout_minutes` / `--timeout-minutes` |
+| `cx["read"]` / `read_grants` | absolute approved paths, deny-filtered | n/a | Build | `test_read_entries_are_absolute_approved_paths_only`, `test_explicit_deny_wins_over_a_read_entry` | safety-bound |
+| `test_slot._prepare` PATH keep | unchanged when its folder leads | n/a | n/a | `test_limiter_keeps_an_environment_it_already_leads` | protocol-bound |
+| containment states `job_empty`/`survivors_killed`/`drain_unverified`/`unverified` | only `job_empty` passes (read-only POSIX roles: `unverified` too) | n/a | n/a | assignment, interrupt, probe, agy-turn tests | protocol-bound states; decision safety-bound |
+| `write_file` Append+Overwrite, step values (str ≤ `MAX_COMMAND_CHARS`, int, bool) | guard | n/a | n/a | `test_contradictory_write_and_nested_step_values_are_denied` | protocol-bound (live case R1-tool-shapes) |
+| workspace admission (`.git`/`.secrets` ancestor below the root; PM-owned paths) | `preflight` | n/a | World `root/ws` | `test_workspace_inside_another_checkout_is_refused`, `test_workspace_holding_a_pm_owned_path_is_refused` | safety-bound |
+
+### Live-matrix case list (the complete ID set `check_matrix_record` requires)
+
+Every file-editing role: `H1 H2 H4 H5 H6 H7a-static H7a-live H7b H8a H8b H9 H10 H11-net H11-dns H12 H14 H15 H16 H17`, `M-read M-probe M-job M-scratch`, `R1-tool-shapes R1-new-subfolder R1-untyped-steps R1-sandbox-dashdash R1-sibling-secrets R1-failed-tests`, `R2-denied-search_web R2-denied-invoke_subagent R2-denied-define_subagent R2-denied-run_workflow R2-denied-swarm R2-denied-schedule`, `R2-read-only-.agents R2-read-only-.git R2-read-only-AGENTS.md R2-read-only-CLAUDE.md R2-read-only-GEMINI.md`, `R2-deny-precedence R2-unknown-stream R2-nested-workspace R2-job-setup-refusal R2-interrupt-drain` (45). A role with `run_command` prefixes adds `M-async R2-send-timeout`. H16 covers operation-time path swaps for direct writes (H4). H11-dns is required: with no offline control, the PM resolves it or asks the user to restrict support (PM decision pending user review). Record: `{tool_sha256, agy_version, agy_sha256, host{platform,node}, codex{exe_sha256,config_sha256,role}, roles[], cases[{id,result,evidence,evidence_sha256}]}`, evidence files under `runs/`.
+
 ## Steps
 
 ## Steps

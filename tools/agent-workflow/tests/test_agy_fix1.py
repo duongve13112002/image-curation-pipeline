@@ -407,24 +407,20 @@ def test_builder_start_needs_a_passing_matrix_record(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """(a) F1: a file-editing agy start needs the PM's live-matrix record binding tool hashes, profile and version."""
-    w = AW.World(tmp_path, monkeypatch, role="agy-dev")
+    b = TB.Build(tmp_path, monkeypatch, matrix=False)
+    w = b.w
     monkeypatch.setattr(ab, "check_version", lambda exe, tested, runner=None: None)
-    args = argparse.Namespace(name="w1", cmd="start")
+    tests = tmp_path / "tests.json"
+    tests.write_text(json.dumps([TB.TEST_ARGV]), encoding="utf-8")
+    args = argparse.Namespace(name="w1", cmd="start", tests_file=str(tests))
     with pytest.raises(SystemExit, match="matrix"):
         cw.agy_gates(args, w.entry["agy"])
-    files = {**ab.MATRIX_FILES, "agy_profiles.json": w.config}
-    version = subprocess.run([sys.executable, "--version"], capture_output=True, text=True)
-    good = {
-        "tool_sha256": {k: ab._sha256(Path(p)) for k, p in files.items()},
-        "agy_version": version.stdout.strip(),
-        "cases": [{"id": "H7b", "result": "pass", "evidence": "runs/matrix/h7b.log"}],
-    }
-    record = w.root.joinpath(*w.cfg["matrix_record"].split("/"))
-    record.parent.mkdir(parents=True, exist_ok=True)
-    record.write_text(json.dumps(good), encoding="utf-8")
+    record = TB.write_matrix_record(w)
+    good = json.loads(record.read_text(encoding="utf-8"))
     assert cw.agy_gates(args, w.entry["agy"]) is not None
+    failed = [{**good["cases"][0], "result": "fail"}, *good["cases"][1:]]
     for bad in (
-        {**good, "cases": [{"id": "H12", "result": "fail", "evidence": "x"}]},
+        {**good, "cases": failed},
         {**good, "tool_sha256": {**good["tool_sha256"], "test_slot.py": "0" * 64}},
         {**good, "agy_version": "0.0.0"},
     ):
@@ -462,7 +458,7 @@ def test_run_command_never_goes_async_within_the_turn(
     with pytest.raises(guard.Denied, match="turn timeout"):
         guard.decide("run_command", {**ok, "WaitMsBeforeAsync": 500}, policy)
     w, prepared = TB.prepared_world(tmp_path / "p", monkeypatch)
-    assert prepared["policy"]["command_min_wait_ms"] == w.entry["agy"]["timeout_minutes"] * 60_000
+    assert prepared["policy"]["command_min_wait_ms"] == 5 * 60_000  # effective timeout (R2-4)
 
 
 def test_agy_turn_and_startup_probe_run_contained(

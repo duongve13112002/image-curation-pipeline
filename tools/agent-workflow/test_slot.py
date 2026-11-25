@@ -286,7 +286,12 @@ def _acquire() -> Path:
 def _prepare(command: list[str]) -> tuple[list[str], dict[str, str]]:
     """The command with a bare first name resolved against this interpreter's directory, and the child's environment."""
     own = os.path.dirname(sys.executable)
-    path = own + os.pathsep + os.environ.get("PATH", "")
+    path = os.environ.get("PATH", "")
+    # an environment already led by this folder is passed unchanged, so a caller that hashed it (the agy test
+    # cycle, T-AGYBUILD R2-5) binds the payload's exact bytes
+    first = path.split(os.pathsep, 1)[0]
+    if os.path.normcase(os.path.normpath(first)) != os.path.normcase(os.path.normpath(own)):
+        path = own + os.pathsep + path
     env = {**os.environ, "PATH": path}
     first = command[0]
     if os.sep in first or (os.altsep is not None and os.altsep in first):
