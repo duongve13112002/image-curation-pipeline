@@ -533,3 +533,176 @@ def test_a_failed_admission_or_take_leaves_the_pool_consistent_and_settles_its_f
     finally:
         release.set()
         pool.close()
+
+
+def test_a_cancelled_unit_whose_take_fails_never_runs_its_diagnostic_before_the_next_job(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Review F20: a take failure of a future cancelled while queued is never converted. On `6edff06d` the
+    conversion ran first: a `__class__` lookup that waits held the only worker, so the next queued job stayed pending
+    behind a job nobody wanted."""
+    pool = BoundedPool(1, "fault", map_timeout_s=60, teardown_timeout_s=1)
+    state = pool._state
+    release, held, entered, gate = (threading.Event() for _ in range(4))
+
+    class _Waiting(Exception):
+        """Labelled double: a take failure whose `__class__` lookup waits, as `isinstance` reads it."""
+
+        @property  # type: ignore[misc]
+        def __class__(self) -> type:
+            entered.set()
+            gate.wait(PARK)
+            return Exception
+
+    first_ticket = Ticket("first")
+    real_renew = pool_mod._Workers.renew
+
+    def renew(workers: Any) -> float:
+        # the take of `first`: its job left the queue, its ticket is still the live head
+        taking = workers.live and workers.live[0] is first_ticket
+        if taking and all(job[2] is not first_ticket for job in workers.jobs):
+            raise _Waiting()
+        return real_renew(workers)
+
+    try:
+        pool.submit(lambda: held.set() or release.wait(PARK))  # busy worker: both jobs stay queued
+        assert held.wait(PARK)
+        first = pool.enqueue(first_ticket, lambda: "first")
+        assert first.cancel()
+        second = pool.enqueue(Ticket("second"), lambda: "second")
+        monkeypatch.setattr(pool_mod._Workers, "renew", renew)
+        release.set()
+        wait_futures([second], timeout=1.0)
+        assert second.done()  # 6edff06d: pending, the worker waits in the cancelled job's diagnostic
+        assert second.result() == "second"
+        assert not entered.is_set()
+        _until(lambda: not state.running, "the worker never ended its job")
+        with state.condition:
+            assert (len(state.live), len(state.jobs), first_ticket.started) == (0, 0, None)
+            assert first_ticket.expired is not None  # the failed take still refuses its unit for good
+    finally:
+        gate.set()
+        release.set()
+        pool.close()
+
+
+def _waiting(entered: threading.Event, gate: threading.Event) -> BaseException:
+    """Labelled double: a failure whose `__class__` lookup (read by `isinstance` in the conversion) waits for `gate`."""
+
+    class _Slow(Exception):
+        @property  # type: ignore[misc]
+        def __class__(self) -> type:
+            entered.set()
+            gate.wait(PARK)
+            return Exception
+
+    return _Slow("slow diagnostic")
+
+
+def _hold_conversion(
+    entered: threading.Event, gate: threading.Event, release: threading.Event
+) -> Callable[[threading.Event], bool]:
+    """While the failure's conversion waits, free the busy worker; report whether a later unit started meanwhile."""
+
+    def watch(later: threading.Event) -> bool:
+        assert entered.wait(PARK), "harness timeout (not a finding): the conversion never started"
+        release.set()
+        try:
+            return later.wait(0.5)  # a later unit that starts does so at once: the worker is free
+        finally:
+            gate.set()
+
+    return watch
+
+
+@pytest.mark.parametrize("site", ["unit failure", "source failure"])
+def test_a_map_failure_cancels_the_later_units_before_its_diagnostic(site: str) -> None:
+    """QA follow-up of review F20 (W11 `complete`, W13 the producer handler): once a unit or the source has failed,
+    no later unit starts, even while a slow diagnostic converts. Before the fix the conversion came first, so a freed
+    worker took the queued later index and ran it."""
+    entered, gate, release, ready, later = (threading.Event() for _ in range(5))
+    unit = site == "unit failure"
+    pool = BoundedPool(2 if unit else 1, "fault", map_timeout_s=60, teardown_timeout_s=1)
+    outcome: dict[str, BaseException] = {}
+
+    def source() -> Any:
+        yield from (0, 1, 2) if unit else (0, 1)
+        ready.set()
+        if not unit:
+            raise _waiting(entered, gate)
+
+    def fn(i: int) -> int:
+        if unit and i == 0:
+            ready.wait(PARK)  # every index is registered before index 0 fails
+            raise _waiting(entered, gate)
+        if i == (2 if unit else 1):
+            later.set()
+        else:
+            release.wait(PARK)
+        return i
+
+    def run() -> None:
+        try:
+            pool.map(fn, source())
+        except BaseException as exc:  # noqa: BLE001 - the map's outcome is the assertion
+            outcome["error"] = exc
+
+    thread = threading.Thread(target=run, daemon=True)
+    try:
+        thread.start()
+        started = _hold_conversion(entered, gate, release)(later)
+        thread.join(PARK * 2)
+        assert not thread.is_alive(), "harness timeout (not a finding): the map never returned"
+        assert not started  # before the fix: the later index ran while the diagnostic converted
+        assert "error" in outcome
+        # a cancelled index never outranks the failure
+        assert type(outcome["error"]) is not pool_mod.Unsettled
+    finally:
+        gate.set()
+        release.set()
+        ready.set()
+        thread.join(PARK)
+        pool.close()
+
+
+def test_a_prefetch_source_failure_cancels_its_queued_loads_before_its_diagnostic(
+    root: Path, posix_values: dict[str, Any]
+) -> None:
+    """QA follow-up of review F20 (W12): the producer's failure cancels its queued loads before the slow conversion.
+    One read worker, depth 3: load 0 holds the worker, load 1 is queued, then the source fails. Before the fix the
+    freed worker took load 1 and loaded it while the diagnostic converted."""
+    values_in = override(override(posix_values, "read.parallel_reads", 1), "read.prefetch_shards", 3)
+    store = Storage.open(replace(settings_of(values_in), map_timeout_s=60), root, "slow-diagnostic")
+    entered, gate, release, later = (threading.Event() for _ in range(4))
+    outcome: dict[str, BaseException] = {}
+
+    def source() -> Any:
+        yield from (0, 1)
+        raise _waiting(entered, gate)
+
+    def load(i: int) -> int:
+        if i == 1:
+            later.set()
+        else:
+            release.wait(PARK)
+        return i
+
+    def consumer() -> None:
+        try:
+            list(store.prefetch(source(), load))
+        except BaseException as exc:  # noqa: BLE001 - the consumer's outcome is the assertion
+            outcome["error"] = exc
+
+    thread = threading.Thread(target=consumer, daemon=True)
+    try:
+        thread.start()
+        started = _hold_conversion(entered, gate, release)(later)
+        thread.join(PARK * 2)
+        assert not thread.is_alive(), "harness timeout (not a finding): the consumer never returned"
+        assert not started  # before the fix: load 1 ran while the diagnostic converted
+        assert "error" in outcome
+    finally:
+        gate.set()
+        release.set()
+        thread.join(PARK)
+        store.close()

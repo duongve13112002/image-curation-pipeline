@@ -650,7 +650,7 @@ Brief: Codex review 6 FAIL on `c86b7dd3` (F18 P2, F19 P3, three audit correction
 ### Audit corrections (to the review 5 site table)
 
 - **New row 4b**, consumer take, `layer.py:777-779`: no check; it writes the producer's `between` when `room`. Act: the producer's next section reads that stamp through `leave` and the consumer's `due()`.
-- **Row 13 corrected:** the record write is not the first step. `_write_record` builds its payload from `self.counters.snapshot()`, which waits on the counters lock, so the `now < _close_deadline` check is separated from the write by that lock wait. A late write is the closer thread's own teardown act; the close owner still abandons at `_close_deadline`, so no owner observes it. No value is delivered, the stamp is not overwritten, and the row is not in this class.
+- **Row 13 corrected:** the record write is not the first step. `_write_record` builds its payload from `self.counters.snapshot()`, which waits on the counters lock, so the `now < _close_deadline` check is separated from the write by that lock wait. A late write is the closer thread's own teardown act. The close owner abandons at `_close_deadline` when its wait times out. Qualified (review 7, F21): `cancel.wait_due` reports the notify, so a caller whose lock reacquisition is delayed past the cutoff until the closer has written the record and set `_close_done` leaves the wait as completed and observes the completion after the deadline (`layer.py:356-365`). This is a late observation of the close outcome, not a stamp overwrite. No value is delivered, the stamp is not overwritten, and the row is not in this class.
 - **Row 14 corrected:** the final `check()` at `authority.py:314` covers the borrow and the fence only. The peer-wait cutoff `admission` is a separate bound, checked only inside the loop while a conflicting claim remains (`:309`). Once no conflict remains, nothing rechecks it, by design: the writer acts under its borrow deadline.
 
 ### Stamp-overwrite check (S31, on `c86b7dd3` bytes, before any edit)
@@ -668,11 +668,11 @@ Class (F14, F15, F18): a later event writes over a cutoff stamp that an earlier 
 | 6 | `timed` `unit.sealed` (`layer.py:609`) | none: the pool runs an action at most once | no |
 | 7 | `Completion.run` `deadline` (`completion.py:108`), once; `sealed` in `publish`, `fail`, `refuse`, and the run-entry refusal | `refuse` is guarded by `finished`, the run-entry refusal and `publish`/`fail` are exclusive branches of the single `run`, and a refused unit never runs | no |
 | 8 | pool `renew`: `expired = due` for live tickets only, popped once (`pool.py:287`); `progress = now` (`:288`). Take `started = now` (`:322`) when live; take failure `expired` only if `started` and `expired` are both None (`:328`) | `progress`: every due live ticket is latched before it moves, so no binding queued deadline is lost (renewal by design, decision 498). `started` and `expired` are written at most once | no |
-| 9-11 | map `step` `source.deadline = stepping` (`pool.py:520`); `started(index)` `due[index] = running[index]` (`:512`) | the previous step's end, checked in its exit section (`:526`) before the next entry; per index, written once | no |
+| 9-11 | map `step` `source.deadline = stepping` (`pool.py:537`); `started(index)` `due[index] = running[index]` (`:529`); publication `published[index] = time.monotonic()` (`complete`, `:520`; the producer handler for its unregistered index, `:585`); owner `cutoff` recomputed on every wake from `limit`, `close_deadline` and `first_stop` (`:609-612`), `cutoff = bound` on a timeout, then break (`:622`); interrupt `limit = min(...)` (`:627`) (rows completed in review 7, F21) | the previous step's end, checked in its exit section (`:543`) before the next entry; per index, `due`, `running` and `published` are written once (a registered index publishes only in `complete`, the unregistered one only in the handler); `cutoff` is a local derived from sources that only move earlier, so a recomputation never loses one; `limit` takes `min` | no |
 | 12-13 | `Storage.close` `_close_deadline` guarded by `is None` (`layer.py:348-350`); `pool.fence` takes `min` (`pool.py:669`); `pool.close` guarded by `is None` (`:676-678`); `StopClock.stop` takes `min` (`completion.py:27`) | only ever moved earlier | no |
 | 14 | `claim` `admission`, `limit`: locals computed once (`authority.py:278-280`) | none | no |
 | 15 | `ShardWriter`: no stamp write | none | n/a |
-| 16 | consumer `gave_up` (`layer.py:769`), written once, then raise; release `cutoff` takes `min` (`:788-794`); `cancel.first_stop` reads the first event (`cancel.py:211-214`) | none, or only moved earlier | no |
+| 16 | consumer `cutoff = due(begun)` recomputed on every wake from the producer's stamps and the head ticket (`layer.py:767`); `gave_up` (`:769`), written once, then raise; release `cutoff = now + teardown`, then `min` with `gave_up` and each wake's `first_stop` (`:790-796`); `cancel.first_stop` reads the first event (`cancel.py:211-214`) (owner cutoff updates added in review 7, F21) | consumer `cutoff`: a local derived from the stamps of rows 1-4b, so a recomputation never erases a binding stamp; the rest: none, or only moved earlier | no |
 
 Result: one reachable overwrite, 4b (F18). No new row. Fix: stamp only the first take of a room wait (`if room and between is None`); the producer's room exit already keeps that stamp.
 
@@ -745,3 +745,117 @@ Noticed, not done: `Completion.fail` (`completion.py:67`) and the producer's `de
 - **What was already done:** the stamp-overwrite check of every row (only 4b reachable); red-then-green tests; 5 of 6 mutants killed; scoped set, hang bounds, ruff, format and source mypy green.
 - **What the next agent must do:** delta review of `layer.py:777-781`, `pool.py` `_take_failure` and the `serve` take branch, and the new test cases. Decide on M2 (a test for the `room` conjunct). PM: the premerge sets.
 - **What must not be repeated:** a mutant run on a scratch src without `-o pythonpath=` silently tests the worktree src. Passing `-p` through a PowerShell script's remaining arguments collides with its parameter binding.
+
+## Post-review fix (review 7)
+
+Brief: Codex review 7 PASS on `6edff06d` with P3 findings F20 (pool take) and F21 (audit text; corrected in place above: rows 9-11, 13, 16). R-031, R-037, R-040; decisions 445, 468, 493, 497, 498.
+
+### Work-before-cancel check (S31, on `6edff06d` bytes, before any edit)
+
+Class (F20): work (conversion, load, diagnostic) done for a future or ticket before the check that it is still wanted (`set_running_or_notify_cancel`, `cancelled()`, `stopped`, `gave_up`, `errors`).
+
+| # | Site | Work before the check? | Reachable |
+|---|---|---|---|
+| W1 | `serve` failed take (`pool.py:346-350`): `_take_failure(failed)` runs before `set_running_or_notify_cancel` | yes: a cancelled job's diagnostic runs received code (`__class__`) and holds the worker while the next job waits | **yes (F20)** |
+| W2 | `serve` take bookkeeping (`pool.py:329-342`): `renew`, `live` pop, `started` or `expired` under the condition | pool state, not work for the unit: every ticket must leave `live` whether or not its future was cancelled; no received code | no |
+| W3 | `serve` stopped, expired and run branches (`pool.py:352-368`) | no: `cancel()` first, or the `Unsettled` and the action only after `set_running_or_notify_cancel()` | no |
+| W4 | map registration (`pool.py:561-578`) | no: the `stepping` cutoff, `scope.check()` and `errors` are checked in the section before `submit` | no |
+| W5 | map `complete` (`pool.py:498-526`) | `cancelled()` first; the conversion is of a done future's own failure, which the owner still wants until its cutoff | no |
+| W6 | map `_unit` (`pool.py:669-681`) | runs after the take's `set_running_or_notify_cancel`; `unit.check()` before `fn` | no |
+| W7 | prefetch `timed` (`layer.py:597-610`) | `queue_due` check before `load` | no |
+| W8 | prefetch registration (`layer.py:679-691`) | `stopped`, `gave_up`, `leave`, stop cutoff checked before `enqueue` | no |
+| W9 | prefetch release (`layer.py:733-753`) | `cancel()` every pending load first; `result()` only of loads that were already running and own a value to close | no |
+| W10 | `read_ahead` `leased` and `ended` (`layer.py:865-884`) | `leased` runs after the take; the lease wait precedes its deadline check by design (F15). `ended` checks `cancelled()` first | no |
+
+Result: one reachable site, W1 (F20). No new row. Fix: `set_running_or_notify_cancel()` first, then `_take_failure` only for a future that is still wanted. `_take_failure` is total, so a running future is still always settled (F19 holds).
+
+Neighbouring class, not this one (noticed, not done): in map `complete` (`pool.py:510-515`) and the prefetch producer's handler (`layer.py:731` before the cancels at `:733`), the failure conversion runs before the later units are cancelled. A waiting diagnostic there delays the cancel, so queued later units can still be taken and run. Minimal fix: cancel first, then convert.
+
+QA feedback (same class, S31): these sites belong in this fix. Rows added on the post-F20 bytes:
+
+| # | Site | Work before the check? | Reachable |
+|---|---|---|---|
+| W11 | map `complete` failure (`pool.py:509-515`): `detached_failure` runs before the later units are cancelled and before `errors` is published, so the producer's `errors` check (`:566`) also still admits | yes: while a waiting diagnostic converts, a free worker takes a queued later index and runs `fn` | **yes** |
+| W12 | prefetch producer handler (`layer.py:730-734`): `detached_failure` before the `finally` cancels `pending` | yes: a queued load is taken and loaded while the diagnostic waits | **yes** |
+| W13 | map producer handler (`pool.py:580-588`): `detached_failure` before the `scheduled` futures are cancelled | yes: the same as W11, for a source failure | **yes** |
+| W14 | prefetch outer handler (`layer.py:754-755`) | no: the inner `finally` already cancelled `pending` | no |
+
+Why the first pass missed them: it read the class as "work for unit X before X's own cancel check" and audited each unit's own gate (`set_running_or_notify_cancel`, `cancelled()`). It never counted a cancel that one unit's failure issues for the others, so a conversion ahead of that cross-unit cancel was set aside as a different class. W13 was not even listed as neighbouring: it was audited only as "the producer's own error, no future" (W4 covered only its registration section).
+
+Fix design: in each handler, first mark the failure and cancel the later units, then convert. In the map, a `failing` flag is set in the same section as the snapshot. The producer's registration refuses on it (`errors or failing`), and the cancelled branch of `complete` records no `Unsettled` while it is set, so a cancelled lower index never outranks the real failure (W13: index 1 is cancelled for the source's failure at index 2).
+
+### Progress (review 7)
+
+1. Audit W1-W10 and the F21 corrections written; the F20 case `test_a_cancelled_unit_whose_take_fails_never_runs_its_diagnostic_before_the_next_job` added. Red run on the `6edff06d` src queued behind another session's test slot (`max` 1). Next: the fix once the red run has finished.
+2. The F20 case on the `6edff06d` src: **red at its intended assertion**, `second.done()` (`<Future state=pending>`), 1 failed in 2.18 s (`.tmp/T-MAPTO/red.log`). The first queued attempt was stopped at its background limit before pytest started (slot wait only).
+3. Fix, scoped set, mutants, lint and mypy: all green. Done.
+4. QA follow-up: rows W11-W14 written (W11-W13 reachable); cases `test_a_map_failure_cancels_the_later_units_before_its_diagnostic[unit failure|source failure]` (W11, W13) and `test_a_prefetch_source_failure_cancels_its_queued_loads_before_its_diagnostic` (W12) added. The red run is held: free RAM was 6.6 GiB, under the 8 GiB gate. Next: the red run, then the fix.
+5. Red on the post-F20 bytes (PID 13972, `.tmp/T-MAPTO/red2.log`): **3 failed** at the intended `assert not started` (the later unit started while the diagnostic converted). Then the fix, the groups, the mutants and lint: all green. Done.
+
+### Changes and reasons (review 7, QA follow-up)
+
+- `pool.py` `_map`: a new `failing` flag. `complete` (W11) and the producer handler (W13) now set it and cancel the later units in one section, then convert the failure. The producer's registration refuses on `errors or failing`. While `failing` is set, the cancelled branch of `complete` records no `Unsettled`, so a lower cancelled index never outranks the real failure (W13 cancels earlier indices too).
+- `layer.py` prefetch producer (W12): cancel `pending` before `detached_failure`; the `finally` cancel stays, and it is idempotent.
+- `test_map_unit_checks.py`: `_waiting`/`_hold_conversion` doubles and three cases: `test_a_map_failure_cancels_the_later_units_before_its_diagnostic[unit failure]` (W11) and `[source failure]` (W13, also asserting that the error is not a cancelled index's `Unsettled`), and `test_a_prefetch_source_failure_cancels_its_queued_loads_before_its_diagnostic` (W12).
+- Configuration: no new value. `failing` is safety-bound (no unit starts after a known failure); the 0.5 s wait and the doubles are test-only. No key, profile value or digest input changed.
+
+### Result and evidence (review 7, QA follow-up)
+
+| Check | Result |
+|---|---|
+| New cases on the post-F20 bytes | 3 failed at `assert not started` (PID 13972) |
+| Mutants N1-N4 (`.tmp/T-MAPTO/mutants8.py`, scratch src 4.7 MB, removed; logs decoded by BOM) | **4 of 4 killed**: N1 (`complete` cancels nothing) by `[unit failure]`; N2 (producer cancels nothing) and N4 (cancelled unit records while failing) by `[source failure]`; N3 (prefetch cancel dropped) by the prefetch case. PIDs 114256, 17400, 3216, 100376 |
+| Groups (PID 61544): `test_map_unit_*.py` `-n 2` / `cli/test_fix3x2_findings.py` / `test_hang_bounds.py` (`PYTHONPATH` unset) | **62 passed** in 17.26 s / **27 passed** in 1.89 s / **23 passed** in 9.00 s. Run before two comment-only moves that `ruff format` asked for (`layer.py` W12 comment, a test comment); the mutant runs used the final bytes, and in each one the 2 unmutated new cases passed |
+| ruff check / format --check (`pool.py`, `layer.py`, the test file) | `All checks passed!` / `3 files already formatted` |
+| mypy `--platform win32` / `linux`, `pool.py` and `layer.py` | `Success: no issues found in 2 source files`, both |
+| `git diff --check` | clean |
+
+Memory gate: one reading was 6.6 GiB, so that run waited (`memwait.ps1`); every run started with at least 11.3 GiB free RAM and 14.7 GiB free commit memory. `not_run`: the PM premerge sets (no key or digest input changed); Linux runtime and CI.
+
+### Handoff (review 7, QA follow-up; supersedes the labels above)
+
+- **Current status:** F20, W11-W13 and F21 are fixed, each code fix with red-then-green tests; uncommitted on `mapto`.
+- **What was already done:** audit W1-W14 (W1, W11-W13 reachable); 8 of 8 mutants killed across both passes; groups, ruff, format and source mypy green.
+- **What the next agent must do:** delta review of `pool.py` `complete`, the producer handler and registration (`failing`), `layer.py:730-734`, and the four new cases. PM: the premerge sets.
+- **What must not be repeated:** `run.ps1` logs are UTF-16 when PowerShell is launched from Python and UTF-8 with a BOM otherwise, so decode by BOM. Audit a cross-unit cancel as well as each unit's own gate.
+
+### Changes and reasons (review 7)
+
+- `pool.py` `serve` failed take: `set_running_or_notify_cancel()` first, then `future.set_exception(_take_failure(failed))`. A cancelled unit's failure is never converted, so a waiting diagnostic never holds the worker from the next job (F20). `_take_failure` is total, so a running future is still settled (F19). If even the fixed fallback allocation fails (memory exhaustion, review 7's F19 note), the future is left running instead of pending: the same bound as before, because the ticket's `expired` is already final.
+- `test_map_unit_checks.py`: new case `test_a_cancelled_unit_whose_take_fails_never_runs_its_diagnostic_before_the_next_job` (`_Waiting` double: a `__class__` lookup that waits). It also asserts that the getter never ran and that the ticket stays refused.
+- Task file: F21 corrections to rows 9-11, 13, 16 (above); the audit W1-W10. Docs: none (docs once, at acceptance).
+
+### Configuration audit (review 7)
+
+| Operational value or behavior | Validated configuration path | Validation | Example/profile | Non-default override test and refusal test | Retained-literal class |
+|---|---|---|---|---|---|
+| Cancel check before the take-failure conversion | n/a | n/a | n/a | F20 case, M1, M2 | safety-bound (no work for an unwanted unit) |
+| `map_timeout_s=60`, `teardown_timeout_s=1`, the 1.0 s wait, `_Waiting` | tests | n/a | n/a | n/a | test-only |
+
+No new key, profile value, digest or pinned input changed. No `defect` literal.
+
+### Result and evidence (review 7)
+
+| Check | Result |
+|---|---|
+| F20 case on `6edff06d` | failed at `second.done()` (above) |
+| Mutants M1-M4 on the changed lines (`.tmp/T-MAPTO/mutants7.py`, scratch src, 4.7 MB copy, removed) | **4 of 4 killed**: M1 (convert before the cancel check) and M2 (cancel result ignored, conversion still run) by the F20 case; M3 (raw failure settled) by `[take]`, `[take opaque]`, `[take opaque, no record]`; M4 (untrusted `detached_failure`) by both `take opaque` cases. The script's summary line misread the UTF-16 logs as "survived"; the verdicts come from the decoded `mut-M*.log` files |
+| `test_map_unit_*.py` (5 files), `-n 2` | **59 passed** in 14.20 s |
+| `cli/test_fix3x2_findings.py` | **27 passed** in 1.71 s |
+| `tests/test_hang_bounds.py`, `PYTHONPATH` unset | **23 passed** in 9.97 s |
+| ruff check / format --check (`pool.py`, the test file) | `All checks passed!` / `2 files already formatted` |
+| mypy `--platform win32` / `linux`, `pool.py` | `Success: no issues found in 1 source file`, both |
+| `git diff --check` | clean |
+
+Free RAM and commit memory were at least 8 GiB before every run (lowest 10.6 / 15.1 GiB).
+
+`not_run`: importer set, digest-pin suites, `test_evidence_hash_scopes`, `test_json_depth`, configs sweep and `test_config_key_effect` (PM at premerge; no key or digest input changed); mypy on the test file (tests are not mypy-gated); Linux runtime and CI.
+
+Noticed, not done: the neighbouring class under the W table (conversion before the cancel of later units, `pool.py:510-515`, `layer.py:731`).
+
+### Handoff (review 7)
+
+- **Current status:** F20 is fixed with a red-then-green test, F21 is corrected, and the W1-W10 audit is recorded. Uncommitted on `mapto`.
+- **What was already done:** the root-cause audit (only W1 is reachable); 4 of 4 mutants killed; scoped set, hang bounds, ruff, format and source mypy green.
+- **What the next agent must do:** PM: run the premerge sets and decide on the neighbouring class (cancel later units before converting).
+- **What must not be repeated:** PowerShell 5.1 `*>` writes UTF-16, so read `run.ps1` logs as UTF-16. Pass absolute test paths to `run.ps1`, because it runs from the project root.

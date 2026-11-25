@@ -344,11 +344,11 @@ class _Workers:
                         self.condition.notify_all()  # an owner's bound is now this unit's fixed deadline
                 try:
                     if failed is not None:
-                        # total, before the future leaves pending (review F19)
-                        settled = _take_failure(failed)
+                        # A cancelled unit is never converted: its diagnostic runs received code that may wait,
+                        # holding this worker from the next job (review F20). The conversion is total, so a running
+                        # future is always settled (review F19).
                         if future.set_running_or_notify_cancel():
-                            future.set_exception(settled)
-                        del settled
+                            future.set_exception(_take_failure(failed))
                     elif stopped:
                         future.cancel()
                         future.set_running_or_notify_cancel()
@@ -491,15 +491,19 @@ class BoundedPool:
         admitted: deque[tuple[int, Ticket]] = deque()  # (index, ticket), oldest first
         scheduled: dict[int, Future[R]] = {}
         exhausted = False
+        # A failure is known and its later units are cancelled; its diagnostic may still be converting (QA follow-up
+        # of review F20). The producer admits nothing more, and a cancelled unit records no error of its own.
+        failing = False
         stepping: float | None = None  # end of the current source step while the producer reads the source
         # A publication inside `next` sees the current step's end.
         source = Borrow(f"{scope.name} source", limit, scope)
 
         def complete(index: int, future: Future[R]) -> None:
             # Only disposable submitters/workers invoke callbacks. Project before publishing the index.
+            nonlocal failing
             if future.cancelled():
                 with state.condition:
-                    if not errors:
+                    if not errors and not failing:
                         errors[index] = Unsettled(
                             f"{scope.name} index {index} was cancelled before execution"
                         )
@@ -507,12 +511,16 @@ class BoundedPool:
                 try:
                     value = future.result()
                 except BaseException as exc:
-                    error = detached_failure(exc, preserve)
+                    # Cancel first: the conversion runs received code that may wait, and no later unit may start
+                    # once this failure is known (QA follow-up of review F20, W11).
                     with state.condition:
-                        errors[index] = error
+                        failing = True
                         later = [f for i, f in scheduled.items() if i > index]
                     for queued in later:
                         queued.cancel()
+                    error = detached_failure(exc, preserve)
+                    with state.condition:
+                        errors[index] = error
                 else:
                     with state.condition:
                         values[index] = value
@@ -544,7 +552,7 @@ class BoundedPool:
                         raise Unsettled(f"{source.name} step overran its cutoff {end}")
 
         def produce() -> None:
-            nonlocal exhausted, stepping
+            nonlocal exhausted, stepping, failing
             token = borrow.set(source)
             index = 0
             try:
@@ -563,7 +571,7 @@ class BoundedPool:
                             raise Unsettled(f"{source.name} step overran its cutoff {stepping}")
                         stepping = None
                         scope.check()
-                        if errors:
+                        if errors or failing:
                             break
                         pending.add(index)
                         ticket = Ticket(f"{scope.name} index {index}")
@@ -578,14 +586,16 @@ class BoundedPool:
                     future.add_done_callback(partial(complete, index))
                     index += 1
             except BaseException as exc:
+                with state.condition:  # cancel first, then convert (W13, as in `complete`)
+                    failing = True
+                    queued = tuple(scheduled.values())
+                for future in queued:
+                    future.cancel()
                 error = detached_failure(exc, preserve)
                 with state.condition:
                     pending.discard(index)
                     errors[index] = error
                     published[index] = time.monotonic()
-                    queued = tuple(scheduled.values())
-                for future in queued:
-                    future.cancel()
             finally:
                 borrow.reset(token)
                 with state.condition:

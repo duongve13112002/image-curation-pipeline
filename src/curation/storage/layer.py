@@ -728,6 +728,9 @@ class Storage:
                                     if between is None:
                                         between = time.monotonic()
                     except BaseException as exc:
+                        # Cancel first: no queued load starts while the diagnostic converts (review F20 QA, W12).
+                        for future in pending:
+                            future.cancel()
                         error = detached_failure(exc)
                     finally:
                         for future in pending:
