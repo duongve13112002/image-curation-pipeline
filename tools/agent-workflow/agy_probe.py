@@ -269,7 +269,7 @@ def live_gate(root: Path, model: str, config: Path | None = None) -> tuple[str, 
     exe: str | None = shutil.which(str(entry["cli"]))
     if not exe:
         raise SystemExit(f"agy CLI {entry['cli']!r} is not on PATH")
-    agy_backend.check_version(exe, cfg["tested_version"])
+    agy_backend.check_version(exe, cfg["tested_version"], cfg["version_timeout_seconds"])
     return exe, cfg
 
 

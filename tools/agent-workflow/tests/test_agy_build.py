@@ -509,7 +509,10 @@ def test_test_profile_has_no_grant_and_network_off(
     assert "permissions.project-worker.network.enabled=false" in argv
     extra = Build(tmp_path / "x", monkeypatch)
     extra.cx.write_config(lambda c: c["runtime"].update(extra_write_paths=["data"]))
-    assert extra.turn() == 1 and "extra_write_paths" in extra.problems()
+    # round 2 (R2-1): the builder gate resolves the test runner before launch, so the grant refuses the turn there
+    with pytest.raises(SystemExit, match="extra_write_paths"):
+        extra.turn()
+    assert extra.runs == []
 
 
 # 15 ----------------------------------------------------------------------------------------------------------

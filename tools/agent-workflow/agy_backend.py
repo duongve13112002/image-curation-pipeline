@@ -57,6 +57,7 @@ VERSION = re.compile(r"\d+\.\d+\.\d+")
 ROLE_KEYS = {"model", "timeout_minutes", "fail_on_denial", "tools"}
 AGY_KEYS = {
     "tested_version",
+    "version_timeout_seconds",
     "hook_timeout_seconds",
     "hook_deadline_seconds",
     "max_concurrent_jobs",
@@ -126,9 +127,15 @@ TEST_SLOT = (
 # the startup check's runner: None = `contained_runner` (G5); tests replace it with a labelled double
 SANDBOX_RUNNER: Any = None
 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000  # protocol-bound: Win32 constant
-CREATE_SUSPENDED = 0x00000004  # protocol-bound: Win32 constant
-# protocol-bound: (HANDLE)-1 as ctypes returns a c_void_p
-INVALID_HANDLE_VALUE = 2**64 - 1 if sys.maxsize > 2**32 else 2**32 - 1
+# protocol-bound: Win32 constants (winbase.h; UpdateProcThreadAttribute, note N215)
+CREATE_SUSPENDED = 0x00000004
+CREATE_UNICODE_ENVIRONMENT = 0x00000400
+EXTENDED_STARTUPINFO_PRESENT = 0x00080000
+STARTF_USESTDHANDLES = 0x00000100
+PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x00020002  # ProcThreadAttributeValue(2, FALSE, TRUE, FALSE)
+PROC_THREAD_ATTRIBUTE_JOB_LIST = 0x0002000D  # ProcThreadAttributeValue(13, FALSE, TRUE, FALSE)
+WAIT_TIMEOUT = 0x102
+INFINITE = 0xFFFFFFFF
 CONTROL_CHARS = re.compile(
     r"[\x00-\x08\x0b-\x1f\x7f]"
 )  # safety-bound: stripped from fed-back test output
@@ -176,8 +183,6 @@ MATRIX_KEYS = {"tool_sha256", "agy_version", "agy_sha256", "host", "codex", "rol
 CASE_KEYS = {"id", "result", "evidence", "evidence_sha256"}
 # artifact-bound: matrix evidence files live under `<root>/runs/` (AGENTS section 6)
 EVIDENCE_DIR = "runs"
-# safety-bound: wall bound of one local `--version` query (no model, no network)
-VERSION_TIMEOUT_SECONDS = 60
 # safety-bound (R2-3): seconds the host waits for a terminated Job to report zero members before it calls the
 # containment `drain_unverified` (a defect); a teardown bound, never a payload budget.
 DRAIN_SECONDS = 10
@@ -405,7 +410,10 @@ def check_matrix_record(
     if data["agy_sha256"] != _sha256(Path(ag["exe"])):
         refuse("agy.matrix_record: the agy binary differs from the measured one")
     done = runner(
-        [ag["exe"], "--version"], capture_output=True, text=True, timeout=VERSION_TIMEOUT_SECONDS
+        [ag["exe"], "--version"],
+        capture_output=True,
+        text=True,
+        timeout=cfg["version_timeout_seconds"],
     )
     if done.returncode != 0 or (done.stdout or "").strip() != data["agy_version"]:
         refuse("agy.matrix_record: the installed agy --version differs from the recorded one")
@@ -454,7 +462,9 @@ def turn_gate(
     if not is_builder(ag["tools"]):
         return
     if sys.platform not in CONTAINED_PLATFORMS:
-        refuse(f"file-editing agy roles run only on {list(CONTAINED_PLATFORMS)}: containment unverified")
+        refuse(
+            f"file-editing agy roles run only on {list(CONTAINED_PLATFORMS)}: containment unverified"
+        )
     if not worker.get("tests"):
         refuse(f"role {ag['role']!r} edits files: every turn needs the PM's test set")
     check_matrix_record(root, cfg, worker, runner)
@@ -480,6 +490,10 @@ def load_agy_config(path: Path | None = None) -> dict[str, Any]:
             refuse(f"agy.allowed_models: {model!r} is not a model identifier")
     cfg = {
         "tested_version": agy["tested_version"],
+        # wall bound of one local `agy --version` query (PM decision (a), fix round 2)
+        "version_timeout_seconds": _int(
+            "agy.version_timeout_seconds", agy["version_timeout_seconds"], 1, 600
+        ),
         "hook_timeout_seconds": _int(
             "agy.hook_timeout_seconds", agy["hook_timeout_seconds"], 1, 300
         ),
@@ -618,12 +632,13 @@ def write_stop(root: Path, worker: str, markers: list[str], lines: list[str]) ->
     return path
 
 
-def check_version(exe: str, tested: str, runner: Any = subprocess.run) -> None:
+def check_version(exe: str, tested: str, timeout: int, runner: Any = subprocess.run) -> None:
+    """`timeout` is `agy.version_timeout_seconds` from the loaded profile."""
     done = runner(
         [exe, "--version"],
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=timeout,
         encoding="utf-8",
         errors="replace",
     )
@@ -728,8 +743,8 @@ def prepare_turn(
     `timeout_minutes` is the turn's effective wall timeout (a `send --timeout-minutes` override included, R2-4)."""
     ag = worker["agy"]
     ws = Path(ag["workspace"])
-    number = isinstance(timeout_minutes, (int, float)) and not isinstance(timeout_minutes, bool)
-    if not number or timeout_minutes <= 0:
+    numeric = isinstance(timeout_minutes, (int, float)) and not isinstance(timeout_minutes, bool)
+    if not numeric or timeout_minutes <= 0:
         refuse("the turn timeout must be a positive number of minutes")
     # before anything of the turn is created: the protected folders as the PM left them (refuses links first)
     manifest = protected_manifest(ws, cfg["write_protected_names"])
@@ -1432,51 +1447,215 @@ def _win_drain(k32: Any, job: Any) -> bool:
     return drained and closed
 
 
-def _win_resume(pid: int) -> None:
-    """Resume the threads of a CREATE_SUSPENDED process (Toolhelp32 snapshot; documented Win32 calls)."""
+class _WinChild:
+    """The process `_win_spawn` created: `pid`, `returncode`, `wait`, `poll` and `kill` as `subprocess.Popen` has
+    them, over the documented Win32 handle calls."""
+
+    def __init__(self, k32: Any, process: int, thread: int, pid: int, argv: list[str]) -> None:
+        self._k32, self._handle, self._thread, self.pid, self.args = k32, process, thread, pid, argv
+        self.returncode: int | None = None
+
+    def poll(self) -> int | None:
+        return self._wait_ms(0)
+
+    def wait(self, timeout: float | None = None) -> int:
+        ms = INFINITE if timeout is None else max(0, min(int(timeout * 1000), INFINITE - 1))
+        rc = self._wait_ms(ms)
+        if rc is None:
+            raise subprocess.TimeoutExpired(self.args, timeout or 0)
+        return rc
+
+    def _wait_ms(self, ms: int) -> int | None:
+        import ctypes
+        from ctypes import wintypes
+
+        if self.returncode is not None:
+            return self.returncode
+        state = self._k32.WaitForSingleObject(self._handle, ms)
+        if state == WAIT_TIMEOUT:
+            return None
+        code = wintypes.DWORD()
+        if state != 0 or not self._k32.GetExitCodeProcess(self._handle, ctypes.byref(code)):
+            raise OSError(ctypes.get_last_error(), "WaitForSingleObject / GetExitCodeProcess")  # type: ignore[attr-defined,unused-ignore]
+        self.returncode = int(code.value)
+        return self.returncode
+
+    def kill(self) -> None:
+        if self.poll() is None:
+            self._k32.TerminateProcess(self._handle, 1)
+
+    def close(self) -> None:
+        for name in ("_thread", "_handle"):
+            handle = getattr(self, name)
+            if handle:
+                self._k32.CloseHandle(handle)
+                setattr(self, name, 0)
+
+
+def _win_std_fd(spec: Any, stack: list[int]) -> int:
+    """A file descriptor for one standard stream: None and DEVNULL are the null device (a contained child never
+    inherits the host's console handles), an int is a descriptor, else an object with `fileno()`. PIPE is refused."""
+    if spec is None or spec == subprocess.DEVNULL:
+        fd = os.open(os.devnull, os.O_RDWR)
+        stack.append(fd)
+        return fd
+    if spec == subprocess.PIPE or spec == subprocess.STDOUT:
+        raise ValueError("run_contained: PIPE is not supported; STDOUT only for stderr")
+    return spec if isinstance(spec, int) else int(spec.fileno())
+
+
+def _win_spawn(
+    argv: list[str], env: dict[str, str], cwd: Path, std: tuple[Any, Any, Any], job: Any
+) -> _WinChild:
+    """Create the child suspended and already a member of `job` (CreateProcessW with
+    PROC_THREAD_ATTRIBUTE_JOB_LIST, Windows 10 and later; note N215): no instant exists in which the process lives
+    outside the Job (R2-3, PM decision (c)). PROC_THREAD_ATTRIBUTE_HANDLE_LIST limits inheritance to the three
+    standard handles. Any failure raises with no process left."""
     assert sys.platform == "win32"
     import ctypes
+    import msvcrt
     from ctypes import wintypes
 
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined,unused-ignore]
 
-    class Entry(ctypes.Structure):
+    class StartupInfo(ctypes.Structure):
         _fields_ = [
-            (n, wintypes.DWORD)
-            for n in (
-                "dwSize",
-                "cntUsage",
-                "th32ThreadID",
-                "th32OwnerProcessID",
-                "tpBasePri",
-                "tpDeltaPri",
-                "dwFlags",
-            )
+            ("cb", wintypes.DWORD),
+            ("lpReserved", wintypes.LPWSTR),
+            ("lpDesktop", wintypes.LPWSTR),
+            ("lpTitle", wintypes.LPWSTR),
+            *((n, wintypes.DWORD) for n in ("dwX", "dwY", "dwXSize", "dwYSize", "dwXCountChars")),
+            *((n, wintypes.DWORD) for n in ("dwYCountChars", "dwFillAttribute", "dwFlags")),
+            ("wShowWindow", wintypes.WORD),
+            ("cbReserved2", wintypes.WORD),
+            ("lpReserved2", ctypes.c_void_p),
+            ("hStdInput", wintypes.HANDLE),
+            ("hStdOutput", wintypes.HANDLE),
+            ("hStdError", wintypes.HANDLE),
         ]
 
-    k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
-    k32.OpenThread.restype = wintypes.HANDLE
-    # failure is (DWORD)-1; the default c_long restype reads it as -1 (G5, probe N215)
-    k32.ResumeThread.restype = wintypes.DWORD
-    snap = k32.CreateToolhelp32Snapshot(0x4, 0)  # TH32CS_SNAPTHREAD
-    if snap is None or snap == INVALID_HANDLE_VALUE:
-        raise OSError(ctypes.get_last_error(), "CreateToolhelp32Snapshot")  # type: ignore[attr-defined,unused-ignore]
-    entry = Entry()
-    entry.dwSize = ctypes.sizeof(Entry)
-    resumed = 0
+    class StartupInfoEx(ctypes.Structure):
+        _fields_ = [("StartupInfo", StartupInfo), ("lpAttributeList", ctypes.c_void_p)]
+
+    class ProcessInformation(ctypes.Structure):
+        _fields_ = [
+            ("hProcess", wintypes.HANDLE),
+            ("hThread", wintypes.HANDLE),
+            ("dwProcessId", wintypes.DWORD),
+            ("dwThreadId", wintypes.DWORD),
+        ]
+
+    k32.InitializeProcThreadAttributeList.argtypes = [
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    k32.UpdateProcThreadAttribute.argtypes = [
+        ctypes.c_void_p, wintypes.DWORD, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t,
+        ctypes.c_void_p, ctypes.c_void_p,
+    ]  # fmt: skip
+    k32.DeleteProcThreadAttributeList.argtypes = [ctypes.c_void_p]
+    k32.CreateProcessW.argtypes = [
+        wintypes.LPCWSTR, wintypes.LPWSTR, ctypes.c_void_p, ctypes.c_void_p, wintypes.BOOL, wintypes.DWORD,
+        ctypes.c_void_p, wintypes.LPCWSTR, ctypes.c_void_p, ctypes.c_void_p,
+    ]  # fmt: skip
+    k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    k32.WaitForSingleObject.restype = wintypes.DWORD
+    k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    k32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    for name in (
+        "InitializeProcThreadAttributeList",
+        "UpdateProcThreadAttribute",
+        "CreateProcessW",
+        "GetExitCodeProcess",
+        "TerminateProcess",
+        "CloseHandle",
+    ):
+        getattr(k32, name).restype = wintypes.BOOL
+
+    def fail(what: str) -> OSError:
+        return OSError(ctypes.get_last_error(), what)  # type: ignore[attr-defined,unused-ignore]
+
+    for key, value in env.items():
+        if "\0" in key or "\0" in value or "=" in key[1:] or not key:
+            raise ValueError(f"run_contained: environment name {key[:40]!r} is not valid")
+    # a Unicode environment block ends with two NULs, also when it is empty
+    pairs = sorted(env.items(), key=lambda kv: kv[0].upper())
+    block = "".join(f"{k}={v}\0" for k, v in pairs) or "\0"
+    block += "\0"
+    own: list[int] = []
+    attrs: Any = None
     try:
-        more = k32.Thread32First(wintypes.HANDLE(snap), ctypes.byref(entry))
-        while more:
-            if entry.th32OwnerProcessID == pid:
-                thread = k32.OpenThread(0x0002, False, entry.th32ThreadID)  # THREAD_SUSPEND_RESUME
-                if thread:
-                    resumed += k32.ResumeThread(wintypes.HANDLE(thread)) != 0xFFFFFFFF
-                    k32.CloseHandle(wintypes.HANDLE(thread))
-            more = k32.Thread32Next(wintypes.HANDLE(snap), ctypes.byref(entry))
+        fds = [_win_std_fd(std[0], own), _win_std_fd(std[1], own)]
+        fds.append(fds[1] if std[2] == subprocess.STDOUT else _win_std_fd(std[2], own))
+        handles: list[int] = []
+        for fd in fds:
+            # an inheritable duplicate the child receives; the original stays private
+            dup = os.dup(fd)
+            own.append(dup)
+            os.set_inheritable(dup, True)
+            handles.append(int(msvcrt.get_osfhandle(dup)))  # type: ignore[attr-defined,unused-ignore]
+        unique = list(dict.fromkeys(handles))
+        size = ctypes.c_size_t(0)
+        k32.InitializeProcThreadAttributeList(None, 2, 0, ctypes.byref(size))
+        attrs = ctypes.create_string_buffer(size.value)
+        if not k32.InitializeProcThreadAttributeList(attrs, 2, 0, ctypes.byref(size)):
+            attrs = None
+            raise fail("InitializeProcThreadAttributeList")
+        inherit = (wintypes.HANDLE * len(unique))(*unique)
+        jobs = (wintypes.HANDLE * 1)(job)
+        for attr, items in (
+            (PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherit),
+            (PROC_THREAD_ATTRIBUTE_JOB_LIST, jobs),
+        ):
+            if not k32.UpdateProcThreadAttribute(
+                attrs, 0, attr, items, ctypes.sizeof(items), None, None
+            ):
+                raise fail("UpdateProcThreadAttribute")
+        info = StartupInfoEx()
+        info.StartupInfo.cb = ctypes.sizeof(StartupInfoEx)
+        info.StartupInfo.dwFlags = STARTF_USESTDHANDLES
+        start = info.StartupInfo
+        start.hStdInput, start.hStdOutput, start.hStdError = handles
+        info.lpAttributeList = ctypes.cast(attrs, ctypes.c_void_p)
+        pi = ProcessInformation()
+        line = ctypes.create_unicode_buffer(subprocess.list2cmdline(argv))
+        env_block = ctypes.create_unicode_buffer(block, len(block))
+        flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT
+        if not k32.CreateProcessW(
+            None,
+            line,
+            None,
+            None,
+            True,
+            flags,
+            env_block,
+            str(cwd),
+            ctypes.byref(info),
+            ctypes.byref(pi),
+        ):
+            raise fail("CreateProcessW in the Job (PROC_THREAD_ATTRIBUTE_JOB_LIST)")
+        return _WinChild(k32, int(pi.hProcess), int(pi.hThread), int(pi.dwProcessId), list(argv))
     finally:
-        k32.CloseHandle(wintypes.HANDLE(snap))
-    if not resumed:
-        raise OSError("could not resume the suspended test process")
+        if attrs is not None:
+            k32.DeleteProcThreadAttributeList(attrs)
+        for fd in own:
+            os.close(fd)
+
+
+def _win_resume(child: _WinChild) -> None:
+    """Resume the primary thread of a child `_win_spawn` created suspended inside its Job."""
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = child._k32
+    # failure is (DWORD)-1; the default c_long restype reads it as -1 (G5, probe N215)
+    k32.ResumeThread.argtypes = [wintypes.HANDLE]
+    k32.ResumeThread.restype = wintypes.DWORD
+    if k32.ResumeThread(child._thread) == 0xFFFFFFFF:
+        raise OSError(ctypes.get_last_error(), "ResumeThread")  # type: ignore[attr-defined,unused-ignore]
 
 
 def _win_active(k32: Any, job: Any) -> int:
@@ -1545,45 +1724,38 @@ def run_contained(
     on_start: Any = None,
 ) -> tuple[int, bool, str]:
     """(rc, timed_out, containment) of one contained process: the one killer of every agy-side process (test steps,
-    the startup probe, the agy turn itself; G5). Windows: CREATE_SUSPENDED, a KILL_ON_JOB_CLOSE Job Object, then
-    resume; closing the job on any outcome (also an interrupt) ends every member. POSIX: a new session whose group
+    the startup probe, the agy turn itself; G5). Windows: the child is created suspended inside a
+    KILL_ON_JOB_CLOSE Job Object (PROC_THREAD_ATTRIBUTE_JOB_LIST), then resumed; closing the job on any outcome (also an interrupt) ends every member. POSIX: a new session whose group
     is killed in `finally`; a `setsid` escapee leaves it unseen, so POSIX containment is `unverified` (F4) until the
     live survivor probe (H12) measures it. `on_start(proc)` runs once the process is contained (PID recording)."""
     timed_out, containment = False, "job_empty"
     if sys.platform == "win32":
-        # R2-3: the Job exists before the child, the child is created suspended and is resumed only once it is a
-        # member; every exit (an assignment or resume failure, an interrupt, a timeout) kills the never-resumed
-        # child or terminates the Job, and the drain is verified. Residual (stated, not fixable with
-        # `subprocess.Popen`, which has no PROC_THREAD_ATTRIBUTE_JOB_LIST): a launcher killed from outside between
-        # creation and assignment leaves a suspended child whose payload never ran.
+        # R2-3, PM decision (c): the Job exists before the child, and CreateProcessW places the child in it at
+        # creation (PROC_THREAD_ATTRIBUTE_JOB_LIST, note N215), suspended; it is resumed once created. Every exit
+        # (a creation or resume failure, an interrupt, a timeout) terminates the Job, and the drain is verified.
         k32, job = _win_job()
-        proc: subprocess.Popen[bytes] | None = None
+        child: _WinChild | None = None
         try:
-            proc = subprocess.Popen(
-                argv, cwd=str(cwd), env=env, stdout=stdout, stderr=stderr, stdin=stdin,
-                creationflags=CREATE_SUSPENDED,
-            )  # fmt: skip
-            try:
-                _win_assign(k32, job, int(proc._handle))  # type: ignore[attr-defined]
-                _win_resume(proc.pid)
-            except BaseException:
-                proc.kill()  # never resumed outside the Job: nothing of the payload ran
-                raise
+            child = _win_spawn(argv, env, cwd, (stdin, stdout, stderr), job)
+            _win_resume(child)
             if on_start is not None:
-                on_start(proc)
+                on_start(child)
             try:
-                proc.wait(timeout=timeout)
+                child.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
                 timed_out = True
             if not timed_out and _win_active(k32, job):
                 containment = "survivors_killed"
         finally:
+            # also ends a never-resumed child: it is a member from creation
             drained = _win_drain(k32, job)
-            if proc is not None:
-                proc.wait()
-        assert proc is not None  # Popen raised otherwise, and the exception left above
+            if child is not None:
+                child.wait()
+                child.close()
+        assert child is not None  # _win_spawn raised otherwise, and the exception left above
         if not drained:
             containment = "drain_unverified"
+        return int(child.returncode or 0), timed_out, containment
     else:
         proc = subprocess.Popen(
             argv, cwd=str(cwd), env=env, stdout=stdout, stderr=stderr, stdin=stdin,
@@ -1603,7 +1775,7 @@ def run_contained(
             except (ProcessLookupError, PermissionError):
                 pass
             proc.wait()
-    return proc.returncode, timed_out, containment
+        return proc.returncode, timed_out, containment
 
 
 def contained_runner(base: Path, cwd: Path) -> Any:

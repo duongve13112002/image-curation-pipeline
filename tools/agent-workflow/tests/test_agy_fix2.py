@@ -65,7 +65,7 @@ def test_matrix_record_needs_every_case_once_and_the_measured_environment(
     """R2-1: an H7b-only record is refused; the complete record passes; a duplicate, unknown or missing id, another
     host, a changed Codex config, an unmeasured role, changed evidence or a hard-linked record are refused."""
     b = TB.Build(tmp_path, monkeypatch, matrix=False)
-    monkeypatch.setattr(ab, "check_version", lambda exe, tested, runner=None: None)
+    monkeypatch.setattr(ab, "check_version", lambda *_a, **_k: None)
     args = gate_args(tmp_path)
     old_record(b.w)
     with pytest.raises(SystemExit, match="matrix_record"):
@@ -162,17 +162,70 @@ def small_env() -> dict[str, str]:
 def test_assignment_failure_never_runs_the_payload(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """R2-3/F7: a real `AssignProcessToJobObject` refusal kills the suspended child before any payload code."""
+    """R2-3/F7, PM decision (c): a real Win32 refusal of the Job at creation (the job list holds an event handle,
+    not a Job) leaves no process and no payload code ran; the later-assignment call is never made."""
+    import ctypes
+    from ctypes import wintypes
+
     argv, marker = marker_child(tmp_path)
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined,unused-ignore]
+    k32.CreateEventW.restype = wintypes.HANDLE
+    event = k32.CreateEventW(None, True, False, None)
+    assert event
+    real_k32, real_handle = ab._win_job()
+    real_k32.CloseHandle(real_handle)
+    monkeypatch.setattr(ab, "_win_job", lambda: (real_k32, event))  # the drain closes the event
 
-    def refused(*_: Any) -> None:
-        raise OSError(5, "AssignProcessToJobObject (TEST DOUBLE refusal)")
+    def assigned(*_: Any) -> None:
+        raise AssertionError("membership must come from creation, never from a later assignment")
 
-    monkeypatch.setattr(ab, "_win_assign", refused, raising=False)
-    with pytest.raises(OSError):
+    monkeypatch.setattr(ab, "_win_assign", assigned, raising=False)
+    with pytest.raises(OSError, match="CreateProcessW"):
         ab.run_contained(argv, small_env(), tmp_path, 30, subprocess.DEVNULL, subprocess.DEVNULL)
     time.sleep(0.5)
     assert not marker.exists()
+
+
+@win_only
+def test_child_is_a_job_member_from_creation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PM decision (c): the child is in the Job before it is resumed (IsProcessInJob on the suspended child, real
+    Win32), with no AssignProcessToJobObject call; it then runs to completion and the Job drains."""
+    import ctypes
+    from ctypes import wintypes
+
+    argv, marker = marker_child(tmp_path)
+    seen: list[bool] = []
+    real_job, real_resume = ab._win_job, ab._win_resume
+    jobs: list[Any] = []
+
+    def recording_job() -> Any:
+        jobs.append(real_job())
+        return jobs[-1]
+
+    def checked_resume(child: Any) -> None:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined,unused-ignore]
+        k32.IsProcessInJob.argtypes = [
+            wintypes.HANDLE,
+            wintypes.HANDLE,
+            ctypes.POINTER(wintypes.BOOL),
+        ]
+        member = wintypes.BOOL()
+        assert k32.IsProcessInJob(child._handle, jobs[0][1], ctypes.byref(member))
+        seen.append(bool(member.value) and child.poll() is None and not marker.exists())
+        real_resume(child)
+
+    def assigned(*_: Any) -> None:
+        raise AssertionError("membership must come from creation, never from a later assignment")
+
+    monkeypatch.setattr(ab, "_win_job", recording_job)
+    monkeypatch.setattr(ab, "_win_resume", checked_resume)
+    monkeypatch.setattr(ab, "_win_assign", assigned, raising=False)
+    rc, timed_out, state = ab.run_contained(
+        argv, small_env(), tmp_path, 60, subprocess.DEVNULL, subprocess.DEVNULL
+    )
+    assert seen == [True] and (rc, timed_out, state) == (0, False, "job_empty") and marker.exists()
 
 
 @win_only
@@ -181,32 +234,18 @@ def test_interrupt_before_resume_leaves_no_suspended_child(
 ) -> None:
     """R2-3: an interrupt between creation and resume kills the suspended child (round 1 caught OSError only)."""
     argv, marker = marker_child(tmp_path)
-    started: list[subprocess.Popen[bytes]] = []
-    real = subprocess.Popen
+    started: list[Any] = []
 
-    class Recording(real):  # type: ignore[misc,valid-type]
-        def __init__(self, *a: Any, **k: Any) -> None:
-            super().__init__(*a, **k)
-            started.append(self)
-
-    def interrupted(_pid: int) -> None:
+    def interrupted(child: Any) -> None:
+        started.append(child)  # the real suspended child, recorded before the interrupt
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(ab.subprocess, "Popen", Recording)
     monkeypatch.setattr(ab, "_win_resume", interrupted)
-    try:
-        with pytest.raises(KeyboardInterrupt):
-            ab.run_contained(argv, small_env(), tmp_path, 30, None, None)
-        assert started
-        deadline = time.monotonic() + 5
-        while started[0].poll() is None and time.monotonic() < deadline:
-            time.sleep(0.1)
-        assert started[0].poll() is not None and not marker.exists()
-    finally:
-        for proc in started:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait(timeout=30)
+    with pytest.raises(KeyboardInterrupt):
+        ab.run_contained(argv, small_env(), tmp_path, 30, None, None)
+    assert started and hasattr(started[0], "returncode")
+    # run_contained waited for it and closed its handles: it ended (killed by the Job), and never ran
+    assert started[0].returncode is not None and not marker.exists()
 
 
 @win_only
@@ -452,3 +491,43 @@ def test_contradictory_write_and_nested_step_values_are_denied(tmp_path: Path) -
     assert guard.decide("update_steps", {"steps": [{"title": "a", "done": True}]}, policy)
     with pytest.raises(guard.Denied):
         guard.decide("update_steps", {"steps": [{"title": {"nested": "x"}}]}, policy)
+
+
+# PM decision (a): the `agy --version` wall bound is a validated profile value -----------------------------------
+@pytest.mark.parametrize("bad", [0, 601, "60", None])
+def test_version_timeout_refuses_an_invalid_or_missing_value(tmp_path: Path, bad: Any) -> None:
+    path = AW.write_config(
+        tmp_path / "bad.json", lambda d: d["agy"].update({"version_timeout_seconds": bad})
+    )
+    with pytest.raises(SystemExit, match="agy.version_timeout_seconds"):
+        ab.load_agy_config(path)
+    gone = AW.write_config(
+        tmp_path / "gone.json", lambda d: d["agy"].pop("version_timeout_seconds")
+    )
+    with pytest.raises(SystemExit, match="exactly"):
+        ab.load_agy_config(gone)
+
+
+def test_version_timeout_override_reaches_both_version_queries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A non-default `agy.version_timeout_seconds` (7) bounds the gate's version check and the matrix record's."""
+    b = TB.Build(tmp_path, monkeypatch, agy={"version_timeout_seconds": 7})
+    assert ab.load_agy_config(b.w.config)["version_timeout_seconds"] == 7
+    seen: list[tuple[str, Any]] = []
+    real_run = subprocess.run
+
+    def recording_run(argv: list[str], **kw: Any) -> Any:
+        if argv[-1:] == ["--version"]:
+            seen.append(("record", kw.get("timeout")))
+        return real_run(argv, **kw)
+
+    monkeypatch.setattr(
+        ab,
+        "check_version",
+        lambda exe, tested, timeout, runner=None: seen.append(("gate", timeout)),
+    )
+    # turn_gate's default runner is bound at definition: replace that default only (the record check passes it on)
+    monkeypatch.setattr(ab.turn_gate, "__defaults__", (recording_run,))
+    cw.agy_gates(gate_args(tmp_path), b.w.entry["agy"])
+    assert ("gate", 7) in seen and ("record", 7) in seen

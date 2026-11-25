@@ -2602,7 +2602,9 @@ def agy_gates(a: argparse.Namespace, agy_start: dict[str, Any] | None) -> dict[s
         worker = entry
     backend.check_stop(ROOT)
     cfg = backend.load_agy_config(Path(worker["agy"]["config_path"]))
-    backend.check_version(worker["agy"]["exe"], cfg["tested_version"])
+    backend.check_version(
+        worker["agy"]["exe"], cfg["tested_version"], cfg["version_timeout_seconds"]
+    )
     # PM custody and workspace admission first, then the builder gate: platform, test set on every turn (an entry
     # from before F1 included) and a passing live matrix (F1, R2-1, R2-2)
     backend.preflight(worker, ROOT, JOBS, cfg)

@@ -229,7 +229,7 @@ def test_concurrency_cap_through_main(tmp_path: Path, monkeypatch: pytest.Monkey
     """Decision 484: with max_concurrent_jobs (2) agy jobs busy, `start` and `send` refuse; one fewer, start runs."""
     w = World(tmp_path, monkeypatch)
     monkeypatch.setattr(cw, "agy_cli", lambda: "agy")
-    monkeypatch.setattr(ab, "check_version", lambda exe, tested, runner=None: None)
+    monkeypatch.setattr(ab, "check_version", lambda *_a, **_k: None)
     brief = tmp_path / "brief.md"
     brief.write_text("Reply in English. probe", encoding="utf-8")
     w.script.write_text(json.dumps({"calls": []}), encoding="utf-8")
@@ -384,10 +384,10 @@ def test_version_gate() -> None:
         def __init__(self, out: str, rc: int = 0) -> None:
             self.stdout, self.returncode = out, rc
 
-    ab.check_version("agy", "1.5.16", runner=lambda *a, **k: Done("1.5.16\n"))
+    ab.check_version("agy", "1.5.16", 60, runner=lambda *a, **k: Done("1.5.16\n"))
     for done in (Done("1.5.17\n"), Done("", 1)):
         with pytest.raises(SystemExit, match="tested_version"):
-            ab.check_version("agy", "1.5.16", runner=lambda *a, d=done, **k: d)
+            ab.check_version("agy", "1.5.16", 60, runner=lambda *a, d=done, **k: d)
 
 
 def test_verify_flags_a_completed_denied_step() -> None:

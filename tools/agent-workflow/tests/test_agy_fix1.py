@@ -47,7 +47,7 @@ def start_argv(w: Any, profile: str, config: Path, brief: Path) -> list[str]:
 def start_world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, role: str) -> tuple[Any, Path]:
     w = AW.World(tmp_path, monkeypatch, role=role)
     monkeypatch.setattr(cw, "agy_cli", lambda: "agy")
-    monkeypatch.setattr(ab, "check_version", lambda exe, tested, runner=None: None)
+    monkeypatch.setattr(ab, "check_version", lambda *_a, **_k: None)
     brief = tmp_path / "brief.md"
     brief.write_text("Reply in English. probe", encoding="utf-8")
     w.script.write_text(json.dumps({"calls": []}), encoding="utf-8")
@@ -409,7 +409,7 @@ def test_builder_start_needs_a_passing_matrix_record(
     """(a) F1: a file-editing agy start needs the PM's live-matrix record binding tool hashes, profile and version."""
     b = TB.Build(tmp_path, monkeypatch, matrix=False)
     w = b.w
-    monkeypatch.setattr(ab, "check_version", lambda exe, tested, runner=None: None)
+    monkeypatch.setattr(ab, "check_version", lambda *_a, **_k: None)
     tests = tmp_path / "tests.json"
     tests.write_text(json.dumps([TB.TEST_ARGV]), encoding="utf-8")
     args = argparse.Namespace(name="w1", cmd="start", tests_file=str(tests))
