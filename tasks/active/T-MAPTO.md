@@ -567,3 +567,78 @@ Scratch: basetemps and the mypy cache removed; kept `.tmp/mb/run.ps1`, `mutants.
 - **What was already done:** the step-1 set serially; the stall named and shown pre-existing on base (slow, 823 s base, 1110 s redesign); the xdist `F` not reproduced (serial and `-n 2`); SD1 control, hang bounds, 7 of 7 mutants killed.
 - **What the next agent must do:** the delta review of the redesign (`pool.py`, `completion.py`, `layer.py`, the ticket tests). PM: run the importer set at premerge with `-v` and a background limit well above 20 minutes for `test_config_key_effect.py`; consider a separate task for that test's runtime.
 - **What must not be repeated:** don't treat `test_changing_a_key_changes_its_owner_stage_input_and_no_other_stage` as a hang (14-19 min alone); don't run the step-1 set in one 90-minute background call when the slot may be held (the wait counts against the limit); `git worktree add` is refused for workers.
+
+## Fix round 1 (review 5)
+
+Brief: Codex review 5 FAIL on `dfc0ba67` (F14, F15 P2; F16, F17 P3; `.tmp/mapto-rv/review5.md`). R-031, R-037, R-040; decisions 445, 468, 493, 497, 498.
+
+### Site audit (S31, on `dfc0ba67` bytes, before any edit)
+
+Class: a cutoff check separated from the act it guards by a wait (a lease, a lock, a new phase). Every site in `src/curation/storage/` where a ticket, phase or cutoff check precedes an act:
+
+| # | Site (`dfc0ba67`) | Check | Wait between check and act | Act | Act after the cutoff? |
+|---|---|---|---|---|---|
+| 1 | prefetch `step()` entry, `layer.py:616-618` | none: the producer's `between` phase is replaced by `stepping` unchecked | the lock acquisition (any producer stall since the last section) | a new source step, then a registration with `between is None` | **yes (F14)**: phase ended 100 s (cutoff 101 s), entry at 102 s erases it; the load runs at 102 s |
+| 2 | prefetch awaiting entry, `layer.py:679-682` | none: `between` replaced by `awaiting` | lock acquisition after the registration section | waiting on the head, then publishing it | **yes (new)**: `between` 100 s, entry at 102 s; the head sealed in window gets bound `max(awaiting, sealed) + window` = 103 s and is delivered |
+| 3 | prefetch after `result()`, `layer.py:686-697` | `late(head)` only (the load's own window) | `Future.result()` wake-up and the lock | `ready.append(result)` (publication to the consumer) | **yes (new)**: load sealed in window at 100 s, consumer bound `max(awaiting, sealed) + window` = 101 s, producer wakes at 102 s and publishes |
+| 4 | prefetch room entry, `layer.py:702-708` | none: `between` replaced by the room wait, then reset to now | lock acquisition after the publish section | the next step and registration | **yes (new)**: consumer took the value at 100 s with `room` False (bound `between + window` = 101 s); producer enters at 102 s and restarts `between` |
+| 5 | prefetch registration, `layer.py:662-677` | `stopped`, `gave_up`, phase, stop cutoff | none (one section with `enqueue`) | admission | no |
+| 6 | prefetch `timed`, `layer.py:599-604` | `queue_due(ticket)` under the lock | none (lock release only) | `load(item)` | no |
+| 7 | read-ahead `Completion.run` -> `leased`, `completion.py:93-111`, `layer.py:842-844` | `queue_due` under the lock | **`self.lease()` acquires `cancel.publications`** | `action()` | **yes (F15)**: checked at 100 s, lease entered at 102 s, action at 102 s |
+| 8 | pool take, `pool.py:304-333` | latch and expiry under the lock | the future's own condition (`set_running_or_notify_cancel`) | the wrapper (`_unit`, `Completion.run`, `timed`) | no: every timed wrapper rechecks at entry (6, 7 after the fix, 9) |
+| 9 | map `_unit`, `pool.py:633-643` | `unit.check()` after its lock section | none | `fn(item)` | no |
+| 10 | map registration, `pool.py:525-541` | step end, `scope.check()`, errors | none (one section with `submit`) | admission | no |
+| 11 | map `step()`, `pool.py:500-508` | end check in the exit section | none | the step result's use (registration re-checks it, site 10) | no |
+| 12 | `Storage.lease`, `layer.py:369-372` | `_close_deadline` | none (one section) | lease count | no |
+| 13 | `Storage._finish_close`, `layer.py:391-396` | `now < _close_deadline` | none (the record write is the first step) | run-record write | no (a bounded I/O act that starts immediately) |
+| 14 | `authority.claim`, `authority.py:275-316` | `check()` | `write_bytes`, the peer wait | `yield` (the writer's act) | no: `check()` again at `:314` after every wait |
+| 15 | `ShardWriter._begin` / commit, `shards.py:89-95`, `:210-214` | `authority.check()` | lease and claim (claim rechecks, 14) / the state write | claim / `commit()` | no: rechecked after the write, before `commit()` |
+| 16 | `Completion._wait`, `BoundedPool._map` owner, `close`, release waits | observers, not acts | | | n/a |
+
+One fix for the class: every producer phase change goes through one check (`leave`, site 1, 2, 4) in the section that would replace the phase; the handoff publication (3) checks its own bound `max(awaiting, sealed) + window` in the publishing section; the read-ahead action (7) rechecks its ticket after the lease wait, immediately before the action.
+
+### Progress (review 5 round 1)
+
+1. Audit above. New `tests/storage/test_map_unit_checks.py` (4 prefetch sites, F15, F16 x3) and the F17 change to `test_map_unit_states.py` written first; on the `dfc0ba67` src **7 failed** at their intended assertions (`values == expected` x4, `ran == []`, `first.done()`, `second.done()`); `live append` and F17 passed there (expected, see below). Two harness defects found and fixed before that count (polling under the pool lock; a consumer double that judged a stale cutoff after its delayed wake).
+2. Fix in `layer.py` and `pool.py`; 11 passed; step-4 set and hang bounds green; B0 replay and 9 mutants (`.tmp/r5/mutants.py`); lint, format, mypy clean; scratch removed. Done.
+
+### Changes and reasons (review 5 round 1)
+
+- `layer.py` prefetch: new `leave(now)` (refuses `now >= between + window`) called in the section that replaces the phase: step entry (F14), the registration (replaces the inline check), the awaiting entry, the room entry. New `overran(unit, now)`: `late(unit)`, or sealed in window but taken at or after `max(awaiting, sealed) + window`; both post-`result()` sections use it before resetting `awaiting`, so a head is never published after its handoff cutoff.
+- `layer.py` read-ahead `leased`: after `self.lease()`, recheck `now >= pool.queue_due(ticket)` under `cancel.publications` and raise `Unsettled` (sealed as a failure by `Completion.run`) before `action()` (F15).
+- `pool.py` `_Workers.submit`: append the job first, then the live ticket; a failed `live` append pops the job in the same section (F16). `serve`: the take is guarded; the FIFO `assert` became a `StorageError` checked before `popleft`; a failed take removes the ticket from `live`, latches `ticket.expired` (every owner reads a refusal), settles the future with `detached_failure(exc)` and keeps the worker (F16).
+- Tests: `test_map_unit_checks.py` (new, 8 cases); `test_map_unit_states.py` F10 case: the producer holds the refused head (labelled `Future.result` double) until the consumer read it once, and the read is asserted explicitly (F17).
+- Docs: none in this round (decision: docs once, at acceptance). At acceptance, `docs/execution.md` teardown clocks should gain one clause: a producer phase is checked in the section that ends it, and a read-ahead action rechecks after its lease.
+
+### Configuration audit (review 5 round 1)
+
+| Operational value or behavior | Validated configuration path | Validation | Example/profile | Non-default override test and refusal test | Retained-literal class |
+|---|---|---|---|---|---|
+| Producer phase and handoff cutoffs, read-ahead lease recheck | `storage.map_timeout_s` (meaning unchanged, decision 468) | unchanged `settings.py` `local_interval` | unchanged | override: the new tests (1.0 s via `replace(settings, map_timeout_s=...)`); refusal: the existing sentinel/invalid tests (not rerun: no value changed) | configurable |
+| `>=` in `leave`, `overran`, the lease recheck | n/a | n/a | n/a | the new site tests, N5 | protocol-bound (the start rule) |
+| `StorageError` on a broken FIFO, `ticket.expired` latched on a failed take | n/a | n/a | n/a | F16 `take` case, N8 | safety-bound (invariant failure path) |
+| `BASE`, `WINDOW`, `JUMP`, `PARK`, `SITES` | tests | n/a | n/a | n/a | test-only |
+
+No new key, no profile value, no digest or pinned input changed. No `defect` literal.
+
+### Result and evidence (review 5 round 1)
+
+| Check | Result |
+|---|---|
+| New/changed tests on `dfc0ba67` src (before the fix) | 7 failed, 4 passed (passes: `live append`, the F17 case x3: test-only finding, base code correct) |
+| B0: final tests with the `dfc0ba67` `pool.py`/`layer.py` | 7 failed, 2 passed (the `live append` and F17 prefetch cases) |
+| Mutants N1-N9 on changed lines (`.tmp/r5/mutants.py`) | **9 of 9 killed**: N1-N4 each by its own site case, N5 (strict, shifted phase rule) by 3 site cases, N6 by F15 `ran == []`, N7 by `(1, 0) == (0, 0)`, N8 by `first.done()`, N9 (latch off the forward sum) by the new F17 explicit read `32769.9999997 == 32767.9999997 + 1.0` |
+| `test_map_unit_*.py` (5 files), `cli/test_fix3x2_findings.py`, `cli/test_fix3_structure.py`, `test_unbounded_waits.py`, `-n 2`, final bytes | **95 passed** in 16.49 s |
+| `tests/test_hang_bounds.py`, `PYTHONPATH` unset, final bytes | **23 passed** in 9.04 s |
+| ruff check / format --check (4 files) | `All checks passed!` / `4 files already formatted` |
+| mypy `--platform win32` / `linux` (`pool.py`, `layer.py`) | `Success: no issues found in 2 source files`, both |
+| `git diff --check` | clean |
+
+`not_run`: mypy on the test files (only sources were checked); importer set, digest-pin suites, `test_evidence_hash_scopes`, `test_json_depth`, configs sweep and `test_config_key_effect` (PM at premerge; no key or digest input changed); Linux runtime, CI. Kept: `.tmp/r5/mutants.py`. No process of mine is running.
+
+### Handoff (review 5 round 1)
+
+- **Current status:** F14-F17 and the three new reachable sites (awaiting entry, handoff publication, room entry) fixed, uncommitted on `mapto`; ready for the delta review.
+- **What was already done:** the site audit (16 sites, 5 reachable); 8 new cases plus the F17 change, red on `dfc0ba67` where a code defect exists; the fix; 9 of 9 mutants killed; scoped set, hang bounds, lint, format and mypy green.
+- **What the next agent must do:** delta review of `layer.py` (`leave`, `overran`, `leased`), `pool.py` (`submit`, `serve` take) and `test_map_unit_checks.py`; PM: premerge sets, and the `docs/execution.md` clause at acceptance.
+- **What must not be repeated:** in a consumer-wait double, return True after a delayed wake (the caller re-reads its state); a double that judges the cutoff passed in before the park reports a false refusal. Never poll with `time.sleep` while holding `cancel.publications`.

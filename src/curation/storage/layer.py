@@ -574,7 +574,9 @@ class Storage:
         # call, one load from its own start (a fixed deadline), a load still queued in the shared read pool from its
         # own admission (renewed by an actual worker start or end there only while it is still live; an expired queue
         # is latched and the load never runs), and the producer between units from that phase's start. A load sealed
-        # inside its window stops its deadline; handing it to the consumer is the producer's own phase (review F7). A
+        # inside its window stops its deadline; handing it to the consumer is the producer's own phase (review F7).
+        # Every producer phase is checked in the section that replaces it or publishes its head, never before a
+        # wait (review F14). A
         # load or step sealed after its own cutoff is refused whenever it is observed (the producer closes a refused
         # value). Consumer think time is no unit. The consumer and release waits also end at the first
         # recorded stop plus `runtime.teardown_timeout_s` (T-HANG); the release keeps an earlier consume cutoff.
@@ -611,10 +613,25 @@ class Storage:
             started = unit.ticket.started
             return started is None or unit.sealed is None or unit.sealed > started + window
 
+        def leave(now: float) -> None:  # the caller holds `cancel.publications`
+            # The producer leaves its phase outside a step or load wait at `now`. The check sits in the section that
+            # would replace the phase's cutoff, so a stall between sections never erases an expired one (review F14).
+            if between is not None and now >= between + window:
+                raise Unsettled(f"prefetch producer phase overran its cutoff {between + window}")
+
+        def overran(unit: _Load, now: float) -> bool:  # the caller holds `cancel.publications`
+            # The head as the producer takes it at `now`: late in its own window, or sealed in it but taken after the
+            # handoff cutoff `due()` gave the consumer, `max(awaiting, sealed) + window` (the F14 class)
+            if late(unit) or unit.sealed is None:  # `late` is False only for a sealed load
+                return True
+            return awaiting is not None and now >= max(awaiting, unit.sealed) + window
+
         def step(call: Callable[[], S]) -> S:
             nonlocal stepping, between
             with cancel.publications:
-                end = stepping = time.monotonic() + window
+                now = time.monotonic()
+                leave(now)
+                end = stepping = now + window
                 between = None
                 cancel.publications.notify_all()
             try:
@@ -663,10 +680,7 @@ class Storage:
                                         if stopped or gave_up is not None:
                                             break
                                         now = time.monotonic()
-                                        if between is not None and now >= between + window:
-                                            raise Unsettled(
-                                                f"prefetch producer phase overran its cutoff {between + window}"
-                                            )
+                                        leave(now)
                                         stop = cancel.first_stop()
                                         if stop is not None and now >= stop + teardown:
                                             raise Unsettled(
@@ -679,18 +693,24 @@ class Storage:
                                 with cancel.publications:
                                     # the head load's own state bounds this wait: queued, running, or the
                                     # handoff phase from now once it is sealed in its window
-                                    between, awaiting = None, time.monotonic()
+                                    now = time.monotonic()
+                                    leave(now)
+                                    between, awaiting = None, now
                                 try:
                                     result = pending.popleft().result()
                                 except BaseException as exc:
                                     with cancel.publications:
-                                        between, awaiting = time.monotonic(), None
-                                        if late(loads.popleft()):
+                                        now = time.monotonic()
+                                        refused = overran(loads.popleft(), now)
+                                        between, awaiting = now, None
+                                        if refused:
                                             raise Unsettled("prefetch load failed after its cutoff") from exc
                                     raise
                                 with cancel.publications:
-                                    between, awaiting = time.monotonic(), None
-                                    if late(loads.popleft()):
+                                    now = time.monotonic()
+                                    refused = overran(loads.popleft(), now)
+                                    between, awaiting = now, None
+                                    if refused:
                                         orphans.append(result)  # refused: the producer owns and closes it
                                         raise Unsettled("prefetch load ended after its cutoff")
                                     ready.append(result)
@@ -700,6 +720,7 @@ class Storage:
                                 break
                             else:
                                 with cancel.publications:
+                                    leave(time.monotonic())
                                     between, room = None, True
                                     while not stopped and len(ready) >= depth:
                                         cancel.publications.wait()
@@ -841,6 +862,12 @@ class Storage:
 
         def leased() -> R:
             with self.lease():
+                # The record's entry check ran before the lease wait: the fixed take deadline is checked again here,
+                # the last point before the action (review F15); a refusal is sealed by `Completion.run` as a failure.
+                with cancel.publications:
+                    end, now = pool.queue_due(ticket), time.monotonic()
+                    if now >= end:
+                        raise Unsettled(f"unsettled {name}: action entered at {now}, after its cutoff {end}")
                 return action()
 
         def ended(future: Future[None]) -> None:

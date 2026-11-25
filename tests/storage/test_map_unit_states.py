@@ -12,6 +12,7 @@ import itertools
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import Future
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -403,16 +404,32 @@ def test_a_unit_whose_window_ends_exactly_at_the_latching_event_never_runs(
     bounds: list[float | None] = []
     calls: list[float] = []  # prefetch: each deadline the consumer (this thread) read from its load's ticket
     consumer = threading.get_ident()
+    head_read = threading.Event()  # prefetch: the consumer read the head's ticket once after the refusal
+    timeouts: list[str] = []
     if path == "prefetch":
         real_due = pool.queue_due
+        real_result = Future.result
 
         def spy(ticket: pool_mod.Ticket) -> float:
             due = real_due(ticket)
             if threading.get_ident() == consumer:
                 calls.append(due)
+                if refused_at:
+                    head_read.set()
             return due
 
+        def result(future: Future[Any], timeout: float | None = None) -> Any:
+            # Labelled double (review F17): the producer keeps the refused head in `loads` until the consumer has
+            # read it once, so the post-refusal read below is never an empty slice.
+            try:
+                return real_result(future, timeout)
+            finally:
+                if threading.get_ident() != consumer and threading.current_thread().name.startswith("Dummy"):
+                    if not head_read.wait(5):
+                        timeouts.append("head hold")
+
         monkeypatch.setattr(pool, "queue_due", spy)
+        monkeypatch.setattr(Future, "result", result)
     settled = lambda: not state.jobs and not state.running  # noqa: E731 - the take ran: the unit was refused
     refused_at: list[int] = []
 
@@ -434,7 +451,12 @@ def test_a_unit_whose_window_ends_exactly_at_the_latching_event_never_runs(
             with pytest.raises(Unsettled):  # cd428aa0: each action ran once and returned 'too late'
                 owner()
         assert ran == []
-        # every deadline the consumer reads after the refusal is the latched expiry itself, final (SD4)
+        # every deadline the consumer reads after the refusal is the latched expiry itself, final (SD4); the prefetch
+        # consumer read it at least once (F17: an explicit read, never an empty slice)
+        assert timeouts == []
+        if path == "prefetch":
+            assert len(calls) > refused_at[0], (calls, refused_at)
+            assert calls[refused_at[0]] == EDGE_ADMISSION + WINDOW
         assert all(due == EDGE_ADMISSION + WINDOW for due in calls[refused_at[0] :])
     finally:
         release.set()

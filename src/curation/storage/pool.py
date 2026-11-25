@@ -309,17 +309,30 @@ class _Workers:
                     future, action, ticket = self.jobs.popleft()
                     stopped = self.stopped
                     self.running += 1
-                    now = self.renew()  # the take is a start: it latches first, so it never revives an expiry
                     expired = None
+                    failed: BaseException | None = None
+                    try:  # the take is a start: it latches first, so it never revives an expiry
+                        now = self.renew()
+                        if ticket is not None:
+                            expired = ticket.expired
+                            if expired is None:  # live, so the front of `live`: the queue is FIFO
+                                if not self.live or self.live[0] is not ticket:
+                                    raise StorageError("live tickets do not follow the job queue")
+                                self.live.popleft()
+                                ticket.started = now
+                    except BaseException as exc:  # review F16: a failed take settles its unit
+                        failed, expired = exc, None
+                        if ticket is not None and ticket.started is None and ticket.expired is None:
+                            if ticket in self.live:
+                                self.live.remove(ticket)  # an error path only: O(queue) once
+                            ticket.expired = time.monotonic()  # final: every owner reads it as refused
                     if ticket is not None:
-                        expired = ticket.expired
-                        if expired is None:  # live, so the front of `live`: the queue is FIFO
-                            head = self.live.popleft()
-                            assert head is ticket, "live tickets follow the job queue"
-                            ticket.started = now
                         self.condition.notify_all()  # an owner's bound is now this unit's fixed deadline
                 try:
-                    if stopped:
+                    if failed is not None:
+                        if future.set_running_or_notify_cancel():
+                            future.set_exception(detached_failure(failed))
+                    elif stopped:
                         future.cancel()
                         future.set_running_or_notify_cancel()
                     elif expired is not None:  # review F8, F12: an expired unit never runs
@@ -337,7 +350,7 @@ class _Workers:
                             future.set_result(value)
                             del value
                 finally:
-                    del action, future, ticket
+                    del action, future, ticket, failed
                     with self.condition:
                         self.running -= 1
                         self.renew()
@@ -363,10 +376,16 @@ class _Workers:
                 except BaseException:
                     self.count -= 1
                     raise
+            job = (future, partial(context.run, action), ticket)
             if ticket is not None:
                 ticket.admitted = time.monotonic()
-                self.live.append(ticket)
-            self.jobs.append((future, partial(context.run, action), ticket))
+            self.jobs.append(job)
+            if ticket is not None:
+                try:
+                    self.live.append(ticket)
+                except BaseException:
+                    self.jobs.pop()  # review F16: no partial admission; nothing ran or saw it under the lock
+                    raise
             self.condition.notify_all()
         return future
 
