@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import _thread
-import bisect
 import math
 import mmap
 import threading
@@ -233,6 +232,28 @@ def same_record(projected: BaseException, reserved: BaseException) -> bool:
     return True
 
 
+@dataclass(slots=True, eq=False)
+class Ticket:
+    """One timed unit of a pool (decision 498): its deadline is a field of the unit, never derived from pool history.
+    Written only under the pool condition (`cancel.publications`). `admitted` is stamped when the job enters the
+    queue, in the same section; `expired` is latched by the first worker event at or after the queued deadline and is
+    final; `started` is the take, and the running deadline `started + window` is fixed."""
+
+    name: str
+    admitted: float = math.nan
+    expired: float | None = None
+    started: float | None = None
+
+    def due(self, progress: float, window: float) -> float:
+        """The unit's current deadline (the caller holds the condition): latched, running, else queued, renewed by
+        the pool's last worker start or end only while live. The forward sum is the only arithmetic (review F10)."""
+        if self.expired is not None:
+            return self.expired
+        if self.started is not None:
+            return self.started + window
+        return max(self.admitted, progress) + window
+
+
 class _Workers:
     """No executor exit hook. A dropped pool wakes its idle daemons through the weakref finalizer."""
 
@@ -240,7 +261,7 @@ class _Workers:
         self.size, self.name, self.window = size, name, window
         self.local = threading.local()
         self.condition = cancel.publications
-        self.jobs: deque[tuple[Future[Any], Callable[[], Any]]] = deque()
+        self.jobs: deque[tuple[Future[Any], Callable[[], Any], Ticket | None]] = deque()
         self.running = 0
         self.count = 0
         self.serial = 0
@@ -252,37 +273,24 @@ class _Workers:
         # its own admission and only this extends it (a worker held by an abandoned item never ends, so nothing behind
         # it starts).
         self.progress = time.monotonic()
-        # Latched queue expiry (reviews F8, F10, F11): every gap of at least `window` between two worker events, as
-        # the pair (`lapse_from[k]`, `lapse_to[k]`), in order. A unit admitted at `a` and still queued expired in the
-        # first such gap with `max(a, from) + window <= to`: the same forward sum as every expiry check (a subtracted
-        # threshold rounds), and a later gap never replaces it. Cleared when the pool drains (`renew`).
-        self.lapse_from: list[float] = []
-        self.lapse_to: list[float] = []
+        # The queued, unexpired tickets in admission order: a subset of `jobs`, so bounded by the queue (review F13).
+        # Admissions are stamped under the condition with a monotonic clock, so their deadlines never decrease along
+        # it and the expired ones are always a prefix.
+        self.live: deque[Ticket] = deque()
 
-    def renew(self) -> None:
-        """A genuine worker start or end (the caller holds the condition): latch a lapsed queue, then renew. A drained
-        pool (an end with no queued job and no running worker) holds no queued unit, so its latches are dropped:
-        at most one entry per gap within one busy period."""
+    def renew(self) -> float:
+        """A genuine worker start or end (the caller holds the condition): latch every live ticket whose queued
+        deadline is due (`<=`: the start rule's equality), before `progress` moves, then renew. Each ticket is
+        latched at most once: amortized O(1) per ticket, no history kept."""
         now = time.monotonic()
-        if self.progress + self.window <= now:
-            self.lapse_from.append(self.progress)
-            self.lapse_to.append(now)
+        while self.live and (due := self.live[0].due(self.progress, self.window)) <= now:
+            self.live.popleft().expired = due
         self.progress = now
-        if not self.jobs and not self.running:
-            self.lapse_from.clear()
-            self.lapse_to.clear()
+        return now
 
-    def queued_due(self, admitted: float) -> float:
-        """The deadline of a unit admitted at `admitted` and not started yet (the caller holds the condition): the
-        moment it expired in its first latching gap, else `window` after its admission or the last worker event."""
-        k = bisect.bisect_left(self.lapse_to, admitted)  # the first gap that ends at or after the admission
-        if k < len(self.lapse_to):
-            expiry = max(admitted, self.lapse_from[k]) + self.window
-            if expiry <= self.lapse_to[k]:
-                return expiry
-            if k + 1 < len(self.lapse_to):  # a gap that starts after the admission always latches it
-                return self.lapse_from[k + 1] + self.window
-        return max(admitted, self.progress) + self.window
+    def queue_due(self, ticket: Ticket) -> float:
+        """`ticket`'s current deadline (the caller holds the condition)."""
+        return ticket.due(self.progress, self.window)
 
     def stop(self) -> None:
         with self.condition:
@@ -298,14 +306,28 @@ class _Workers:
                         self.condition.wait()
                     if not self.jobs:
                         return
-                    future, action = self.jobs.popleft()
+                    future, action, ticket = self.jobs.popleft()
                     stopped = self.stopped
                     self.running += 1
-                    self.renew()
+                    now = self.renew()  # the take is a start: it latches first, so it never revives an expiry
+                    expired = None
+                    if ticket is not None:
+                        expired = ticket.expired
+                        if expired is None:  # live, so the front of `live`: the queue is FIFO
+                            head = self.live.popleft()
+                            assert head is ticket, "live tickets follow the job queue"
+                            ticket.started = now
+                        self.condition.notify_all()  # an owner's bound is now this unit's fixed deadline
                 try:
                     if stopped:
                         future.cancel()
                         future.set_running_or_notify_cancel()
+                    elif expired is not None:  # review F8, F12: an expired unit never runs
+                        if future.set_running_or_notify_cancel():
+                            assert ticket is not None
+                            future.set_exception(
+                                Unsettled(f"unsettled {ticket.name}: expired in the queue at {expired}")
+                            )
                     elif future.set_running_or_notify_cancel():
                         try:
                             value = action()
@@ -315,7 +337,7 @@ class _Workers:
                             future.set_result(value)
                             del value
                 finally:
-                    del action, future
+                    del action, future, ticket
                     with self.condition:
                         self.running -= 1
                         self.renew()
@@ -325,7 +347,8 @@ class _Workers:
                 self.count -= 1
                 self.condition.notify_all()
 
-    def submit(self, action: Callable[[], R]) -> Future[R]:
+    def submit(self, action: Callable[[], R], ticket: Ticket | None = None) -> Future[R]:
+        """Queue `action`; a `ticket` is admitted in the same section as the queue entry (review F12)."""
         future: Future[R] = Future()
         context = copy_context()
         with self.condition:
@@ -340,7 +363,10 @@ class _Workers:
                 except BaseException:
                     self.count -= 1
                     raise
-            self.jobs.append((future, partial(context.run, action)))
+            if ticket is not None:
+                ticket.admitted = time.monotonic()
+                self.live.append(ticket)
+            self.jobs.append((future, partial(context.run, action), ticket))
             self.condition.notify_all()
         return future
 
@@ -370,12 +396,17 @@ class BoundedPool:
         with self._state.condition:
             return self._state.progress
 
-    def queued_due(self, admitted: float) -> float:
-        """The deadline of a job admitted at `admitted` (monotonic) that has not started: `map_timeout_s` after its
-        admission, renewed by each worker start or end of this pool only while it is still live; once a gap expired
-        it, the expiry is latched and returned for good (review F8)."""
+    def enqueue(self, ticket: Ticket, fn: Callable[..., R], *args: object) -> Future[R]:
+        """Submit a timed unit: `ticket` is admitted with the queue entry, in one section. A unit whose queued
+        deadline is due at its take never runs: its future fails with `Unsettled` and `ticket.expired` is set."""
+        return self._state.submit(partial(fn, *args), ticket)
+
+    def queue_due(self, ticket: Ticket) -> float:
+        """The deadline of a unit enqueued with `ticket` (monotonic): while queued, `map_timeout_s` after its
+        admission, renewed by each worker start or end of this pool only while it is still live; latched for good
+        once expired (review F8); from its take, `map_timeout_s` after the take, fixed."""
         with self._state.condition:
-            return self._state.queued_due(admitted)
+            return self._state.queue_due(ticket)
 
     def map(
         self, fn: Callable[[T], R], items: Iterable[T], *, preserve: tuple[type[Exception], ...] = ()
@@ -395,12 +426,12 @@ class BoundedPool:
         self, fn: Callable[[T], R], items: Iterable[T], preserve: tuple[type[Exception], ...]
     ) -> list[R]:
         # `storage.map_timeout_s` bounds each unit of the map, never the whole map (decision 468): one call of `fn`
-        # from its start (a fixed deadline), one source step from its own call (`iter`, then each `next`), and a
-        # queued item from its own admission, renewed by an actual worker start or end in the pool only while it is
-        # still live (an expired queue is latched: `_Workers.queued_due`). A unit that ends after its own cutoff, or
-        # starts after its queue expired, is refused whenever the owner observes it. A map of any length that keeps progressing never times
-        # out; a stuck unit fails within the window. A nested map is also capped by its parent unit; stops and closes
-        # keep their own cutoffs (`runtime.teardown_timeout_s`).
+        # from its take (a fixed deadline), one source step from its own call (`iter`, then each `next`), and a
+        # queued item from its own admission (its queue entry), renewed by an actual worker start or end in the pool
+        # only while it is still live (an expired queue is latched on its `Ticket`). A unit that ends after its own
+        # cutoff, or whose queue expired, is refused whenever the owner observes it. A map of any length that keeps
+        # progressing never times out; a stuck unit fails within the window. A nested map is also capped by its
+        # parent unit; stops and closes keep their own cutoffs (`runtime.teardown_timeout_s`).
         state = self._state
         window = self.map_timeout_s
         parent = borrow.get()
@@ -421,7 +452,7 @@ class BoundedPool:
         due: dict[int, float] = {}  # end of each started item's unit
         running: dict[int, float] = {}  # the started, unpublished subset of `due` (at most the pool size)
         pending: set[int] = set()
-        admitted: deque[tuple[int, float]] = deque()  # (index, admission time), oldest first
+        admitted: deque[tuple[int, Ticket]] = deque()  # (index, ticket), oldest first
         scheduled: dict[int, Future[R]] = {}
         exhausted = False
         stepping: float | None = None  # end of the current source step while the producer reads the source
@@ -487,22 +518,27 @@ class BoundedPool:
                         item = step(lambda: next(iterator))
                     except StopIteration:
                         break
+                    # One registration section (decision 498, review F12): the step's own cutoff (SD1: an expired
+                    # step never hands on an item), the scope, the admission with the queue entry, and the owner's
+                    # records. An error published before it stops the source; one published after it cancels this
+                    # future from `scheduled` (`complete`), so no later check is needed.
                     with state.condition:
+                        if stepping is not None and time.monotonic() > stepping:
+                            raise Unsettled(f"{source.name} step overran its cutoff {stepping}")
                         stepping = None
                         scope.check()
                         if errors:
                             break
                         pending.add(index)
-                        admission = time.monotonic()
-                        admitted.append((index, admission))
-                    future = state.submit(
-                        partial(BoundedPool._unit, state, window, scope, index, fn, item, started, admission)
-                    )
-                    with state.condition:
+                        ticket = Ticket(f"{scope.name} index {index}")
+                        future = state.submit(
+                            partial(
+                                BoundedPool._unit, state, window, scope, index, fn, item, started, ticket
+                            ),
+                            ticket,
+                        )
+                        admitted.append((index, ticket))
                         scheduled[index] = future
-                        skip = any(i < index for i in errors)
-                    if skip:
-                        future.cancel()
                     future.add_done_callback(partial(complete, index))
                     index += 1
             except BaseException as exc:
@@ -543,8 +579,8 @@ class BoundedPool:
                 bound = min(cutoff, min(running.values(), default=cutoff), stepping or cutoff)
                 while admitted and (admitted[0][0] in due or admitted[0][0] not in pending):
                     admitted.popleft()  # started or published: no longer queued (amortized, no scan)
-                if admitted:  # oldest queued item: renewed only while live, latched once expired
-                    bound = min(bound, state.queued_due(admitted[0][1]))
+                if admitted:  # oldest unstarted item: its own ticket (queued, latched, or taken: fixed)
+                    bound = min(bound, state.queue_due(admitted[0][1]))
                 try:
                     if not cancel.wait_due(state.condition, bound if bound < math.inf else None):
                         cutoff = bound
@@ -588,17 +624,15 @@ class BoundedPool:
         fn: Callable[[T], R],
         item: T,
         started: Callable[[int, float], None] | None,
-        admission: float | None,
+        ticket: Ticket | None,
     ) -> R:
         """One item from its start; a writer claim inside `fn` records this unit's end (`authority.claim`). An item
-        whose queue expired before this start (latched by the worker start that runs it at the latest) never runs."""
+        whose queue expired never reaches this (the worker's take refused it). A queued item's window runs from its
+        take, a fixed deadline, and `unit.check()` refuses an entry at or after it (SD2); an inline nested item
+        (no ticket) starts its window here."""
         with state.condition:
-            now = time.monotonic()
-            if admission is not None and now >= state.queued_due(admission):
-                raise Unsettled(
-                    f"unsettled {scope.name} index {index}: expired in the queue at {state.queued_due(admission)}"
-                )
-            end = min(scope.deadline, now + window)
+            start = ticket.started if ticket is not None and ticket.started is not None else time.monotonic()
+            end = min(scope.deadline, start + window)
             unit = Borrow(f"{scope.name} index {index}", end, scope)
             if started is not None:
                 started(index, unit.deadline)

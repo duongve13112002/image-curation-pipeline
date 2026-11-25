@@ -42,7 +42,7 @@ from .keys import (
     validate_prefix,
 )
 from .object_store import ObjectBackend, build_client
-from .pool import BoundedPool, Counters, Unsettled, detached_failure
+from .pool import BoundedPool, Counters, Ticket, Unsettled, detached_failure
 from .posix import PosixBackend
 from .probe import CapabilityRecord
 from .scratch import ScratchCache, entry_name, mark_progress
@@ -67,13 +67,11 @@ S = TypeVar("S")
 
 @dataclass(slots=True)
 class _Load:
-    """One prefetch load: its admission, start and seal (publication) times, monotonic; written under
-    `cancel.publications`. Its window is `storage.map_timeout_s` from `started` (from `admitted` while queued)."""
+    """One prefetch load: its pool ticket (admission, latched queue expiry, take) and its seal (publication) time,
+    monotonic; written under `cancel.publications`. Its window is `storage.map_timeout_s` from the take, fixed."""
 
-    admitted: float
-    started: float | None = None
+    ticket: Ticket
     sealed: float | None = None
-    expired: float | None = None  # the latched queue expiry of a load refused at its start (never started)
 
 
 def _resolve_dir(project_root: Path, text: str, what: str) -> Path:
@@ -596,14 +594,12 @@ class Storage:
         gave_up: float | None = None  # the cutoff the consumer observed, if any
 
         def timed(item: T, unit: _Load) -> R:
+            # The pool's take refused an expired queue (review F8) and fixed this load's deadline; an entry at or
+            # after it never loads (SD2): unsealed, so the producer refuses it as late.
             with cancel.publications:
-                now, queued = time.monotonic(), self.read_pool.queued_due(unit.admitted)
-                if now >= queued:  # a latched queue expiry (review F8): the load never runs
-                    unit.expired = queued  # kept: the pool drops its latches once it drains (review F11)
-                    cancel.publications.notify_all()
-                    raise Unsettled(f"prefetch load expired in the queue at {queued}")
-                unit.started = now
-                cancel.publications.notify_all()  # the consumer's bound is now this load's own window
+                end = self.read_pool.queue_due(unit.ticket)
+                if time.monotonic() >= end:
+                    raise Unsettled(f"prefetch load entered after its cutoff {end}")
             try:
                 return load(item)
             finally:
@@ -612,7 +608,8 @@ class Storage:
                     cancel.publications.notify_all()  # an in-window seal stops this load's deadline (review F7)
 
         def late(unit: _Load) -> bool:  # the caller holds `cancel.publications`
-            return unit.started is None or unit.sealed is None or unit.sealed > unit.started + window
+            started = unit.ticket.started
+            return started is None or unit.sealed is None or unit.sealed > started + window
 
         def step(call: Callable[[], S]) -> S:
             nonlocal stepping, between
@@ -632,14 +629,10 @@ class Storage:
             bounds = [d for d in (stepping, None if between is None else between + window) if d is not None]
             if loads:
                 head = loads[0]
-                # queued: renewed by a start or end in the pool only while live, then latched; running, or sealed
-                # after its window: its fixed deadline; sealed in its window: the producer's handoff phase
-                if head.expired is not None:
-                    bounds.append(head.expired)
-                elif head.started is None:
-                    bounds.append(self.read_pool.queued_due(head.admitted))
-                elif head.sealed is None or late(head):
-                    bounds.append(head.started + window)
+                # its own ticket: queued (renewed by a start or end in the pool only while live), latched, or taken
+                # (running, or sealed after its window: fixed); sealed in its window: the producer's handoff phase
+                if head.ticket.started is None or head.sealed is None or late(head):
+                    bounds.append(self.read_pool.queue_due(head.ticket))
                 elif awaiting is not None:
                     bounds.append(max(awaiting, head.sealed) + window)
             stop = cancel.first_stop()
@@ -663,11 +656,25 @@ class Storage:
                                 except StopIteration:
                                     exhausted = True
                                 else:
-                                    if not stopped:
-                                        unit = _Load(time.monotonic())
-                                        pending.append(self.read_pool.submit(timed, item, unit))
-                                        with cancel.publications:
-                                            loads.append(unit)
+                                    # One registration section (decision 498, review F12, SD1): no load after a
+                                    # stop or the consumer's give-up, none from an expired producer phase or past
+                                    # the stop cutoff; the admission enters the queue and `loads` together.
+                                    with cancel.publications:
+                                        if stopped or gave_up is not None:
+                                            break
+                                        now = time.monotonic()
+                                        if between is not None and now >= between + window:
+                                            raise Unsettled(
+                                                f"prefetch producer phase overran its cutoff {between + window}"
+                                            )
+                                        stop = cancel.first_stop()
+                                        if stop is not None and now >= stop + teardown:
+                                            raise Unsettled(
+                                                f"prefetch admission closed at the stop cutoff {stop + teardown}"
+                                            )
+                                        unit = _Load(Ticket("prefetch load"))
+                                        pending.append(self.read_pool.enqueue(unit.ticket, timed, item, unit))
+                                        loads.append(unit)
                             if pending:
                                 with cancel.publications:
                                     # the head load's own state bounds this wait: queued, running, or the
@@ -738,7 +745,10 @@ class Storage:
                     while not ready and not ended:
                         cutoff = due(begun)
                         if not cancel.wait_due(cancel.publications, cutoff):
-                            gave_up = cutoff
+                            gave_up, stopped = (
+                                cutoff,
+                                True,
+                            )  # one section: the producer admits nothing after it
                             self._abandon()
                             raise Unsettled(f"unsettled prefetch at cutoff {cutoff}")
                     if not ready:
@@ -827,19 +837,30 @@ class Storage:
         return ReadOnlyView(backend, block)
 
     def read_ahead(self, name: str, action: Callable[[], R], clock: StopClock) -> Completion[R]:
-        queue = self.read_pool.queued_due
-        record: Completion[R] = Completion(name, clock, self.settings.map_timeout_s, queue)
+        pool, ticket = self.read_pool, Ticket(name)
 
         def leased() -> R:
             with self.lease():
                 return action()
 
-        def cancelled(future: Future[None]) -> None:
+        def ended(future: Future[None]) -> None:
             if future.cancelled():
                 record.discard()
+                return
+            with (
+                cancel.publications
+            ):  # the ticket, never `future.exception()`: a done future, read without a wait
+                expired = ticket.expired
+            if expired is not None:  # refused at its take: the action never ran
+                record.refuse(expired)
 
-        future = self.read_pool.submit(record.run, leased)
-        future.add_done_callback(cancelled)
+        # One registration section (SD3): the record exists exactly when its unit is in the queue.
+        with cancel.publications:
+            record: Completion[R] = Completion(
+                name, clock, self.settings.map_timeout_s, partial(pool.queue_due, ticket)
+            )
+            future = pool.enqueue(ticket, record.run, leased)
+        future.add_done_callback(ended)
         return record
 
     def map_reads(

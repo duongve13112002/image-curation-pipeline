@@ -265,7 +265,8 @@ def test_a_result_sealed_after_its_window_is_refused_once_observed(
     monkeypatch: pytest.MonkeyPatch, outcome: str
 ) -> None:
     clock = _clock(monkeypatch, completion_mod)
-    record: Completion[str] = Completion("late read", StopClock(5), 1.0, lambda admitted: admitted + 1.0)
+    taken = clock.now  # the pool's take, for a record whose queue reader is a fixed take deadline
+    record: Completion[str] = Completion("late read", StopClock(5), 1.0, lambda: taken + 1.0)
 
     def action() -> str:
         clock.now += 2  # the action overruns its one-second window
@@ -284,7 +285,8 @@ def test_a_result_inside_its_window_and_a_record_without_window_are_kept(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     clock = _clock(monkeypatch, completion_mod)
-    timed: Completion[str] = Completion("timed read", StopClock(5), 1.0, lambda admitted: admitted + 1.0)
+    taken = clock.now
+    timed: Completion[str] = Completion("timed read", StopClock(5), 1.0, lambda: taken + 1.0)
 
     def action() -> str:
         clock.now += 0.5

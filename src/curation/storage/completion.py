@@ -35,13 +35,16 @@ class Completion(Generic[T]):
         name: str,
         clock: StopClock,
         window: float | None = None,
-        queue: Callable[[float], float] | None = None,
+        queue: Callable[[], float] | None = None,
     ) -> None:
-        """`window` (`storage.map_timeout_s`) bounds the action from its start, a fixed deadline. Before it starts,
-        the record's deadline is `queue(admitted)` (its pool's `queued_due`: renewed by a worker start or end there
-        only while it is still live, latched once expired, decision 468), else `window` after admission. An action
-        whose queue expired never runs. A result or error is sealed with its publication time, and `value()` refuses
-        one sealed after the action's deadline. Without `window` (generic use) none of this applies."""
+        """`window` (`storage.map_timeout_s`) bounds the action from its start, a fixed deadline. A pool-queued record
+        reads its deadline from `queue()` (`BoundedPool.queue_due` of its ticket, decision 498): while queued, renewed
+        by a worker start or end there only while it is still live, latched once expired (decision 468); from the
+        pool's take, fixed. Its action entry at or after that deadline is refused (SD2), and the same value is its
+        running deadline; a queue expiry is sealed by `refuse`. A standalone windowed record (no `queue`) is due
+        `window` after its creation until it starts, then `window` after its start. A result or error is sealed with
+        its publication time, and `value()` refuses one sealed after the action's deadline. Without `window` (generic
+        use) none of this applies."""
         self.name, self.clock, self.window, self.queue = name, clock, window, queue
         self.admitted = time.monotonic()
         self.deadline: float | None = None
@@ -69,25 +72,40 @@ class Completion(Generic[T]):
             self.finished = True
             cancel.publications.notify_all()
 
-    def queued_due(self) -> float | None:
+    def queue_due(self) -> float | None:
         """The deadline while queued (the caller holds `cancel.publications`); None without `window`."""
         if self.window is None:
             return None
-        return self.queue(self.admitted) if self.queue is not None else self.admitted + self.window
+        return self.queue() if self.queue is not None else self.admitted + self.window
+
+    def refuse(self, expired: float) -> None:
+        """The pool refused this record's unit at its take: its queue expired at `expired`; the action never runs."""
+        with cancel.publications:
+            if not self.finished:
+                self.error = Unsettled(f"unsettled {self.name}: expired in the queue at {expired}")
+                self.sealed, self.finished = time.monotonic(), True
+                cancel.publications.notify_all()
 
     def run(self, action: Callable[[], T]) -> None:
         with cancel.publications:
             if self.discarded:
                 return
-            now, queued = time.monotonic(), self.queued_due()
-            if queued is not None and now >= queued:  # review F8: a start never revives an expired queue
-                expired = Unsettled(f"unsettled {self.name}: expired in the queue at {queued}")
-                self.error, self.sealed, self.finished = expired, now, True
+            now, due = time.monotonic(), self.queue_due()
+            if (
+                due is not None and now >= due
+            ):  # review F8 and SD2: an entry at or after the deadline never runs
+                if self.queue is None:
+                    what = f"expired in the queue at {due}"
+                else:
+                    what = f"entered at {now}, after its cutoff {due}"
+                self.error = Unsettled(f"unsettled {self.name}: {what}")
+                self.sealed, self.finished = now, True
                 cancel.publications.notify_all()
                 return
             self.started = True
             if self.window is not None:
-                self.deadline = now + self.window
+                # a pool-queued record keeps the take's fixed deadline; a standalone one starts its window now
+                self.deadline = due if self.queue is not None else now + self.window
                 cancel.publications.notify_all()  # a waiter's bound now ends at the action's end
         try:
             value = action()
@@ -121,7 +139,7 @@ class Completion(Generic[T]):
                     # and would outrank it, T-CIFIX6 F4).
                     self.discard()
                     raise Unsettled(f"{self.name} abandoned: its owner stopped after a failure")
-                queued = None if self.started else self.queued_due()
+                queued = None if self.started else self.queue_due()
                 limits = [d for d in (self.deadline, queued, self.clock.cutoff) if d is not None]
                 if stop is not None:
                     limits.append(stop + self.clock.interval)

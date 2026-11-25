@@ -357,3 +357,213 @@ Scratch: `.tmp/m3/base` and `.tmp/m3/mut` (4.7 MB each) and the pytest basetemps
 - **What was already done:** RCA and the 21-row class audit; one arithmetic for latch membership and expiry; every latching gap kept in order and the first one answering; the drain bound; the refused prefetch load keeping its expiry; 8 regression tests failing on `cd428aa0`; 7 of 7 mutants killed; lint, format, mypy clean on both platforms.
 - **What the next agent must do:** review the delta of `_Workers.renew`/`queued_due`, `_Load.expired` and `due()`, and the residual (an admitted but unsubmitted unit across a drain). PM: the importer set at premerge (decision 493).
 - **What must not be repeated:** in `run.ps1`, always pass `-Src` explicitly, also with `-NoPath` (a test path binds to `-Src`, and pytest then collects the whole tree: 881 s lost). Don't rerun the configs sweep or digest pins for this delta (no value changed).
+
+## Redesign Step 0 (decision 498)
+
+Brief: Codex review4 FAIL on `8a6d0610` (F12, F13 P2, `.tmp/mapto-rv/review4.md`); three counted rounds spent; the user chose a redesign (decision 498: each admission registers its first deadline atomically with its queue entry; the pool keeps no gap list). Step 0 only, no code; a Codex reader checks it (decision 497). R-031, R-037, R-040; decisions 445, 464, 468, 493, 497, 498. Read on `8a6d0610` bytes: `pool.py`, `completion.py`, `layer.py` (`prefetch`, `read_ahead`), the callers (`rg "Completion\(|map_timeout_s"`: `decode/shard.py:148,225` and `vlm/stage.py:899` use generic `Completion` without a window; `flags/inputs.py:129` builds a `BoundedPool`; the rest are profile reads and tests), the three `tests/storage/test_map_unit_*.py`, `tests/cli/test_fix3x2_findings.py:528-540`, `tests/unbounded_waits.json:36-43`, `tests/cli/test_fix3_structure.py:45`, all four reviews, this file and `docs/execution.md:78`. Recall (`recall.py build/search`, `.tmp/mapto-s0/`): nothing on 497 or 498 beyond the brief.
+
+**Verdict: the atomic registration is necessary but not sufficient.** It closes F12's admission-to-enqueue gap. Alone, it cannot carry the semantics `docs/execution.md:78` and decision 468 require: a queued unit is renewed by pool progress while live (FIFO behind healthy work is no fault, and `_map` queues every item at once with no backpressure). A fixed first deadline would fail the A6 shape (1,417 items on one worker at 1.7 s), and renewal without a stored per-unit latch brings F8, F10 and F11 back. Four more pieces are needed (section 2): the latch stored on the unit by the event that expires it; the start check in the same critical section as the pop; every reader using only its unit's record; and the prefetch registration refusing after a stop or a consumer give-up.
+
+### 1. Root cause of F7-F13
+
+The rule "a queued unit's deadline is renewed by pool events while live, then final" is a property of each unit. Since round 1 it has been stored as pool-wide data (`progress`, then `lapsed`, then `lapse_from`/`lapse_to`) and recomputed at every read by four readers: the map owner, `Completion._wait`, the prefetch `due()`, and three separate start checks (`_unit`, `Completion.run`, `timed`). The unit's own registration was split: owners stamped admission (`pool.py:496`, `completion.py:46`, `layer.py:667`) before the pool queue held the job (`pool.py:343`), and prefetch appended to `loads` after `submit` (`layer.py:668-670`). Each round changed the inputs of the recomputation, not where the answer lives, so each fix opened a new path in which pool data changed under a unit that could still ask:
+
+| Round | Fix | Why it reopened |
+|---|---|---|
+| 1 (F1-F5) | pool `progress` clock; deadline `max(admitted, progress) + window` computed at read time | expiry was never recorded, so a later worker event revived an expired unit (**F8**); the prefetch head's "sealed in window" was not a state, so the start deadline kept running (**F7**); the docs described the implicit rule ambiguously (**F9**) |
+| 2 (F7-F9) | one pool-level latch `lapsed = now - window` | a second arithmetic beside the forward sum of every start check (**F10**, rounding); one slot overwritten by the next gap (**F11**) |
+| 3 (F10, F11) | pool history of every latching gap, cleared at a full drain | history must cover every unit that can still ask, so reclamation needs a moment when none can. A drain is wrong both ways: a unit stamped but not yet queued can still ask (**F12**), and a held worker prevents any drain (**F13**, one entry per map) |
+
+Bug class: **a per-unit deadline derived on read from shared mutable pool history, plus a non-atomic registration.** Fix the class, not the instance: the answer is a field of the unit, written once at the transition that decides it, under the pool condition; nothing outside the unit is consulted once it is final.
+
+### 2. Invariant and unit state
+
+**Invariant.** Every timed unit is in exactly one state at all times: queued, expired, running or sealed. Each state has a deadline stored on the unit (`Ticket`) or derivable only from the unit's own fields and the pool's current `progress`. A unit enters "queued" (admission stamped) in the same critical section that appends its job. The first worker event at or after its queued deadline `max(admitted, progress) + window` latches that value onto the unit before `progress` moves, and a latched or started deadline is never recomputed.
+
+`Ticket` (new, `pool.py`; slots dataclass, written only under `cancel.publications`, which is `_Workers.condition`):
+
+| Field | Set by | Meaning |
+|---|---|---|
+| `name` | owner | diagnostic only |
+| `admitted: float` | `_Workers.submit`, under the lock, at `jobs.append` | start of the queued interval |
+| `expired: float \| None` | `_Workers.renew` (the latching event) | the latched queued cutoff, final |
+| `started: float \| None` | `_Workers.serve` at the pop, same section as the expiry check | start of the fixed running deadline `started + window` |
+
+`Ticket.due(progress, window)`: `expired` if set, else `started + window` if started, else `max(admitted, progress) + window`. The forward sum is the only arithmetic; `cancel.wait_due` and the pop check compare `now >= due` (F10 by construction).
+
+Pool state (`_Workers`): `progress` (kept, F1: only starts and ends), `jobs` (each entry gains its ticket or `None` for untimed `submit`), and `live: deque[Ticket]`, the unexpired queued tickets in admission order. `live` is a subset of `jobs`: entries are appended in the same section and stamped with a nondecreasing clock, so latched tickets always form a prefix of the timed jobs. **No gap list.** `renew(now)`: while `live` and `live[0].due(progress) <= now`: latch `expired = due`, `popleft`; then `progress = now`. Because due is nondecreasing along `live`, the walk stops at the first live ticket. Each ticket is latched at most once, so the cost is amortized O(1) per ticket, and memory is bounded by the queued jobs (F13). Pop in `serve`, one section: `renew(now)` (the start event latches first, as now), then for a timed job: if `expired` is set, refuse (the future gets `Unsettled(... expired in the queue at {expired})` and the action never runs); else `live.popleft()` (its identity is asserted: it is the front) and `started = now`. Each record's seal (`published`, `Completion.sealed`, `_Load.sealed`) is unchanged.
+
+### 3. Uses
+
+- **Ordered map** (`BoundedPool._map`): `produce` registers in one section: `stepping` stays at the step's end until this section, then `scope.check()`, `errors` check, `pending.add`, `ticket` creation, `state.submit(action, ticket)` (re-entrant lock), `admitted.append((index, ticket))`, `scheduled[index] = future`. The section then sets `stepping = now + window` as the producer's between-units phase (prefetch's `between`; the next `step()` replaces it). The owner is then always bounded by a producer phase, and the base's unclocked stretch from registration to the next step is gone. `skip` becomes dead (no error can appear between the check and `scheduled`) and goes. `add_done_callback` stays outside the lock. The owner bound uses `admitted[0]`'s `ticket.due(progress)`. Entries leave the front once `index in due` or `index not in pending`, so an item popped but not yet inside `_unit` is bounded by `started + window`. `_unit` drops its own expiry check (the pop refused it already) and takes `end = min(scope.deadline, ticket.started + window)`. Nested inline maps carry no ticket, as now.
+- **Read-ahead** (`read_ahead`, `Completion`): `Completion(name, clock, window, queue)` takes `queue: Callable[[], float] | None`, a zero-argument reader of the queued deadline, now `lambda: read_pool.queue_due(ticket)`. `admitted` stays only for a windowed record without `queue` (tests). `read_ahead` builds the record, then `read_pool.enqueue(ticket, record.run, leased)`. `run` takes `deadline = ticket.started + window` and loses its expiry branch. The done callback (now `cancelled`) also seals a pool refusal: `ticket.expired is not None and not record.started` → `record.refuse(ticket.expired)`. That reads the ticket, never `future.exception()`, so `tests/unbounded_waits.json` gets no new call form.
+- **Prefetch:** the producer registers in one `cancel.publications` section: if `stopped or gave_up is not None`, it ends (review F12: no submission after a stop or the consumer's give-up); else ticket, `enqueue(ticket, timed, item, unit)`, `pending.append`, `loads.append(unit)`. Today `loads` is appended after `submit`. The consumer sets `stopped = True` in the same section as `gave_up`, before it raises. `_Load` keeps `sealed` and gains `ticket`; `started` and `expired` move to the ticket. `due()` takes `head.ticket.due(progress)` for an unstarted head, and `late()` reads `ticket.started`. `timed` loses its expiry check. A refused load's future raises `Unsettled`, and the producer's existing `late(loads.popleft())` path handles it, so the call forms `future.result` and `pending.popleft().result` (`unbounded_waits.json:39-40`) stay exact.
+- **Drain:** nothing special. No history exists to drop, and a ticket is answered by its own fields.
+- **Close, fence, stop:** unchanged (`close_deadline`, first-stop cutoffs, F5). A job popped while stopped is cancelled as now; its ticket leaves `live` at the pop.
+- **Generic `Completion` without a window** (`decode/shard.py`, `vlm/stage.py`, `test_cifix6_completion.py`): no ticket, no queue, no seal check, unchanged.
+- **Public API:** `BoundedPool.queued_due(admitted)` is replaced by `queue_due(ticket)` and `enqueue(ticket, fn, *args)`. `submit` and `progress()` are kept. The only production caller is `layer.py`.
+
+### 4. Tests
+
+Stay unchanged (public API, or private attributes the design keeps: `_state.jobs`, `running`, `borrows`, `progress`): all 9 in `test_map_unit_bound.py`. In `test_map_unit_cutoffs.py`: submission never moves progress (F1), starved map under traffic (F1), queued window from its own admission, later loads never extend a blocked head (F2), in-window head through batch fill (F7), `iter`/first `next` windows (F3), step overrun `[iter, next, stop]` (F3), late item before the owner wakes (M4), consumer stop cutoff (F5), release keeps the stop cutoff (F5). In `test_map_unit_states.py`: map, read-ahead and prefetch expired-never-runs (F8), owner wake path `[map, read-ahead, prefetch]` (F8), prefetch step overrun, late non-head load, two gaps `[3]` (F11). Outside these files: `test_storage_pool.py`, `test_storage_close.py`, `test_cr1_publication.py`, `test_cifix6_completion.py`, `flags/test_cr1_indexed.py`, `test_unbounded_waits.py`, `cli/test_fix3_structure.py` (key `_Workers.serve` kept) and `test_hang_bounds.py`.
+
+Change:
+- `test_map_unit_cutoffs.py` late seal `[value, error]` (F4) and in-window or no-window kept: `Completion(..., lambda admitted: admitted + 1.0)` becomes a zero-argument `queue`.
+- `test_map_unit_states.py` exact boundary `[3]` (F10): the prefetch spy wraps `queue_due(ticket)`, not `queued_due(admitted)`, and keeps the assertion that the consumer never re-reads the pool after the refusal.
+- `test_map_unit_states.py` direct-simulation reference: it drives `_Workers.renew` with several registered tickets interleaved with events, compares each ticket's `due` with `_reference_due`, and keeps the exhaustive short sequences. A Hypothesis property over longer sequences is added (derandomized `ci` profile; whether Hypothesis is installed in the `.venv` is checked at build).
+- `tests/cli/test_fix3x2_findings.py:528-540`: the `ThreadPoolExecutor` double with `queued_due` becomes a real `BoundedPool(2, ...)`, since a ticket needs a pool that stamps it.
+
+Go: `test_a_drained_pool_drops_its_latches` (asserts `lapse_from`/`lapse_to`, which no longer exist). The F13 test replaces it.
+
+New. Each must fail on a scratch copy of the `8a6d0610` `src` and pass after:
+
+| Finding | New test (`tests/storage/test_map_unit_tickets.py`) | Fails on `8a6d0610` because |
+|---|---|---|
+| F12 map, read-ahead, prefetch (`[3]`) | review4's schedule (private clock, admission 100 s, latch at 102 s, drain, resume). Park hook: `_Workers.submit` entry, with a bounded wall wait, since on the redesign the hook runs inside the registration section. Assert the invariant from observed owner bounds (spy on `cancel.wait_due`): once a bound the owner observed has expired it never moves later, and the action never starts at or after it | the bound moved from 101 s to 103 s and the action ran |
+| F12 prefetch after give-up | the real consumer wait times out on a queued head; the producer resumes afterwards; assert zero load calls after `gave_up` and no new submission | the load ran once after the consumer returned |
+| F13 | one worker held in a two-worker pool, serial one-item maps with two-window private-clock gaps; `tracemalloc` bytes retained by `storage/pool.py` after 1,024 maps minus after 128 maps stays under a fixed allowance (test-only); plus `len(live) <= len(jobs)` at each sample | history grows by one gap per map (review4: 85,640 bytes at 2,048) |
+| Invariant | the producer's between phase bounds the map owner after registration (owner bound finite while all items are done and the producer is parked after registration) | **passes on base** (a control: the base's stretch is code-bounded and cannot be parked without patching inside `_map`); listed, not claimed as a regression |
+
+F1-F11: they are fixed on `8a6d0610`, so no behavioural test of them can fail there. Their regression tests are the ones kept or changed above; each failed on its own base, as recorded in rounds 1-3. F6 is a VLM item fixed on main and outside this scope; F9 is docs only. Question 1 asks the PM to confirm this reading of "one per finding".
+
+Mutants (build, 5-8 on changed lines): pop check skipped; latch after `progress = now`; walk with `<`; `admitted` stamped before the lock; `loads.append` after `submit`; prefetch registration ignores `gave_up`; `live` not popped at start; `_unit` deadline from `now` instead of `ticket.started`.
+
+### 5. Configuration impact
+
+- `storage.map_timeout_s` (schema `contracts/schemas/profile.v0.schema.json:302`, model `profile/model.py:668`, validator `storage/settings.py:189` `local_interval`; base `configs/curation.example.yaml:55` `deploy_required`, dev 1.7, overlays 60): **meaning unchanged** from `docs/execution.md:78` and decision 468. The only change is that admission is the queue-entry instant; the owner's earlier stamp was at most a few statements before it. Domain, validation, refusal, stage-hash exclusion (`profile/reads.py:579`, `experiments/e2elarge/spec.py:468`) and values are unchanged (decision 445).
+- `runtime.teardown_timeout_s`: unchanged (stop, close, release cutoffs).
+- `storage.read.prefetch_shards`, pool sizes: unchanged.
+- No new key or value. Docs at acceptance: one clause in `docs/execution.md:78` ("a unit is admitted when it enters its pool's queue"), and the `profile/waits.py:219` text only if it names admission.
+
+Retained literals in the changed path:
+
+| Literal | Where | Class |
+|---|---|---|
+| `math.inf` (no parent cap, no finite bound) | `pool.py` `_map` | protocol-bound |
+| `None` for `Ticket.expired`/`started`, `ticket=None` for untimed jobs | `pool.py` | protocol-bound (absence) |
+| `<=` latch and `>=` refusal (one forward sum) | `renew`, pop, `cancel.wait_due` | protocol-bound (the equality rule of the class audit) |
+| window, teardown | from `storage.map_timeout_s`, `runtime.teardown_timeout_s` | configurable |
+| private clock bases (100.0, 32766.0), `WINDOW`, map counts (128, 1,024), byte allowance, wall park bound | tests | test-only |
+
+No `defect` literal is known.
+
+### Changes for SD1-SD5 (Codex Step 0 read, `.tmp/mapto-rv/step0-redesign.md`)
+
+- **SD1 (expired producer phase admits work).** Every registration section checks the outgoing producer phase before it appends, with that phase's own rule. Map: the optional between-units clock (question 4) is dropped; the section refuses when `now > stepping` (the step's own end rule, review F3), before `stepping` is cleared, then `scope.check()` (revoked by an owner that gave up, in the owner's own locked section). Prefetch: the section ends the producer if `stopped or gave_up is not None`, and refuses when `now >= between + window` or `now >= first_stop + teardown`; the consumer sets `stopped` in the section that sets `gave_up`. Timeline closed: step or phase ends at 100 s (cutoff 101 s), producer stalls, registers at 102 s; it is now refused before a fresh ticket (due 103 s) can replace the expired bound.
+- **SD2 (taken unit invokes its action after its fixed cutoff).** The take-time queue decision stays in `_Workers.serve`; each wrapper adds an action-entry check against `ticket.started + window` with the start rule (`now >= end` refuses): `_unit` already has `Borrow.check()` on `end = min(scope.deadline, started + window)`; `Completion.run` refuses (and seals) when `now >=` its pool deadline, and takes that same value as its fixed deadline; `timed` raises before `load`. The standalone windowed `Completion` (no queue) keeps `admitted + window` at start and `now + window` running. Timeline closed: taken at 100.75 s (fixed cutoff 101.75 s), worker parked, resumes at 102 s: refused at entry, the action never runs.
+- **SD3 (F12 replay cannot observe drain while the hook holds the lock).** Read-ahead also registers under `cancel.publications` (record creation plus `enqueue`), so on the redesign every timed `_Workers.submit` entry runs inside its registration section. The F12 tests park at that entry with a bounded wall wait, then probe the condition with `acquire(timeout=...)`: lock held (redesign: stamp and entry atomic) means resume first, wait for the committed queue entry, then run the 102 s latch and drain; lock free (base: stamp already taken outside) means run the latch and drain while parked, then resume. The assertion is behavioural on both: zero action calls and an `Unsettled` outcome on all three paths. A harness timeout is asserted separately and is never failure evidence. The fourth case keeps the real consumer wait and asserts no committed submission after `gave_up`.
+- **SD4 (F10 prefetch waits for a worker call that no longer exists).** The replay waits on the pool being idle (the refusal happened), like the map and read-ahead cases; the spy wraps `queue_due(ticket)` and asserts that every value the consumer reads after the refusal is the latched `admission + window`; zero action calls kept.
+- **SD5 (F13 metric).** One test-only metric on both versions: `tracemalloc` bytes attributed to `storage/pool.py`, retained after 1,024 serial one-item maps minus after 128 (`gc.collect()` before each sample); at both samples the same values were returned, the queue is empty and exactly one worker is running. The allowance (test-only) is set between the two measured values and recorded; `len(live) <= len(jobs)` is an extra check read with `getattr` so it is neutral on base.
+
+### 6. Questions (ranked; conservative default taken if unanswered)
+
+1. "One new test per F1-F13, each failing on `8a6d0610`" cannot hold for F1-F11, which are fixed there. Default: new failing tests for F12 (4) and F13. F1-F11 keep their existing regression tests (failed on their own bases, recorded), F6 is out of scope, and F9 is docs.
+2. Is the API change acceptable (`queued_due(admitted)` becomes `queue_due(ticket)` plus `enqueue`; `Completion`'s `queue` takes zero arguments)? Default: yes; the only production caller is `layer.py`.
+3. Should the `test_fix3x2_findings.py` prefetch double become a real `BoundedPool`? Default: yes (a labelled ticket-aware double is the alternative).
+4. Should the map gain a between-units clock (registration plus window until the next step)? It is new hardening, the same rule prefetch already applies. Default: yes; without it, the base's code-bounded unclocked stretch stays.
+5. Routing: this touches process-lifecycle code. Default: a pre-mortem in the build report and two fresh reviewers (AGENTS.md section 13), with counted rounds restarting for the redesign (PM decision).
+
+### 7. Finish line and budget
+
+Done when:
+- the 5 new F12/F13 tests fail on a scratch copy of the `8a6d0610` `src` and pass on the redesign;
+- every stay and change test above is green;
+- `git grep -n "lapse_\|queued_due("` in `src` is empty, and no reader outside `Ticket.due` computes a queued deadline;
+- 5-8 mutants are killed (any survivor explained);
+- `ruff check`, `ruff format --check` and mypy (`--platform win32`, `linux`) are clean on the changed files;
+- the decision-493 build sets are green, once each: changed-module tests, the configs sweep, `tests/profile/test_config_key_effect.py`, the digest-pin suites and `tests/test_unbounded_waits.py`, plus `tests/test_hang_bounds.py` with `PYTHONPATH` unset;
+- docs are updated at acceptance.
+
+Step budget: about 50 tool calls. Rough split: 8 for `pool.py`, 6 for `completion.py` and `layer.py`, 10 for tests, 4 for the base copy and base run, 6 for mutants, 4 for lint and mypy, 8 for the test sets, 4 for the report.
+
+Progress: Step 0 written; no code or test changed; scratch `.tmp/mapto-s0/` (recall index) removed at handoff. Next: PM and Codex Step 0 check (decision 497), then `BẮT ĐẦU IMPLEMENTATION`.
+
+## Redesign build
+
+### Progress (build)
+
+1. Research re-read on `8a6d0610` (Step 0, Codex read, pool, layer, completion, `cancel.wait_due`, the three test files, review4 F12/F13 schedules). "Changes for SD1-SD5" added above. New `tests/storage/test_map_unit_tickets.py` (5 tests) written first; runner `.tmp/mb/run.ps1`.
+2. The 5 new tests on the unchanged `src` (`8a6d0610` bytes, import origin the worktree `src`): **5 failed** in 9.43 s + 19.40 s: drain `[map]` `assert [0] == []`, `[read-ahead]` `assert [None] == []`, `[prefetch]` `assert [0] == []` (each action ran at 102 s); give-up `assert 'commit' not in ['returned', 'commit']`; F13 `assert (18195 - 2643) < 4096` (15,552 bytes retained by `storage/pool.py` from map 128 to 1,024). Next: `pool.py`.
+3. Built `pool.py` (`Ticket`, `_Workers.live`/`renew`/`queue_due`/take check, `enqueue`, map registration section), `completion.py` (zero-argument `queue`, SD2 entry check, `refuse`), `layer.py` (read-ahead section, `_Load.ticket`, prefetch registration checks, `stopped` with `gave_up`); changed tests per Step 0 section 4 plus the Hypothesis property. The 4 map-unit files: **45 passed** in 40.62 s; F13 alone: **0 bytes** retained (allowance 4,096 sits between 0 and base 15,552). ruff `All checks passed!`, format `7 files already formatted`, mypy win32 and linux `Success: no issues found in 3 source files`. Docs: `docs/execution.md` (teardown clocks), `docs/implementation-notes.md` (T-MAPTO section). Added the SD1 control `test_a_prefetch_step_that_ends_after_the_give_up_admits_nothing` (meant to kill M6; written after the 45-pass run, **not yet run**). Next: scoped set, mutants (`.tmp/mb/mutants.py`), hang bounds.
+4. Scoped set (`tests/storage/`, `test_unbounded_waits.py`, `cli/test_fix3_structure.py`, `cli/test_fix3x2_findings.py`, `profile/test_config_key_effect.py`, `test_examples_and_modes.py`, `test_canonical_and_cli.py`, `-n 2`): attempt 1 stopped by the 10-minute background limit, no output captured. Attempt 2 (`.tmp/mb/s2.log`): one `F` at 8% (test not identified: `-q` under xdist), then **no progress at 96% for more than 8 minutes**. I stopped it by recorded PIDs (69552, 69160, 84780, 32520, 81152). Attempt 3 (serial `-v`, to name the stalled test): first refused by the memory gate (free RAM 3.3 GB, commit 2.4 GB, while another session's `llama-server` PID 90012 held about 12 GB), then queued behind another session's slot (`t032`, limit 1) for more than 20 minutes. I stopped it, past the step budget. Stopping attempt 2 did not hang the pytest teardown (each PID gone).
+
+### Changes and reasons (build)
+
+- `pool.py`: new `Ticket` (`admitted`, `expired`, `started`, `due()`). `_Workers.live` (deque of unexpired queued tickets). `renew()` latches the due prefix before `progress` moves. The take latches first, then refuses an expired ticket with `Unsettled` (the action never runs) or pops `live` and stamps `started`, then notifies. `submit(action, ticket)` stamps admission with the queue entry. `BoundedPool.enqueue` and `queue_due` replace `queued_due`. Map: one registration section (step cutoff `now > stepping`, `scope.check()`, ticket, submit, records), `skip` removed, `_unit` end from `ticket.started`. Gap lists and `bisect` removed.
+- `completion.py`: `queue` takes no argument; `run` refuses an entry at or after the deadline (pool record: "entered at ..., after its cutoff"; standalone: "expired in the queue") and keeps the take deadline; new `refuse(expired)`; `queued_due` renamed `queue_due`.
+- `layer.py`: read-ahead builds the record and enqueues in one section; the done callback seals a pool refusal from `ticket.expired`. `_Load` holds `ticket` and `sealed`. `timed` has the SD2 entry check. `due()` and `late()` read the ticket. The prefetch registration section checks `stopped`/`gave_up` (ends), the phase (`now >= between + window`) and the stop cutoff (raises). The consumer sets `stopped` with `gave_up`.
+- Tests: new `test_map_unit_tickets.py` (F12 x3, F12 give-up, F13, SD1 control); `test_map_unit_states.py` (F10 prefetch spy on `queue_due` waiting for the idle pool, SD4; reference test on tickets through `renew`; Hypothesis property, derandomized, 300 examples; drain-list test removed); `test_map_unit_cutoffs.py` (zero-argument `queue`); `cli/test_fix3x2_findings.py` (real `BoundedPool(2)`).
+- Docs: `docs/execution.md` teardown clocks (admission at queue entry, latch on the unit, entry refusal, producer admission rules); `docs/implementation-notes.md` new T-MAPTO section.
+
+### Pre-mortem (concurrency, lifecycle)
+
+- The take's `assert head is ticket`: `live` is a FIFO subset of `jobs`, and only the take or a latch removes a ticket. No other code mutates `jobs` (grep). If it ever failed, the worker would die with `running` raised: an invariant, not a recovery path. A ticket must not be enqueued twice (one per unit).
+- Lock order: every new section uses the one re-entrant `cancel.publications`. Futures are settled and callbacks run outside it; the read-ahead callback takes it after `Future` released its own condition (CPython `_invoke_callbacks` runs after the `with`).
+- A latch pass under the global condition is O(latched tickets): amortized O(1) per ticket, but one end after a long hold can latch a whole backlog in one pass (Codex research row 3).
+- **Open:** the attempt-2 stall at 96% is unexplained. It may be my change or pre-existing; it was not reproduced or isolated, and the same set on `8a6d0610` was not run for comparison.
+
+### Configuration audit (build)
+
+| Operational value or behavior | Validated configuration path | Validation | Example/profile | Non-default override test and refusal test | Retained-literal class |
+|---|---|---|---|---|---|
+| Per-unit queued, latched and running deadline on `Ticket` | `storage.map_timeout_s` (unchanged meaning, decision 468) | unchanged `storage/settings.py` `local_interval` | unchanged (base `deploy_required`, dev 1.7, overlays 60) | override: the new and changed tests (1.0 s through `BoundedPool(map_timeout_s=...)` and `replace(settings, map_timeout_s=...)`); refusal: the existing sentinel and invalid tests (not rerun: no value changed) | configurable |
+| Prefetch stop-cutoff admission check | `runtime.teardown_timeout_s` (unchanged) | unchanged | unchanged | existing F5 tests in `test_map_unit_cutoffs.py` (in the 45 passed) | configurable |
+| `math.nan` (unstamped `admitted`), `None` (`expired`, `started`, `ticket`) | n/a | n/a | n/a | n/a | protocol-bound (absence) |
+| `<=` latch, `>=` entry refusal, `>` step end | `renew`, take, wrappers | n/a | n/a | F10 exact-boundary tests, reference and property tests | protocol-bound (equality rule) |
+| `BASE`, `WINDOW`, `JUMP`, `PARK`, `EARLY`/`LATE` (128/1,024), `ALLOWANCE` 4,096 B (measured 0 versus 15,552), `_GAPS`, `_FRACTIONS`, `max_examples=300` | tests | n/a | n/a | n/a | test-only |
+
+No new key, no profile value or pinned input changed. No `defect` literal.
+
+### Result and evidence (build)
+
+| Check | Result |
+|---|---|
+| 5 new tests on `8a6d0610` bytes | **5 failed** (step 2 above) |
+| 4 map-unit files on the redesign | **45 passed** in 40.62 s (RAM 12.7 GB, commit 18.4 GB) |
+| F13 on the redesign | 0 bytes retained (base 15,552) |
+| ruff check / format --check (7 files) | `All checks passed!` / `7 files already formatted` |
+| mypy `--platform win32` / `linux` (pool, layer, completion) | `Success: no issues found in 3 source files`, both |
+| `git grep -n "lapse_\|queued_due("` in `src` | empty after the rename |
+| Scoped set | **not completed**: one unidentified `F`, a stall at 96% (step 4) |
+| SD1 control test | **not_run** (written after the last completed run) |
+| Mutants M1-M7 (`.tmp/mb/mutants.py`) | **not_run**: the slot and memory were blocked and the step budget was spent |
+| `tests/test_hang_bounds.py` with `PYTHONPATH` unset | **not_run** (same reason) |
+| Importer set | not_run (decision 493: the PM, at premerge) |
+
+Scratch: basetemps and the mypy cache removed; kept `.tmp/mb/run.ps1`, `mutants.py`, `memwait.ps1`, `s2.log`, `s3.log`. No process of mine is running.
+
+### Handoff (build)
+
+- **Current status:** redesign built, uncommitted on `mapto`; **not ready for review**. The scoped set has one unidentified failure and an unexplained stall at 96%; mutants and hang bounds were not run.
+- **What was already done:** the SD1-SD5 paragraph; 5 new tests failing on `8a6d0610` and passing on the redesign; the ticket redesign in pool, completion and layer; changed tests; docs; lint, format and mypy clean; the audit above.
+- **What the next agent must do:** when the slot is free (limit 1) and memory is at least 8 GB, run the step-4 set serially with `-v` into a log to name the `F` and the stalled test. Fix it (or show it also fails on `8a6d0610`). Run the SD1 control, `python -B -I .tmp/mb/mutants.py` (7 mutants on a scratch `src` copy) and `test_hang_bounds.py` with `-Src src -NoPath`.
+- **What must not be repeated:** don't run the whole scoped set under `-q -n 2` in a foreground or 10-minute background call (no test name on a stall, and the limit kills it); don't pass pytest flags directly to `run.ps1` (PowerShell binds `-q`, `-s`, `-p` to its own parameters): use `-PyArgs @(...)`.
+
+## Redesign checks (decision 498)
+
+### Progress (checks)
+
+1. 09:27: `pyproject.toml` `[tool.pytest.ini_options]` sets no per-test timeout, so none is used (no flag invented). Step-1 set started serially with `-v` in background mode (90-minute limit) through `.tmp/mf/step1.ps1` (waits up to 40 min for RAM and commit >= 8 GB, then `.tmp/mb/run.ps1`), log `.tmp/mf/s1.log`: `tests/storage`, `test_unbounded_waits.py`, `cli/test_fix3_structure.py`, `cli/test_fix3x2_findings.py`, `profile/test_examples_and_modes.py`, `profile/test_config_key_effect.py`. Commit memory was 2.4 GB at start; the gate passed at about 09:30 (RAM 11.3 GB, commit 10.9 GB, origin the worktree `src`), then the run queued for the only slot (limit 1), held by another session's `t032` (PID 66760, since 08:51). Next: the names of the failing and the stalled test.
+2. 10:17-10:57 step-1 set ran serially (874 collected): **855 passed, 4 skipped, 0 failed** up to 98%; the xdist `F` did not reproduce serially. Last finished test 10:50 `test_config_key_effect.py::test_every_read_rule_matches_some_key_of_the_profile`; the next, `test_changing_a_key_changes_its_owner_stage_input_and_no_other_stage` (loops every profile leaf and rebuilds every stage hash input; no storage-pool code), ran > 7 min until the 90-minute background limit killed the run (my slot holder PID 11548 gone, no process of mine left; 15 tests unreached). `git worktree add` refused by `tool_guard` (`git worktree` may only `list`), so the base is `.tmp/mf/base/src`: the worktree `src` with the 3 changed files from `git show 8a6d0610:` (`.tmp/mf/mkbase.py`; only diff vs `src`: those 3 files). Next: `.tmp/mf/seq.ps1` (SD1 control, hang bounds, mutants, config-key effect on redesign and base, `tests/storage -n 2 -v`).
+3. 11:05-11:58 `.tmp/mf/seq.ps1` (log `seq.log`, each step through `step1.ps1`): all green, results below. Scratch `.tmp/mf/base`, `.tmp/mb/mut` and every basetemp removed. Done.
+
+### Result and evidence (checks)
+
+| Check | Result |
+|---|---|
+| Step-1 set serial `-v` (`.tmp/mf/s1.log`), redesign | 855 passed, 4 skipped, **0 failed** of 874; killed at the 90-minute limit inside the slow test below (15 unreached, all run in A) |
+| Stall: `test_config_key_effect.py::test_changing_a_key_changes_its_owner_stage_input_and_no_other_stage` | **not a hang, pre-existing slowness**: redesign `-n 2 --durations` (`a.log`) **27 passed** in 1132.56 s, that call 1110.20 s; base `src` (`b.log`, origin `.tmp/mf/base/src`) **27 passed** in 850.37 s, that call 823.44 s. The test rebuilds every stage hash input per profile leaf; the code it runs is byte-identical (only the 3 storage files differ), so the gap is machine load. It explains the builder's "96% stall" (> 8 min). Not fixed here |
+| Unnamed xdist `F` at 8% (`s2.log`) | **not reproduced**: serial set 0 failed; `tests/storage -n 2 -v` (`f.log`) **717 passed, 4 skipped** in 636.86 s. No name was recorded, so a base comparison is impossible; it stays an unexplained one-off under `-n 2` load |
+| `test_map_unit_tickets.py` incl. the SD1 control (`c.log`) | **6 passed** in 26.29 s |
+| `tests/test_hang_bounds.py`, `PYTHONPATH` unset (`d.log`) | **23 passed** in 17.08 s |
+| Mutants M1-M7 (`.tmp/mb/mutants.py`, `e.log`) | **7 of 7 killed** by assertion failures (M1 `DID NOT RAISE Unsettled`, M2 `Left contains one more item: 0`, M3 `DID NOT RAISE Unsettled`, M4 `... None`, M5 `... 0`, M6 `'commit' not in ['returned', 'commit']` (the SD1 control), M7 `len(jobs)`). The script labels them `rc 2`: xdist exits 2 when `-x` stops the session, not a collection error (each line shows `N failed`) |
+| Configs sweep `test_examples_and_modes.py`, `cli/test_fix3_structure.py`, `cli/test_fix3x2_findings.py`, `test_unbounded_waits.py` | green inside the step-1 serial run |
+
+`not_run`: importer set (decision 493, PM at premerge); digest-pin suites (no pinned input changed); Linux runtime, CI. `git worktree add` refused by `tool_guard`; the base is the 3-file `git show` copy instead. Kept logs: `.tmp/mf/*.log` (s1 126 KB, f 204 KB), scripts `step1.ps1`, `seq.ps1`, `watch.ps1`, `mkbase.py`. No process of mine is running.
+
+### Handoff (checks)
+
+- **Current status:** every check of the build is green on the redesign; ready for the delta review. No source or test edited in this round.
+- **What was already done:** the step-1 set serially; the stall named and shown pre-existing on base (slow, 823 s base, 1110 s redesign); the xdist `F` not reproduced (serial and `-n 2`); SD1 control, hang bounds, 7 of 7 mutants killed.
+- **What the next agent must do:** the delta review of the redesign (`pool.py`, `completion.py`, `layer.py`, the ticket tests). PM: run the importer set at premerge with `-v` and a background limit well above 20 minutes for `test_config_key_effect.py`; consider a separate task for that test's runtime.
+- **What must not be repeated:** don't treat `test_changing_a_key_changes_its_owner_stage_input_and_no_other_stage` as a hang (14-19 min alone); don't run the step-1 set in one 90-minute background call when the slot may be held (the wait counts against the limit); `git worktree add` is refused for workers.

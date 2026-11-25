@@ -17,7 +17,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import hypothesis
 import pytest
+from hypothesis import strategies as st
 
 from curation import cancel
 from curation.storage import Storage
@@ -399,21 +401,19 @@ def test_a_unit_whose_window_ends_exactly_at_the_latching_event_never_runs(
     release, held = threading.Event(), threading.Event()
     ran: list[object] = []
     bounds: list[float | None] = []
-    calls: list[bool] = []  # prefetch: each `queued_due` call, True when made by the consumer (this thread)
+    calls: list[float] = []  # prefetch: each deadline the consumer (this thread) read from its load's ticket
     consumer = threading.get_ident()
     if path == "prefetch":
-        real_due = pool.queued_due
+        real_due = pool.queue_due
 
-        def spy(admitted: float) -> float:
-            calls.append(threading.get_ident() == consumer)
-            return real_due(admitted)
+        def spy(ticket: pool_mod.Ticket) -> float:
+            due = real_due(ticket)
+            if threading.get_ident() == consumer:
+                calls.append(due)
+            return due
 
-        monkeypatch.setattr(pool, "queued_due", spy)
-    settled = {
-        "map": lambda: not state.jobs and not state.running,
-        "read-ahead": lambda: not state.jobs and not state.running,
-        "prefetch": lambda: not all(calls),  # the worker's start check ran: the load was refused
-    }[path]
+        monkeypatch.setattr(pool, "queue_due", spy)
+    settled = lambda: not state.jobs and not state.running  # noqa: E731 - the take ran: the unit was refused
     refused_at: list[int] = []
 
     def first(condition: threading.Condition) -> None:
@@ -434,8 +434,8 @@ def test_a_unit_whose_window_ends_exactly_at_the_latching_event_never_runs(
             with pytest.raises(Unsettled):  # cd428aa0: each action ran once and returned 'too late'
                 owner()
         assert ran == []
-        # the consumer's bound for a refused load is the expiry it recorded, never a re-read of the pool's latches
-        assert not any(calls[refused_at[0] :])
+        # every deadline the consumer reads after the refusal is the latched expiry itself, final (SD4)
+        assert all(due == EDGE_ADMISSION + WINDOW for due in calls[refused_at[0] :])
     finally:
         release.set()
         clock.frozen = False
@@ -511,7 +511,7 @@ def test_the_queued_deadline_matches_a_direct_simulation_for_every_short_event_s
 ) -> None:
     """Every sequence of up to four worker events with gaps of half, one or two windows or ending exactly at the
     unit's own cutoff (`EDGE`, a float sum), and an admission after any event at any of three offsets, from the
-    rounding-prone base time: `queued_due` equals the simulation."""
+    rounding-prone base time: the ticket's deadline, driven by `_Workers.renew`, equals the simulation."""
     clock = _install(monkeypatch, _Clock(), pool_mod)
     edge = -1.0  # marker: the event lands at exactly `admitted + WINDOW`
     steps, offsets = (0.5 * WINDOW, WINDOW, JUMP, edge), (0.0, 0.5 * WINDOW, EDGE_ADMISSION - EDGE_PROGRESS)
@@ -521,11 +521,12 @@ def test_the_queued_deadline_matches_a_direct_simulation_for_every_short_event_s
             for after, offset in itertools.product(range(1, length + 2), offsets):
                 clock.now = EDGE_PROGRESS
                 state = pool_mod._Workers(1, "reference", WINDOW)
-                state.running = 1  # a worker is busy throughout: nothing drains the latches
                 events, admitted, valid = [clock.now], -1.0, True
+                ticket = pool_mod.Ticket("reference")
                 for k, gap in enumerate(gaps):
                     if k + 1 == after:
                         admitted = clock.now + offset
+                        _admit(state, ticket, admitted)
                     if gap == edge:
                         valid = valid and admitted >= 0 and admitted + WINDOW > clock.now
                         clock.now = admitted + WINDOW
@@ -536,36 +537,66 @@ def test_the_queued_deadline_matches_a_direct_simulation_for_every_short_event_s
                     events.append(clock.now)
                 if after == length + 1:
                     admitted = clock.now + offset
+                    _admit(state, ticket, admitted)
                 if not valid:
                     continue  # the admission must come before the next event, and an `EDGE` after it
                 expected = _reference_due(events, admitted, after, WINDOW)
-                assert state.queued_due(admitted) == expected, (gaps, after, offset)
+                assert state.queue_due(ticket) == expected, (gaps, after, offset)
+                assert len(state.live) == (ticket.expired is None)  # a latched ticket left `live` once
                 checked += 1
     assert checked > 300
 
 
-def test_a_drained_pool_drops_its_latches(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The latch list holds one entry per gap within a busy period and is cleared when the pool drains."""
-    clock = _install(monkeypatch, _Clock(), pool_mod)
-    pool = BoundedPool(1, "drain", map_timeout_s=WINDOW, teardown_timeout_s=1)
-    state = pool._state
-    release, held, release2, held2 = (threading.Event() for _ in range(4))
-    try:
-        pool.submit(_hold, held, release)
-        assert held.wait(5)
-        pool.submit(_hold, held2, release2)
-        began = clock.now
-        clock.now += JUMP
-        release.set()
-        assert held2.wait(5)
-        with state.condition:  # the holder's end latched the gap while a job was still queued
-            assert state.lapse_to == [clock.now] and state.lapse_from == [began]
-        release2.set()
-        with state.condition:
-            _until(state.condition, lambda: not state.running and not state.jobs)
-            assert state.lapse_from == [] and state.lapse_to == []
-    finally:
-        release.set()
-        release2.set()
-        clock.frozen = False
-        pool.close()
+def _admit(state: pool_mod._Workers, ticket: pool_mod.Ticket, admitted: float) -> None:
+    """White-box admission at a chosen time (test-only: `submit` stamps the clock and starts a worker thread)."""
+    ticket.admitted = admitted
+    state.live.append(ticket)
+
+
+_GAPS = (
+    0.25 * WINDOW,
+    0.5 * WINDOW,
+    WINDOW,
+    JUMP,
+    -1.0,
+)  # test-only; -1.0: exactly at the newest ticket's cutoff
+_FRACTIONS = (0.0, 0.5, 0.99)  # test-only: where an admission falls inside the coming gap
+
+
+@hypothesis.settings(
+    derandomize=True, max_examples=300, deadline=None, database=None
+)  # the derandomized `ci` shape
+@hypothesis.given(
+    st.lists(
+        st.tuples(st.sampled_from(_GAPS), st.booleans(), st.sampled_from(_FRACTIONS)), min_size=1, max_size=16
+    )
+)
+def test_every_ticket_deadline_matches_the_simulation_over_longer_interleavings(
+    plan: list[tuple[float, bool, float]],
+) -> None:
+    """Several tickets admitted between up to 16 worker events: each ticket's deadline equals the direct simulation,
+    latched tickets left `live`, and `live` stays in admission order."""
+    clock = _Clock()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(pool_mod, "time", clock)
+        clock.now = EDGE_PROGRESS
+        state = pool_mod._Workers(1, "property", WINDOW)
+        events: list[float] = [clock.now]
+        tickets: list[tuple[pool_mod.Ticket, int]] = []
+        for gap, admit, fraction in plan:
+            span = WINDOW if gap < 0 else gap
+            if admit:
+                ticket = pool_mod.Ticket("property")
+                _admit(state, ticket, clock.now + fraction * span)
+                tickets.append((ticket, len(events)))
+            if gap < 0:
+                clock.now = (
+                    max(clock.now, tickets[-1][0].admitted + WINDOW) if tickets else clock.now + WINDOW
+                )
+            else:
+                clock.now = events[-1] + gap
+            state.renew()
+            events.append(clock.now)
+        for ticket, after in tickets:
+            assert state.queue_due(ticket) == _reference_due(events, ticket.admitted, after, WINDOW)
+        assert [t for t, _ in tickets if t.expired is None] == list(state.live)

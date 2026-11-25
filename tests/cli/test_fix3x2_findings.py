@@ -512,7 +512,8 @@ def test_r3_prefetch_release_ranks_hostile_failures_without_their_code() -> None
     """T-030 item 10, R3: the owner `rank` in the `prefetch` `finally` (`storage/layer.py`): a hostile load error
     and a hostile orphan close are ranked on the consumer thread without their code."""
     import contextlib
-    from concurrent.futures import ThreadPoolExecutor
+
+    from curation.storage.pool import BoundedPool
 
     class Orphan:
         def close(self) -> None:
@@ -526,9 +527,8 @@ def test_r3_prefetch_release_ranks_hostile_failures_without_their_code() -> None
         time.sleep(0.05)  # depth 3: item 2 was submitted with items 0 and 1, before this failure
         raise _hostile()
 
-    pool = ThreadPoolExecutor(2)
-    # T-MAPTO: the double's queued-load deadline (its loads start at once: no gap ever latches an expiry)
-    pool.queued_due = lambda admitted: admitted + 5.0  # type: ignore[attr-defined]
+    # T-MAPTO decision 498: a real pool, since a prefetch load's ticket is admitted by the pool that queues it
+    pool = BoundedPool(2, "r3-prefetch", map_timeout_s=5.0, teardown_timeout_s=0.3)
     layer = SimpleNamespace(
         settings=SimpleNamespace(
             map_timeout_s=5.0, teardown_timeout_s=0.3, read=SimpleNamespace(prefetch_shards=3)
@@ -544,7 +544,7 @@ def test_r3_prefetch_release_ranks_hostile_failures_without_their_code() -> None
         HOOKS.clear()
         error, on_owner, elapsed = _owner_raise(generator.close)
     finally:
-        pool.shutdown(wait=False)
+        pool.close()
     assert on_owner == [] and elapsed < 0.2
     notes = [n for n in _notes(error) if isinstance(n, str)]
     assert any(n.startswith("releasing prefetched values failed: ") for n in notes), notes
