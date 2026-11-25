@@ -15,10 +15,12 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, NoReturn
+
+from curation import cancel, teardown
 
 from . import scoring
 from .adapters import get_adapter
@@ -273,18 +275,54 @@ class VlmClient:
         self._pools: dict[str, ThreadPoolExecutor] = {}
         self._users = 0
         self._closed = False
+        # T-HANG F4a: the requests submitted and not finished, and those a dispatch gave up on at a stop's teardown
+        # cutoff (still running on their worker, recorded by `teardown.await_settled`, never waited for again)
+        self._live: set[Future[Outcome]] = set()
+        self._abandoned: set[Future[Outcome]] = set()
 
     # ---- public ---------------------------------------------------------------------------------------------
     def close(self) -> None:
-        """Return the leases' unused units, stop the pools (waiting for any task still running) and the transport."""
+        """Return the leases' unused units, stop the pools and the transport. A task still running is waited for with
+        no cutoff until a stop is recorded, then until stop + the published `runtime.teardown_timeout_s` (decision
+        467); a request a dispatch abandoned is never waited for, and its pool is not joined (T-HANG F4a)."""
         with self._lock:
             self._closed = True
             pools, self._pools = dict(self._pools), {}
-        for pool in pools.values():
-            pool.shutdown(wait=True, cancel_futures=True)
-        self._release_leases()
-        if self._owns_transport:
-            self._transport.close()
+            running = [f for f in self._live if f not in self._abandoned]
+            held = bool(self._abandoned)
+        try:
+            for pool in pools.values():
+                pool.shutdown(wait=False, cancel_futures=True)
+            seconds = cancel.teardown_seconds()
+            teardown.await_settled(
+                "VLM client",
+                "requests at close",
+                lambda: all(f.done() for f in running),
+                lambda: cancel.stop_cutoff(seconds),
+            )
+            if not held:  # every task is done: joining the idle workers returns at once, as before
+                for pool in pools.values():
+                    pool.shutdown(wait=True)
+        finally:
+            self._release_leases()
+            if self._owns_transport:
+                self._transport.close()
+
+    def _track(self, future: Future[Outcome]) -> None:
+        with self._lock:
+            self._live.add(future)
+        future.add_done_callback(self._settled)
+
+    def _settled(self, future: Future[Outcome]) -> None:
+        """A request future's done callback: forget it, then wake the owners waiting on `cancel.publications`."""
+        with self._lock:
+            self._live.discard(future)
+            self._abandoned.discard(future)
+        teardown.wake(future)
+
+    def _abandon(self, futures: Iterable[Future[Outcome]]) -> None:
+        with self._lock:
+            self._abandoned.update(f for f in futures if not f.done())
 
     def _release_leases(self) -> None:
         for lease in self._leases.values():
@@ -375,13 +413,16 @@ class VlmClient:
     def dispatch(self, requests: Iterable[VlmRequest], *, buffer: int) -> Iterator[Dispatch]:
         """A sliding window over `requests` (T-RESOPT-VLM, decision 296): see `Dispatch`. On leaving the block, by
         any path, nothing more is sent and every request in flight is waited for (`Dispatch.drain`; a caller that
-        must keep those outcomes calls `drain` itself first)."""
+        must keep those outcomes calls `drain` itself first). A teardown cutoff a drain met is raised here, or named
+        on the error already leaving the block (T-HANG F4a)."""
         d = Dispatch(self, requests, buffer)
         with self._using():
             try:
                 yield d
-            finally:
-                d.drain()
+            except BaseException as exc:
+                teardown.exit_settled(exc, d.settle)
+                raise
+            d.settle()
 
     # ---- one request, errors caught ----------------------------------------------------------------------------
     def _guard(self, request: VlmRequest, *, probe: bool) -> Outcome:
@@ -1119,7 +1160,13 @@ class Dispatch:
     `stop()` pulls nothing more and drops the buffered requests (never admitted, never sent: `dropped` lists their
     positions); `drain()` also waits for every request in flight and returns the outcomes not yet yielded, so a
     caller can store every paid answer on any exit path. `peak` (per backend) and `idle_waits` (waits with a free slot
-    while the iterable still had requests and no probe gated them) are the in-flight log of decision 296."""
+    while the iterable still had requests and no probe gated them) are the in-flight log of decision 296.
+
+    T-HANG F4a: a request's own bound (`vlm.backends.<n>.timeout_s`) starts only at its send, after ledger admission
+    (storage I/O), so the owner never waits on it alone. Every wait for requests in flight has no cutoff until a stop
+    is recorded, then ends at stop + the published `runtime.teardown_timeout_s` (decision 467): the requests finished
+    by then are kept (yielded, or returned by `drain` for the caller to store), the others are abandoned (an
+    `Abandoned` row; their positions in `abandoned`) and `Cancelled` is raised. No clock or no stop: as before."""
 
     def __init__(self, client: VlmClient, requests: Iterable[VlmRequest], buffer: int) -> None:
         if isinstance(buffer, bool) or not isinstance(buffer, int) or buffer < 1:
@@ -1143,6 +1190,9 @@ class Dispatch:
         self._seen: set[str] = set()  # the backends this iterable has sent work to so far
         self.idle_waits = 0
         self.dropped: list[int] = []
+        self.abandoned: list[int] = []  # positions given up on at a teardown cutoff (never yielded)
+        self._seconds = cancel.teardown_seconds()  # the published command clock; None outside a command
+        self._cutoff: BaseException | None = None  # the teardown cutoff a drain met, raised by `settle`
 
     @property
     def buffered(self) -> int:
@@ -1170,8 +1220,8 @@ class Dispatch:
                 continue
             if self._idle():
                 self.idle_waits += 1
-            done, _ = wait(list(self._inflight), return_when=FIRST_COMPLETED)
-            for future in done:
+            self._await(every=False)
+            for future in [f for f in self._inflight if f.done()]:
                 self._finish(future)
 
     def stop(self) -> None:
@@ -1184,14 +1234,48 @@ class Dispatch:
     def drain(self) -> list[tuple[int, Outcome]]:
         self.stop()
         if self._inflight:
-            wait(list(self._inflight))
+            try:
+                self._await(every=True)
+            except (cancel.Cancelled, teardown.OperationCutoff) as cutoff:
+                # the settled outcomes are still returned (a caller stores every paid answer); `settle` raises it
+                self._cutoff = self._cutoff or cutoff
             for future in list(self._inflight):
                 self._finish(future)
         out = list(self._ready)
         self._ready.clear()
         return out
 
+    def settle(self) -> None:
+        """`drain` (its outcomes are dropped: a caller that keeps them drains first), then raise the teardown cutoff
+        a drain met."""
+        self.drain()
+        if self._cutoff is not None:
+            raise teardown.copy_diagnostic(self._cutoff)  # each caller raises its own copy (custody rule)
+
     # ---- internals ----------------------------------------------------------------------------------------------
+    def _await(self, *, every: bool) -> None:
+        """Wait for one (`every` False) or every request in flight. At the teardown cutoff the finished requests are
+        recorded (`_ready`) and the others abandoned, then the cutoff is raised."""
+        pending = list(self._inflight)
+        settled = all if every else any
+        try:
+            teardown.await_settled(
+                "VLM client",
+                "requests in flight",
+                lambda: settled(f.done() for f in pending),
+                lambda: cancel.stop_cutoff(self._seconds),
+            )
+        except (cancel.Cancelled, teardown.OperationCutoff):
+            for future in pending:
+                if future.done():
+                    self._finish(future)
+                else:
+                    pos, name, _, _ = self._inflight.pop(future)
+                    self._count[name] -= 1
+                    self.abandoned.append(pos)
+            self._c._abandon(pending)
+            raise
+
     def _fill(self) -> None:
         self._submit()
         while not self._stopped and not self._exhausted and self._buffered < self._buffer:
@@ -1250,6 +1334,7 @@ class Dispatch:
                 del q[k]
                 self._buffered -= 1
                 future = self._c._pool(name).submit(self._c._guard, request, probe=probe)
+                self._c._track(future)  # its completion wakes the owner waiting on `cancel.publications`
                 self._inflight[future] = (pos, name, request.role, probe)
                 self._count[name] += 1
                 self.peak[name] = max(self.peak[name], self._count[name])

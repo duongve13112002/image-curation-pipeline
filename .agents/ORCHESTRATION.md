@@ -141,7 +141,8 @@ In order:
 - With any other official delete command (section 2.3): use it with the exact ID.
 - Without one:
   - Codex: delete exactly the session file containing `SESSION_ID` under `~/.codex/sessions/`.
-  - Antigravity: `python -B -I tools/agent-workflow/agy_purge.py purge --job-id <JobId> --conversation-id <id>` (dry run), then again with `--delete`; exact ID of a finished job of this checkout only (decisions 73 and 91); never by hand in the shell. Orchestrator only: its worker refusal guards against accidental use, it is not an authorization boundary (a process that can write `.tmp/agy-work/_results/` can make it remove that one conversation); README "Antigravity conversation purge".
+  - Antigravity worker (`cli_worker.py --backend agy`): `cli_worker.py retire --name <n> --purge-transcript` deletes the conversation id recorded in its registry row (`agy_purge.purge_store`); a leftover `<cwd>/.agents/hooks.json` or `.agents/agy/` of an interrupted turn is reported, never deleted blindly.
+  - Antigravity script job: `python -B -I tools/agent-workflow/agy_purge.py purge --job-id <JobId> --conversation-id <id>` (dry run), then again with `--delete`; exact ID of a finished job of this checkout only (decisions 73 and 91); never by hand in the shell. Orchestrator only: its worker refusal guards against accidental use, it is not an authorization boundary (a process that can write `.tmp/agy-work/_results/` can make it remove that one conversation); README "Antigravity conversation purge".
   - Claude through the CLI (`claude -p`, its own session): delete exactly `<session_id>.jsonl` and its `<session_id>/` folder in the matching project folder under `~/.claude/projects/`.
   - Claude subagent (Agent tool, part of the orchestrator's session): **never delete by hand**; the transcript belongs to the running orchestrator session and Claude Code cleans it up by its retention period.
 - Safe deletion:
@@ -201,6 +202,8 @@ When there is something to evaluate (a task just finished, or a retest after a f
 5. When a QA agent finishes and the evaluation queue still has work, give it the next item at once, before it expires.
 
 ## 8. Assignment message templates (always say clearly to the agent)
+
+Antigravity (Gemini) briefs and prompts start with "Reply in English." (`agy.prompt_template`, `gemini_prompt_header.txt`); Gemini roles, slots and stop rules: PM_POLICY section 3 "Antigravity workers". A Gemini review is never the only review, and the PM greps every quote it cites before using a finding.
 
 ### 8.1 New task for an existing agent
 

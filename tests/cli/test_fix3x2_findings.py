@@ -440,6 +440,116 @@ def test_result_channel_release_ranks_hostile_failures_without_their_code() -> N
     assert notes[-1] == "releasing the result queue failed: _Hostile: ('received', '<_Index>'); kept"
 
 
+class _HostileCommand:
+    """TEST DOUBLE of `ExternalCommand` (T-HANG R1, R4): a command that timed out and reports two hostile failures."""
+
+    deadline = None
+    child = None
+    settled = True
+
+    def __init__(self, *_: object) -> None:
+        self.received = [_hostile(), _hostile()]
+
+    def limit_status(self, deadline: float) -> None: ...
+
+    def start(self, *_: object) -> None: ...
+
+    def kill(self) -> None: ...
+
+    def wait(self, *_: object, **__: object) -> bool:
+        return False
+
+    def seal(self, deadline: float) -> SimpleNamespace:
+        return SimpleNamespace(pid=7)
+
+    def failures(self) -> list[BaseException]:
+        HOOKS.clear()  # from here on, every hook is a call of received code
+        return list(self.received)
+
+
+def _owner_raise(call: Callable[[], object]) -> tuple[BaseException, list[str], float]:
+    start = time.monotonic()
+    try:
+        call()
+    except BaseException as error:  # noqa: BLE001 - the ranked public failure
+        on_owner = [name for tid, name in HOOKS if tid == threading.get_ident()]
+        return error, on_owner, time.monotonic() - start
+    raise AssertionError("the owner site did not raise")
+
+
+def _notes(error: BaseException) -> list[object]:
+    notes: list[object] = BaseException.__dict__["__dict__"].__get__(error)["__notes__"]
+    return notes
+
+
+def test_r1_sampler_stop_ranks_hostile_failures_without_their_code() -> None:
+    """T-030 item 10, R1: the owner `rank` of `UtilizationSampler.stop` (`timing.py`) renders from records."""
+    from curation.timing import UtilizationSampler
+
+    sampler = UtilizationSampler.__new__(UtilizationSampler)
+    sampler._command = _HostileCommand()  # type: ignore[assignment]
+    sampler._sealed = None
+    sampler._stop_deadline = None
+    sampler.teardown_timeout_s = 0.3
+    error, on_owner, elapsed = _owner_raise(lambda: sampler.stop(deadline=time.monotonic() + 0.3))
+    assert on_owner == [] and type(error) is _Hostile and elapsed < 0.2
+    assert "ending the GPU utilization sampler failed: _Hostile" in str(_notes(error)[-1])
+
+
+def test_r4_vram_probe_ranks_hostile_failures_without_their_code(monkeypatch: pytest.MonkeyPatch) -> None:
+    """T-030 item 10, R4: the owner `rank` of `devices._run` renders from records."""
+    from curation.gpu_pass import devices
+
+    monkeypatch.setattr(devices, "ExternalCommand", _HostileCommand)
+    monkeypatch.setattr(devices, "_record_probe", lambda end, deadline: SimpleNamespace(text=lambda: "probe"))
+    error, on_owner, elapsed = _owner_raise(lambda: devices._run(["probe"], 0.3, teardown_s=0.3))
+    assert on_owner == [] and type(error) is _Hostile and elapsed < 0.2
+    assert _notes(error)[-1] == "probe"
+    assert "ending the VRAM probe failed: _Hostile" in str(_notes(error)[-2])
+
+
+def test_r3_prefetch_release_ranks_hostile_failures_without_their_code() -> None:
+    """T-030 item 10, R3: the owner `rank` in the `prefetch` `finally` (`storage/layer.py`): a hostile load error
+    and a hostile orphan close are ranked on the consumer thread without their code."""
+    import contextlib
+
+    from curation.storage.pool import BoundedPool
+
+    class Orphan:
+        def close(self) -> None:
+            raise _hostile()
+
+    def load(item: int) -> object:
+        if item == 0:
+            return "received"
+        if item == 2:
+            return Orphan()  # loaded, never received: the producer closes it
+        time.sleep(0.05)  # depth 3: item 2 was submitted with items 0 and 1, before this failure
+        raise _hostile()
+
+    # T-MAPTO decision 498: a real pool, since a prefetch load's ticket is admitted by the pool that queues it
+    pool = BoundedPool(2, "r3-prefetch", map_timeout_s=5.0, teardown_timeout_s=0.3)
+    layer = SimpleNamespace(
+        settings=SimpleNamespace(
+            map_timeout_s=5.0, teardown_timeout_s=0.3, read=SimpleNamespace(prefetch_shards=3)
+        ),
+        lease=contextlib.nullcontext,
+        read_pool=pool,
+        _abandon=lambda: None,
+    )
+    generator = Storage.prefetch(layer, [0, 1, 2], load)  # type: ignore[arg-type]
+    try:
+        assert next(generator) == "received"
+        time.sleep(0.3)  # the producer fails on item 1, closes the orphan of item 2 and ends
+        HOOKS.clear()
+        error, on_owner, elapsed = _owner_raise(generator.close)
+    finally:
+        pool.close()
+    assert on_owner == [] and elapsed < 0.2
+    notes = [n for n in _notes(error) if isinstance(n, str)]
+    assert any(n.startswith("releasing prefetched values failed: ") for n in notes), notes
+
+
 def test_writer_fence_is_not_created_after_admission_closed(tmp_path: Path) -> None:
     """Class c member: a worker start held before its writer-fence file creates none once the forced exit closed
     child admission (`gpu_pass/custody.py`, `Slot.check_open`)."""

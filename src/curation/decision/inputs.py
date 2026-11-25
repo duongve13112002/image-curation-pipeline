@@ -33,8 +33,16 @@ from curation.flags.tables import rep_shard_id
 from curation.router import RouterError, RouterInputError, RouterPopulationError, RoutingReader
 from curation.router.run import RoutingProbe
 from curation.storage import ShardState, Storage, shard_id_for
-from curation.vlm.chunk_sets import chunk_set_status, chunk_shard_id, unknown_chunk_set_message
+from curation.vlm.chunk_sets import (
+    chunk_extent_digest,
+    chunk_extent_shard,
+    chunk_set_status,
+    chunk_shard_id,
+    unknown_chunk_set_message,
+)
+from curation.vlm.errors import VlmConfigError
 from curation.vlm.stage import build_queue
+from curation.vlm.stage_calibration import CalibrationError, VlmBinding
 from curation.vlm.stage_settings import TOP_CANDIDATE, CalibrationProbes
 from curation.vlm.stage_tables import CALLS_FILE
 from curation.vlm.stage_tables import STAGE as VLM_STAGE
@@ -192,6 +200,8 @@ class StorageDecisionInputs:
         lazy: Callable[[], tuple[ShardState, ShardState]] | None = None,
         routing: Callable[[RoutingReader], Callable[[], tuple[list[pa.Table], str]]] | None = None,
         routing_probe: RoutingProbe | None = None,
+        vlm_binding: VlmBinding | None = None,
+        vlm_stage_hash: Callable[[], str] | None = None,
     ) -> None:
         """`rep_stage_hash` is the stage hash S5 commits the representative table under for THIS profile (`rep_hash`,
         `flags/run.py`); the table is data-root wide, so it is read only when its state carries that hash (R-031).
@@ -208,6 +218,12 @@ class StorageDecisionInputs:
         self.store, self.source_ids, self.concepts = store, tuple(source_ids), concepts
         self._lazy = lazy
         self.chunk_set = chunk_set  # `vlm.stage.chunk_set`: required (no default), None is the unnamed layout
+        # T-VLMCAL F4: the profile's S7 binding (`cli/compose.decision_inputs` always gives it); None only in unit doubles
+        self.vlm_binding = vlm_binding
+        # fix round 1 (F1/G1): the S7 stage hash of this profile, computed on the first chunk read (an empty queue builds
+        # no S7 settings); `cli/compose.decision_inputs` always gives it, None only in unit doubles
+        self._vlm_stage_hash = vlm_stage_hash
+        self._s7_hash: str | None = None
         self.rep_stage_hash = rep_stage_hash
         self._relations = relations
         # one reader per run: the first read of the router index is checked and pinned, later reads must be that attempt
@@ -304,14 +320,69 @@ class StorageDecisionInputs:
     def _folder_sources(self) -> list[str]:
         return [s.id for s in self.concepts.sources]
 
+    def _s7_stage_hash(self) -> str | None:
+        if self._vlm_stage_hash is None:
+            return None
+        if self._s7_hash is None:
+            try:
+                self._s7_hash = self._vlm_stage_hash()
+            except (VlmConfigError, CalibrationError) as exc:
+                raise DecisionInputError(
+                    f"the S7 settings of this profile cannot be built to check its committed chunks ({exc}); fix the "
+                    "profile, run `route`, then decide"
+                ) from exc
+        return self._s7_hash
+
     def _chunk_states(self) -> list[ShardState]:
         """Chunk 0, 1, ... of the configured chunk set until a state is missing (a budget stop leaves the later chunks
-        absent). Another set's chunks are never read."""
+        absent). Another set's chunks are never read. Fix round 1 (F1/G1, F6): only the chunks below the extent the
+        latest S7 run committed, each under the stage hash the profile's S7 settings give now."""
         out: list[ShardState] = []
+        expected = None if self.vlm_binding is None else self.vlm_binding.hash_parts()
+        want = self._s7_stage_hash()
+        extent = None
+        if want is not None:
+            extent = self.store.read_state(VLM_STAGE, chunk_extent_shard(self.chunk_set))
+            if extent is None:
+                if self.store.read_state(VLM_STAGE, chunk_shard_id(self.chunk_set, 0)) is None:
+                    return out  # S7 never committed in this set: nothing to bind (an empty queue needs no answer)
+                raise DecisionInputError(
+                    f"the S7 chunks of chunk set {self.chunk_set!r} carry no extent record (written before T-VLMCAL fix "
+                    "round 1), so the chunks of the latest run cannot be told from older ones: run `route` again (stored "
+                    "answers are reused, no request is sent for them), then decide"
+                )
+            if extent.stage_hash != want:
+                raise DecisionInputError(
+                    f"the latest S7 run of chunk set {self.chunk_set!r} was committed under stage hash "
+                    f"{extent.stage_hash}, but this profile's S7 settings give {want} (a prompt, backend, image "
+                    "preparation, calibration group, file or use changed since): its probabilities are not this "
+                    "profile's. Run `route` again (stored answers are reused; only a request never answered is sent), "
+                    "then decide"
+                )
         while True:
-            state = self.store.read_state(VLM_STAGE, chunk_shard_id(self.chunk_set, len(out)))
+            if extent is not None and extent.input_digest == chunk_extent_digest(len(out)):
+                return out  # the latest run's queue ends here; a chunk past it is an earlier, longer run's
+            shard = chunk_shard_id(self.chunk_set, len(out))
+            state = self.store.read_state(VLM_STAGE, shard)
             if state is None:
                 return out
+            parts = state.parts() or {}
+            if expected is not None and {k: parts.get(k) for k in expected} != expected:
+                # T-VLMCAL F4: S8 binds rows by call and content id, so a chunk of another calibration (a collection run,
+                # another fit) would be consumed as if it were this profile's; refuse it instead
+                raise DecisionInputError(
+                    f"S7 chunk {shard!r} was written with calibration {parts.get('calibration') or 'unrecorded'} "
+                    f"(use digest {parts.get('calibration_use') or 'unrecorded'}); the profile binds "
+                    f"{expected['calibration']} under 'adjudicate': run `route` again (stored answers are reused, no "
+                    "request is sent), then decide"
+                )
+            if want is not None and state.stage_hash != want:
+                raise DecisionInputError(
+                    f"S7 chunk {shard!r} (index {len(out)}) was committed under stage hash {state.stage_hash}, this "
+                    f"profile's S7 settings give {want}: the latest run stopped before rebuilding it (for example on the "
+                    "call budget). Run `route` again to finish it (stored answers are reused; raise vlm.budget_calls if the "
+                    "budget stopped it), then decide"
+                )
             out.append(state)
 
     def global_digest(self) -> str:

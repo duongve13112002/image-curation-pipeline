@@ -30,8 +30,11 @@ RUN_ID = "pin-run"
 PIN_FIT_JSON = "sha256:c97461d48401107cc28d3f858214921aa60b5752f1c1638095c3794c57596907"
 PIN_OVERLAY = "sha256:1d77a7f75f80be3f7bc732b7bfac6c7c96a8bcb26d7b1b646b91e8760b42f4dd"
 PIN_CALIBRATOR_POSIX = "sha256:602fbad4f7b333bb1b8149b15e0e7dc99ddc535ac587a088f67132b8b62b32ad"
-PIN_CONFIG_HASH = "sha256:04a9de4cd0903af200fe401c654c9e919bb5b2d04ca914ceca0ffd4ad244f405"
-PIN_STAGE_INPUTS = "sha256:e84a893b9cfc0c60e32d2df58252caead6ad5e72ea7276d3d79a2924dc9c0de6"
+# re-measured after the merge of main `6e04c563`. The d000ed3a values were `04a9de4c...` and `e84a893b...`. The same
+# probe-on profile with main's identity changes undone (T-VLMCAL keys removed, decision 480 credential name restored)
+# gives exactly those values again (tasks/active/T-032.md, "D1 build, step 2"), so the move is main's alone.
+PIN_CONFIG_HASH = "sha256:27c5ab3067a7e3f5030e9d3d9adab3e8fef575a05972f65372a688547b59f040"
+PIN_STAGE_INPUTS = "sha256:3f5bc7418201e681a0415e44c8b1e57fffd67f173c7be5a46195884f37f62c95"
 
 
 def _sha(data: bytes) -> str:

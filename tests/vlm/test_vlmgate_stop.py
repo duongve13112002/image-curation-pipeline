@@ -109,4 +109,5 @@ def test_a_stop_during_the_routing_reads_of_an_empty_queue_is_the_interruption(
         by_name = compose.run_steps([step], parallel=False, teardown_s=5.0)
     (out,) = by_name["S7 vlm"]
     assert out.status == oc.FAILED and out.detail.startswith(compose.INTERRUPTED)
-    assert (double.count, closes) == (0, [1])
+    # T-VLMCAL fix round 2 (P3-3): an empty queue sends nothing, so S7 builds no client and none is left to close
+    assert (double.count, closes) == (0, [])

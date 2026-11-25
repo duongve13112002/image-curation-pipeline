@@ -15,18 +15,29 @@ import pytest
 from curation.decision import DecisionSettings
 from curation.fit.probe import destination_probe
 from curation.profile import Config, FrozenDict, load_profile, thaw
-from profile_helpers import REPO, set_path
+from profile_helpers import READY_VALUES, REPO, set_path
 
-# sha256 of `stage_hash_input("S8")` at e1300ca5 (`.tmp/f1/ids.py`)
+# T-VLMCAL (decision 513): `decision_inputs` composes only an adjudicating profile (`cli/compose.py`, the `collect`
+# refusal), so the reader-wiring tests use main's ready binding: `adjudicate` with its test-only well-formed digest
+# (`profile_helpers.READY_VALUES`, as main's own tests do). No calibration file is read: the reader is replaced.
+ADJUDICATE = {
+    "vlm__stage__calibration_use": READY_VALUES["vlm.stage.calibration_use"],
+    "vlm__stage__calibration_sha256": READY_VALUES["vlm.stage.calibration_sha256"],
+}
+
+# sha256 of `stage_hash_input("S8")` of the probe-free baseline. First measured at e1300ca5 (`.tmp/f1/ids.py`); since the
+# merge of main `6e04c563`, these are main's own values, because T-VLMCAL (decision 513) put `vlm.stage.calibration_use` and
+# `calibration_sha256` into the S8 identity. Measured on main's bytes and on the merged tree with the same probe
+# (tasks/active/T-032.md, "D1 build, step 2"): equal, so a probe-off profile adds nothing to main's S8 input.
 S8_INPUT = {
-    "configs/curation.example.yaml": "sha256:7a9af7a3f3e450b735ecb074d6c821946ab79c223e16e2fe4afcdfce8895594c",
-    "configs/curation.dev.example.yaml": "sha256:ab331d7ddd61fc5766cba5eea24e1d06002768006cd6c8bfabd17fffceeac47c",
-    "configs/curation.server.proposal.yaml": "sha256:5d55fef0a89b7ab60f17370c85ef560bc37bd8b82fad07944d36d7875b9ab937",
-    "configs/curation.dev.e2elarge.yaml": "sha256:f3c23bfec54ba208bc8365e932d17aaa3124e00f77e3edf0ecc97b97fbe95b43",
+    "configs/curation.example.yaml": "sha256:66d55fce9814aafa441df25b3cfc8948f8f6544868ccd864dbedba59ffd9813e",
+    "configs/curation.dev.example.yaml": "sha256:a3e70a68e42cc75a10d36961a49b01030878a3cb519aa5bf5e9fa3881c6aa4eb",
+    "configs/curation.server.proposal.yaml": "sha256:c6505ce5960e7d010af87673f98d55c6fd8331f2380379982416e040ca188820",
+    "configs/curation.dev.e2elarge.yaml": "sha256:5f68c246f46d38c425f8dac879e6eff0468b5b63ca2bdb86ce26f33dc786b633",
 }
 E2E = "configs/curation.dev.e2elarge.yaml"  # the shipped profile whose S8 settings load (no S8 sentinel)
-E2E_STAGE = "sha256:3dca2a7e4b2dcc14b3ac33c9d24140d1513760d5e5d7c2137aad9473e8b67263"  # at e1300ca5
-E2E_CONFIG = "sha256:7695f8023efbeca51d903c500073512901554b0b70747c35d2fde34f055d811d"  # at e1300ca5
+E2E_STAGE = "sha256:e4025a53c5d6480870084880ca9c34bc917d53a922172c2a31061f8719652cc1"  # main 6e04c563
+E2E_CONFIG = "sha256:e809b17f3e328391bed8562fa5bbc75cfbd659497c8b8cf1eb83738c206e5382"  # main 6e04c563
 
 
 def _load(name: str) -> Config:
@@ -115,7 +126,7 @@ def test_the_s8_reader_gets_the_profile_probe_identity(
     from curation.router import RouterSettings
     from curation.router.run import probe_identity
 
-    config = _with(_load(E2E), concepts__probe__enabled=enabled)
+    config = _with(_load(E2E), concepts__probe__enabled=enabled, **ADJUDICATE)
     seen: dict[str, Any] = {}
     monkeypatch.setattr(decision_mod, "StorageDecisionInputs", lambda *a, **k: seen.update(k))
     ds, concepts = DecisionSettings.from_config(config), ConceptsSettings.from_config(config)
@@ -137,7 +148,10 @@ def test_eager_decide_reads_no_router_value_that_s6_or_the_fit_owns(
     from curation.router import RouterConfigError, RouterSettings
 
     config = _with(
-        _load(E2E), concepts__probe__enabled=enabled, router__precision_target=Sentinel("fit_from_gt")
+        _load(E2E),
+        concepts__probe__enabled=enabled,
+        router__precision_target=Sentinel("fit_from_gt"),
+        **ADJUDICATE,
     )
     with pytest.raises(RouterConfigError, match="precision_target"):
         RouterSettings.from_config(config)

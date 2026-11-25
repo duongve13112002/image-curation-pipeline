@@ -9,6 +9,7 @@ use the real reader: one over the view on a store without a decode index (a refu
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -26,6 +27,8 @@ from curation.flags import FlagsSettings, rep_hash
 from curation.profile import load_profile
 from curation.storage import Storage
 from curation.storage.posix import PosixBackend
+from curation.vlm.stage import expected_stage_hash
+from curation.vlm.stage_settings import StageSettings, vlm_binding_of
 from profile_helpers import make_root
 
 
@@ -292,10 +295,14 @@ def test_the_shared_composition_hands_the_reader_what_decide_hands_it(
         return "reader"
 
     monkeypatch.setattr("curation.decision.StorageDecisionInputs", reader)
-    sentinel = object()
+    # the S7 stage hash is built against the store's project root
+    sentinel = SimpleNamespace(project_root=root.resolve())
     assert decision_inputs(sentinel, config, ds, concepts) == "reader"
     store, rest, kwargs = seen[0]
     assert store is sentinel and rest == (["a", "f"], concepts)
+    # T-VLMCAL: the S7 binding of the profile, and (fix round 1, F1/G1) a lazy S7 stage hash that is this profile's
+    stage_hash = kwargs.pop("vlm_stage_hash")
+    assert stage_hash() == expected_stage_hash(StageSettings.from_config(config, root.resolve()))
     assert kwargs == {
         "chunk_set": ds.chunk_set,
         "rep_stage_hash": rep_hash(FlagsSettings.from_config(config)),
@@ -304,6 +311,7 @@ def test_the_shared_composition_hands_the_reader_what_decide_hands_it(
         "routing": None,
         # T-032 fix round 1 (RV2-3): the profile's probe identity, None while its probe is off
         "routing_probe": None,
+        "vlm_binding": vlm_binding_of(config),
     }
     assert adopted_states(sentinel, config, concepts) is None  # the profile lists no adopted stage
     assert decision_inputs(sentinel, config, ds, concepts, "given-hash") == "reader"

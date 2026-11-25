@@ -37,7 +37,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote, urljoin, urlsplit
 
-from curation import fspath
+from curation import fspath, teardown
 from curation.profile.paths import secret_may_travel
 
 from .artifacts import inspect_file, sha256_of_open_file
@@ -405,9 +405,12 @@ class _Heartbeat:
         self._thread.start()
         return self
 
-    def __exit__(self, *exc: object) -> None:
+    def __exit__(self, kind: object, value: BaseException | None, tb: object) -> None:
         self._stop.set()
-        self._thread.join()
+        # a stalled mount can hold the touch: the join is bounded by the command clock (T-HANG G5)
+        teardown.exit_settled(
+            value, lambda: teardown.join_in_command(self._thread, "model fetch", "claim heartbeat")
+        )
 
     def _run(self) -> None:
         while not self._stop.wait(self._period):

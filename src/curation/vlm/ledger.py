@@ -472,11 +472,12 @@ class Lease:
             return count
         try:
             admission = self._reserve(request_id, kind)
-        except Exception:
+        except BaseException as exc:  # T-HANG G7: a stop or exit must wake the peers too
             with self._cond:
                 self._refilling = False
                 self._cond.notify_all()
-            if count is not None:  # an early refill: this attempt holds its unit; the next empty draw raises
+            # an early refill: this attempt holds its unit and the next empty draw raises; a terminal one propagates
+            if count is not None and isinstance(exc, Exception):
                 return count
             raise
         with self._cond:

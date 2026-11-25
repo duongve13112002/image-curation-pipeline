@@ -27,7 +27,7 @@ from curation.ground_truth.silver_agent_labels import read_agent_labels
 from curation.storage import Storage
 from curation.storage.keys import shard_id_for
 
-from .artifacts import info_with_hashes, planned_artifact_hashes, write_artifacts
+from .artifacts import bind_artifact_values, info_with_hashes, planned_artifact_hashes, write_artifacts
 from .cal_inputs import load_cal_inputs
 from .cal_settings import CalSettings, overlay_view
 from .cv_settings import CvSettings
@@ -564,6 +564,8 @@ def run_fit(
     scope = sorted(inputs.info.get("scenarios") or scenario_ids)
     # RR1: a cut on the scale of an artifact this run replaces is released, so the hash it will write is needed now
     replaced = planned_artifact_hashes(results, run_id, md_rel)  # empty unless a result carries an artifact
+    # T-VLMCAL: the VLM file is adopted with its digest and `adjudicate`, so report, record and overlay carry all three
+    results = bind_artifact_values(results, replaced)
     previous, merged = check_overlay(overlay, root, results, [md_rel], scope, operating, replaced)
     # the overlay cites this record and the loader compares the two: the old overlay is valid only against the old one
     old_record = {name: _read_bytes(evidence / name) for name in (REPORT_MD, REPORT_JSON)}

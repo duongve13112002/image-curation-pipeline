@@ -89,6 +89,13 @@ def _value_of(scratch: Path, parent: str, override: dict[str, Any], dotted: str)
 @pytest.mark.parametrize("name", PROFILES)
 @pytest.mark.parametrize("mode", MODES)
 def test_each_profile_loads_in_every_run_mode(name: str, mode: str, scratch: Path) -> None:
+    if mode == "decide":
+        # T-VLMCAL (decision 513): the shipped e2elarge profiles are collection profiles (`calibration_use: collect`,
+        # digest `fit_from_gt`); `decide` runs only on the fit overlay that sets the fitted file, its digest and
+        # `adjudicate`, so the profile alone is refused, naming the digest key
+        with pytest.raises(ProfileError, match=r"vlm\.stage\.calibration_sha256"):
+            load_profile(f"configs/{name}", project_root=REPO, mode=mode)
+        return
     config = load_profile(f"configs/{name}", project_root=REPO, mode=mode)
     assert (config.get("runtime.teardown_timeout_s"), config.get("storage.map_timeout_s")) == (0.3, 1.7)
     refused = _child(scratch, name, dict.fromkeys(CLOCKS, "deploy_required"), mode)
@@ -225,9 +232,12 @@ def test_a_fit_overlay_that_adopts_nothing_changes_no_value(scratch: Path) -> No
         _set(held, key, value)
         _set(expected, key, value)
     (scratch / "held.yaml").write_text(yaml.safe_dump(held, sort_keys=False), encoding="utf-8")
-    for mode in ("score", "route", "decide", "apply"):
+    for mode in ("score", "route", "apply"):
         got = load_profile(scratch / "held.yaml", project_root=REPO, mode=mode)
         assert dict(thaw(got.values)) == expected, mode
+    # T-VLMCAL (decision 513): with no VLM file adopted the chain is still a collection profile, so `decide` refuses it
+    with pytest.raises(ProfileError, match=r"vlm\.stage\.calibration_sha256"):
+        load_profile(scratch / "held.yaml", project_root=REPO, mode="decide")
 
 
 # (key, a non-default value the profile accepts, a value it refuses): the Configuration audit rows of T-E2ELARGE-cfg

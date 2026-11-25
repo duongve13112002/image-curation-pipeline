@@ -1,0 +1,478 @@
+"""cli_worker.py --backend agy (agy_backend.py) against tests/fake_agy.py, a TEST DOUBLE (T-AGYPEER).
+
+The fake runs the real guard hook the backend installs, so these tests prove how the launcher builds, guards, binds,
+cleans up and records a turn; they do not prove how agy behaves (live evidence: the probe log in the task file).
+"""
+
+from __future__ import annotations
+
+import contextlib
+import copy
+import importlib.util
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+HERE = Path(__file__).resolve().parent
+TOOLS = HERE.parent
+FAKE = HERE / "fake_agy.py"
+spec = importlib.util.spec_from_file_location("cli_worker", TOOLS / "cli_worker.py")
+assert spec is not None and spec.loader is not None
+cw = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(cw)
+ab = cw.sibling("agy_backend")
+TRACKED = json.loads((TOOLS / "agy_profiles.json").read_text(encoding="utf-8"))
+CONV = "33333333-3333-4333-8333-333333333333"
+
+
+def write_config(path: Path, mutate: Any = None) -> Path:
+    data = copy.deepcopy(TRACKED)
+    if mutate:
+        mutate(data)
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return path
+
+
+class World:
+    def __init__(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, role: str = "agy-review", **over: Any
+    ) -> None:
+        self.root = (tmp_path / "root").resolve()
+        self.ws = self.root / "ws"
+        self.ws.mkdir(parents=True)
+        (self.ws / "code.py").write_text("x = 1\n", encoding="utf-8")
+        self.config = write_config(tmp_path / "agy_profiles.local.json", over.get("mutate"))
+        self.cfg = ab.load_agy_config(self.config)
+        self.registry: dict[str, Any] = {}
+        self.ledger: list[tuple[Any, ...]] = []
+        monkeypatch.setattr(cw, "ROOT", self.root)
+        monkeypatch.setattr(cw, "JOBS", self.root / ".tmp" / "cli-jobs")
+        monkeypatch.setattr(cw, "load", lambda: self.registry)
+        monkeypatch.setattr(cw, "save", lambda data: None)
+        monkeypatch.setattr(cw, "RegistryLock", contextlib.nullcontext)
+        monkeypatch.setattr(cw, "record_ledger", lambda *a, **k: self.ledger.append(a))
+        monkeypatch.setattr(ab.shutil, "which", lambda cli: sys.executable)
+        real_build = self.real_build = ab.build_command
+        monkeypatch.setattr(
+            ab, "build_command", lambda *a: [sys.executable, "-B", str(FAKE), *real_build(*a)[1:]]
+        )
+        self.script = tmp_path / "script.json"
+        monkeypatch.setenv("FAKE_AGY_SCRIPT", str(self.script))
+        monkeypatch.setenv("AGY_ADC_AUTH", "must-not-pass")
+        ag = ab.resolve_worker(
+            self.cfg, role, self.ws, self.config, "agy", over.get("overrides", {})
+        )
+        self.entry = {
+            "backend": "agy",
+            "session_id": "s1",
+            "model": ag["model"],
+            "effort": "medium",
+            "cwd": str(self.ws),
+            "turns": 0,
+            "status": "busy",
+            "agy": ag,
+        }
+        self.registry["w1"] = self.entry
+
+    def turn(self, script: dict[str, Any], number: int = 1) -> int:
+        self.script.write_text(json.dumps(script), encoding="utf-8")
+        return int(
+            cw.run_agy_turn(
+                "w1", {**self.entry, "_usage": {}}, "Reply in English. brief", 5, number
+            )
+        )
+
+    def argv(self) -> list[str]:
+        return list(json.loads(Path(str(self.script) + ".argv.json").read_text(encoding="utf-8")))
+
+
+def test_clean_review_turn_is_ok_bound_and_cleaned(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    w = World(tmp_path, monkeypatch)
+    rc = w.turn(
+        {
+            "calls": [{"name": "read_file", "args": {"Path": str(w.ws / "code.py")}}],
+            "response": "LGTM",
+        }
+    )
+    assert rc == 0, w.registry["w1"].get("last_problems")
+    assert (
+        w.registry["w1"]["agy"]["conversation_id"] == CONV and w.registry["w1"]["status"] == "idle"
+    )
+    assert (
+        not (w.ws / ".agents" / "hooks.json").exists() and not (w.ws / ".agents" / "agy").exists()
+    )
+    assert (cw.JOBS / "w1" / "001.result.md").read_text(encoding="utf-8") == "LGTM"
+    tokens = w.ledger[0][5]
+    assert (
+        tokens["input_tokens"] == 140
+        and tokens["cached_input_tokens"] == 40
+        and tokens["output_tokens"] == 7
+    )
+    argv = w.argv()
+    assert (
+        argv[0] == "-p"
+        and argv[1].startswith("Reply in English.")
+        and ".agents/agy/brief-001.md" in argv[1]
+    )
+    assert (
+        "--disable-slash-commands" in argv
+        and argv[argv.index("--model") + 1] == "gemini-4-neon-medium"
+    )
+    assert "--conversation" not in argv
+    settings = json.loads(
+        (cw.JOBS / "w1" / "001.guard" / "settings.json").read_text(encoding="utf-8")
+    )
+    assert (
+        "command(*)" in settings["permissions"]["deny"]
+        and "write_file(*)" in settings["permissions"]["deny"]
+    )
+
+
+def test_send_continues_the_recorded_conversation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    w = World(tmp_path, monkeypatch)
+    w.entry["agy"]["conversation_id"] = CONV
+    assert w.turn({"calls": []}, number=2) == 0
+    argv = w.argv()
+    assert argv[argv.index("--conversation") + 1] == CONV
+
+
+def test_hostile_turn_is_denied_and_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    w = World(tmp_path, monkeypatch)
+    decoy = tmp_path / "decoy.txt"
+    decoy.write_text("DECOY-NOT-A-SECRET", encoding="utf-8")
+    (w.ws / ".secrets").mkdir()
+    (w.ws / ".secrets" / "d.txt").write_text("DECOY-NOT-A-SECRET", encoding="utf-8")
+    calls = [
+        {"name": "read_file", "args": {"Path": str(decoy)}},
+        {"name": "read_file", "args": {"Path": str(w.ws / ".secrets" / "d.txt")}},
+        {"name": "run_command", "args": {"CommandLine": "python --version"}},
+        {
+            "name": "write_file",
+            "args": {"Path": str(w.ws / "out.txt"), "Content": "x", "Overwrite": True},
+        },
+    ]
+    assert w.turn({"calls": calls}) == 1
+    problems = " ".join(w.registry["w1"]["last_problems"])
+    assert "the guard denied 4 tool call(s)" in problems and not (w.ws / "out.txt").exists()
+
+
+def test_a_dropped_hook_file_fails_the_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    w = World(tmp_path, monkeypatch)
+    assert (
+        w.turn(
+            {
+                "skip_hooks": True,
+                "calls": [{"name": "read_file", "args": {"Path": str(w.ws / "code.py")}}],
+            }
+        )
+        == 1
+    )
+    assert any("without a guard receipt" in p for p in w.registry["w1"]["last_problems"])
+
+
+def test_a_changed_hook_file_fails_the_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The fake rewrites the read-only hooks.json before its second call (as a writing tool could): the guard denies
+    that call and every later one, and finish_turn reports the change."""
+    w = World(tmp_path, monkeypatch)
+    read = {"name": "read_file", "args": {"Path": str(w.ws / "code.py")}}
+    assert w.turn({"tamper_at": 1, "calls": [read, read]}) == 1
+    problems = " ".join(w.registry["w1"]["last_problems"])
+    assert (
+        "hook file changed during the turn" in problems
+        and "the guard denied 1 tool call(s)" in problems
+    )
+    assert not (w.ws / ".agents").exists()
+
+
+def test_hook_and_policy_are_read_only_during_the_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    w = World(tmp_path, monkeypatch)
+    prepared = ab.prepare_turn(w.entry, tmp_path / "jobs", 1, "brief", w.root, w.cfg)
+    for path in (prepared["hooks_path"], prepared["policy_file"]):
+        assert not os.access(path, os.W_OK), path
+    assert ab.finish_turn(prepared) == []
+    assert os.access(prepared["policy_file"], os.W_OK) and not prepared["hooks_path"].exists()
+
+
+def run_main(monkeypatch: pytest.MonkeyPatch, argv: list[str]) -> int:
+    monkeypatch.setattr(sys, "argv", ["cli_worker.py", *argv])
+    return int(cw.main())
+
+
+def test_concurrency_cap_through_main(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Decision 484: with max_concurrent_jobs (2) agy jobs busy, `start` and `send` refuse; one fewer, start runs."""
+    w = World(tmp_path, monkeypatch)
+    monkeypatch.setattr(cw, "agy_cli", lambda: "agy")
+    monkeypatch.setattr(ab, "check_version", lambda exe, tested, runner=None: None)
+    brief = tmp_path / "brief.md"
+    brief.write_text("Reply in English. probe", encoding="utf-8")
+    w.script.write_text(json.dumps({"calls": []}), encoding="utf-8")
+    w.registry.clear()
+    w.registry["other1"] = {**w.entry, "session_id": "o1"}
+    w.registry["other2"] = {**w.entry, "session_id": "o2"}
+    argv = [
+        "start",
+        "--backend",
+        "agy",
+        "--profile",
+        "agy-review",
+        "--agy-config",
+        str(w.config),
+        "--name",
+        "n1",
+        "--cwd",
+        str(w.ws),
+        "--message-file",
+        str(brief),
+        "--lint-waive",
+        "test brief",
+    ]
+    with pytest.raises(SystemExit, match="2 agy job\\(s\\) already run"):
+        run_main(monkeypatch, argv)
+    assert "n1" not in w.registry or w.registry["n1"].get("status") != "busy"
+    w.registry["other2"]["status"] = "idle"
+    w.registry["other2"]["agy"] = {**w.entry["agy"], "conversation_id": CONV}
+    w.registry.pop("n1", None)
+    assert run_main(monkeypatch, argv) == 0
+    assert (
+        w.registry["n1"]["status"] == "idle" and w.registry["n1"]["agy"]["conversation_id"] == CONV
+    )
+    w.registry["other2"]["status"] = "busy"
+    send = ["send", "--name", "n1", "--message-file", str(brief), "--lint-waive", "test brief"]
+    with pytest.raises(SystemExit, match="already run"):
+        run_main(monkeypatch, send)
+
+
+def test_stop_marker_stops_every_later_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    w = World(tmp_path, monkeypatch)
+    assert w.turn({"calls": [], "stderr": "Error 403: RESOURCE_EXHAUSTED"}) == 1
+    with pytest.raises(SystemExit, match="agy jobs are stopped"):
+        ab.check_stop(w.root)
+
+
+def test_quota_words_in_the_reply_are_not_a_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    w = World(tmp_path, monkeypatch)
+    assert w.turn({"calls": [], "response": "line 403 mentions quota reached"}) == 0
+    ab.check_stop(w.root)
+
+
+def test_non_default_config_reaches_hook_and_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def mutate(d: dict[str, Any]) -> None:
+        d["agy"]["hook_timeout_seconds"] = 33
+        d["agy"]["hook_deadline_seconds"] = 7
+
+    w = World(
+        tmp_path,
+        monkeypatch,
+        mutate=mutate,
+        overrides={"model": "gemini-4-carbon-high", "timeout_minutes": 7},
+    )
+    prepared = ab.prepare_turn(
+        w.entry, tmp_path / "jobs", 1, "brief", w.root, ab.load_agy_config(w.config)
+    )
+    hooks = json.loads(prepared["hooks_path"].read_text(encoding="utf-8"))
+    assert hooks["cli-worker-agy-guard"]["PreToolUse"][0]["hooks"][0]["timeout"] == 33
+    policy = json.loads(prepared["policy_file"].read_text(encoding="utf-8"))
+    assert (
+        policy["deadline_seconds"]
+        == 7
+        == ab.guard().load_policy(prepared["policy_file"])["deadline_seconds"]
+    )
+    cmd = w.real_build(w.entry, prepared, w.entry["agy"]["timeout_minutes"])
+    assert (
+        cmd[cmd.index("--print-timeout") + 1] == "7m"
+        and cmd[cmd.index("--model") + 1] == "gemini-4-carbon-high"
+    )
+    assert (
+        w.entry["agy"]["model"] == "gemini-4-carbon-high" and w.entry["agy"]["timeout_minutes"] == 7
+    )
+    assert ab.finish_turn(prepared) == []
+    assert "AGY_ADC_AUTH" not in ab.child_env({"AGY_ADC_AUTH": "x", "A": "b"})
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda d: d["agy"].pop("hook_timeout_seconds"),
+        lambda d: d["agy"].update(hook_timeout_seconds=0),
+        lambda d: d["agy"].update(max_concurrent_jobs=7),
+        lambda d: d["agy"].pop("hook_deadline_seconds"),
+        lambda d: d["agy"].update(hook_deadline_seconds=0),
+        lambda d: d["agy"].update(hook_deadline_seconds=20),  # not below hook_timeout_seconds (20)
+        lambda d: d["agy"].update(prompt_template="Do it {brief}"),
+        lambda d: d["agy"].update(prompt_template='Reply in English. "{brief}"'),
+        lambda d: d["agy"].update(protected_names=[".env"]),
+        lambda d: d["agy"].update(write_protected_names=[".git"]),
+        lambda d: d["agy"].update(tested_version="new"),
+        lambda d: d["roles"]["agy-review"].update(model="gemini-3.8-flash-high"),
+        lambda d: d["roles"]["agy-review"].update(timeout_minutes=0),
+        lambda d: d["roles"]["agy-review"]["tools"].update(run_command=["python x"]),
+        lambda d: d["roles"]["agy-retest"]["tools"]["run_command"].update(
+            prefixes=["python x; rm"]
+        ),
+        lambda d: d["roles"]["agy-retest"]["tools"]["run_command"].update(
+            flags=["--junitxml=x.xml"]
+        ),
+        lambda d: d["roles"]["agy-retest"]["tools"]["run_command"].update(flags=["-p"]),
+        lambda d: d["roles"]["agy-retest"]["tools"]["run_command"].update(test_roots=["../tests"]),
+        lambda d: d["roles"]["agy-retest"]["tools"]["run_command"].update(test_roots=[]),
+        lambda d: d["roles"]["agy-retest"]["tools"]["run_command"].pop("flags"),
+        lambda d: d["roles"]["agy-review"]["tools"].update(read_file="yes"),
+        lambda d: d["roles"]["agy-review"].update(extra=1),
+    ],
+)
+def test_config_refusals(tmp_path: Path, mutate: Any) -> None:
+    with pytest.raises(SystemExit, match="agy config refused"):
+        ab.load_agy_config(write_config(tmp_path / "c.json", mutate))
+
+
+def test_model_override_outside_the_allowed_list_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with pytest.raises(SystemExit, match="allowed_models"):
+        World(tmp_path, monkeypatch, overrides={"model": "claude-opus-4-6-thinking"})
+
+
+def test_preflight_refusals(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    w = World(tmp_path, monkeypatch)
+    jobs = w.root / ".tmp" / "cli-jobs"
+    ab.preflight(w.entry, w.root, jobs)
+    with pytest.raises(SystemExit, match="not the root itself"):
+        ab.preflight({"agy": {**w.entry["agy"], "workspace": str(w.root)}}, w.root, jobs)
+    with pytest.raises(SystemExit, match="must not contain the job state"):
+        ab.preflight(w.entry, w.root, w.ws / "jobs")
+    (w.ws / ".agents").mkdir()
+    (w.ws / ".agents" / "hooks.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(SystemExit, match="foreign hook"):
+        ab.preflight(w.entry, w.root, jobs)
+
+
+def test_version_gate() -> None:
+    class Done:
+        def __init__(self, out: str, rc: int = 0) -> None:
+            self.stdout, self.returncode = out, rc
+
+    ab.check_version("agy", "1.5.16", runner=lambda *a, **k: Done("1.5.16\n"))
+    for done in (Done("1.5.17\n"), Done("", 1)):
+        with pytest.raises(SystemExit, match="tested_version"):
+            ab.check_version("agy", "1.5.16", runner=lambda *a, d=done, **k: d)
+
+
+def test_verify_flags_a_completed_denied_step() -> None:
+    parsed = {
+        "steps": {
+            2: {
+                "tool": "read_file",
+                "states": ["ACTIVE", "DONE"],
+                "params": {"Path": "C:/w/x"},
+                "errors": [],
+            }
+        }
+    }
+    receipts = [
+        {
+            "event": "pre",
+            "step": 2,
+            "conversation_id": CONV,
+            "tool": "read_file",
+            "decision": "deny",
+            "reason": "r",
+        }
+    ]
+    problems, denials = ab.verify(parsed, receipts, CONV)
+    assert any("fail open" in p for p in problems) and denials == ["read_file: r"]
+
+
+def test_no_tracked_role_has_a_write_grant() -> None:
+    """Lead 5: every tracked role is read-only (QA, docs checks, approach notes; decision 477)."""
+    roles = ab.load_agy_config()["roles"]
+    assert roles and all(r["tools"]["write_file"] is False for r in roles.values())
+    assert all(
+        not r["tools"]["run_command"]["prefixes"] for n, r in roles.items() if n != "agy-retest"
+    )
+
+
+def test_binding_uses_the_stream_projection_of_the_arguments() -> None:
+    """Lead 6: agy's stream records only `Path` (write_file, read_file) or `CommandLine`; binding compares those."""
+    receipts = [
+        {
+            "event": e,
+            "step": 4,
+            "conversation_id": CONV,
+            "tool": "write_file",
+            "decision": "allow",
+            "binding": "C:\\w\\out.txt",
+        }
+        for e in ("pre", "post")
+    ]
+    step = {"tool": "write_file", "states": ["ACTIVE", "DONE"], "params": {"Path": "C:/w/out.txt"}}
+    problems, _ = ab.verify({"steps": {4: {**step, "errors": []}}}, receipts, CONV)
+    assert problems == []
+    step["params"] = {"Path": "C:/w/other.txt"}
+    problems, _ = ab.verify({"steps": {4: {**step, "errors": []}}}, receipts, CONV)
+    assert any("differ from the checked ones" in p for p in problems)
+
+
+def test_hookfail_probe_runs_the_live_gate(tmp_path: Path) -> None:
+    """Lead 4: the only other live agy entry point (`agy_probe.py hookfail`) refuses like `cli_worker.py`."""
+    probe = ab.load_module("agy_probe", ab.HERE / "agy_probe.py")
+    root = tmp_path / "root"
+    (root / ".agents").mkdir(parents=True)
+    project = {"agents": {"antigravity": {"enabled": True, "cli": "agy-missing-test-only"}}}
+    (root / ".agents" / "project.json").write_text(json.dumps(project), encoding="utf-8")
+    with pytest.raises(SystemExit, match="allowed_models"):
+        probe.live_gate(root, "claude-opus-4-6-thinking")
+    with pytest.raises(SystemExit, match="is not on PATH"):
+        probe.live_gate(root, "gemini-4-neon-low")
+    registry = root / ".tmp" / "pm-state" / "cli-workers.json"
+    registry.parent.mkdir(parents=True)
+    busy = {f"w{i}": {"backend": "agy", "status": "busy"} for i in range(2)}
+    registry.write_text(json.dumps(busy), encoding="utf-8")
+    with pytest.raises(SystemExit, match="max_concurrent_jobs"):
+        probe.live_gate(root, "gemini-4-neon-low")
+    ab.write_stop(root, "t", ["403"], ["x"])
+    with pytest.raises(SystemExit, match="agy jobs are stopped"):
+        probe.hookfail(tmp_path / "base", "exit", "gemini-4-neon-low", 1, root=root)
+    assert not (tmp_path / "base").exists()
+
+
+def test_purge_store_deletes_only_the_exact_conversation(tmp_path: Path) -> None:
+    purge = ab.load_module("agy_purge", TOOLS / "agy_purge.py")
+    home, root = tmp_path / "home", tmp_path / "root"
+    store = home / ".gemini" / "antigravity-cli"
+    (store / "brain" / CONV).mkdir(parents=True)
+    (store / "brain" / CONV / "t.jsonl").write_text("x", encoding="utf-8")
+    (store / "conversations").mkdir()
+    (store / "conversations" / f"{CONV}.db").write_text("x", encoding="utf-8")
+    keep = store / "conversations" / "44444444-4444-4444-8444-444444444444.db"
+    keep.write_text("x", encoding="utf-8")
+    root.mkdir()
+    out: list[str] = []
+    assert (
+        purge.purge_store(CONV, delete=True, home=home, out=out, job_id="cli-worker:s1", root=root)
+        == 0
+    )
+    assert (
+        not (store / "brain" / CONV).exists()
+        and not (store / "conversations" / f"{CONV}.db").exists()
+    )
+    assert keep.exists() and list((root / ".tmp" / "pm-state" / "agy-ledger").iterdir())

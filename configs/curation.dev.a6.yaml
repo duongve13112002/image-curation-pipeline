@@ -4,6 +4,11 @@ schema_version: 1
 extends: curation.dev.fitted.yaml
 status: ready
 purpose: smoke
+runtime:
+  # decision 472: smoke-only; 0.3 s refused the GPU worker exit in attempt 2 (S2); the run measures and records the actual teardown
+  # decision 502: 10 s refused it too (seen at 10.016 s on composite_receives_single-2, VRAM release about 8-10 s
+  # from 1 s samples, tasks/active/T-002b-A6.md "Widening, step 3"); 30 s is about 3x that, smoke-only, not a measurement
+  teardown_timeout_s: 30
 input:
   sources:   # scenario sc-ecfe7ff9aab100fb as printed by the build; crawl directory of the finished build
     - {id: a6, root: data/a6-gt-split_folder-1/ground_truth/sc-ecfe7ff9aab100fb/crawl-5acc0aeddfd144c8, mode: folder, concept_csv: auto, info_root: null}
@@ -14,7 +19,9 @@ storage:
   read: {parallel_reads: 4, prefetch_shards: 2, range_read_mb: 8}
   write: {shard_target_mb: 64, parallel_writes: 4, orphan_min_age_s: 3600}
   # stopgap (decision 468): the whole-map bound of 1.7 s refused the 1,417-file build; 60 s is an estimate
-  # (about 240 files/s measured once, so about 6 s, times 10), smoke-only, measured in this run
+  # (about 240 files/s measured once, so about 6 s, times 10), smoke-only, measured in this run; since decision
+  # 468 the key bounds one unit (an item or load from its start, fixed; a source step; queued work, renewed by a
+  # same-pool worker start or end only while still live)
   map_timeout_s: 60
 paths: {thumb_long_side: 256, thumb_jpeg_quality: 85}
 features: {working_size_long_side: 512}

@@ -271,6 +271,22 @@ def purge(
         results = open_results(stack, root)
         read_done(results, job_id)  # unfinished first: its result is not even parsed
         check_ownership(read_result(results, job_id), job_id, canonical)
+    return purge_store(canonical, delete=delete, home=home, out=out, job_id=job_id, root=root)
+
+
+def purge_store(
+    conversation_id: str,
+    *,
+    delete: bool,
+    home: Path,
+    out: list[str],
+    job_id: str,
+    root: Path = ROOT,
+) -> int:
+    """Delete one conversation's store entries after the caller proved ownership: `purge` from a script job's result
+    file, `cli_worker.py retire --purge-transcript` from the registry entry of an agy worker (T-AGYPEER)."""
+    canonical = canonical_uuid(conversation_id)
+    with ExitStack() as stack:
         try:
             store = anchored.open_chain(stack, str(home), STORE_PARTS)
         except anchored.NotFound as exc:

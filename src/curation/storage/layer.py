@@ -16,6 +16,7 @@ from collections import deque
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from concurrent.futures import Future
 from contextlib import contextmanager
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from typing import IO, Any, TypeVar
@@ -41,7 +42,7 @@ from .keys import (
     validate_prefix,
 )
 from .object_store import ObjectBackend, build_client
-from .pool import BoundedPool, Counters, Unsettled, detached_failure
+from .pool import BoundedPool, Counters, Ticket, Unsettled, converted_failure
 from .posix import PosixBackend
 from .probe import CapabilityRecord
 from .scratch import ScratchCache, entry_name, mark_progress
@@ -61,6 +62,16 @@ from .state import FileEntry, ShardState, state_key
 
 T = TypeVar("T")
 R = TypeVar("R")
+S = TypeVar("S")
+
+
+@dataclass(slots=True)
+class _Load:
+    """One prefetch load: its pool ticket (admission, latched queue expiry, take) and its seal (publication) time,
+    monotonic; written under `cancel.publications`. Its window is `storage.map_timeout_s` from the take, fixed."""
+
+    ticket: Ticket
+    sealed: float | None = None
 
 
 def _resolve_dir(project_root: Path, text: str, what: str) -> Path:
@@ -559,46 +570,169 @@ class Storage:
 
     def prefetch(self, items: Sequence[T], load: Callable[[T], R]) -> Generator[R, None, None]:
         """Transfer results in order. Only the producing lane releases values the caller never received."""
-        deadline = time.monotonic() + self.settings.map_timeout_s
+        # `storage.map_timeout_s` bounds each unit, never the whole stream (decision 468): one source step from its own
+        # call, one load from its own start (a fixed deadline), a load still queued in the shared read pool from its
+        # own admission (renewed by an actual worker start or end there only while it is still live; an expired queue
+        # is latched and the load never runs), and the producer between units from that phase's start. A load sealed
+        # inside its window stops its deadline; handing it to the consumer is the producer's own phase (review F7).
+        # Every producer phase is checked in the section that replaces it or publishes its head, never before a
+        # wait (review F14). A
+        # load or step sealed after its own cutoff is refused whenever it is observed (the producer closes a refused
+        # value). Consumer think time is no unit. The consumer and release waits also end at the first
+        # recorded stop plus `runtime.teardown_timeout_s` (T-HANG); the release keeps an earlier consume cutoff.
+        window = self.settings.map_timeout_s
+        teardown = self.settings.teardown_timeout_s
         depth = self.settings.read.prefetch_shards
         ready: deque[R] = deque()
+        loads: deque[_Load] = deque()  # submitted loads the producer has not taken yet, in submission order
         stopped = False
         ended = False
         error: BaseException | None = None
         release_errors: list[BaseException] = []
+        stepping: float | None = None  # end of the producer's current source step
+        between: float | None = time.monotonic()  # start of the producer's phase outside a step or load wait
+        room = False  # the producer waits for the consumer to take a value
+        awaiting: float | None = None  # start of the producer's wait for the head load's future
+        gave_up: float | None = None  # the cutoff the consumer observed, if any
+
+        def timed(item: T, unit: _Load) -> R:
+            # The pool's take refused an expired queue (review F8) and fixed this load's deadline; an entry at or
+            # after it never loads (SD2): unsealed, so the producer refuses it as late.
+            with cancel.publications:
+                end = self.read_pool.queue_due(unit.ticket)
+                if time.monotonic() >= end:
+                    raise Unsettled(f"prefetch load entered after its cutoff {end}")
+            try:
+                return load(item)
+            finally:
+                with cancel.publications:
+                    unit.sealed = time.monotonic()
+                    cancel.publications.notify_all()  # an in-window seal stops this load's deadline (review F7)
+
+        def late(unit: _Load) -> bool:  # the caller holds `cancel.publications`
+            started = unit.ticket.started
+            return started is None or unit.sealed is None or unit.sealed > started + window
+
+        def leave(now: float) -> None:  # the caller holds `cancel.publications`
+            # The producer leaves its phase outside a step or load wait at `now`. The check sits in the section that
+            # would replace the phase's cutoff, so a stall between sections never erases an expired one (review F14).
+            if between is not None and now >= between + window:
+                raise Unsettled(f"prefetch producer phase overran its cutoff {between + window}")
+
+        def overran(unit: _Load, now: float) -> bool:  # the caller holds `cancel.publications`
+            # The head as the producer takes it at `now`: late in its own window, or sealed in it but taken after the
+            # handoff cutoff `due()` gave the consumer, `max(awaiting, sealed) + window` (the F14 class)
+            if late(unit) or unit.sealed is None:  # `late` is False only for a sealed load
+                return True
+            return awaiting is not None and now >= max(awaiting, unit.sealed) + window
+
+        def step(call: Callable[[], S]) -> S:
+            nonlocal stepping, between
+            with cancel.publications:
+                now = time.monotonic()
+                leave(now)
+                end = stepping = now + window
+                between = None
+                cancel.publications.notify_all()
+            try:
+                return call()
+            finally:
+                with cancel.publications:
+                    stepping, between = None, time.monotonic()
+                    if between > end:  # a terminal `StopIteration` or an error included (review F3)
+                        raise Unsettled(f"prefetch source step overran its cutoff {end}")
+
+        def due(begun: float) -> float:  # the caller holds `cancel.publications`; `begun`: this wait's start
+            bounds = [d for d in (stepping, None if between is None else between + window) if d is not None]
+            if loads:
+                head = loads[0]
+                # its own ticket: queued (renewed by a start or end in the pool only while live), latched, or taken
+                # (running, or sealed after its window: fixed); sealed in its window: the producer's handoff phase
+                if head.ticket.started is None or head.sealed is None or late(head):
+                    bounds.append(self.read_pool.queue_due(head.ticket))
+                elif awaiting is not None:
+                    bounds.append(max(awaiting, head.sealed) + window)
+            stop = cancel.first_stop()
+            if stop is not None:
+                bounds.append(stop + teardown)
+            return min(bounds, default=begun + window)  # no unit in force: the wait itself is one
 
         def produce() -> None:
-            nonlocal ended, error
+            nonlocal ended, error, between, room, awaiting
             pending: deque[Future[R]] = deque()
+            orphans: list[R] = []
             try:
                 with self.lease():
                     try:
-                        source = iter(items)
+                        source = step(lambda: iter(items))
                         exhausted = False
                         while not stopped:
                             while not exhausted and not stopped and len(pending) + len(ready) < depth:
                                 try:
-                                    item = next(source)
+                                    item = step(lambda: next(source))
                                 except StopIteration:
                                     exhausted = True
                                 else:
-                                    if not stopped:
-                                        pending.append(self.read_pool.submit(load, item))
+                                    # One registration section (decision 498, review F12, SD1): no load after a
+                                    # stop or the consumer's give-up, none from an expired producer phase or past
+                                    # the stop cutoff; the admission enters the queue and `loads` together.
+                                    with cancel.publications:
+                                        if stopped or gave_up is not None:
+                                            break
+                                        now = time.monotonic()
+                                        leave(now)
+                                        stop = cancel.first_stop()
+                                        if stop is not None and now >= stop + teardown:
+                                            raise Unsettled(
+                                                f"prefetch admission closed at the stop cutoff {stop + teardown}"
+                                            )
+                                        unit = _Load(Ticket("prefetch load"))
+                                        pending.append(self.read_pool.enqueue(unit.ticket, timed, item, unit))
+                                        loads.append(unit)
                             if pending:
-                                result = pending.popleft().result()
                                 with cancel.publications:
+                                    # the head load's own state bounds this wait: queued, running, or the
+                                    # handoff phase from now once it is sealed in its window
+                                    now = time.monotonic()
+                                    leave(now)
+                                    between, awaiting = None, now
+                                try:
+                                    result = pending.popleft().result()
+                                except BaseException as exc:
+                                    with cancel.publications:
+                                        now = time.monotonic()
+                                        refused = overran(loads.popleft(), now)
+                                        between, awaiting = now, None
+                                        if refused:
+                                            raise Unsettled("prefetch load failed after its cutoff") from exc
+                                    raise
+                                with cancel.publications:
+                                    now = time.monotonic()
+                                    refused = overran(loads.popleft(), now)
+                                    between, awaiting = now, None
+                                    if refused:
+                                        orphans.append(result)  # refused: the producer owns and closes it
+                                        raise Unsettled("prefetch load ended after its cutoff")
                                     ready.append(result)
                                     cancel.publications.notify_all()
+                                del result
                             elif exhausted:
                                 break
                             else:
                                 with cancel.publications:
+                                    leave(time.monotonic())
+                                    between, room = None, True
                                     while not stopped and len(ready) >= depth:
                                         cancel.publications.wait()
+                                    room = False
+                                    if between is None:
+                                        between = time.monotonic()
                     except BaseException as exc:
-                        error = detached_failure(exc)
+                        # Cancel first: no queued load starts while the diagnostic converts (review F20 QA, W12).
+                        for future in pending:
+                            future.cancel()
+                        error = converted_failure(exc)  # total (F22): the source failure is never replaced
                     finally:
-                        orphans: list[R] = []
                         for future in pending:
                             future.cancel()
                         for future in pending:
@@ -619,9 +753,9 @@ class Storage:
                                 if callable(close):
                                     close()
                             except BaseException as exc:
-                                release_errors.append(detached_failure(exc))
+                                release_errors.append(converted_failure(exc))  # total: every orphan is closed
             except BaseException as exc:
-                error = detached_failure(exc)
+                error = converted_failure(exc)
             finally:
                 with cancel.publications:
                     ended = True
@@ -631,21 +765,38 @@ class Storage:
         try:
             while True:
                 with cancel.publications:
+                    begun = time.monotonic()
                     while not ready and not ended:
-                        if not cancel.wait_due(cancel.publications, deadline):
+                        cutoff = due(begun)
+                        if not cancel.wait_due(cancel.publications, cutoff):
+                            gave_up, stopped = (
+                                cutoff,
+                                True,
+                            )  # one section: the producer admits nothing after it
                             self._abandon()
-                            raise Unsettled(f"unsettled prefetch at cutoff {deadline}")
+                            raise Unsettled(f"unsettled prefetch at cutoff {cutoff}")
                     if not ready:
                         return
                     result = ready.popleft()
+                    # The first take of a room wait ends it: the producer's next phase starts now. A later take in the
+                    # same wait never restarts that phase, so it never erases a binding cutoff (review F18).
+                    if room and between is None:
+                        between = time.monotonic()
                     cancel.publications.notify_all()
                 yield result
         finally:
             with cancel.publications:
                 stopped = True
                 cancel.publications.notify_all()
-                cutoff = min(deadline, time.monotonic() + self.settings.teardown_timeout_s)
+                # An early exit gives the producer the teardown from the first stop (or now, if earlier); after a
+                # consume cutoff it keeps that earlier cutoff, so a stuck producer is abandoned at once (review F5).
+                cutoff = time.monotonic() + teardown
+                if gave_up is not None:
+                    cutoff = min(cutoff, gave_up)
                 while not ended:
+                    stop = cancel.first_stop()
+                    if stop is not None:  # read on every wake: a later stop only moves it earlier
+                        cutoff = min(cutoff, stop + teardown)
                     if not cancel.wait_due(cancel.publications, cutoff):
                         self._abandon()
                         raise Unsettled(f"unsettled prefetch release at cutoff {cutoff}")
@@ -712,18 +863,36 @@ class Storage:
         return ReadOnlyView(backend, block)
 
     def read_ahead(self, name: str, action: Callable[[], R], clock: StopClock) -> Completion[R]:
-        record: Completion[R] = Completion(name, clock, time.monotonic() + self.settings.map_timeout_s)
+        pool, ticket = self.read_pool, Ticket(name)
 
         def leased() -> R:
             with self.lease():
+                # The record's entry check ran before the lease wait: the fixed take deadline is checked again here,
+                # the last point before the action (review F15); a refusal is sealed by `Completion.run` as a failure.
+                with cancel.publications:
+                    end, now = pool.queue_due(ticket), time.monotonic()
+                    if now >= end:
+                        raise Unsettled(f"unsettled {name}: action entered at {now}, after its cutoff {end}")
                 return action()
 
-        def cancelled(future: Future[None]) -> None:
+        def ended(future: Future[None]) -> None:
             if future.cancelled():
                 record.discard()
+                return
+            with (
+                cancel.publications
+            ):  # the ticket, never `future.exception()`: a done future, read without a wait
+                expired = ticket.expired
+            if expired is not None:  # refused at its take: the action never ran
+                record.refuse(expired)
 
-        future = self.read_pool.submit(record.run, leased)
-        future.add_done_callback(cancelled)
+        # One registration section (SD3): the record exists exactly when its unit is in the queue.
+        with cancel.publications:
+            record: Completion[R] = Completion(
+                name, clock, self.settings.map_timeout_s, partial(pool.queue_due, ticket)
+            )
+            future = pool.enqueue(ticket, record.run, leased)
+        future.add_done_callback(ended)
         return record
 
     def map_reads(

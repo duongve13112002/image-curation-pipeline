@@ -27,14 +27,16 @@ PINNED = {
 }
 
 
-# Full profile identity includes the deployment clocks. Decision 445 sets only the dev family. T-032 (decision 461)
-# adds the probe keys, which every shipped profile holds disabled, so `hashed_values` leaves them out and the full
-# identity keeps its `e1300ca5` value (fix round 1, RV2-2)
+# Full profile identity includes the deployment clocks (decision 445 sets only the dev family) and, since decision 480,
+# the user's credential file names and, since T-VLMCAL (decision 513), `vlm.stage.calibration_use` and
+# `calibration_sha256`; measured after T-VLMCAL with `config_hash()` (`.tmp/T-VLMCAL/pins.py`). T-032 (decision 461)
+# adds the probe keys, which every shipped profile holds disabled, so `hashed_values` leaves them out and these values
+# do not move (fix round 1, RV2-2).
 WITH_CLOCKS = {
-    "configs/curation.example.yaml": "sha256:1a99591cc426f6b626aa1da73201eede2a9795485ea250e888bfd5ed6d7f9071",
-    "configs/curation.dev.example.yaml": "sha256:46c25604d2459124bc657faa56b9479c91e7ce5eb1f48439857a9b9bd9c0dfa2",
-    "configs/curation.server.proposal.yaml": "sha256:8416c23f28ff1cc50fba1c0595f61ee38068b31e675290e34163f38e10f7668b",
-    "configs/curation.dev.e2elarge.yaml": "sha256:7695f8023efbeca51d903c500073512901554b0b70747c35d2fde34f055d811d",
+    "configs/curation.example.yaml": "sha256:132f058a07e65e6ee945751754c57a24f78f3043498b9347a2299d6db51adbc1",
+    "configs/curation.dev.example.yaml": "sha256:d0bb897d09ded5bfe4ad53da1dacf9db9d1d8855396f9fed844ec0b060bfa641",
+    "configs/curation.server.proposal.yaml": "sha256:f893c56e5f13948373c500f632e3b6b376633c04b5b86e13952c34d5cf47ebf8",
+    "configs/curation.dev.e2elarge.yaml": "sha256:e809b17f3e328391bed8562fa5bbc75cfbd659497c8b8cf1eb83738c206e5382",
 }
 # T-032: the keys added after 4abaf2a; with the probe off none of them reaches a hash
 LATER_KEYS = (
@@ -45,6 +47,22 @@ LATER_KEYS = (
     ("fit", "probe_confirm"),  # T-032 Part 3: hash-inert under `rule: precision` and while the probe is off
     ("fit", "false_clear_budget"),
 )
+
+# Decision 480 renamed the credential files after the 4abaf2a pins; the legacy check restores the earlier names, so
+# any other change still moves PINNED. The dev family already named the user's cloud key files (decisions 233, 236).
+PRE_480_BASE = {
+    ("vlm", "backends", "cloud_claude", "api_key_file"): ".secrets/anthropic.key",
+    ("vlm", "backends", "cloud_gemini", "api_key_file"): ".secrets/gemini.key",
+}
+PRE_480_DEV = {("model_store", "download", "token_key_file"): None}
+
+
+def _restore_pre_480(legacy: dict[str, Any], name: str) -> None:
+    for path, old in (PRE_480_DEV if "curation.dev." in name else PRE_480_BASE).items():
+        node = legacy
+        for part in path[:-1]:
+            node = node[part]
+        node[path[-1]] = old
 
 
 @pytest.mark.parametrize("name", sorted(PINNED))
@@ -79,6 +97,9 @@ def test_a_shipped_profile_is_eager_and_keeps_its_hash(name: str) -> None:
         for part in parents:
             node = node[part]
         assert leaf not in node
+    # T-VLMCAL keys came after the 4abaf2a pins; any other change still moves PINNED
+    del legacy["vlm"]["stage"]["calibration_use"], legacy["vlm"]["stage"]["calibration_sha256"]
+    _restore_pre_480(legacy, name)
     assert "sha256:" + hashlib.sha256(canonical_bytes(legacy)).hexdigest() == PINNED[name]
 
 
