@@ -34,6 +34,7 @@ from curation.router import RouterError, RouterInputError, RouterPopulationError
 from curation.storage import ShardState, Storage, shard_id_for
 from curation.vlm.chunk_sets import chunk_set_status, chunk_shard_id, unknown_chunk_set_message
 from curation.vlm.stage import build_queue
+from curation.vlm.stage_calibration import VlmBinding
 from curation.vlm.stage_settings import TOP_CANDIDATE, CalibrationProbes
 from curation.vlm.stage_tables import CALLS_FILE
 from curation.vlm.stage_tables import STAGE as VLM_STAGE
@@ -190,6 +191,7 @@ class StorageDecisionInputs:
         rep_stage_hash: str,
         lazy: Callable[[], tuple[ShardState, ShardState]] | None = None,
         routing: Callable[[RoutingReader], Callable[[], tuple[list[pa.Table], str]]] | None = None,
+        vlm_binding: VlmBinding | None = None,
     ) -> None:
         """`rep_stage_hash` is the stage hash S5 commits the representative table under for THIS profile (`rep_hash`,
         `flags/run.py`); the table is data-root wide, so it is read only when its state carries that hash (R-031).
@@ -205,6 +207,8 @@ class StorageDecisionInputs:
         self.store, self.source_ids, self.concepts = store, tuple(source_ids), concepts
         self._lazy = lazy
         self.chunk_set = chunk_set  # `vlm.stage.chunk_set`: required (no default), None is the unnamed layout
+        # T-VLMCAL F4: the profile's S7 binding (`cli/compose.decision_inputs` always gives it); None only in unit doubles
+        self.vlm_binding = vlm_binding
         self.rep_stage_hash = rep_stage_hash
         self._relations = relations
         # one reader per run: the first read of the router index is checked and pinned, later reads must be that attempt
@@ -305,10 +309,22 @@ class StorageDecisionInputs:
         """Chunk 0, 1, ... of the configured chunk set until a state is missing (a budget stop leaves the later chunks
         absent). Another set's chunks are never read."""
         out: list[ShardState] = []
+        expected = None if self.vlm_binding is None else self.vlm_binding.hash_parts()
         while True:
-            state = self.store.read_state(VLM_STAGE, chunk_shard_id(self.chunk_set, len(out)))
+            shard = chunk_shard_id(self.chunk_set, len(out))
+            state = self.store.read_state(VLM_STAGE, shard)
             if state is None:
                 return out
+            parts = state.parts() or {}
+            if expected is not None and {k: parts.get(k) for k in expected} != expected:
+                # T-VLMCAL F4: S8 binds rows by call and content id, so a chunk of another calibration (a collection run,
+                # another fit) would be consumed as if it were this profile's; refuse it instead
+                raise DecisionInputError(
+                    f"S7 chunk {shard!r} was written with calibration {parts.get('calibration') or 'unrecorded'} "
+                    f"(use digest {parts.get('calibration_use') or 'unrecorded'}); the profile binds "
+                    f"{expected['calibration']} under 'adjudicate': run `route` again (stored answers are reused, no "
+                    "request is sent), then decide"
+                )
             out.append(state)
 
     def global_digest(self) -> str:

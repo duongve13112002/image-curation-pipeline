@@ -168,3 +168,78 @@ Keys are exact per mode and model: all rows are `structured_answer`/Haiku, and t
 **Noticed, not done:**
 - T-032N `vlm_status.py` counts superseded stage versions.
 - 2,242 vs 6,726 own rows under one stage hash on c-run (repeated committed versions, not examined).
+
+## 6. Step 0 revision 1 (2026-11-25, Codex read SOUND WITH CHANGES; decision 513: build)
+
+Scope split, stated once: this build binds the **VLM** artifact (the observed defect) and adds the F6 name-collision check for every artifact. The router calibrator and router reference digest siblings (section 3 rows 3-4) follow the same design but are **not built here**: they add a required key to every router profile and to `router/calibrator.py`, a second migration; listed under `Noticed, not done` for a follow-up task. Their latent defect stays as section 2 says.
+
+- **F1 (P3, record fix).** Section 1, last bullet, corrected: T-E2ELARGE's 14,118 is the total of calls; the 9,252 held-out `CALIBRATION_MISSING` rows came from the first, incomplete fit (no candidate and keyword maps), so that route ran on the collection map. No code change.
+- **F2 (P2) profile transition.** `vlm.stage.calibration_use: collect | adjudicate` (enum, required, no default). The collection profile (`configs/curation.example.yaml`, `curation.dev.e2elarge.yaml`) is `collect`, names the identity file and holds `calibration_sha256: fit_from_gt`. When the VLM fit adopts a file it adopts **three values together** in its overlay: `vlm.stage.calibration_artifact` (name), `vlm.stage.calibration_sha256` (digest), `vlm.stage.calibration_use: adjudicate`. The parent stays the collection profile for refits and read-only replay (the refit guard `cal_settings.py:145` is kept). The digest sentinel is refused only in consuming modes: `profile/reads.py` skips `vlm.stage.calibration_sha256` while `calibration_use` is `collect`; S7 refuses a sentinel digest under `adjudicate`. `calibration_use` enters the S7 stage hash, so resumed chunks are rebuilt when it changes. Collect rows get the reason `CALIBRATION_COLLECT`; `CALIBRATION_MISSING` keeps only "no entry for this exact key".
+- **F3 (P2) digest.** The digest is the canonical-body hash fit already publishes (`fit/artifacts.py:11`, `planned_artifact_hashes`, the file's `sha256` member, `info.calibrator_artifacts`). S7 compares it with the loaded file's verified `sha256` member and refuses a mismatch naming the key, expected, actual and the file's `fit_id`. `fit/overlay.py` `_replaced_scale` also releases a held scale-bound cut when the held or adopted digest of the named artifact differs from the hash its record cites (renamed or copied artifacts), not only when this run rewrites that name. Migration is evidence-backed: a digest comes from a fit record's `info.calibrator_artifacts` (by script for the replay below), never typed.
+- **F4 (P2) deciding readers.** S7 writes `hash_parts` on each chunk state: `calibration` (file sha) and `calibration_use` (digest of the token). `StorageDecisionInputs` gets the active VLM binding (`vlm_binding`, built by `cli/compose.decision_inputs`) and refuses any committed chunk whose parts are absent or differ, eager and lazy alike (`_chunk_states` is the one chunk reader of S8 and of its digest). `decision_inputs` refuses a `collect` profile (`decide`, the review chains and the apply check consume decisions); fit replays do not go through it.
+- **F5 (P2) modes.** Under `adjudicate`, S7 requires an exact entry for **every** mode `expected_modes_of` allows per kind (was `any`); a `probe` backend needs both maps or a resolved `vlm.backends.<n>.logprobs`. Under `collect` the `any` check stays (nothing is consumed). Keys stay per mode and per model.
+- **F6 (P2) collisions.** `write_artifacts` refuses, before writing anything, two adopted artifacts of one name and any artifact named like the collection file (`vlm_collection_artifact`).
+
+**Configuration impact (revised)**
+
+| Value | Path | Validation | Example | Tests (override / refusal) | Literal class |
+|---|---|---|---|---|---|
+| Collection or adjudication | `vlm.stage.calibration_use` (new) | enum `collect`/`adjudicate`, required | `collect` in `curation.example.yaml`, `curation.dev.e2elarge.yaml`; `adjudicate` from the fit overlay | round trip from a collect parent / collect file under adjudicate refused; missing key refused | configurable |
+| VLM calibration digest | `vlm.stage.calibration_sha256` (new) | `sha256:` + 64 lowercase hex, or `fit_from_gt` | `fit_from_gt`; fit overlay value | fitted digest loads / mismatch refused; sentinel under adjudicate refused at load and in S7 | artifact-bound |
+| Artifact names | `vlm.stage.calibration_artifact`, `fit.vlm_artifact` (existing) | existing + F6 collision | existing | F6 regression | configurable |
+
+Retained literals: `CALIBRATION_COLLECT`, `USE_COLLECT`/`USE_ADJUDICATE`, `VLM_DIGEST_KEY`, `VLM_USE_KEY`, hash-part names `calibration`/`calibration_use`: protocol-bound. `COLLECT_FIT_ID`: artifact-bound.
+
+**Tests (extended).** T1 round trip from a collection parent: real `fit_vlm`-shaped result through `bind_artifact_values` and the overlay merge; adopted values hold name, digest and `adjudicate`; S7 on those settings gives `ok` rows with `p_present`, 0 sends. T2 adjudicate profile without the overlay (sentinel digest): refused by `check_mode('route')` and by S7 settings. T3 collect file under adjudicate: refused. T4 digest mismatch (valid fitted file of another fit): refused naming the key and `fit_id`. T5 (F3) a held VLM cut whose record cites another hash than the held digest is released. T6 (F4) S8 refuses a chunk committed under another binding; `decision_inputs` refuses `collect`. T7 (F5) probe backend with one mode's map refused under adjudicate. T8 (F6) colliding names refused before any write. T9 collect rows carry `CALIBRATION_COLLECT`. T10 Hypothesis property on the digest validator. Pins kept: `calibration_key_of` == `calibration_key`; T-E2ESRC not-adopted.
+
+**Re-adjudication (step 7).** Offline, 0 calls: a script under `.tmp/T-VLMCAL/` reads c-cal's committed `vlm_calls` (read-only), loads `vlm_calibration_fitted.json` through the new bound loader with the digest from fit `e2e-cal-vlm2b`'s record, applies the S7 calibration rule per row (the stage's own `calibration_key` and `Calibration.calibrate`), checks unique call IDs, and writes a Parquet plus counts by kind and mode under `runs/vlmcal-readj/`. Conditional development evidence (decision 505); the D1 cache-miss gate belongs to the later D1 run.
+
+**Progress.**
+- Step 1 done: revision written; next tests T1-T10.
+- Steps 2-3: code in `vlm/stage_calibration.py`, `stage_settings.py`, `stage.py`, `stage_tables.py`, `profile/model.py`, `profile/reads.py`, `decision/inputs.py`, `cli/compose.py`, `fit/artifacts.py`, `fit/run.py`, `fit/overlay.py`, `fit/owned.py`, `configs/curation.example.yaml`; new `tests/vlm/test_vlmcal_binding.py` 10 passed; `tests/vlm` 9 expected failures (custom docs unbound, F5 semantics), fixed; the three files 91 passed. Next: fit/decision/profile/cli sets.
+- Step 7: `.tmp/T-VLMCAL/readj.py` (read-only on c-cal, 0 calls): digest from `runs/e2elarge/evidence/e2e-cal-vlm2b/fit_result.json` `info.calibrator_artifacts` = file `sha256:a7569f43…1181`, bound under `adjudicate`; 147 committed `vlm_calls` chunk states (all stage hash `12d65a4c…`), 9,396 rows = 9,396 unique call IDs; re-adjudicated `ok`: own 2,234, candidate 5,326, keyword 1,836, all `structured_answer`, 0 `CALIBRATION_MISSING`. Output `runs/vlmcal-readj/{vlm_calls_readj.parquet,counts.tsv}`. The Step 0 figure 38,184 was a physical file scan counting superseded versions.
+- Step 6: mypy win32 and linux on the 12 changed src files: `Success: no issues found in 12 source files` (both). Ruff: 4 I001 and 4 format findings fixed by Edit; the recheck is in the handoff.
+- Step 8: docs `docs/stages/S7-vlm.md`, `docs/rules/VLM_VERIFIER_RULES.md` rule 6, `contracts/README.md` (reason code), `docs/implementation-notes.md` (T-VLMCAL section).
+
+## 6b. QA feedback round (2026-11-26): root cause of the folder failures
+
+Root-cause runs (`-x --tb=short`, logs `.tmp/T-VLMCAL/logs/rc-*.log`, launcher PIDs recorded in `*.pid`, each checked gone): `tests/decision` 328 passed; `tests/fit` 1307 passed, 1 skipped; `tests/cli` first failure class A; `tests/profile` first failure class A; full `tests/profile` (`-n 2 --tb=line`, `full-profile.log`): 257 failed, 2176 passed, 4 errors (PID 95900 gone after the time limit). The PM lead (keys missing) is not the cause: every profile inherits both keys from `curation.example.yaml`.
+
+| Class | Cause | Sites | Fix |
+|---|---|---|---|
+| B (214+9) | generated `contracts/schemas/profile.v0.schema.json` lacked the two keys (`additionalProperties: false`) | 1 file | the generator's own render (`.tmp/T-VLMCAL/schemadiff.py`, scratch output) applied by Edit |
+| A | `decide` refuses the `fit_from_gt` digest of a `collect` profile (decision 513, by design) | test ready profile `tests/profile/profile_helpers.py` `READY_VALUES` (used by 48 test files); shipped collection profiles in `tests/profile/test_e2elarge_profiles.py` (decide mode); `tests/cli` fixtures over shipped/ready profiles (list after rerun) | ready profile = `adjudicate` + test-only digest; shipped collection profiles stay `collect` and the decide case asserts the refusal |
+| C | config-hash pins of the 4 shipped profiles move (2 new keys) | `tests/profile/test_t030p3_schedule_profile.py` `WITH_CLOCKS`, legacy `PINNED` view | new hashes from `.tmp/T-VLMCAL/pins.py`; the legacy view drops the two keys |
+| D (4 errors) | `git ls-files failed` in `test_wait_limits.py` | worktree git environment | checked against base below |
+
+Class A in `tests/cli` (23 failed, `full-cli.log`): `tests/cli/cli_helpers.py` `write_ready` filled only sentinels, so its "state after fit" kept `collect` and `decide` refused it (`DecisionInputError: ... is 'collect'`); it now sets `adjudicate` with the digest, as the fit overlay does. Rerun `full-cli2.log`: 231 passed, 1 skipped. Profile rerun of the 8 failing files (`p-fix1.log`): 1005 passed, 1 failed (`test_a_fit_overlay_that_adopts_nothing_changes_no_value`, class A by design: decide now asserted refused). The 4 `git ls-files` errors did not recur (`test_wait_limits.py` passed in `p-fix1`).
+
+Rerun after the schema and e2elarge fixes (`p-fix2.log`): `test_schema_export.py` + `test_e2elarge_profiles.py` 644 passed. Every recorded launcher PID (12, `logs/*.pid`) checked gone, including the time-limit kill (95900).
+
+**Round status (QA feedback 1).** Green per folder: `tests/cli` 231 passed, 1 skipped (after fix); `tests/decision` 328 passed and `tests/fit` 1307 passed, 1 skipped (before the `READY_VALUES` and `write_ready` changes: **rerun not_run**, budget); `tests/profile`: the 9 failing files rerun green (1005 + 644), the full folder not rerun (20 min). `tests/vlm`: 91 + 10 earlier, not rerun after helper changes. **not_run:** red-on-base proof (`git archive` denied by the worker git policy; a base copy built with `git show` (5.2 MB, `.tmp/T-VLMCAL/mkbase.sh`) with the behaviour-only probe `.tmp/T-VLMCAL/test_probe_red.py` (no new symbols, so base fails at the assertion) could not collect: the root `tests/conftest.py` chain needs `protected_names`, `checkout_guard` and more; next step: a minimal scratch conftest that only puts `tests/vlm` and `tests/profile` on `sys.path`); mutants (budget); ruff/mypy recheck on `tests/cli/cli_helpers.py`, `tests/profile/*` edits.
+**Expected pin moves (premerge):** `WITH_CLOCKS` config hashes of the 4 shipped profiles (updated here); S7 and S8 stage hashes (S7 adds `calibration_use`; S8 reads the two keys); S7 chunk states v2 with `hash_parts`; `profile.v0.schema.json` (updated); `test_config_key_effect` gains two keys; the configs sweep: every shipped profile is `collect` and refused by `decide` at load.
+
+Shipped configs: all 15 under `configs/` extend `curation.example.yaml` and are collection profiles (no fitted VLM file exists for any): `collect` + `fit_from_gt` is the value their role needs; none is changed.
+
+## 7. Handoff (2026-11-25)
+
+**Configuration audit**
+
+| Value | Validated config | Example | Override test | Refusal test | Class |
+|---|---|---|---|---|---|
+| `vlm.stage.calibration_use` | `profile/model.py` enum; `stage_settings.vlm_binding_of` | `collect` in `curation.example.yaml` (inherited by every dev profile) | T1 (fit overlay sets `adjudicate`), T3 (collect rows) | T2 (missing key), T3 (collect file under adjudicate, fitted file under collect), T6 (`decide` refuses collect) | configurable |
+| `vlm.stage.calibration_sha256` | `model.py` pattern + `fit_from_gt`; `vlm_binding_of`; `reads.refusals` exception for collect | `fit_from_gt` | T1 (adopted digest), T10 (Hypothesis) | T2 (sentinel under adjudicate at load and in settings), T4 (mismatch) | artifact-bound |
+| `vlm.stage.calibration_artifact`, `fit.vlm_artifact` | existing + `artifacts.check_names` | existing | existing | T8 (collision, collection name) | configurable |
+
+Literals: `USE_COLLECT`/`USE_ADJUDICATE`, `DIGEST_PATTERN`, `VLM_USE_KEY`, `VLM_DIGEST_KEY`, `PART_CALIBRATION`/`PART_USE`, `CALIBRATION_COLLECT`, `DIGEST_OF`: protocol-bound; `PLACEHOLDER_SHA` (tests): test-only.
+
+**Expected pin moves at premerge:** S7 stage hash (adds `calibration_use`); S7 chunk states become state v2 (`hash_parts`); profile schema export and `test_config_key_effect` gain the two keys; S8 read rules gain two paths; the configs sweep sees `collect` + `fit_from_gt` in every profile that extends the example; `contracts/schemas` profile export if generated.
+
+**not_run:** tests red on `18e9fa56` (the new file fails at import of the new symbols on that head; the two rewritten tests in `test_s7s_stage.py` and the probe test in `test_answer_modes.py` assert the new behaviour, not proven red by a run); 3-10 mutants (step budget spent); the router calibrator/reference digest siblings (scope split, section 6).
+
+**Current status:** code, tests, re-adjudication evidence and docs done in the worktree, uncommitted. `tests/vlm` green after fixes (the 3 changed files 91 passed, new file 10 passed); **fit/decision/profile/cli set NOT green:** `-n 2` run over `tests/fit tests/decision tests/profile tests/cli` ended `258 failed, 3331 passed, 4 skipped, 715 errors in 1059.10s` (messages not captured: my filter kept only the FAILED/ERROR lines). Rerunning one erroring file alone (`tests/cli/test_vlm_request_gate.py`) gave `2 passed`, so the cause is not established: candidates are the new required keys or `collect` default reaching decide/apply fixtures, or an xdist/fixture interaction. The next agent must rerun with `--tb=line` per directory and fix it before review.
+**What was already done:** sections 6-7, the files listed in step 2-3, `runs/vlmcal-readj/`.
+**What the next agent must do:** run the mutants on `check_binding`, `vlm_binding_of`, the `_chunk_states` comparison, the F5 `missing` condition and `_replaced_scale`'s digest branch; prove red on base with `git archive 18e9fa56 src` under `.tmp/`; review; premerge pin sets; follow-up task for router digest siblings.
+**What must not be repeated:** the Step 0 physical-scan count (use committed chunk states); sending any VLM request for re-adjudication (stored answers suffice).
+
+**Noticed, not done:** router calibrator/reference digest siblings (latent defect, section 2); T-032N `vlm_status.py` counts superseded versions; `StorageDecisionInputs(vlm_binding=None)` default kept for unit doubles.

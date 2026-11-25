@@ -8,6 +8,7 @@ or thresholds at 0.5."""
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
 from typing import Any
 
@@ -86,6 +87,69 @@ class Calibration:
 
 def load_calibration(store: Storage, name: str) -> Calibration:
     return parse_calibration(load_json(store, name, "vlm.stage.calibration_artifact", CalibrationError))
+
+
+# T-VLMCAL (decision 513): which file S7 may read is bound by the profile, not by the file name alone. `calibration_use`
+# says whether the run collects raw answers (the identity file) or adjudicates (a fitted file); `calibration_sha256` is the
+# canonical-body digest of the file the fit wrote (`fit/artifacts.py`), adopted by the fit's overlay with the name.
+USE_COLLECT, USE_ADJUDICATE = "collect", "adjudicate"  # protocol-bound: `vlm.stage.calibration_use` tokens
+CALIBRATION_USES = (USE_COLLECT, USE_ADJUDICATE)
+DIGEST_PATTERN = r"sha256:[0-9a-f]{64}"  # protocol-bound: `body_sha256` form
+VLM_USE_KEY = "vlm.stage.calibration_use"  # protocol-bound: profile key
+# protocol-bound: profile key beside `vlm.stage.calibration_artifact`
+VLM_DIGEST_KEY = "vlm.stage.calibration_sha256"
+PART_CALIBRATION, PART_USE = "calibration", "calibration_use"  # protocol-bound: S7 chunk `hash_parts` names
+
+
+@dataclass(frozen=True, slots=True)
+class VlmBinding:
+    """The profile's binding of the S7 calibration: the use and the digest (None while the digest is still `fit_from_gt`,
+    allowed only under `collect`)."""
+
+    use: str
+    sha256: str | None
+
+    def hash_parts(self) -> dict[str, str]:
+        """The chunk `hash_parts` an S7 chunk written under this binding carries (S8 compares them, F4)."""
+        if self.sha256 is None:
+            raise CalibrationError(f"{VLM_DIGEST_KEY}: no digest, so no chunk binding exists")
+        return {PART_CALIBRATION: self.sha256, PART_USE: use_digest(self.use)}
+
+
+def use_digest(use: str) -> str:
+    return "sha256:" + hashlib.sha256(f"vlm.calibration_use:{use}".encode()).hexdigest()
+
+
+def check_binding(calibration: Calibration, binding: VlmBinding, name: str) -> None:
+    """Refuse a file the profile does not bind: under `adjudicate` only a fitted file whose `sha256` member is the
+    profile's digest; under `collect` only the collection identity file (and its digest when one is given)."""
+    where = f"vlm calibration {name!r} (fit_id {calibration.fit_id!r}, sha256 {calibration.sha256})"
+    if binding.use == USE_ADJUDICATE:
+        if calibration.collect:
+            raise CalibrationError(
+                f"{where}: is the collection identity map, but {VLM_USE_KEY} is {USE_ADJUDICATE!r}; it gives no "
+                "probability: point the profile at the fitted file through the fit overlay (name, digest and use together)"
+            )
+        if binding.sha256 is None:
+            raise CalibrationError(
+                f"{where}: {VLM_DIGEST_KEY} holds the sentinel 'fit_from_gt' under {VLM_USE_KEY} {USE_ADJUDICATE!r}: "
+                "the fit overlay sets it with the name; a profile without that overlay never adjudicates"
+            )
+    elif binding.use == USE_COLLECT:
+        if not calibration.collect:
+            raise CalibrationError(
+                f"{where}: is a fitted map, but {VLM_USE_KEY} is {USE_COLLECT!r}, which reads only the collection "
+                "identity file (`python -m curation.fit collect-artifact`); adjudicate through the fit overlay instead"
+            )
+    else:
+        raise CalibrationError(
+            f"{VLM_USE_KEY}: expected one of {', '.join(CALIBRATION_USES)}, got {binding.use!r}"
+        )
+    if binding.sha256 is not None and binding.sha256 != calibration.sha256:
+        raise CalibrationError(
+            f"{where}: {VLM_DIGEST_KEY} expects {binding.sha256}, the file holds {calibration.sha256}: the file is not "
+            "the one the fit adopted (another fit, a copy or a rewrite); rerun the fit or restore the file"
+        )
 
 
 def parse_calibration(doc: dict[str, Any]) -> Calibration:

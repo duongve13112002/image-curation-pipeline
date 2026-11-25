@@ -55,7 +55,18 @@ from .errors import (
 )
 from .stage_answers import LAYOUT as ANSWER_LAYOUT
 from .stage_answers import Answer, AnswerStore
-from .stage_calibration import IMAGE_SOURCE_ORIGINAL, Calibration, CalibrationError, Key, load_calibration
+from .stage_calibration import (
+    IMAGE_SOURCE_ORIGINAL,
+    PART_CALIBRATION,
+    PART_USE,
+    USE_ADJUDICATE,
+    Calibration,
+    CalibrationError,
+    Key,
+    check_binding,
+    load_calibration,
+    use_digest,
+)
 from .stage_prompts import LETTERS, ConceptText, concept_prompt, keyword_prompt
 from .stage_settings import (
     KEYWORD_SCORER,
@@ -67,6 +78,7 @@ from .stage_settings import (
 )
 from .stage_tables import (
     BUDGET_EXHAUSTED,
+    CALIBRATION_COLLECT,
     CALIBRATION_MISSING,
     CALLS_FILE,
     CAPABILITY_MISMATCH,
@@ -435,6 +447,7 @@ def stage_hash(settings: StageSettings, calibration: Calibration) -> str:
         "roles": _plain(dict(v.roles)),
         "backends": _plain({b.name: backend_identity(b) for b in v.backends.values()}),
         "calibration": calibration.sha256,
+        "calibration_use": settings.binding.use,  # T-VLMCAL F2: a change of use rebuilds the chunks
         "calibration_kinds": dict(settings.calibration_kinds),  # which entry each request kind reads
     }
     if (
@@ -700,6 +713,8 @@ def row_from_answer(
         return row
     row.raw_p_present = raw
     assert a.scoring_mode is not None and a.provider is not None and a.model_id is not None
+    if calibration.collect:  # T-VLMCAL: a collection run keeps the raw answer by design, never "missing"
+        return _unusable(row, CALIBRATION_COLLECT)
     calibrated = calibration.calibrate(
         calibration_key(settings, item.kind, a.scoring_mode, a.provider, a.model_id), raw
     )
@@ -777,6 +792,7 @@ def run_adjudication(
     admitted and after every outcome: the requests in flight finish and their answers are stored, no further one is
     sent, the owned client is closed and `Cancelled` leaves the stage (decision 466)."""
     calibration = load_calibration(store, settings.calibration_artifact)
+    adjudicate = settings.binding.use == USE_ADJUDICATE
     for kind in (
         REQUEST_KINDS
     ):  # every configured kind needs its own entry, whether or not the queue asks it (T-VLMKINDS)
@@ -784,14 +800,18 @@ def run_adjudication(
         backend = settings.vlm.backends[r.backend]
         modes = expected_modes_of(r, backend)  # the mode(s) the answers will carry, not the configured one
         entry_keys = [calibration_key(settings, kind, m, backend.provider, backend.model_id) for m in modes]
-        if not any(calibration.has(k) for k in entry_keys):
+        # T-VLMCAL F5: an adjudicating run needs an exact entry for EVERY mode its answers may carry (a `probe` backend
+        # may answer in either); a collection run consumes nothing, so one is enough there
+        missing = [k for k in entry_keys if not calibration.has(k)]
+        if missing if adjudicate else len(missing) == len(entry_keys):
             raise CalibrationError(
                 f"vlm calibration: no entry for the {kind!r} requests (group "
-                f"{settings.group_of(kind)!r}, role {ROLE_OF_KIND[kind]!r}) {entry_keys[0]!r} (answer mode(s) expected: "
-                f"{', '.join(modes)}); a calibration never transfers "
+                f"{settings.group_of(kind)!r}, role {ROLE_OF_KIND[kind]!r}) {missing[0]!r} (answer mode(s) expected: "
+                f"{', '.join(modes)}{'; each needs its entry under adjudicate' if adjudicate else ''}); a calibration never transfers "
                 "between modes, models, prompts, image sizes or request kinds (run the fit mode for this configuration, "
                 "or name the same group for kinds that may share a map in vlm.stage.calibration_kinds)"
             )
+    check_binding(calibration, settings.binding, settings.calibration_artifact)  # T-VLMCAL F2/F3
     shash = stage_hash(settings, calibration)
     tables, routing_digest = inputs.routing()
     queue = build_queue(
@@ -1204,6 +1224,8 @@ class _Run:
                 self.unreadable[row.source_id] += 1
             if row.reason == REQUEST_REJECTED and row.reason_detail is not None:
                 self.n_rejected += 1
-        with self._store.shard_writer(STAGE, chunk.shard, self._shash, chunk.digest) as writer:
+        # T-VLMCAL F4: the chunk names the calibration file and use it was read with, so S8 can refuse another binding's rows
+        parts = {PART_CALIBRATION: self._calibration.sha256, PART_USE: use_digest(self._settings.binding.use)}
+        with self._store.shard_writer(STAGE, chunk.shard, self._shash, chunk.digest, parts) as writer:
             writer.write_parquet(CALLS_FILE, calls_table(rows, self._shash))
         self.results[chunk.index] = ChunkResult(chunk.shard, chunk.status, len(chunk.items), _count(rows))

@@ -277,6 +277,9 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("vlm.keyword_verification.**", ("S7",)),
     ReadRule("vlm.stage.**", ("S7",)),
     ReadRule("vlm.stage.chunk_set", ("S8",)),  # S8 reads the chunks of the set S7 wrote (T-VLMFITID)
+    # T-VLMCAL F4: S8 refuses a `collect` profile and chunks written under another calibration binding
+    ReadRule("vlm.stage.calibration_use", ("S8",)),
+    ReadRule("vlm.stage.calibration_sha256", ("S8",)),
     ReadRule("vlm.roles.scorer.**", (ROLE_STAGE["scorer"],)),
     ReadRule("vlm.roles.scorer.prompt_id", ("S8",)),  # the call ids of the S7 queue name the prompt
     ReadRule("vlm.roles.keyword_scorer.**", (ROLE_STAGE["keyword_scorer"],)),
@@ -564,6 +567,15 @@ def refusals(values: Mapping[str, Any], mode: str) -> list[Refusal]:
             continue  # T-REFITFIX: with auto-accept off the keyword cut drives no decision (decision 223 analogue)
         if leaf.name in FIT_SENTINELS and all(mode in rule.tolerant_in for rule, _ in hit):
             continue
+        vlm_stage = (values.get("vlm") or {}).get("stage") if isinstance(values.get("vlm"), Mapping) else None
+        if (
+            path == "vlm.stage.calibration_sha256"
+            and leaf.name == "fit_from_gt"
+            and isinstance(vlm_stage, Mapping)
+            and vlm_stage.get("calibration_use") == "collect"
+            and mode != "decide"
+        ):
+            continue  # T-VLMCAL F2: a collection run consumes no probability, so it runs before the fit adopts a digest
         stages = tuple(sorted({s for _, st in hit for s in st}))
         out.append(Refusal(path, leaf.name, stages, next((r.pending for r, _ in hit if r.pending), "")))
     return out

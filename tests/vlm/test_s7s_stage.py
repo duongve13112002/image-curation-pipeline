@@ -23,6 +23,7 @@ from s7s_helpers import (
     by_id,
     calls,
     prompts_of,
+    s7s_bind,
     s7s_calibration_doc,
     s7s_config,
     s7s_row,
@@ -178,38 +179,44 @@ def test_s7s_a_backend_without_logprobs_uses_the_structured_answer_with_its_warn
     assert any('"choice"' in t for t in fallback_texts)  # the fallback prompt asks for the JSON object
 
 
-def test_s7s_a_mode_with_no_calibration_entry_gives_a_null_probability_and_a_warning(
+def test_s7s_a_mode_with_no_calibration_entry_is_refused_under_adjudicate_before_any_request(
     root: Path, posix_store: Storage, make_double: Callable[..., Double]
 ) -> None:
+    # T-VLMCAL F5: was "gives a null probability and a warning" (CALIBRATION_MISSING rows); an adjudicating run now needs
+    # an entry for every mode its answers may carry, so the gap is refused at the start instead of silently unadjudicated
     d = make_double(lambda r: Reply(200, openai_reply(None, content=STRUCTURED_OK)))
-    s = settings_for(root, posix_store, d, calibrate=False)
-    s7s_write_calibration(
-        posix_store, s7s_calibration_doc(s, modes=("score_first_token",))
-    )  # no structured entry
-    summary = run_adjudication(posix_store, s, S7Inputs(uncertain(1)))
-    (row,) = calls(posix_store)
-    assert (row["status"], row["reason"], row["retryable"]) == ("unadjudicated", "CALIBRATION_MISSING", False)
-    assert row["p_present"] is None and row["raw_p_present"] == pytest.approx(RAW)  # the raw answer is kept
-    assert "CALIBRATION_MISSING" in row["warnings"] and summary.warnings["CALIBRATION_MISSING"] == 1
+    s = settings_for(root, posix_store, d, calibrate=False, over={"vlm.backends.main.logprobs": "probe"})
+    doc = s7s_calibration_doc(s, modes=("score_first_token",))  # no structured entry
+    s7s_write_calibration(posix_store, doc)
+    with pytest.raises(CalibrationError, match="structured_answer"):
+        run_adjudication(posix_store, s7s_bind(s, doc), S7Inputs(uncertain(1)))
+    assert d.count == 0 and calls(posix_store) == []
 
 
-def test_s7s_the_collection_file_starts_the_stage_but_gives_no_probability_to_any_row(
+def test_s7s_the_collection_file_gives_collect_rows_under_collect_and_is_refused_under_adjudicate(
     root: Path, posix_store: Storage, make_double: Callable[..., Double]
 ) -> None:
-    # T-022b: the identity map of a collection run keeps the raw answers for the fit and no decision can read a probability
+    # T-022b: the identity map of a collection run keeps the raw answers for the fit and no decision can read a probability;
+    # T-VLMCAL: only a `collect` profile reads it, and its rows say so (`CALIBRATION_COLLECT`, not "missing")
     from curation.router.artifact import body_sha256
     from curation.vlm.stage_calibration import COLLECT_FIT_ID
 
     d = make_double(OK)
     s = settings_for(root, posix_store, d, calibrate=False)
-    doc = s7s_calibration_doc(s, modes=("score_first_token",))
+    doc = s7s_calibration_doc(s)
     doc["identity"]["fit_id"] = COLLECT_FIT_ID
     doc["sha256"] = body_sha256({k: v for k, v in doc.items() if k != "sha256"})
     s7s_write_calibration(posix_store, doc)
-    run_adjudication(posix_store, s, S7Inputs(uncertain(2)))
+    with pytest.raises(CalibrationError, match="collection identity map"):
+        run_adjudication(posix_store, s7s_bind(s, doc), S7Inputs(uncertain(2)))
+    collect = s7s_bind(
+        settings_for(root, posix_store, d, calibrate=False, over={"vlm.stage.calibration_use": "collect"}),
+        doc,
+    )
+    run_adjudication(posix_store, collect, S7Inputs(uncertain(2)))
     rows = calls(posix_store)
     assert rows and all(
-        (r["status"], r["reason"], r["p_present"]) == ("unadjudicated", "CALIBRATION_MISSING", None)
+        (r["status"], r["reason"], r["p_present"]) == ("unadjudicated", "CALIBRATION_COLLECT", None)
         for r in rows
     )
     assert all(r["raw_p_present"] == pytest.approx(RAW) for r in rows)
