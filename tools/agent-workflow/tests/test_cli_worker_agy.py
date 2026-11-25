@@ -46,9 +46,16 @@ class World:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, role: str = "agy-review", **over: Any
     ) -> None:
         self.root = (tmp_path / "root").resolve()
-        self.ws = self.root / "ws"
+        self.ws = self.root.joinpath(*over.get("ws_parts", ("ws",)))
         self.ws.mkdir(parents=True)
         (self.ws / "code.py").write_text("x = 1\n", encoding="utf-8")
+        if self.ws.parent == self.root / ".tmp" / "worktrees":
+            # TEST FIXTURE: a linked worktree as `git worktree add` registers it (T-AGYBUILD R3-1): `.git` names
+            # `<root>/.git/worktrees/<n>`, whose `gitdir` file names the worktree's `.git` back
+            admin = self.root / ".git" / "worktrees" / self.ws.name
+            admin.mkdir(parents=True)
+            (self.ws / ".git").write_text(f"gitdir: {admin.as_posix()}\n", encoding="utf-8")
+            (admin / "gitdir").write_text((self.ws / ".git").as_posix() + "\n", encoding="utf-8")
 
         def mutate(data: dict[str, Any]) -> None:
             if "env_allow" in TRACKED["agy"]:  # absent on base bytes (red-on-base runs)

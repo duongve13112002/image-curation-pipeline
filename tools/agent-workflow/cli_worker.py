@@ -1761,7 +1761,7 @@ def run_agy_turn(
     (job_dir / f"{log_number:03d}.prompt.md").write_text(message, encoding="utf-8")
     try:
         # every turn, the auto-fix recursion included, re-checks the builder gate on the profile it loaded (R2-1)
-        backend.turn_gate(ROOT, cfg, worker)
+        admitted = backend.turn_gate(ROOT, cfg, worker)  # the effective-policy digest (R3-2)
         prepared = backend.prepare_turn(
             worker, job_dir, log_number, message, ROOT, cfg, timeout_minutes
         )
@@ -1827,13 +1827,22 @@ def run_agy_turn(
     tested = bool(worker.get("tests"))
     feedback, passed = None, not tested  # a test set that did not run never counts as passed (G4)
     if not problems and tested:
+        captured: list[dict[str, Any]] = []
         try:
             cycle, feedback, passed = backend.test_cycle(
-                name, worker, cfg, ROOT, job_dir, log_number, os.environ
+                name,
+                worker,
+                cfg,
+                ROOT,
+                job_dir,
+                log_number,
+                os.environ,
+                admitted=admitted,
+                scratch=captured,
             )
             problems += cycle
         finally:  # G5, R2-6: nothing of a test run is left, also after an exception
-            problems += agy_clean_test_scratch(name, worker, drop=False)
+            problems += agy_clean_test_scratch(name, worker, drop=False, captured=captured)
     ok = not problems
     again = ok and not passed and auto_left > 0
     # a clean turn whose PM test set still fails after the last auto-fix turn: its own status, never idle/ok (F6)
@@ -2616,11 +2625,25 @@ def agy_gates(a: argparse.Namespace, agy_start: dict[str, Any] | None) -> dict[s
         return {}
 
 
-def agy_clean_test_scratch(name: str, worker: dict[str, Any], drop: bool) -> list[str]:
+def agy_clean_test_scratch(
+    name: str,
+    worker: dict[str, Any],
+    drop: bool,
+    captured: list[dict[str, Any]] | None = None,
+) -> list[str]:
     """Empty (retire: remove) the marked Codex scratch folder of a builder's test runs (G5); `clean_scratch`
-    never deletes an unmarked, linked or foreign folder. Returns what was not removed."""
+    never deletes an unmarked, linked or foreign folder. Returns what was not removed. After a test run,
+    `captured` holds the runner the run used and its scratch folder identity: exactly that folder is cleaned, and
+    a folder replaced since is reported and left (R3-6). Retire (no capture) resolves the runner once."""
     backend = sibling("agy_backend")
     wt = worker["agy"]["workspace"]
+    if captured is not None:
+        if not captured:
+            return []  # the run created no scratch folder
+        cx, ident = captured[-1]["cx"], captured[-1]["identity"]
+        if ident is None or backend._identity(Path(cx["scratch"])) != tuple(ident):
+            return [f"test scratch {cx['scratch']} changed identity since the test run (left)"]
+        return [f"test scratch: {p}" for p in clean_scratch(cx, wt, drop_directory=drop)]
     try:
         cfg = backend.load_agy_config(Path(worker["agy"]["config_path"]))
         cx = backend.resolve_test_runner(cfg, ROOT, Path(wt), name, os.environ)

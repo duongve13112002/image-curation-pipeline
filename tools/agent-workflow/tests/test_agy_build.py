@@ -80,7 +80,9 @@ class Build:
                 }
                 data["agy"].update(agy or {})
 
-        self.w = AW.World(tmp_path, monkeypatch, role=ROLE, mutate=mutate)
+        # a builder works in a PM-managed linked worktree (R3-1)
+        parts = (".tmp", "worktrees", "ws")
+        self.w = AW.World(tmp_path, monkeypatch, role=ROLE, mutate=mutate, ws_parts=parts)
         self.ws, self.root = self.w.ws, self.w.root
         if canary:
             (self.ws / ".secrets").mkdir()
@@ -133,26 +135,34 @@ def write_matrix_record(w: Any, mutate: Any = None) -> Path:
     ag = w.entry["agy"]
     files = {**ab.MATRIX_FILES, "agy_profiles.json": Path(ag["config_path"])}
     version = subprocess.run([ag["exe"], "--version"], capture_output=True, text=True)
+    # round 3 (R3-2): the effective-policy digest per role, rows naming their role, attested evidence
+    snapshot = getattr(ab, "gate_snapshot", None)
+    if snapshot is not None:
+        codex_id, digest = snapshot(w.cfg, w.root, {"agy": ag}, os.environ)
+    else:
+        codex_id, digest = ab.codex_identity(w.cfg, w.root, w.ws, os.environ), ""
     cases = []
     for case in sorted(ab.required_cases(ag["tools"])):
         evidence = w.root / "runs" / "matrix" / f"{case}.log"
         evidence.parent.mkdir(parents=True, exist_ok=True)
-        evidence.write_text(f"TEST FIXTURE placeholder evidence {case}", encoding="utf-8")
-        cases.append(
-            {
-                "id": case,
-                "result": "pass",
-                "evidence": f"runs/matrix/{case}.log",
-                "evidence_sha256": ab._sha256(evidence),
-            }
+        head = (
+            f"agy-matrix case={case} role={ag['role']} policy_sha256={digest}\n" if digest else ""
         )
+        evidence.write_text(f"{head}TEST FIXTURE placeholder evidence {case}", encoding="utf-8")
+        row = {
+            "id": case,
+            "result": "pass",
+            "evidence": f"runs/matrix/{case}.log",
+            "evidence_sha256": ab._sha256(evidence),
+        }
+        cases.append({**row, "role": ag["role"]} if digest else row)
     data = {
         "tool_sha256": {k: ab._sha256(Path(p)) for k, p in files.items()},
         "agy_version": version.stdout.strip(),
         "agy_sha256": ab._sha256(Path(ag["exe"])),
         "host": ab.host_identity(),
-        "codex": ab.codex_identity(w.cfg, w.root, w.ws, os.environ),
-        "roles": [ag["role"]],
+        "codex": codex_id,
+        "roles": {ag["role"]: digest} if digest else [ag["role"]],
         "cases": cases,
     }
     if mutate is not None:
@@ -388,6 +398,10 @@ def test_startup_check_failure_blocks_test_run(
         return cx
 
     monkeypatch.setattr(ab, "resolve_test_runner", weakened)
+    if hasattr(ab, "gate_snapshot"):
+        # R3-2 refuses the weakened table at the gate first; a record measured under it reaches the startup
+        # check, the independent second layer under test here
+        write_matrix_record(b.w)
     assert b.turn(number=2) == 1 and "does not deny" in b.problems() and b.runs == []
 
 

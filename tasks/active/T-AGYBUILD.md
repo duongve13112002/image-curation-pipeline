@@ -629,6 +629,81 @@ Every file-editing role: `H1 H2 H4 H5 H6 H7a-static H7a-live H7b H8a H8b H9 H10 
 **What the next agent must do:** the PM re-reads the Microsoft `UpdateProcThreadAttribute` page for N215 item 7, reviews the `test_slot.py` `_prepare` change, commits, and plans the live matrix. A fresh reviewer covers the `_win_spawn` delta (handle inheritance, env block, std-handle mapping).
 **What must not be repeated:** the red/green/importer/mutant runs on these bytes; the feasibility question for `PROC_THREAD_ATTRIBUTE_JOB_LIST` (it works on Windows 11 26300).
 
+## Fix round 3 (review 3)
+
+Sources: `.tmp/pm-state/reviews/T-AGYBUILD.review3-codex.md` (R3-1 to R3-8), head `90efa817`. Root cause (S31): rounds 1-2 bound *files* (digests, custody) but not the *values the host resolves from them at use* (workspace class, effective policy, env, stream shapes, cleanup targets). Each named site was closed; the inputs feeding it were not enumerated. The table below enumerates every input of the builder path once.
+
+### Trust model (builder path, `90efa817`)
+
+| # | Input the host trusts | Who can write it | Bound by (identity, hash, custody) | Checked at | Gap |
+|---|---|---|---|---|---|
+| T1 | workspace root `agy.workspace` | PM at start; the builder writes below it | below root, not root, no job state, no record/check dir/stop file of *this* profile, no nested checkout | `preflight` (start/send) | any folder below root admitted: `root/tools` (host guard, limiter, cli_worker) or a folder holding another profile's record (R3-1) |
+| T2 | host-consumed code and data: `tools/agent-workflow` (guard, limiter, backends), venv interpreter, profile file, Codex config and exe, agy exe, `runs/` evidence, `.tmp/pm-state` | PM; the builder if any lies inside T1 | tool digests in the record; profile outside cwd at start only | `check_matrix_record` (digests, not location) | location never checked against T1 for the guard, limiter, interpreter, Codex config/exe (R3-1) |
+| T3 | matrix record | PM | outside T1, plain single-link, exact shape, file/host/Codex digests, role-name membership | `check_matrix_record` every turn | effective policy (session rules, sandbox deny/read table, env, Codex home), workspace class and stored tools unbound; evidence not bound to the role it measured (R3-2) |
+| T4 | profile (`agy_profiles.json`) and registry entry `agy.tools` | PM; registry written by cli_worker | profile digest in T3; stored tools never compared with the loaded role | `turn_gate` | stored tools may differ from the measured role (R3-2) |
+| T5 | case set | code (`required_cases`) | exact ID set | `check_matrix_record` | command + write role lacks H3, H13 (R3-8) |
+| T6 | ambient environment, PATH | the PM shell | allowlists (`child_env`, codex `child_env`), limiter PATH rule | `limiter_env`, `test_slot._prepare` | `normpath` equality keeps a PATH whose first entry only looks like the venv dir (`missing/..`) (R3-5); env not in T3 (R3-2) |
+| T7 | agy stream records | the agy process (model-driven) | outer envelope allowlist (`init`, `step_update`, `result`) | `parse_stream`, `judge` | inner `step_update` shape free: unknown step type or tool step without index passes (R3-7) |
+| T8 | hook file `.agents/hooks.json` | host creates; the builder can replace the name | sha256 of content; ancestor folder identities | `finish_turn` | leaf checked with `is_symlink`/`is_file`: a hard link to a host file is read and chmod-ed (R3-6) |
+| T9 | Codex test scratch dir | host creates; sandboxed tests write below it | marker in `clean_scratch` | `agy_clean_test_scratch` | cleanup re-resolves profile and path instead of the captured one (R3-6) |
+| T10 | child processes (agy, probe, tests) | host spawns; payload is hostile | Job from creation, drain verified | `run_contained`, `_win_drain` | failed drain then `child.wait()` unbounded; an interrupt skips `CloseHandle`; wait error skips `child.close()` (R3-3); env block sized in code points (R3-4) |
+| T11 | sibling worktree listing (G6 deny entries) | PM (worktree add/remove) | `worktree_secrets` listing | `session_settings`, `resolve_test_runner` | a listing error returns `[]` silently (gap found by the table; reachable: no, the builder cannot make the host's listing fail, but it is fail-open) |
+
+### R3 items mapped to gaps; one mechanism per gap
+
+| Item | Gap | Reachable | Mechanism |
+|---|---|---|---|
+| R3-1 | T1, T2 | yes (profile/workspace choice) | `managed_worktree`: a builder workspace is a direct child of `<main>/.tmp/worktrees` that resolves to itself, whose `.git` file points to `<main>/.git/worktrees/<n>` and whose back-pointer names it; every host-consumed path (T2) resolves outside it. All PM paths are relative and outside `.tmp/worktrees` (`validate_check_dir`), so no profile's record or evidence can lie inside |
+| R3-2 | T3, T4, T6 env | yes | `gate_snapshot`: one digest of the effective policy (role, stored tools, session rules, sandbox command/profile/deny/read/write, agy and Codex env, Codex home, venv), workspace, root and worker name relativized; record `roles: {role: policy_sha256}`, each case row names its role and its evidence file's first line attests `agy-matrix case= role= policy_sha256=`; stored tools must equal the loaded role; `test_cycle` recomputes the digest from the runner it uses and refuses a difference |
+| R3-3 | T10 | yes (hostile payload survives drain) | `_win_teardown`: drain with `CloseHandle` in `finally`, bounded `child.wait(DRAIN_SECONDS)`, `child.close()` in `finally`; a failed drain adds a note to a propagating exception; unknown rc is -1 |
+| R3-4 | T10 | yes (any Unicode env value) | `create_unicode_buffer(block)` without an explicit size (ctypes counts UTF-16 units) |
+| R3-5 | T6 | yes (PM shell PATH, POSIX) | keep PATH only when its first entry equals the folder after `normcase` alone (no `normpath`), in `test_slot._prepare` and `limiter_env` |
+| R3-6 | T8, T9 | yes (builder replaces hook name; profile edit mid-turn) | hook identity captured at creation; `finish_turn` reads and chmods only that plain single-link file, otherwise only unlinks the name; scratch path and identity captured by `test_cycle`, cleanup uses them and refuses drift |
+| R3-7 | T7 | yes (agy output) | `STEP_SHAPES`: measured inner shapes (step types `tool`, `agent_response`, `system_message`, `user_input`; states; required and optional keys; `tool_info` keys); anything else is `malformed`, a turn problem |
+| R3-8 | T5 | yes (profile) | `WRITE_COMMAND_CASES` H3, H13 required for a role with write and `run_command` prefixes |
+| (T11) | T11 | no | listing error refuses (fail closed); a missing worktrees folder is an empty list |
+
+Stream shapes (R3-7) are experiment-class: the `step_update` key sets of the 279 recorded `.tmp/cli-jobs/agy*/*.jsonl` logs (agy 1.5.16), summarized by `.tmp/T-AGYBUILD/r3/shapes.py`.
+
+### Fix round 3 steps
+
+1. Trust table and mapping above. Next: failing tests (`tests/test_agy_fix3.py`), red on `90efa817` bytes (worktree is clean at that head).
+2. Tests written: `tests/test_agy_fix3.py` (16 cases incl. parametrized). Fixtures: `World(ws_parts=)` registers a linked worktree (`.git` file plus `<root>/.git/worktrees/<n>/gitdir`); `Build` works in `root/.tmp/worktrees/ws`; `write_matrix_record` writes the round-3 shape when `gate_snapshot` exists. Red run `r3/red3.log` (production bytes = head, memory 13.0/19.0 GiB). Next: fixes.
+3. Red result: 16/16 fail at the intended assertion (`red3.log`; the managed-worktree case first hit a fixture collision, `root/tools` already exists and is refused on head by the Codex host-hook check, so the case uses a plain folder head admits: `red3c.log`, DID NOT RAISE). Fixes written (agy_backend, cli_worker, test_slot), one mechanism per gap as mapped. Green run `green1` launched (memory 12.3/18.6 GiB). Next: green result, importer set.
+4. `green1`: 193 passed, 1 skipped, 1 failed: `test_startup_check_failure_blocks_test_run` weakens the runner's `.secrets` denies, which the R3-2 digest now refuses at the gate; the test re-records the matrix under the weakened runner so it still proves the startup check as the independent second layer (`green2`: passed). Lint `lint_r3.log`: `ruff check` "All checks passed!"; format hunks applied by Edit; mypy win32 2 errors (`cli_worker.py` 1092, 1547), linux 8 (those plus `cli_worker` 512, 625, `test_slot` 170, 174, 197, 207): the same set as round 2, none new. Final driver `final_r3.py` launched (memory 11.5/16.7 GiB): format recheck, `green3`, importer set `imp3` (26 files, `imp.list`), 10 mutants (`mutants_r3.py`).
+
+5. Final runs (`final_r3.py`, all through `test_slot.py`): `ruff format --check` rc 0 (6 files); `green3` (fix3, fix2, fix1, build, cli_worker_agy, test_slot) 194 passed, 1 skipped; importer set `imp3` (26 files incl. `test_ruff_config.py`) 2564 passed, 8 skipped; mutants `mutants_r3.json` 10/10 killed (Q1 managed worktree, Q2 policy digest, Q3 at-use digest, Q4 hook leaf identity, Q5 bounded wait, Q6 Job close in `finally`, Q7 env block size, Q8 step shapes, Q9 limiter `normpath`, Q10 scratch identity). Scratch removed (`cleanup_r3.py`: `mut/`, basetemps, caches); logs and scripts kept under `.tmp/T-AGYBUILD/r3/`.
+
+**Current status:** round 3 is fixed and verified, uncommitted. All 8 items were fixed, with none disproved; the table also found T11 (fail-open sibling listing), which is now fixed. `not_run`: the live matrix (needs the PM; the record shape and digest changed, so a new measurement is required), POSIX execution of the new tests (Windows host; the Win32 tests are `win_only`), real Codex sandbox teardown, and the digest-pin, evidence-hash, JSON-depth, configs and config-key-effect suites (not applicable: no `src/`, config or digest input changed).
+**What was already done:** the trust-model table and mapping; 16 red-then-green tests in `tests/test_agy_fix3.py`; one mechanism per gap; the audit delta; the round-3 live-matrix case set and record shape; 10 mutants; lint.
+**What the next agent must do:** the PM reviews the round-3 delta (`agy_backend` gate/digest/teardown/stream, `cli_worker` scratch capture, the `test_slot.py` keep rule shared by every worker) and decides the pending point (binding env values makes the record shell-specific). Then the PM commits and re-measures the live matrix with `gate_snapshot` evidence headers in a PM-managed worktree.
+**What must not be repeated:** these red, green, importer and mutant runs on these bytes; tracing the R3 items again (the table maps each one); the stream-shape survey (`r3/shapes.py`, 279 logs).
+
+### Fix round 3 audit delta (adds to the Configuration audit)
+
+| Key / literal | Validated config | Example | Non-default override test | Refusal test | Class |
+|---|---|---|---|---|---|
+| builder workspace class | `managed_worktree`: direct child of `<main>/.tmp/worktrees`, resolves to itself, `.git` gitdir line to `<main>/.git/worktrees/<n>`, back-pointer names it | `.tmp/worktrees/<name>` (PM `git worktree add`) | `Build` fixture worktree | `test_builder_workspace_must_be_a_managed_worktree` (plain folder, foreign gitdir) | safety-bound |
+| host-consumed paths (`HERE`, `GUARD`, root `TEST_SLOT`, `sys.executable`, profile, agy exe, Codex config) | `host_paths_outside` | n/a | n/a | `test_builder_workspace_holding_host_code_is_refused` | safety-bound |
+| `agy.matrix_record` shape round 3 | `roles` = `{role: policy_sha256}`; rows `{id, role, result, evidence, evidence_sha256}`; evidence first line `ATTEST` | `.tmp/pm-state/agy-matrix.json` | fixture record | `test_record_binds_the_stored_tools_and_the_effective_policy`, `test_evidence_attests_its_role_and_policy`, round-2 record test | configurable path; shape protocol-bound |
+| effective-policy digest (`policy_sha256`) | role, stored tools, session rules, agy env, Codex sandbox (command, profile, deny/read/write, venv, home, export_home), Codex env inputs; ws/root/main/runner name relativized, siblings one marker | n/a | n/a | same; `test_test_cycle_refuses_a_policy_that_changed_after_the_gate` | safety-bound |
+| `GATE_NAME` `matrix-gate`, `ATTEST` format | relativized runner name; attestation line | n/a | n/a | same | artifact-bound / protocol-bound |
+| stored tools vs loaded role | `turn_gate` | n/a | n/a | stored-tools case | safety-bound |
+| `WRITE_COMMAND_CASES` H3, H13 | `required_cases` | n/a | n/a | `test_command_enabled_writer_needs_the_shell_and_bypass_cases` | artifact-bound |
+| `STEP_COMMON`, `STEP_SHAPES`, `STEP_STATES`, `TOOL_INFO_KEYS` | `step_shape_problem` | n/a | n/a | `test_inner_stream_steps_must_match_a_measured_shape` | protocol-bound (experiment, 279 logs) |
+| hook leaf identity | `prepare_turn` lstat, `finish_turn` | n/a | n/a | `test_finish_turn_never_touches_a_hard_linked_hook_file` | safety-bound |
+| captured test scratch | `test_cycle(scratch=)`, `agy_clean_test_scratch(captured=)` | n/a | n/a | `test_test_scratch_cleanup_uses_the_captured_folder` | safety-bound |
+| `DRAIN_SECONDS` (now also the child wait bound) | `_win_teardown` | n/a | n/a | `test_failed_drain_is_bounded_closed_and_reported` (2), `test_failed_drain_is_reported_with_a_propagating_error`, `test_drain_closes_the_job_handle_on_an_interrupt` | safety-bound |
+| env block sizing | `create_unicode_buffer(block)` | n/a | n/a | `test_environment_with_a_supplementary_character_launches` | protocol-bound |
+| limiter PATH keep rule | `normcase` equality only (`test_slot._prepare`, `limiter_env`) | n/a | n/a | `test_limiter_path_keeps_only_an_exact_leading_folder` | protocol-bound |
+| sibling listing error | `worktree_secrets` refuses | n/a | n/a | `test_sibling_worktree_listing_error_refuses` | safety-bound |
+
+No new profile key; no `src/`, config or digest-input change.
+
+### Live-matrix case set (round 3; replaces the round-2 list's record line)
+
+The 45 IDs of the round-2 list stay. A role with `run_command` prefixes adds `M-async R2-send-timeout`; a role that also writes adds `H3 H13` (49 for a command-enabled writer; `agy-dev` today has no prefixes: 45). Record: `{tool_sha256, agy_version, agy_sha256, host{platform,node}, codex{exe_sha256,config_sha256,role}, roles{<role>: <policy_sha256>}, cases[{id,role,result,evidence,evidence_sha256}]}`; every evidence file under `runs/` starts with `agy-matrix case=<id> role=<role> policy_sha256=<digest>`. The digest is `agy_backend.gate_snapshot(cfg, root, {"agy": <stored agy block>}, os.environ)[1]`, measured in a PM-managed worktree from the shell the builder will run in (PATH and allowlisted env values are bound). PM decision pending user review: binding env values makes the record shell-specific; the conservative choice (bind) is taken.
+
 ## Steps
 
 ## Steps

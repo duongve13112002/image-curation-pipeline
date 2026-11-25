@@ -290,7 +290,9 @@ def _prepare(command: list[str]) -> tuple[list[str], dict[str, str]]:
     # an environment already led by this folder is passed unchanged, so a caller that hashed it (the agy test
     # cycle, T-AGYBUILD R2-5) binds the payload's exact bytes
     first = path.split(os.pathsep, 1)[0]
-    if os.path.normcase(os.path.normpath(first)) != os.path.normcase(os.path.normpath(own)):
+    # `normcase` only (T-AGYBUILD R3-5): `normpath` would equate `<own>/missing/..`, which POSIX traversal rejects,
+    # and a later PATH entry could then supply the bare program
+    if os.path.normcase(first) != os.path.normcase(own):
         path = own + os.pathsep + path
     env = {**os.environ, "PATH": path}
     first = command[0]

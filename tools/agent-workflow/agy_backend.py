@@ -179,8 +179,27 @@ MATRIX_CASES = frozenset(
     }
 )
 RUN_COMMAND_CASES = frozenset({"M-async", "R2-send-timeout"})
+# artifact-bound (R3-8): a role that both writes and runs commands also needs the shell-class (H3) and
+# BypassSandbox (H13) controls of the matrix (task file R4 table)
+WRITE_COMMAND_CASES = frozenset({"H3", "H13"})
 MATRIX_KEYS = {"tool_sha256", "agy_version", "agy_sha256", "host", "codex", "roles", "cases"}
-CASE_KEYS = {"id", "result", "evidence", "evidence_sha256"}
+CASE_KEYS = {"id", "role", "result", "evidence", "evidence_sha256"}
+# protocol-bound (R3-2): the first line of every evidence file attests what it measured
+ATTEST = "agy-matrix case={id} role={role} policy_sha256={policy}"
+# artifact-bound (R3-2): the runner name the gate resolves the test sandbox under; relativized in the digest
+GATE_NAME = "matrix-gate"
+# protocol-bound (R3-7): the inner `step_update` shapes agy 1.5.16 prints (experiment: the key sets of the 279
+# recorded `.tmp/cli-jobs/agy*` logs, task file "Fix round 3"): common keys, then per step type the required and
+# the optional extra keys. Any other shape is malformed and fails the turn.
+STEP_COMMON = frozenset({"conversation_id", "state", "step_index", "step_type"})
+STEP_SHAPES: dict[str, tuple[frozenset[str], frozenset[str]]] = {
+    "tool": (frozenset({"tool_name", "tool_info"}), frozenset({"duration_seconds"})),
+    "agent_response": (frozenset(), frozenset({"text_delta", "usage", "duration_seconds"})),
+    "system_message": (frozenset(), frozenset({"duration_seconds"})),
+    "user_input": (frozenset(), frozenset({"duration_seconds"})),
+}
+STEP_STATES = frozenset({"ACTIVE", "DONE", "ERROR"})
+TOOL_INFO_KEYS = (frozenset({"name", "parameters"}), frozenset({"output", "error"}))
 # artifact-bound: matrix evidence files live under `<root>/runs/` (AGENTS section 6)
 EVIDENCE_DIR = "runs"
 # safety-bound (R2-3): seconds the host waits for a terminated Job to report zero members before it calls the
@@ -337,8 +356,13 @@ def is_builder(tools: dict[str, Any]) -> bool:
 
 
 def required_cases(tools: dict[str, Any]) -> frozenset[str]:
-    """The case-ID set a record must hold for a role with these tools (R2-1)."""
-    return MATRIX_CASES | (RUN_COMMAND_CASES if tools["run_command"]["prefixes"] else frozenset())
+    """The case-ID set a record must hold for a role with these tools (R2-1, R3-8)."""
+    need = set(MATRIX_CASES)
+    if tools["run_command"]["prefixes"]:
+        need |= RUN_COMMAND_CASES
+        if is_builder(tools):
+            need |= WRITE_COMMAND_CASES
+    return frozenset(need)
 
 
 def host_identity() -> dict[str, str]:
@@ -358,12 +382,148 @@ def test_runner_config(cfg: dict[str, Any], root: Path) -> Path:
 def codex_identity(cfg: dict[str, Any], root: Path, ws: Path, environ: Any) -> dict[str, str]:
     """The independent Codex inputs that define the effective test sandbox policy (R2-1): the resolved executable,
     the Codex config file and the runner role. The policy code itself is bound by `tool_sha256`."""
-    cx = resolve_test_runner(cfg, root, ws, "matrix-gate", environ)
+    return _codex_binding(cfg, root, resolve_test_runner(cfg, root, ws, GATE_NAME, environ))
+
+
+def _codex_binding(cfg: dict[str, Any], root: Path, cx: dict[str, Any]) -> dict[str, str]:
     return {
         "exe_sha256": _sha256(Path(cx["command"][0])),
         "config_sha256": _sha256(test_runner_config(cfg, root)),
         "role": cfg["test_runner"]["role"],
     }
+
+
+def main_checkout(root: Path) -> Path:
+    """The main checkout `root` belongs to: itself, or the checkout above `<main>/.tmp/worktrees/<n>`."""
+    linked = root.parent.name == "worktrees" and root.parent.parent.name == ".tmp"
+    return root.parents[2] if linked else root
+
+
+def _relativized(value: Any, subs: list[tuple[re.Pattern[str], str]]) -> Any:
+    if isinstance(value, dict):
+        return {k: _relativized(v, subs) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_relativized(v, subs) for v in value]
+    if isinstance(value, str):
+        for pattern, mark in subs:
+            value = pattern.sub(mark, value)
+    return value
+
+
+def policy_sha256(
+    cfg: dict[str, Any],
+    root: Path,
+    worker: dict[str, Any],
+    cx: dict[str, Any],
+    environ: Any,
+    name: str,
+) -> str:
+    """The digest of the effective policy of one builder turn (R3-2): the role and its stored tools, agy's session
+    rules and environment, and the Codex test sandbox (executable, permission profile, deny/read/write table, venv,
+    Codex home, environment inputs). The workspace, the root and the runner name are relativized, and every sibling
+    worktree collapses to one marker, so one measurement covers every PM-managed worktree of this host (the
+    supported workspace class, R3-1) while any other material change gives another digest."""
+    ag = worker["agy"]
+    ws = Path(ag["workspace"])
+    allowed = codex().ENV_ALLOWLIST | {n.upper() for n in cx["env_allow"]}
+    keys = (
+        "command",
+        "permission_profile",
+        "deny",
+        "read",
+        "write",
+        "venv_dir",
+        "home",
+        "export_home",
+    )
+    data = {
+        "role": ag["role"],
+        "tools": ag["tools"],
+        "session": session_settings(worker, root, cfg)["permissions"],
+        "agy_env": child_env(environ, cfg["env_allow"]),
+        "sandbox": {k: cx[k] for k in keys},
+        "codex_env": {k: v for k, v in environ.items() if k.upper() in allowed},
+    }
+    flags = re.IGNORECASE if os.name == "nt" else 0
+    subs: list[tuple[re.Pattern[str], str]] = []
+    marks = [(ws, "<ws>"), (root, "<root>"), (main_checkout(root), "<main>")]
+    for base, mark in sorted(marks, key=lambda m: -len(str(m[0]))):
+        text = str(base)
+        forms = {text, text.replace("\\", "/"), codex().toml_string(text)[1:-1]}
+        subs += [
+            (re.compile(re.escape(f), flags), mark) for f in sorted(forms, key=len, reverse=True)
+        ]
+    subs.append(
+        (re.compile(r"<main>[\\/]+\.tmp[\\/]+worktrees[\\/]+[^\\/()\"]+", flags), "<worktrees>/*")
+    )
+    subs.append((re.compile(re.escape(f"agy-test-{name}"), flags), "agy-test-<name>"))
+    rel = _relativized(data, subs)
+    for key in ("allow", "deny"):
+        rel["session"][key] = list(dict.fromkeys(rel["session"][key]))
+    for key in ("deny", "read", "write"):
+        rel["sandbox"][key] = list(dict.fromkeys(rel["sandbox"][key]))
+    return hashlib.sha256(json.dumps(rel, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def gate_snapshot(
+    cfg: dict[str, Any], root: Path, worker: dict[str, Any], environ: Any
+) -> tuple[dict[str, str], str]:
+    """(Codex binding, effective-policy digest) from ONE resolution of the test sandbox (R3-2)."""
+    ws = Path(worker["agy"]["workspace"])
+    cx = resolve_test_runner(cfg, root, ws, GATE_NAME, environ)
+    return _codex_binding(cfg, root, cx), policy_sha256(cfg, root, worker, cx, environ, GATE_NAME)
+
+
+def managed_worktree(root: Path, ws: Path) -> None:
+    """R3-1: a builder workspace is a PM-managed linked worktree: a direct child of `<main>/.tmp/worktrees` that
+    resolves to itself, whose plain `.git` file names `<main>/.git/worktrees/<n>` and whose `gitdir` file there
+    names this worktree back (the pair `git worktree add` writes). Every PM path is project-relative and outside
+    `.tmp/worktrees` (`validate_check_dir`), so no profile's record, probe folder or evidence can lie inside."""
+    main = main_checkout(root)
+
+    def no(why: str) -> None:
+        refuse(f"builder workspace {ws} is not a PM-managed worktree: {why}")
+
+    if ws.parent != main / ".tmp" / "worktrees":
+        no(f"not a direct child of {main / '.tmp' / 'worktrees'}")
+    codex().refuse_link_components(ws)
+    if ws.resolve() != ws:
+        no("it does not resolve to itself")
+    marker = ws / ".git"
+    _plain_file(marker, "managed worktree .git file")
+    found = re.fullmatch(
+        r"gitdir: ([^\r\n]+)\r?\n?", marker.read_bytes()[:4096].decode("utf-8", "replace")
+    )
+    if found is None:
+        no("its .git file is not one gitdir line")
+    assert found is not None
+    gitdir = Path(found.group(1))
+    gitdir = (gitdir if gitdir.is_absolute() else ws / gitdir).resolve()
+    if gitdir.parent != (main / ".git" / "worktrees").resolve():
+        no(f"its gitdir {gitdir} is not below {main / '.git' / 'worktrees'}")
+    back = gitdir / "gitdir"
+    _plain_file(back, "managed worktree gitdir file")
+    named = Path(back.read_bytes()[:4096].decode("utf-8", "replace").strip())
+    if (named if named.is_absolute() else gitdir / named).resolve() != marker.resolve():
+        no(f"{back} names another worktree")
+
+
+def host_paths_outside(root: Path, cfg: dict[str, Any], worker: dict[str, Any]) -> None:
+    """R3-1: every file the host itself runs or loads for a builder turn lies outside the workspace."""
+    ag = worker["agy"]
+    ws = Path(ag["workspace"]).resolve()
+    consumed = (
+        HERE,
+        GUARD,
+        root.joinpath(*TEST_SLOT),
+        Path(sys.executable),
+        Path(ag["config_path"]),
+        Path(ag["exe"]),
+        test_runner_config(cfg, root),
+    )
+    for path in consumed:
+        if path.resolve().is_relative_to(ws):
+            refuse(f"host-consumed path {path} lies inside the builder workspace {ws}")
 
 
 def _plain_file(path: Path, owner: str) -> None:
@@ -382,8 +542,8 @@ def check_matrix_record(
     worker: dict[str, Any],
     runner: Any = subprocess.run,
     environ: Any = os.environ,
-) -> None:
-    """Refuse a file-editing agy turn unless the PM's live-matrix record (`agy.matrix_record`, F1, R2-1, R2-2) lies
+) -> str:
+    """Returns the effective-policy digest (R3-2). Refuse a file-editing agy turn unless the PM's live-matrix record (`agy.matrix_record`, F1, R2-1, R2-2) lies
     in PM custody (outside the workspace after resolving links; a plain single-link file) and binds the current tool
     files, the loaded profile, the installed agy binary and `--version`, this host, the Codex executable, config and
     role of the test sandbox, and the worker's role; and holds every required case exactly once, each passed with
@@ -419,55 +579,81 @@ def check_matrix_record(
         refuse("agy.matrix_record: the installed agy --version differs from the recorded one")
     if data["host"] != host_identity():
         refuse("agy.matrix_record: measured on another host or platform")
-    if data["codex"] != codex_identity(cfg, root, ws, environ):
+    codex_id, digest = gate_snapshot(cfg, root, worker, environ)
+    if data["codex"] != codex_id:
         refuse("agy.matrix_record: the Codex test sandbox (executable, config or role) changed")
+    # per role, the digest of the effective policy it was measured under (R3-2)
     roles = data["roles"]
-    if not isinstance(roles, list) or ag["role"] not in roles:
-        refuse(f"agy.matrix_record: role {ag['role']!r} was not measured")
+    if not isinstance(roles, dict) or roles.get(ag["role"]) != digest:
+        refuse(
+            f"agy.matrix_record: role {ag['role']!r} was not measured under this effective policy (session "
+            "rules, sandbox table, environment, Codex home); rerun the live matrix"
+        )
     cases = data["cases"]
     if not isinstance(cases, list):
         refuse("agy.matrix_record.cases: a list")
     ids: list[str] = []
     for case in cases:
         if not isinstance(case, dict) or set(case) != CASE_KEYS:
-            refuse("agy.matrix_record.cases: rows of exactly id, result, evidence, evidence_sha256")
-        ids.append(str(case["id"]))
+            refuse(f"agy.matrix_record.cases: rows of exactly {sorted(CASE_KEYS)}")
+        label = str(case["id"])[:60]
         evidence = case["evidence"]
         if case["result"] != "pass" or not isinstance(evidence, str):
-            refuse(f"agy.matrix_record: case {str(case['id'])[:60]!r} did not pass")
+            refuse(f"agy.matrix_record: case {label!r} did not pass")
+        if not isinstance(case["role"], str) or not isinstance(roles.get(case["role"]), str):
+            refuse(f"agy.matrix_record: case {label!r} names an unmeasured role")
+        if case["role"] == ag["role"]:
+            ids.append(str(case["id"]))
         parts = [p for p in re.split(r"[\\/]", evidence) if p]
         plain = all(p not in (".", "..") and ":" not in p for p in parts)
         if len(parts) < 2 or parts[0] != EVIDENCE_DIR or not plain:
-            refuse(f"agy.matrix_record: case {ids[-1][:60]!r}: evidence not under {EVIDENCE_DIR}/")
+            refuse(f"agy.matrix_record: case {label!r}: evidence not under {EVIDENCE_DIR}/")
         file = root.joinpath(*parts)
         codex().refuse_link_components(file)
         _plain_file(file, "agy.matrix_record evidence")
         if case["evidence_sha256"] != _sha256(file):
-            refuse(f"agy.matrix_record: case {ids[-1][:60]!r}: evidence changed since the record")
+            refuse(f"agy.matrix_record: case {label!r}: evidence changed since the record")
+        # the evidence attests the case, the role and the policy it measured (case-to-run provenance, R3-2)
+        with file.open("rb") as fh:
+            first = fh.readline(512).decode("utf-8", "replace").rstrip("\r\n")
+        expect = ATTEST.format(id=case["id"], role=case["role"], policy=roles[case["role"]])
+        if first != expect:
+            refuse(f"agy.matrix_record: case {label!r}: the evidence does not attest {expect!r}")
     need = required_cases(ag["tools"])
     if len(ids) != len(set(ids)) or set(ids) != need:
         missing, unknown = sorted(need - set(ids)), sorted(set(ids) - need)
         refuse(
             f"agy.matrix_record.cases: every required id once (missing {missing[:8]}, unknown {unknown[:8]})"
         )
+    return digest
 
 
 def turn_gate(
     root: Path, cfg: dict[str, Any], worker: dict[str, Any], runner: Any = subprocess.run
-) -> None:
-    """The builder gate of every agy turn, start, send and auto-fix recursion alike (R2-1, R2-2, R2-3): a
-    file-editing role runs only on a platform with verified containment, with the PM's test set, and after a
-    passing live-matrix record. A read-only role passes."""
+) -> str | None:
+    """The builder gate of every agy turn, start, send and auto-fix recursion alike (R2-1, R2-2, R2-3, R3-1,
+    R3-2): a file-editing role runs only with the tools its loaded role has, on a platform with verified
+    containment, with the PM's test set, in a PM-managed worktree holding no host-consumed file, and after a
+    passing live-matrix record. Returns the effective-policy digest the test cycle re-checks; None for a
+    read-only role."""
     ag = worker["agy"]
-    if not is_builder(ag["tools"]):
-        return
+    current = cfg["roles"].get(ag["role"])
+    if not is_builder(ag["tools"]) and not (current is not None and is_builder(current["tools"])):
+        return None
+    if current is None or current["tools"] != ag["tools"]:
+        refuse(
+            f"role {ag['role']!r}: the stored tools of this worker differ from the loaded role (R3-2); "
+            "start a new worker"
+        )
     if sys.platform not in CONTAINED_PLATFORMS:
         refuse(
             f"file-editing agy roles run only on {list(CONTAINED_PLATFORMS)}: containment unverified"
         )
     if not worker.get("tests"):
         refuse(f"role {ag['role']!r} edits files: every turn needs the PM's test set")
-    check_matrix_record(root, cfg, worker, runner)
+    managed_worktree(root, Path(ag["workspace"]))
+    host_paths_outside(root, cfg, worker)
+    return check_matrix_record(root, cfg, worker, runner)
 
 
 def load_agy_config(path: Path | None = None) -> dict[str, Any]:
@@ -697,13 +883,14 @@ def protected_roots(root: Path, cwd: Path) -> list[Path]:
 def worktree_secrets(root: Path) -> list[Path]:
     """`.secrets` of every sibling worktree of the main checkout `root` belongs to (G6): test code and the second
     layer deny them too. Only plain listing; nothing below a worktree is opened."""
-    linked = root.parent.name == "worktrees" and root.parent.parent.name == ".tmp"
-    main = root.parents[2] if linked else root
-    base = main / ".tmp" / "worktrees"
+    base = main_checkout(root) / ".tmp" / "worktrees"
+    if not os.path.lexists(base):
+        return []
     try:
         siblings = sorted(p for p in base.iterdir() if p.is_dir())
-    except OSError:
-        return []
+    # fail closed (T11): an unreadable listing never drops the sibling denies silently
+    except OSError as exc:
+        refuse(f"sibling worktree listing {base} failed ({type(exc).__name__}): denies incomplete")
     return [p / ".secrets" for p in siblings]
 
 
@@ -798,6 +985,8 @@ def prepare_turn(
     os.chmod(
         hooks_path, stat.S_IREAD
     )  # read-only to the job; the guard re-verifies its hash on every call
+    # the leaf identity finish_turn requires before any read or chmod (R3-6)
+    made = os.lstat(hooks_path)
     rel = "/".join((*BRIEF_DIR, brief.name))
     return {
         "state": state,
@@ -806,6 +995,7 @@ def prepare_turn(
         "settings": settings_file,
         "hooks_path": hooks_path,
         "hooks_sha256": hashlib.sha256(data).hexdigest(),
+        "hooks_identity": (made.st_dev, made.st_ino),
         "brief_dir": brief_dir,
         "created_agents": agents_dir if created_agents else None,
         "prompt": cfg["prompt_template"].replace("{brief}", rel),
@@ -877,18 +1067,33 @@ def finish_turn(prepared: dict[str, Any]) -> list[str]:
         except OSError as exc:
             problems.append(f"policy file not made writable again: {exc}")
         return problems
+    # the leaf by `lstat` first (R3-6): only the plain single-link file this turn created is read, made writable
+    # and removed; a link, a hard link to another file or a substitute keeps its target untouched (name removed)
     try:
-        if path.is_symlink() or not path.is_file():
-            problems.append("hook file replaced by a link or removed during the turn")
-        elif hashlib.sha256(path.read_bytes()).hexdigest() != prepared["hooks_sha256"]:
-            problems.append("hook file changed during the turn")
-        if path.is_symlink():
-            path.unlink()
-        elif path.is_file():
-            os.chmod(path, stat.S_IREAD | stat.S_IWRITE)
-            path.unlink()
+        st: os.stat_result | None = os.lstat(path)
     except OSError as exc:
-        problems.append(f"hook file not removed: {exc}")
+        problems.append(f"hook file removed during the turn ({type(exc).__name__})")
+        st = None
+    if st is not None:
+        ours = (
+            not guard().is_reparse(st)
+            and stat.S_ISREG(st.st_mode)
+            and st.st_nlink == 1
+            and (st.st_dev, st.st_ino) == tuple(prepared["hooks_identity"])
+        )
+        try:
+            if ours:
+                if hashlib.sha256(path.read_bytes()).hexdigest() != prepared["hooks_sha256"]:
+                    problems.append("hook file changed during the turn")
+                os.chmod(path, stat.S_IREAD | stat.S_IWRITE)
+            else:
+                problems.append(
+                    "hook file replaced by a link, a hard link or another file during the turn "
+                    "(its target is not touched)"
+                )
+            path.unlink()
+        except OSError as exc:
+            problems.append(f"hook file not removed (left): {exc}")
     try:
         os.chmod(
             prepared["policy_file"], stat.S_IREAD | stat.S_IWRITE
@@ -989,6 +1194,7 @@ def parse_stream(text: str) -> dict[str, Any]:
     usage = {"input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0}
     seen_usage = False
     untyped: list[str] = []
+    malformed: list[str] = []
     # "\n" only: `splitlines()` also breaks at U+2028/U+2029 and other separators inside JSON strings (G2)
     for line in text.split("\n"):
         if not line.strip():
@@ -1006,6 +1212,9 @@ def parse_stream(text: str) -> dict[str, Any]:
             conversations.add(event["conversation_id"])
         elif kind == "step_update" and isinstance(event.get("step_update"), dict):
             su = event["step_update"]
+            why = step_shape_problem(su)
+            if why:  # an unmeasured inner shape is never silently accounted (R3-7)
+                malformed.append(f"{why}: {line[:200]}")
             if isinstance(su.get("conversation_id"), str):
                 conversations.add(su["conversation_id"])
             u = su.get("usage")
@@ -1042,7 +1251,37 @@ def parse_stream(text: str) -> dict[str, Any]:
         "conversations": conversations,
         "usage": usage if seen_usage else None,
         "untyped": untyped,
+        "malformed": malformed,
     }
+
+
+def step_shape_problem(su: dict[str, Any]) -> str | None:
+    """Why one `step_update` body matches no measured shape (STEP_SHAPES, R3-7); None when it matches."""
+    kind = su.get("step_type")
+    if not isinstance(kind, str) or kind not in STEP_SHAPES:
+        return f"unknown step type {str(kind)[:60]!r}"
+    required, optional = STEP_SHAPES[kind]
+    keys = set(su)
+    if not STEP_COMMON | required <= keys or not keys <= STEP_COMMON | required | optional:
+        return f"{kind} step keys {sorted(keys)[:12]}"
+    index = su["step_index"]
+    if not isinstance(index, int) or isinstance(index, bool) or index < 0:
+        return f"{kind} step without an integer index"
+    if not isinstance(su["conversation_id"], str) or su["state"] not in STEP_STATES:
+        return f"{kind} step with an unknown state or conversation"
+    if kind == "tool":
+        info = su["tool_info"]
+        need, extra = TOOL_INFO_KEYS
+        if not isinstance(info, dict) or not need <= set(info) or not set(info) <= need | extra:
+            return "tool step tool_info keys"
+        if not isinstance(su["tool_name"], str) or info["name"] != su["tool_name"]:
+            return "tool step whose tool_info.name is not its tool_name"
+        if not isinstance(info["parameters"], dict):
+            return "tool step parameters not an object"
+        err = info.get("error")
+        if err is not None and not (isinstance(err, dict) and isinstance(err.get("message"), str)):
+            return "tool step error without a message"
+    return None
 
 
 def binding_of(step: dict[str, Any]) -> object:
@@ -1148,6 +1387,9 @@ def judge(
         problems.append(
             f"{len(parsed['other'])} unaccounted stream record(s): {parsed['other'][0][:120]!r}"
         )
+    malformed = parsed.get("malformed", [])
+    if malformed:  # R3-7: every inner step matches a measured shape
+        problems.append(f"{len(malformed)} malformed step record(s): {malformed[0][:160]!r}")
     reply = result.get("response")
     if not isinstance(reply, str) or not reply.strip():
         problems.append("empty or non-text reply")
@@ -1290,7 +1532,8 @@ def limiter_env(env: dict[str, str], cx: dict[str, Any]) -> dict[str, str]:
     own = os.path.dirname(str(python))
     current = env.get("PATH", "")
     first = current.split(os.pathsep, 1)[0]
-    if os.path.normcase(os.path.normpath(first)) != os.path.normcase(os.path.normpath(own)):
+    # `normcase` only (R3-5): `normpath` would equate `<own>/missing/..`, which POSIX traversal rejects
+    if os.path.normcase(first) != os.path.normcase(own):
         current = own + os.pathsep + current
     return {**env, "PATH": current}
 
@@ -1427,24 +1670,44 @@ def _win_assign(k32: Any, job: Any, pid_handle: int) -> None:
 
 def _win_drain(k32: Any, job: Any) -> bool:
     """Terminate every member, wait until the Job reports zero (at most DRAIN_SECONDS), then close the handle.
-    True only when the drain and the close are both verified (R2-3); never raises."""
+    True only when the drain and the close are both verified (R2-3). An OSError is a failed drain; an interrupt
+    propagates, and the handle is closed in every case (R3-3)."""
     import time
 
     drained = False
     try:
-        k32.TerminateJobObject(job, 1)  # members only; an empty Job is fine
-        deadline = time.monotonic() + DRAIN_SECONDS
-        while True:
-            if _win_active(k32, job) == 0:
-                drained = True
-                break
-            if time.monotonic() > deadline:
-                break
-            time.sleep(0.05)
-    except OSError:
-        drained = False
-    closed = bool(k32.CloseHandle(job))
+        try:
+            k32.TerminateJobObject(job, 1)  # members only; an empty Job is fine
+            deadline = time.monotonic() + DRAIN_SECONDS
+            while True:
+                if _win_active(k32, job) == 0:
+                    drained = True
+                    break
+                if time.monotonic() > deadline:
+                    break
+                time.sleep(0.05)
+        except OSError:
+            drained = False
+    finally:
+        closed = bool(k32.CloseHandle(job))
     return drained and closed
+
+
+def _win_teardown(k32: Any, job: Any, child: _WinChild | None) -> bool:
+    """Drain the Job, then wait for the direct child at most DRAIN_SECONDS and close its handles, on every path
+    (R3-3). True only when the drain, the close and the child's exit are all verified."""
+    drained = False
+    try:
+        drained = _win_drain(k32, job)
+    finally:
+        if child is not None:
+            try:
+                child.wait(timeout=DRAIN_SECONDS)
+            except (subprocess.TimeoutExpired, OSError):
+                drained = False
+            finally:
+                child.close()
+    return drained
 
 
 class _WinChild:
@@ -1622,7 +1885,9 @@ def _win_spawn(
         info.lpAttributeList = ctypes.cast(attrs, ctypes.c_void_p)
         pi = ProcessInformation()
         line = ctypes.create_unicode_buffer(subprocess.list2cmdline(argv))
-        env_block = ctypes.create_unicode_buffer(block, len(block))
+        # no explicit size (R3-4): ctypes counts UTF-16 code units, so a character outside the BMP gets two;
+        # the block keeps its own double NUL, ctypes adds one more
+        env_block = ctypes.create_unicode_buffer(block)
         flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT
         if not k32.CreateProcessW(
             None,
@@ -1746,16 +2011,18 @@ def run_contained(
                 timed_out = True
             if not timed_out and _win_active(k32, job):
                 containment = "survivors_killed"
-        finally:
-            # also ends a never-resumed child: it is a member from creation
-            drained = _win_drain(k32, job)
-            if child is not None:
-                child.wait()
-                child.close()
+        except BaseException as exc:
+            # also ends a never-resumed child: it is a member from creation. The body's error is kept, and an
+            # unverified drain travels with it (R3-3)
+            if not _win_teardown(k32, job, child):
+                exc.add_note("agy_backend.run_contained: containment drain_unverified")
+            raise
         assert child is not None  # _win_spawn raised otherwise, and the exception left above
+        drained = _win_teardown(k32, job, child)
         if not drained:
             containment = "drain_unverified"
-        return int(child.returncode or 0), timed_out, containment
+        # an exit code the host never read is no success (R3-3)
+        return (-1 if child.returncode is None else int(child.returncode)), timed_out, containment
     else:
         proc = subprocess.Popen(
             argv, cwd=str(cwd), env=env, stdout=stdout, stderr=stderr, stdin=stdin,
@@ -1834,10 +2101,15 @@ def test_cycle(
     job_dir: Path,
     number: int,
     environ: Any,
+    *,
+    admitted: str | None,
+    scratch: list[dict[str, Any]] | None = None,
 ) -> tuple[list[str], str, bool]:
     """After a clean builder turn: canaries, test profile, live startup check from a fresh probe folder, then each
     PM test command through the root limiter in the Codex sandbox, contained and bounded; the protected manifest
-    before and after. Returns (problems, feedback for the next brief, all steps passed). `NNN.tests.json` records it."""
+    before and after. Returns (problems, feedback for the next brief, all steps passed). `NNN.tests.json` records it.
+    `admitted` is the effective-policy digest `turn_gate` returned: the runner resolved here must give the same one
+    (R3-2). `scratch` receives the resolved runner and its scratch folder identity, which cleanup uses (R3-6)."""
     wt = Path(worker["agy"]["workspace"])
     record: dict[str, Any] = {
         "turn": number,
@@ -1851,8 +2123,15 @@ def test_cycle(
         before = protected_manifest(wt, cfg["write_protected_names"])
         require_canaries(root, wt)
         cx = resolve_test_runner(cfg, root, wt, name, environ)
+        builder = is_builder(worker["agy"]["tools"])
+        digest = policy_sha256(cfg, root, worker, cx, environ, name) if builder else None
+        if builder and (admitted is None or digest != admitted):
+            refuse("the test run's effective policy differs from the admitted one (R3-2)")
         sandboxed = {"codex": cx, "cwd": str(wt)}
         env = limiter_env(codex().child_env(sandboxed, environ, root), cx)
+        # created by child_env just now: cleanup uses exactly this folder (R3-6)
+        if scratch is not None:
+            scratch.append({"cx": cx, "identity": _identity(Path(cx["scratch"]))})
         prefix = sandbox_prefix(cx, wt)
         record["prefix_sha256"] = hashlib.sha256(json.dumps(prefix).encode()).hexdigest()
         record["env_sha256"] = hashlib.sha256(json.dumps(sorted(env.items())).encode()).hexdigest()
