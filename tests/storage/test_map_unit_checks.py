@@ -706,3 +706,131 @@ def test_a_prefetch_source_failure_cancels_its_queued_loads_before_its_diagnosti
         release.set()
         thread.join(PARK)
         store.close()
+
+
+@pytest.mark.parametrize("site", ["unit failure", "source failure"])
+def test_a_map_failure_whose_diagnostic_raises_still_fails_the_map(site: str) -> None:
+    """Review F22 (X2 `complete`, X3 the producer handler): a received failure whose conversion raises still fails
+    the map with a trusted failure. On `8913f6e3` the source case returned the partial `[0]` (index 0 held, index 1
+    queued and cancelled), and the unit case lost the failure: its callback died before the bookkeeping, so the map
+    raised `Unsettled` at the unit cutoff."""
+    unit = site == "unit failure"
+    raised = threading.Event()
+    pool = BoundedPool(1, "fault", map_timeout_s=3, teardown_timeout_s=1)
+
+    def source() -> Any:
+        yield from (0,) if unit else (0, 1)
+        if not unit:
+            raised.set()
+            raise _Opaque()
+
+    def fn(i: int) -> int:
+        if unit:
+            raise _Opaque()
+        raised.wait(PARK)  # index 0 holds the only worker until the source fails
+        time.sleep(0.2)  # the producer handler cancels the queued index 1 meanwhile
+        return i
+
+    try:
+        with pytest.raises(StorageError) as caught:
+            pool.map(fn, source())  # 8913f6e3 (source failure): returned [0]
+        assert type(caught.value) is StorageError  # 8913f6e3 (unit failure): `Unsettled` at the cutoff
+    finally:
+        raised.set()
+        pool.close()
+
+
+class _Retraced(Exception):
+    """Labelled double: a received failure whose `with_traceback` override raises."""
+
+    def with_traceback(self, tb: Any) -> Any:
+        raise ValueError("injected with_traceback failure")
+
+
+def test_an_inline_nested_map_reraises_the_received_failure_itself() -> None:
+    """Review F22 class (X4): a nested map on a worker re-raises its unit's failure through the `BaseException`
+    descriptor, never a received override. On `8913f6e3` the override's `ValueError` replaced the failure."""
+    pool = BoundedPool(1, "fault", map_timeout_s=60, teardown_timeout_s=1)
+
+    def fn(i: int) -> int:
+        raise _Retraced("nested")
+
+    try:
+        future = pool.submit(lambda: pool.map(fn, [0]))
+        wait_futures([future], timeout=PARK)
+        assert type(future.exception()) is _Retraced  # 8913f6e3: ValueError
+    finally:
+        pool.close()
+
+
+def test_a_prefetch_failure_whose_diagnostic_raises_still_fails_the_consumer(
+    root: Path, posix_values: dict[str, Any]
+) -> None:
+    """Review F22 class (X5): a source failure whose conversion raises fails the consumer with a trusted failure.
+    On `8913f6e3` the outer handler converted the getter's own error, so the consumer saw its `RuntimeError`."""
+    store = Storage.open(replace(settings_of(posix_values), map_timeout_s=60), root, "opaque-source")
+
+    def source() -> Any:
+        yield 0
+        raise _Opaque()
+
+    try:
+        with pytest.raises(StorageError) as caught:
+            list(store.prefetch(source(), lambda i: i))  # type: ignore[arg-type]
+        assert "injected __class__ failure" not in str(caught.value)
+    finally:
+        store.close()
+
+
+def test_every_orphan_is_closed_when_a_close_failure_diagnostic_raises(
+    root: Path, posix_values: dict[str, Any]
+) -> None:
+    """Review F22 class (X6, X7): an orphan whose `close()` failure cannot be converted never stops the release of
+    the other orphans, and the consumer gets a trusted release failure. On `8913f6e3` the loop ended at the first
+    such failure, so the other orphan stayed open."""
+    values_in = override(override(posix_values, "read.parallel_reads", 1), "read.prefetch_shards", 3)
+    store = Storage.open(replace(settings_of(values_in), map_timeout_s=60), root, "opaque-close")
+    loaded: list[int] = []
+    closed: list[int] = []
+
+    class _Value:
+        def __init__(self, i: int) -> None:
+            self.i = i
+
+        def close(self) -> None:
+            closed.append(self.i)
+            raise _Opaque()
+
+    def load(i: int) -> _Value:
+        loaded.append(i)
+        return _Value(i)
+
+    try:
+        stream = store.prefetch([0, 1, 2], load)
+        assert next(stream).i == 0
+        _until(lambda: len(loaded) == 3, "the loads never ran")
+        with pytest.raises(StorageError) as caught:
+            stream.close()
+        assert sorted(closed) == [1, 2]  # 8913f6e3: one orphan closed
+        assert "injected __class__ failure" not in str(caught.value)
+    finally:
+        store.close()
+
+
+def test_a_read_ahead_failure_whose_diagnostic_raises_is_sealed(
+    root: Path, posix_values: dict[str, Any]
+) -> None:
+    """Review F22 class (X8): `Completion.fail` seals a trusted failure even when the received failure cannot be
+    converted. On `8913f6e3` the record never sealed and `value()` raised `Unsettled` at the cutoff."""
+    store = Storage.open(replace(settings_of(posix_values), map_timeout_s=3), root, "opaque-read")
+
+    def action() -> int:
+        raise _Opaque()
+
+    try:
+        record = store.read_ahead("opaque read", action, StopClock(5))
+        with pytest.raises(StorageError) as caught:
+            record.value()
+        assert type(caught.value) is StorageError  # 8913f6e3: `Unsettled`
+    finally:
+        store.close()

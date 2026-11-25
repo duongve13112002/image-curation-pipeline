@@ -10,7 +10,7 @@ from typing import Generic, TypeVar
 from curation import cancel
 from curation.teardown import copy_diagnostic
 
-from .pool import Unsettled, detached_failure
+from .pool import Unsettled, converted_failure
 
 T = TypeVar("T")
 
@@ -64,7 +64,7 @@ class Completion(Generic[T]):
             cancel.publications.notify_all()
 
     def fail(self, exc: BaseException) -> None:
-        error = detached_failure(exc)  # conversion belongs to the producing thread
+        error = converted_failure(exc)  # total (F22): the record always seals; the producer converts
         with cancel.publications:
             if not self.discarded:
                 self.error = error

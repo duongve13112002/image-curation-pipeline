@@ -42,7 +42,7 @@ from .keys import (
     validate_prefix,
 )
 from .object_store import ObjectBackend, build_client
-from .pool import BoundedPool, Counters, Ticket, Unsettled, detached_failure
+from .pool import BoundedPool, Counters, Ticket, Unsettled, converted_failure
 from .posix import PosixBackend
 from .probe import CapabilityRecord
 from .scratch import ScratchCache, entry_name, mark_progress
@@ -731,7 +731,7 @@ class Storage:
                         # Cancel first: no queued load starts while the diagnostic converts (review F20 QA, W12).
                         for future in pending:
                             future.cancel()
-                        error = detached_failure(exc)
+                        error = converted_failure(exc)  # total (F22): the source failure is never replaced
                     finally:
                         for future in pending:
                             future.cancel()
@@ -753,9 +753,9 @@ class Storage:
                                 if callable(close):
                                     close()
                             except BaseException as exc:
-                                release_errors.append(detached_failure(exc))
+                                release_errors.append(converted_failure(exc))  # total: every orphan is closed
             except BaseException as exc:
-                error = detached_failure(exc)
+                error = converted_failure(exc)
             finally:
                 with cancel.publications:
                     ended = True

@@ -782,7 +782,7 @@ QA feedback (same class, S31): these sites belong in this fix. Rows added on the
 
 Why the first pass missed them: it read the class as "work for unit X before X's own cancel check" and audited each unit's own gate (`set_running_or_notify_cancel`, `cancelled()`). It never counted a cancel that one unit's failure issues for the others, so a conversion ahead of that cross-unit cancel was set aside as a different class. W13 was not even listed as neighbouring: it was audited only as "the producer's own error, no future" (W4 covered only its registration section).
 
-Fix design: in each handler, first mark the failure and cancel the later units, then convert. In the map, a `failing` flag is set in the same section as the snapshot. The producer's registration refuses on it (`errors or failing`), and the cancelled branch of `complete` records no `Unsettled` while it is set, so a cancelled lower index never outranks the real failure (W13: index 1 is cancelled for the source's failure at index 2).
+Fix design: in each handler, first mark the failure and cancel the later units, then convert. In the map, a `failing` flag is set in the same critical section as the snapshot of the later futures; their cancellation runs after the unlock, before the conversion, so a worker may take a queued unit in between (review F23). The producer's registration refuses on it (`errors or failing`), and the cancelled branch of `complete` records no `Unsettled` while it is set, so a cancelled lower index never outranks the real failure (W13: index 1 is cancelled for the source's failure at index 2).
 
 ### Progress (review 7)
 
@@ -794,7 +794,7 @@ Fix design: in each handler, first mark the failure and cancel the later units, 
 
 ### Changes and reasons (review 7, QA follow-up)
 
-- `pool.py` `_map`: a new `failing` flag. `complete` (W11) and the producer handler (W13) now set it and cancel the later units in one section, then convert the failure. The producer's registration refuses on `errors or failing`. While `failing` is set, the cancelled branch of `complete` records no `Unsettled`, so a lower cancelled index never outranks the real failure (W13 cancels earlier indices too).
+- `pool.py` `_map`: a new `failing` flag. `complete` (W11) and the producer handler (W13) now set it and snapshot the later futures in one critical section; the cancellation runs after the unlock and before the conversion, so a worker can still take a queued unit between the unlock and its `cancel()` (that unit runs; the producer admits nothing more, because `failing` is already set). Review F23 corrected this wording. The producer's registration refuses on `errors or failing`. While `failing` is set, the cancelled branch of `complete` records no `Unsettled`, so a lower cancelled index never outranks the real failure (W13 cancels earlier indices too).
 - `layer.py` prefetch producer (W12): cancel `pending` before `detached_failure`; the `finally` cancel stays, and it is idempotent.
 - `test_map_unit_checks.py`: `_waiting`/`_hold_conversion` doubles and three cases: `test_a_map_failure_cancels_the_later_units_before_its_diagnostic[unit failure]` (W11) and `[source failure]` (W13, also asserting that the error is not a cancelled index's `Unsettled`), and `test_a_prefetch_source_failure_cancels_its_queued_loads_before_its_diagnostic` (W12).
 - Configuration: no new value. `failing` is safety-bound (no unit starts after a known failure); the 0.5 s wait and the doubles are test-only. No key, profile value or digest input changed.
@@ -859,3 +859,76 @@ Noticed, not done: the neighbouring class under the W table (conversion before t
 - **What was already done:** the root-cause audit (only W1 is reachable); 4 of 4 mutants killed; scoped set, hang bounds, ruff, format and source mypy green.
 - **What the next agent must do:** PM: run the premerge sets and decide on the neighbouring class (cancel later units before converting).
 - **What must not be repeated:** PowerShell 5.1 `*>` writes UTF-16, so read `run.ps1` logs as UTF-16. Pass absolute test paths to `run.ps1`, because it runs from the project root.
+
+## Fix round 3 (review 8)
+
+F22 (P2) is the F19 class again: a diagnostic conversion of a received exception (`detached_failure` reads the overridable `__class__` through `isinstance`, and `str()`) can raise. Round 2 made only the worker take total (`_take_failure`); the map handlers, the prefetch handlers and `Completion.fail` still called `detached_failure` raw. F23 (P3): W11/W13 wording corrected above (the flag and the snapshot share a critical section; cancellation runs after the unlock, before the conversion).
+
+Sites in `src/curation/storage/` that convert, format, classify or read attributes of a caught exception (`rg` for `except`, `__class__`, `type(`, `str(`, `detached_failure`, `reserved_failure`):
+
+| # | Site (head `8913f6e3`) | Exception origin | Reachable | Effect when the conversion raises |
+|---|---|---|---|---|
+| X1 | `pool.py:351` worker take, `_take_failure` | worker take | yes, already total (F19) | none |
+| X2 | `pool.py:521` map `complete`, `detached_failure` | `fn` (received) | **yes** | the callback dies before its bookkeeping; the index stays pending; the map raises `Unsettled` at the unit cutoff, the failure lost |
+| X3 | `pool.py:594` map producer handler (F22) | the source (received) | **yes** | no error is published; the map returns the partial `[0]` |
+| X4 | `pool.py:453` `map`: `exc.with_traceback(None)` | an inline nested map re-raises `fn`'s raw exception | **yes** (attribute read: a received class can override `with_traceback`) | the override's error replaces the failure |
+| X5 | `layer.py:734` prefetch producer handler | source or load (received) | **yes** | the outer handler converts the getter's own error: the source failure is replaced by `RuntimeError` |
+| X6 | `layer.py:756` orphan `close()` failure | a received value | **yes** | the remaining orphans are never closed; the getter's error replaces the release failure |
+| X7 | `layer.py:758` prefetch outer handler | only what the inner `finally` raises (X6 today) | via X6 only (the X6 test covers it) | as X6 |
+| X8 | `completion.py:67` `Completion.fail` (read-ahead action) | the action (received) | **yes** | the record never seals; `value()` raises `Unsettled` at the cutoff, the failure lost |
+| X9 | `pool.py:365`, `completion.py:112` | received | no conversion: stored or passed to X8 | n/a |
+| X10 | `pool.py:634-659` interrupts, `errors[...].add_note`, `copy_diagnostic` | wait interrupts; errors already converted by this module | no (project-built or built-in values) | n/a |
+| X11 | `layer.py:405-416` close errors | received | no: `trusted_failure` first, `rank` in a guarded `try` (RR4-2) | n/a |
+| X12 | `layer.py:244-248`, `probe.py:95-96` (`type(exc).__name__`, `str(exc)`) | the project backend (OS, botocore) | no received code | n/a |
+| X13 | `adopt.py`, `state.py`, `shards.py`, `base.py`, `posix.py`, `scratch.py`, `keys.py`, `tables.py`, `object_store.py`, `authority.py` | project, OS, botocore or pyarrow types caught by exact `except` clauses; they re-raise, count, or `str()` a project error | no | n/a |
+
+Why rounds 1 and 2 missed the map handlers: round 2 fixed the one site F19 named (the take) and documented `detached_failure` as the trusted primitive, so its callers were read as trusted; review 7's fix moved the map and prefetch conversions after the cancel and audited their order, never their totality. Neither round searched for every caller of the conversion.
+
+Mechanism: one total helper `pool.converted_failure(exc, preserve=())` (the former `_take_failure`, now with `preserve`): `detached_failure`, else the trusted record `reserved_failure`, else a fixed `StorageError`. It never raises (short of the fallback allocation failing) and never returns the received object. X1-X3 and X5-X8 call it; X4 calls the `BaseException.with_traceback` descriptor directly.
+
+### Progress (review 8)
+
+1. Site table and F23 wording written; six cases added to `test_map_unit_checks.py` (X2, X3 `[unit failure|source failure]`; X4; X5; X6-X7; X8). Baseline src copied to `.tmp/T-MAPTO/redsrc` (4.7 MB, `git diff 8913f6e3 -- src` empty) for the red run; fix applied in `src`. Waiting on the memory gate (8.5 GiB RAM, 6.3 GiB commit). Next: red run, then the groups.
+2. Red, groups, mutants, lint and mypy: all done (below).
+
+### Changes and reasons (review 8)
+
+- `pool.py`: `_take_failure` becomes the public `converted_failure(exc, preserve=())`, the one total conversion (`detached_failure`, then `reserved_failure`, then a fixed `StorageError`, whose text is now "storage operation failed (diagnostic unavailable)" because the helper no longer serves only the take). `serve` (X1), `complete` (X2) and the producer handler (X3) call it, so their publication and bookkeeping always run. `map` (X4) calls `BaseException.with_traceback(exc, None)`.
+- `layer.py`: the prefetch producer handler (X5), the orphan `close()` failures (X6) and the outer handler (X7) call `converted_failure`. `completion.py`: `Completion.fail` (X8) calls it.
+- `test_map_unit_checks.py`: `test_a_map_failure_whose_diagnostic_raises_still_fails_the_map[unit failure|source failure]` (X2, X3), `test_an_inline_nested_map_reraises_the_received_failure_itself` (X4, `_Retraced` double), `test_a_prefetch_failure_whose_diagnostic_raises_still_fails_the_consumer` (X5), `test_every_orphan_is_closed_when_a_close_failure_diagnostic_raises` (X6, X7), `test_a_read_ahead_failure_whose_diagnostic_raises_is_sealed` (X8).
+- Task file: F23 wording (review 7 fix design and changes) and this section. Docs: none (docs once, at acceptance).
+
+### Configuration audit (review 8)
+
+| Operational value or behavior | Validated configuration path | Validation | Example/profile | Non-default override test and refusal test | Retained-literal class |
+|---|---|---|---|---|---|
+| Total conversion order (detached, reserved record, fixed error) and the fixed fallback text | n/a | n/a | n/a | the six new cases, `take opaque` cases, P1-P7 | safety-bound (a failure always settles and is never replaced or lost) / protocol-bound diagnostic text |
+| `map_timeout_s=3`/`60`, `teardown_timeout_s=1`, the 0.2 s hold, `_Opaque`, `_Retraced` | tests | n/a | n/a | n/a | test-only |
+
+No new key, profile value, digest or pinned input changed. No `defect` literal.
+
+### Result and evidence (review 8)
+
+| Check | Result |
+|---|---|
+| New cases on the `8913f6e3` src (scratch copy, 4.7 MB, removed), PID 59148, `red3.log` | **6 failed** at the intended assertions: `[source failure]` DID NOT RAISE (returned the partial result); `[unit failure]` and read-ahead got `Unsettled`; inline nested got `ValueError`; prefetch and orphan got the getter's `RuntimeError` |
+| Group 1 `test_map_unit_*.py` (5 files) `-n 2`, PID 35428 | **68 passed** in 15.83 s (a first attempt, PID 29304, bound only the first file through `-File`: 9 passed; rerun with `-Command`) |
+| Group 2 `cli/test_fix3x2_findings.py`, PID 66860 | **27 passed** in 1.73 s |
+| Group 3 `tests/test_hang_bounds.py`, `PYTHONPATH` unset (`run-nopp.ps1`), PID 70232 | **23 passed** in 8.72 s |
+| Mutants P1-P7 (`.tmp/T-MAPTO/mutants9.py`, scratch src 4.7 MB, removed; logs decoded by BOM) | **7 of 7 killed**: P1 by `[unit failure]`, P2 by `[source failure]`, P3 by the inline nested case, P4 by the prefetch case, P5 by the orphan case, P6 by the read-ahead case, P7 (helper returns the received object) by 2 failures; pytest then hit an INTERNALERROR rendering the raw `_Opaque`, so the script's "survived" label is wrong. PIDs 64412, 102116, 110628, 10640, 78724, 41000, 62540 |
+| ruff check / format --check (3 src files, the test file) | `All checks passed!` / `4 files already formatted` |
+| mypy `--platform win32` / `linux` (`pool.py`, `layer.py`, `completion.py`) | `Success: no issues found in 3 source files`, both |
+| `git diff --check` | clean |
+
+Memory gate (`memwait.ps1`) before every run: the first reading was 8.5 / 6.3 GiB, so the red run waited until 8.7 / 8.2 GiB; later runs had at least 8.9 / 8.6 GiB.
+
+`not_run`: the PM premerge sets (importer set, digest pins, `test_evidence_hash_scopes`, `test_json_depth`, configs sweep, `test_config_key_effect`); no key or digest input changed. mypy on the test file (not gated); Linux runtime and CI.
+
+Noticed, not done: raw `detached_failure` callers outside `storage/` (`concepts/schedule.py:276`, `decode/pool.py:329`, `decode/run.py:244`, `gpu_pass/custody.py:133,145`) may share the class; they are out of this brief's scope.
+
+### Handoff (review 8; supersedes the labels above)
+
+- **Current status:** F22 is fixed for the whole class in `storage/` (X2-X8, one total helper), each reachable site with a red-then-green test; F23 wording corrected. Uncommitted on `mapto`.
+- **What was already done:** the site table X1-X13; 7 of 7 mutants killed; groups, ruff, format and mypy green.
+- **What the next agent must do:** delta review of `converted_failure` and its callers, `map`'s `with_traceback`, and the six cases. PM: the premerge sets; decide on the out-of-scope callers listed above.
+- **What must not be repeated:** `run.ps1 -File` binds only the first `-Rest` value; call it through `-Command` with an `@(...)` array. An INTERNALERROR run has no `FAILED` lines, so read the summary, not the parser's label.

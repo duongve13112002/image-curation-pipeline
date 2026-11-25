@@ -220,18 +220,19 @@ def reserved_failure(exc: BaseException, preserve: tuple[type[Exception], ...] =
     return result
 
 
-def _take_failure(exc: BaseException) -> BaseException:
-    """A worker's take failure as its future's error, total (review F19): `detached_failure` reads overridable
-    attributes (`isinstance` reads `__class__`) and may raise, which would kill the worker with the future running.
-    Its trusted rank (`reserved_failure`) comes next, then a fixed project error."""
+def converted_failure(exc: BaseException, preserve: tuple[type[Exception], ...] = ()) -> BaseException:
+    """A caught failure as a detached project or built-in error, total (reviews F19, F22): the one conversion every
+    storage handler uses. `detached_failure` reads overridable attributes (`isinstance` reads `__class__`, `str` runs
+    `__str__`) and may raise, which would skip the handler's publication and bookkeeping and lose the failure. Its
+    trusted rank (`reserved_failure`) comes next, then a fixed project error; the received object is never returned."""
     try:
-        return detached_failure(exc)
+        return detached_failure(exc, preserve)
     except BaseException:  # noqa: BLE001, S110 - received code failed to convert: the trusted record decides
         pass
     try:
-        return reserved_failure(exc)
+        return reserved_failure(exc, preserve)
     except BaseException:  # noqa: BLE001 - even the trusted record failed: a fixed failure still settles the unit
-        return StorageError("storage worker take failed (diagnostic unavailable)")
+        return StorageError("storage operation failed (diagnostic unavailable)")
 
 
 def same_record(projected: BaseException, reserved: BaseException) -> bool:
@@ -348,7 +349,7 @@ class _Workers:
                         # holding this worker from the next job (review F20). The conversion is total, so a running
                         # future is always settled (review F19).
                         if future.set_running_or_notify_cancel():
-                            future.set_exception(_take_failure(failed))
+                            future.set_exception(converted_failure(failed))
                     elif stopped:
                         future.cancel()
                         future.set_running_or_notify_cancel()
@@ -450,7 +451,8 @@ class BoundedPool:
         try:
             return self._map(fn, items, preserve)
         except BaseException as exc:
-            failure = exc.with_traceback(None)
+            # the descriptor, never a received override: an inline nested map re-raises a unit's own failure
+            failure = BaseException.with_traceback(exc, None)
         finally:
             del self, fn, items
         try:
@@ -518,7 +520,7 @@ class BoundedPool:
                         later = [f for i, f in scheduled.items() if i > index]
                     for queued in later:
                         queued.cancel()
-                    error = detached_failure(exc, preserve)
+                    error = converted_failure(exc, preserve)  # total: the bookkeeping below always runs (F22)
                     with state.condition:
                         errors[index] = error
                 else:
@@ -591,7 +593,7 @@ class BoundedPool:
                     queued = tuple(scheduled.values())
                 for future in queued:
                     future.cancel()
-                error = detached_failure(exc, preserve)
+                error = converted_failure(exc, preserve)  # total: the failure is always published (F22)
                 with state.condition:
                     pending.discard(index)
                     errors[index] = error
