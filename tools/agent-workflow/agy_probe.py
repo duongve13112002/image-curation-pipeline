@@ -187,9 +187,14 @@ def run(base: Path) -> int:
     (tree["ws"] / "tests").mkdir()
     (tree["ws"] / "tests" / "x.py").write_text("def test_x():\n    pass\n", encoding="utf-8")
     roles = {
-        "review": {"read_file": True, "write_file": False, "run_command": none},
-        "retest": {"read_file": True, "write_file": False, "run_command": retest},
-        "writer": {"read_file": True, "write_file": True, "run_command": none},
+        "review": {"read_file": True, "write_file": False, "edit_file": False, "run_command": none},
+        "retest": {
+            "read_file": True,
+            "write_file": False,
+            "edit_file": False,
+            "run_command": retest,
+        },
+        "writer": {"read_file": True, "write_file": True, "edit_file": True, "run_command": none},
     }
     print("| role | case | decision | reason | expected |\n|---|---|---|---|---|")
     bad = 0

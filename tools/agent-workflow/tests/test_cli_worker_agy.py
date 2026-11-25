@@ -47,9 +47,10 @@ class World:
         (self.ws / "code.py").write_text("x = 1\n", encoding="utf-8")
 
         def mutate(data: dict[str, Any]) -> None:
-            data["agy"]["env_allow"] = [
-                "FAKE_AGY_SCRIPT"
-            ]  # the labelled double's script (env allowlist)
+            if "env_allow" in TRACKED["agy"]:  # absent on base bytes (red-on-base runs)
+                data["agy"]["env_allow"] = [
+                    "FAKE_AGY_SCRIPT"
+                ]  # the labelled double's script (env allowlist)
             if over.get("mutate"):
                 over["mutate"](data)
 
@@ -411,9 +412,12 @@ def test_verify_flags_a_completed_denied_step() -> None:
 
 
 def test_no_tracked_role_has_a_write_grant() -> None:
-    """Lead 5: every tracked role is read-only (QA, docs checks, approach notes; decision 477)."""
+    """Lead 5: every tracked role but the builder `agy-dev` is read-only (decisions 477, 503)."""
     roles = ab.load_agy_config()["roles"]
-    assert roles and all(r["tools"]["write_file"] is False for r in roles.values())
+    writers = {n for n, r in roles.items() if r["tools"]["write_file"] or r["tools"]["edit_file"]}
+    assert roles and writers == {"agy-dev"}
+    # the builder's denials are reported, not fatal
+    assert roles["agy-dev"]["fail_on_denial"] is False
     assert all(
         not r["tools"]["run_command"]["prefixes"] for n, r in roles.items() if n != "agy-retest"
     )

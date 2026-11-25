@@ -296,7 +296,9 @@ def test_tests_run_through_root_test_slot_in_codex_sandbox(
         and "-I" in argv[:slot]
     )
     sandbox = argv[slot + 1 :]
-    assert sandbox[1:4] == ["sandbox", "-C", str(b.ws)] and sandbox[-len(TEST_ARGV) :] == TEST_ARGV
+    head = sandbox.index("sandbox")  # the fixture's Codex command may span several argv items
+    assert head >= 1 and sandbox[head : head + 3] == ["sandbox", "-C", str(b.ws)]
+    assert sandbox[-len(TEST_ARGV) :] == TEST_ARGV
     assert sandbox[sandbox.index("-P") + 1] == "project-worker"
     record = json.loads((cw.JOBS / "w1" / "001.tests.json").read_text(encoding="utf-8"))
     assert record["prefix_sha256"] and record["env_sha256"] and record["containment"] == "proven"
@@ -465,6 +467,36 @@ def test_missing_canary_in_any_protected_root_refuses(
     b = Build(tmp_path / "b", monkeypatch, canary=False)
     assert b.turn() == 1
     assert "canary" in b.problems() and b.runs == []
+    # a hard-linked canary is no proof: a denied read of it says nothing about its other name (mutant M4)
+    h = Build(tmp_path / "h", monkeypatch)
+    os.link(h.ws / ".secrets" / "README.md", h.ws / "second-name.md")
+    assert h.turn() == 1
+    assert "single-link" in h.problems() and h.runs == []
+
+
+# Configuration audit: every new B' key refuses an invalid value and loads a non-default one ---------------------
+@pytest.mark.parametrize(
+    ("key", "bad", "good"),
+    [
+        ("test_timeout_seconds", 0, 7200),
+        ("test_timeout_seconds", 7201, 1),
+        ("test_feedback_bytes", -1, 0),
+        ("test_feedback_bytes", 8193, 8192),
+        ("auto_fix_turns", 11, 0),
+        ("check_dir", "../outside", ".tmp/pm-state/agy-check-b"),
+        ("env_allow", ["AGY_ADC_AUTH"], ["OWNED_DUMMY_VAR"]),
+    ],
+)
+def test_new_agy_keys_refuse_invalid_and_load_override(
+    tmp_path: Path, key: str, bad: Any, good: Any
+) -> None:
+    if not HAS:
+        pytest.fail("branch keys absent")  # base: the keys do not exist
+    bad_path = AW.write_config(tmp_path / "bad.json", lambda d: d["agy"].update({key: bad}))
+    with pytest.raises(SystemExit, match=f"agy.{key}"):
+        ab.load_agy_config(bad_path)
+    path = AW.write_config(tmp_path / "good.json", lambda d: d["agy"].update({key: good}))
+    assert ab.load_agy_config(path)[key] == good
 
 
 # 16 ----------------------------------------------------------------------------------------------------------
