@@ -33,10 +33,16 @@ def _hold() -> None:
 
 
 def _pass_failing_with(
-    root: Path, inp: Path, store: Storage, monkeypatch: pytest.MonkeyPatch, error: Callable[[], BaseException]
+    root: Path,
+    inp: Path,
+    store: Storage,
+    monkeypatch: pytest.MonkeyPatch,
+    error: Callable[[], BaseException],
+    hooked: bool = True,
 ) -> tuple[bool, BaseException | None]:
     """Run a one-image pass whose shard writer raises `error()`; return (ended within `RETURN_S` while a blocking hook
-    was still held, the pass's error). The hold is released in `finally` and the pass waited for."""
+    was still held, the pass's error). The hold is released in `finally` and the pass waited for. `hooked=False`: no
+    received code runs on the path any more (T-FAILCONV: the rank is read from the real type), so nothing is held."""
     entered.clear()
     release.clear()
     h.write_tree(inp, {"a/00.png": h.png(0, size=(40, 30))})
@@ -49,7 +55,8 @@ def _pass_failing_with(
     body = Body("cifix6-decode-pass", lambda: h.run_inline(store, settings))
     body.start()
     try:
-        assert entered.wait(WAIT_S), body.error
+        if hooked:
+            assert entered.wait(WAIT_S), body.error
         returned = body.ended.wait(RETURN_S)  # c4f60a6: still running, the stop waited for the rendering
     finally:
         release.set()
@@ -74,7 +81,8 @@ def test_a_blocking_failure_rendering_never_holds_the_pass_past_its_teardown_bou
 def test_a_hidden_interrupt_keeps_its_terminal_rank_while_the_rendering_blocks(
     root: Path, inp: Path, store: Storage, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    class SlowInterrupt(KeyboardInterrupt):  # TEST DOUBLE: `isinstance` reads this blocking `__class__`
+    # TEST DOUBLE: a blocking `__class__`; since T-FAILCONV no conversion reads it, so the pass is not held at all
+    class SlowInterrupt(KeyboardInterrupt):
         @property  # type: ignore[misc]
         def __class__(self) -> type:
             _hold()
@@ -88,8 +96,8 @@ def test_a_hidden_interrupt_keeps_its_terminal_rank_while_the_rendering_blocks(
             error.__cause__ = interrupt
             return error
 
-    returned, error = _pass_failing_with(root, inp, store, monkeypatch, masked)
-    assert returned
+    returned, error = _pass_failing_with(root, inp, store, monkeypatch, masked, hooked=False)
+    assert returned and not entered.is_set()
     assert type(error) is KeyboardInterrupt  # 00cc0ab: a plain `Exception`, the interrupt lost its rank
     assert "hidden by: RuntimeError: cleanup masked the interruption" in describe(error)
 
@@ -117,11 +125,16 @@ def test_a_blocked_rendering_keeps_the_exact_type_and_the_linked_types(
 def test_a_failed_projection_leaves_the_named_record_and_no_second_failure(
     root: Path, inp: Path, store: Storage, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    class BrokenClassError(RuntimeError):  # TEST DOUBLE: `isinstance` on it raises
+    # TEST DOUBLE: its `__class__` getter and its rendering raise (T-FAILCONV: the conversion reads only the
+    # rendering, whose failure leaves the record's own text, so no projection failure remains to note)
+    class BrokenClassError(RuntimeError):
         @property  # type: ignore[misc]
         def __class__(self) -> type:
-            entered.set()
             raise OSError("class accessor failed")
+
+        def __str__(self) -> str:
+            entered.set()
+            raise OSError("rendering failed")
 
     returned, error = _pass_failing_with(
         root, inp, store, monkeypatch, lambda: BrokenClassError("open failed")
@@ -129,17 +142,20 @@ def test_a_failed_projection_leaves_the_named_record_and_no_second_failure(
     assert returned
     assert type(error) is StorageError  # 00cc0ab: a generic `Exception` placeholder
     text = describe(error)
-    assert text.startswith("StorageError: BrokenClassError: open failed")
-    assert "projection failed: OSError: class accessor failed" in text and UNSETTLED not in text
-    assert "stage: " not in text  # no second collected failure: the projection error is this record's note
+    assert text.startswith("StorageError: open failed") and UNSETTLED not in text
+    assert "stage: " not in text  # no second collected failure
 
 
 def test_an_exit_raised_by_the_rendering_never_becomes_the_outcome(
     root: Path, inp: Path, store: Storage, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    class ExitDiagnostic(RuntimeError):  # TEST DOUBLE: `isinstance` on it raises `SystemExit(0)`
+    # TEST DOUBLE: its `__class__` getter and its rendering raise `SystemExit(0)`
+    class ExitDiagnostic(RuntimeError):
         @property  # type: ignore[misc]
         def __class__(self) -> type:
+            raise SystemExit(0)
+
+        def __str__(self) -> str:
             entered.set()
             raise SystemExit(0)
 
@@ -150,9 +166,8 @@ def test_an_exit_raised_by_the_rendering_never_becomes_the_outcome(
     assert (
         type(error) is StorageError
     )  # 5efe9cb: `SystemExit(0)`, a diagnostic access ended the pass "cleanly"
-    text = describe(error)
-    assert text.startswith("StorageError: ExitDiagnostic: storage write failed")
-    assert "projection failed: SystemExit" in text and "stage: " not in text
+    text = describe(error)  # T-FAILCONV: the failed rendering leaves the record's text; nothing to note
+    assert text.startswith("StorageError: storage write failed") and "stage: " not in text
 
 
 def test_a_rendering_that_impersonates_an_interrupt_never_replaces_the_reserved_failure(
@@ -161,17 +176,20 @@ def test_a_rendering_that_impersonates_an_interrupt_never_replaces_the_reserved_
     class ImpersonatingDiagnostic(RuntimeError):  # TEST DOUBLE: its `__class__` claims `KeyboardInterrupt`
         @property  # type: ignore[misc]
         def __class__(self) -> type:
-            entered.set()
             return KeyboardInterrupt
+
+        def __str__(self) -> str:
+            entered.set()
+            return "storage write failed"
 
     returned, error = _pass_failing_with(
         root, inp, store, monkeypatch, lambda: ImpersonatingDiagnostic("storage write failed")
     )
     assert returned
     assert type(error) is StorageError  # 5efe9cb: a manufactured `KeyboardInterrupt()` replaced it
+    # T-FAILCONV: the projection ranks by the real type, so it agrees with the reservation
     text = describe(error)
-    assert text.startswith("StorageError: ImpersonatingDiagnostic: storage write failed")
-    assert "projection disagreed: KeyboardInterrupt" in text and "stage: " not in text
+    assert text.startswith("StorageError: storage write failed") and "stage: " not in text
 
 
 def test_the_reservation_keeps_a_read_only_error_like_the_projection() -> None:

@@ -22,6 +22,8 @@ from ..teardown import (
     RecordedInterrupt,
     _cause,
     _context,
+    _kind,
+    _type_name,
     add_note,
     copy_diagnostic,
     detached_describe,
@@ -119,28 +121,45 @@ def check_publication() -> None:
         current.check()
 
 
+def _record_text(exc: BaseException) -> str:
+    """The text of `exc` rendered by built-in code from its primitive arguments (`snapshot`), total."""
+    try:
+        return snapshot(exc)._builtin_text()
+    except Exception:  # noqa: BLE001 - an unreadable record keeps a fixed text
+        return "storage operation failed (diagnostic unavailable)"
+
+
 def detached_failure(exc: BaseException, preserve: tuple[type[Exception], ...] = ()) -> BaseException:
+    """The rank comes from the real type and its MRO (`_kind(type(exc))`, the rank `reserved_failure` records), never
+    from `isinstance`, which consults an overridable `__class__` (review 9 F24): a rendering can only bring text, and
+    only an exact `str` (F25: a `str` subclass may hold the exception), else the built-in rendering of the record."""
     hidden = terminal_in(exc)
     if hidden is not None and (is_genuine(hidden) or not is_genuine(exc)):
         exc = hidden
-    if isinstance(exc, SystemExit):
-        code, note = detached_exit(exc)
+    cls = type(exc)
+    rank = _kind(cls)
+    if rank == "exit":
+        code, note = detached_exit(exc)  # type: ignore[arg-type]
         result = SystemExit(code)
         if note is not None:
             result.add_note(note)
         return result
-    if type(exc) is ReadOnlyError:
-        return ReadOnlyError(exc.operation, exc.key, exc.backend)
-    if isinstance(exc, cancel.Cancelled):
+    if rank == "cancelled":
         return cancel.Cancelled("storage operation cancelled")
-    if isinstance(exc, KeyboardInterrupt):
+    if rank == "interrupt":
         return KeyboardInterrupt()
+    # the exact project class: its accessors are project code; exact-`str` fields only
+    if cls is ReadOnlyError:
+        fields = (exc.operation, exc.key, exc.backend)  # type: ignore[attr-defined]
+        if all(type(value) is str for value in fields):
+            return ReadOnlyError(*fields)
     try:
-        text = str(exc)
-    except BaseException:
-        text = "storage operation failed (diagnostic unavailable)"
-    if not isinstance(exc, Exception):
-        return RecordedInterrupt(f"{type(exc).__name__}: {text}")
+        rendered: object = str(exc)
+    except BaseException:  # noqa: BLE001 - a failed rendering keeps the record's text
+        rendered = None
+    text = rendered if type(rendered) is str else _record_text(exc)
+    if rank == "base":
+        return RecordedInterrupt(f"{_type_name(cls)}: {text}")
     for kind in (
         *preserve,
         ValueError,
@@ -151,7 +170,7 @@ def detached_failure(exc: BaseException, preserve: tuple[type[Exception], ...] =
         TypeError,
         Unsettled,
     ):
-        if type(exc) is kind:
+        if cls is kind:
             return kind(text)
     return StorageError(text)
 
@@ -222,9 +241,10 @@ def reserved_failure(exc: BaseException, preserve: tuple[type[Exception], ...] =
 
 def converted_failure(exc: BaseException, preserve: tuple[type[Exception], ...] = ()) -> BaseException:
     """A caught failure as a detached project or built-in error, total (reviews F19, F22): the one conversion every
-    storage handler uses. `detached_failure` reads overridable attributes (`isinstance` reads `__class__`, `str` runs
-    `__str__`) and may raise, which would skip the handler's publication and bookkeeping and lose the failure. Its
-    trusted rank (`reserved_failure`) comes next, then a fixed project error; the received object is never returned."""
+    caught-exception handler uses, in storage and outside it (decision 523). `detached_failure` ranks by the real type
+    but runs received code to render (`str` runs `__str__`) and may raise, which would skip the handler's publication
+    and bookkeeping and lose the failure. Its trusted record (`reserved_failure`) comes next, then a fixed project
+    error; the received object is never returned."""
     try:
         return detached_failure(exc, preserve)
     except BaseException:  # noqa: BLE001, S110 - received code failed to convert: the trusted record decides
@@ -513,8 +533,9 @@ class BoundedPool:
                 try:
                     value = future.result()
                 except BaseException as exc:
-                    # Cancel first: the conversion runs received code that may wait, and no later unit may start
-                    # once this failure is known (QA follow-up of review F20, W11).
+                    # Cancel first: the conversion runs received code that may wait. No unit is admitted once this
+                    # failure is known and every later queued one is cancelled; one a worker took before its
+                    # cancellation may still start (QA follow-up of review F20, W11; review 9 F26).
                     with state.condition:
                         failing = True
                         later = [f for i, f in scheduled.items() if i > index]
