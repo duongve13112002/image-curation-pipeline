@@ -307,6 +307,26 @@ def test_test_paths_refuse_protected_names_and_hard_links_below_a_root(tmp_path:
         assert out["decision"] == "deny" and reason in out["reason"], (arg, out)
 
 
+@pytest.mark.parametrize("mode", ["pre", "post"])
+def test_run_command_with_an_unmeasured_argument_is_denied(tmp_path: Path, mode: str) -> None:
+    """T-AGYVER P3-3: `NotificationTimeoutSeconds` (documented for newer agy, never measured on a hook) fails closed."""
+    w = make_world(tmp_path, commands=[PREFIX])
+    measured = {"CommandLine": f"{PREFIX} tests", "WaitMsBeforeAsync": 500}
+    if mode == "pre":  # control: the measured keys alone are accepted
+        assert reply(w, event(w["ws"], "run_command", measured, 1, mode), mode) == {
+            "decision": "allow"
+        }
+    args = {**measured, "NotificationTimeoutSeconds": 30}
+    out = reply(w, event(w["ws"], "run_command", args, 2, mode), mode)
+    # an input outside the contract is an unbound (step -1) receipt
+    denied = [r for r in g.load_receipts(w["state"]) if r["decision"] == "deny"]
+    assert len(denied) == 1 and "outside the measured contract" in denied[0]["reason"]
+    if mode == "pre":
+        assert out["decision"] == "deny" and "outside the measured contract" in out["reason"]
+    else:
+        assert out == {}
+
+
 def test_policy_refuses_flags_outside_the_read_only_set(tmp_path: Path) -> None:
     w = make_world(tmp_path, commands=[PREFIX])
     data = json.loads(w["policy_path"].read_text(encoding="utf-8"))

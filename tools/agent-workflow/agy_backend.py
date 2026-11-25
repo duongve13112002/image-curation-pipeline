@@ -894,17 +894,23 @@ def worktree_secrets(root: Path) -> list[Path]:
     return [p / ".secrets" for p in siblings]
 
 
+def read_deny_rows(root: Path, cwd: Path, cfg: dict[str, Any]) -> list[str]:
+    """Deny rows every agy session (worker turn or live probe) carries: protected names under every protected root,
+    every sibling worktree's `.secrets` (G6), URL reads and MCP. One source for `session_settings` and `agy_probe`
+    (T-AGYVER)."""
+    rows = [
+        f"read_file({r / n})" for r in protected_roots(root, cwd) for n in cfg["protected_names"]
+    ]
+    rows += [f"read_file({p})" for p in worktree_secrets(root) if f"read_file({p})" not in rows]
+    return [*rows, "read_url(*)", "execute_url(*)", "mcp(*)"]
+
+
 def session_settings(worker: dict[str, Any], root: Path, cfg: dict[str, Any]) -> dict[str, Any]:
     """Second layer (agy permission grammar, docs/permissions): never relied on alone."""
     ag, ws = worker["agy"], worker["agy"]["workspace"]
     allow = [f"read_file({ws})"]
-    deny = [
-        f"read_file({r / n})"
-        for r in protected_roots(root, Path(ws))
-        for n in cfg["protected_names"]
-    ]
-    deny += [f"read_file({p})" for p in worktree_secrets(root) if f"read_file({p})" not in deny]
-    deny += ["read_url(*)", "execute_url(*)", "mcp(*)", *(f"{t}(*)" for t in UNGUARDED_TOOLS)]
+    deny = read_deny_rows(root, Path(ws), cfg)
+    deny += [f"{t}(*)" for t in UNGUARDED_TOOLS]
     for tool in ("write_file", "edit_file"):
         if ag["tools"][tool]:
             allow.append(f"{tool}({ws})")
