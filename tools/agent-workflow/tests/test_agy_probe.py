@@ -46,6 +46,9 @@ def good() -> tuple[list[dict[str, Any]], dict[str, Any]]:
         (3, "read_file", {"Path": "C:/w/big.txt", "StartLine": 10, "EndLine": 20}),
         (4, "write_file", {"Path": "C:/w/new.txt", "Content": "probe", "Overwrite": True}),
         (5, "run_command", {"CommandLine": "python --version", "WaitMsBeforeAsync": 500}),
+        # agybuild's guard also measures these two tools (B'): a full capture covers them too
+        (6, "edit_file", {"Path": "C:/w/new.txt", "Target": "probe", "Replacement": "done"}),
+        (8, "update_steps", {"steps": []}),
     ]
     records = []
     for step, name, args in calls:
@@ -107,7 +110,8 @@ def with_call(index: int, name: str | None = None, **args: Any) -> Any:
         (patch(0, stepIdx=9), "!= stream"),
         (with_call(0, name="view_file"), "not in TOOL_ARGS"),
         (with_call(6, NotificationTimeoutSeconds=30), "new args ['NotificationTimeoutSeconds']"),
-        (with_call(2, ByteOffset=5), "new args ['ByteOffset']"),
+        # `ByteOffset` is a measured read_file key on agybuild (N215); an unmeasured key still reports
+        (with_call(2, Encoding="utf-8"), "new args ['Encoding']"),
         (with_call(4, Content=None), "missing required args"),
         (lambda r, p: r[0].update(raw="not json"), "stdin is not JSON"),
         (
@@ -127,7 +131,8 @@ def test_unmeasured_tools_are_listed() -> None:
     kept = [r for r in records if json.loads(r["raw"])["toolCall"]["name"] == "read_file"]
     parsed["steps"] = {s: v for s, v in parsed["steps"].items() if v["tool"] == "read_file"}
     measured = probe.measure_capture(kept, parsed, guard)
-    assert measured["diffs"] == [] and measured["unmeasured"] == ["write_file", "run_command"]
+    assert measured["diffs"] == []
+    assert measured["unmeasured"] == ["write_file", "run_command", "edit_file", "update_steps"]
 
 
 def run_hook(
@@ -203,7 +208,7 @@ def test_capture_settings_allow_only_the_measured_file_and_deny_protected_reads(
     perms = probe.capture_settings(ws, target, root, cfg)["permissions"]
     assert perms["allow"] == [f"read_file({target})"]
     assert protected_rows([root, ws, main], cfg) <= set(perms["deny"])
-    tools = {"write_file": False, "run_command": {"prefixes": []}}
+    tools = {"write_file": False, "edit_file": False, "run_command": {"prefixes": []}}
     worker = {"agy": {"workspace": str(ws), "tools": tools}}
     session = ab.session_settings(worker, root, cfg)["permissions"]["deny"]
     assert {d for d in session if d.startswith("read_file(")} == {
@@ -352,7 +357,7 @@ def test_live_gate_reads_the_stop_file_of_the_canonical_checkout(
 ) -> None:
     """T-AGYVER P3-2: run from a worktree, a stop file at the project root still stops the probe."""
     monkeypatch.setattr("shutil.which", lambda name: "agy-exe")
-    monkeypatch.setattr(ab, "check_version", lambda exe, tested, **k: None)
+    monkeypatch.setattr(ab, "check_version", lambda exe, tested, timeout, **k: None)
     main, root = worktree_root(tmp_path)
     (main / ".tmp" / "pm-state" / "cli-workers.json").write_text("{}", encoding="utf-8")
     probe.live_gate(root, "gemini-4-neon-low")
@@ -365,7 +370,7 @@ def test_live_gate_counts_the_registry_of_the_canonical_checkout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr("shutil.which", lambda name: "agy-exe")
-    monkeypatch.setattr(ab, "check_version", lambda exe, tested, **k: None)
+    monkeypatch.setattr(ab, "check_version", lambda exe, tested, timeout, **k: None)
     main, root = worktree_root(tmp_path)
     registry = main / ".tmp" / "pm-state" / "cli-workers.json"
     cap = ab.load_agy_config()["max_concurrent_jobs"]
@@ -379,7 +384,7 @@ def test_live_gate_refuses_a_worktree_without_the_canonical_registry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr("shutil.which", lambda name: "agy-exe")
-    monkeypatch.setattr(ab, "check_version", lambda exe, tested, **k: None)
+    monkeypatch.setattr(ab, "check_version", lambda exe, tested, timeout, **k: None)
     _, root = worktree_root(tmp_path)
     with pytest.raises(SystemExit, match="registry"):
         probe.live_gate(root, "gemini-4-neon-low")
@@ -399,7 +404,7 @@ def test_accept_version_replaces_the_pin_for_the_probe_only(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     seen: list[str] = []
-    monkeypatch.setattr(ab, "check_version", lambda exe, tested, **k: seen.append(tested))
+    monkeypatch.setattr(ab, "check_version", lambda exe, tested, timeout, **k: seen.append(tested))
     monkeypatch.setattr("shutil.which", lambda name: "agy-exe")
     root = project(tmp_path)
     pin = ab.load_agy_config()["tested_version"]
@@ -431,7 +436,9 @@ def test_accept_version_still_requires_equality_with_the_installed_version(
         ab.check_version
     )  # the real equality check, with a labelled `agy --version` double as its runner
     monkeypatch.setattr(
-        ab, "check_version", lambda exe, tested: real(exe, tested, runner=lambda *a, **k: Done())
+        ab,
+        "check_version",
+        lambda exe, tested, timeout: real(exe, tested, timeout, runner=lambda *a, **k: Done()),
     )
     root = project(tmp_path)
     probe.live_gate(root, "gemini-4-neon-low", accept_version="1.5.16")
@@ -466,10 +473,12 @@ def test_the_worker_gate_ignores_the_probe_override() -> None:
         stdout, returncode = "1.5.17\n", 0
 
     with pytest.raises(SystemExit, match="re-measure tool names"):
-        ab.check_version("agy", "1.5.16", runner=lambda *a, **k: Done())
+        ab.check_version("agy", "1.5.16", 10, runner=lambda *a, **k: Done())
     import inspect
 
-    assert list(inspect.signature(ab.check_version).parameters) == ["exe", "tested", "runner"]
+    # agybuild adds the profile's `version_timeout_seconds`; still no override parameter
+    params = list(inspect.signature(ab.check_version).parameters)
+    assert params == ["exe", "tested", "timeout", "runner"]
 
 
 def test_pid_alive_reads_without_signalling() -> None:
