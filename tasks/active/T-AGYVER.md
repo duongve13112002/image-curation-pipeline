@@ -160,10 +160,37 @@ Measured contract of job A (raw hook input of `.tmp/T-AGYVER/A/capture.jsonl`): 
 | `agy.tested_version` | `agy_profiles.json` -> `agy_backend.load_agy_config` | `\d+.\d+.\d+`, equality with `agy --version` at start | `1.5.17` | existing `test_config_refusals[tested_version]`, `test_version_gate`; new `test_the_worker_gate_ignores_the_probe_override` | configurable |
 | probe `--accept-version` | `agy_probe.main` (required for `hookfail`, `capture`, `guarded`) -> `live_gate(accept_version=)` | `VERSION.fullmatch`, then `check_version` equality with the installed version | `1.5.17` | `test_accept_version_replaces_the_pin_for_the_probe_only`, `test_accept_version_still_requires_equality_with_the_installed_version` / `test_accept_version_refuses_a_malformed_version` (5 cases), `test_live_modes_require_the_explicit_version` (3 modes) | test-only entry point |
 | probe model | `--model` -> `live_gate` allowlist `agy.allowed_models` | membership | `gemini-4-neon-low` | `test_new_live_modes_run_the_live_gate_first` (refuses `claude-opus-4-6-thinking`) / same | configurable (existing) |
-| `ORPHAN_WAIT_SECONDS` 35, hook timeout 10 s (capture), `CAPTURE_PROMPT`, `GUARDED_BRIEF`, `big.txt` size | `agy_probe` | - | - | `test_capture_hook_logs_raw_input_and_allows_only_reads`, `test_pid_alive_reads_without_signalling` | test-only |
+| `ORPHAN_WAIT_SECONDS` 35, hook timeout 10 s (capture), `CAPTURE_PROMPT`, `GUARDED_BRIEF`, `big.txt` size | `agy_probe` | - | - | `test_capture_hook_logs_raw_input_and_allows_only_the_measured_read`, `test_pid_alive_reads_without_signalling` | test-only |
 | tool names, arg keys, stdin keys | `agy_guard.TOOL_ARGS`, `INPUT_*` (unchanged) | compared by `measure_capture` | - | 10 difference cases in `test_every_contract_difference_is_reported`, `test_unmeasured_tools_are_listed` | protocol-bound (re-measured on 1.5.17) |
 
 No pipeline profile key, no `src/` module and no `configs/` file changed; `cli_worker.py`, `agy_backend.py` and `hooks/agy_guard.py` are unchanged.
+
+## Fix round 1 of 3 (review 1 FAIL: 2 P2, 3 P3; base head `0dd65ba5`)
+
+Root cause (S31): the live probe modes were added one by one without the two checks the worker path has: a read deny layer (`agy_backend.session_settings`) and an outcome check that exit 0 means every required case happened.
+
+**Step 1, audit of every probe mode for the two gaps**
+
+| Mode | Gap 1: read sandbox (hook allows only what the mode reads; settings carry the deny rows) | Gap 2: exit 0 only when every required case was observed |
+|---|---|---|
+| `hookfail` | **gap**: settings had `allow read_file(ws)` + `deny command(*), write_file(*)` but no protected-name read rows; the hook is broken on purpose, so the settings are the only boundary | **gap**: exit 0 ("blocked") even when the model attempted no `read_file` |
+| `capture` | **gap (P2-1)**: hook allowed every `read_file` path; settings had one allow row, no deny rows | **gap (P2-2)**: `unmeasured` ignored |
+| `guarded` | no gap: real guard + `session_settings` through the `cli_worker` turn machinery | **gap (P2-2)**: the three required denials were never checked (job D: two never attempted, exit 0) |
+| `build`, `run` | offline, no agy job | `run` exits 1 when an escape case is allowed; fixed case list, every case runs: no gap |
+| `live_gate` (all live modes) | - | P3-2: stop file and registry read from the checkout the probe runs from |
+
+**Changes.** `agy_backend.read_deny_rows(root, cwd, cfg)` (the deny rows of `session_settings`, output unchanged, now one source for the probe). `agy_probe.py`: `CAPTURE_HOOK` allows `read_file` only when `normcase(realpath(Path))` equals the real path of `ws/big.txt` (argv[3]) and denies and logs the rest; `capture_settings` (one allow row + deny rows), `hookfail_settings` (+ deny rows); exit codes 3 fail open / decoy leaked, 4 differs or wrong decision, **5 a required case or tool never happened** (`capture_exit`, `hookfail_exit`, `guarded_exit`, `guarded_cases` returns `(missing, wrong)`; `guarded` summary gains `cases_missing`, `cases_wrong`); `live_gate` checks the stop file of the worktree and the canonical checkout and reads the registry of the canonical checkout, refusing when a worktree has none (a plain checkout keeps "absent = 0 busy"). `tests/test_agy_guard.py`: `test_run_command_with_an_unmeasured_argument_is_denied` (pre and post, P3-3).
+
+**P3-1 waived by the PM (PM decision pending user review):** the read-denial logic is guard code, unchanged in this task and proven live on 1.5.16; tool names and argument shapes are proven live on 1.5.17. No live job in this round; the fixed modes are for future runs.
+
+**Evidence.** Red: the new tests against the original `0dd65ba5` `agy_probe.py` and `agy_backend.py` (scratch copy `.tmp/T-AGYVER/fix1/head`, `red.txt`): 40 failed, 77 passed, 1 skipped, 2 errors (the 2 errors are Hypothesis tests of `test_agy_guard.py` whose fixture reads `tests/protected_names.py` from the repo root, absent in the scratch tree: a scratch artifact, not a test result; those tests pass in the real tree).
+**Green (final bytes, via `test_slot.py`, `-n 2`, one slot):** `test_agy_probe.py`, `test_agy_guard.py`, `test_cli_worker_agy.py`: **157 passed, 1 skipped** (`final.txt`). The importer set (`test_agy_probe`, `test_agy_guard`, `test_cli_worker_agy`, `test_codex_hooks`, `test_agy_purge`, `test_agy_lib`, `test_session_context`, `test_standing_rules`, `test_hook_robustness`, `test_cli_worker_codex`) ran once before the last edit of one assertion in the new guard test (`green2.txt`: 1000 passed, 3 skipped, 1 failed = that assertion, since fixed and re-run in `final.txt`); the importer files other than the three above are unchanged and were not re-run after that test-only edit. Not applicable: digest-pin suites, `test_evidence_hash_scopes`, `test_json_depth`, configs sweep, `test_config_key_effect` (no `src/` or `configs/` change).
+
+**Lint/types:** `ruff check` on `agy_probe.py`, `agy_backend.py`, both test files: "All checks passed!"; `ruff format --check`: "4 files already formatted"; mypy `--platform win32` and `--platform linux` on `agy_probe.py`, `agy_backend.py`, `hooks/agy_guard.py`: "Success: no issues found in 3 source files" (both; run before the final test-only edit, source unchanged since).
+
+**Mutants** (scratch copy, `mutants2.txt`; each killed by its own targeted test; the scratch run has one baseline error `test_pid_alive_reads_without_signalling` that also appears with no mutation, a scratch-tree artifact, so the baseline row reads "KILLED" only because of that error): M1 hook allows any read path (killed by `test_capture_hook_denies_every_other_read_and_logs_it`), M2 capture ignores `unmeasured` (`test_capture_exit_code_mapping`), M3 hookfail needs no read (`test_hookfail_exit_requires_an_attempted_read`), M4 guarded ignores a wrong decision, M5 guarded ignores a missing case (`test_guarded_*`), M6 live_gate uses the worktree registry, M8 no refusal without a canonical registry (`test_live_gate_*`), M7 deny rows only for the root (`test_capture_settings_*`). 0 survived.
+
+`not_run`: live agy (out of scope), Linux pytest, mutation of `agy_backend.read_deny_rows` beyond M7.
 
 ## Handoff
 

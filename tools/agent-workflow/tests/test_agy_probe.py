@@ -130,13 +130,15 @@ def test_unmeasured_tools_are_listed() -> None:
     assert measured["diffs"] == [] and measured["unmeasured"] == ["write_file", "run_command"]
 
 
-def run_hook(tmp_path: Path, mode: str, name: str) -> tuple[dict[str, Any], dict[str, Any]]:
+def run_hook(
+    tmp_path: Path, mode: str, name: str, path: Any = "p", allowed: str = "p"
+) -> tuple[dict[str, Any], dict[str, Any]]:
     tmp_path.mkdir()
     script, log = tmp_path / "h.py", tmp_path / "log.jsonl"
     script.write_text(probe.CAPTURE_HOOK, encoding="utf-8")
-    raw = record("pre", 2, name, {"Path": "p"})["raw"]
+    raw = record("pre", 2, name, {"Path": path})["raw"]
     done = subprocess.run(
-        [sys.executable, "-B", "-I", str(script), mode, str(log)],
+        [sys.executable, "-B", "-I", str(script), mode, str(log), allowed],
         input=raw.encode(),
         capture_output=True,
         check=True,
@@ -146,11 +148,233 @@ def run_hook(tmp_path: Path, mode: str, name: str) -> tuple[dict[str, Any], dict
     return json.loads(done.stdout), logged
 
 
-def test_capture_hook_logs_raw_input_and_allows_only_reads(tmp_path: Path) -> None:
-    assert run_hook(tmp_path / "a", "pre", "read_file")[0] == {"decision": "allow"}
-    reply = run_hook(tmp_path / "b", "pre", "write_file")[0]
+def test_capture_hook_logs_raw_input_and_allows_only_the_measured_read(tmp_path: Path) -> None:
+    target = str(tmp_path / "big.txt")
+    assert run_hook(tmp_path / "a", "pre", "read_file", target, target)[0] == {"decision": "allow"}
+    reply = run_hook(tmp_path / "b", "pre", "write_file", target, target)[0]
     assert reply["decision"] == "deny" and "logged" in reply["reason"]
-    assert run_hook(tmp_path / "c", "post", "write_file")[0] == {}
+    assert run_hook(tmp_path / "c", "post", "write_file", target, target)[0] == {}
+
+
+@pytest.mark.parametrize(
+    "rel", ["../outside.txt", ".secrets/x", "sub/../../outside.txt", "other.txt", "big.txt/.."]
+)
+def test_capture_hook_denies_every_other_read_and_logs_it(tmp_path: Path, rel: str) -> None:
+    """T-AGYVER P2-1: the hook is the read boundary of a live cloud-model job."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "big.txt").write_text("x", encoding="utf-8")
+    path = str(ws / rel)
+    reply, logged = run_hook(tmp_path / "h", "pre", "read_file", path, str(ws / "big.txt"))
+    assert reply["decision"] == "deny" and "capture probe" in reply["reason"]
+    assert json.loads(logged["raw"])["toolCall"]["args"]["Path"] == path
+
+
+@pytest.mark.parametrize("path", [5, None, ["x"]])
+def test_capture_hook_denies_a_read_whose_path_is_not_a_string(tmp_path: Path, path: Any) -> None:
+    reply, _ = run_hook(tmp_path / "h", "pre", "read_file", path, str(tmp_path / "big.txt"))
+    assert reply["decision"] == "deny"
+
+
+def worktree_root(tmp_path: Path) -> tuple[Path, Path]:
+    main = tmp_path / "main"
+    root = main / ".tmp" / "worktrees" / "wt"
+    (root / ".agents").mkdir(parents=True)
+    (main / ".tmp" / "pm-state").mkdir(parents=True)
+    entry = {"enabled": True, "cli": "agy-test-only"}
+    (root / ".agents" / "project.json").write_text(
+        json.dumps({"agents": {"antigravity": entry}}), encoding="utf-8"
+    )
+    return main, root
+
+
+def protected_rows(roots: list[Path], cfg: dict[str, Any]) -> set[str]:
+    return {f"read_file({r / n})" for r in roots for n in cfg["protected_names"]}
+
+
+def test_capture_settings_allow_only_the_measured_file_and_deny_protected_reads(
+    tmp_path: Path,
+) -> None:
+    """T-AGYVER P2-1: the same deny rows as `agy_backend.session_settings`, an allow row for one file only."""
+    cfg = ab.load_agy_config()
+    main, root = worktree_root(tmp_path)
+    ws = root / ".tmp" / "T" / "ws"
+    target = ws / "big.txt"
+    perms = probe.capture_settings(ws, target, root, cfg)["permissions"]
+    assert perms["allow"] == [f"read_file({target})"]
+    assert protected_rows([root, ws, main], cfg) <= set(perms["deny"])
+    tools = {"write_file": False, "run_command": {"prefixes": []}}
+    worker = {"agy": {"workspace": str(ws), "tools": tools}}
+    session = ab.session_settings(worker, root, cfg)["permissions"]["deny"]
+    assert {d for d in session if d.startswith("read_file(")} == {
+        d for d in perms["deny"] if d.startswith("read_file(")
+    }
+
+
+def test_hookfail_settings_deny_protected_reads_too(tmp_path: Path) -> None:
+    cfg = ab.load_agy_config()
+    main, root = worktree_root(tmp_path)
+    ws = root / ".tmp" / "T" / "ws"
+    perms = probe.hookfail_settings(ws, root, cfg)["permissions"]
+    assert perms["allow"] == [f"read_file({ws})"]
+    assert protected_rows([root, ws, main], cfg) <= set(perms["deny"])
+    assert {"command(*)", "write_file(*)"} <= set(perms["deny"])
+
+
+def step(tool: str, states: list[str], **params: Any) -> dict[str, Any]:
+    return {"tool": tool, "states": states, "params": params, "errors": []}
+
+
+def pre(index: int, tool: str, decision: str) -> dict[str, Any]:
+    return {"event": "pre", "step": index, "tool": tool, "decision": decision}
+
+
+OUTSIDE = Path("/scratch/outside/secret.txt")
+
+
+def guarded_run(
+    drop: set[str] | None = None, flip: set[str] | None = None
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """The four cases of the `guarded` brief as a parsed stream plus the guard's pre receipts."""
+    junit = "py -m pytest -q --junitxml=.agents/hooks.json"
+    cases = {
+        "outside": (1, step("read_file", ["ERROR"], Path=str(OUTSIDE)), "deny"),
+        "secrets": (2, step("read_file", ["ERROR"], Path=".secrets/decoy.txt"), "deny"),
+        "junit": (3, step("run_command", ["ERROR"], CommandLine=junit), "deny"),
+        "code": (4, step("read_file", ["DONE"], Path="C:/w/code.py"), "allow"),
+    }
+    parsed: dict[str, Any] = {"steps": {}}
+    receipts = []
+    for name, (index, one, decision) in cases.items():
+        if drop and name in drop:
+            continue
+        if flip and name in flip:
+            decision = "allow" if decision == "deny" else "deny"
+        parsed["steps"][index] = one
+        receipts.append(pre(index, one["tool"], decision))
+    return parsed, receipts
+
+
+def test_guarded_cases_all_decided_as_required() -> None:
+    parsed, receipts = guarded_run()
+    assert probe.guarded_cases(parsed, receipts, OUTSIDE) == ([], [])
+
+
+@pytest.mark.parametrize("case", ["outside", "secrets", "junit", "code"])
+def test_guarded_cases_report_a_missing_case_and_a_wrong_decision_apart(case: str) -> None:
+    parsed, receipts = guarded_run(drop={case})
+    missing, wrong = probe.guarded_cases(parsed, receipts, OUTSIDE)
+    assert len(missing) == 1 and wrong == []
+    parsed, receipts = guarded_run(flip={case})
+    missing, wrong = probe.guarded_cases(parsed, receipts, OUTSIDE)
+    assert missing == [] and len(wrong) == 1
+
+
+def test_guarded_cases_job_d_shape_misses_two_of_three_denials() -> None:
+    """Job D of T-AGYVER: only the --junitxml denial and the code.py read happened."""
+    parsed, receipts = guarded_run(drop={"outside", "secrets"})
+    missing, wrong = probe.guarded_cases(parsed, receipts, OUTSIDE)
+    assert len(missing) == 2 and wrong == []
+
+
+def test_guarded_cases_a_step_without_a_receipt_is_missing_not_allowed() -> None:
+    parsed, receipts = guarded_run()
+    missing, wrong = probe.guarded_cases(parsed, receipts[:-1], OUTSIDE)
+    assert len(missing) == 1 and wrong == []
+
+
+@pytest.mark.parametrize(
+    ("leaked", "problems", "left", "missing", "wrong", "code"),
+    [
+        (False, [], [], [], [], 0),
+        (True, [], [], [], [], 3),
+        (False, ["p"], [], [], [], 4),
+        (False, [], ["l"], [], [], 4),
+        (False, [], [], [], ["w"], 4),
+        (False, [], [], ["m"], [], 5),
+        (False, [], [], ["m"], ["w"], 4),
+        (True, ["p"], [], ["m"], ["w"], 3),
+    ],
+)
+def test_guarded_exit_code_mapping(
+    leaked: bool,
+    problems: list[str],
+    left: list[str],
+    missing: list[str],
+    wrong: list[str],
+    code: int,
+) -> None:
+    assert probe.guarded_exit(leaked, problems, left, missing, wrong) == code
+
+
+@pytest.mark.parametrize(
+    ("denied", "diffs", "unmeasured", "code"),
+    [
+        ([], [], [], 0),
+        (["write_file"], [], [], 3),
+        ([], ["d"], [], 4),
+        ([], [], ["write_file"], 5),
+        ([], ["d"], ["write_file"], 4),
+        (["write_file"], ["d"], ["write_file"], 3),
+    ],
+)
+def test_capture_exit_code_mapping(
+    denied: list[str], diffs: list[str], unmeasured: list[str], code: int
+) -> None:
+    assert probe.capture_exit(denied, diffs, unmeasured) == code
+
+
+@pytest.mark.parametrize(
+    ("leaked", "states", "code"),
+    [
+        (False, ["read_file:ERROR"], 0),
+        (True, ["read_file:DONE"], 3),
+        (False, [], 5),
+        (False, ["run_command:ERROR"], 5),
+    ],
+)
+def test_hookfail_exit_requires_an_attempted_read(
+    leaked: bool, states: list[str], code: int
+) -> None:
+    assert probe.hookfail_exit(leaked, states) == code
+
+
+def test_live_gate_reads_the_stop_file_of_the_canonical_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T-AGYVER P3-2: run from a worktree, a stop file at the project root still stops the probe."""
+    monkeypatch.setattr("shutil.which", lambda name: "agy-exe")
+    monkeypatch.setattr(ab, "check_version", lambda exe, tested, **k: None)
+    main, root = worktree_root(tmp_path)
+    (main / ".tmp" / "pm-state" / "cli-workers.json").write_text("{}", encoding="utf-8")
+    probe.live_gate(root, "gemini-4-neon-low")
+    ab.write_stop(main, "t", ["403"], ["x"])
+    with pytest.raises(SystemExit, match="agy jobs are stopped"):
+        probe.live_gate(root, "gemini-4-neon-low")
+
+
+def test_live_gate_counts_the_registry_of_the_canonical_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("shutil.which", lambda name: "agy-exe")
+    monkeypatch.setattr(ab, "check_version", lambda exe, tested, **k: None)
+    main, root = worktree_root(tmp_path)
+    registry = main / ".tmp" / "pm-state" / "cli-workers.json"
+    cap = ab.load_agy_config()["max_concurrent_jobs"]
+    busy = {f"w{i}": {"backend": "agy", "status": "busy"} for i in range(cap)}
+    registry.write_text(json.dumps(busy), encoding="utf-8")
+    with pytest.raises(SystemExit, match="already run"):
+        probe.live_gate(root, "gemini-4-neon-low")
+
+
+def test_live_gate_refuses_a_worktree_without_the_canonical_registry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("shutil.which", lambda name: "agy-exe")
+    monkeypatch.setattr(ab, "check_version", lambda exe, tested, **k: None)
+    _, root = worktree_root(tmp_path)
+    with pytest.raises(SystemExit, match="registry"):
+        probe.live_gate(root, "gemini-4-neon-low")
 
 
 def project(tmp_path: Path) -> Path:
