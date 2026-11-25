@@ -341,16 +341,20 @@ def protected_roots(root: Path, cwd: Path) -> list[Path]:
     return list(dict.fromkeys(roots))
 
 
+def read_deny_rows(root: Path, cwd: Path, cfg: dict[str, Any]) -> list[str]:
+    """Deny rows every agy session (worker turn or live probe) carries: protected names under every protected root,
+    URL reads and MCP. One source for `session_settings` and `agy_probe` (T-AGYVER)."""
+    rows = [
+        f"read_file({r / n})" for r in protected_roots(root, cwd) for n in cfg["protected_names"]
+    ]
+    return [*rows, "read_url(*)", "execute_url(*)", "mcp(*)"]
+
+
 def session_settings(worker: dict[str, Any], root: Path, cfg: dict[str, Any]) -> dict[str, Any]:
     """Second layer (agy permission grammar, docs/permissions): never relied on alone."""
     ag, ws = worker["agy"], worker["agy"]["workspace"]
     allow = [f"read_file({ws})"]
-    deny = [
-        f"read_file({r / n})"
-        for r in protected_roots(root, Path(ws))
-        for n in cfg["protected_names"]
-    ]
-    deny += ["read_url(*)", "execute_url(*)", "mcp(*)"]
+    deny = read_deny_rows(root, Path(ws), cfg)
     if ag["tools"]["write_file"]:
         allow.append(f"write_file({ws})")
     else:
