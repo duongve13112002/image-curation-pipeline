@@ -182,15 +182,22 @@ def _evidence_lines(report: Any) -> tuple[str, ...]:
         lines.append("error: the pipe of the GPU utilization sampler was not closed (its child exited)")
     for wid, worker_pid in sorted(getattr(report, "workers_alive", {}).items()):
         lines.append(f"error: worker {wid} (pid {worker_pid}) is still running: stop it by that PID")
-    durations = getattr(report, "durations", {})
-    if durations:  # T-GPUSTART section 5: evidence only, every sample (seconds), never a decision input
-        samples = "; ".join(f"{k} " + " ".join(f"{s:.3f}" for s in v) for k, v in sorted(durations.items()))
-        lines.append(f"worker lifecycle durations (s): {samples}")
+    lines.extend(_duration_lines(report))
     # what did not become the headline: a VRAM check or teardown step that failed under another error, the pass's
     # own error when an interrupt outranked it
     lines.extend(f"error: {text}" for text in getattr(report, "secondary", ()))
     lines.extend(_timing_lines(report))
     return tuple(lines)
+
+
+def _duration_lines(report: Any) -> list[str]:
+    """T-GPUSTART section 5: the one `worker lifecycle durations (s)` line of a pass (S2, and each S3 execution),
+    every sample in seconds, keys sorted. Evidence only, never a decision input; no samples, no line."""
+    durations = getattr(report, "durations", {})
+    if not durations:
+        return []
+    samples = "; ".join(f"{k} " + " ".join(f"{s:.3f}" for s in v) for k, v in sorted(durations.items()))
+    return [f"worker lifecycle durations (s): {samples}"]
 
 
 def _timing_lines(report: Any) -> list[str]:
@@ -241,6 +248,7 @@ def from_concepts(report: Any) -> Outcome:
         lines.extend(f"{sid}: {n}" for n in getattr(r, "notes", ()))
         lines.extend(_reference_lines(sid, getattr(r, "references", None) or {}))
     for execution in getattr(report, "executions", ()):
+        lines.extend(_duration_lines(execution))
         lines.extend(_timing_lines(execution))
     return Outcome("S3 concepts", status, detail, tuple(lines))
 
