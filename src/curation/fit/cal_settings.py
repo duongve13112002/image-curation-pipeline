@@ -16,7 +16,6 @@ from typing import Any, NamedTuple
 from curation.ground_truth.keywords import Compare
 from curation.ground_truth.user_verdicts import UserVerdictError, compare_of
 from curation.profile.sentinels import Sentinel
-from curation.storage.keys import same_key
 from curation.router.calibrator import NULLABLE as NULLABLE  # one list with S6 (router_calibrator.v0)
 from curation.router.settings import (
     FEATURES,
@@ -25,6 +24,7 @@ from curation.router.settings import (
     check_calibrator_features,
     check_reference_head_features,
 )
+from curation.storage.keys import same_key
 
 from .intervals import METHODS
 from .pairs import CROSS_RULES, KIND_CANDIDATE, KIND_KEYWORD, KIND_OWN
@@ -313,6 +313,11 @@ class CalSettings:
                 "held_vlm_problems",
             )
         }
+        # fix round 1 (F5): without the VLM fit (`vlm_artifact` empty) the collection name is only the write-time guard of
+        # `check_names` (run on every write, never resumed); it changes no fit result, so the router-only view keeps the
+        # value it had (None) and its stage hash does not move
+        if not self.vlm_artifact:
+            out["vlm_collection_artifact"] = None
         # T-VLMHELD: a held VLM band value changes what the VLM fit adopts, so it is part of the stage hash, but only when
         # held (a profile without held VLM bands keeps the stage hashes it had)
         if self.held_vlm:

@@ -84,7 +84,8 @@ class _RefShape:
     reference: _RefBlock
 
 
-CALIBRATOR_ARTIFACTS = _CALIBRATOR_ARTIFACTS  # protocol-bound: the record's `info` field (`profile/enums.py`, F3 reads it)
+# protocol-bound: the record's `info` field (`profile/enums.py`, F3 reads it)
+CALIBRATOR_ARTIFACTS = _CALIBRATOR_ARTIFACTS
 
 
 @dataclass

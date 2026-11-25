@@ -14,7 +14,8 @@ from typing import Any
 
 import numpy as np
 
-from curation.profile.enums import USE_ADJUDICATE as USE_ADJUDICATE  # re-exported: S7's callers import them here
+# re-exported: S7's callers import them here
+from curation.profile.enums import USE_ADJUDICATE as USE_ADJUDICATE
 from curation.profile.enums import USE_COLLECT as USE_COLLECT
 from curation.profile.enums import VLM_DIGEST_KEY as VLM_DIGEST_KEY
 from curation.profile.enums import VLM_USE_KEY as VLM_USE_KEY

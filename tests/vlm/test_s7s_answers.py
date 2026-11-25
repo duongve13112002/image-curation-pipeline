@@ -28,6 +28,7 @@ from s7s_helpers import (
 
 from curation.router.artifact import body_sha256
 from curation.storage import Storage
+from curation.vlm.chunk_sets import chunk_extent_shard
 from curation.vlm.stage import run_adjudication
 from curation.vlm.stage_answers import AnswerStore
 from doubles import Double
@@ -40,13 +41,14 @@ class Killed(BaseException):
 
 
 @contextmanager
-def kill_on_commit(stage: str, *, after: int = 0) -> Iterator[None]:
-    """TEST DOUBLE of a kill: the `after`+1-th commit of `stage` raises `Killed` instead of writing."""
+def kill_on_commit(stage: str, *, after: int = 0, spare: frozenset[str] = frozenset()) -> Iterator[None]:
+    """TEST DOUBLE of a kill: the `after`+1-th commit of `stage` raises `Killed` instead of writing; a commit of a shard in
+    `spare` is written and not counted (fix round 1: S7 commits its extent state before chunk 0)."""
     original = Storage.shard_writer
     seen = {"n": 0}
 
     def patched(self: Storage, st: str, shard: str, stage_hash: str, digest: str, *parts: Any) -> Any:
-        if st == stage:
+        if st == stage and shard not in spare:
             seen["n"] += 1
             if seen["n"] > after:
                 raise Killed(stage)
@@ -66,7 +68,9 @@ def test_s7s_a_kill_after_the_answers_arrive_and_before_the_chunk_commits_pays_n
     d = make_double(OK)
     s = settings_for(root, posix_store, d, over={"vlm.stage.chunk_requests": 4})
     inputs = S7Inputs(uncertain(4))
-    with kill_on_commit("vlm_calls"), pytest.raises(Killed):
+    # the kill falls on the chunk commit, after the answers arrive (the extent state before chunk 0 is not the chunk)
+    spare = frozenset({chunk_extent_shard(s.chunk_set)})
+    with kill_on_commit("vlm_calls", spare=spare), pytest.raises(Killed):
         run_adjudication(posix_store, s, inputs)
     assert d.count == 4 and calls(posix_store) == []  # asked and paid, and no chunk was committed
     summary = run_adjudication(posix_store, s, inputs)

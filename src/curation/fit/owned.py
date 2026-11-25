@@ -32,7 +32,8 @@ REFERENCE_ARTIFACT_KEY = "router.reference.artifact"
 # The VLM fit writes the file named by `fit.vlm_artifact` and adopts that name as the overlay value of this key, which is the
 # file S7 reads (T-VLMKINDS); the collection file name in the base profile is never written by the fit. One file holds every
 # request kind's entry, so a refit that changes any entry changes the hash and releases every VLM cut (coarser than a kind, safe).
-VLM_ARTIFACT_KEY = _VLM_ARTIFACT_KEY  # protocol-bound: names the VLM calibration file S7 reads (`profile/enums.py`)
+# protocol-bound: names the VLM calibration file S7 reads (`profile/enums.py`)
+VLM_ARTIFACT_KEY = _VLM_ARTIFACT_KEY
 # T-VLMCAL (decision 513): {artifact key: the key of its canonical-body digest}; the router keys get theirs in a follow-up
 DIGEST_OF: dict[str, str] = {VLM_ARTIFACT_KEY: VLM_DIGEST_KEY}  # protocol-bound
 SCALE_BOUND: dict[str, str] = {  # protocol-bound: profile key -> key of the artifact it is on the scale of

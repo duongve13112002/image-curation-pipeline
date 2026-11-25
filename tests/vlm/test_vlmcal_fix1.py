@@ -21,7 +21,6 @@ from s7s_helpers import (
     s7s_write_calibration,
     uncertain,
 )
-from storage_helpers import settings_of, storage_values
 
 from curation.decision import DecisionInputError, StorageDecisionInputs
 from curation.decision.bind import bind_routes
@@ -30,9 +29,17 @@ from curation.fit.errors import FitInputError
 from curation.profile.rules import _fitted_record_problems
 from curation.router.artifact import body_sha256
 from curation.storage import Storage
-from curation.vlm.stage import ask_key_of, build_queue, expected_stage_hash, request_identity, run_adjudication
+from curation.vlm.chunk_sets import chunk_extent_shard, chunk_shard_id
+from curation.vlm.stage import (
+    ask_key_of,
+    build_queue,
+    expected_stage_hash,
+    request_identity,
+    run_adjudication,
+)
 from curation.vlm.stage_answers import Answer, AnswerStore
 from curation.vlm.stage_settings import StageSettings
+from storage_helpers import settings_of, storage_values
 
 
 class NoSend:
@@ -40,6 +47,9 @@ class NoSend:
 
     def dispatch(self, *args: Any, **kwargs: Any) -> Any:
         raise AssertionError("cache miss: sending disabled")
+
+
+_NO_SEND: Any = NoSend()  # stands in for `VlmClient` (only `dispatch` is ever reached)
 
 
 def _base(root: Path) -> StageSettings:
@@ -59,7 +69,9 @@ def _doc(s: StageSettings, candidate_y: list[float]) -> dict[str, Any]:
 def _store(root: Path) -> Storage:
     data = root / "d"  # the short project root (`root` fixture): Windows refuses keys past 259 characters
     data.mkdir()
-    return Storage.open(settings_of(storage_values(data, backend="posix")), data, "fix1", sleep=lambda s: None)
+    return Storage.open(
+        settings_of(storage_values(data, backend="posix")), data, "fix1", sleep=lambda s: None
+    )
 
 
 def _answer_all(store: Storage, s: StageSettings, inputs: S7Inputs) -> None:
@@ -69,23 +81,44 @@ def _answer_all(store: Storage, s: StageSettings, inputs: S7Inputs) -> None:
         info = inputs.concept(item.concept_source_id, item.concept_ordinal)
         backend = s.vlm.backends[s.vlm.roles[item.role].backend]
         out.append(
-            Answer(ask_key_of(s, item, info), "ok", 1, provider=backend.provider, model_id=backend.model_id,
-                   scoring_mode="score_first_token", p_a=0.05, p_b=0.1, p_c=0.7, p_d=0.15)
+            Answer(
+                ask_key_of(s, item, info),
+                "ok",
+                1,
+                provider=backend.provider,
+                model_id=backend.model_id,
+                scoring_mode="score_first_token",
+                p_a=0.05,
+                p_b=0.1,
+                p_c=0.7,
+                p_d=0.15,
+            )
         )
     AnswerStore(store).put(out)
 
 
 def _reader(store: Storage, s: StageSettings) -> StorageDecisionInputs:
-    return StorageDecisionInputs(store, ["dataset"], cast(Any, None), chunk_set=s.chunk_set, rep_stage_hash="unused",
-                                 vlm_binding=s.binding, vlm_stage_hash=lambda: expected_stage_hash(s))
+    return StorageDecisionInputs(
+        store,
+        ["dataset"],
+        cast(Any, None),
+        chunk_set=s.chunk_set,
+        rep_stage_hash="unused",
+        vlm_binding=s.binding,
+        vlm_stage_hash=lambda: expected_stage_hash(s),
+    )
 
 
 def _p(reader: StorageDecisionInputs, tables: Any, s: StageSettings) -> float:
     rows = reader.vlm_rows()
-    _, counts = bind_routes(tables, rows, max_calls=s.max_calls_per_cluster,
-                            scorer_prompt=s.vlm.roles["scorer"].prompt_id,
-                            keyword_prompt=s.vlm.roles["keyword_scorer"].prompt_id,
-                            keyword_auto_accept=s.keyword_auto_accept)
+    _, counts = bind_routes(
+        tables,
+        rows,
+        max_calls=s.max_calls_per_cluster,
+        scorer_prompt=s.vlm.roles["scorer"].prompt_id,
+        keyword_prompt=s.vlm.roles["keyword_scorer"].prompt_id,
+        keyword_auto_accept=s.keyword_auto_accept,
+    )
     assert counts["answered"] == 1
     return float(rows[0]["p_present"])
 
@@ -103,12 +136,12 @@ def test_s8_refuses_a_chunk_of_another_s7_stage_identity_until_route_rebuilds_it
         inputs = S7Inputs(uncertain(1), images={})
         tables, _ = inputs.routing()
         _answer_all(store, a, inputs)
-        first = run_adjudication(store, a, inputs, client=NoSend())
+        first = run_adjudication(store, a, inputs, client=_NO_SEND)
         assert first.stage_hash == expected_stage_hash(a)  # the helper is S7's own hash for the profile
         assert _p(_reader(store, a), tables, a) > 0.8
         with pytest.raises(DecisionInputError, match=r"stage hash .* Run `route` again"):
             _reader(store, b).vlm_rows()
-        second = run_adjudication(store, b, inputs, client=NoSend())
+        second = run_adjudication(store, b, inputs, client=_NO_SEND)
         assert second.n_sent == 0
         assert _p(_reader(store, b), tables, b) < 0.1
     finally:
@@ -127,13 +160,48 @@ def test_a_shorter_reroute_bounds_s8_to_the_latest_extent(root: Path) -> None:
         long, short = S7Inputs(uncertain(2), images={}), S7Inputs(uncertain(1), images={})
         _answer_all(store, a, long)
         s7s_write_calibration(store, doc_a)
-        run_adjudication(store, a, long, client=NoSend())
+        run_adjudication(store, a, long, client=_NO_SEND)
         assert len(_reader(store, a).vlm_rows()) == 2
         s7s_write_calibration(store, doc_b)
-        assert run_adjudication(store, b, short, client=NoSend()).n_sent == 0
+        assert run_adjudication(store, b, short, client=_NO_SEND).n_sent == 0
         assert len(_reader(store, b).vlm_rows()) == 1
         with pytest.raises(DecisionInputError, match="latest S7 run"):
             _reader(store, a).vlm_rows()  # A's profile is no longer the one the latest run used
+    finally:
+        store.close()
+
+
+def test_s8_refuses_a_chunk_the_latest_run_stopped_before_rebuilding(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F1/G1: the latest run (calibration group of `own` moved) commits its extent and stops before rebuilding chunk 0
+    (a kill; a budget stop leaves the same state): the extent is this profile's, chunk 0 is still the old run's, and S8
+    refuses it by its own stage hash. TEST DOUBLE: `Storage.shard_writer` raises on the chunk commit."""
+    doc = _doc(_base(root), [0.0, 0.1])
+    a = s7s_bind(_base(root), doc)
+    b = replace(a, calibration_kinds={**a.calibration_kinds, "own": "candidate"})
+    store = _store(root)
+    try:
+        s7s_write_calibration(store, doc)
+        inputs = S7Inputs(uncertain(1), images={})
+        _answer_all(store, a, inputs)
+        run_adjudication(store, a, inputs, client=_NO_SEND)
+        original = Storage.shard_writer
+        chunk0 = chunk_shard_id(b.chunk_set, 0)
+
+        def stop_at_chunk(self: Storage, stage: str, shard: str, *args: Any) -> Any:
+            if shard == chunk0:
+                raise KeyboardInterrupt("killed before the chunk commit")
+            return original(self, stage, shard, *args)
+
+        monkeypatch.setattr(Storage, "shard_writer", stop_at_chunk)
+        with pytest.raises(KeyboardInterrupt):
+            run_adjudication(store, b, inputs, client=_NO_SEND)
+        monkeypatch.setattr(Storage, "shard_writer", original)
+        extent = store.read_state("vlm_calls", chunk_extent_shard(b.chunk_set))
+        assert extent is not None and extent.stage_hash == expected_stage_hash(b)  # the latest run's extent
+        with pytest.raises(DecisionInputError, match=r"index 0\) was committed under stage hash"):
+            _reader(store, b).vlm_rows()
     finally:
         store.close()
 
@@ -147,10 +215,12 @@ def test_the_fit_refuses_rows_asked_under_another_request_identity(root: Path) -
         s7s_write_calibration(store, _doc(_base(root), [0.0, 0.1]))
         inputs = S7Inputs(uncertain(1), images={})
         _answer_all(store, s, inputs)
-        run_adjudication(store, s, inputs, client=NoSend())
+        run_adjudication(store, s, inputs, client=_NO_SEND)
         _check_request(store, "run", None, request_identity(s.vlm))
         name, backend = next(iter(s.vlm.backends.items()))
-        revised = replace(s.vlm, backends={**s.vlm.backends, name: replace(backend, model_revision="rev-other")})
+        revised = replace(
+            s.vlm, backends={**s.vlm.backends, name: replace(backend, model_revision="rev-other")}
+        )
         resized = replace(s.vlm, image_max_side=(s.vlm.image_max_side or 512) * 2)
         for other in (revised, resized):
             assert request_identity(other) != request_identity(s.vlm)
@@ -172,16 +242,23 @@ class _LegacyChunk0:
 
 
 @pytest.mark.parametrize("cited_is_bound", [True, False])
-def test_profile_load_pairs_a_vlm_cut_with_the_digest_it_stands_on(tmp_path: Path, cited_is_bound: bool) -> None:
+def test_profile_load_pairs_a_vlm_cut_with_the_digest_it_stands_on(
+    tmp_path: Path, cited_is_bound: bool
+) -> None:
     """F3: a cut bound to fit A's record while the digest is fit B's is a load problem; the cut's own record citing the
-    bound digest is none. A sentinel digest (collect) checks nothing."""
+    bound digest is none. A sentinel digest (collect) checks nothing. Red on 1929d4d6: `.tmp/T-VLMCAL/logs/rb3.log`."""
     bound, other = "sha256:" + "b" * 64, "sha256:" + "a" * 64
     record = tmp_path / "fit_result.json"
-    record.write_text(json.dumps({
-        "origin": "dev",
-        "values": {"decision.vlm_present_p_min": 0.7},
-        "info": {"calibrator_artifacts": {"vlm_fitted.json": bound if cited_is_bound else other}},
-    }), encoding="utf-8")
+    record.write_text(
+        json.dumps(
+            {
+                "origin": "dev",
+                "values": {"decision.vlm_present_p_min": 0.7},
+                "info": {"calibrator_artifacts": {"vlm_fitted.json": bound if cited_is_bound else other}},
+            }
+        ),
+        encoding="utf-8",
+    )
     v: dict[str, Any] = {
         "vlm": {"stage": {"calibration_artifact": "vlm_fitted.json", "calibration_sha256": bound}},
         "decision": {"vlm_present_p_min": 0.7},
@@ -189,5 +266,7 @@ def test_profile_load_pairs_a_vlm_cut_with_the_digest_it_stands_on(tmp_path: Pat
     problems = _fitted_record_problems(v, "dev", ["decision.vlm_present_p_min"], record)
     assert any("never stands on another" in p for p in problems) is (not cited_is_bound)
     v["vlm"]["stage"]["calibration_sha256"] = object()  # a sentinel: nothing is consumed, nothing checked
-    assert not any("never stands on another" in p for p in _fitted_record_problems(
-        v, "dev", ["decision.vlm_present_p_min"], record))
+    assert not any(
+        "never stands on another" in p
+        for p in _fitted_record_problems(v, "dev", ["decision.vlm_present_p_min"], record)
+    )

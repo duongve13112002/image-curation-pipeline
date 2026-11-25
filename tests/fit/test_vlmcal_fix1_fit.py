@@ -11,7 +11,6 @@ from typing import Any, cast
 
 import pytest
 from cal_helpers import ROLES, cal_settings, vlm_world
-from fit_helpers import fit_open_store
 from test_fit_collect import GROUPS, _vlm
 
 from curation.fit.artifacts import check_names
@@ -21,6 +20,7 @@ from curation.fit.result import FITTED, FitResult
 from curation.fit.vlm import fit_vlm
 from curation.storage.base import write_bytes
 from curation.vlm.stage_calibration import load_calibration
+from fit_helpers import fit_open_store
 
 BOTH = ("score_first_token", "structured_answer")  # what `expected_modes_of` gives a `probe` backend
 
@@ -30,7 +30,9 @@ def test_the_fit_adopts_no_file_without_an_entry_for_every_expected_mode() -> No
     roles = {k: replace(r, answer_modes=BOTH) for k, r in ROLES.items()}
     cal = {r.name: r for r in fit_vlm(cal_settings(router=False), vlm_world(), roles, {})}["vlm.calibration"]
     assert not cal.adopted and "structured_answer" in cal.reason and "expects answers in" in cal.reason
-    single = {r.name: r for r in fit_vlm(cal_settings(router=False), vlm_world(), ROLES, {})}["vlm.calibration"]
+    single = {r.name: r for r in fit_vlm(cal_settings(router=False), vlm_world(), ROLES, {})}[
+        "vlm.calibration"
+    ]
     assert single.adopted
 
 
