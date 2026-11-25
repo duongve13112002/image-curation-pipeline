@@ -13,7 +13,13 @@ from typing import Any
 
 from curation.ground_truth import LoadedScenario, load_scenario
 from curation.ground_truth.keyword_agent_labels import KeywordLabels, keyword_for_scorer
-from curation.vlm.chunk_sets import chunk_set_status, chunk_shard_id, unknown_chunk_set_message
+from curation.vlm.chunk_sets import (
+    chunk_extent_digest,
+    chunk_extent_shard,
+    chunk_set_status,
+    chunk_shard_id,
+    unknown_chunk_set_message,
+)
 
 from .cal_settings import CalSettings
 from .errors import FitInputError
@@ -158,11 +164,27 @@ def _families(config: Any) -> dict[str, str]:
     return dict(families)
 
 
+def _run_chunks(store: Any, chunk_set: str | None) -> list[Any]:
+    """The committed chunk states of the latest S7 run of `chunk_set`: chunk 0, 1, ... until a state is missing, and never
+    past the extent that run committed (fix round 2, P3-2: a chunk an earlier, longer run left behind is not this run's).
+    A set written before the extent existed has none; its chunks are read until one is missing."""
+    from curation.vlm.stage_tables import STAGE
+
+    extent = store.read_state(STAGE, chunk_extent_shard(chunk_set))
+    out: list[Any] = []
+    while extent is None or extent.input_digest != chunk_extent_digest(len(out)):
+        state = store.read_state(STAGE, chunk_shard_id(chunk_set, len(out)))
+        if state is None:
+            break
+        out.append(state)
+    return out
+
+
 def _vlm_calls(
     store: Any, run_id: str = "the profile's data root", chunk_set: str | None = None
 ) -> list[dict[str, Any]]:
-    """Every row of the committed `vlm_calls` chunks of one collection run: chunk 0, 1, ... of `chunk_set` until a state is
-    missing (`None`: the unnamed `vlm/N` layout; a name: `vlm/<name>/N`, T-VLMFITID). Another set's chunks are never read.
+    """Every row of the committed `vlm_calls` chunks of one collection run (`_run_chunks`: the latest run's extent; `None`:
+    the unnamed `vlm/N` layout; a name: `vlm/<name>/N`, T-VLMFITID). Another set's chunks are never read.
 
     Refused: no chunk; chunks of more than one stage hash (an earlier, longer run left its chunks behind a newer one, so
     reading them all would pool two runs, T-VLMKINDS); a call id twice (the same cause with an equal stage hash)."""
@@ -170,12 +192,12 @@ def _vlm_calls(
     from curation.vlm.stage_tables import CALLS_FILE, STAGE
 
     rows: list[dict[str, Any]] = []
-    index = 0
     hashes: dict[str, int] = {}
-    while (state := store.read_state(STAGE, chunk_shard_id(chunk_set, index))) is not None:
+    states = _run_chunks(store, chunk_set)
+    for state in states:
         hashes[state.stage_hash] = hashes.get(state.stage_hash, 0) + 1
         rows += read_listed_table(store, state, CALLS_FILE).to_pylist()
-        index += 1
+    index = len(states)
     if index == 0 and chunk_set is not None:
         marker, _ = chunk_set_status(store, STAGE, chunk_set)
         if marker:
@@ -211,18 +233,17 @@ def _check_request(store: Any, run_id: str, chunk_set: str | None, request: str)
     preparation. The calibration key takes the revision and image size from the profile, so rows asked under another
     identity would be keyed as this one's."""
     from curation.vlm.stage_calibration import PART_REQUEST
-    from curation.vlm.stage_tables import STAGE
 
-    index = 0
-    while (state := store.read_state(STAGE, chunk_shard_id(chunk_set, index))) is not None:
+    for index, state in enumerate(_run_chunks(store, chunk_set)):
         got = (state.parts() or {}).get(PART_REQUEST)
         if got != request:
             raise FitInputError(
                 f"stage S7 (vlm_calls), run {run_id!r}: chunk {index} was asked under request identity "
                 f"{got or 'unrecorded (written before fix round 1)'}, this profile's roles, backends (model revision) and "
                 f"image preparation give {request}: the calibration key would relabel those answers. Fit with the "
-                "profile the collection ran under; for an unrecorded identity, run S7 again on that data root with it "
-                "(the chunks are rebuilt from the answer store, no request is sent)"
+                "profile the collection ran under; for an unrecorded identity, run S7 (`route`) again on that data root "
+                "with that profile (a finished chunk is committed again from its stored rows: no request is sent and no "
+                "key file is read)"
             )
         index += 1
 
