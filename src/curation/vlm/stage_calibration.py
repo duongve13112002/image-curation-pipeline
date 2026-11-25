@@ -14,6 +14,10 @@ from typing import Any
 
 import numpy as np
 
+from curation.profile.enums import USE_ADJUDICATE as USE_ADJUDICATE  # re-exported: S7's callers import them here
+from curation.profile.enums import USE_COLLECT as USE_COLLECT
+from curation.profile.enums import VLM_DIGEST_KEY as VLM_DIGEST_KEY
+from curation.profile.enums import VLM_USE_KEY as VLM_USE_KEY
 from curation.router.artifact import body_sha256, is_number, load_json
 from curation.storage import Storage
 
@@ -92,13 +96,11 @@ def load_calibration(store: Storage, name: str) -> Calibration:
 # T-VLMCAL (decision 513): which file S7 may read is bound by the profile, not by the file name alone. `calibration_use`
 # says whether the run collects raw answers (the identity file) or adjudicates (a fitted file); `calibration_sha256` is the
 # canonical-body digest of the file the fit wrote (`fit/artifacts.py`), adopted by the fit's overlay with the name.
-USE_COLLECT, USE_ADJUDICATE = "collect", "adjudicate"  # protocol-bound: `vlm.stage.calibration_use` tokens
+# protocol-bound: the `calibration_use` tokens and profile keys (defined once in `curation.profile.enums`)
 CALIBRATION_USES = (USE_COLLECT, USE_ADJUDICATE)
 DIGEST_PATTERN = r"sha256:[0-9a-f]{64}"  # protocol-bound: `body_sha256` form
-VLM_USE_KEY = "vlm.stage.calibration_use"  # protocol-bound: profile key
-# protocol-bound: profile key beside `vlm.stage.calibration_artifact`
-VLM_DIGEST_KEY = "vlm.stage.calibration_sha256"
-PART_CALIBRATION, PART_USE = "calibration", "calibration_use"  # protocol-bound: S7 chunk `hash_parts` names
+# protocol-bound: S7 chunk `hash_parts` names; `request` is the digest of `stage.request_identity` (fix round 1, F2)
+PART_CALIBRATION, PART_USE, PART_REQUEST = "calibration", "calibration_use", "request"
 
 
 @dataclass(frozen=True, slots=True)

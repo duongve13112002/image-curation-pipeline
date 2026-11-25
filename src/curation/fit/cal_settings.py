@@ -16,6 +16,7 @@ from typing import Any, NamedTuple
 from curation.ground_truth.keywords import Compare
 from curation.ground_truth.user_verdicts import UserVerdictError, compare_of
 from curation.profile.sentinels import Sentinel
+from curation.storage.keys import same_key
 from curation.router.calibrator import NULLABLE as NULLABLE  # one list with S6 (router_calibrator.v0)
 from curation.router.settings import (
     FEATURES,
@@ -75,7 +76,7 @@ class CalSettings:
     vlm_precision_candidate: float | None
     vlm_kind_groups: Mapping[str, str]
     vlm_runs: tuple[VlmRunEntry, ...]
-    vlm_collection_artifact: str | None
+    vlm_collection_artifact: str  # `vlm.stage.calibration_artifact`: reserved for every fit (F5)
     # T-ABSPOP fix round 1: the band keys the profile already holds (an earlier fit's overlay), read only for the router fit.
     # They are never fitted values of this run: they bound this run's other band cut so the merged profile keeps
     # `router.absent_p_max < router.present_p_min` (profile rule `router_bands`). None: not held (a `fit_from_*` sentinel or no
@@ -141,8 +142,10 @@ class CalSettings:
 
         vp = _block(fit, "fit", "vlm_precision_min") if vlm else {}
         vlm_artifact = _plain_name(fit, "fit", "vlm_artifact") if vlm else ""
-        collection_artifact = _plain_name(stage, "vlm.stage", "calibration_artifact") if vlm else None
-        if vlm and vlm_artifact == collection_artifact:
+        # fix round 1 (F5): read for every fit, so no artifact of any fit (a router-only one too) is written over the file
+        # S7 reads; names compare up to case (`same_key`)
+        collection_artifact = _plain_name(stage, "vlm.stage", "calibration_artifact")
+        if vlm and same_key(vlm_artifact, collection_artifact):
             from .settings import _bad
 
             raise _bad(

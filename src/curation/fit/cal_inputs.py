@@ -205,6 +205,28 @@ def _vlm_calls(
     return rows
 
 
+def _check_request(store: Any, run_id: str, chunk_set: str | None, request: str) -> None:
+    """Fix round 1 (F2): every committed chunk `_vlm_calls` read carries the S7 request identity (hash part `request`,
+    `vlm.stage.request_identity`) of this profile: prompts, modes, backend identity with the model revision, and the image
+    preparation. The calibration key takes the revision and image size from the profile, so rows asked under another
+    identity would be keyed as this one's."""
+    from curation.vlm.stage_calibration import PART_REQUEST
+    from curation.vlm.stage_tables import STAGE
+
+    index = 0
+    while (state := store.read_state(STAGE, chunk_shard_id(chunk_set, index))) is not None:
+        got = (state.parts() or {}).get(PART_REQUEST)
+        if got != request:
+            raise FitInputError(
+                f"stage S7 (vlm_calls), run {run_id!r}: chunk {index} was asked under request identity "
+                f"{got or 'unrecorded (written before fix round 1)'}, this profile's roles, backends (model revision) and "
+                f"image preparation give {request}: the calibration key would relabel those answers. Fit with the "
+                "profile the collection ran under; for an unrecorded identity, run S7 again on that data root with it "
+                "(the chunks are rebuilt from the answer store, no request is sent)"
+            )
+        index += 1
+
+
 def _open_run_store(store: Any, config: Any, project_root: Path, data_root: str, run_id: str) -> Any:
     """A store over another collection run's data root: the profile's storage settings with that root (the same containment
     and backend rules apply). Only read from; the caller closes it."""
@@ -408,17 +430,24 @@ def load_cal_inputs(
                 del ref_counts  # the reference call's other counts repeat the no-reference call's
         info["calibration"]["router_pairs"] = counts_by
     if vlm:
+        from curation.vlm.answer_modes import expected_modes_of
         from curation.vlm.settings import VlmSettings
+        from curation.vlm.stage import request_identity
 
         settings = VlmSettings.from_config(config, project_root, (SCORER, KEYWORD_SCORER))
         for name in (SCORER, KEYWORD_SCORER):
             role = settings.roles[name]
+            backend = settings.backends[role.backend]
             data.roles[name] = RoleIdentity(
                 role.prompt_id,
-                settings.backends[role.backend].model_revision,
+                backend.model_revision,
                 settings.image_max_side,
                 role.mode,
+                expected_modes_of(role, backend),
             )
+        # fix round 1 (F2): the key takes revision and image size from this profile, so every run's chunks must have been
+        # asked under this profile's request identity (S7 records it per chunk); never relabel another identity's answers
+        request = request_identity(settings)
         keywords_of = {
             (sid, int(c["concept_ordinal"])): tuple(c["keywords"]) for sid in live for c in tables[sid][0]
         }
@@ -427,6 +456,7 @@ def load_cal_inputs(
         for entry_id, entry_root, entry_set in s.vlm_runs:
             if entry_root is None:
                 calls = _vlm_calls(store, entry_id, entry_set)
+                _check_request(store, entry_id, entry_set, request)
             else:
                 if run_id is None:
                     raise FitInputError(
@@ -435,6 +465,7 @@ def load_cal_inputs(
                 other = _open_run_store(store, config, project_root, entry_root, run_id)
                 try:
                     calls = _vlm_calls(other, entry_id, entry_set)
+                    _check_request(other, entry_id, entry_set, request)
                 finally:
                     other.close(run_id)
             run_rows, run_counts[entry_id] = vlm_rows(

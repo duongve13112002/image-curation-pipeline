@@ -10,6 +10,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from curation.profile.enums import FIT_FROM_GT
 from curation.profile.sentinels import Sentinel
 
 from .chunk_sets import chunk_set_problem
@@ -162,7 +163,7 @@ def vlm_binding_of(config: Any) -> VlmBinding:
     except KeyError as exc:
         raise VlmConfigError(f"{VLM_DIGEST_KEY}: missing from the profile ({exc})") from None
     if isinstance(raw, Sentinel):
-        if use != USE_COLLECT or raw.name != "fit_from_gt":
+        if use != USE_COLLECT or raw.name != FIT_FROM_GT:
             raise VlmConfigError(
                 f"{VLM_DIGEST_KEY}: holds the sentinel {raw.name!r} under {VLM_USE_KEY} {use!r}; only "
                 f"{USE_COLLECT!r} runs before the fit, whose overlay sets the digest with the file name"

@@ -24,6 +24,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, cast
 
+from curation.profile.enums import CALIBRATOR_ARTIFACTS as _CALIBRATOR_ARTIFACTS
 from curation.router.artifact import body_sha256, canonical
 from curation.router.calibrator import (
     REFERENCE_SCHEMA_ID,
@@ -36,6 +37,7 @@ from curation.router.calibrator import SCHEMA_ID as ROUTER_SCHEMA
 from curation.router.settings import RouterSettings
 from curation.storage import ObjectNotFound, Storage
 from curation.storage.base import write_bytes
+from curation.storage.keys import same_key
 from curation.vlm.stage_calibration import (
     COLLECT_FIT_ID,
     IMAGE_SOURCE_ORIGINAL,
@@ -82,7 +84,7 @@ class _RefShape:
     reference: _RefBlock
 
 
-CALIBRATOR_ARTIFACTS = "calibrator_artifacts"  # protocol-bound: the record's `info` field: {artifact name: sha256 it was written with}
+CALIBRATOR_ARTIFACTS = _CALIBRATOR_ARTIFACTS  # protocol-bound: the record's `info` field (`profile/enums.py`, F3 reads it)
 
 
 @dataclass
@@ -185,22 +187,27 @@ def write_artifacts(
 def check_names(results: Sequence[FitResult], s: CalSettings) -> None:
     """T-VLMCAL F6: before anything is written, refuse two adopted artifacts of one name (the second write would replace
     the first, verified, file) and an artifact named like the collection file the profile's S7 reads."""
-    seen: dict[str, str] = {}
+    # fix round 1 (F5): names are compared up to case (`same_key`: one file on Windows and macOS)
+    seen: dict[str, tuple[str, str]] = {}
     for r in results:
         if not r.adopted:
             continue
         for name in r.artifacts:
-            if name in seen:
+            if name.casefold() in seen:
+                other, owner = seen[name.casefold()]
                 raise FitError(
-                    f"artifact name {name!r} is written by both `{seen[name]}` and `{r.name}`: one file holds one artifact; "
-                    "name the files apart (router.calibrator.artifact, router.reference.artifact, fit.vlm_artifact)"
+                    f"artifact name {name!r} is written by both `{owner}` (as {other!r}) and `{r.name}` (names equal up to "
+                    "case are one file): one file holds one artifact; name the files apart (router.calibrator.artifact, "
+                    "router.reference.artifact, fit.vlm_artifact)"
                 )
-            if s.vlm_collection_artifact is not None and name == s.vlm_collection_artifact:
+            if same_key(name, s.vlm_collection_artifact):
                 raise FitError(
-                    f"artifact {name!r} of `{r.name}` is the profile's vlm.stage.calibration_artifact (the collection "
-                    "file S7 reads): the fit never overwrites it; name another file"
+                    f"artifact {name!r} of `{r.name}` names the profile's vlm.stage.calibration_artifact "
+                    f"{s.vlm_collection_artifact!r} (the collection file S7 reads; equal up to case): the fit never "
+                    "overwrites it; "
+                    "name another file"
                 )
-            seen[name] = r.name
+            seen[name.casefold()] = (name, r.name)
 
 
 def bind_artifact_values(results: Sequence[FitResult], planned: Mapping[str, str]) -> list[FitResult]:

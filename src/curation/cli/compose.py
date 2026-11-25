@@ -803,8 +803,9 @@ def decision_inputs(
     caller that passes none (the apply command) gets it computed here."""
     from curation.decision import DecisionInputError, StorageDecisionInputs
     from curation.vlm.errors import VlmConfigError
+    from curation.vlm.stage import expected_stage_hash
     from curation.vlm.stage_calibration import USE_COLLECT, VLM_USE_KEY
-    from curation.vlm.stage_settings import vlm_binding_of
+    from curation.vlm.stage_settings import StageSettings, vlm_binding_of
 
     try:
         binding = vlm_binding_of(config)
@@ -834,6 +835,9 @@ def decision_inputs(
         lazy=None if hooks is None else hooks.decided,
         routing=routing,
         vlm_binding=binding,
+        # fix round 1 (F1/G1): every committed S7 chunk is checked against the stage hash this profile's S7 settings give
+        # (the project root is the store's; the settings' root enters no hash)
+        vlm_stage_hash=lambda: expected_stage_hash(StageSettings.from_config(config, store.project_root)),
     )
 
 

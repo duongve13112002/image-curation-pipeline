@@ -56,6 +56,7 @@ MODES: dict[str, tuple[str, ...]] = {
     "decide": ("CORE", "S8", "S9"),
     "apply": ("CORE", "APPLY"),
 }
+DECIDE_MODE = "decide"  # protocol-bound: the run mode name of S8 and S9 in `MODES`
 
 # protocol-bound (user decision 327): the backend of a role whose `backend` key is absent or null
 DEFAULT_ROLE_BACKEND = "main"
@@ -568,12 +569,14 @@ def refusals(values: Mapping[str, Any], mode: str) -> list[Refusal]:
         if leaf.name in FIT_SENTINELS and all(mode in rule.tolerant_in for rule, _ in hit):
             continue
         vlm_stage = (values.get("vlm") or {}).get("stage") if isinstance(values.get("vlm"), Mapping) else None
+        from .enums import FIT_FROM_GT, USE_COLLECT, VLM_DIGEST_KEY, VLM_USE_KEY  # leaf module, no cycle
+
         if (
-            path == "vlm.stage.calibration_sha256"
-            and leaf.name == "fit_from_gt"
+            path == VLM_DIGEST_KEY
+            and leaf.name == FIT_FROM_GT
             and isinstance(vlm_stage, Mapping)
-            and vlm_stage.get("calibration_use") == "collect"
-            and mode != "decide"
+            and vlm_stage.get(VLM_USE_KEY.rpartition(".")[2]) == USE_COLLECT
+            and mode != DECIDE_MODE
         ):
             continue  # T-VLMCAL F2: a collection run consumes no probability, so it runs before the fit adopts a digest
         stages = tuple(sorted({s for _, st in hit for s in st}))
