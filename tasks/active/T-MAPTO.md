@@ -642,3 +642,106 @@ No new key, no profile value, no digest or pinned input changed. No `defect` lit
 - **What was already done:** the site audit (16 sites, 5 reachable); 8 new cases plus the F17 change, red on `dfc0ba67` where a code defect exists; the fix; 9 of 9 mutants killed; scoped set, hang bounds, lint, format and mypy green.
 - **What the next agent must do:** delta review of `layer.py` (`leave`, `overran`, `leased`), `pool.py` (`submit`, `serve` take) and `test_map_unit_checks.py`; PM: premerge sets, and the `docs/execution.md` clause at acceptance.
 - **What must not be repeated:** in a consumer-wait double, return True after a delayed wake (the caller re-reads its state); a double that judges the cutoff passed in before the park reports a false refusal. Never poll with `time.sleep` while holding `cancel.publications`.
+
+## Fix round 2 (review 6)
+
+Brief: Codex review 6 FAIL on `c86b7dd3` (F18 P2, F19 P3, three audit corrections; `.tmp/mapto-rv/review6.md`). R-031, R-037, R-040; decisions 445, 468, 493, 497, 498.
+
+### Audit corrections (to the review 5 site table)
+
+- **New row 4b**, consumer take, `layer.py:777-779`: no check; it writes the producer's `between` when `room`. Act: the producer's next section reads that stamp through `leave` and the consumer's `due()`.
+- **Row 13 corrected:** the record write is not the first step. `_write_record` builds its payload from `self.counters.snapshot()`, which waits on the counters lock, so the `now < _close_deadline` check is separated from the write by that lock wait. A late write is the closer thread's own teardown act; the close owner still abandons at `_close_deadline`, so no owner observes it. No value is delivered, the stamp is not overwritten, and the row is not in this class.
+- **Row 14 corrected:** the final `check()` at `authority.py:314` covers the borrow and the fence only. The peer-wait cutoff `admission` is a separate bound, checked only inside the loop while a conflicting claim remains (`:309`). Once no conflict remains, nothing rechecks it, by design: the writer acts under its borrow deadline.
+
+### Stamp-overwrite check (S31, on `c86b7dd3` bytes, before any edit)
+
+Class (F14, F15, F18): a later event writes over a cutoff stamp that an earlier event defined and that still binds. Every timestamp or cutoff write in the rows above:
+
+| # | Stamp write | Value overwritten | Still binding when overwritten? |
+|---|---|---|---|
+| 1 | step entry `stepping = now + window`, `between = None` (`layer.py:634-635`); step exit `stepping, between = None, now` (`:641`) | entry: `between`, checked by `leave(now)` in the same section; `stepping` is None (one step at a time). Exit: `stepping`, checked (`between > end`) in the same section. The prior `between` is None, because the consumer writes it only when `room` is set, and `room` is False during a step | no |
+| 2 | awaiting entry `between, awaiting = None, now` (`:698`) | `between`, checked by `leave` in the same section; `awaiting` is None | no |
+| 3 | post-`result()` `between, awaiting = now, None` (`:705`, `:712`) | `awaiting`, read by `overran` in the same section; `between` is None, set at the awaiting entry, and `room` is False | no |
+| 4 | room entry `between, room = None, True` (`:724`); room exit `if between is None: between = now` (`:728-729`) | entry: `between`, checked by `leave`. Exit: guarded, so it keeps a consumer stamp | no |
+| 4b | consumer take `if room: between = now` (`:778-779`) | the stamp of an earlier take in the same room wait: `room` stays True until the producer wakes, and that earlier stamp is the producer's binding phase start | **yes (F18)**: pops at 100 s and 102 s; the 102 s pop erases the 101 s cutoff |
+| 5 | registration: `ticket.admitted` (`pool.py:381`), once per ticket in the admission section | none (a fresh ticket) | no |
+| 6 | `timed` `unit.sealed` (`layer.py:609`) | none: the pool runs an action at most once | no |
+| 7 | `Completion.run` `deadline` (`completion.py:108`), once; `sealed` in `publish`, `fail`, `refuse`, and the run-entry refusal | `refuse` is guarded by `finished`, the run-entry refusal and `publish`/`fail` are exclusive branches of the single `run`, and a refused unit never runs | no |
+| 8 | pool `renew`: `expired = due` for live tickets only, popped once (`pool.py:287`); `progress = now` (`:288`). Take `started = now` (`:322`) when live; take failure `expired` only if `started` and `expired` are both None (`:328`) | `progress`: every due live ticket is latched before it moves, so no binding queued deadline is lost (renewal by design, decision 498). `started` and `expired` are written at most once | no |
+| 9-11 | map `step` `source.deadline = stepping` (`pool.py:520`); `started(index)` `due[index] = running[index]` (`:512`) | the previous step's end, checked in its exit section (`:526`) before the next entry; per index, written once | no |
+| 12-13 | `Storage.close` `_close_deadline` guarded by `is None` (`layer.py:348-350`); `pool.fence` takes `min` (`pool.py:669`); `pool.close` guarded by `is None` (`:676-678`); `StopClock.stop` takes `min` (`completion.py:27`) | only ever moved earlier | no |
+| 14 | `claim` `admission`, `limit`: locals computed once (`authority.py:278-280`) | none | no |
+| 15 | `ShardWriter`: no stamp write | none | n/a |
+| 16 | consumer `gave_up` (`layer.py:769`), written once, then raise; release `cutoff` takes `min` (`:788-794`); `cancel.first_stop` reads the first event (`cancel.py:211-214`) | none, or only moved earlier | no |
+
+Result: one reachable overwrite, 4b (F18). No new row. Fix: stamp only the first take of a room wait (`if room and between is None`); the producer's room exit already keeps that stamp.
+
+### Progress (review 6 round 2)
+
+1. The audit above, then the tests. The new F18 case and the `take opaque` cases of F19 were run on the `c86b7dd3` src and were **red at their intended assertions**: F18 `values == [0, 1]` (got `[0, 1, 2, 3]`), F19 `first.done()` (a pending future).
+2. The fixes, then the scoped set, the mutants, lint and mypy, all green except mutant M2 (see below). Scratch removed. Done.
+
+### Changes and reasons (review 6 round 2)
+
+- `layer.py` consumer take: `if room and between is None`. Only the first take of a room wait starts the producer's next phase, so a later take never erases a binding cutoff (F18).
+- `pool.py` new `_take_failure(exc)`, which is total. It tries `detached_failure`, then the trusted `reserved_failure`, then a fixed `StorageError`. `serve` converts a take failure before `set_running_or_notify_cancel`, so the future is never left pending and the worker survives (F19).
+- `test_map_unit_checks.py`:
+  - New case `test_a_second_take_in_one_room_wait_never_restarts_the_producer_phase`, with the `_RoomGate` double (the producer's room wait is a delayed wake).
+  - F16/F19 faults `take opaque` (a `__class__` lookup that raises) and `take opaque, no record` (the `reserved_failure` double raises too, to cover the last fallback).
+  - The take cases now assert `type(...) is StorageError`.
+- Docs: none in this round (docs once, at acceptance). At acceptance, the `docs/execution.md` clause noted in round 1 should also say that only the first take of a room wait starts the producer's phase.
+
+### Configuration audit (review 6 round 2)
+
+| Operational value or behavior | Validated configuration path | Validation | Example/profile | Non-default override test and refusal test | Retained-literal class |
+|---|---|---|---|---|---|
+| Producer phase start on the first take of a room wait | `storage.map_timeout_s` (meaning unchanged, decision 468) | unchanged | unchanged | override: the F18 case (1.0 s); refusal: existing tests (not rerun: no value changed) | configurable |
+| `between is None` guard | n/a | n/a | n/a | F18 case, M1 | safety-bound (a binding stamp is never overwritten) |
+| `_take_failure` fallback order and its fixed `StorageError` text | n/a | n/a | n/a | `take opaque` cases, M3-M6 | safety-bound (a failure path always settles the unit) / protocol-bound diagnostic text |
+| `_RoomGate`, `_Opaque`, `unrecorded`, `FAULTS` | tests | n/a | n/a | n/a | test-only |
+
+No new key, profile value, digest or pinned input changed. No `defect` literal.
+
+### Result and evidence (review 6 round 2)
+
+| Check | Result |
+|---|---|
+| New cases on the `c86b7dd3` src, before the fix | F18 and `take opaque` failed at their intended assertions (above) |
+| B0: final tests with the `c86b7dd3` `pool.py`/`layer.py` in a scratch src (`.tmp/mapto-r6/mutants.py`) | 3 of 3 failed (F18, both `take opaque` cases) |
+| Mutants M1-M6 on changed lines | **5 of 6 killed**: M1 (every take stamps) by F18 `values`; M3 (conversion unguarded), M4 (trusted record skipped) by `first.done()`; M5 (fixed fallback dropped) by `take opaque, no record`; M6 (raw failure settled) by both `take opaque` cases. **M2 survived** (it drops the `room` conjunct, which predates this round and is untested). It is not equivalent: a take while the producer awaits a head that starts later would bound the consumer at `take + window` and could refuse an in-window stream. Recorded, not fixed (out of this round's budget) |
+| `test_map_unit_*.py` (5 files) and `cli/test_fix3x2_findings.py`, `-n 2`, final bytes | **84 passed** in 19.28 s |
+| `tests/test_hang_bounds.py`, `PYTHONPATH` unset, final bytes | **23 passed** in 10.87 s |
+| ruff check / format --check (3 files) | `All checks passed!` / `3 files already formatted` |
+| mypy `--platform win32` / `linux`, `pool.py` and `layer.py` | `Success: no issues found in 2 source files`, both |
+| mypy on `test_map_unit_checks.py` | 11 errors (8 on `c86b7dd3`). The 3 new ones are in the new F18 case's `_thread` hook, the same pattern as the existing ones (`attr-defined`, `no-any-return`); tests are not mypy-gated |
+| `git diff --check` | clean |
+
+Harness note: the pyproject's `pythonpath = ["src"]` comes ahead of `PYTHONPATH`, so a scratch src needs `-o pythonpath=<scratch>` (`.tmp/mapto-r6/run.ps1`). The first mutant pass, run without it, used the worktree src and was discarded.
+
+Rule deviation: free commit memory was 5.5 GiB (under 8 GiB) before the final scoped run. That run had already started when the reading was shown, and it passed.
+
+`not_run`: importer set, digest-pin suites, `test_evidence_hash_scopes`, `test_json_depth`, configs sweep and `test_config_key_effect` (PM at premerge; no key or digest input changed); Linux runtime and CI. Kept: `.tmp/mapto-r6/{mutants.py,run.ps1,lint.ps1,origin.py,mem.ps1}`. No process of mine is running.
+
+Noticed, not done: `Completion.fail` (`completion.py:67`) and the producer's `detached_failure` (`layer.py:731`) have the F19 conversion class. Both are bounded: the owner refuses at its deadline, and the outer handler converts the new error. M2 needs a test.
+
+### M2 follow-up (QA feedback, round 2): blocked, no test added
+
+- **Design tried:** depth 2 and one read worker. The producer is parked before load 1's registration, and a foreign job is queued between load 0 and load 1. The consumer takes load 0 at 100.5 s while the producer awaits head 1. The job ends at 100.8 s, so load 1 starts (deadline 101.8 s) and seals at 101.6 s. Expected on current bytes: `[0, 1]` and no error. Under M2 the take stamps `between`, so the consumer's cutoff is 101.5 s and it refuses.
+- **Outcome:** the first run on the current bytes (free RAM 11.8 GiB, commit 16.0 GiB) hung for over 4 min with no output; the harness bounds are 5-10 s. Output was piped and buffered, so no assertion or stack was seen. I stopped the run (my background task), and no leftover process was found. The cause is not diagnosed. An unproven guess: the test fails or stalls early, a lease is still held, and `store.close()` waits the full `teardown_timeout_s` (or `_release_backend` waits without bound).
+- **Action:** the step budget is spent, so I removed the hanging test. The file is back to the 11 cases that passed earlier. The removal was not re-run after the edit; ruff and format were not run on it. M2 is still unkilled; its reachability argument is in the round-2 table above.
+- **Next:** rerun the design unpiped, with output to a file under `.tmp/` and `-x -v`, to see where it stalls. Check first that the foreign `submit` job, which has no ticket, cannot make `renew` latch load 1 ahead of its take.
+
+### M2 follow-up 2 (progress)
+
+1. Scratch probe `.tmp/T-MAPTO/test_m2_probe.py`: the M2 test plus phase markers and a one-shot bounded watchdog that dumps thread stacks; there is no pytest timeout plugin. The first run's log reads only `test_slot: waiting for one of 1 test slots`: `max` is 1 and `locks/slot-0.lock` (written 13:07:41) belongs to another session. So the earlier ">4 min hang" was very likely the limiter queue, not the test; the old run's output was piped and never seen. That queued run was stopped at its 10-min background limit. PIDs 50248 and 43488, which held the slot, are another session's: their parent bash session is alive and their command lines do not mention the probe. They were not touched.
+2. **Verdict: neither a test-design defect nor a product hang.** The wait was in `test_slot.py`, before pytest started.
+   - Once a slot was free, the probe on the current bytes passed in 1.29 s (`.tmp/T-MAPTO/probe2.log`) and every phase marker was reached; the watchdog never fired (no `stacks.txt`).
+   - With M2 applied in a scratch copy (`mutate_m2.py`, 3.9 MiB, `-o pythonpath=` that copy), it failed at the intended assertion, `'error' not in outcome`, with `Unsettled('unsettled prefetch release at cutoff 101.5')`: the take-stamp cutoff predicted in the round-2 table (`probe_m2.log`). M2 is reachable and is now killed.
+3. The test `test_a_take_while_the_producer_awaits_its_head_never_bounds_the_consumer` (with the `_JudgingWait` double) went into `tests/storage/test_map_unit_checks.py` unchanged from the probe, minus the markers and watchdog. The file: **12 passed** in 0.82 s through `test_slot.py`. Ruff: `All checks passed!`; format: `1 file already formatted`. Free RAM and commit memory were at least 8 GiB before each run. Mutants of round 2: **6 of 6 killed**. Lesson: never pipe a `test_slot.py` run; send its output to a file, so a queue wait shows as `test_slot: waiting`.
+
+### Handoff (review 6 round 2)
+
+- **Current status:** F18 and F19 are fixed and the audit is corrected, uncommitted on `mapto`; ready for the delta review.
+- **What was already done:** the stamp-overwrite check of every row (only 4b reachable); red-then-green tests; 5 of 6 mutants killed; scoped set, hang bounds, ruff, format and source mypy green.
+- **What the next agent must do:** delta review of `layer.py:777-781`, `pool.py` `_take_failure` and the `serve` take branch, and the new test cases. Decide on M2 (a test for the `room` conjunct). PM: the premerge sets.
+- **What must not be repeated:** a mutant run on a scratch src without `-o pythonpath=` silently tests the worktree src. Passing `-p` through a PowerShell script's remaining arguments collides with its parameter binding.

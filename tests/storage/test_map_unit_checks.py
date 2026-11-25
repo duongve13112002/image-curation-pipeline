@@ -219,6 +219,202 @@ def test_a_prefetch_producer_stalled_past_its_phase_cutoff_is_refused_at_its_nex
         store.close()
 
 
+class _RoomGate(_Gate):
+    """Labelled double: `_Gate` whose producer-thread `wait` (the room wait) is a delayed wake. It releases the
+    condition and re-waits until `resume`, bounded, and sets `in_room` on the first call."""
+
+    def __init__(self, real: threading.Condition) -> None:
+        super().__init__(real, ("never", 1))
+        self.in_room = threading.Event()
+
+    def wait(self, timeout: float | None = None) -> bool:
+        if threading.get_ident() != self.producer or self.resume.is_set():
+            return self.real.wait(timeout)
+        self.in_room.set()
+        limit = time.monotonic() + PARK
+        while not self.resume.is_set():
+            if time.monotonic() >= limit:
+                self.timeouts.append("room park")
+                break
+            self.real.wait(0.01)
+        return True
+
+
+def test_a_second_take_in_one_room_wait_never_restarts_the_producer_phase(
+    monkeypatch: pytest.MonkeyPatch, root: Path, posix_values: dict[str, Any]
+) -> None:
+    """Review F18: depth 2, window 1 s. The producer holds two values and parks in its room wait. The consumer takes
+    one at 100 s, which starts the producer's phase (cutoff 101 s), and another at 102 s. The producer resumes at
+    102 s and is refused: the consumer gets the two values and then `Unsettled`, and load 2 never runs. On `c86b7dd3`
+    the second take re-stamped the phase start at 102 s, so load 2 ran and was delivered."""
+    clock = _install(monkeypatch, pool_mod, layer_mod)
+    values_in = override(override(posix_values, "read.parallel_reads", 1), "read.prefetch_shards", 2)
+    store = Storage.open(replace(settings_of(values_in), map_timeout_s=WINDOW), root, "room-retake")
+    gate = _RoomGate(cancel.publications)
+    real_start = layer_mod._thread.start_new_thread
+    produced, first_load, second_take = threading.Event(), threading.Event(), threading.Event()
+
+    def start(fn: Callable[..., Any], args: tuple[Any, ...]) -> int:
+        if getattr(fn, "__name__", "") != "produce":
+            return real_start(fn, args)
+
+        def run() -> None:
+            gate.producer = threading.get_ident()
+            try:
+                fn(*args)
+            finally:
+                produced.set()
+
+        return real_start(run, ())
+
+    ran: list[int] = []
+    values: list[int] = []
+    outcome: dict[str, object] = {}
+    wait = _ConsumerWait(clock)
+
+    def load(i: int) -> int:
+        if i == 0 and not first_load.wait(PARK):  # the consumer is in its wait before any value exists
+            gate.timeouts.append("first load")
+        ran.append(i)
+        return i
+
+    def consumer() -> None:
+        try:
+            for value in store.prefetch([0, 1, 2, 3], load):
+                values.append(value)
+                if value == 0 and not second_take.wait(PARK):  # consumer think time between the two takes
+                    gate.timeouts.append("second take")
+        except BaseException as exc:  # noqa: BLE001 - the consumer's outcome is the assertion
+            outcome["error"] = exc
+
+    thread = threading.Thread(target=consumer, daemon=True)
+    try:
+        monkeypatch.setattr(layer_mod, "_thread", SimpleNamespace(start_new_thread=start))
+        monkeypatch.setattr(cancel, "publications", gate)
+        monkeypatch.setattr(cancel, "wait_due", wait)
+        thread.start()
+        first_load.set()
+        assert gate.in_room.wait(PARK), "harness timeout (not a finding): the producer never waited for room"
+        wait.allow = 1  # take load 0 at 100 s: the producer's phase starts (cutoff 101 s)
+        _until(lambda: values == [0], "the consumer never took load 0")
+        clock.now = BASE + JUMP
+        second_take.set()  # take load 1 at 102 s, the producer still parked in the same room wait
+        _until(lambda: values == [0, 1], "the consumer never took load 1")
+        gate.resume.set()  # the producer leaves the room wait at 102 s, past its 101 s cutoff
+        _until(lambda: produced.is_set() or len(ran) > 2, "the producer neither ended nor loaded again")
+        wait.go.set()
+        thread.join(PARK * 2)
+        assert not thread.is_alive(), "harness timeout (not a finding): the consumer never returned"
+        assert gate.timeouts == []
+        assert values == [0, 1]  # c86b7dd3: [0, 1, 2, 3]
+        assert ran == [0, 1]  # c86b7dd3: load 2 ran at 102 s
+        assert isinstance(outcome.get("error"), StorageError), outcome
+    finally:
+        first_load.set()
+        second_take.set()
+        gate.resume.set()
+        wait.go.set()
+        clock.real = True
+        thread.join(PARK)
+        monkeypatch.setattr(cancel, "publications", gate.real)
+        store.close()
+
+
+class _JudgingWait(_ConsumerWait):
+    """`_ConsumerWait` that counts its calls after `go`, so the test knows the consumer judged its bound."""
+
+    def __init__(self, clock: _Clock) -> None:
+        super().__init__(clock)
+        self.judged = 0
+
+    def __call__(self, condition: Any, cutoff: float | None, **kwargs: Any) -> bool:
+        result = super().__call__(condition, cutoff, **kwargs)
+        if self.go.is_set():
+            self.judged += 1
+        return result
+
+
+def test_a_take_while_the_producer_awaits_its_head_never_bounds_the_consumer(
+    monkeypatch: pytest.MonkeyPatch, root: Path, posix_values: dict[str, Any]
+) -> None:
+    """The `room` part of the F18 guard (mutant M2 of round 2): a take while the producer awaits its head is not the
+    end of a room wait, so it starts no producer phase. One read worker: load 0 runs and is handed over at 100 s, then
+    a foreign job holds the worker. The consumer takes load 0 at 100.5 s. The job ends at 100.8 s, so load 1 starts
+    then (fixed deadline 101.8 s). The consumer judges its bound at 101.6 s, and load 1 seals in its window at
+    101.6 s. Both values are delivered and nothing is refused. With the take stamping the phase (M2), the consumer
+    gave up at the 101.5 s cutoff."""
+    clock = _install(monkeypatch, pool_mod, layer_mod)
+    values_in = override(override(posix_values, "read.parallel_reads", 1), "read.prefetch_shards", 2)
+    store = Storage.open(replace(settings_of(values_in), map_timeout_s=WINDOW), root, "await-take")
+    gate = _Gate(cancel.publications, ("produce", 2))  # parked before load 1's registration
+    real_start = layer_mod._thread.start_new_thread
+    started, release, foreign = threading.Event(), threading.Event(), threading.Event()
+
+    def start(fn: Callable[..., Any], args: tuple[Any, ...]) -> int:
+        if getattr(fn, "__name__", "") != "produce":
+            return real_start(fn, args)
+
+        def run() -> None:
+            gate.producer = threading.get_ident()
+            fn(*args)
+
+        return real_start(run, ())
+
+    values: list[int] = []
+    outcome: dict[str, object] = {}
+    wait = _JudgingWait(clock)
+
+    def load(i: int) -> int:
+        if i == 1:
+            started.set()
+            if not release.wait(PARK):
+                gate.timeouts.append("load 1")
+        return i
+
+    def consumer() -> None:
+        try:
+            for value in store.prefetch([0, 1], load):
+                values.append(value)
+        except BaseException as exc:  # noqa: BLE001 - the consumer's outcome is the assertion
+            outcome["error"] = exc
+
+    thread = threading.Thread(target=consumer, daemon=True)
+    try:
+        monkeypatch.setattr(layer_mod, "_thread", SimpleNamespace(start_new_thread=start))
+        monkeypatch.setattr(cancel, "publications", gate)
+        monkeypatch.setattr(cancel, "wait_due", wait)
+        thread.start()
+        assert gate.parked.wait(PARK), "harness timeout (not a finding): no producer park"
+        store.read_pool.submit(lambda: foreign.wait(PARK))  # queued behind load 0, ahead of load 1
+        gate.resume.set()
+        # sections 3-5: the wait for head 0, its handoff, the wait for head 1 (the producer awaits its head)
+        _until(lambda: gate.counts.get("produce", 0) >= 5, "the producer never awaited load 1")
+        clock.now = BASE + 0.5
+        wait.allow = 1  # the take at 100.5 s while the producer awaits head 1
+        _until(lambda: values == [0], "the consumer never took load 0")
+        clock.now = BASE + 0.8
+        foreign.set()  # the worker's job ends at 100.8 s: load 1 starts then, deadline 101.8 s
+        assert started.wait(PARK), "harness timeout (not a finding): load 1 never started"
+        clock.now = BASE + 1.6
+        wait.go.set()
+        _until(lambda: wait.judged >= 2 or not thread.is_alive(), "the consumer never judged its bound")
+        release.set()  # load 1 seals at 101.6 s, inside its window
+        thread.join(PARK * 2)
+        assert not thread.is_alive(), "harness timeout (not a finding): the consumer never returned"
+        assert gate.timeouts == []
+        assert "error" not in outcome, outcome  # M2: `Unsettled` at the 101.5 s cutoff of the take's stamp
+        assert values == [0, 1]
+    finally:
+        foreign.set()
+        release.set()
+        gate.resume.set()
+        wait.go.set()
+        clock.real = True
+        thread.join(PARK)
+        monkeypatch.setattr(cancel, "publications", gate.real)
+        store.close()
+
+
 def test_a_read_ahead_action_whose_lease_entry_comes_after_its_cutoff_never_runs(
     monkeypatch: pytest.MonkeyPatch, root: Path, posix_values: dict[str, Any]
 ) -> None:
@@ -270,19 +466,32 @@ class _FailingDeque(deque):  # type: ignore[type-arg]
         super().append(item)
 
 
-@pytest.mark.parametrize("fault", ["jobs append", "live append", "take"])
+class _Opaque(Exception):
+    """Labelled double: a take failure whose `__class__` lookup raises, as `isinstance` reads it during conversion."""
+
+    @property  # type: ignore[misc]
+    def __class__(self) -> type:
+        raise RuntimeError("injected __class__ failure")
+
+
+FAULTS = ["jobs append", "live append", "take", "take opaque", "take opaque, no record"]
+
+
+@pytest.mark.parametrize("fault", FAULTS)
 def test_a_failed_admission_or_take_leaves_the_pool_consistent_and_settles_its_future(
     monkeypatch: pytest.MonkeyPatch, fault: str
 ) -> None:
     """Review F16: a `MemoryError` in either queue append of an admission, or in the worker's take, never leaves a
     ticket in `live` without its job, never kills the next worker on the FIFO invariant, and settles every future of an
     admitted unit. On `dfc0ba67` (`live` appended first) a failed `jobs` append or take killed the worker with its
-    future pending; the `live append` case covers the rollback of the other order."""
+    future pending; the `live append` case covers the rollback of the other order. Review F19 (`take opaque`): a take
+    failure whose diagnostic conversion itself raises still settles its future with a trusted failure and keeps the
+    worker; on `c86b7dd3` the future stayed pending and the worker exited."""
     pool = BoundedPool(1, "fault", map_timeout_s=60, teardown_timeout_s=1)
     state = pool._state
     release, held = threading.Event(), threading.Event()
     try:
-        if fault != "take":
+        if not fault.startswith("take"):
             pool.submit(lambda: held.set() or release.wait(PARK))  # busy worker: a job stays queued
             assert held.wait(PARK)
             with state.condition:
@@ -299,14 +508,21 @@ def test_a_failed_admission_or_take_leaves_the_pool_consistent_and_settles_its_f
             def renew(workers: Any) -> float:
                 if not failed[0] and threading.current_thread().name.startswith("fault"):
                     failed[0] = True
-                    raise MemoryError("injected take failure")
+                    opaque = fault.startswith("take opaque")
+                    raise _Opaque() if opaque else MemoryError("injected take failure")
                 return real_renew(workers)
 
+            def unrecorded(exc: BaseException, preserve: tuple[type[Exception], ...] = ()) -> BaseException:
+                raise RuntimeError("injected record failure")  # labelled double: the trusted record fails too
+
             monkeypatch.setattr(pool_mod._Workers, "renew", renew)
+            if fault == "take opaque, no record":
+                monkeypatch.setattr(pool_mod, "reserved_failure", unrecorded)
             first = pool.enqueue(Ticket("first"), lambda: "first")
             wait_futures([first], timeout=PARK)
-            assert first.done()  # dfc0ba67: pending, its worker died in the take
-            assert isinstance(first.exception(), BaseException)
+            # dfc0ba67: pending, its worker died in the take (c86b7dd3 too for both `take opaque` cases)
+            assert first.done()
+            assert type(first.exception()) is StorageError
         second = pool.enqueue(Ticket("second"), lambda: "second")
         wait_futures([second], timeout=PARK)
         assert second.done()  # dfc0ba67: pending, the worker died on the FIFO assertion

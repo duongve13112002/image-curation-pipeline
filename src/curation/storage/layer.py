@@ -775,7 +775,9 @@ class Storage:
                     if not ready:
                         return
                     result = ready.popleft()
-                    if room:  # this take ends the producer's wait for room: its next phase starts now
+                    # The first take of a room wait ends it: the producer's next phase starts now. A later take in the
+                    # same wait never restarts that phase, so it never erases a binding cutoff (review F18).
+                    if room and between is None:
                         between = time.monotonic()
                     cancel.publications.notify_all()
                 yield result

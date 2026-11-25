@@ -220,6 +220,20 @@ def reserved_failure(exc: BaseException, preserve: tuple[type[Exception], ...] =
     return result
 
 
+def _take_failure(exc: BaseException) -> BaseException:
+    """A worker's take failure as its future's error, total (review F19): `detached_failure` reads overridable
+    attributes (`isinstance` reads `__class__`) and may raise, which would kill the worker with the future running.
+    Its trusted rank (`reserved_failure`) comes next, then a fixed project error."""
+    try:
+        return detached_failure(exc)
+    except BaseException:  # noqa: BLE001, S110 - received code failed to convert: the trusted record decides
+        pass
+    try:
+        return reserved_failure(exc)
+    except BaseException:  # noqa: BLE001 - even the trusted record failed: a fixed failure still settles the unit
+        return StorageError("storage worker take failed (diagnostic unavailable)")
+
+
 def same_record(projected: BaseException, reserved: BaseException) -> bool:
     """A projection agrees with its reservation (T-CIFIX6 RV4): the same exact type and, for an exit, the same exit
     code. Both are built by this module from built-in or project types, so `type()` and the built-in `SystemExit`
@@ -330,8 +344,11 @@ class _Workers:
                         self.condition.notify_all()  # an owner's bound is now this unit's fixed deadline
                 try:
                     if failed is not None:
+                        # total, before the future leaves pending (review F19)
+                        settled = _take_failure(failed)
                         if future.set_running_or_notify_cancel():
-                            future.set_exception(detached_failure(failed))
+                            future.set_exception(settled)
+                        del settled
                     elif stopped:
                         future.cancel()
                         future.set_running_or_notify_cancel()
