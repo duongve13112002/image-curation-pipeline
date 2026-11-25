@@ -34,7 +34,7 @@ Baseline problem: the 1.5.16 binary and the T-AGYPEER evidence files (`.tmp/T-AG
 | Item | Source | 1.5.16 recorded | 1.5.17 seen | Verdict |
 |---|---|---|---|---|
 | Version | `agy --version` | 1.5.16 | `1.5.17` | changed (the trigger) |
-| Install | `C:\Users\ADMIN\AppData\Local\agy\bin\agy.EXE`, 243,373,976 bytes, mtime 2026-11-25 14:43 | n/a | one file, no package tree | binary replaced in place by auto-update |
+| Install | `%LOCALAPPDATA%\agy\bin\agy.EXE`, 243,373,976 bytes, mtime 2026-11-25 14:43 | n/a | one file, no package tree | binary replaced in place by auto-update |
 | Flags the backend and probe use | `agy --help` | `--settings`, `--disable-slash-commands`, `--output-format stream-json`, `--conversation`, `--print-timeout`, `--model`, `--mode`, `--sandbox` (T-AGYPEER Steps 1) | all present with the same meaning | no change seen |
 | Other flags | `agy --help` | not listed in the task file | `--effort`, `--agent`, `--json-schema`, `--input-format`, `--dangerously-skip-permissions`, `--remote-agent`, `--remote-control`, `-r/--resume`, `--add-dir`, `--project`, `--log-file`, `-i`, `-c` | unknown whether new (no 1.5.16 help text kept); none is used by the worker. `-r/--resume` is a 1.5.16 changelog item |
 | Models | `agy models` (23 ids) | neon low-xhigh, carbon low-high (no xhigh), hydrogen low-xhigh, argon, orchestrators, 3.8 flash, claude-4-6, gpt-oss | same families; carbon has no xhigh; all 11 ids of `agy.allowed_models` are listed | no change seen |
