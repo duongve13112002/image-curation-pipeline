@@ -18,6 +18,7 @@ from s7s_helpers import (
     OK,
     S7Inputs,
     calls,
+    s7s_bind,
     s7s_calibration_doc,
     s7s_write_calibration,
     settings_for,
@@ -81,8 +82,11 @@ def test_expected_answer_modes_property(role_mode: str, adapter_logprobs: bool, 
 # ---- the S7 start check follows it (the reviewer's probe, made a test) ---------------------------------------------------
 
 
-def _file(store: Storage, s: Any, *modes: str) -> None:
-    s7s_write_calibration(store, s7s_calibration_doc(s, modes=modes))
+def _file(store: Storage, s: Any, *modes: str) -> Any:
+    """Write the double for `modes` and return `s` bound to its digest (T-VLMCAL: the profile names the file's digest)."""
+    doc = s7s_calibration_doc(s, modes=modes)
+    s7s_write_calibration(store, doc)
+    return s7s_bind(s, doc)
 
 
 def test_unsupported_a_file_with_only_the_structured_mode_starts_and_maps_every_row(
@@ -92,7 +96,7 @@ def test_unsupported_a_file_with_only_the_structured_mode_starts_and_maps_every_
         lambda r: Reply(200, openai_reply(None, content=STRUCTURED_OK))
     )  # a model that returns no logprobs
     s = settings_for(root, posix_store, d, calibrate=False, over=UNSUPPORTED)
-    _file(posix_store, s, STRUCT)
+    s = _file(posix_store, s, STRUCT)
     run_adjudication(posix_store, s, S7Inputs(uncertain(2)))
     rows = calls(posix_store)
     assert rows and d.count > 0
@@ -116,25 +120,32 @@ def test_supported_the_first_token_file_starts_and_the_structured_only_file_is_r
 ) -> None:
     d = make_double(OK)
     s = settings_for(root, posix_store, d, calibrate=False, over=SUPPORTED)
-    _file(posix_store, s, FIRST)
+    s = _file(posix_store, s, FIRST)
     run_adjudication(posix_store, s, S7Inputs(uncertain(1)))
     assert {r["scoring_mode"] for r in calls(posix_store)} == {FIRST}
     d2 = make_double(OK)
     s2 = settings_for(root, posix_store, d2, calibrate=False, over=SUPPORTED)
-    _file(posix_store, s2, STRUCT)  # `supported` never answers in the structured mode
+    s2 = _file(posix_store, s2, STRUCT)  # `supported` never answers in the structured mode
     with pytest.raises(CalibrationError, match="no entry for the 'own' requests"):
         run_adjudication(posix_store, s2, S7Inputs(uncertain(1, start=5)))
     assert d2.count == 0
 
 
 @pytest.mark.parametrize("mode", [FIRST, STRUCT])
-def test_probe_either_of_the_two_modes_is_enough_to_start(
+def test_probe_under_adjudicate_needs_both_modes_to_start(
     root: Path, posix_store: Storage, make_double: Callable[..., Double], mode: str
 ) -> None:
+    # T-VLMCAL F5: a probe backend may answer in either mode, so an adjudicating run needs an exact entry for each (was:
+    # either one was enough, and the other mode's answers came back CALIBRATION_MISSING)
     d = make_double(OK)
     s = settings_for(root, posix_store, d, calibrate=False, over=PROBE)
-    _file(posix_store, s, mode)
-    run_adjudication(posix_store, s, S7Inputs(uncertain(1)))  # no CalibrationError at the start
+    one = _file(posix_store, s, mode)
+    missing = STRUCT if mode == FIRST else FIRST
+    with pytest.raises(CalibrationError, match=f"'{missing}'.*each needs its entry under adjudicate"):
+        run_adjudication(posix_store, one, S7Inputs(uncertain(1)))
+    assert d.count == 0
+    both = _file(posix_store, s, FIRST, STRUCT)
+    run_adjudication(posix_store, both, S7Inputs(uncertain(1)))  # no CalibrationError at the start
     assert d.count > 0
 
 

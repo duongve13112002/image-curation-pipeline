@@ -24,6 +24,7 @@ from curation.router.settings import (
     check_calibrator_features,
     check_reference_head_features,
 )
+from curation.storage.keys import same_key
 
 from .intervals import METHODS
 from .pairs import CROSS_RULES, KIND_CANDIDATE, KIND_KEYWORD, KIND_OWN
@@ -75,7 +76,7 @@ class CalSettings:
     vlm_precision_candidate: float | None
     vlm_kind_groups: Mapping[str, str]
     vlm_runs: tuple[VlmRunEntry, ...]
-    vlm_collection_artifact: str | None
+    vlm_collection_artifact: str  # `vlm.stage.calibration_artifact`: reserved for every fit (F5)
     # T-ABSPOP fix round 1: the band keys the profile already holds (an earlier fit's overlay), read only for the router fit.
     # They are never fitted values of this run: they bound this run's other band cut so the merged profile keeps
     # `router.absent_p_max < router.present_p_min` (profile rule `router_bands`). None: not held (a `fit_from_*` sentinel or no
@@ -141,8 +142,10 @@ class CalSettings:
 
         vp = _block(fit, "fit", "vlm_precision_min") if vlm else {}
         vlm_artifact = _plain_name(fit, "fit", "vlm_artifact") if vlm else ""
-        collection_artifact = _plain_name(stage, "vlm.stage", "calibration_artifact") if vlm else None
-        if vlm and vlm_artifact == collection_artifact:
+        # fix round 1 (F5): read for every fit, so no artifact of any fit (a router-only one too) is written over the file
+        # S7 reads; names compare up to case (`same_key`)
+        collection_artifact = _plain_name(stage, "vlm.stage", "calibration_artifact")
+        if vlm and same_key(vlm_artifact, collection_artifact):
             from .settings import _bad
 
             raise _bad(
@@ -310,6 +313,11 @@ class CalSettings:
                 "held_vlm_problems",
             )
         }
+        # fix round 1 (F5): without the VLM fit (`vlm_artifact` empty) the collection name is only the write-time guard of
+        # `check_names` (run on every write, never resumed); it changes no fit result, so the router-only view keeps the
+        # value it had (None) and its stage hash does not move
+        if not self.vlm_artifact:
+            out["vlm_collection_artifact"] = None
         # T-VLMHELD: a held VLM band value changes what the VLM fit adopts, so it is part of the stage hash, but only when
         # held (a profile without held VLM bands keeps the stage hashes it had)
         if self.held_vlm:

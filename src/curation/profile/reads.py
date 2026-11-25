@@ -56,6 +56,7 @@ MODES: dict[str, tuple[str, ...]] = {
     "decide": ("CORE", "S8", "S9"),
     "apply": ("CORE", "APPLY"),
 }
+DECIDE_MODE = "decide"  # protocol-bound: the run mode name of S8 and S9 in `MODES`
 
 # protocol-bound (user decision 327): the backend of a role whose `backend` key is absent or null
 DEFAULT_ROLE_BACKEND = "main"
@@ -277,6 +278,9 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("vlm.keyword_verification.**", ("S7",)),
     ReadRule("vlm.stage.**", ("S7",)),
     ReadRule("vlm.stage.chunk_set", ("S8",)),  # S8 reads the chunks of the set S7 wrote (T-VLMFITID)
+    # T-VLMCAL F4: S8 refuses a `collect` profile and chunks written under another calibration binding
+    ReadRule("vlm.stage.calibration_use", ("S8",)),
+    ReadRule("vlm.stage.calibration_sha256", ("S8",)),
     ReadRule("vlm.roles.scorer.**", (ROLE_STAGE["scorer"],)),
     ReadRule("vlm.roles.scorer.prompt_id", ("S8",)),  # the call ids of the S7 queue name the prompt
     ReadRule("vlm.roles.keyword_scorer.**", (ROLE_STAGE["keyword_scorer"],)),
@@ -564,6 +568,17 @@ def refusals(values: Mapping[str, Any], mode: str) -> list[Refusal]:
             continue  # T-REFITFIX: with auto-accept off the keyword cut drives no decision (decision 223 analogue)
         if leaf.name in FIT_SENTINELS and all(mode in rule.tolerant_in for rule, _ in hit):
             continue
+        vlm_stage = (values.get("vlm") or {}).get("stage") if isinstance(values.get("vlm"), Mapping) else None
+        from .enums import FIT_FROM_GT, USE_COLLECT, VLM_DIGEST_KEY, VLM_USE_KEY  # leaf module, no cycle
+
+        if (
+            path == VLM_DIGEST_KEY
+            and leaf.name == FIT_FROM_GT
+            and isinstance(vlm_stage, Mapping)
+            and vlm_stage.get(VLM_USE_KEY.rpartition(".")[2]) == USE_COLLECT
+            and mode != DECIDE_MODE
+        ):
+            continue  # T-VLMCAL F2: a collection run consumes no probability, so it runs before the fit adopts a digest
         stages = tuple(sorted({s for _, st in hit for s in st}))
         out.append(Refusal(path, leaf.name, stages, next((r.pending for r, _ in hit if r.pending), "")))
     return out

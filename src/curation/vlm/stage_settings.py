@@ -5,13 +5,25 @@ never sends a request it cannot count, decision 88)."""
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from curation.profile.enums import FIT_FROM_GT
+from curation.profile.sentinels import Sentinel
+
 from .chunk_sets import chunk_set_problem
 from .errors import VlmConfigError
 from .settings import VlmSettings, _bool, _choice, _fraction, _get, _int, _text
+from .stage_calibration import (
+    CALIBRATION_USES,
+    DIGEST_PATTERN,
+    USE_COLLECT,
+    VLM_DIGEST_KEY,
+    VLM_USE_KEY,
+    VlmBinding,
+)
 from .stage_prompts import check_prompt_ids
 from .stage_tables import KIND_CANDIDATE, KIND_KEYWORD, KIND_OWN
 
@@ -78,6 +90,7 @@ class StageSettings:
     prefetch_requests: int  # T-RESOPT-VLM: requests read and buffered ahead of those in flight
     commit_answers: int  # T-RESOPT-VLM: final answers per answer shard
     calibration_artifact: str
+    binding: VlmBinding  # T-VLMCAL: `vlm.stage.calibration_use` and `vlm.stage.calibration_sha256`
     max_calls_per_cluster: int
     keyword_form: str
     keyword_p_min: float
@@ -115,6 +128,7 @@ class StageSettings:
             prefetch_requests=_int(config, PREFETCH_REQUESTS_KEY, 1),
             commit_answers=_int(config, COMMIT_ANSWERS_KEY, 1),
             calibration_artifact=_plain_name(config, "vlm.stage.calibration_artifact"),
+            binding=vlm_binding_of(config),
             max_calls_per_cluster=_int(config, "vlm.max_calls_per_cluster", 1),
             keyword_form=form,
             keyword_p_min=_fraction(config, "vlm.keyword_verification.p_min"),
@@ -138,6 +152,26 @@ class StageSettings:
             if s.id == source_id:
                 return s.root
         raise VlmConfigError(f"source {source_id!r} is not in input.sources")
+
+
+def vlm_binding_of(config: Any) -> VlmBinding:
+    """`vlm.stage.calibration_use` (required enum) and `vlm.stage.calibration_sha256` (a `sha256:` digest, or the
+    `fit_from_gt` sentinel, which only `collect` accepts: a consuming run needs the digest the fit adopted, T-VLMCAL F2)."""
+    use = _choice(config, VLM_USE_KEY, CALIBRATION_USES)
+    try:
+        raw = config.get(VLM_DIGEST_KEY)
+    except KeyError as exc:
+        raise VlmConfigError(f"{VLM_DIGEST_KEY}: missing from the profile ({exc})") from None
+    if isinstance(raw, Sentinel):
+        if use != USE_COLLECT or raw.name != FIT_FROM_GT:
+            raise VlmConfigError(
+                f"{VLM_DIGEST_KEY}: holds the sentinel {raw.name!r} under {VLM_USE_KEY} {use!r}; only "
+                f"{USE_COLLECT!r} runs before the fit, whose overlay sets the digest with the file name"
+            )
+        return VlmBinding(use, None)
+    if not isinstance(raw, str) or re.fullmatch(DIGEST_PATTERN, raw) is None:
+        raise VlmConfigError(f"{VLM_DIGEST_KEY}: expected `sha256:` and 64 lowercase hex digits, got {raw!r}")
+    return VlmBinding(use, raw)
 
 
 def chunk_set_of(config: Any) -> str | None:

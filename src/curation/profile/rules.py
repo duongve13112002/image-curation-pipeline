@@ -20,6 +20,7 @@ from .. import fspath
 from . import paths as P
 from .adopt import adopt_problems
 from .enums import (
+    CALIBRATOR_ARTIFACTS,
     CONTEXT_PROMPT_ID,
     CONTEXT_SCHEMA_ID,
     DEDUP_FITTED_PREFIXES,
@@ -32,6 +33,9 @@ from .enums import (
     SAMPLING_NAMES,
     STORAGE_BACKENDS,
     TEXT_DETECTOR_ADAPTERS,
+    VLM_ARTIFACT_KEY,
+    VLM_CUT_KEYS,
+    VLM_DIGEST_KEY,
 )
 from .problems import Ctx, ProfileError
 from .reads import DEFAULT_ROLE_BACKEND, role_backend_name
@@ -875,7 +879,34 @@ def _fitted_record_problems(
     )
     if problem is not None:
         problems.append(problem)
+    problem = _vlm_cut_binding_problem(v, record, sorted(k for k in bound if k in VLM_CUT_KEYS))
+    if problem is not None:
+        problems.append(problem)
     return problems
+
+
+def _vlm_cut_binding_problem(v: dict[str, Any], record: Mapping[str, Any], cuts: Sequence[str]) -> str | None:
+    """T-VLMCAL fix round 1 (F3): a VLM cut stands on the probability scale of one calibration file, so the record it is
+    bound to must cite, for the file the profile names, the digest the profile binds (`calibration_sha256`). Each record
+    is checked against its own values elsewhere; this pairs a cut of one fit with the digest another fit adopted. Nothing
+    is checked while the digest is a sentinel (a `collect` profile consumes no probability)."""
+    if not cuts:
+        return None
+    _, digest = _value_at(v, VLM_DIGEST_KEY)
+    _, name = _value_at(v, VLM_ARTIFACT_KEY)
+    if not isinstance(digest, str) or not isinstance(name, str):
+        return None
+    info = record.get("info")
+    cited = info.get(CALIBRATOR_ARTIFACTS) if isinstance(info, Mapping) else None
+    have = cited.get(name) if isinstance(cited, Mapping) else None
+    if have == digest:
+        return None
+    return (
+        f"the VLM cut(s) {', '.join(cuts)} are bound to a fit record that cites {have or 'no hash'} for {name!r}, but "
+        f"{VLM_DIGEST_KEY} binds {digest}: a cut on one calibration's probability scale never stands on another's "
+        "(R-004); refit the VLM cuts with this calibration file (the fit overlay adopts the file, its digest and the "
+        "cuts together), or restore the overlay the fit wrote"
+    )
 
 
 # protocol-bound: the statuses of a fit record's result (fit/result.py) that adopt a value; an `unconfirmed` or `not_run` result

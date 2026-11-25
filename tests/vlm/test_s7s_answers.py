@@ -18,6 +18,7 @@ from s7s_helpers import (
     S7Inputs,
     by_id,
     calls,
+    s7s_bind,
     s7s_calibration_doc,
     s7s_row,
     s7s_write_calibration,
@@ -27,6 +28,7 @@ from s7s_helpers import (
 
 from curation.router.artifact import body_sha256
 from curation.storage import Storage
+from curation.vlm.chunk_sets import chunk_extent_shard
 from curation.vlm.stage import run_adjudication
 from curation.vlm.stage_answers import AnswerStore
 from doubles import Double
@@ -39,17 +41,18 @@ class Killed(BaseException):
 
 
 @contextmanager
-def kill_on_commit(stage: str, *, after: int = 0) -> Iterator[None]:
-    """TEST DOUBLE of a kill: the `after`+1-th commit of `stage` raises `Killed` instead of writing."""
+def kill_on_commit(stage: str, *, after: int = 0, spare: frozenset[str] = frozenset()) -> Iterator[None]:
+    """TEST DOUBLE of a kill: the `after`+1-th commit of `stage` raises `Killed` instead of writing; a commit of a shard in
+    `spare` is written and not counted (fix round 1: S7 commits its extent state before chunk 0)."""
     original = Storage.shard_writer
     seen = {"n": 0}
 
-    def patched(self: Storage, st: str, shard: str, stage_hash: str, digest: str) -> Any:
-        if st == stage:
+    def patched(self: Storage, st: str, shard: str, stage_hash: str, digest: str, *parts: Any) -> Any:
+        if st == stage and shard not in spare:
             seen["n"] += 1
             if seen["n"] > after:
                 raise Killed(stage)
-        return original(self, st, shard, stage_hash, digest)
+        return original(self, st, shard, stage_hash, digest, *parts)  # T-VLMCAL: S7 chunks pass `hash_parts`
 
     Storage.shard_writer = patched  # type: ignore[method-assign,assignment]
     try:
@@ -65,7 +68,9 @@ def test_s7s_a_kill_after_the_answers_arrive_and_before_the_chunk_commits_pays_n
     d = make_double(OK)
     s = settings_for(root, posix_store, d, over={"vlm.stage.chunk_requests": 4})
     inputs = S7Inputs(uncertain(4))
-    with kill_on_commit("vlm_calls"), pytest.raises(Killed):
+    # the kill falls on the chunk commit, after the answers arrive (the extent state before chunk 0 is not the chunk)
+    spare = frozenset({chunk_extent_shard(s.chunk_set)})
+    with kill_on_commit("vlm_calls", spare=spare), pytest.raises(Killed):
         run_adjudication(posix_store, s, inputs)
     assert d.count == 4 and calls(posix_store) == []  # asked and paid, and no chunk was committed
     summary = run_adjudication(posix_store, s, inputs)
@@ -133,12 +138,15 @@ def test_s7s_a_refit_a_new_keyword_limit_and_another_chunk_size_re_read_and_neve
     doc["sha256"] = body_sha256(doc)
     s7s_write_calibration(posix_store, doc)
     # a stricter keyword limit and another chunk size
-    s2 = settings_for(
-        root,
-        posix_store,
-        d,
-        calibrate=False,
-        over={"vlm.stage.chunk_requests": 1, "vlm.keyword_verification.p_min": 0.9},
+    s2 = s7s_bind(  # T-VLMCAL: the refit's overlay binds the new file's digest
+        settings_for(
+            root,
+            posix_store,
+            d,
+            calibrate=False,
+            over={"vlm.stage.chunk_requests": 1, "vlm.keyword_verification.p_min": 0.9},
+        ),
+        doc,
     )
     summary = run_adjudication(posix_store, s2, S7Inputs(rows))
     assert d.count == 2 and summary.n_asked == 0  # not one call
@@ -153,15 +161,23 @@ def test_s7s_a_refit_a_new_keyword_limit_and_another_chunk_size_re_read_and_neve
 def test_s7s_a_calibration_fitted_after_the_run_gives_a_probability_without_a_call(
     root: Path, posix_store: Storage, make_double: Callable[..., Double]
 ) -> None:
-    """The raw answer of a mode with no calibration entry is kept; a later fit for that mode needs no new request."""
+    """The raw answer of a collection run is kept; the fitted file, adopted with its digest and `adjudicate`, gives the
+    probability with no new request (T-VLMCAL: the collect -> adjudicate transition)."""
+    from curation.vlm.stage_calibration import COLLECT_FIT_ID
     from doubles import STRUCTURED_OK, Reply, openai_reply
 
     d = make_double(lambda r: Reply(200, openai_reply(None, content=STRUCTURED_OK)))
     s = settings_for(root, posix_store, d, calibrate=False)
-    s7s_write_calibration(posix_store, s7s_calibration_doc(s, modes=("score_first_token",)))
+    collect = s7s_bind(
+        settings_for(root, posix_store, d, calibrate=False, over={"vlm.stage.calibration_use": "collect"}), {}
+    )
+    identity = s7s_calibration_doc(s)
+    identity["identity"]["fit_id"] = COLLECT_FIT_ID
+    identity["sha256"] = body_sha256(identity)
+    s7s_write_calibration(posix_store, identity)
     inputs = S7Inputs(uncertain(2))
-    run_adjudication(posix_store, s, inputs)
-    assert {r["reason"] for r in calls(posix_store)} == {"CALIBRATION_MISSING"}
+    run_adjudication(posix_store, collect, inputs)
+    assert {r["reason"] for r in calls(posix_store)} == {"CALIBRATION_COLLECT"}
     paid = d.count  # two requests and the client's own probe repeat of the first (a backend with no logprobs)
     s7s_write_calibration(posix_store, s7s_calibration_doc(s))
     run_adjudication(posix_store, s, inputs)

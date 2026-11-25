@@ -645,21 +645,98 @@ def _load_vlm(
         "scorer": types.SimpleNamespace(prompt_id="p-scorer", mode=mode, backend="main"),
         "keyword_scorer": types.SimpleNamespace(prompt_id="p-keyword", mode=mode, backend="main"),
     }
-    fake = types.SimpleNamespace(
-        roles=roles, backends={"main": types.SimpleNamespace(model_revision=None)}, image_max_side=1024
-    )
+    # fix round 1: the loader reads the backend's provider and logprobs support (`expected_modes_of`, F4)
+    backend = types.SimpleNamespace(model_revision=None, provider="openai_compatible", logprobs="supported")
+    fake = types.SimpleNamespace(roles=roles, backends={"main": backend}, image_max_side=1024)
     monkeypatch.setattr(VlmSettings, "from_config", classmethod(lambda cls, *a, **k: fake))
+    # F2: the request identity of the double settings; the per-chunk check itself is tested in tests/vlm/test_vlmcal_fix1.py
+    monkeypatch.setattr(
+        "curation.vlm.stage.request_identity", lambda v: "sha256:req" if v is fake else "other"
+    )
+    checked: list[tuple[str, str | None]] = []
 
     def stored(store: Any, run_id: str = "main", chunk_set: str | None = None) -> list[dict[str, Any]]:
         if asked is not None:
             asked.append((run_id, chunk_set))
         return calls if by_set is None else by_set[chunk_set]
 
+    def check(store: Any, run_id: str, chunk_set: str | None, request: str) -> None:
+        assert request == "sha256:req"
+        checked.append((run_id, chunk_set))
+
     monkeypatch.setattr(cal_inputs, "_vlm_calls", stored)
+    monkeypatch.setattr(cal_inputs, "_check_request", check)
     settings = cal_settings(vlm=True, **({"fit.vlm_runs": runs} if runs is not None else {}))
-    return cal_inputs.load_cal_inputs(
+    data = cal_inputs.load_cal_inputs(
         None, _Config(), Path("."), ["s"], settings, router=False, vlm=True, run_id=run_id
     )
+    want = [(r["id"], r["chunk_set"]) for r in runs] if runs is not None else None
+    assert want is None or checked == want  # every run read is checked against the request identity
+    assert checked  # the default run is checked too
+    return data
+
+
+class _ChunkStore:
+    """TEST DOUBLE: a data root whose only S7 state is chunk 0, recorded under the request identity `request`."""
+
+    def __init__(self, request: str) -> None:
+        self.request = request
+
+    def read_state(self, stage: str, shard: str) -> Any:
+        import types
+
+        from curation.vlm.chunk_sets import chunk_shard_id
+
+        # the hash part name of `vlm.stage_calibration.PART_REQUEST` (a literal so this test also runs on the base commit)
+        if shard != chunk_shard_id(None, 0):
+            return None
+        return types.SimpleNamespace(parts=lambda: {"request": self.request})
+
+
+@pytest.mark.parametrize("recorded", ["sha256:asked-under-rev-A", "sha256:profile"])
+def test_the_loader_never_keys_answers_asked_under_another_request_identity(
+    monkeypatch: pytest.MonkeyPatch, recorded: str
+) -> None:
+    """Fix round 1 (F2, the Codex `fit_identity.py` probe through the loader): the key takes the revision and image size
+    from the profile, so a chunk asked under another request identity would be relabelled as this profile's; the loader
+    refuses it and keys a chunk of the profile's own identity. Base 1929d4d6 keys both (red); stores and settings are
+    TEST DOUBLES."""
+    import types
+
+    from curation.fit import cal_inputs
+    from curation.vlm.settings import VlmSettings
+
+    _loaded(monkeypatch)
+    role = {"mode": "structured_answer", "backend": "main"}
+    roles = {
+        "scorer": types.SimpleNamespace(prompt_id="p-scorer", **role),
+        "keyword_scorer": types.SimpleNamespace(prompt_id="p-keyword", **role),
+    }
+    backend = types.SimpleNamespace(
+        model_revision="rev-B", provider="openai_compatible", logprobs="supported"
+    )
+    fake = types.SimpleNamespace(roles=roles, backends={"main": backend}, image_max_side=1024)
+    monkeypatch.setattr(VlmSettings, "from_config", classmethod(lambda cls, *a, **k: fake))
+    # the profile's request identity (raising=False: the base commit has no such function and never asks for it)
+    monkeypatch.setattr(
+        "curation.vlm.stage.request_identity",
+        lambda v: "sha256:profile" if v is fake else "other",
+        raising=False,
+    )
+    monkeypatch.setattr(cal_inputs, "_vlm_calls", lambda store, run_id="main", chunk_set=None: [_vlm_call()])
+
+    def load() -> Any:
+        return cal_inputs.load_cal_inputs(
+            _ChunkStore(recorded), _Config(), Path("."), ["s"], cal_settings(vlm=True), router=False, vlm=True
+        )
+
+    if recorded == "sha256:profile":
+        data = load()
+        # the profile's own identity: keyed as asked
+        assert len(data.vlm) == 1 and data.vlm[0].key[3] == "rev-B"
+        return
+    with pytest.raises(FitInputError, match=r"asked-under-rev-A.*relabel those answers"):
+        load()
 
 
 def test_an_entry_with_another_data_root_is_read_there_under_its_own_chunk_set(

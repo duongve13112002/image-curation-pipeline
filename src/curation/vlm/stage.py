@@ -33,8 +33,8 @@ from curation.storage import ShardState, Storage
 from curation.storage.completion import Completion, StopClock
 
 from .answer_modes import expected_modes_of
-from .chunk_sets import chunk_marker_shard, chunk_shard_id
-from .client import BACKEND_STOP_STATUSES, Dispatch, VlmClient
+from .chunk_sets import chunk_extent_digest, chunk_extent_shard, chunk_marker_shard, chunk_shard_id
+from .client import BACKEND_STOP_STATUSES, Dispatch, VlmClient, check_requests
 from .errors import (
     BudgetExhausted,
     BudgetNotSet,
@@ -55,7 +55,20 @@ from .errors import (
 )
 from .stage_answers import LAYOUT as ANSWER_LAYOUT
 from .stage_answers import Answer, AnswerStore
-from .stage_calibration import IMAGE_SOURCE_ORIGINAL, Calibration, CalibrationError, Key, load_calibration
+from .stage_calibration import (
+    IMAGE_SOURCE_ORIGINAL,
+    PART_CALIBRATION,
+    PART_REQUEST,
+    PART_USE,
+    USE_ADJUDICATE,
+    VLM_DIGEST_KEY,
+    Calibration,
+    CalibrationError,
+    Key,
+    check_binding,
+    load_calibration,
+    use_digest,
+)
 from .stage_prompts import LETTERS, ConceptText, concept_prompt, keyword_prompt
 from .stage_settings import (
     KEYWORD_SCORER,
@@ -67,6 +80,7 @@ from .stage_settings import (
 )
 from .stage_tables import (
     BUDGET_EXHAUSTED,
+    CALIBRATION_COLLECT,
     CALIBRATION_MISSING,
     CALLS_FILE,
     CAPABILITY_MISMATCH,
@@ -415,10 +429,41 @@ def backend_identity(b: Any) -> dict[str, Any]:
     }
 
 
+def request_identity(v: Any) -> str:
+    """Fix round 1 (F2): the digest of what an answer was asked under (`VlmSettings`: the roles with their prompts and
+    modes, each backend's identity with the model revision, the image preparation and its source). S7 records it on every
+    chunk (hash part `request`); the fit refuses rows of another identity, since its keys take these values from the
+    profile."""
+    body = {
+        "image_max_side": v.image_max_side,
+        "image_resample": v.image_resample,
+        "max_image_pixels": v.max_image_pixels,
+        "image_source": IMAGE_SOURCE_ORIGINAL,
+        "roles": _plain(dict(v.roles)),
+        "backends": _plain({b.name: backend_identity(b) for b in v.backends.values()}),
+    }
+    return "sha256:" + hashlib.sha256(canonical({"vlm.request_identity": body})).hexdigest()
+
+
+def expected_stage_hash(settings: StageSettings) -> str:
+    """Fix round 1 (F1/G1): the stage hash S7 commits its chunks under for this profile, from the profile alone: under
+    `adjudicate` S7 reads only the file whose `sha256` member is the bound digest (`check_binding`), so the digest stands for
+    the file. S8 compares every chunk with it."""
+    if settings.binding.sha256 is None:
+        raise CalibrationError(
+            f"{VLM_DIGEST_KEY}: no digest under {settings.binding.use!r}, so no S7 chunk can be bound for a decision"
+        )
+    return _stage_hash(settings, settings.binding.sha256)
+
+
 def stage_hash(settings: StageSettings, calibration: Calibration) -> str:
     """Everything that changes what the `vlm_calls` view holds: the stage values, the image preparation and its source
     (decision 89), the two roles and their backends' identity, and the calibration file. It decides only whether a chunk
     of the view is rebuilt; an answer is never asked again because of it (the answer store has its own key)."""
+    return _stage_hash(settings, calibration.sha256)
+
+
+def _stage_hash(settings: StageSettings, calibration_sha256: str) -> str:
     v = settings.vlm
     body = {
         "stage": STAGE,
@@ -434,7 +479,8 @@ def stage_hash(settings: StageSettings, calibration: Calibration) -> str:
         "image_source": IMAGE_SOURCE_ORIGINAL,
         "roles": _plain(dict(v.roles)),
         "backends": _plain({b.name: backend_identity(b) for b in v.backends.values()}),
-        "calibration": calibration.sha256,
+        "calibration": calibration_sha256,
+        "calibration_use": settings.binding.use,  # T-VLMCAL F2: a change of use rebuilds the chunks
         "calibration_kinds": dict(settings.calibration_kinds),  # which entry each request kind reads
     }
     if (
@@ -700,6 +746,8 @@ def row_from_answer(
         return row
     row.raw_p_present = raw
     assert a.scoring_mode is not None and a.provider is not None and a.model_id is not None
+    if calibration.collect:  # T-VLMCAL: a collection run keeps the raw answer by design, never "missing"
+        return _unusable(row, CALIBRATION_COLLECT)
     calibrated = calibration.calibrate(
         calibration_key(settings, item.kind, a.scoring_mode, a.provider, a.model_id), raw
     )
@@ -757,9 +805,31 @@ class StageSummary:
         return dict(out)
 
 
+def _calls_key(state: ShardState) -> str:
+    return next(f.key for f in state.files if f.key.rpartition("/")[2] == CALLS_FILE)
+
+
 def _read_rows(store: Storage, state: ShardState) -> list[dict[str, Any]]:
-    key = next(f.key for f in state.files if f.key.rpartition("/")[2] == CALLS_FILE)
-    return list(store.read_table(state, key).to_pylist())
+    return list(store.read_table(state, _calls_key(state)).to_pylist())
+
+
+def chunk_parts(settings: StageSettings, calibration: Calibration) -> dict[str, str]:
+    """The hash parts every chunk of this run carries and a resumed chunk must equal (fix round 2): the calibration file
+    and use S8 binds (T-VLMCAL F4) and the request identity the fit binds (fix round 1, F2)."""
+    return {
+        PART_CALIBRATION: calibration.sha256,
+        PART_USE: use_digest(settings.binding.use),
+        PART_REQUEST: request_identity(settings.vlm),
+    }
+
+
+def _recommit(
+    store: Storage, state: ShardState, shard: str, shash: str, digest: str, parts: Mapping[str, str]
+) -> None:
+    """A committed chunk's own calls table, committed again under `parts` (same stage hash and digest)."""
+    table = store.read_table(state, _calls_key(state))
+    with store.shard_writer(STAGE, shard, shash, digest, parts) as writer:
+        writer.write_parquet(CALLS_FILE, table)
 
 
 def run_adjudication(
@@ -777,6 +847,7 @@ def run_adjudication(
     admitted and after every outcome: the requests in flight finish and their answers are stored, no further one is
     sent, the owned client is closed and `Cancelled` leaves the stage (decision 466)."""
     calibration = load_calibration(store, settings.calibration_artifact)
+    adjudicate = settings.binding.use == USE_ADJUDICATE
     for kind in (
         REQUEST_KINDS
     ):  # every configured kind needs its own entry, whether or not the queue asks it (T-VLMKINDS)
@@ -784,14 +855,18 @@ def run_adjudication(
         backend = settings.vlm.backends[r.backend]
         modes = expected_modes_of(r, backend)  # the mode(s) the answers will carry, not the configured one
         entry_keys = [calibration_key(settings, kind, m, backend.provider, backend.model_id) for m in modes]
-        if not any(calibration.has(k) for k in entry_keys):
+        # T-VLMCAL F5: an adjudicating run needs an exact entry for EVERY mode its answers may carry (a `probe` backend
+        # may answer in either); a collection run consumes nothing, so one is enough there
+        missing = [k for k in entry_keys if not calibration.has(k)]
+        if missing if adjudicate else len(missing) == len(entry_keys):
             raise CalibrationError(
                 f"vlm calibration: no entry for the {kind!r} requests (group "
-                f"{settings.group_of(kind)!r}, role {ROLE_OF_KIND[kind]!r}) {entry_keys[0]!r} (answer mode(s) expected: "
-                f"{', '.join(modes)}); a calibration never transfers "
+                f"{settings.group_of(kind)!r}, role {ROLE_OF_KIND[kind]!r}) {missing[0]!r} (answer mode(s) expected: "
+                f"{', '.join(modes)}{'; each needs its entry under adjudicate' if adjudicate else ''}); a calibration never transfers "
                 "between modes, models, prompts, image sizes or request kinds (run the fit mode for this configuration, "
                 "or name the same group for kinds that may share a map in vlm.stage.calibration_kinds)"
             )
+    check_binding(calibration, settings.binding, settings.calibration_artifact)  # T-VLMCAL F2/F3
     shash = stage_hash(settings, calibration)
     tables, routing_digest = inputs.routing()
     queue = build_queue(
@@ -799,8 +874,21 @@ def run_adjudication(
     )
     chunks = [queue[i : i + settings.chunk_requests] for i in range(0, len(queue), settings.chunk_requests)]
     answers = AnswerStore(store)
-    own_client = client is None
-    active = client if client is not None else VlmClient(settings.vlm, store)
+    if client is None:
+        # the pure request checks still refuse a wire setting before any chunk is read
+        check_requests(settings.vlm)
+    owned: list[VlmClient] = []
+
+    def active() -> VlmClient:
+        # fix round 2 (P3-3): the client (which reads every key file) is built only when a request must be sent, so a
+        # rerun whose answers are all stored needs no key file and no backend
+        if client is not None:
+            return client
+        if not owned:
+            owned.append(VlmClient(settings.vlm, store))
+        return owned[0]
+
+    parts = chunk_parts(settings, calibration)
     infos: dict[tuple[str, int], ConceptInfo] = {}
     run = _Run(store, settings, calibration, inputs, answers, infos, shash)
     try:
@@ -811,6 +899,13 @@ def run_adjudication(
             if not store.resume_check(STAGE, marker_shard, shash, marker_digest).done:
                 with store.shard_writer(STAGE, marker_shard, shash, marker_digest):
                     pass  # a state without files: its existence is the whole content
+        # fix round 1 (F6): the extent of THIS run's queue, committed before chunk 0 under this stage hash, so S8 reads
+        # exactly chunks 0..n-1 of the set and never a chunk an earlier, longer run left behind (a budget stop leaves the
+        # later chunks of the extent absent or of another identity, which S8 then reports)
+        extent_shard, extent_digest = chunk_extent_shard(settings.chunk_set), chunk_extent_digest(len(chunks))
+        if not store.resume_check(STAGE, extent_shard, shash, extent_digest).done:
+            with store.shard_writer(STAGE, extent_shard, shash, extent_digest):
+                pass  # a state without files: its stage hash and digest are the whole content
         for index, items in enumerate(chunks):
             shard = chunk_shard_id(settings.chunk_set, index)
             for i in items:
@@ -835,15 +930,23 @@ def run_adjudication(
             if verdict.done and verdict.state is not None:
                 kept = [row_of(r) for r in _read_rows(store, verdict.state)]
                 if not any(r.retryable for r in kept):
-                    run.results[index] = ChunkResult(shard, "resumed", len(items), _count(kept))
+                    if verdict.state.parts() == parts:
+                        run.results[index] = ChunkResult(shard, "resumed", len(items), _count(kept))
+                        continue
+                    # fix round 2 (P2-1): written by older code without (or with other) identity parts S8 and the fit
+                    # require. The stage hash binds the calibration file, its use and every request-identity field, the
+                    # digest every row's call id, ask key and folder, so the stored rows are the rows this run would
+                    # write: re-commit them under the current parts (nothing is asked, a non-answer row stays as it was)
+                    _recommit(store, verdict.state, shard, shash, digest, parts)
+                    run.results[index] = ChunkResult(shard, "done", len(items), _count(kept))
                     continue
                 status = "retried"
             answers.load()
             run.plan(_Chunk(index, shard, items, keys, digest, status))
         run.ask(active)
     finally:
-        if own_client:
-            active.close()
+        if owned:
+            owned[0].close()
     results = [run.results[k] for k in sorted(run.results)]
     _log.info(
         "S7 dispatch: %d request(s) asked, %d attempt(s) sent, peak in flight %s, idle waits %d",
@@ -1068,10 +1171,11 @@ class _Run:
         if not chunk.waiting:
             self._ready.append(chunk)
 
-    def ask(self, client: VlmClient) -> None:
+    def ask(self, client_of: Callable[[], VlmClient]) -> None:
         self._write_ready()  # chunks whose every answer is already stored
         if not self._leaders:
             return
+        client = client_of()  # built only now: something must be sent
         feeder = _Feeder(self._store, self._settings, self._inputs, self._infos, self._leaders)
         width = max(1, sum(b.max_concurrency for b in self._settings.vlm.backends.values()))
         recent = _DownWatch(width)
@@ -1204,6 +1308,9 @@ class _Run:
                 self.unreadable[row.source_id] += 1
             if row.reason == REQUEST_REJECTED and row.reason_detail is not None:
                 self.n_rejected += 1
-        with self._store.shard_writer(STAGE, chunk.shard, self._shash, chunk.digest) as writer:
+        # T-VLMCAL F4: the chunk names the calibration file and use it was read with, so S8 can refuse another binding's rows
+        # fix round 1 (F2): and the request identity the answers were asked under, so the fit never relabels them
+        parts = chunk_parts(self._settings, self._calibration)
+        with self._store.shard_writer(STAGE, chunk.shard, self._shash, chunk.digest, parts) as writer:
             writer.write_parquet(CALLS_FILE, calls_table(rows, self._shash))
         self.results[chunk.index] = ChunkResult(chunk.shard, chunk.status, len(chunk.items), _count(rows))

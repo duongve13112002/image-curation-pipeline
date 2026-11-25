@@ -7,6 +7,7 @@ the loopback double of `doubles.py`. Nothing here is a fit and no number is a re
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -20,7 +21,7 @@ from curation.storage import Storage
 from curation.storage.base import write_bytes
 from curation.storage.keys import shard_id_for
 from curation.vlm.stage import ConceptInfo
-from curation.vlm.stage_calibration import IMAGE_SOURCE_ORIGINAL
+from curation.vlm.stage_calibration import IMAGE_SOURCE_ORIGINAL, USE_COLLECT, VlmBinding
 from curation.vlm.stage_prompts import ConceptText
 from curation.vlm.stage_settings import REQUEST_KINDS, ROLE_OF_KIND, StageSettings
 from curation.vlm.stage_tables import STAGE
@@ -29,6 +30,7 @@ from vlm_helpers import FOUR, dict_config, image_bytes
 
 SRC = "dataset"  # the input source id of the dev example, the one the ready profile has
 CAL_NAME = "vlm_calibration.json"
+PLACEHOLDER_SHA = "sha256:" + "0" * 64  # test-only: a well-formed digest no file has
 # concepts: ordinal -> (folder, keywords, description)
 CONCEPTS: dict[int, tuple[str, tuple[str, ...], str | None]] = {
     0: ("cat", ("cat",), "A domestic cat."),
@@ -52,6 +54,9 @@ def s7s_config(
     cfg.set("vlm.max_calls_per_cluster", 3)
     cfg.set("vlm.stage.chunk_requests", 4)
     cfg.set("vlm.stage.calibration_artifact", CAL_NAME)
+    # T-VLMCAL: an adjudicating profile; the placeholder digest is replaced by the written double's (`s7s_bind`)
+    cfg.set("vlm.stage.calibration_use", "adjudicate")
+    cfg.set("vlm.stage.calibration_sha256", PLACEHOLDER_SHA)
     cfg.set("vlm.image_max_side", None)
     cfg.set("input.sources", [{"id": SRC, "root": "in", "mode": "folder", "info_root": None}])
     cfg.values["vlm"]["backends"]["main"]["max_concurrency"] = 4
@@ -61,7 +66,16 @@ def s7s_config(
 
 
 def s7s_settings(root: Path, **kw: Any) -> StageSettings:
-    return StageSettings.from_config(s7s_config(root, over=kw), root)
+    """Settings bound to the default identity double of `s7s_calibration_doc` (rebind a custom doc with `s7s_bind`)."""
+    s = StageSettings.from_config(s7s_config(root, over=kw), root)
+    return s if "vlm.stage.calibration_sha256" in kw else s7s_bind(s, s7s_calibration_doc(s))
+
+
+def s7s_bind(s: StageSettings, doc: Mapping[str, Any]) -> StageSettings:
+    """`s` bound to `doc`'s digest, as the fit overlay binds its own file (T-VLMCAL); a `collect` profile keeps no digest."""
+    if s.binding.use == USE_COLLECT:
+        return dataclasses.replace(s, binding=VlmBinding(USE_COLLECT, None))
+    return dataclasses.replace(s, binding=VlmBinding(s.binding.use, str(doc["sha256"])))
 
 
 def s7s_calibration_doc(
@@ -212,9 +226,10 @@ def settings_for(
     over: dict[str, Any] | None = None,
 ) -> StageSettings:
     s = StageSettings.from_config(s7s_config(root, urls={"main": d.url}, budget=budget, over=over), root)
+    doc = s7s_calibration_doc(s)
     if calibrate:
-        s7s_write_calibration(store, s7s_calibration_doc(s))
-    return s
+        s7s_write_calibration(store, doc)
+    return s7s_bind(s, doc)
 
 
 def calls(store: Storage, chunk_set: str | None = None) -> list[dict[str, Any]]:

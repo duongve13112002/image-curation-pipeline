@@ -550,6 +550,10 @@ vlm:
     commit_answers: 16
     chunk_set: null
     calibration_artifact: vlm_calibration.json
+    # T-VLMCAL (decision 513): `collect` = the collection run on the identity file (raw answers, no probability; `decide`
+    # refuses it). The VLM fit's overlay adopts the fitted file name, its digest and `adjudicate` together
+    calibration_use: collect
+    calibration_sha256: fit_from_gt
     calibration_kinds: {own: design_required, candidate: design_required, keyword: design_required}
     calibration_probes: {seed: 0, other_keyword_fraction: 0, own_keyword_fraction: 0, other_keyword_source: top_candidate}
   budget_ledger: vlm-budget              # decision 92: a folder under the data root; one small object per request that left the client, shared by every machine and run (docs/stages/S7-vlm.md)
