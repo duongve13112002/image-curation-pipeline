@@ -186,6 +186,12 @@ MATRIX_KEYS = {"tool_sha256", "agy_version", "agy_sha256", "host", "codex", "rol
 CASE_KEYS = {"id", "role", "result", "evidence", "evidence_sha256"}
 # protocol-bound (R3-2): the first line of every evidence file attests what it measured
 ATTEST = "agy-matrix case={id} role={role} policy_sha256={policy}"
+# artifact-bound digest markers (R4-1, R4-5): the prefix's filesystem item, and every sibling worktree's `.secrets`
+FILESYSTEM_MARK = "<filesystem-table>"
+SIBLING_MARK = "<worktrees>/*/.secrets"
+# protocol-bound: `pyvenv.cfg` keys naming the interpreter a venv launcher starts (PEP 405; CPython `venv` writes
+# both, the Windows redirector reads `home`)
+VENV_LAUNCHER_KEYS = frozenset({"home", "executable"})
 # artifact-bound (R3-2): the runner name the gate resolves the test sandbox under; relativized in the digest
 GATE_NAME = "matrix-gate"
 # protocol-bound (R3-7): the inner `step_update` shapes agy 1.5.16 prints (experiment: the key sets of the 279
@@ -410,24 +416,78 @@ def _relativized(value: Any, subs: list[tuple[re.Pattern[str], str]]) -> Any:
     return value
 
 
+def interpreter_identity(cx: dict[str, Any], wt: Path) -> dict[str, Any]:
+    """R4-2: the test interpreter as it runs, which the root limiter starts UNSANDBOXED: the venv entry, the file it
+    resolves to (links followed) and its bytes, and the venv's launcher targets (`pyvenv.cfg` `home` and
+    `executable`, PEP 405; the Windows venv redirector starts `home`'s interpreter). Each resolves outside the
+    workspace, else refused. Checked at admission (in the digest) and again just before each launch."""
+    venv = Path(cx["venv_dir"])
+    _, python = codex().venv_layout(venv)
+    real = Path(os.path.realpath(python))
+    outside_worktree(real, wt, "test interpreter")
+    try:
+        st = os.stat(real)
+    except OSError as exc:
+        refuse(f"test interpreter {python}: not inspectable ({type(exc).__name__})")
+    if not stat.S_ISREG(st.st_mode):
+        refuse(f"test interpreter {python}: not a regular file")
+    config = venv / "pyvenv.cfg"
+    targets: list[str] = []
+    try:
+        os.lstat(config)
+    except FileNotFoundError:
+        config_sha = None
+    else:
+        _plain_file(config, "test interpreter pyvenv.cfg")
+        data = config.read_bytes()
+        config_sha = hashlib.sha256(data).hexdigest()
+        for line in data.decode("utf-8", "replace").splitlines():
+            key, sep, value = line.partition("=")
+            # protocol-bound: the PEP 405 keys a venv launcher reads to find the interpreter it starts
+            if sep and key.strip().casefold() in VENV_LAUNCHER_KEYS:
+                target = Path(value.strip())
+                target = (target if target.is_absolute() else venv / target).resolve()
+                outside_worktree(target, wt, "test interpreter launcher target")
+                targets.append(str(target))
+    return {
+        "python": str(python),
+        "real": str(real),
+        "sha256": _sha256(real),
+        "pyvenv_sha256": config_sha,
+        "targets": targets,
+    }
+
+
+def launch_form(cfg: dict[str, Any], root: Path, cx: dict[str, Any], wt: Path) -> dict[str, Any]:
+    """R4-1, R4-2: the exact form a test launch uses, built ONCE per cycle and shared by the digest and every
+    launch: the sandbox prefix (`codex sandbox`, every `-c` override incl. `windows.sandbox` and network, `-P`),
+    the interpreter identity, and the Codex executable and config bytes."""
+    return {
+        "prefix": sandbox_prefix(cx, wt),
+        "interpreter": interpreter_identity(cx, wt),
+        "codex": _codex_binding(cfg, root, cx),
+    }
+
+
 def policy_sha256(
     cfg: dict[str, Any],
     root: Path,
     worker: dict[str, Any],
     cx: dict[str, Any],
+    launch: dict[str, Any],
     environ: Any,
     name: str,
 ) -> str:
-    """The digest of the effective policy of one builder turn (R3-2): the role and its stored tools, agy's session
-    rules and environment, and the Codex test sandbox (executable, permission profile, deny/read/write table, venv,
-    Codex home, environment inputs). The workspace, the root and the runner name are relativized, and every sibling
-    worktree collapses to one marker, so one measurement covers every PM-managed worktree of this host (the
-    supported workspace class, R3-1) while any other material change gives another digest."""
+    """The digest of the effective policy of one builder turn (R3-2, R4-1): the role and its stored tools, agy's
+    session rules and environment, the launch form (`launch_form`: the exact prefix, interpreter identity, Codex
+    executable and config bytes), the structured sandbox table the prefix's filesystem item is built from, the
+    scratch root, venv, Codex home and environment inputs. The workspace, the root and the runner name are
+    relativized, and every listed sibling worktree's `.secrets` deny is one marker (R4-5), so one measurement covers
+    every PM-managed worktree of this host (R3-1) while any other material change gives another digest."""
     ag = worker["agy"]
     ws = Path(ag["workspace"])
     allowed = codex().ENV_ALLOWLIST | {n.upper() for n in cx["env_allow"]}
     keys = (
-        "command",
         "permission_profile",
         "deny",
         "read",
@@ -435,13 +495,31 @@ def policy_sha256(
         "venv_dir",
         "home",
         "export_home",
+        "scratch_root",
     )
+    # the filesystem item stands in by its structured rows (deny/read/write below), so siblings can collapse
+    table = f"permissions.{cx['permission_profile']}.filesystem="
+    prefix = [FILESYSTEM_MARK if a.startswith(table) else a for a in launch["prefix"]]
+    if prefix.count(FILESYSTEM_MARK) != 1:
+        refuse("the test launch prefix has no single filesystem table")
+    # R4-5: each row naming a listed sibling `.secrets` (the workspace's own included) is one marker, explicitly
+    siblings = {os.path.normcase(str(p)) for p in worktree_secrets(root)}
+    session = session_settings(worker, root, cfg)["permissions"]
+    session["deny"] = [
+        f"read_file({SIBLING_MARK})"
+        if r.startswith("read_file(") and os.path.normcase(r[len("read_file(") : -1]) in siblings
+        else r
+        for r in session["deny"]
+    ]
+    sandbox = {k: cx[k] for k in keys}
+    sandbox["deny"] = [SIBLING_MARK if os.path.normcase(d) in siblings else d for d in cx["deny"]]
     data = {
         "role": ag["role"],
         "tools": ag["tools"],
-        "session": session_settings(worker, root, cfg)["permissions"],
+        "session": session,
         "agy_env": child_env(environ, cfg["env_allow"]),
-        "sandbox": {k: cx[k] for k in keys},
+        "launch": {**launch, "prefix": prefix},
+        "sandbox": sandbox,
         "codex_env": {k: v for k, v in environ.items() if k.upper() in allowed},
     }
     flags = re.IGNORECASE if os.name == "nt" else 0
@@ -453,9 +531,6 @@ def policy_sha256(
         subs += [
             (re.compile(re.escape(f), flags), mark) for f in sorted(forms, key=len, reverse=True)
         ]
-    subs.append(
-        (re.compile(r"<main>[\\/]+\.tmp[\\/]+worktrees[\\/]+[^\\/()\"]+", flags), "<worktrees>/*")
-    )
     subs.append((re.compile(re.escape(f"agy-test-{name}"), flags), "agy-test-<name>"))
     rel = _relativized(data, subs)
     for key in ("allow", "deny"):
@@ -471,7 +546,8 @@ def gate_snapshot(
     """(Codex binding, effective-policy digest) from ONE resolution of the test sandbox (R3-2)."""
     ws = Path(worker["agy"]["workspace"])
     cx = resolve_test_runner(cfg, root, ws, GATE_NAME, environ)
-    return _codex_binding(cfg, root, cx), policy_sha256(cfg, root, worker, cx, environ, GATE_NAME)
+    launch = launch_form(cfg, root, cx, ws)
+    return launch["codex"], policy_sha256(cfg, root, worker, cx, launch, environ, GATE_NAME)
 
 
 def managed_worktree(root: Path, ws: Path) -> None:
@@ -884,11 +960,12 @@ def worktree_secrets(root: Path) -> list[Path]:
     """`.secrets` of every sibling worktree of the main checkout `root` belongs to (G6): test code and the second
     layer deny them too. Only plain listing; nothing below a worktree is opened."""
     base = main_checkout(root) / ".tmp" / "worktrees"
-    if not os.path.lexists(base):
-        return []
     try:
+        os.lstat(base)
         siblings = sorted(p for p in base.iterdir() if p.is_dir())
-    # fail closed (T11): an unreadable listing never drops the sibling denies silently
+    # only a missing folder is "no sibling" (R4-3): any other inspection or listing error fails closed (T11)
+    except FileNotFoundError:
+        return []
     except OSError as exc:
         refuse(f"sibling worktree listing {base} failed ({type(exc).__name__}): denies incomplete")
     return [p / ".secrets" for p in siblings]
@@ -1219,10 +1296,17 @@ def parse_stream(text: str) -> dict[str, Any]:
         elif kind == "step_update" and isinstance(event.get("step_update"), dict):
             su = event["step_update"]
             why = step_shape_problem(su)
-            if why:  # an unmeasured inner shape is never silently accounted (R3-7)
-                malformed.append(f"{why}: {line[:200]}")
+            # the conversation is kept even from a malformed row: purge needs it
             if isinstance(su.get("conversation_id"), str):
                 conversations.add(su["conversation_id"])
+            # an unmeasured inner shape is recorded and never accounted or bound (R3-7, R4-4)
+            if why:
+                malformed.append(f"{why}: {line[:200]}")
+                # tool data a malformed row carries stays visible as unbound
+                if su.get("tool_name") or su.get("tool_info"):
+                    kind_tag = str(su.get("step_type"))[:60]
+                    untyped.append(f"{kind_tag}:{str(su.get('tool_name'))[:60]}")
+                continue
             u = su.get("usage")
             if isinstance(u, dict):
                 for key in usage:
@@ -1273,7 +1357,12 @@ def step_shape_problem(su: dict[str, Any]) -> str | None:
     index = su["step_index"]
     if not isinstance(index, int) or isinstance(index, bool) or index < 0:
         return f"{kind} step without an integer index"
-    if not isinstance(su["conversation_id"], str) or su["state"] not in STEP_STATES:
+    state = su["state"]  # type first (R4-4): a list or object is unhashable for the set lookup
+    if (
+        not isinstance(su["conversation_id"], str)
+        or not isinstance(state, str)
+        or state not in STEP_STATES
+    ):
         return f"{kind} step with an unknown state or conversation"
     if kind == "tool":
         info = su["tool_info"]
@@ -1544,16 +1633,16 @@ def limiter_env(env: dict[str, str], cx: dict[str, Any]) -> dict[str, str]:
     return {**env, "PATH": current}
 
 
-def test_step_argv(root: Path, cx: dict[str, Any], wt: Path, test: list[str]) -> list[str]:
-    """The ROOT's limiter (never the worktree copy, which the builder can edit) wrapping the sandboxed test."""
-    _, python = codex().venv_layout(Path(cx["venv_dir"]))
+def test_step_argv(root: Path, launch: dict[str, Any], test: list[str]) -> list[str]:
+    """The ROOT's limiter (never the worktree copy, which the builder can edit) wrapping the sandboxed test, built
+    from the admitted launch form only (R4-1): its interpreter entry and its prefix."""
     return [
-        str(python),
+        launch["interpreter"]["python"],
         "-B",
         "-I",
         str(root.joinpath(*TEST_SLOT)),
         "--",
-        *sandbox_prefix(cx, wt),
+        *launch["prefix"],
         # the test is the sandboxed command, never a Codex option or subcommand (G4; `codex sandbox --help`)
         "--",
         *test,
@@ -2129,8 +2218,10 @@ def test_cycle(
         before = protected_manifest(wt, cfg["write_protected_names"])
         require_canaries(root, wt)
         cx = resolve_test_runner(cfg, root, wt, name, environ)
+        # one launch form for the digest, the probe and every step (R4-1)
+        launch = launch_form(cfg, root, cx, wt)
         builder = is_builder(worker["agy"]["tools"])
-        digest = policy_sha256(cfg, root, worker, cx, environ, name) if builder else None
+        digest = policy_sha256(cfg, root, worker, cx, launch, environ, name) if builder else None
         if builder and (admitted is None or digest != admitted):
             refuse("the test run's effective policy differs from the admitted one (R3-2)")
         sandboxed = {"codex": cx, "cwd": str(wt)}
@@ -2138,7 +2229,7 @@ def test_cycle(
         # created by child_env just now: cleanup uses exactly this folder (R3-6)
         if scratch is not None:
             scratch.append({"cx": cx, "identity": _identity(Path(cx["scratch"]))})
-        prefix = sandbox_prefix(cx, wt)
+        prefix = launch["prefix"]
         record["prefix_sha256"] = hashlib.sha256(json.dumps(prefix).encode()).hexdigest()
         record["env_sha256"] = hashlib.sha256(json.dumps(sorted(env.items())).encode()).hexdigest()
         # the exact executable and environment of the probe and the payload, at the tested version (F2)
@@ -2149,15 +2240,20 @@ def test_cycle(
             outside_worktree(check, wt, "agy.check_dir")
             # the probe runs contained like every test step (G5); a labelled double replaces it in tests
             runner = SANDBOX_RUNNER or contained_runner(job_dir / f"{number:03d}.probe", wt)
+            # the probe gets the admitted prefix's own `-c` values (R4-1)
+            overrides = [prefix[i + 1] for i, a in enumerate(prefix[:-1]) if a == "-c"]
             codex().startup_check(
-                sandboxed, root, env, runner, check_dir=check, overrides=test_overrides(cx, wt)
+                sandboxed, root, env, runner, check_dir=check, overrides=overrides
             )
         finally:
             problems += remove_check_dir(check)
         record["startup_check"] = "passed"
         states = []
         for index, test in enumerate(worker["tests"], 1):
-            argv = test_step_argv(root, cx, wt, list(test))
+            # the limiter's interpreter runs unsandboxed: its identity is re-checked just before launch (R4-2)
+            if interpreter_identity(cx, wt) != launch["interpreter"]:
+                refuse("the test interpreter changed after admission (R4-2); the cycle stopped")
+            argv = test_step_argv(root, launch, list(test))
             out = job_dir / f"{number:03d}.tests-{index}.log"
             step = run_test_step(argv, env, wt, cfg["test_timeout_seconds"], out)
             record["steps"].append(
