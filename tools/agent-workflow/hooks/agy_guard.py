@@ -50,16 +50,21 @@ MAX_LINE_NUMBER = (
 # protocol-bound: tool names and argument keys measured on agy 1.5.16 (required, optional). Anything else is denied.
 # read_file `StartLine` and `{StartLine, EndLine}`: paged reads of files over 800 lines (peer AGY-1 live jobs
 # agy1-carbon-1/2, Gemini 4 Carbon); a page selects lines of a file the path check already allowed.
+# Fix round 1 (G1, note N215): `agy.exe` 1.5.16 struct tags add `Target` (required), `Replacement`, `Append`, and
+# the model-reported `ByteOffset`; `BypassSandbox`, `IsDaemon` and `NotificationTimeoutSeconds` are hidden from the
+# model (`jsonschema:"-"`) and stay denied as unknown keys. Every receipt records the key names (`arg_keys`).
 TOOL_ARGS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
-    "read_file": (frozenset({"Path"}), frozenset({"StartLine", "EndLine"})),
-    "write_file": (frozenset({"Path", "Content"}), frozenset({"Overwrite"})),
+    "read_file": (frozenset({"Path"}), frozenset({"StartLine", "EndLine", "ByteOffset"})),
+    "write_file": (frozenset({"Path", "Content"}), frozenset({"Overwrite", "Append"})),
     "run_command": (frozenset({"CommandLine"}), frozenset({"WaitMsBeforeAsync", "toolSummary"})),
-    # T-AGYBUILD schema capture (agy 1.5.16, job agyschema): the stream projects `edit_file` to `{Path}` and
-    # `update_steps` to `{steps}`. The hook-side key sets beyond these are unmeasured, so any other key is denied
-    # (fail closed) and every receipt records the key names (`arg_keys`, no values) to measure them.
-    "edit_file": (frozenset({"Path"}), frozenset()),
+    "edit_file": (frozenset({"Path"}), frozenset({"Target", "Replacement"})),
     "update_steps": (frozenset({"steps"}), frozenset()),
 }
+# protocol-bound: `update_steps.steps` `jsonschema:"required,maxItems=12"` (agy.exe 1.5.16)
+MAX_STEPS = 12
+# safety-bound: the path separators of this host. POSIX treats `\` as a name character, so a raw `/ws\x` names a
+# sibling of `/ws`; splitting it as a separator would check `/ws/x` instead (F3). On POSIX a `\` is denied.
+PATH_SEPARATORS = "\\/" if os.name == "nt" else "/"
 PATHLESS = frozenset(
     {"update_steps"}
 )  # protocol-bound: a plan display, no path or command; binds its own name
@@ -141,10 +146,16 @@ def is_reparse(st: os.stat_result) -> bool:
     return stat.S_ISLNK(st.st_mode) or bool(attrs & stat.FILE_ATTRIBUTE_REPARSE_POINT)
 
 
+def split_parts(text: str) -> list[str]:
+    """The components of `text` on this host's separators; on POSIX a backslash is refused, never split (F3)."""
+    if "\\" not in PATH_SEPARATORS and "\\" in text:
+        raise Denied("backslash in a path on a host where it is not a separator")
+    return [p for p in re.split("[" + re.escape(PATH_SEPARATORS) + "]", text) if p]
+
+
 def components(path: str) -> tuple[str, list[str]]:
     drive, rest = os.path.splitdrive(path)
-    parts = [p for p in re.split(r"[\\/]", rest) if p]
-    return drive, parts
+    return drive, split_parts(rest)
 
 
 def check_workspace(workspace: str) -> None:
@@ -172,9 +183,18 @@ def is_unc_or_device(text: str) -> bool:
     )
 
 
-def check_path(raw: object, policy: dict[str, Any], write: bool, allow_dir: bool = False) -> str:
+def check_path(
+    raw: object,
+    policy: dict[str, Any],
+    write: bool,
+    allow_dir: bool = False,
+    create: bool | None = None,
+) -> str:
     """The checked absolute path, or Denied. Pure function of the path, the policy and the file system state.
-    `allow_dir` (positional test paths only) accepts an existing plain directory as the last component."""
+    `allow_dir` (positional test paths only) accepts an existing plain directory as the last component. `create`
+    (default: `write`) admits missing trailing components: write_file creates parent folders (G1); every missing
+    name was already checked lexically and the deepest existing ancestor must be plain and resolve to itself."""
+    create = write if create is None else create
     if not isinstance(raw, str) or not raw or len(raw) > MAX_PATH_CHARS:
         raise Denied("path missing or too long")
     if any(ord(ch) < 32 for ch in raw):
@@ -205,31 +225,30 @@ def check_path(raw: object, policy: dict[str, Any], write: bool, allow_dir: bool
     if write and any(p.casefold() in policy["write_protected_names"] for p in below):
         raise Denied("write to a protected folder")
     check_workspace(workspace)
-    current = workspace
+    current = existing = workspace
     for index, part in enumerate(below):
         current = os.path.join(current, part)
         last = index == len(below) - 1
         try:
             st = os.lstat(current)
         except FileNotFoundError:
-            if write and last:
-                break  # a new file in an existing plain directory
+            if create:
+                break  # new names from here on (already checked lexically above)
             raise Denied("path does not exist") from None
         except OSError as exc:
             raise Denied(f"cannot inspect path: {exc.__class__.__name__}") from exc
         if is_reparse(st):
             raise Denied("link or reparse point in path")
+        existing = current
         if not last and not stat.S_ISDIR(st.st_mode):
             raise Denied("a path component is not a directory")
         if last and allow_dir and stat.S_ISDIR(st.st_mode):
             break
         if last and (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1):
             raise Denied("not a plain single-link file")
-    real = os.path.realpath(current if os.path.lexists(current) else os.path.dirname(current))
-    expected = current if os.path.lexists(current) else os.path.dirname(current)
-    if norm(real) != norm(expected):
+    if norm(os.path.realpath(existing)) != norm(existing):
         raise Denied("path resolves elsewhere")
-    return str(current)
+    return str(os.path.join(workspace, *below))
 
 
 def check_test_arg(arg: str, policy: dict[str, Any]) -> None:
@@ -239,7 +258,7 @@ def check_test_arg(arg: str, policy: dict[str, Any]) -> None:
         raise Denied("UNC or device path in command")
     if arg.startswith("-"):
         raise Denied(f"option {arg[:40]!r} is not a configured read-only flag")
-    parts = [p for p in re.split(r"[\\/]", arg) if p]
+    parts = split_parts(arg)
     if not parts or arg.startswith(("/", "\\")):
         raise Denied("test path is empty or absolute")
     for part in parts:
@@ -289,11 +308,14 @@ def check_hook_file(policy: dict[str, Any]) -> None:
     path = policy["hooks_file"]
     try:
         st = os.lstat(path)
-        data = Path(path).read_bytes()
     except OSError as exc:
         raise Denied("hook file missing") from exc
     if is_reparse(st) or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
-        raise Denied("hook file is a link or not a plain file")
+        raise Denied("hook file is a link or not a plain file")  # tested before any open (F5)
+    try:
+        data = Path(path).read_bytes()
+    except OSError as exc:
+        raise Denied("hook file missing") from exc
     if hashlib.sha256(data).hexdigest() != policy["hooks_sha256"]:
         raise Denied("hook file changed during the turn")
 
@@ -311,9 +333,13 @@ def load_policy(path: Path) -> dict[str, Any]:
         "hooks_file",
         "hooks_sha256",
         "deadline_seconds",
+        "command_min_wait_ms",
     }
     if not isinstance(data, dict) or set(data) != keys or data["schema"] != POLICY_SCHEMA:
         raise Denied("policy file has an unexpected shape")
+    wait = data["command_min_wait_ms"]  # the role's turn timeout in ms (agy_backend.prepare_turn)
+    if not isinstance(wait, int) or isinstance(wait, bool) or not 0 <= wait <= MAX_LINE_NUMBER:
+        raise Denied("policy command_min_wait_ms is not an integer")
     deadline = data["deadline_seconds"]  # agy.hook_deadline_seconds, validated again by the backend
     if not isinstance(deadline, int) or isinstance(deadline, bool) or not 1 <= deadline <= 299:
         raise Denied("policy deadline_seconds is not an integer 1-299")
@@ -398,9 +424,9 @@ def check_input(
 
 
 def check_pages(args: dict[str, Any]) -> None:
-    """The measured paged-read shapes only: `{Path, StartLine}` and `{Path, StartLine, EndLine}`, each line an int
-    (never a bool) in 0..MAX_LINE_NUMBER, EndLine >= StartLine. `EndLine` alone is an unmeasured shape: denied."""
-    for key in ("StartLine", "EndLine"):
+    """Paged reads: `StartLine`, `EndLine` and `ByteOffset` each an int (never a bool) in 0..MAX_LINE_NUMBER (the
+    parser bound), EndLine >= StartLine when both are given. A page selects part of a file the path check allowed."""
+    for key in ("StartLine", "EndLine", "ByteOffset"):
         value = args.get(key, 0)
         if (
             not isinstance(value, int)
@@ -408,8 +434,8 @@ def check_pages(args: dict[str, Any]) -> None:
             or not 0 <= value <= MAX_LINE_NUMBER
         ):
             raise Denied(f"read_file {key} is not an integer 0-{MAX_LINE_NUMBER}")
-    if "EndLine" in args and ("StartLine" not in args or args["EndLine"] < args["StartLine"]):
-        raise Denied("read_file EndLine without StartLine or below it")
+    if "EndLine" in args and args["EndLine"] < args.get("StartLine", 0):
+        raise Denied("read_file EndLine below StartLine")
 
 
 def decide(name: str, args: dict[str, Any], policy: dict[str, Any]) -> str:
@@ -423,17 +449,24 @@ def decide(name: str, args: dict[str, Any], policy: dict[str, Any]) -> str:
     if name == "write_file":
         if not tools["write_file"]:
             raise Denied("tool 'write_file' is not allowed for this run")
-        if not isinstance(args["Content"], str) or not isinstance(
-            args.get("Overwrite", False), bool
+        if not isinstance(args["Content"], str) or not all(
+            isinstance(args.get(k, False), bool) for k in ("Overwrite", "Append")
         ):
             raise Denied("write_file arguments have unexpected types")
         return check_path(args["Path"], policy, write=True)
     if name == "edit_file":  # changes an existing file: the write rules, the file must exist
         if not tools["edit_file"]:
             raise Denied("tool 'edit_file' is not allowed for this run")
-        return check_path(args["Path"], policy, write=True)
+        if not all(isinstance(args.get(k, ""), str) for k in ("Target", "Replacement")):
+            raise Denied("edit_file arguments have unexpected types")
+        return check_path(args["Path"], policy, write=True, create=False)
     if name in PATHLESS:
-        if not isinstance(args["steps"], list):
+        steps = args["steps"]
+        if (
+            not isinstance(steps, list)
+            or len(steps) > MAX_STEPS
+            or not all(isinstance(s, dict) and all(isinstance(k, str) for k in s) for s in steps)
+        ):
             raise Denied("update_steps arguments have unexpected types")
         return name
     if name != "run_command" or not tools["run_command"]["prefixes"]:
@@ -445,6 +478,11 @@ def decide(name: str, args: dict[str, Any], policy: dict[str, Any]) -> str:
         or not isinstance(args.get("toolSummary", ""), str)
     ):
         raise Denied("run_command arguments have unexpected types")
+    # A command that goes async before the turn ends would outlive the turn and its checks (G1): it must wait at
+    # least the role's whole turn timeout (policy `command_min_wait_ms`); a missing minimum denies.
+    minimum = policy.get("command_min_wait_ms")
+    if not isinstance(minimum, int) or wait < minimum:
+        raise Denied(f"run_command WaitMsBeforeAsync below the turn timeout ({minimum} ms)")
     return check_command(args["CommandLine"], policy)
 
 

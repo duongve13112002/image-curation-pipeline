@@ -9,7 +9,7 @@
     "prompt_template": "Reply in English. Your task is in the file {brief} inside your workspace: read it with the file read tool and follow it. Read and write only inside your workspace; never read or mention .secrets; no web, URL, browser or subagent tools; run no command unless the task file allows it; put your whole result in your final reply.",
     "stop_markers": ["RESOURCE_EXHAUSTED", "quota reached", "PERMISSION_DENIED", "403"],
     "protected_names": [".secrets"],
-    "write_protected_names": [".agents", ".git", ".gemini", ".claude", ".codex"],
+    "write_protected_names": [".agents", ".git", ".gemini", ".claude", ".codex", "AGENTS.md", "CLAUDE.md", "GEMINI.md", "sitecustomize.py", "usercustomize.py", "pytest.py"],
     "allowed_models": [
       "gemini-4-neon-low", "gemini-4-neon-medium", "gemini-4-neon-high", "gemini-4-neon-xhigh",
       "gemini-4-carbon-low", "gemini-4-carbon-medium", "gemini-4-carbon-high",
@@ -21,7 +21,8 @@
     "test_runner": {"codex_config": null, "role": "codex-dev"},
     "test_timeout_seconds": 1800,
     "test_feedback_bytes": 4096,
-    "check_dir": ".tmp/pm-state/agy-check"
+    "check_dir": ".tmp/pm-state/agy-check",
+    "matrix_record": ".tmp/pm-state/agy-matrix.json"
   },
   "roles": {
     "agy-review": {"model": "gemini-4-neon-medium", "timeout_minutes": 20, "fail_on_denial": true, "tools": {"read_file": true, "write_file": false, "edit_file": false, "run_command": {"prefixes": [], "flags": [], "test_roots": []}}},

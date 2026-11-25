@@ -1362,12 +1362,15 @@ def launch_turn(
     timeout_minutes: float,
     stdin_file: Path | None = None,
     stderr_path: Path | None = None,
+    contained: list[str] | None = None,
 ) -> int:
     """Run one worker turn's process, its output in `log` (stderr too unless `stderr_path` names its own file);
     returns the exit code (-9 after a timeout kill).
 
     The recorded PID and creation time make `send` refuse while the child runs, even if this launcher is killed;
-    a timeout or an interrupted launcher stops the child's whole process tree (sandbox children included)."""
+    a timeout or an interrupted launcher stops the child's whole process tree (sandbox children included).
+    `contained` (agy turns, G5): the process runs through `agy_backend.run_contained` (Job Object / process
+    group closed on every outcome) and its containment state is appended to the list."""
     try:
         with log.open("w", encoding="utf-8") as out, contextlib.ExitStack() as stack:
             stdin = stack.enter_context(stdin_file.open("rb")) if stdin_file else subprocess.DEVNULL
@@ -1376,6 +1379,20 @@ def launch_turn(
                 if stderr_path
                 else subprocess.STDOUT
             )
+            if contained is not None:
+
+                def record(proc: subprocess.Popen[bytes]) -> None:
+                    created = own_start(proc.pid)
+                    recorded: dict[str, Any] = {"worker_pid": proc.pid}
+                    if created is not None:
+                        recorded["worker_created"] = created
+                    update_entry(name, worker["session_id"], recorded)
+
+                rc, timed_out, state = sibling("agy_backend").run_contained(
+                    cmd, env, Path(worker["cwd"]), timeout_minutes * 60, out, err, stdin, record
+                )
+                contained.append(state)
+                return -9 if timed_out else int(rc)
             proc = subprocess.Popen(
                 cmd,
                 cwd=worker["cwd"],
@@ -1711,6 +1728,9 @@ def load_tests_file(path: str) -> list[list[str]]:
         )
     ):
         raise SystemExit(f"--tests-file {path}: expected a non-empty list of non-empty argv lists")
+    # `--` ends Codex options too; refused here first (G4)
+    if any(argv[0].startswith("-") for argv in data):
+        raise SystemExit(f"--tests-file {path}: a test command must not start with an option")
     return [list(argv) for argv in data]
 
 
@@ -1741,7 +1761,7 @@ def run_agy_turn(
     (job_dir / f"{log_number:03d}.prompt.md").write_text(message, encoding="utf-8")
     try:
         prepared = backend.prepare_turn(worker, job_dir, log_number, message, ROOT, cfg)
-    except (SystemExit, OSError, ValueError):
+    except (SystemExit, OSError, ValueError, backend.ManifestError):  # a linked path too (F5)
         mark_error(name, "error refused", worker["session_id"])
         raise
     settings = worker.get("_usage") or {}
@@ -1751,6 +1771,9 @@ def run_agy_turn(
         )
     )
     started = time.monotonic()
+    # agy itself runs in the Job / process group of `run_contained` (G5); survivors it leaves are killed with the
+    # job and recorded (`last_agy_containment`), never left running
+    agy_containment: list[str] = []
     try:
         cmd = backend.build_command(worker, prepared, timeout_minutes)
         rc = launch_turn(
@@ -1761,6 +1784,7 @@ def run_agy_turn(
             log,
             timeout_minutes,
             stderr_path=stderr_log,
+            contained=agy_containment,
         )
     finally:
         cleanup = backend.finish_turn(prepared)  # the hook file never outlives the turn
@@ -1782,8 +1806,9 @@ def run_agy_turn(
     stderr_text = (
         stderr_log.read_text(encoding="utf-8", errors="replace") if stderr_log.is_file() else ""
     )
-    errors = [e for s in parsed["steps"].values() for e in s["errors"]]
-    # Never the reply: a review that quotes "403" or "quota" is not an account signal.
+    # Never the reply, nor the guard's own denial text (a tool or file named `...403...`, G7): a review that quotes
+    # "403" or "quota" is not an account signal.
+    errors = [e for s in parsed["steps"].values() for e in s["errors"] if "agy_guard:" not in e]
     hits = backend.stop_hits([stderr_text, *parsed["other"], *errors], cfg["stop_markers"])
     if hits:
         stop = backend.write_stop(ROOT, name, hits, [stderr_text[-2000:], *parsed["other"][-3:]])
@@ -1792,14 +1817,20 @@ def run_agy_turn(
         )
     if "partial output" in stderr_text:
         problems.append("partial output reported")
-    feedback, passed = None, True
-    if not problems and worker.get("tests"):
+    tested = bool(worker.get("tests"))
+    feedback, passed = None, not tested  # a test set that did not run never counts as passed (G4)
+    if not problems and tested:
         cycle, feedback, passed = backend.test_cycle(
             name, worker, cfg, ROOT, job_dir, log_number, os.environ
         )
         problems += cycle
+        # G5: nothing of a test run is left
+        problems += agy_clean_test_scratch(name, worker, drop=False)
     ok = not problems
     again = ok and not passed and auto_left > 0
+    # a clean turn whose PM test set still fails after the last auto-fix turn: its own status, never idle/ok (F6)
+    failed_tests = ok and not passed and not again
+    outcome = "ok" if ok and passed else "failed-tests" if failed_tests else "error"
     result_file.write_text(
         reply or f"(no agent reply; {'; '.join(problems) or 'empty'}; see {log.name})",
         encoding="utf-8",
@@ -1815,7 +1846,7 @@ def run_agy_turn(
         if not isinstance(w, dict) or w.get("session_id") != worker["session_id"]:
             print(f"worker {name}: registry entry changed during the turn; result not recorded")
             print(f"result file: {result_file}")
-            return 0 if ok else 1
+            return 0 if ok and passed else 1
         for key in PROCESS_KEYS:
             w.pop(key, None)
         w.pop("current_log", None)
@@ -1826,11 +1857,18 @@ def run_agy_turn(
         w.update(
             turns=turn,
             last_used=now(),
-            status="busy" if again else "idle" if ok else f"error rc={rc}",
+            status="busy"
+            if again
+            else "failed-tests"
+            if failed_tests
+            else "idle"
+            if ok
+            else f"error rc={rc}",
             minutes_last_turn=round(seconds / 60, 1),
             last_problems=problems,
             last_denials=denials,
-            last_tests_passed=passed if worker.get("tests") else None,
+            last_tests_passed=passed if tested else None,
+            last_agy_containment=",".join(agy_containment) or None,
         )
         save(data)
         fresh = dict(w)
@@ -1839,14 +1877,15 @@ def run_agy_turn(
         name,
         turn,
         seconds,
-        "ok" if ok else "error: " + "; ".join(problems),
+        outcome if outcome != "error" else "error: " + "; ".join(problems),
         backend.ledger_tokens(parsed["usage"]),
         before,
         after,
         "turn",
     )
     print(
-        f"worker {name} turn {turn} rc={rc} {'ok' if ok else 'ERROR ' + '; '.join(problems)} "
+        f"worker {name} turn {turn} rc={rc} "
+        f"{'FAILED TESTS' if failed_tests else 'ok' if ok else 'ERROR ' + '; '.join(problems)} "
         f"conversation={conversation}"
     )
     print(f"result file: {result_file}")
@@ -2227,7 +2266,7 @@ def main() -> int:
                         ),
                     )
             if entry.get("backend") == "agy":
-                failed += agy_retire_cleanup(entry, a.purge_transcript)
+                failed += agy_retire_cleanup(entry, a.purge_transcript, a.name)
             elif a.purge_transcript:
                 mark = len(
                     failed
@@ -2520,10 +2559,20 @@ def agy_start_fields(ap: argparse.ArgumentParser, a: argparse.Namespace) -> dict
     if not a.profile:
         ap.error("--backend agy needs --profile <role of agy_profiles.json>")
     config_path = Path(a.agy_config).resolve() if a.agy_config else None
-    cfg = backend.load_agy_config(config_path)
     cwd = Path(a.cwd).resolve()
+    if config_path is not None and config_path.is_relative_to(cwd):
+        # every turn reloads the profile: inside the workspace the builder could rewrite it (G3)
+        raise SystemExit(f"--agy-config {config_path} lies inside the workspace {cwd}")
+    cfg = backend.load_agy_config(config_path)
     overrides = {"model": a.model, "timeout_minutes": a.timeout_minutes}
-    return dict(backend.resolve_worker(cfg, a.profile, cwd, config_path, agy_cli(), overrides))
+    fields = dict(backend.resolve_worker(cfg, a.profile, cwd, config_path, agy_cli(), overrides))
+    tools = fields["tools"]
+    if (tools["write_file"] or tools["edit_file"]) and not a.tests_file:
+        # a builder's edits are only ever followed by the PM's test set in the sandbox (F1)
+        raise SystemExit(
+            f"--profile {a.profile} edits files: start it with --tests-file (the PM's test set)"
+        )
+    return fields
 
 
 def agy_gates(a: argparse.Namespace, agy_start: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -2545,6 +2594,12 @@ def agy_gates(a: argparse.Namespace, agy_start: dict[str, Any] | None) -> dict[s
     backend.check_stop(ROOT)
     cfg = backend.load_agy_config(Path(worker["agy"]["config_path"]))
     backend.check_version(worker["agy"]["exe"], cfg["tested_version"])
+    tools = worker["agy"]["tools"]
+    # a builder runs only after a passing live matrix (F1)
+    if tools["write_file"] or tools["edit_file"]:
+        backend.check_matrix_record(
+            ROOT, cfg, Path(worker["agy"]["config_path"]), worker["agy"]["exe"]
+        )
     backend.preflight(worker, ROOT, JOBS)
     try:
         return dict(sibling("codex_backend").load_usage_settings(None))
@@ -2553,9 +2608,25 @@ def agy_gates(a: argparse.Namespace, agy_start: dict[str, Any] | None) -> dict[s
         return {}
 
 
-def agy_retire_cleanup(entry: dict[str, Any], purge: bool) -> list[str]:
+def agy_clean_test_scratch(name: str, worker: dict[str, Any], drop: bool) -> list[str]:
+    """Empty (retire: remove) the marked Codex scratch folder of a builder's test runs (G5); `clean_scratch`
+    never deletes an unmarked, linked or foreign folder. Returns what was not removed."""
+    backend = sibling("agy_backend")
+    wt = worker["agy"]["workspace"]
+    try:
+        cfg = backend.load_agy_config(Path(worker["agy"]["config_path"]))
+        cx = backend.resolve_test_runner(cfg, ROOT, Path(wt), name, os.environ)
+    except (SystemExit, OSError, ValueError) as exc:
+        return [f"test scratch not cleaned: {exc}"]
+    if not Path(cx["scratch"]).exists():
+        return []
+    return [f"test scratch: {p}" for p in clean_scratch(cx, wt, drop_directory=drop)]
+
+
+def agy_retire_cleanup(entry: dict[str, Any], purge: bool, name: str = "") -> list[str]:
     """Retire of an agy worker: a leftover hook file or brief folder of an interrupted turn is reported (never
-    deleted blindly: it may not be ours); with --purge-transcript the recorded conversation is deleted by exact id."""
+    deleted blindly: it may not be ours); the test runs' scratch folder is removed; with --purge-transcript the
+    recorded conversation is deleted by exact id."""
     backend = sibling("agy_backend")
     failed: list[str] = []
     try:
@@ -2563,6 +2634,8 @@ def agy_retire_cleanup(entry: dict[str, Any], purge: bool) -> list[str]:
     except SystemExit as exc:
         print(f"agy cleanup skipped: {exc}")
         return failed
+    if entry.get("tests"):
+        failed += agy_clean_test_scratch(name, entry, drop=True)
     ws = Path(entry["agy"]["workspace"])
     for parts in (backend.HOOKS_FILE, backend.BRIEF_DIR):
         if os.path.lexists(ws.joinpath(*parts)):

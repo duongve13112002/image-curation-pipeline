@@ -81,6 +81,7 @@ def policy_file(tree: dict[str, Any], role: str, tools: dict[str, Any]) -> Path:
         "hooks_file": str(hooks),
         "hooks_sha256": hashlib.sha256(hooks.read_bytes()).hexdigest(),
         "deadline_seconds": 10,  # test-only: the offline probe's hook deadline
+        "command_min_wait_ms": 0,  # test-only: the offline probe sends no WaitMsBeforeAsync
     }
     path: Path = state / "policy.json"
     path.write_text(json.dumps(policy), encoding="utf-8")

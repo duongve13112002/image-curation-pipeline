@@ -70,6 +70,16 @@ AGY_KEYS = {
     "test_timeout_seconds",
     "test_feedback_bytes",
     "check_dir",
+    "matrix_record",
+}
+# artifact-bound (PM decision, fix round 1 (a)): the files whose sha256 a live-matrix record binds (record key ->
+# file); `agy_profiles.json` is the profile file the worker actually loads.
+MATRIX_FILES = {
+    "agy_backend.py": HERE / "agy_backend.py",
+    "cli_worker.py": HERE / "cli_worker.py",
+    "hooks/agy_guard.py": GUARD,
+    "codex_backend.py": HERE / "codex_backend.py",
+    "test_slot.py": HERE / "test_slot.py",
 }
 # protocol-bound: the `--mode` values of `agy --help` 1.5.16. `auto` is refused: its headless reviewer may approve a
 # bypass the hook never sees (changelog :193, :199; T-AGYBUILD AS-F6).
@@ -111,17 +121,38 @@ TEST_SLOT = (
     "agent-workflow",
     "test_slot.py",
 )  # artifact-bound: the root's limiter, never the worktree's
-SANDBOX_RUNNER: Any = (
-    subprocess.run
-)  # the startup check's runner (tests replace it with a labelled double)
+# the startup check's runner: None = `contained_runner` (G5); tests replace it with a labelled double
+SANDBOX_RUNNER: Any = None
 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000  # protocol-bound: Win32 constant
 CREATE_SUSPENDED = 0x00000004  # protocol-bound: Win32 constant
+# protocol-bound: (HANDLE)-1 as ctypes returns a c_void_p
+INVALID_HANDLE_VALUE = 2**64 - 1 if sys.maxsize > 2**32 else 2**32 - 1
 CONTROL_CHARS = re.compile(
     r"[\x00-\x08\x0b-\x1f\x7f]"
 )  # safety-bound: stripped from fed-back test output
 # protocol-bound: pytest's final summary words (`1 failed, 2 passed in 0.1s`), parsed for the status-only feedback.
+# A count has at most 9 digits (parser bound, F6): a longer run is no count and never reaches `int()`.
 SUMMARY = re.compile(
-    r"(\d+) (failed|passed|errors?|skipped|xfailed|xpassed|deselected|warnings?)\b"
+    r"(?<!\d)(\d{1,9}) (failed|passed|errors?|skipped|xfailed|xpassed|deselected|warnings?)\b"
+)
+# bound (parser limit, F6): bytes of a test step's output read back; above test_feedback_bytes' 8192
+TAIL_BYTES = 65536
+# the test runner's version check (tests use a labelled double)
+CODEX_VERSION_RUNNER: Any = subprocess.run
+# safety-bound (F5, G3): names every agy profile protects. `.secrets` is never read; the write-protected set holds
+# the hook folder, Git state, every agent CLI's config folder and the rule files agy loads as `<user_rules>`.
+MANDATORY_PROTECTED = frozenset({".secrets"})
+MANDATORY_WRITE_PROTECTED = frozenset(
+    {".agents", ".git", ".gemini", ".claude", ".codex", "agents.md", "claude.md", "gemini.md"}
+)
+# protocol-bound: agy 1.5.16 tools the guard never admits (binary strings, N215); denied in the session settings too.
+UNGUARDED_TOOLS = (
+    "search_web",
+    "invoke_subagent",
+    "define_subagent",
+    "run_workflow",
+    "swarm",
+    "schedule",
 )
 
 
@@ -247,17 +278,57 @@ def validate_test_runner(value: object) -> dict[str, Any]:
     return {"codex_config": path, "role": role}
 
 
-def validate_check_dir(value: object) -> str:
-    """`agy.check_dir`: project-relative plain folder for the fresh probe directories, outside every worktree."""
+def validate_check_dir(value: object, owner: str = "agy.check_dir") -> str:
+    """A PM-owned project-relative plain path outside every worktree (`agy.check_dir`, `agy.matrix_record`)."""
     if not isinstance(value, str) or not value.strip() or os.path.isabs(value):
-        refuse("agy.check_dir: a project-relative path")
+        refuse(f"{owner}: a project-relative path")
     assert isinstance(value, str)
     parts = [p for p in re.split(r"[\\/]", value) if p]
     if not parts or any(p in (".", "..") or ":" in p or p.rstrip(" .") != p for p in parts):
-        refuse("agy.check_dir: plain components only")
-    if parts[:2] == [".tmp", "worktrees"]:
-        refuse("agy.check_dir: must not lie inside a worktree")
+        refuse(f"{owner}: plain components only")
+    # NTFS is case-insensitive (F5)
+    if [p.casefold() for p in parts[:2]] == [".tmp", "worktrees"]:
+        refuse(f"{owner}: must not lie inside a worktree")
     return "/".join(parts)
+
+
+def _sha256(path: Path) -> str:
+    with path.open("rb") as fh:
+        return hashlib.file_digest(fh, "sha256").hexdigest()
+
+
+def check_matrix_record(
+    root: Path, cfg: dict[str, Any], config_path: Path, exe: str, runner: Any = subprocess.run
+) -> None:
+    """Refuse a file-editing agy start unless the PM's live-matrix record (`agy.matrix_record`, F1) binds the
+    current tool files, the loaded profile and the installed `agy --version` string, and every case passed."""
+    path = root.joinpath(*cfg["matrix_record"].split("/"))
+    codex().refuse_link_components(path)
+    try:
+        data = guard().strict_json(path.read_bytes())
+    except (OSError, guard().Denied) as exc:
+        refuse(f"agy.matrix_record {path}: no readable live-matrix record ({exc})")
+    if not isinstance(data, dict) or set(data) != {"tool_sha256", "agy_version", "cases"}:
+        refuse("agy.matrix_record: exactly tool_sha256, agy_version, cases")
+    files = {**MATRIX_FILES, "agy_profiles.json": config_path}
+    hashes = data["tool_sha256"]
+    if not isinstance(hashes, dict) or set(hashes) != set(files):
+        refuse(f"agy.matrix_record.tool_sha256: exactly {sorted(files)}")
+    changed = sorted(k for k, p in files.items() if hashes[k] != _sha256(Path(p)))
+    if changed:
+        refuse(f"agy.matrix_record: {changed} changed since the live matrix; rerun it")
+    done = runner([exe, "--version"], capture_output=True, text=True, timeout=60)
+    if done.returncode != 0 or (done.stdout or "").strip() != data["agy_version"]:
+        refuse("agy.matrix_record: the installed agy --version differs from the recorded one")
+    cases = data["cases"]
+    if not isinstance(cases, list) or not cases:
+        refuse("agy.matrix_record.cases: a non-empty list")
+    for case in cases:
+        if not isinstance(case, dict) or set(case) != {"id", "result", "evidence"}:
+            refuse("agy.matrix_record.cases: rows of exactly id, result, evidence")
+        evidence = case["evidence"]
+        if case["result"] != "pass" or not isinstance(evidence, str) or not evidence:
+            refuse(f"agy.matrix_record: case {str(case['id'])[:60]!r} did not pass with evidence")
 
 
 def load_agy_config(path: Path | None = None) -> dict[str, Any]:
@@ -300,19 +371,30 @@ def load_agy_config(path: Path | None = None) -> dict[str, Any]:
         ),
         "test_feedback_bytes": _int("agy.test_feedback_bytes", agy["test_feedback_bytes"], 0, 8192),
         "check_dir": validate_check_dir(agy["check_dir"]),
+        "matrix_record": validate_check_dir(agy["matrix_record"], "agy.matrix_record"),
     }
     if agy["agent_mode"] in REFUSED_MODES or agy["agent_mode"] not in AGENT_MODES:
         refuse(f"agy.agent_mode: one of {list(AGENT_MODES)} (auto is refused)")
     cfg["agent_mode"] = agy["agent_mode"]
     if any(n.upper() == "AGY_ADC_AUTH" for n in cfg["env_allow"]):
         refuse("agy.env_allow: AGY_ADC_AUTH is never passed")
+    credential = [n for n in cfg["env_allow"] if codex().CREDENTIAL_NAME.search(n)]
+    if credential:  # the same rule as codex_backend's env allowlist (G3)
+        refuse(f"agy.env_allow: credential-like names are never passed: {credential}")
     if cfg["hook_deadline_seconds"] >= cfg["hook_timeout_seconds"]:
         # the guard must answer and exit before agy's timeout, which leaves a hook process running
         refuse("agy.hook_deadline_seconds must be below agy.hook_timeout_seconds")
-    if ".secrets" not in [n.casefold() for n in cfg["protected_names"]]:
-        refuse("agy.protected_names must include .secrets")
-    if ".agents" not in [n.casefold() for n in cfg["write_protected_names"]]:
-        refuse("agy.write_protected_names must include .agents (the hook file lives there)")
+    for key, mandatory in (
+        ("protected_names", MANDATORY_PROTECTED),
+        ("write_protected_names", MANDATORY_WRITE_PROTECTED),
+    ):
+        folded = {n.casefold() for n in cfg[key]}
+        if not mandatory <= folded:
+            refuse(f"agy.{key} must include {sorted(mandatory - folded)}")
+        # one plain leaf name each: a separator or `..` would walk outside the workspace (F5)
+        for n in cfg[key]:
+            if not guard().PLAIN_PART.fullmatch(n) or n in (".", "..") or n.rstrip(" .") != n:
+                refuse(f"agy.{key}: {n!r} is not a plain file or folder name")
     if not isinstance(roles, dict) or not roles:
         refuse("roles: expected a non-empty object")
     assert isinstance(roles, dict)
@@ -451,6 +533,19 @@ def protected_roots(root: Path, cwd: Path) -> list[Path]:
     return list(dict.fromkeys(roots))
 
 
+def worktree_secrets(root: Path) -> list[Path]:
+    """`.secrets` of every sibling worktree of the main checkout `root` belongs to (G6): test code and the second
+    layer deny them too. Only plain listing; nothing below a worktree is opened."""
+    linked = root.parent.name == "worktrees" and root.parent.parent.name == ".tmp"
+    main = root.parents[2] if linked else root
+    base = main / ".tmp" / "worktrees"
+    try:
+        siblings = sorted(p for p in base.iterdir() if p.is_dir())
+    except OSError:
+        return []
+    return [p / ".secrets" for p in siblings]
+
+
 def session_settings(worker: dict[str, Any], root: Path, cfg: dict[str, Any]) -> dict[str, Any]:
     """Second layer (agy permission grammar, docs/permissions): never relied on alone."""
     ag, ws = worker["agy"], worker["agy"]["workspace"]
@@ -460,7 +555,8 @@ def session_settings(worker: dict[str, Any], root: Path, cfg: dict[str, Any]) ->
         for r in protected_roots(root, Path(ws))
         for n in cfg["protected_names"]
     ]
-    deny += ["read_url(*)", "execute_url(*)", "mcp(*)"]
+    deny += [f"read_file({p})" for p in worktree_secrets(root) if f"read_file({p})" not in deny]
+    deny += ["read_url(*)", "execute_url(*)", "mcp(*)", *(f"{t}(*)" for t in UNGUARDED_TOOLS)]
     for tool in ("write_file", "edit_file"):
         if ag["tools"][tool]:
             allow.append(f"{tool}({ws})")
@@ -509,6 +605,8 @@ def prepare_turn(
         "hooks_file": str(hooks_path),
         "hooks_sha256": hashlib.sha256(data).hexdigest(),
         "deadline_seconds": cfg["hook_deadline_seconds"],
+        # derived from the validated role timeout: no new knob (fix round 1 (c))
+        "command_min_wait_ms": int(ag["timeout_minutes"]) * 60_000,
     }
     policy_file.write_text(json.dumps(policy, indent=1), encoding="utf-8")
     os.chmod(policy_file, stat.S_IREAD)  # read-only during the turn (restored in finish_turn)
@@ -608,14 +706,17 @@ def finish_turn(prepared: dict[str, Any]) -> list[str]:
     except OSError as exc:
         problems.append(f"policy file not made writable again: {exc}")
     brief_dir: Path = prepared["brief_dir"]
+    reparse = guard().is_reparse
     try:
-        if brief_dir.is_symlink():
-            brief_dir.unlink()
-            problems.append("brief folder replaced by a link")
+        # `is_reparse(lstat)`, never `is_symlink()`: a junction is no symlink, and emptying it would delete the
+        # files of its target (G6). A linked folder is reported and left; nothing below it is touched.
+        if os.path.lexists(brief_dir) and reparse(os.lstat(brief_dir)):
+            problems.append("brief folder replaced by a link or reparse point (left)")
         elif brief_dir.is_dir():
             for child in brief_dir.iterdir():
-                if child.is_dir() and not child.is_symlink():
-                    problems.append(f"unexpected folder in the brief folder: {child.name} (left)")
+                st = os.lstat(child)
+                if reparse(st) or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                    problems.append(f"unexpected entry in the brief folder: {child.name} (left)")
                 else:
                     child.unlink()
             brief_dir.rmdir()
@@ -697,7 +798,9 @@ def parse_stream(text: str) -> dict[str, Any]:
     conversations: set[str] = set()
     usage = {"input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0}
     seen_usage = False
-    for line in text.splitlines():
+    untyped: list[str] = []
+    # "\n" only: `splitlines()` also breaks at U+2028/U+2029 and other separators inside JSON strings (G2)
+    for line in text.split("\n"):
         if not line.strip():
             continue
         try:
@@ -733,6 +836,9 @@ def parse_stream(text: str) -> dict[str, Any]:
                 err = info.get("error")
                 if isinstance(err, dict) and isinstance(err.get("message"), str):
                     row["errors"].append(err["message"][:500])
+            elif su.get("tool_name") or su.get("tool_info"):
+                # tool data on a step the binding does not cover (another step_type): never silently dropped
+                untyped.append(f"{str(su.get('step_type'))[:60]}:{str(su.get('tool_name'))[:60]}")
         elif kind == "result" and isinstance(event.get("result"), dict):
             results.append(event["result"])
             if isinstance(event["result"].get("conversation_id"), str):
@@ -745,6 +851,7 @@ def parse_stream(text: str) -> dict[str, Any]:
         "other": other,
         "conversations": conversations,
         "usage": usage if seen_usage else None,
+        "untyped": untyped,
     }
 
 
@@ -804,16 +911,19 @@ def verify(
             problems.append(
                 f"step {index} ({tool}): the recorded arguments differ from the checked ones"
             )
-        if "DONE" in step["states"]:
-            after = post.get(index)
-            if after is None:
+        after = post.get(index)
+        if after is None:
+            if "DONE" in step["states"]:
                 problems.append(f"step {index} ({tool}) has no PostToolUse receipt")
-            elif after.get("decision") != "allow" or not same_binding(
+        else:  # every present PostToolUse receipt is checked, finished step or not (G7)
+            if after.get("decision") != "allow" or not same_binding(
                 after.get("binding"), receipt.get("binding"), tool
             ):
                 problems.append(
                     f"step {index} ({tool}) failed the re-check after use: {after.get('reason')}"
                 )
+    for item in parsed.get("untyped", []):
+        problems.append(f"tool data on a step that is not a tool step ({item}): unbound")
     for index in sorted(set(pre) - set(parsed["steps"])):
         problems.append(f"guard receipt for step {index} matches no recorded tool step")
     for index in sorted(set(post) - set(pre)):
@@ -899,34 +1009,70 @@ def resolve_test_runner(
     cb, runner = codex(), cfg["test_runner"]
     path = runner["codex_config"]
     config = None if path is None else Path(path) if os.path.isabs(path) else root / path
+    # the builder may edit its worktree: its policy file never lives there (F2)
+    if config is not None:
+        cb.refuse_link_components(config)
+        outside_worktree(config, wt, "agy.test_runner.codex_config")
     loaded = cb.load_codex_config(config)
     if loaded["runtime"]["extra_write_paths"]:
         refuse(
             "agy.test_runner: the Codex runtime has extra_write_paths; a test run gets no grant at all"
         )
     cx, _, _ = cb.resolve_worker(loaded, runner["role"], root, wt, f"agy-test-{name}", config, env)
+    # One absolute executable outside the worktree for the probe and every payload: the limiter's `which` (cwd and
+    # PATHEXT first on Windows) never sees a bare name, so a planted `<wt>/codex.cmd` cannot be picked (F2).
+    first = cx["command"][0]
+    found = first if os.path.isabs(first) else shutil.which(first)
+    if not found:
+        refuse(f"agy.test_runner: codex executable {first!r} not found")
+    exe = Path(str(found)).resolve()
+    outside_worktree(exe, wt, "agy.test_runner codex executable")
+    cx["command"] = [str(exe), *cx["command"][1:]]
     cx["write"] = []
     cx["deny"] = list(
-        dict.fromkeys([*cx["deny"], *(str(wt / n) for n in cfg["write_protected_names"])])
+        dict.fromkeys(
+            [
+                *cx["deny"],
+                *(
+                    str(wt / n)
+                    for n in cfg["write_protected_names"]
+                    if n.casefold() not in cb.SANDBOX_READ_ONLY
+                ),
+                *(str(p) for p in worktree_secrets(root) if p.exists()),
+            ]
+        )
     )
     cb.write_paths(root, cx["deny"], [], relative=False)  # a linked deny path is refused
+    cb.write_paths(root, read_only_paths(wt), [], relative=False)  # and a linked read-only one
     if cx["write"] != []:
         refuse("agy.test_runner: a write grant survived")
     return dict(cx)
 
 
-def test_overrides(cx: dict[str, Any]) -> list[str]:
-    """The Codex permission overrides plus network off (`NetworkToml.enabled`, installed Codex; step 1)."""
-    return [
-        *codex().permission_overrides(cx),
-        f"permissions.{cx['permission_profile']}.network.enabled=false",
-    ]
+def outside_worktree(path: Path, wt: Path, owner: str) -> None:
+    if path.resolve().is_relative_to(wt.resolve()):
+        refuse(f"{owner} {path} lies inside the worktree the builder edits")
+
+
+def read_only_paths(wt: Path) -> list[str]:
+    """Readable, never writable in the test sandbox (PM decision (b); `codex_backend.SANDBOX_READ_ONLY_NAMES`)."""
+    return [str(wt / n) for n in codex().SANDBOX_READ_ONLY_NAMES]
+
+
+def test_overrides(cx: dict[str, Any], wt: Path) -> list[str]:
+    """The Codex permission overrides plus the worktree's read-only names (`"read"`, a `FileSystemAccessMode` of
+    the installed Codex, N215) and network off (`NetworkToml.enabled`, installed Codex; step 1)."""
+    items = codex().permission_overrides(cx)
+    marker = f"permissions.{cx['permission_profile']}.filesystem="
+    extra = ",".join(f'{codex().toml_string(p)}="read"' for p in read_only_paths(wt))
+    items = [i[:-1] + "," + extra + "}" if i.startswith(marker) else i for i in items]
+    return [*items, f"permissions.{cx['permission_profile']}.network.enabled=false"]
 
 
 def sandbox_prefix(cx: dict[str, Any], wt: Path) -> list[str]:
     """One prefix for the startup probe and every test run (V2 item 2)."""
     prefix = [*cx["command"], "sandbox", "-C", str(wt)]
-    for item in test_overrides(cx):
+    for item in test_overrides(cx, wt):
         prefix += ["-c", item]
     return [*prefix, "-P", cx["permission_profile"]]
 
@@ -941,6 +1087,8 @@ def test_step_argv(root: Path, cx: dict[str, Any], wt: Path, test: list[str]) ->
         str(root.joinpath(*TEST_SLOT)),
         "--",
         *sandbox_prefix(cx, wt),
+        # the test is the sandboxed command, never a Codex option or subcommand (G4; `codex sandbox --help`)
+        "--",
         *test,
     ]
 
@@ -1066,7 +1214,11 @@ def _win_resume(pid: int) -> None:
 
     k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
     k32.OpenThread.restype = wintypes.HANDLE
+    # failure is (DWORD)-1; the default c_long restype reads it as -1 (G5, probe N215)
+    k32.ResumeThread.restype = wintypes.DWORD
     snap = k32.CreateToolhelp32Snapshot(0x4, 0)  # TH32CS_SNAPTHREAD
+    if snap is None or snap == INVALID_HANDLE_VALUE:
+        raise OSError(ctypes.get_last_error(), "CreateToolhelp32Snapshot")  # type: ignore[attr-defined,unused-ignore]
     entry = Entry()
     entry.dwSize = ctypes.sizeof(Entry)
     resumed = 0
@@ -1086,13 +1238,30 @@ def _win_resume(pid: int) -> None:
 
 
 def _win_active(k32: Any, job: Any) -> int:
+    """ActiveProcesses of the job. JOBOBJECT_BASIC_ACCOUNTING_INFORMATION is 4 LARGE_INTEGER + 4 DWORD = 48 bytes
+    (winnt.h; probe N215: a 64-byte buffer fails with ERROR_BAD_LENGTH and read 0 with a live member, G5). A failed
+    query raises: an unreadable job is never reported empty."""
     import ctypes
+    from ctypes import wintypes
 
-    info = (
-        ctypes.c_uint32 * 16
-    )()  # JOBOBJECT_BASIC_ACCOUNTING_INFORMATION; ActiveProcesses at index 10
-    k32.QueryInformationJobObject(job, 1, ctypes.byref(info), ctypes.sizeof(info), None)
-    return int(info[10])
+    class Accounting(ctypes.Structure):
+        _fields_ = [
+            *((n, ctypes.c_int64) for n in ("User", "Kernel", "PeriodUser", "PeriodKernel")),
+            *((n, wintypes.DWORD) for n in ("PageFaults", "Total", "Active", "Terminated")),
+        ]
+
+    k32.QueryInformationJobObject.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+    ]
+    k32.QueryInformationJobObject.restype = wintypes.BOOL
+    info = Accounting()
+    if not k32.QueryInformationJobObject(job, 1, ctypes.byref(info), ctypes.sizeof(info), None):
+        raise OSError(ctypes.get_last_error(), "QueryInformationJobObject")  # type: ignore[attr-defined,unused-ignore]
+    return int(info.Active)
 
 
 def run_test_step(
@@ -1105,56 +1274,103 @@ def run_test_step(
     a sandbox launcher starts elsewhere) is invisible here: the live survivor probe measures that case."""
     sink = out.open("wb") if out is not None else None
     stdout: Any = sink if sink is not None else subprocess.DEVNULL
-    timed_out, containment = False, "job_empty"
     try:
-        if sys.platform == "win32":
-            proc = subprocess.Popen(
-                argv, cwd=str(cwd), env=env, stdout=stdout, stderr=subprocess.STDOUT,
-                stdin=subprocess.DEVNULL, creationflags=CREATE_SUSPENDED,
-            )  # fmt: skip
-            try:
-                k32, job = _win_job(int(proc._handle))  # type: ignore[attr-defined]
-                _win_resume(proc.pid)
-            except OSError:
-                proc.kill()
-                proc.wait()
-                raise
-            try:
-                try:
-                    proc.wait(timeout=timeout)
-                except subprocess.TimeoutExpired:
-                    timed_out = True
-                if not timed_out and _win_active(k32, job):
-                    containment = "survivors_killed"
-            finally:
-                k32.CloseHandle(job)  # KILL_ON_JOB_CLOSE: every member still in the job ends here
-                proc.wait()
-        else:
-            proc = subprocess.Popen(
-                argv, cwd=str(cwd), env=env, stdout=stdout, stderr=subprocess.STDOUT,
-                stdin=subprocess.DEVNULL, start_new_session=True,
-            )  # fmt: skip
+        rc, timed_out, containment = run_contained(
+            argv, env, cwd, timeout, stdout, subprocess.STDOUT
+        )
+    finally:
+        if sink is not None:
+            sink.close()
+    text = ""
+    if out is not None:  # only the bounded tail is read back (F6)
+        with out.open("rb") as fh:
+            fh.seek(max(0, out.stat().st_size - TAIL_BYTES))
+            text = fh.read(TAIL_BYTES).decode("utf-8", errors="ignore")
+    return {"rc": rc, "timed_out": timed_out, "output": text, "containment": containment}
+
+
+def run_contained(
+    argv: list[str],
+    env: dict[str, str],
+    cwd: Path,
+    timeout: float,
+    stdout: Any,
+    stderr: Any,
+    stdin: Any = subprocess.DEVNULL,
+    on_start: Any = None,
+) -> tuple[int, bool, str]:
+    """(rc, timed_out, containment) of one contained process: the one killer of every agy-side process (test steps,
+    the startup probe, the agy turn itself; G5). Windows: CREATE_SUSPENDED, a KILL_ON_JOB_CLOSE Job Object, then
+    resume; closing the job on any outcome (also an interrupt) ends every member. POSIX: a new session whose group
+    is killed in `finally`; a `setsid` escapee leaves it unseen, so POSIX containment is `unverified` (F4) until the
+    live survivor probe (H12) measures it. `on_start(proc)` runs once the process is contained (PID recording)."""
+    timed_out, containment = False, "job_empty"
+    if sys.platform == "win32":
+        proc = subprocess.Popen(
+            argv, cwd=str(cwd), env=env, stdout=stdout, stderr=stderr, stdin=stdin,
+            creationflags=CREATE_SUSPENDED,
+        )  # fmt: skip
+        try:
+            k32, job = _win_job(int(proc._handle))  # type: ignore[attr-defined]
+            _win_resume(proc.pid)
+        except OSError:
+            proc.kill()
+            proc.wait()
+            raise
+        try:
+            if on_start is not None:
+                on_start(proc)
             try:
                 proc.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
                 timed_out = True
+            if not timed_out and _win_active(k32, job):
+                containment = "survivors_killed"
+        finally:
+            k32.CloseHandle(job)  # KILL_ON_JOB_CLOSE: every member still in the job ends here
+            proc.wait()
+    else:
+        proc = subprocess.Popen(
+            argv, cwd=str(cwd), env=env, stdout=stdout, stderr=stderr, stdin=stdin,
+            start_new_session=True,
+        )  # fmt: skip
+        containment = "unverified"
+        try:
+            if on_start is not None:
+                on_start(proc)
             try:
-                os.killpg(proc.pid, signal.SIGKILL)  # the recorded group only
-                if not timed_out:
-                    containment = "survivors_killed"
+                proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+        finally:  # also on an interrupt: the recorded group never outlives the process
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
             except (ProcessLookupError, PermissionError):
                 pass
             proc.wait()
-    finally:
-        if sink is not None:
-            sink.close()
-    text = out.read_text(encoding="utf-8", errors="replace") if out is not None else ""
-    return {
-        "rc": proc.returncode,
-        "timed_out": timed_out,
-        "output": text,
-        "containment": containment,
-    }
+    return proc.returncode, timed_out, containment
+
+
+def contained_runner(base: Path, cwd: Path) -> Any:
+    """A `subprocess.run`-shaped runner for `codex_backend.startup_check` that runs each probe through
+    `run_contained`, stdout and stderr captured separately in files `<base>.N.out/.err` (G5). A timeout raises
+    `subprocess.TimeoutExpired` like `subprocess.run`."""
+    calls = [0]
+
+    def run(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        calls[0] += 1
+        paths = [Path(f"{base}.{calls[0]}.{s}") for s in ("out", "err")]
+        with paths[0].open("wb") as out, paths[1].open("wb") as err:
+            rc, timed_out, _ = run_contained(
+                list(argv), dict(kw["env"]), Path(kw.get("cwd") or cwd), kw["timeout"], out, err
+            )
+        if timed_out:
+            raise subprocess.TimeoutExpired(argv, kw["timeout"])
+        text = [p.read_bytes()[-TAIL_BYTES:].decode("utf-8", errors="replace") for p in paths]
+        return subprocess.CompletedProcess(argv, rc, text[0], text[1])
+
+    run.contained = True  # type: ignore[attr-defined]
+    return run
 
 
 def summary_counts(text: str) -> dict[str, int]:
@@ -1200,6 +1416,7 @@ def test_cycle(
         "containment": "not_run",
     }
     problems: list[str] = []
+    before: list[Any] | None = None
     try:
         before = protected_manifest(wt, cfg["write_protected_names"])
         require_canaries(root, wt)
@@ -1209,10 +1426,16 @@ def test_cycle(
         prefix = sandbox_prefix(cx, wt)
         record["prefix_sha256"] = hashlib.sha256(json.dumps(prefix).encode()).hexdigest()
         record["env_sha256"] = hashlib.sha256(json.dumps(sorted(env.items())).encode()).hexdigest()
+        # the exact executable and environment of the probe and the payload, at the tested version (F2)
+        codex().hook_module().check_version(cx, env, CODEX_VERSION_RUNNER)
         check = fresh_check_dir(root, cfg)
         try:
+            # resolved: the probe never runs in the workspace (F5)
+            outside_worktree(check, wt, "agy.check_dir")
+            # the probe runs contained like every test step (G5); a labelled double replaces it in tests
+            runner = SANDBOX_RUNNER or contained_runner(job_dir / f"{number:03d}.probe", wt)
             codex().startup_check(
-                sandboxed, root, env, SANDBOX_RUNNER, check_dir=check, overrides=test_overrides(cx)
+                sandboxed, root, env, runner, check_dir=check, overrides=test_overrides(cx, wt)
             )
         finally:
             problems += remove_check_dir(check)
@@ -1243,9 +1466,10 @@ def test_cycle(
             if problems:
                 break
         record["containment"] = states[-1] if states and len(set(states)) == 1 else ",".join(states)
-        problems += manifest_drift(before, wt, cfg["write_protected_names"])
-    except (SystemExit, ManifestError, OSError) as exc:
+    except (SystemExit, ManifestError, OSError, ValueError) as exc:
         problems.append(f"test cycle refused: {exc}")
+    if before is not None:  # always, also after a refusal mid-cycle (F6)
+        problems += manifest_drift(before, wt, cfg["write_protected_names"])
     passed = not problems and bool(record["steps"]) and all(s["rc"] == 0 for s in record["steps"])
     feedback = feedback_text(record, cfg["test_feedback_bytes"])
     record["problems"] = problems

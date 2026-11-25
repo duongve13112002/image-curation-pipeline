@@ -106,6 +106,13 @@ class Build:
         if record:
             monkeypatch.setattr(ab, "run_test_step", recording_runner, raising=False)
         monkeypatch.setattr(ab, "SANDBOX_RUNNER", sandbox_double(self.sandbox), raising=False)
+        tested = cb.load_codex_config(self.cx.config)["runtime"]["tested_codex_version"]
+
+        def version_double(argv: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
+            """TEST DOUBLE of `codex --version` (the fixture's Codex command is no real Codex)."""
+            return subprocess.CompletedProcess(argv, 0, f"codex-cli {tested}\n", "")
+
+        monkeypatch.setattr(ab, "CODEX_VERSION_RUNNER", version_double, raising=False)
 
     def turn(self, calls: list[dict[str, Any]] | None = None, number: int = 1) -> int:
         return int(self.w.turn({"calls": calls or [], "response": "done"}, number))
@@ -302,9 +309,10 @@ def test_tests_run_through_root_test_slot_in_codex_sandbox(
     assert sandbox[sandbox.index("-P") + 1] == "project-worker"
     record = json.loads((cw.JOBS / "w1" / "001.tests.json").read_text(encoding="utf-8"))
     assert record["prefix_sha256"] and record["env_sha256"] and record["containment"] == "proven"
-    # the probe used the same prefix as the run (one prefix, D2)
+    # the probe used the same prefix as the run (one prefix, D2); `--` then separates the test (fix round 1, G4)
+    assert sandbox[-len(TEST_ARGV) - 1] == "--"
     assert b.sandbox and all(
-        c[: len(sandbox) - len(TEST_ARGV)] == sandbox[: -len(TEST_ARGV)] for c in b.sandbox
+        c[: len(sandbox) - len(TEST_ARGV) - 1] == sandbox[: -len(TEST_ARGV) - 1] for c in b.sandbox
     )
 
 
@@ -419,8 +427,11 @@ def test_test_profile_denies_protected_worktree_paths(
     table = next(
         a for a in b.runs[0]["argv"] if a.startswith("permissions.project-worker.filesystem=")
     )
-    for name in (".agents", ".git", ".gemini", ".claude", ".codex"):
+    for name in (".gemini", ".claude", ".codex"):
         assert cb.toml_string(str(b.ws / name)) + '="deny"' in table
+    # fix round 1 (b): readable, never writable, in the test sandbox
+    for name in (".agents", ".git"):
+        assert cb.toml_string(str(b.ws / name)) + '="read"' in table
 
 
 # 13 ----------------------------------------------------------------------------------------------------------

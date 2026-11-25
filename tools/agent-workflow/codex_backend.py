@@ -768,6 +768,20 @@ def filesystem_table(cx: Mapping[str, Any]) -> str:
     return "{" + ",".join(entries) + "}"
 
 
+# safety-bound (T-AGYBUILD fix round 1 (b), PM decision): the only leaf names a `"read"` filesystem entry may name
+# (a `FileSystemAccessMode` of Codex 0.172.0, note N215): agent and Git state an agy builder's tests may read but
+# never write. A path with a `.secrets` component is never one of them.
+SANDBOX_READ_ONLY_NAMES = (".agents", ".git", "AGENTS.md", "CLAUDE.md", "GEMINI.md")  # on-disk case
+SANDBOX_READ_ONLY = frozenset(n.casefold() for n in SANDBOX_READ_ONLY_NAMES)
+
+
+def _read_only_entry(path: object, access: object) -> bool:
+    if access != "read" or not isinstance(path, str):
+        return False
+    parts = [p.casefold() for p in re.split(r"[\\/]", path) if p]
+    return bool(parts) and parts[-1] in SANDBOX_READ_ONLY and ".secrets" not in parts
+
+
 def permission_overrides(cx: Mapping[str, Any]) -> list[str]:
     """`-c` values that define the effective permission profile (never `--sandbox`: it replaces the profile)."""
     require_stored_codex(cx)
@@ -864,7 +878,9 @@ def check_override(
             isinstance(table, dict)
             and bool(table)
             and all(
-                _deny_only(access) or (path in write_grants and access == "write")
+                _deny_only(access)
+                or (path in write_grants and access == "write")
+                or _read_only_entry(path, access)
                 for path, access in table.items()
             )
         )
