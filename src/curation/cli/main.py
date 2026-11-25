@@ -253,11 +253,11 @@ def _supervise(command: Callable[[], int], *, hard: bool) -> int:
             status, notices, forced=False, ended=True, delivered=notices.drain(time.monotonic()), deadline=0.0
         )
         # An abandoned executor worker (`teardown.await_settled`) would hold the interpreter's exit join (N210).
-        # The exit record and the notice writer are written above; `_exit` skips every `atexit` handler, so the
-        # `logging` one is run first, bounded by the published cutoff (the project registers none; the skipped
-        # library ones: N210).
+        # The exit record and the notice writer are written above; `_exit` skips every `atexit` handler and every
+        # stdio flush, so `_flush_outputs` runs first, bounded by the published cutoff (the project registers no
+        # handler; the skipped library ones: N210; the stream buffers: T-GPUSTART K3).
         if teardown.abandoned():
-            _flush_logging(cancel.forced_deadline())
+            _flush_outputs(cancel.forced_deadline())
             _exit(status)
         if any(
             child.state != cancel.START_FAILED
@@ -268,6 +268,7 @@ def _supervise(command: Callable[[], int], *, hard: bool) -> int:
             )
             for child in cancel.children.snapshot()
         ):
+            _flush_outputs(cancel.forced_deadline())
             _exit(status)
     cancel.end()
     with _LOCK:
@@ -303,24 +304,36 @@ def _hard_end(exc: BaseException, body: Body) -> NoReturn:
         delivered=delivered,
         deadline=deadline,
     )
-    _flush_logging(deadline)
+    _flush_outputs(deadline)
     _exit(oc.EXIT_REFUSED)
     raise AssertionError("unreachable: os._exit returned")  # only a labelled test seam returns
 
 
-def _flush_logging(deadline: float) -> None:
-    """The `atexit` handler of `logging`, which `_exit` skips (N210), on a disposable lane (T-HANG F1).
-    `logging.shutdown` takes every handler lock and the module lock with no timeout and runs handler I/O (CPython
-    `Lib/logging/__init__.py` `shutdown`, `Handler.acquire`), so a handler held by another thread or blocked on its
-    stream must not keep the process past the published cutoff: the lane is waited for until `deadline` (absolute
-    monotonic, fixed by the caller), then the caller exits whether the flush ended, failed or is still held. A flush
-    that ends in time keeps the order record, notices, `logging`, `_exit`."""
-    lane = Body("curate-logging-flush", logging.shutdown)
-    try:
-        lane.start_disposable()
-    except BaseException:  # noqa: BLE001 - no lane, no flush: the exit must still happen
-        return
-    teardown.wait_ended([lane], deadline=deadline)
+def _flush_outputs(deadline: float) -> None:
+    """Everything `_exit` skips: the flush of `sys.stdout` and `sys.stderr` (a stream that goes to a file or a pipe is
+    block-buffered, so the outcome lines of a finished run were lost, T-GPUSTART K3) and the `atexit` handler of
+    `logging` (N210). One disposable lane per target (T-HANG F1): `logging.shutdown` takes every handler lock and
+    the module lock with no timeout and runs handler I/O (CPython `Lib/logging/__init__.py` `shutdown`,
+    `Handler.acquire`), and a stream flush blocks on a full pipe, so one held target never keeps the others or the
+    process: the lanes are waited for until the later of `deadline` (absolute monotonic, fixed by the caller) and one
+    command clock (`runtime.teardown_timeout_s`) from now, because a stop clock already spent by a slow teardown
+    must not turn the record into a loss (PM decision pending user review). Then the caller exits whether the
+    flushes ended, failed or are still held. A flush that ends in time keeps the order record, notices, streams,
+    `logging`, `_exit`."""
+    window = max(deadline, time.monotonic() + (cancel.teardown_seconds() or 0.0))
+    lanes = [
+        Body("curate-flush-stdout", lambda: sys.stdout.flush()),
+        Body("curate-flush-stderr", lambda: sys.stderr.flush()),
+        Body("curate-logging-flush", logging.shutdown),
+    ]
+    started: list[Body] = []
+    for lane in lanes:
+        try:
+            lane.start_disposable()
+        except BaseException:  # noqa: BLE001 - no lane, no flush: the exit must still happen
+            continue
+        started.append(lane)
+    teardown.wait_ended(started, deadline=window)
 
 
 def _notify(count: int, notices: cancel.Notices) -> None:
@@ -409,6 +422,8 @@ def _force(notices: cancel.Notices, restore: Callable[[], None], body: Body, *, 
     delivered = notices.drain(deadline)
     if hard:
         _publish_exit(EXIT_FORCED, notices, forced=True, ended=ended, delivered=delivered, deadline=deadline)
+        # the buffered output of the run is the evidence of what finished before the force
+        _flush_outputs(deadline)
         _exit(EXIT_FORCED)
     settled = notices.close(deadline)
     restore()

@@ -48,12 +48,6 @@ integrity:
 runtime:
   shard_size: 2000                      # [E2E] about 8 shards at the 15.9k corpus (plan 5: S2 in 4-8 shards); not measured
 
-# [SMOKE] T-GPUSTART interim GPU worker bounds for this smoke chain only (PM decision pending user review; decision 502
-# precedent of 30 s for the same wait class): NOT measured; replaced by the dev values of runs/gpustart/measure.md
-gpu_pass: {worker_start_timeout_s: 30, worker_exit_timeout_s: 30}
-concepts:
-  run: {worker_start_timeout_s: 30, worker_exit_timeout_s: 30}
-
 dedup:
   possible_dup_band: fit_from_audit     # stays a sentinel: `possible_dup` is not_run in score, no later mode reads it (T-E2E-SMOKE-4 e4.yaml)
   candidate_search:

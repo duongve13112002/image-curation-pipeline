@@ -61,15 +61,15 @@ gpu_pass:
   profiling: {sample_s: 0.5}             # T-030: nvidia-smi utilization sampling for the B0 benchmark (example value, evidence only)
   shard_timeout_s: 900                 # smoke-run resource bound
   worker_stop_s: 30                      # smoke-run resource bound
-  worker_start_timeout_s: deploy_required  # T-GPUSTART: measured on the dev machine (runs/gpustart/measure.md) before a value lands
-  worker_exit_timeout_s: deploy_required   # T-GPUSTART: measured on the dev machine (runs/gpustart/measure.md) before a value lands
+  worker_start_timeout_s: 0.3            # T-GPUSTART measured, dev machine, smoke only (N217, runs/gpustart/measure.md): max 0.203 s of 13 samples; PM decision pending user review (decision 527)
+  worker_exit_timeout_s: 12.3            # T-GPUSTART normal-close samples (decision 445 value 2.3 s) + dev `vram_check.poll_s` 10; the kill-path reap is unmeasured (N217); PM decision pending user review
   heads:
     iqa: {enabled: true, model: topiq-nr}   # decision 130: on by default; `enabled: false` skips loading the model, or point `model` at another pyiqa_metric entry
     nudenet: {run_on: {mode: all, min_nsfw_level: null}}   # T-008c: every image, because the fits (T-022) need both NSFW scores on all gold images; the CPU provider and the class mapping come from the full profile
 
 concepts:
   stats: {host_memory_gb: 4.0}           # smoke-run resource bound
-  run: {shard_timeout_s: 900, worker_stop_s: 30, worker_start_timeout_s: deploy_required, worker_exit_timeout_s: deploy_required, overlap: true, parent_threads: 2}   # smoke-run resource bounds; overlapped S3 steps (example values)
+  run: {shard_timeout_s: 900, worker_stop_s: 30, worker_start_timeout_s: 0.9, worker_exit_timeout_s: 11.0, overlap: true, parent_threads: 2}   # smoke-run resource bounds; overlapped S3 steps (example values); the two worker bounds are T-GPUSTART measured dev values (N217: start max 0.500 s, exit 1.0 s + `vram_check.poll_s` 10; PM decision pending user review)
   references:                            # T-REFINFO B4 dev-machine smoke values (example values, not measured; PM decision pending user review)
     ann:
       neighbors: 10                      # as concepts.top_k

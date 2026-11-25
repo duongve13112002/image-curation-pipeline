@@ -30,12 +30,13 @@ PINNED = {
 # Full profile identity includes the deployment clocks (decision 445 sets only the dev family) and, since decision 480,
 # the user's credential file names; measured after decision 480 with `config_hash()`. T-GPUSTART (decisions 520, 521)
 # re-measured every row with `python -B -m curation.profile <file> --project-root .` after adding the four GPU worker
-# lifecycle keys; the legacy pin below still holds once those keys are removed too (no other value moved).
+# lifecycle keys; the legacy pin below still holds once those keys are removed too (no other value moved). The two dev
+# rows moved again when the measured dev values replaced `deploy_required` and the e2elarge interim 30 s (decision 527).
 WITH_CLOCKS = {
     "configs/curation.example.yaml": "sha256:36e4ff061fcf6ff68d0b57b3f2e04d991694d64f7c20965b7b2deb21bd476ec2",
-    "configs/curation.dev.example.yaml": "sha256:661a172e4939bd4b15328d04d1e94719fc54cb3d7090c45663458d03236994ee",
+    "configs/curation.dev.example.yaml": "sha256:aad62871f5456cedcde73575de4981d6c539f33c9306f57bb72d4e0252a735ac",
     "configs/curation.server.proposal.yaml": "sha256:a5b2b03d8201446613d1a5db431c72eed9183aedebc74097ac4e9c0216451759",
-    "configs/curation.dev.e2elarge.yaml": "sha256:e79579a377bf9d6be34b631aea45db1e734a832382dc3b3c576f3331a3c15f07",
+    "configs/curation.dev.e2elarge.yaml": "sha256:5d65d8d099164391dba6b8d889ee0dac6ed3d60eae2686a1aeb5f82044bc0b1e",
 }
 GPU_LIFECYCLE = (("gpu_pass",), ("concepts", "run"))  # T-GPUSTART: blocks holding the two new keys each
 
