@@ -6,7 +6,9 @@ status: ready
 purpose: smoke
 runtime:
   # decision 472: smoke-only; 0.3 s refused the GPU worker exit in attempt 2 (S2); the run measures and records the actual teardown
-  teardown_timeout_s: 10
+  # decision 502: 10 s refused it too (seen at 10.016 s on composite_receives_single-2, VRAM release about 8-10 s
+  # from 1 s samples, tasks/active/T-002b-A6.md "Widening, step 3"); 30 s is about 3x that, smoke-only, not a measurement
+  teardown_timeout_s: 30
 input:
   sources:   # scenario sc-ecfe7ff9aab100fb as printed by the build; crawl directory of the finished build
     - {id: a6, root: data/a6-gt-split_folder-1/ground_truth/sc-ecfe7ff9aab100fb/crawl-5acc0aeddfd144c8, mode: folder, concept_csv: auto, info_root: null}
