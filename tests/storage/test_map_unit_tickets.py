@@ -70,7 +70,7 @@ def _until(condition: threading.Condition, ready: Callable[[], bool]) -> None:
 def _track(monkeypatch: pytest.MonkeyPatch, module: Any) -> threading.Event:
     """Labelled double of `module._thread`: sets the event once a producer thread (`produce`) has returned."""
     done = threading.Event()
-    real = module._thread.start_new_thread
+    real: Callable[..., int] = module._thread.start_new_thread
 
     def start(fn: Callable[..., Any], args: tuple[Any, ...]) -> int:
         if getattr(fn, "__name__", "") != "produce":
@@ -324,13 +324,19 @@ def test_a_prefetch_step_that_ends_after_the_give_up_admits_nothing(
     state = store.read_pool._state
     produced = _track(monkeypatch, layer_mod)
     release, held = threading.Event(), threading.Event()
-    source, ran, outcome = _ParkedSecondStep(), [], {}
+    source = _ParkedSecondStep()
+    ran: list[int] = []
+    outcome: dict[str, Any] = {}
     park = _SubmitPark(monkeypatch, state)
     park.used = True  # log commits only, never park
 
+    def step(i: int) -> int:
+        ran.append(i)
+        return i
+
     def consumer() -> None:
         try:
-            outcome["value"] = list(store.prefetch(source, lambda i: ran.append(i) or i))  # type: ignore[arg-type]
+            outcome["value"] = list(store.prefetch(source, step))  # type: ignore[arg-type]  # test double iterator
         except BaseException as exc:  # noqa: BLE001 - the consumer's outcome is the assertion
             outcome["error"] = exc
         finally:

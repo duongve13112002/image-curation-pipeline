@@ -9,6 +9,7 @@ fault, they are not live evidence. A harness timeout is asserted on its own and 
 
 from __future__ import annotations
 
+import _thread
 import sys
 import threading
 import time
@@ -36,6 +37,18 @@ BASE = 100.0  # test-only private-clock start
 WINDOW = 1.0  # test-only unit window
 JUMP = 2.0  # test-only private-clock advance: twice the window
 PARK = 5.0  # test-only wall bound of every harness wait
+
+
+def _record(log: list[Any], item: Any, result: Any) -> Any:
+    """Append `item` to `log`, then return `result` (a typed stand-in for `log.append(item) or result`)."""
+    log.append(item)
+    return result
+
+
+def _hold(held: threading.Event, release: threading.Event) -> bool:
+    """Signal `held`, then wait for `release` (a typed stand-in for `held.set() or release.wait(PARK)`)."""
+    held.set()
+    return release.wait(PARK)
 
 
 class _Clock:
@@ -92,7 +105,7 @@ class _Gate:
                     self.timeouts.append("producer park")
         return self.real.__enter__()
 
-    def __exit__(self, *exc: object) -> None:
+    def __exit__(self, *exc: Any) -> None:
         self.real.__exit__(*exc)
 
     def __getattr__(self, name: str) -> Any:
@@ -153,7 +166,7 @@ def test_a_prefetch_producer_stalled_past_its_phase_cutoff_is_refused_at_its_nex
     store = _store(root, posix_values, f"stall-{park_at[0]}-{park_at[1]}")
     state = store.read_pool._state
     gate = _Gate(cancel.publications, park_at)
-    real_start = layer_mod._thread.start_new_thread
+    real_start: Callable[..., int] = _thread.start_new_thread  # the module `layer` imports as `_thread`
     produced = threading.Event()
 
     def start(fn: Callable[..., Any], args: tuple[Any, ...]) -> int:
@@ -251,7 +264,7 @@ def test_a_second_take_in_one_room_wait_never_restarts_the_producer_phase(
     values_in = override(override(posix_values, "read.parallel_reads", 1), "read.prefetch_shards", 2)
     store = Storage.open(replace(settings_of(values_in), map_timeout_s=WINDOW), root, "room-retake")
     gate = _RoomGate(cancel.publications)
-    real_start = layer_mod._thread.start_new_thread
+    real_start: Callable[..., int] = _thread.start_new_thread  # the module `layer` imports as `_thread`
     produced, first_load, second_take = threading.Event(), threading.Event(), threading.Event()
 
     def start(fn: Callable[..., Any], args: tuple[Any, ...]) -> int:
@@ -347,7 +360,7 @@ def test_a_take_while_the_producer_awaits_its_head_never_bounds_the_consumer(
     values_in = override(override(posix_values, "read.parallel_reads", 1), "read.prefetch_shards", 2)
     store = Storage.open(replace(settings_of(values_in), map_timeout_s=WINDOW), root, "await-take")
     gate = _Gate(cancel.publications, ("produce", 2))  # parked before load 1's registration
-    real_start = layer_mod._thread.start_new_thread
+    real_start: Callable[..., int] = _thread.start_new_thread  # the module `layer` imports as `_thread`
     started, release, foreign = threading.Event(), threading.Event(), threading.Event()
 
     def start(fn: Callable[..., Any], args: tuple[Any, ...]) -> int:
@@ -437,7 +450,7 @@ def test_a_read_ahead_action_whose_lease_entry_comes_after_its_cutoff_never_runs
     ran: list[str] = []
     try:
         monkeypatch.setattr(Storage, "lease", lease)
-        record = store.read_ahead("late lease", lambda: ran.append("ran") or "too late", StopClock(5))
+        record = store.read_ahead("late lease", lambda: _record(ran, "ran", "too late"), StopClock(5))
         assert parked.wait(PARK), "harness timeout (not a finding): the read never reached its lease"
         clock.now = BASE + JUMP
         resume.set()
@@ -492,7 +505,7 @@ def test_a_failed_admission_or_take_leaves_the_pool_consistent_and_settles_its_f
     release, held = threading.Event(), threading.Event()
     try:
         if not fault.startswith("take"):
-            pool.submit(lambda: held.set() or release.wait(PARK))  # busy worker: a job stays queued
+            pool.submit(lambda: _hold(held, release))  # busy worker: a job stays queued
             assert held.wait(PARK)
             with state.condition:
                 setattr(state, fault.split()[0], _FailingDeque())
@@ -565,7 +578,7 @@ def test_a_cancelled_unit_whose_take_fails_never_runs_its_diagnostic_before_the_
         return real_renew(workers)
 
     try:
-        pool.submit(lambda: held.set() or release.wait(PARK))  # busy worker: both jobs stay queued
+        pool.submit(lambda: _hold(held, release))  # busy worker: both jobs stay queued
         assert held.wait(PARK)
         first = pool.enqueue(first_ticket, lambda: "first")
         assert first.cancel()
@@ -776,7 +789,7 @@ def test_a_prefetch_failure_whose_diagnostic_raises_still_fails_the_consumer(
 
     try:
         with pytest.raises(StorageError) as caught:
-            list(store.prefetch(source(), lambda i: i))  # type: ignore[arg-type]
+            list(store.prefetch(source(), lambda i: i))
         assert "injected __class__ failure" not in str(caught.value)
     finally:
         store.close()

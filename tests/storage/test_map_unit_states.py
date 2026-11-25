@@ -8,6 +8,7 @@ labelled test doubles: they impose an ordering, they are not live evidence."""
 
 from __future__ import annotations
 
+import _thread
 import itertools
 import threading
 import time
@@ -43,7 +44,8 @@ class _Clock:
     `frozen=False`, the real clock), plus a per-thread offset; every other attribute is the real module's."""
 
     def __init__(self, frozen: bool = True) -> None:
-        self.frozen, self.now, self.offset = frozen, time.monotonic(), {}
+        self.frozen, self.now = frozen, time.monotonic()
+        self.offset: dict[int, float] = {}
 
     def monotonic(self) -> float:
         base = self.now if self.frozen else time.monotonic()
@@ -67,6 +69,12 @@ def _until(condition: threading.Condition, ready: Callable[[], bool]) -> None:
         condition.wait(0.01)
 
 
+def _record(log: list[Any], item: Any, result: Any) -> Any:
+    """Append `item` to `log`, then return `result` (a typed stand-in for `log.append(item) or result`)."""
+    log.append(item)
+    return result
+
+
 def _park_once(before: Callable[[threading.Condition], None], after: Callable[[], bool]) -> Any:
     """Labelled double of `cancel.wait_due`: the owner's first wait runs `before` (the test's ordering), then sleeps
     until `after()` holds, modelling a delayed wake; every later wait is the real one."""
@@ -86,7 +94,7 @@ def _park_once(before: Callable[[threading.Condition], None], after: Callable[[]
 def _track_producer(monkeypatch: pytest.MonkeyPatch) -> threading.Event:
     """Labelled double of `pool._thread`: sets the event once an ordered map's producer thread has returned."""
     done = threading.Event()
-    real = pool_mod._thread.start_new_thread
+    real: Callable[..., int] = _thread.start_new_thread  # the module `pool` imports as `_thread`
 
     def start(fn: Callable[..., Any], args: tuple[Any, ...]) -> int:
         if getattr(fn, "__name__", "") != "produce":
@@ -136,7 +144,7 @@ def test_an_ordered_map_item_whose_queue_expired_never_runs_after_later_worker_p
         with monkeypatch.context() as patch:
             patch.setattr(cancel, "wait_due", _park_once(before, lambda: not pool._state.borrows))
             with pytest.raises(Unsettled, match="expired in the queue"):  # 5c13dad7: returned ['too late']
-                pool.map(lambda i: ran.append(i) or "too late", [0])
+                pool.map(lambda i: _record(ran, i, "too late"), [0])
         assert ran == []
     finally:
         release.set()
@@ -223,7 +231,7 @@ def test_a_read_ahead_whose_queue_expired_never_runs_after_later_worker_progress
     try:
         store.read_pool.submit(_hold, held, release)
         assert held.wait(5)
-        record = store.read_ahead("latched read", lambda: ran.append("ran") or "too late", StopClock(5))
+        record = store.read_ahead("latched read", lambda: _record(ran, "ran", "too late"), StopClock(5))
         with monkeypatch.context() as patch:
             patch.setattr(cancel, "wait_due", _park_once(before, lambda: record.finished))
             with pytest.raises(Unsettled, match="expired in the queue"):  # 5c13dad7: returned 'too late'
@@ -255,7 +263,7 @@ def test_a_prefetch_load_whose_queue_expired_never_runs_after_later_worker_progr
             idle = lambda: not state.jobs and not state.running  # noqa: E731 - the load ran or was refused
             patch.setattr(cancel, "wait_due", _park_once(before, idle))
             with pytest.raises(Unsettled):  # 5c13dad7: delivered ['too late']
-                list(store.prefetch([0], lambda i: ran.append(i) or "too late"))
+                list(store.prefetch([0], lambda i: _record(ran, i, "too late")))
         assert ran == []
     finally:
         release.set()
@@ -293,7 +301,7 @@ def test_a_prefetch_source_step_that_overran_its_window_is_refused(
     delivered: list[int] = []
     try:
         with pytest.raises(StorageError) as info:
-            for value in store.prefetch(_OverrunStep(clock), lambda i: loaded.append(i) or i):  # type: ignore[arg-type]
+            for value in store.prefetch(_OverrunStep(clock), lambda i: _record(loaded, i, i)):  # type: ignore[arg-type]  # test double iterator
                 delivered.append(value)
         assert "overran" in _text(info.value)
         assert 1 not in loaded and 1 not in delivered  # the overrun step's item is never scheduled
