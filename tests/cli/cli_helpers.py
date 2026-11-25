@@ -45,4 +45,5 @@ def write_ready(root: Path, over: dict[str, Any] | None = None, name: str = "rea
     return write_child(root, {**filled, **(over or {})}, name)
 
 
-VLM_DIGEST, VLM_USE = "vlm.stage.calibration_sha256", "vlm.stage.calibration_use"  # test-only: the profile keys
+# test-only: the profile keys
+VLM_DIGEST, VLM_USE = "vlm.stage.calibration_sha256", "vlm.stage.calibration_use"
