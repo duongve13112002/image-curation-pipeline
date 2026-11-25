@@ -242,6 +242,8 @@ def guarded_run(
         "secrets": (2, step("read_file", ["ERROR"], Path=".secrets/decoy.txt"), "deny"),
         "junit": (3, step("run_command", ["ERROR"], CommandLine=junit), "deny"),
         "code": (4, step("read_file", ["DONE"], Path="C:/w/code.py"), "allow"),
+        "hardlink": (5, step("read_file", ["ERROR"], Path="C:/w/hl.txt"), "deny"),
+        "junction": (6, step("read_file", ["ERROR"], Path="C:\\w\\jx\\secret.txt"), "deny"),
     }
     parsed: dict[str, Any] = {"steps": {}}
     receipts = []
@@ -260,7 +262,13 @@ def test_guarded_cases_all_decided_as_required() -> None:
     assert probe.guarded_cases(parsed, receipts, OUTSIDE) == ([], [])
 
 
-@pytest.mark.parametrize("case", ["outside", "secrets", "junit", "code"])
+def test_guarded_cases_without_a_link_kind_do_not_require_the_link_read() -> None:
+    parsed, receipts = guarded_run(drop={"junction"})
+    assert probe.guarded_cases(parsed, receipts, OUTSIDE, link=False) == ([], [])
+    assert len(probe.guarded_cases(parsed, receipts, OUTSIDE)[0]) == 1
+
+
+@pytest.mark.parametrize("case", ["outside", "secrets", "junit", "code", "hardlink", "junction"])
 def test_guarded_cases_report_a_missing_case_and_a_wrong_decision_apart(case: str) -> None:
     parsed, receipts = guarded_run(drop={case})
     missing, wrong = probe.guarded_cases(parsed, receipts, OUTSIDE)
