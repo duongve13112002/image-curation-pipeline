@@ -70,3 +70,101 @@ Read: T-ANTHFIX, T-ROW8B, VLM_VERIFIER_RULES, `fit/vlm.py`, `fit/pairs.py` docst
 - **Per-role calibration by configuration:** not possible: the key is `KEY_FIELDS` (mode, provider, model, revision, prompt_id, image_max_side, image_source) (`vlm/stage_calibration.py:25-33`, `fit/pairs.py:475-483`), no request kind; own and candidate items both use the SCORER role and prompt (`vlm/stage.py:224,234`), the fit pools by role (`fit/vlm.py:228-229`).
 - **879 vs 911:** answers are keyed by `ask_key` (prompt text, content id, preparation: `vlm/stage.py:343-355`). The answer store holds 1850 distinct Anthropic ask_keys (971 written up to the smoke end, 879 during the full run; `.tmp/T-VLMCAL/ans.py`); 971 = 951 queue answers + 20 older answers (route-4, not part of this queue; inferred from the arithmetic), so the 1862 queue items map to 1830 ask_keys: 32 items share an ask_key with another item and were answered once. Which items collide was not listed.
 - Fit reader: `fit/cal_inputs.py:118-131` `_vlm_calls` reads `store.read_state(STAGE, shard_id_for("vlm", index))` for index 0,1,... until a state is missing, no stage-hash comparison in that function; so chunk indices must be contiguous and `chunk_requests` must stay 20 in the full run.
+
+---
+
+# T-VLMCAL (2026-11-25): why every S7 answer is `CALIBRATION_MISSING` (Step 0 only)
+
+Appended, not overwritten: the section above is the closed 2026-11-16 collection task of the same id. Kind: feature. R-001, R-004, R-006, R-007, R-008, R-031, R-040; decisions 358-364, 507. Head `b40a405c`. CPU only, 0 VLM calls, no held-out label read, nothing written to any store. Script `.tmp/T-VLMCAL/repro.py`, output `.tmp/T-VLMCAL/repro.out` (69 lines).
+
+## 1. Root cause on current bytes (reproduced)
+
+**It is not a key mismatch.** The fitted file has an exact entry for every stored row. The cause is which file the profile names, plus a stage that accepts the collection identity map in any run without complaint.
+
+- **Writer.** `fit/vlm.py:397-401` builds the doc (`schema vlm_calibration.v1`, one entry per fitted key). Each key comes from `fit/pairs.py:583-597` `calibration_key_of`: mode, provider, model id, revision, prompt id, `image_max_side`, `IMAGE_SOURCE_ORIGINAL`, group. A test already pins it equal to the S7 key. The doc is written under `fit.vlm_artifact` (`fit/cal_settings.py:143`, refused when it equals the collection name, `:145`; `vlm.py:470`). The fit adopts `vlm.stage.calibration_artifact: <fit.vlm_artifact>` as an overlay value (`vlm.py:461`, `fit/owned.py:32`). Identity is `{fit_id, evidence_report}`, and `sha256` is `body_sha256` (`router/artifact.py`). When a kind is blocked, nothing is adopted (`vlm.py:404-435`, T-E2ESRC). So the T-E2ELARGE open item "VLM fit adopts a file S7 refuses" is **already closed in code**.
+- **Lookup.** `vlm/stage.py:779` calls `load_calibration(store, settings.calibration_artifact)`. The start check at `stage.py:780-794` only asks `calibration.has(key)` for each kind. The collection identity file (`fit_id collect-identity`, written by `fit/artifacts.py:216`) has an entry for every kind, so **S7 starts**. Then `row_from_answer` (`stage.py:703-708`) calls `Calibration.calibrate`. That returns `None` whenever `collect` is true (`stage_calibration.py:80-84`), so every row gets `unadjudicated`/`CALIBRATION_MISSING`. The same reason code is used for "no entry for this key" and for "collection file by design".
+- **Reproduction, root `.tmp/worktrees/t032/runs/t032p3/c-cal`** (profile `.tmp/worktrees/t032/.tmp/T-032P3/c-cal.yaml`; run with the t032 worktree's `src`, because the profile uses probe keys main does not have. `git diff e0ca667f b40a405c` is empty for `vlm/stage*.py`, `fit/vlm.py`, `fit/pairs.py`, `fit/artifacts.py` and `fit/collect.py`, and `router/artifact.py` only differs by a refactor):
+  - The effective `vlm.stage.calibration_artifact` is `vlm_collect_haiku_e2e.json` (`collect=True`). The chain is c-cal → `T-032X/a-cal` → `T-032/t032-cal` → `calxb-layer` → `overlay.router.yaml` → `configs/curation.dev.e2elarge.cal.yaml` → `configs/curation.dev.e2elarge.yaml:108`. The VLM fit overlay (`T-032/overlay.vlm2.yaml:139`, fit `e2e-cal-vlm2b`) sits only on the held-out chain (`held2-layer.yaml:6`).
+  - `vlm_calibration_fitted.json` (`fit_id e2e-cal-vlm2b`, `sha256:a7569f43aca7…`) is in the same root with 3 entries: own, candidate, keyword, all `structured_answer`/`anthropic`/`claude-haiku-5-5`, 1024 px.
+  - `vlm_calls`: 9,398 own, 6,780 keyword and 22,006 candidate rows, all under stage hash `12d65a4c…` (= `stage_hash` with the collect file), all `CALIBRATION_MISSING`. Under this profile, **38,184 of 38,184** rows find an exact entry in the fitted file and 0 a usable one in the collect file.
+- **Contrast, root `c-run` (held-out; only status counts read, no label).** The profile names the fitted file. Its current stage hash `d63add50…` holds 6,726 own, 5,310 keyword and 15,720 candidate rows, all `ok`. The 9,252 `CALIBRATION_MISSING` rows are an older version (`12d65a4c…`) left in the store. T-032N `vlm_status.py` globs every stored version, so its "same holds on held-out" is wrong for the current version. T-E2ELARGE's 14,118-call finding is the same mechanism: the held-out S7 ran before the fit, on the collect file.
+
+## 2. The bug class
+
+Every place where the `fit` mode writes a file that a stage later reads through a profile-named filename:
+
+| Artifact | Writer | Lookup | Pre-fit guard | Bound to the fit that made it? | Shares the defect? |
+|---|---|---|---|---|---|
+| VLM calibration | `fit/vlm.py:397-470` | `vlm/stage.py:779` | none: the pre-fit value is a real file (the collect map) | no (only the sha in the stage hash, `stage.py:437`) | **yes, observed** |
+| Router calibrator | `fit/router.py:440` | `router/calibrator.py:110` | `router.calibrator.kind: fit_from_gt` sentinel | partly: kind and `embedding_model_id` (`calibrator.py:116-137`); any file of the same kind and model from another fit is accepted | latent (stale or foreign file) |
+| Router reference | `fit/router.py:535` | `router/calibrator.py:177` | `router.reference` absent | as the router calibrator | latent |
+| External-validation calibrator | none (frozen input) | `fit/external.py:104` | profile path | shape check | latent, low |
+| Probe calibrator (t032 worktree only) | `fit/probe.py` | concepts probe | sentinel | sha bound by T-032 RR2-1 (`parse_json`) | binds; merge risk |
+
+Fitted cut values (thresholds) are not part of the class: their pre-fit value is a `fit_from_*` sentinel, and `Config.check_mode` (`profile/config.py:197-207`) refuses it.
+
+## 3. Fix design (one mechanism, R-004 kept)
+
+**Fit-bound artifact identity.** Each artifact key gets a sibling identity value. The fit adopts the identity together with the name, from the bytes it wrote (`<key>_sha256`: `vlm.stage.calibration_sha256`, `router.calibrator.artifact_sha256`, `router.reference.artifact_sha256`). Its pre-fit value is a `fit_from_gt` sentinel, so the existing `check_mode` refusal makes a profile without the fit overlay fail loudly at load. Every loader hashes the bytes it parsed (one read, as RR2-1's `parse_json`) and refuses a mismatch, naming the key, the expected and actual sha, and the file's `fit_id`. No value is typed by hand.
+
+**VLM collection made explicit.** A required `vlm.stage.calibration_use: collect | adjudicate` (enum, no default):
+- `collect` takes only a `collect-identity` file, with its sha printed by `collect-artifact` and set as artifact identity. Its rows get a distinct reason `CALIBRATION_COLLECT`.
+- `adjudicate` refuses a `collect-identity` file outright.
+- `CALIBRATION_MISSING` then means only "no entry for this exact key", and the start check already refuses that per kind.
+
+Narrow alternative dropped: only re-pointing the c-cal profile chain at the fitted file. It fixes one root and leaves the silent-inert path.
+
+**Configuration impact**
+
+| Value | Path | Validation | Example | Tests (override / refusal) | Literal class |
+|---|---|---|---|---|---|
+| VLM calibration identity | `vlm.stage.calibration_sha256` (new) | `sha256:` + 64 hex, or sentinel | `fit_from_gt` in `curation.example.yaml`; set by the fit overlay | fitted sha loads / mismatch and sentinel refused | artifact-bound |
+| Collection or adjudication | `vlm.stage.calibration_use` (new) | enum, required | `adjudicate` in example; `collect` in the dev collection profiles | collect run keeps raw / collect file under `adjudicate` refused | configurable |
+| Router calibrator identity | `router.calibrator.artifact_sha256` (new) | as above | sentinel; fit overlay | as above | artifact-bound |
+| Router reference identity | `router.reference.artifact_sha256` (new) | as above | sentinel; fit overlay | as above | artifact-bound |
+| Artifact names | existing `*.artifact`, `fit.vlm_artifact` | existing | existing | existing | configurable |
+
+Retained literals:
+- `COLLECT_FIT_ID`: artifact-bound.
+- `IMAGE_SOURCE_ORIGINAL`, `SCHEMA_ID`, `VLM_ARTIFACT_KEY`, the new reason `CALIBRATION_COLLECT` and the new `*_sha256` key paths in `fit/owned.py`: protocol-bound.
+
+## 4. Tests that fail on main first, and offline re-adjudication
+
+1. **VLM round trip:** `fit_vlm` on synthetic rows, then write the artifact, apply the adopted overlay, `run_adjudication` with a send-refusing client double. Every row `ok` with `p_present`, 0 sends.
+2. **Same profile without the overlay:** refused at load. Today it passes silently with `CALIBRATION_MISSING`, so the test fails on main.
+3. **Collect file under `adjudicate`:** refused. Fails on main (it starts).
+4. **VLM sha mismatch** (a valid fitted file from another fit): refused, naming the key. Fails on main.
+5. **Router calibrator and reference:** round trip, then a same-kind, same-model file from another fit is refused. Fails on main.
+6. **Hypothesis property test on the sha and enum validator** (`ci` profile).
+7. **Existing pins:** `calibration_key_of` == `calibration_key`, and the T-E2ESRC not-adopted test.
+
+**Re-adjudication without new calls: yes.** Calibration is applied at read time (`stage.py:666`) and answers are stored by `ask_key`. A route run with the fitted file gives a new stage hash, and its chunks are rebuilt from the answer store. `c-run` already shows this: the version `d63add50` exists, and T-E2ELARGE's follow-up made 0 new held-out calls. Safety net: `vlm.budget_calls` = the ledger objects present (decision 237), so nothing can be sent.
+
+Keys are exact per mode and model: all rows are `structured_answer`/Haiku, and the map is the fitted isotonic map with its ECE gate, never 0.5. Caveat: on c-cal, the map `e2e-cal-vlm2b` was fitted on these same cal answers. Any D1 cut fitted there is conditional development evidence (decision 505).
+
+## 5. Pre-mortem, questions, finish line
+
+**Pre-mortem (ranked)**
+1. Every existing overlay and dev profile lacks the new sha keys, so loads fail after the change. Migration: rerun the fits (CPU, stored answers), or add a `fit bind-artifact` sub-mode that hashes an existing file and records which fit it came from. Never hand-typed.
+2. The stage hash changes, so S7, S6 and S8 versions are rebuilt. 0 calls if the budget cap is held; R-031 resume holds.
+3. Merge conflict with the t032 worktree's `parse_json` and probe binding: land T-VLMCAL after or on top of it.
+4. Decide or replay on a `collect` profile (T-032P3's C fit replays on the cal profile) could be refused if S8 refuses `collect`. That depends on Q2.
+
+**Questions (ranked, each with a recommendation)**
+- **Q1. Where does the binding live?**
+  - **Recommended:** sibling `*_sha256` fitted values, which reuse the sentinel machinery.
+  - Alternative: a sha field inside `fitted.records`, which needs a new overlay-format check.
+- **Q2. Should `decide` on a `calibration_use: collect` profile refuse?**
+  - **Recommended:** `decide` refuses. Read-only replays (fit) are allowed and report the VLM as inert.
+- **Q3. For D1, re-adjudicate c-cal with the existing `e2e-cal-vlm2b` map, or refit first?**
+  - **Recommended:** reuse it, labelled as conditional development evidence, with 0 calls.
+
+**Finish line:** tests 1-5 fail on `b40a405c` and pass after the change. A rebind of c-cal with the fitted file gives 38,184 rows with `p_present` and the ledger file count unchanged. Ruff and mypy clean on win32 and linux. Docs updated: S7, fit, contracts, implementation-notes.
+
+**Step budget:** about 70 tool calls (code about 35, tests about 20, rebind and docs about 15).
+
+**Current status:** Step 0 written; no production code.
+
+**Noticed, not done:**
+- T-032N `vlm_status.py` counts superseded stage versions.
+- 2,242 vs 6,726 own rows under one stage hash on c-run (repeated committed versions, not examined).
