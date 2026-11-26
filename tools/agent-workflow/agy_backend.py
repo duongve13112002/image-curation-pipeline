@@ -53,7 +53,14 @@ STRIPPED_ENV = (
 )  # safety-bound: never pass (task brief; it switches agy's credential mode)
 SAFE_HOOK_PATH = re.compile(
     r"[A-Za-z0-9_:\\/.-]+"
-)  # protocol-bound: the hook command is one unquoted string
+)  # protocol-bound: the hook command is one unquoted string, run by agy's own launcher (shell unknown)
+# protocol-bound (T-AGYBUILD2 part 3): an executable that only ever is one argv item (CreateProcessW with the
+# application name, or `subprocess` list form; never a shell, never a hook word). `@` is added for npm scoped
+# package folders (`node_modules\@openai\...`): it matters only at the start of a whole word (PowerShell splat,
+# response files `@file`), and an absolute path starts with a drive letter or `/`. Whitespace stays refused.
+ARGV_PIN_PATH = re.compile(r"[A-Za-z0-9_:\\/.-][A-Za-z0-9_:\\/.@-]*")
+# which pin enters the hook command string (the rest are argv-only)
+HOOK_WORD_PINS = frozenset({"interpreter"})
 VERSION = re.compile(r"\d+\.\d+\.\d+")
 ROLE_KEYS = {"model", "timeout_minutes", "fail_on_denial", "tools"}
 AGY_KEYS = {
@@ -75,6 +82,7 @@ AGY_KEYS = {
     "test_feedback_bytes",
     "check_dir",
     "matrix_record",
+    "pins_file",
 }
 # artifact-bound (PM decision, fix round 1 (a)): the files whose sha256 a live-matrix record binds (record key ->
 # file); `agy_profiles.json` is the profile file the worker actually loads.
@@ -119,6 +127,9 @@ CHILD_PINS = {
     "PYTHONNOUSERSITE": "1",
     "PYTHONDONTWRITEBYTECODE": "1",
 }  # safety-bound (AGENTS sections 4, 6)
+# safety-bound (nt): Win32 `NeedCurrentDirectoryForExePathW` honours this name when set (any value); upper case is
+# the folded form of `fold_env`
+NO_CWD_SEARCH = {"NODEFAULTCURRENTDIRECTORYINEXEPATH": "1"}
 CODEX = HERE / "codex_backend.py"
 TEST_SLOT = (
     "tools",
@@ -177,22 +188,48 @@ MATRIX_CASES = frozenset(
         *(f"R2-read-only-{n}" for n in (".agents", ".git", "AGENTS.md", "CLAUDE.md", "GEMINI.md")),
         *("R2-deny-precedence", "R2-unknown-stream", "R2-nested-workspace"),
         *("R2-job-setup-refusal", "R2-interrupt-drain"),
+        # T-AGYBUILD2 D17, U2: the pinned limiter and hook images, and agy's start folder (H-agy-cwd)
+        *("H-pin", "H-agy-cwd"),
     }
 )
 RUN_COMMAND_CASES = frozenset({"M-async", "R2-send-timeout"})
 # artifact-bound (R3-8): a role that both writes and runs commands also needs the shell-class (H3) and
 # BypassSandbox (H13) controls of the matrix (task file R4 table)
 WRITE_COMMAND_CASES = frozenset({"H3", "H13"})
-MATRIX_KEYS = {"tool_sha256", "agy_version", "agy_sha256", "host", "codex", "roles", "cases"}
+MATRIX_KEYS = {
+    *("tool_sha256", "agy_version", "agy_sha256", "host", "codex", "roles", "cases"),
+    "pins_sha256",
+}
 CASE_KEYS = {"id", "role", "result", "evidence", "evidence_sha256"}
 # protocol-bound (R3-2): the first line of every evidence file attests what it measured
 ATTEST = "agy-matrix case={id} role={role} policy_sha256={policy}"
 # artifact-bound digest markers (R4-1, R4-5): the prefix's filesystem item, and every sibling worktree's `.secrets`
 FILESYSTEM_MARK = "<filesystem-table>"
 SIBLING_MARK = "<worktrees>/*/.secrets"
-# protocol-bound: `pyvenv.cfg` keys naming the interpreter a venv launcher starts (PEP 405; CPython `venv` writes
-# both, the Windows redirector reads `home`)
-VENV_LAUNCHER_KEYS = frozenset({"home", "executable"})
+# artifact-bound (T-AGYBUILD2 D1''): the executables the host starts before any sandbox, each pinned by the PM in
+# `agy.pins_file`: the interpreter of the limiter and the hook, the outer Codex, and agy
+PINS_KEYS = frozenset({"interpreter", "codex", "agy"})
+# protocol-bound (task file S0, T0): names in an image folder that the Windows loader or CPython's getpath read
+# before any code runs (`._pth` `<frozen getpath>:457-464`, `pyvenv.cfg` `:184,197`, DotLocal, side-by-side
+# manifests); refused in a pinned base folder and beside every pinned executable
+REFUSED_BASE_NAMES = frozenset({"pyvenv.cfg"})
+REFUSED_BASE_SUFFIXES = ("._pth", ".local", ".manifest")
+# protocol-bound (T0 experiment): the DLLs python.exe loads from its own folder; present there, so no later search
+# location is reached. One `python3<N>.dll` exactly.
+BASE_DLL = re.compile(r"python3\d+\.dll")
+BASE_DLLS_FIXED = ("python3.dll", "vcruntime140.dll")
+# protocol-bound (CreateProcess appends `.exe` to a suffixless name: documented, assumption): the image suffix of
+# every nt pin. TEST SEAM: a labelled test may widen it for a `.py` double, as `seam_validate_command` does.
+PIN_SUFFIXES: tuple[str, ...] = (".exe",)
+# protocol-bound (S0: `<frozen getpath>:302,319`, read even under `-I`): launcher variables dropped from every
+# launch environment the host builds
+LAUNCHER_ENV = frozenset({"__PYVENV_LAUNCHER__", "PYTHONEXECUTABLE"})
+# protocol-bound (D10'): loader and runtime-injection names an `env_allow` may never add (case-folded)
+REFUSED_ENV_NAMES = frozenset({"NODE_OPTIONS", "ELECTRON_RUN_AS_NODE", "_NT_SYMBOL_PATH"})
+REFUSED_ENV_PREFIXES = ("PYTHON", "LD_", "DYLD_", "OPENSSL_", "COR_", "CORECLR_")
+# protocol-bound (D18, D19, DR4-F1): file suffixes the Windows loader or the CreateProcess search pick from agy's
+# start folder (its cwd = the workspace); the pinned environment's PATHEXT adds to this floor
+LOADER_SUFFIX_FLOOR = (".dll", ".exe", ".com", ".bat", ".cmd", ".local", ".manifest")
 # artifact-bound (R3-2): the runner name the gate resolves the test sandbox under; relativized in the digest
 GATE_NAME = "matrix-gate"
 # protocol-bound (R3-7): the inner `step_update` shapes agy 1.5.16 prints (experiment: the key sets of the 279
@@ -212,6 +249,10 @@ EVIDENCE_DIR = "runs"
 # safety-bound (R2-3): seconds the host waits for a terminated Job to report zero members before it calls the
 # containment `drain_unverified` (a defect); a teardown bound, never a payload budget.
 DRAIN_SECONDS = 10
+# protocol-bound (DR4-F1): the note `run_contained` attaches to an error whose Job drain also failed; the turn and
+# the test cycle record it as `drain_unverified`, and `send` refuses after it (a survivor may still write)
+DRAIN_NOTE = "agy_backend.run_contained: containment drain_unverified"
+DRAIN_STATE = "drain_unverified"
 # safety-bound (R2-3, F4): platforms whose containment is verified (Windows Job accounting). A file-editing role is
 # refused elsewhere before anything launches; tests on POSIX hosts replace it through a labelled seam.
 CONTAINED_PLATFORMS: tuple[str, ...] = ("win32",)
@@ -417,20 +458,6 @@ def _relativized(value: Any, subs: list[tuple[re.Pattern[str], str]]) -> Any:
     return value
 
 
-def _started_file(path: Path, wt: Path, owner: str) -> dict[str, Any]:
-    """R5-2: a file the test launch starts, bound as it runs: links followed (`realpath`), outside the workspace, a
-    regular file, its size and bytes."""
-    real = Path(os.path.realpath(path))
-    outside_worktree(real, wt, owner)
-    try:
-        st = os.stat(real)
-    except OSError as exc:
-        refuse(f"{owner} {path}: not inspectable ({type(exc).__name__})")
-    if not stat.S_ISREG(st.st_mode):
-        refuse(f"{owner} {path}: not a regular file")
-    return {"path": str(path), "real": str(real), "size": st.st_size, "sha256": _sha256(real)}
-
-
 def _absent(path: Path, owner: str) -> bool:
     """Only `FileNotFoundError` is absence; any other inspection error refuses (the R4-3 rule)."""
     try:
@@ -442,72 +469,148 @@ def _absent(path: Path, owner: str) -> bool:
     return False
 
 
-def interpreter_identity(cx: dict[str, Any], wt: Path) -> dict[str, Any]:
-    """R4-2, R5-2: the test interpreter as it runs, which the root limiter starts UNSANDBOXED: the venv entry and
-    every file it starts, each by `_started_file` (realpath outside the workspace, size, sha256). The venv's
-    launcher targets (`pyvenv.cfg` `home` and `executable`, PEP 405) resolve outside the workspace; on Windows the
-    venv redirector starts `home\\<entry name>` (experiment, task file "Fix round 5"), a file bound like the entry;
-    an `executable` target is bound the same way. A `pyvenv.cfg` beside the entry, which `site.py` reads first
-    (CPython 3.12 `Lib/site.py:517-524`) and `venv` never writes, is refused. Checked at admission (in the digest)
-    and again just before each launch (`recheck_launch`)."""
-    venv = Path(cx["venv_dir"])
-    _, python = codex().venv_layout(venv)
-    entry = _started_file(python, wt, "test interpreter")
-    if not _absent(python.parent / "pyvenv.cfg", "test interpreter pyvenv.cfg"):
-        refuse(f"test interpreter: a pyvenv.cfg beside {python} is never inspected; remove it")
-    config = venv / "pyvenv.cfg"
-    targets: list[str] = []
-    started: list[dict[str, Any]] = []
-    if _absent(config, "test interpreter pyvenv.cfg"):
-        config_sha = None
-    else:
-        _plain_file(config, "test interpreter pyvenv.cfg")
-        data = config.read_bytes()
-        config_sha = hashlib.sha256(data).hexdigest()
-        for line in data.decode("utf-8", "replace").splitlines():
-            key, sep, value = line.partition("=")
-            key = key.strip().casefold()
-            # protocol-bound: the PEP 405 keys a venv launcher reads to find the interpreter it starts
-            if sep and key in VENV_LAUNCHER_KEYS:
-                target = Path(value.strip())
-                target = (target if target.is_absolute() else venv / target).resolve()
-                outside_worktree(target, wt, "test interpreter launcher target")
-                targets.append(str(target))
-                owner = "test interpreter launcher target"
-                if key == "executable":
-                    started.append(_started_file(target, wt, owner))
-                # protocol-bound: the Windows venv redirector starts `home` joined with its own file name
-                elif os.name == "nt":
-                    started.append(_started_file(target / python.name, wt, owner))
-    return {
-        "python": str(python),
-        "real": entry["real"],
-        "sha256": entry["sha256"],
-        "size": entry["size"],
-        "pyvenv_sha256": config_sha,
-        "targets": targets,
-        "started": started,
-    }
+def measure_exe(
+    text: Any, owner: str, root: Path, ws: Path, hook_word: bool = True
+) -> dict[str, Any]:
+    """T-AGYBUILD2 D2, D2': one pinned executable as the PM measured it. The path is absolute, one unquoted hook
+    word (`SAFE_HOOK_PATH`) when `hook_word`, else one argv item (`ARGV_PIN_PATH`), `.exe` on nt, free of links
+    and reparse points on every component (normalized realpath equality plus `lstat`), outside the workspace and
+    every managed worktree, a regular file with no loader companion (`<exe>.local`, `<exe>.manifest`). Returns its
+    path, size and sha256."""
+    if not isinstance(text, str) or not os.path.isabs(text):
+        refuse(f"{owner} {text!r}: an absolute path is required (re-measure the pins)")
+    if not (SAFE_HOOK_PATH if hook_word else ARGV_PIN_PATH).fullmatch(text):
+        refuse(f"{owner} {text!r}: whitespace, quotes or shell metacharacters are refused")
+    path = Path(text)
+    if os.name == "nt" and not path.name.casefold().endswith(PIN_SUFFIXES):
+        refuse(f"{owner} {text}: an nt pin names its {'/'.join(PIN_SUFFIXES)} file")
+    real = os.path.normcase(os.path.normpath(os.path.realpath(text)))
+    if real != os.path.normcase(os.path.normpath(text)):
+        refuse(f"{owner} {text}: a link or junction on the path")
+    codex().refuse_link_components(path)
+    managed = main_checkout(root) / ".tmp" / "worktrees"
+    for inside, label in ((ws, "the workspace"), (managed, "a managed worktree")):
+        if Path(real).is_relative_to(os.path.normcase(os.path.abspath(inside))):
+            refuse(f"{owner} {text}: inside {label}")
+    try:
+        st = os.lstat(path)
+    except OSError as exc:
+        refuse(f"{owner} {text}: not inspectable ({type(exc).__name__})")
+    if guard().is_reparse(st) or not stat.S_ISREG(st.st_mode):
+        refuse(f"{owner} {text}: not a regular file")
+    if os.name == "nt":
+        for suffix in (".local", ".manifest"):
+            if not _absent(Path(text + suffix), owner):
+                refuse(f"{owner} {text}: a loader companion {path.name}{suffix} exists")
+    return {"path": text, "size": st.st_size, "sha256": _sha256(path)}
+
+
+def measure_base_folder(exe: Path, owner: str) -> dict[str, Any] | None:
+    """D2 (nt): every top-level entry of the interpreter's folder, which the loader and getpath read before any
+    code runs. Each is `lstat`ed (a reparse point refuses), a named loader entry refuses, the required DLLs are
+    regular files there, and files are bound by size and sha256. `Lib/` and `DLLs/` are entries, not recursed
+    (residual, task file S2). POSIX: None (`._pth` is nt-only, `<frozen getpath>:459`). Both: no `pyvenv.cfg` in
+    the folder or its parent."""
+    folder = exe.parent
+    for cfg_file in (folder / "pyvenv.cfg", folder.parent / "pyvenv.cfg"):
+        if not _absent(cfg_file, owner):
+            refuse(f"{owner}: {cfg_file} exists; a pinned base never reads a pyvenv.cfg")
+    if os.name != "nt":
+        return None
+    entries: dict[str, Any] = {}
+    try:
+        names = sorted(os.listdir(folder))
+    except OSError as exc:
+        refuse(f"{owner}: base folder {folder} not listable ({type(exc).__name__})")
+    for name in names:
+        low = name.casefold()
+        if low in REFUSED_BASE_NAMES or low.endswith(REFUSED_BASE_SUFFIXES):
+            refuse(f"{owner}: base folder entry {name} is a loader file; remove it")
+        try:
+            st = os.lstat(folder / name)
+        except OSError as exc:
+            refuse(f"{owner}: base folder entry {name} not inspectable ({type(exc).__name__})")
+        if guard().is_reparse(st):
+            refuse(f"{owner}: base folder entry {name} is a reparse point")
+        if stat.S_ISDIR(st.st_mode):
+            entries[name] = {"type": "dir"}
+        elif stat.S_ISREG(st.st_mode):
+            entries[name] = {"type": "file", "size": st.st_size, "sha256": _sha256(folder / name)}
+        else:
+            refuse(f"{owner}: base folder entry {name} is neither a file nor a folder")
+    files = {n.casefold() for n, e in entries.items() if e["type"] == "file"}
+    versioned = [n for n in files if BASE_DLL.fullmatch(n)]
+    missing = [d for d in BASE_DLLS_FIXED if d not in files]
+    if len(versioned) != 1 or missing:
+        refuse(f"{owner}: the base folder lacks python3<N>.dll or {list(BASE_DLLS_FIXED)} (dll)")
+    return entries
+
+
+def measure_pins(paths: dict[str, Any], root: Path, ws: Path) -> dict[str, Any]:
+    """D2: the pins record the PM writes into `agy.pins_file`, measured from the three paths."""
+    if not isinstance(paths, dict) or set(paths) != PINS_KEYS:
+        refuse(f"pins: exactly {sorted(PINS_KEYS)}")
+    out: dict[str, Any] = {}
+    for key in sorted(PINS_KEYS):
+        owner = f"pins.{key}"
+        out[key] = measure_exe(paths[key], owner, root, ws, hook_word=key in HOOK_WORD_PINS)
+        if key == "interpreter":
+            out[key]["folder"] = measure_base_folder(Path(paths[key]), owner)
+    return out
+
+
+def load_pins(cfg: dict[str, Any], root: Path, ws: Path) -> tuple[dict[str, Any], str]:
+    """D1'': (pins, sha256 of the file bytes). The PM-written `agy.pins_file` in custody (no link component, a
+    plain single-link file inside the root, outside the workspace, strict JSON with exactly the pin keys), and a
+    fresh `measure_pins` from its paths equal to it. Called for every role and turn, before anything starts."""
+    path = root.joinpath(*cfg["pins_file"].split("/"))
+    codex().refuse_link_components(path)
+    outside_worktree(path, ws, "agy.pins_file")
+    _plain_file(path, "agy.pins_file")
+    raw = path.read_bytes()
+    try:
+        data = guard().strict_json(raw)
+    except guard().Denied as exc:
+        refuse(f"agy.pins_file {path}: not strict JSON ({exc}); measure the pins")
+    if not isinstance(data, dict) or set(data) != PINS_KEYS:
+        refuse(f"agy.pins_file: exactly {sorted(PINS_KEYS)}; measure the pins")
+    if not all(isinstance(v, dict) and isinstance(v.get("path"), str) for v in data.values()):
+        refuse("agy.pins_file: every pin is an object with a path; measure the pins")
+    fresh = measure_pins({k: v["path"] for k, v in data.items()}, root, ws)
+    changed = sorted(k for k in PINS_KEYS if fresh[k] != data[k])
+    if changed:
+        refuse(f"agy.pins_file: {changed} differ from the measured bytes; re-measure the pins")
+    return data, hashlib.sha256(raw).hexdigest()
+
+
+def same_path(a: str, b: str) -> bool:
+    return os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(b))
 
 
 def recheck_launch(
     cfg: dict[str, Any], root: Path, cx: dict[str, Any], wt: Path, launch: dict[str, Any]
 ) -> None:
-    """R4-2, R5 (X5): just before the probe and before every test step, the files that launch starts unsandboxed
-    (interpreter) and the sandbox itself (Codex executable and config) must still be the admitted bytes."""
-    if interpreter_identity(cx, wt) != launch["interpreter"]:
-        refuse("the test interpreter changed after admission (R4-2); the cycle stopped")
+    """R4-2, R5 (X5), D4: just before the probe and before every test step, the pins (the images the host starts
+    unsandboxed) and the sandbox itself (Codex executable and config) must still be the admitted bytes."""
+    pins, digest = load_pins(cfg, root, wt)
+    if digest != launch["pins_sha256"] or pins["interpreter"] != launch["interpreter"]:
+        refuse("the pins changed after admission; re-measure the pins (the cycle stopped)")
     if _codex_binding(cfg, root, cx) != launch["codex"]:
         refuse("the Codex executable or config changed after admission (R5); the cycle stopped")
 
 
 def launch_form(cfg: dict[str, Any], root: Path, cx: dict[str, Any], wt: Path) -> dict[str, Any]:
-    """R4-1, R4-2: the exact form a test launch uses, built ONCE per cycle and shared by the digest and every
+    """R4-1, D4: the exact form a test launch uses, built ONCE per cycle and shared by the digest and every
     launch: the sandbox prefix (`codex sandbox`, every `-c` override incl. `windows.sandbox` and network, `-P`),
-    the interpreter identity, and the Codex executable and config bytes."""
+    the interpreter pin, the pins file hash, and the Codex executable and config bytes. The resolved Codex
+    command must be the Codex pin (L13)."""
+    pins, digest = load_pins(cfg, root, wt)
+    if not same_path(cx["command"][0], pins["codex"]["path"]):
+        refuse(f"the runner's Codex {cx['command'][0]} is not the Codex pin; re-measure the pins")
     return {
         "prefix": sandbox_prefix(cx, wt),
-        "interpreter": interpreter_identity(cx, wt),
+        "interpreter": pins["interpreter"],
+        "pins_sha256": digest,
         "codex": _codex_binding(cfg, root, cx),
     }
 
@@ -706,13 +809,22 @@ def check_matrix_record(
     changed = sorted(k for k, p in files.items() if hashes[k] != _sha256(Path(p)))
     if changed:
         refuse(f"agy.matrix_record: {changed} changed since the live matrix; rerun it")
+    # D3: the pins first (one source: the file the digest hashes), then nothing runs but the pinned agy
+    pins, pins_digest = load_pins(cfg, root, ws)
+    if data["pins_sha256"] != pins_digest:
+        refuse("agy.matrix_record: the pins file differs from the measured one; rerun the matrix")
+    if not same_path(ag["exe"], pins["agy"]["path"]):
+        refuse("agy.matrix_record: the worker's agy executable is not the agy pin")
     if data["agy_sha256"] != _sha256(Path(ag["exe"])):
         refuse("agy.matrix_record: the agy binary differs from the measured one")
+    # L11 (DR3-F2a): the pinned image, started in the root with the pinned allowlist environment
     done = runner(
-        [ag["exe"], "--version"],
+        [pins["agy"]["path"], "--version"],
         capture_output=True,
         text=True,
         timeout=cfg["version_timeout_seconds"],
+        cwd=str(root),
+        env=child_env(environ, cfg["env_allow"]),
     )
     if done.returncode != 0 or (done.stdout or "").strip() != data["agy_version"]:
         refuse("agy.matrix_record: the installed agy --version differs from the recorded one")
@@ -792,6 +904,13 @@ def turn_gate(
         refuse(f"role {ag['role']!r} edits files: every turn needs the PM's test set")
     managed_worktree(root, Path(ag["workspace"]))
     host_paths_outside(root, cfg, worker)
+    # D9' (every turn, start and send): each PM test names the runner's venv interpreter. The pinned base leads the
+    # limiter's PATH, so a bare `python` would start the base (task file P2).
+    cx = resolve_test_runner(cfg, root, Path(ag["workspace"]), GATE_NAME, os.environ)
+    _, venv_python = codex().venv_layout(Path(cx["venv_dir"]))
+    for test in worker["tests"]:
+        if not test or not same_path(str(test[0]), str(venv_python)):
+            refuse(f"each PM test starts the venv interpreter {venv_python}, not {test[:1]}")
     return check_matrix_record(root, cfg, worker, runner)
 
 
@@ -840,6 +959,7 @@ def load_agy_config(path: Path | None = None) -> dict[str, Any]:
         "test_feedback_bytes": _int("agy.test_feedback_bytes", agy["test_feedback_bytes"], 0, 8192),
         "check_dir": validate_check_dir(agy["check_dir"]),
         "matrix_record": validate_check_dir(agy["matrix_record"], "agy.matrix_record"),
+        "pins_file": validate_check_dir(agy["pins_file"], "agy.pins_file"),
     }
     if agy["agent_mode"] in REFUSED_MODES or agy["agent_mode"] not in AGENT_MODES:
         refuse(f"agy.agent_mode: one of {list(AGENT_MODES)} (auto is refused)")
@@ -849,6 +969,7 @@ def load_agy_config(path: Path | None = None) -> dict[str, Any]:
     credential = [n for n in cfg["env_allow"] if codex().CREDENTIAL_NAME.search(n)]
     if credential:  # the same rule as codex_backend's env allowlist (G3)
         refuse(f"agy.env_allow: credential-like names are never passed: {credential}")
+    refuse_loader_names("agy.env_allow", cfg["env_allow"])
     if cfg["hook_deadline_seconds"] >= cfg["hook_timeout_seconds"]:
         # the guard must answer and exit before agy's timeout, which leaves a hook process running
         refuse("agy.hook_deadline_seconds must be below agy.hook_timeout_seconds")
@@ -944,6 +1065,41 @@ def check_stop(root: Path) -> None:
         )
 
 
+def drain_noted(exc: BaseException) -> bool:
+    return DRAIN_NOTE in getattr(exc, "__notes__", ())
+
+
+def refuse_after_drain(worker: dict[str, Any], job_dir: Path) -> None:
+    """DR4-F1 (third item): `send` never starts after a turn or test step whose Job drain was unverified: a
+    survivor may still write the workspace between the D18 scan and the launch. The sources are the registry's
+    `last_agy_containment` and the newest `NNN.tests.json` of the job folder (written also when the registry entry
+    was not updated). An unreadable newest record fails closed. Only `retire` (a new worker) clears it."""
+    states = str(worker.get("last_agy_containment") or "").split(",")
+    records: list[tuple[int, str]] = []
+    try:
+        names = os.listdir(job_dir)
+    except FileNotFoundError:
+        names = []
+    except OSError as exc:
+        refuse(f"job folder {job_dir} not listable ({type(exc).__name__}); retire the worker")
+    for n in names:
+        stem = n.removesuffix(".tests.json")
+        if stem != n and stem.isdigit():
+            records.append((int(stem), n))
+    if records:
+        newest = job_dir / max(records)[1]
+        try:
+            data = json.loads(newest.read_text(encoding="utf-8"))
+            states += str(data["containment"]).split(",")
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            refuse(f"test record {newest} unreadable ({type(exc).__name__}); retire the worker")
+    if DRAIN_STATE in states:
+        refuse(
+            f"the last agy turn or test step left containment {DRAIN_STATE}: a process may survive and write "
+            "the workspace; no send (retire the worker after checking the host)"
+        )
+
+
 def write_stop(root: Path, worker: str, markers: list[str], lines: list[str]) -> Path:
     path = stop_file(root)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -957,8 +1113,21 @@ def write_stop(root: Path, worker: str, markers: list[str], lines: list[str]) ->
     return path
 
 
-def check_version(exe: str, tested: str, timeout: int, runner: Any = subprocess.run) -> None:
-    """`timeout` is `agy.version_timeout_seconds` from the loaded profile."""
+def check_version(
+    exe: str,
+    tested: str,
+    timeout: int,
+    runner: Any = subprocess.run,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+) -> None:
+    """`timeout` is `agy.version_timeout_seconds` from the loaded profile. `cwd` and `env` (L6, D13'): the agy
+    start path passes the root and the pinned allowlist environment; None inherits (probe callers)."""
+    where: dict[str, Any] = {}
+    if cwd is not None:
+        where["cwd"] = str(cwd)
+    if env is not None:
+        where["env"] = env
     done = runner(
         [exe, "--version"],
         capture_output=True,
@@ -966,6 +1135,7 @@ def check_version(exe: str, tested: str, timeout: int, runner: Any = subprocess.
         timeout=timeout,
         encoding="utf-8",
         errors="replace",
+        **where,
     )
     found = VERSION.search(done.stdout or "")
     if done.returncode != 0 or not found or found.group(0) != tested:
@@ -990,10 +1160,12 @@ def preflight(
         )
     if jobs.is_relative_to(ws):
         raise SystemExit("agy workspace must not contain the job state directory")
-    owned = [root.joinpath(*cfg[k].split("/")) for k in ("matrix_record", "check_dir")]
+    owned = [root.joinpath(*cfg[k].split("/")) for k in ("matrix_record", "check_dir", "pins_file")]
     for pm_path in (*owned, stop_file(root)):
         if pm_path.is_relative_to(ws) or pm_path.resolve().is_relative_to(ws.resolve()):
             raise SystemExit(f"agy workspace {ws} contains the PM-owned path {pm_path}")
+    # D1'' (every role, start and send): the pins load before anything runs, and agy is the agy pin (DR4-F3, L12)
+    pinned_agy(worker, root, cfg)
     # an admitted workspace is a checkout itself or a folder of the root checkout, never a folder of another
     # checkout nested below the root: that checkout's `.secrets` and Git state are no protected root (G6)
     for parent in ws.parents:
@@ -1002,7 +1174,7 @@ def preflight(
         if any(os.path.lexists(parent / n) for n in (".git", ".secrets")):
             raise SystemExit(f"agy workspace {ws} lies inside another checkout {parent}")
     guard().check_workspace(str(ws))
-    for path in (str(ws), str(GUARD), sys.executable):
+    for path in (str(ws), str(GUARD)):
         if not SAFE_HOOK_PATH.fullmatch(path):
             raise SystemExit(f"path {path!r} cannot be quoted safely into the hook command")
     for parts in (HOOKS_FILE, BRIEF_DIR):
@@ -1010,6 +1182,34 @@ def preflight(
             raise SystemExit(
                 f"{ws.joinpath(*parts)} exists: a foreign hook or a leftover; remove it first"
             )
+
+
+def pinned_agy(worker: dict[str, Any], root: Path, cfg: dict[str, Any]) -> dict[str, Any]:
+    """The loaded pins, after the stored agy executable is checked to be the agy pin (DR4-F3, L12)."""
+    pins, _ = load_pins(cfg, root, Path(worker["agy"]["workspace"]))
+    if not same_path(worker["agy"]["exe"], pins["agy"]["path"]):
+        refuse(f"agy executable {worker['agy']['exe']} is not the agy pin; re-measure the pins")
+    return pins
+
+
+def loader_suffixes(environ: Any, allow: list[str] | tuple[str, ...]) -> list[str]:
+    """D18, D19: the typed floor plus the pinned environment's PATHEXT (case-folded), never fewer."""
+    extra = child_env(environ, allow).get("PATHEXT", "")
+    found = [s.strip().casefold() for s in extra.split(os.pathsep) if s.strip().startswith(".")]
+    return list(dict.fromkeys([*LOADER_SUFFIX_FLOOR, *found]))
+
+
+def refuse_loader_files(ws: Path, suffixes: list[str]) -> None:
+    """D18: just before agy starts in `ws` (its cwd), no top-level entry may carry a loader or search suffix: the
+    Windows loader and the CreateProcess search read that folder. Nothing else writes it at this moment: the last
+    turn's agy and sandboxed tests are drained."""
+    try:
+        names = os.listdir(ws)
+    except OSError as exc:
+        refuse(f"workspace {ws} not listable ({type(exc).__name__})")
+    hits = sorted(n for n in names if n.casefold().endswith(tuple(suffixes)))
+    if hits:
+        refuse(f"workspace top holds loader-named entries {hits[:8]} (agy starts there)")
 
 
 def protected_roots(root: Path, cwd: Path) -> list[Path]:
@@ -1079,15 +1279,28 @@ def prepare_turn(
     numeric = isinstance(timeout_minutes, (int, float)) and not isinstance(timeout_minutes, bool)
     if not numeric or timeout_minutes <= 0:
         refuse("the turn timeout must be a positive number of minutes")
+    # every turn, auto-fix turns included (DR3-F1): the pins as measured, agy the agy pin, and no loader file at the
+    # workspace top where agy starts (D18)
+    pins = pinned_agy(worker, root, cfg)
+    suffixes = loader_suffixes(os.environ, cfg["env_allow"])
+    refuse_loader_files(ws, suffixes)
     # before anything of the turn is created: the protected folders as the PM left them (refuses links first)
     manifest = protected_manifest(ws, cfg["write_protected_names"])
     state = job_dir / f"{number:03d}.guard"
-    state.mkdir(parents=True, exist_ok=False)
     policy_file = state / "policy.json"
+    interpreter = pins["interpreter"]["path"]
+    # every path word of the hook command, at the point of use (the job folder carries the worker name)
+    for word in (interpreter, str(GUARD), str(policy_file)):
+        if not SAFE_HOOK_PATH.fullmatch(word):
+            refuse(
+                f"hook command word {word!r}: whitespace, quotes or shell metacharacters are refused"
+            )
+    state.mkdir(parents=True, exist_ok=False)
     hooks_path = ws.joinpath(*HOOKS_FILE)
 
     def hook(mode: str) -> list[dict[str, Any]]:
-        command = f"{sys.executable} -B -I {GUARD} {mode} --policy {policy_file}"
+        # D8': the pinned base, started directly; `-S` drops `site` and its `.pth` lines (the guard is stdlib only)
+        command = f"{interpreter} -B -I -S {GUARD} {mode} --policy {policy_file}"
         entry = {"type": "command", "command": command, "timeout": cfg["hook_timeout_seconds"]}
         return [{"matcher": "*", "hooks": [entry]}]
 
@@ -1106,6 +1319,8 @@ def prepare_turn(
         "deadline_seconds": cfg["hook_deadline_seconds"],
         # derived from the turn's effective timeout: no new knob (fix round 1 (c), R2-4)
         "command_min_wait_ms": math.ceil(timeout_minutes * 60_000),
+        # D19: suffixes a write may not create at the workspace top (floor plus the pinned PATHEXT)
+        "loader_suffixes": suffixes,
     }
     policy_file.write_text(json.dumps(policy, indent=1), encoding="utf-8")
     os.chmod(policy_file, stat.S_IREAD)  # read-only during the turn (restored in finish_turn)
@@ -1149,6 +1364,8 @@ def prepare_turn(
         "manifest": manifest,
         "write_protected_names": cfg["write_protected_names"],
         "folders": folders,
+        # D11: agy ran the hook (the pinned interpreter) on every call; finish_turn re-measures the pins
+        "pins_check": {"cfg": cfg, "root": root, "ws": ws, "pins": pins},
     }
 
 
@@ -1190,13 +1407,66 @@ def build_command(
     return cmd
 
 
+def refuse_loader_names(owner: str, names: Any) -> None:
+    """D10': launcher, loader and runtime-injection names never enter an allowlist (case-folded)."""
+    named = REFUSED_ENV_NAMES | LAUNCHER_ENV
+    bad = [n for n in names if n.upper() in named or n.upper().startswith(REFUSED_ENV_PREFIXES)]
+    if bad:
+        refuse(f"{owner}: loader or launcher variables are never passed: {bad[:8]}")
+
+
+def fold_env(environ: Any) -> dict[str, str]:
+    """D21, DR4-F4: on nt an environment block is case-insensitive, so two names equal after upper-casing are
+    refused (never merged) and every name is upper-cased at ingress; POSIX names stay as they are."""
+    if os.name != "nt":
+        return dict(environ)
+    out: dict[str, str] = {}
+    for key, value in environ.items():
+        if key.upper() in out:
+            refuse(f"environment: two casings of {key.upper()!r} in one launch block")
+        out[key.upper()] = value
+    return out
+
+
+def pinned_env(environ: Any, wt: Path | None = None) -> dict[str, str]:
+    """D10', D14 (DR4-F1): the environment of every launch the host starts before a sandbox. Folded (`fold_env`),
+    launcher variables dropped (read even under `-I`, S0), and PATH without empty, relative or in-worktree items
+    (a relative item resolves against the process cwd)."""
+    env = {k: v for k, v in fold_env(environ).items() if k.upper() not in LAUNCHER_ENV}
+    if os.name == "nt":
+        # peer lead (agy 1.5.17, task file part 2): a bare name started by `cmd` or CreateProcess without a path
+        # must not resolve to the launch cwd (agy and hooks start in the workspace)
+        env.update(NO_CWD_SEARCH)
+    if "PATH" in env:
+        # lexical and resolved: an item that reaches the worktree through a link or junction is in it too
+        bases = (
+            []
+            if wt is None
+            else [os.path.normcase(f(wt)) for f in (os.path.abspath, os.path.realpath)]
+        )
+        keep = []
+        for item in env["PATH"].split(os.pathsep):
+            if not item or not os.path.isabs(item):
+                continue
+            forms = [Path(os.path.normcase(f(item))) for f in (os.path.abspath, os.path.realpath)]
+            if any(form.is_relative_to(base) for form in forms for base in bases):
+                continue
+            keep.append(item)
+        env["PATH"] = os.pathsep.join(keep)
+    return env
+
+
 def child_env(
-    environ: dict[str, str] | os._Environ[str], allow: list[str] | tuple[str, ...] = ()
+    environ: dict[str, str] | os._Environ[str],
+    allow: list[str] | tuple[str, ...] = (),
+    ws: Path | None = None,
 ) -> dict[str, str]:
-    """An allowlist of the ambient environment (BASE_ENV plus `agy.env_allow`); AGY_ADC_AUTH never passes."""
+    """An allowlist of the ambient environment (BASE_ENV plus `agy.env_allow`), then `pinned_env`; AGY_ADC_AUTH
+    never passes."""
     names = BASE_ENV | {n.upper() for n in allow}
-    env = {k: v for k, v in environ.items() if k.upper() in names and k.upper() not in STRIPPED_ENV}
-    return {**env, **CHILD_PINS}
+    folded = fold_env(environ)
+    env = {k: v for k, v in folded.items() if k.upper() in names and k.upper() not in STRIPPED_ENV}
+    return pinned_env({**env, **CHILD_PINS}, ws)
 
 
 def finish_turn(prepared: dict[str, Any]) -> list[str]:
@@ -1246,6 +1516,16 @@ def finish_turn(prepared: dict[str, Any]) -> list[str]:
         )  # the job state stays removable
     except OSError as exc:
         problems.append(f"policy file not made writable again: {exc}")
+    check = prepared.get("pins_check")
+    if check is None:
+        problems.append("the turn holds no pins check (D11)")
+    else:
+        try:
+            pins, _ = load_pins(check["cfg"], check["root"], check["ws"])
+            if pins != check["pins"]:
+                problems.append("the pins changed during the turn; re-measure the pins")
+        except SystemExit as exc:
+            problems.append(f"pins recheck after the turn: {exc}")
     brief_dir: Path = prepared["brief_dir"]
     reparse = guard().is_reparse
     try:
@@ -1615,6 +1895,8 @@ def resolve_test_runner(
             "agy.test_runner: the Codex runtime has extra_write_paths; a test run gets no grant at all"
         )
     cx, _, _ = cb.resolve_worker(loaded, runner["role"], root, wt, f"agy-test-{name}", config, env)
+    # D10': the limiter inherits the runner's allowlist
+    refuse_loader_names("agy.test_runner env_allow", cx["env_allow"])
     # One absolute executable outside the worktree for the probe and every payload: the limiter's `which` (cwd and
     # PATHEXT first on Windows) never sees a bare name, so a planted `<wt>/codex.cmd` cannot be picked (F2).
     first = cx["command"][0]
@@ -1682,12 +1964,13 @@ def sandbox_prefix(cx: dict[str, Any], wt: Path) -> list[str]:
     return [*prefix, "-P", cx["permission_profile"]]
 
 
-def limiter_env(env: dict[str, str], cx: dict[str, Any]) -> dict[str, str]:
-    """The environment exactly as the root limiter hands it to the payload (R2-5): `test_slot._prepare` puts its
-    interpreter's folder first on PATH unless it already leads, so the probe, the hash and the payload see the same
-    bytes."""
-    _, python = codex().venv_layout(Path(cx["venv_dir"]))
-    own = os.path.dirname(str(python))
+def limiter_env(env: dict[str, str], launch: dict[str, Any], wt: Path) -> dict[str, str]:
+    """The environment exactly as the root limiter hands it to the payload (R2-5): `pinned_env` (no launcher
+    variable, no empty, relative or in-worktree PATH item), then `test_slot._prepare`'s rule: the limiter's own
+    folder (the interpreter pin's, D5) first on PATH unless it already leads, so the probe, the hash and the
+    payload see the same bytes."""
+    env = pinned_env(env, wt)
+    own = os.path.dirname(launch["interpreter"]["path"])
     current = env.get("PATH", "")
     first = current.split(os.pathsep, 1)[0]
     # `normcase` only (R3-5): `normpath` would equate `<own>/missing/..`, which POSIX traversal rejects
@@ -1698,11 +1981,13 @@ def limiter_env(env: dict[str, str], cx: dict[str, Any]) -> dict[str, str]:
 
 def test_step_argv(root: Path, launch: dict[str, Any], test: list[str]) -> list[str]:
     """The ROOT's limiter (never the worktree copy, which the builder can edit) wrapping the sandboxed test, built
-    from the admitted launch form only (R4-1): its interpreter entry and its prefix."""
+    from the admitted launch form only (R4-1): the interpreter pin started directly (D5: no venv redirector, no
+    `pyvenv.cfg`), `-I` (no `PYTHON*`, user site, script folder or registry path) and `-S` (no `site` or `.pth`)."""
     return [
-        launch["interpreter"]["python"],
+        launch["interpreter"]["path"],
         "-B",
         "-I",
+        "-S",
         str(root.joinpath(*TEST_SLOT)),
         "--",
         *launch["prefix"],
@@ -2002,6 +2287,8 @@ def _win_spawn(
     for key, value in env.items():
         if "\0" in key or "\0" in value or "=" in key[1:] or not key:
             raise ValueError(f"run_contained: environment name {key[:40]!r} is not valid")
+    if len({k.upper() for k in env}) != len(env):  # D21: one casing per name, never merged
+        raise ValueError("run_contained: two casings of one environment name")
     # a Unicode environment block ends with two NULs, also when it is empty
     pairs = sorted(env.items(), key=lambda kv: kv[0].upper())
     block = "".join(f"{k}={v}\0" for k, v in pairs) or "\0"
@@ -2047,8 +2334,9 @@ def _win_spawn(
         # the block keeps its own double NUL, ctypes adds one more
         env_block = ctypes.create_unicode_buffer(block)
         flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT
+        # D12: the application name is the image itself, so no search and no implicit `.exe` choose it
         if not k32.CreateProcessW(
-            None,
+            argv[0],
             line,
             None,
             None,
@@ -2173,12 +2461,12 @@ def run_contained(
             # also ends a never-resumed child: it is a member from creation. The body's error is kept, and an
             # unverified drain travels with it (R3-3)
             if not _win_teardown(k32, job, child):
-                exc.add_note("agy_backend.run_contained: containment drain_unverified")
+                exc.add_note(DRAIN_NOTE)
             raise
         assert child is not None  # _win_spawn raised otherwise, and the exception left above
         drained = _win_teardown(k32, job, child)
         if not drained:
-            containment = "drain_unverified"
+            containment = DRAIN_STATE
         # an exit code the host never read is no success (R3-3)
         return (-1 if child.returncode is None else int(child.returncode)), timed_out, containment
     else:
@@ -2288,15 +2576,20 @@ def test_cycle(
         if builder and (admitted is None or digest != admitted):
             refuse("the test run's effective policy differs from the admitted one (R3-2)")
         sandboxed = {"codex": cx, "cwd": str(wt)}
-        env = limiter_env(codex().child_env(sandboxed, environ, root), cx)
+        # DR4-F4: folded at ingress, so codex_backend's `PATH` never sits beside an input `Path`
+        env = limiter_env(codex().child_env(sandboxed, fold_env(environ), root), launch, wt)
         # created by child_env just now: cleanup uses exactly this folder (R3-6)
         if scratch is not None:
             scratch.append({"cx": cx, "identity": _identity(Path(cx["scratch"]))})
+        tmp_identity = _identity(Path(env["TEMP"]))
         prefix = launch["prefix"]
         record["prefix_sha256"] = hashlib.sha256(json.dumps(prefix).encode()).hexdigest()
         record["env_sha256"] = hashlib.sha256(json.dumps(sorted(env.items())).encode()).hexdigest()
-        # the exact executable and environment of the probe and the payload, at the tested version (F2)
-        codex().hook_module().check_version(cx, env, CODEX_VERSION_RUNNER)
+        # D6: the pins and the sandbox bytes are rechecked before the first unsandboxed start, the version query
+        recheck_launch(cfg, root, cx, wt, launch)
+        # the exact executable and environment of the probe and the payload, at the tested version (F2); started in
+        # the root, never the worktree (D13')
+        codex().hook_module().check_version(cx, env, CODEX_VERSION_RUNNER, cwd=root)
         check = fresh_check_dir(root, cfg, wt)
         try:
             # resolved: the probe never runs in the workspace (F5)
@@ -2307,8 +2600,9 @@ def test_cycle(
             overrides = [prefix[i + 1] for i, a in enumerate(prefix[:-1]) if a == "-c"]
             # X5: the probe launches the admitted bytes too
             recheck_launch(cfg, root, cx, wt, launch)
+            # the outer Codex starts in the root; `-C <wt>` still sets the sandbox cwd (D13', L3)
             codex().startup_check(
-                sandboxed, root, env, runner, check_dir=check, overrides=overrides
+                sandboxed, root, env, runner, check_dir=check, overrides=overrides, outer_cwd=root
             )
         finally:
             problems += remove_check_dir(check)
@@ -2318,9 +2612,13 @@ def test_cycle(
             # the limiter's interpreter runs unsandboxed and Codex is the sandbox: both re-checked just before
             # launch (R4-2, X5); the window between this check and process creation is the residual X14
             recheck_launch(cfg, root, cx, wt, launch)
+            # D15: a sandboxed step can relink the scratch tmp before the next unsandboxed start
+            if tmp_identity is None or _identity(Path(env["TEMP"])) != tmp_identity:
+                refuse(f"the scratch tmp {env['TEMP']} was relinked or replaced; the cycle stopped")
             argv = test_step_argv(root, launch, list(test))
             out = job_dir / f"{number:03d}.tests-{index}.log"
-            step = run_test_step(argv, env, wt, cfg["test_timeout_seconds"], out)
+            # D13: the limiter starts in the root; the sandbox `-C` is the worktree
+            step = run_test_step(argv, env, root, cfg["test_timeout_seconds"], out)
             record["steps"].append(
                 {
                     "argv_sha256": hashlib.sha256(json.dumps(argv).encode()).hexdigest(),
@@ -2344,6 +2642,10 @@ def test_cycle(
         record["containment"] = states[-1] if states and len(set(states)) == 1 else ",".join(states)
     except (SystemExit, ManifestError, OSError, ValueError) as exc:
         problems.append(f"test cycle refused: {exc}")
+        # DR4-F1: a step's Job drain failed too; the record keeps it for `send`
+        if drain_noted(exc):
+            record["containment"] = DRAIN_STATE
+            problems.append(f"test step containment {DRAIN_STATE} (a defect; cycle stopped)")
     if before is not None:  # always, also after a refusal mid-cycle (F6)
         problems += manifest_drift(before, wt, cfg["write_protected_names"])
     passed = not problems and bool(record["steps"]) and all(s["rc"] == 0 for s in record["steps"])

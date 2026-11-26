@@ -8,6 +8,7 @@ from __future__ import annotations
 import errno
 import importlib.util
 import os
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -70,30 +71,19 @@ def test_digest_binds_every_row_of_the_sent_filesystem_table(
 
 
 # R5-2 (X2, X3) --------------------------------------------------------------------------------------------------
-def base_venv(b: Any, tmp_path: Path, executable: bool = True) -> Path:
-    """A placeholder base install outside the workspace, named by the venv's `pyvenv.cfg` as CPython writes it
-    (`executable=False`: `home` only, the one key the Windows redirector reads)."""
-    home = tmp_path / "base-python"
-    home.mkdir()
-    exe = home / ab.codex().venv_layout(b.cx.venv_dir)[1].name
-    exe.write_bytes(b"placeholder base interpreter A")
-    text = f"home = {home}\n" + (f"executable = {exe}\n" if executable else "")
-    (b.cx.venv_dir / "pyvenv.cfg").write_text(text, encoding="utf-8")
-    return exe
-
-
 @win_only
 def test_base_interpreter_bytes_replaced_after_admission_are_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """R5-2: the venv redirector starts `home\\python.exe` (experiment, task file): its bytes are part of the admitted
     launch form. Replaced after the gate, the cycle refuses before any step."""
-    b = TB.Build(tmp_path, monkeypatch, matrix=False)
-    exe = base_venv(b, tmp_path)
-    TB.write_matrix_record(b.w)
+    # T-AGYBUILD2 D5: no redirector starts the base any more; the pinned base itself is started, and its bytes
+    # replaced after the gate stop the cycle at the pins recheck before any step
+    exe = B2().fake_base(tmp_path)
+    b = TB.Build(tmp_path, monkeypatch, base=exe)
     F4.after_prepare(monkeypatch, lambda: exe.write_bytes(b"placeholder base interpreter B"))
     assert b.turn() != 0
-    assert F4.DIFFERS in b.problems()
+    assert "re-measure the pins" in b.problems() and not b.runs, b.problems()
     assert b.runs == []
 
 
@@ -101,46 +91,63 @@ def test_base_interpreter_bytes_replaced_after_admission_are_refused(
 def test_base_interpreter_must_be_a_regular_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """R5-2: a `home` without the interpreter the redirector would start is refused at admission."""
-    b, args = F3.gated(tmp_path, monkeypatch)
-    # `home` only: no `executable` row covers the child
-    exe = base_venv(b, tmp_path, executable=False)
-    exe.unlink()
-    exe.mkdir()
-    with pytest.raises(SystemExit, match="test interpreter .*not a regular file"):
-        cw.agy_gates(args, b.w.entry["agy"])
+    """R5-2, retargeted by T-AGYBUILD2 D5: the base the host starts is the interpreter pin itself (no redirector);
+    a pin that is no regular file (a folder in its place) refuses the turn before anything starts."""
+
+    def damage(b: Any, exe: Path) -> None:
+        exe.unlink()
+        exe.mkdir()
+
+    assert "not a regular file" in B2().refused_turn(tmp_path, monkeypatch, damage)
 
 
 @win_only
 def test_base_interpreter_linked_into_the_workspace_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """R5-2: `home` itself lies outside the workspace but its interpreter child, the file the redirector starts,
-    is a link into it: that file is resolved, and refused."""
-    b, args = F3.gated(tmp_path, monkeypatch)
-    exe = base_venv(b, tmp_path, executable=False)
-    planted = b.ws / "planted.exe"
-    planted.write_bytes(b"builder bytes")
-    exe.unlink()
-    try:
-        os.symlink(planted, exe)
-    except OSError:
-        pytest.skip("this host cannot create a file symlink (Windows without the privilege)")
-    with pytest.raises(SystemExit, match=F4.INSIDE):
-        cw.agy_gates(args, b.w.entry["agy"])
+    """R5-2, retargeted by T-AGYBUILD2 D5 (the attack stays): the pinned base's file, outside the workspace, is
+    replaced by a link to builder bytes in the workspace: the turn refuses (link on the pin path)."""
+
+    def damage(b: Any, exe: Path) -> None:
+        planted = b.ws / "planted.exe"
+        planted.write_bytes(b"builder bytes")
+        exe.unlink()
+        try:
+            os.symlink(planted, exe)
+        except OSError:
+            pytest.skip("this host cannot create a file symlink (Windows without the privilege)")
+
+    assert "link" in B2().refused_turn(tmp_path, monkeypatch, damage)
 
 
 # X4 -------------------------------------------------------------------------------------------------------------
 def test_pyvenv_cfg_beside_the_interpreter_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """X4: `site.py` reads a `pyvenv.cfg` beside the executable before the venv's own (CPython 3.12
-    `Lib/site.py:517-524`); one there is never inspected, so admission refuses it."""
-    b, args = F3.gated(tmp_path, monkeypatch)
+    """X4, retargeted by T-AGYBUILD2 D5 (the attack stays): a `pyvenv.cfg` beside an executable is read at its
+    start (CPython 3.12 `Lib/site.py:517-524`, getpath). Beside the venv interpreter it is never loaded outside
+    the sandbox (the host starts the pin `-B -I -S`); beside the pinned base it refuses the turn."""
+    b = TB.Build(tmp_path, monkeypatch)
     entry = F4.venv_python(b)
     (entry.parent / "pyvenv.cfg").write_text("home = elsewhere\n", encoding="utf-8")
-    with pytest.raises(SystemExit, match="pyvenv.cfg beside"):
-        cw.agy_gates(args, b.w.entry["agy"])
+    assert b.turn() == 0, b.problems()
+    F4.assert_pin_launches(b)
+
+    def damage(b: Any, exe: Path) -> None:
+        (exe.parent / "pyvenv.cfg").write_text("home = elsewhere\n", encoding="utf-8")
+
+    (tmp_path / "pin").mkdir()
+    assert "pyvenv.cfg" in B2().refused_turn(tmp_path / "pin", monkeypatch, damage)
+
+
+def B2() -> Any:
+    """The T-AGYBUILD2 helpers (`fake_base`, `refused_turn`), loaded once."""
+    if "b2" not in _B2:
+        _B2["b2"] = _load("t_agy_build2_for5", HERE / "test_agy_build2.py")
+    return _B2["b2"]
+
+
+_B2: dict[str, Any] = {}
 
 
 # X5 -------------------------------------------------------------------------------------------------------------
@@ -150,7 +157,7 @@ def test_codex_binding_changed_between_steps_is_refused_before_launch(
     """X5: the Codex executable and config are re-checked just before every launch, not once per cycle: the
     config (PM-owned, outside the workspace) rewritten after step 1 stops the cycle before step 2."""
     b = TB.Build(tmp_path, monkeypatch)
-    b.w.entry["tests"] = [TB.TEST_ARGV, TB.TEST_ARGV]
+    b.w.entry["tests"] = [b.test_argv, b.test_argv]
     real = ab.run_test_step
 
     def then_change(*a: Any, **k: Any) -> Any:
@@ -174,9 +181,12 @@ def test_steps_launch_exactly_the_admitted_prefix_and_interpreter(
     argv = b.runs[0]["argv"]
     cx = runner(b)
     prefix = ab.sandbox_prefix(cx, b.ws)
-    assert argv[0] == str(F4.venv_python(b))
-    assert argv[5 : 5 + len(prefix)] == prefix
-    assert argv[5 + len(prefix) :] == ["--", *TB.TEST_ARGV]
+    # T-AGYBUILD2 D5: the admitted interpreter is the pin (the real base here), started `-B -I -S`
+    pin = os.path.realpath(sys._base_executable)
+    assert os.path.normcase(argv[0]) == os.path.normcase(pin)
+    assert argv[1:6] == ["-B", "-I", "-S", str(b.root.joinpath(*ab.TEST_SLOT)), "--"]
+    assert argv[6 : 6 + len(prefix)] == prefix
+    assert argv[6 + len(prefix) :] == ["--", *b.test_argv]
 
 
 # R5-3 (X8) ------------------------------------------------------------------------------------------------------

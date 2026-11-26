@@ -839,6 +839,601 @@ Launch control failure (R4 step 5, `turn() == 1`): see step 4 below.
 
 No new profile key; no `src/` or `configs/` change. The digest value changes again (sent-table rows, started files), so the live-matrix record must be re-measured; its shape is unchanged.
 
+## T-AGYBUILD2 Step 0
+
+Brief: decision 533 (reverses the parking of 529), R-040, decisions 415, 456, 526, 530. Head `fac604aa`. Sources read: review 6 and its evidence, rounds 1-5 above, `agy_backend.py`, `agy_probe.py`, `hooks/agy_guard.py`, `codex_backend.py` (`validate_command`, `venv_layout`), `test_slot.py` (`_prepare`), installed CPython 3.12.10 `Lib/venv/__init__.py`, `Lib/site.py`, `Lib/subprocess.py`. `docs/note/` has no venv-redirector entry (only N210, exit joins): the build adds one. No code edit, no live run.
+
+**Class (three FAILs in a row: R4-2, R5-2, R6-1, plus R6-3):** an executable that runs *before* the sandbox is chosen through an indirection (venv redirector plus `pyvenv.cfg`, a relative path, a PATH or cwd search). The host re-implements the runtime's resolution and checks its own guess; each round found another place where the guess differs from what Windows or CPython starts. Patching the guess cannot end the class: the redirector's source is not installed (its resolution is experiment-only), and each new runtime rule reopens it.
+
+**Revision 1 (design review 1, `.tmp/pm-state/reviews/T-AGYBUILD2.design-review1-claude.md`, SOUND WITH CHANGES, F1-F13).** Each change is marked `[Fn]`. PM answers, pending user review: Q1 yes with F1-F8; Q2 yes, plus a documented note that a bare `python` in the payload resolves to the base; Q3 `host_python` lives only in the untracked PM-written record; Q4 exit 7, precedence 3 > 6 > 7 > 5 > 0; Q5 drop D7 and require `.exe`.
+
+### S0. Revision 1 evidence (probes `.tmp/T-AGYBUILD/dr1r/probe.py`, `lines.py`, `env_probe.py`, `report.json`; each run through `test_slot.py`, read-only for the host install)
+
+The installed 3.12.10 has no `getpath.py` source file: the module is frozen. Line numbers below are those of its frozen code object (`_testinternalcapi.get_getpath_codeobject()`, `dis` positions), named `<frozen getpath>:N`.
+
+| Claim | Class | Source |
+|---|---|---|
+| [F1] `__PYVENV_LAUNCHER__` and `PYTHONEXECUTABLE` are read with no `isolated` or `use_environment` gate: `if ENV_PYTHONEXECUTABLE or ENV___PYVENV_LAUNCHER__` (`:302`), `executable = ...` and `executable_dir = dirname(executable)` (`:319-320`) | source-verified (bytecode) + experiment | base `-I -S`, `__PYVENV_LAUNCHER__=<scratch>\no_such_dir\Scripts\python.exe`: `sys.executable` = that path, `sys.path[-1]` = its folder. Set to the venv entry: `sys.executable` = the venv entry. `PYTHONEXECUTABLE=<scratch>\nx\pe\python.exe`: the same effect. A `pyvenv.cfg` at the new location is then read (`:184`, `:197`, `:353-362`), so the class returns |
+| A child of the project venv inherits no `__PYVENV_LAUNCHER__` on this host | experiment | `env_probe.py`: `None`. Both names reach a launch only from the ambient shell or a configured allowlist entry. Neither is in `BASE_ENV` (`agy_backend.py:94-108`) nor in `ENV_ALLOWLIST` (`codex_backend.py:55`). `agy.env_allow` and the runner's `env_allow` can add them |
+| [F6] `._pth`: on nt, `<exe or dll stem>._pth` is looked up (`:457-464`, gated by `os_name == 'nt'` at `:459`). If found, it sets `isolated=1, use_environment=0, site_import=0, safe_path=1` and `sys.path` = its lines (`:754-760`), whatever `-I` says | source-verified + experiment | scratch copy of the base's top-level `.exe`/`.dll` (7,395,080 bytes, removed): without `._pth` the copy dies (`No module named 'encodings'`); with `python312._pth`, `sys.path` is exactly its 2 lines |
+| [F6] DotLocal: a directory `python.exe.local\` holding a garbage `python312.dll` beside the copy is ignored (rc 0) | experiment on this host; the reason (Microsoft's rule for manifested executables) is documented, not re-read: assumption | same probe |
+| [F6] Under `-I -S`, the base folder is the last `sys.path` entry (`python312.zip, DLLs, Lib, <base>`), so a new top-level package there is importable | experiment | `F1_plain` |
+| [F8] Registry `PythonPath` is read only `if os_name == 'nt' and use_environment and winreg` (`:676`), HKCU then HKLM (`:681-702`). `-I` implies `-E`, so every `-I` launch skips it | source-verified (bytecode condition) | HKCU `...\3.12\PythonPath` exists (= `<base>\Lib\;<base>\DLLs\`), HKLM absent. The values match the landmarks, so the probe output alone cannot tell them apart; the bytecode condition can |
+| [F4] `resolve_test_runner` already makes the Codex command absolute and outside the worktree (`agy_backend.py:1618-1626`), and `_codex_binding` (`:397`) hashes that path | source-verified | S1 row I9 was wrong |
+
+### S1. Class table: what decides the pre-sandbox and in-sandbox executables (`fac604aa`)
+
+| # | Input | Decides | Who writes it | Checked today | Runtime rule (class) | Explains |
+|---|---|---|---|---|---|---|
+| I1 | limiter entry `<venv>/Scripts/python.exe` (`test_step_argv` `:1703`) | the unsandboxed limiter process image (a redirector) | PM (`runtime.venv_dir`, absolute: `codex_backend.py:712`) | `_started_file` `:455` (realpath outside ws, size, sha256) | the redirector starts another file (`home`) | R4-2 (entry linked into ws) |
+| I2 | `pyvenv.cfg` `home` | the base image the redirector starts | PM | `:472-481` joins a relative value to the **venv**, hashes `home\<entry name>` | the redirector resolves a relative `home` against the **process cwd** = the worktree (`run_test_step(..., wt, ...)` `:2323`; review 6 experiment, genuine 3.12.10 redirector) | R4-2 (home in ws), R5-2 (home bytes), **R6-1** |
+| I3 | `pyvenv.cfg` `executable` | nothing at launch: `venv` writes it from `sys.executable` (`Lib/venv/__init__.py:222`) while the launcher base comes from `sys._base_executable` (`:158-165`) | PM / `venv` | `:477-478` must exist and is hashed | metadata, not a selector; existence gate refuses a working venv | **R6-3** (false refusal), round-5 X3 |
+| I4 | `pyvenv.cfg` beside the entry | `site.py` reads `exe_dir` first, then its parent (`Lib/site.py:517-529`); whether the redirector reads it: assumption (source not installed) | PM | refused `:456` | second config location | round-5 X4 |
+| I5 | base image `home\python.exe` | the process that actually runs the limiter | host install | `_started_file` bytes | bound only as derived from I2 | R5-2 |
+| I6 | files the base image's loader selects: `python312.dll`, `python3.dll`, `vcruntime140*.dll` (exe folder first: documented, Microsoft DLL search order, not re-read here), `python*._pth`, `python.exe.local`, `pyvenv.cfg` in the exe folder or its parent (venv docs "How venvs work": documented, re-read in the build) | which runtime and `sys.path` start | host install | none | loader search by folder | latent (class row) |
+| I7 | venv `site-packages/*.pth` lines run at limiter start (`-I` keeps `site`; `Lib/site.py:532-548`) | code run unsandboxed before `test_slot.py` | PM (venv); the builder cannot (`refuse_venv_writes`, guard) | none | `site` executes `.pth` imports | latent (class row; trust prerequisite). [F7] `-S` removes only this row; `pyvenv.cfg` is read by getpath before `site` (`<frozen getpath>:184,197,353-362`), so for I4 and I6 the control is the absence facts |
+| I6b | [F8] registry `PythonPath` (HKCU, HKLM) | extra `sys.path` entries ahead of `DLLs`/`Lib` | user / installer | none | skipped when `use_environment` is 0 (`<frozen getpath>:676`); `-I` sets that | closed by `-I` on every pinned launch (S0); no registry pin |
+| I8 | process cwd of the limiter = worktree (`:2323`), of the hook = agy's cwd (assumption: the workspace; unmeasured) | base for every relative selection | the builder writes inside it | none for selection | relative paths and CreateProcess search use it | **R6-1** (the base used) |
+| I9 | `codex_command` (`cx["command"][0]`) | the sandbox executable, unsandboxed until it confines | PM | **[F4] corrected:** `resolve_test_runner` (`agy_backend.py:1618-1626`) resolves it to an absolute path outside the worktree before `_codex_binding` (`:397`) hashes it | open only: an absolute path with no suffix (CreateProcess appends `.exe`: documented, not re-read, assumption) | not a finding; the `.exe` rule goes to D2 |
+| I16 | [F1] `__PYVENV_LAUNCHER__`, `PYTHONEXECUTABLE` in the launch environment | `sys.executable`, the last `sys.path` entry and the `pyvenv.cfg` getpath reads, even under `-I -S` (S0) | ambient shell; `agy.env_allow` or the runner's `env_allow` | none (not in either allowlist by default) | an environment selector | same class (env form) |
+| I17 | [F6] top-level entries of the base folder: `*._pth`, `*.local`, new directories or packages | `sys.path` (`._pth`), DLL redirection, imports (last `sys.path` entry) | host install | none | loader and `sys.path` by folder | same class (folder form) |
+| I10 | Codex `--version` query `:2299` | an unsandboxed Codex start | as I9 | runs **before** `recheck_launch` `:2309` | ordering | review 6 X5 note |
+| I11 | hook command `f"{sys.executable} -B -I {GUARD} ..."` (`:1090`; probe `:383-384`) | the unsandboxed guard process agy starts on every tool call | PM interpreter (`sys.executable` = the PM venv redirector) | location only (`host_paths_outside` `:658`) | redirector + relative `home` resolved from agy's cwd (I8); unquoted string parsed by agy (unmeasured) | **new, same class** (hook path of R4-2/R6-1) |
+| I12 | agy exe | the agy process | PM | stored resolved absolute (`:906`), sha256 + `--version` in the record (`:709-718`) | none | - (control) |
+| I13 | hook PIDs after the `timeout` replay | teardown of agy's hook | agy | `pid_state` query only (`agy_probe.py:437-469`) | a query is not a teardown | **R6-2** |
+| I14 | capture case coverage | which read argument shapes were measured | code | per tool (`measure_capture` `:618`) | per-case shapes collapse into one tool | **R6-4** |
+| I15 | in-sandbox payload interpreter (`worker["tests"]` argv[0], PATH led by the limiter's folder, `test_slot.py:288`) | the test process, sandboxed | PM test file | none | redirector inside the sandbox may start a worktree file | no escalation (sandboxed); correctness only |
+
+### S2. Redesign: pinned direct launch (removes the class)
+
+**Rule:** no process that runs before the sandbox (limiter, hook, Codex, its version query) is started through an indirection. Each is started by an **absolute, pinned path** whose bytes and loader folder the PM measured once into the live-matrix record. Python runs with `-I -S` and an environment that carries no launcher variable. `-I` drops `PYTHON*`, user site, the script directory and the registry (`<frozen getpath>:676`). `-S` drops `site` and its `.pth` execution. **[F7]** `-S` does *not* stop `pyvenv.cfg` processing: getpath reads it first, so the absence facts in D2 are the control. **[F1]** `-I` does not drop `__PYVENV_LAUNCHER__` or `PYTHONEXECUTABLE`, so D10 removes them. The host never reads `pyvenv.cfg` for any unsandboxed launch; the venv is used only inside the sandbox (I15). Dropped narrow alternative: refuse relative `home` and drop the `executable` gate (review 6's minimal fix): it keeps the host's re-implementation of the redirector, which is the class.
+
+| Change | File:function | What |
+|---|---|---|
+| D1 | **[F9]** record only | `host_python` lives in the untracked PM-written record (`agy.matrix_record`, `.tmp/pm-state/agy-matrix.json`) as `pins.interpreter.path`. The tracked `agy_profiles.json` is unchanged and holds no user-home path. It is validated by `measure_pins` (D2) |
+| D2 | `agy_backend.py` new `measure_pins(path, codex_path)` | **nt [F5, F6]:** `{interpreter: {path, size, sha256, folder: {name: {type, size, sha256 for regular files}} for every top-level entry (files and directories), parent_pyvenv_cfg: absent}, codex: {path, size, sha256}}`. It refuses: `normcase(normpath(realpath(p))) != normcase(normpath(p))` (a link or junction anywhere on the path [F9, F12]); a missing `.exe` suffix [F4]; a non-regular file; a top-level entry named `pyvenv.cfg`, `*._pth`, `*.local` or `*.manifest` of any type; a `pyvenv.cfg` in the parent. **POSIX [F5]:** the real executable's bytes plus no `pyvenv.cfg` in its folder or parent; no folder pin, since `._pth` is nt-only (`<frozen getpath>:459`). No `nlink` rule on host pins (bytes are pinned). The PM writes the output into the record |
+| D3 | `check_matrix_record` (`MATRIX_KEYS` `:186`) | the record gains `pins`. Admission recomputes `measure_pins` from `pins.*.path` and refuses any difference, naming the changed entry ("re-measure the pins"). **[F11b] one source:** the digest hashes the record's `pins` (after the equality check), not a second measurement |
+| D4 | remove `VENV_LAUNCHER_KEYS` (`:195`), `interpreter_identity` (`:445-490`); `launch_form` (`:504`), `recheck_launch` (`:493`) | `launch["interpreter"]` becomes `pins`. The recheck compares a fresh `measure_pins` with the record before every unsandboxed start |
+| D5 | `test_step_argv` (`:1699`), `limiter_env` (`:1685`) | argv `[pin, "-B", "-I", "-S", <root test_slot>, "--", prefix..., "--", test]`. The PATH lead is the pin folder (what `test_slot._prepare`, `test_slot.py:288`, computes from `sys.executable`) |
+| D6 | `test_cycle` (`:2285-2320`) | the pin recheck runs before `check_version` (`:2299`), before the probe and before each step (I10) |
+| D7 | **dropped [F4]** | the premise was wrong (S0). The `.exe` suffix rule is in D2 |
+| D8 | hook command (`:1089-1091`) | `pin -B -I -S <GUARD> <mode> --policy <file>`. The guard imports stdlib only (`hooks/agy_guard.py:26-39`; the review's probe ran it under base `-I -S`). A pin or path with whitespace or a quote is refused until agy's command parsing is measured. **[F9] documented limit:** this refuses `C:\Program Files\...` installs |
+| D9 | PM test file validation (`cli_worker --tests-file`) | each command's argv[0] is the absolute venv interpreter. **[F13]** Documented in the agy runbook: a bare `python` spawned *inside* a test resolves to the base (no pytest), because the pin folder leads PATH. Tests should spawn `sys.executable` |
+| D10 | **[F1]** new `pinned_env(env)`; validation of `agy.env_allow` and the runner's `env_allow` | every pinned launch environment drops `__PYVENV_LAUNCHER__` and `PYTHONEXECUTABLE`: the limiter (`limiter_env`), agy's environment that the hook inherits (`child_env` `:1193`), and the probe's hook. An `env_allow` naming either is refused at validation, so the hashed environment cannot hold them. The names are protocol-bound (S0) |
+| D11 | **[F11a]** `finish_turn` | rechecks the pins after every agy turn, because agy ran the hook on every tool call. A difference is a turn problem, and the cycle does not start |
+| R6-2 | **[F2]** `agy_probe.hookfail` (`:360-469`), `FAIL_HOOK`, new `drain_hooks`, `hookfail_exit` (`:727`) | **Windows:** agy runs inside a Job Object created suspended (the existing `_win_*` helpers, `agy_backend.py:2071-2125`). Membership is the exact identity of every hook agy starts, so a reused PID outside the job is never touched. `FAIL_HOOK` records its own `(pid, creation FILETIME)` (`GetProcessTimes` on itself). After the orphan wait, each survivor is reported if one handle shows an exact creation-time match and image == pin. The drain is `TerminateJobObject` followed by an active-process count of 0 (`_win_active`). Liveness uses `WaitForSingleObject(h, 0)`, not exit code 259. **POSIX:** agy in its own session; the drain is `killpg`, then survivors are checked by recorded `(pid, start time)` (`cli_worker.posix_process_start`). The summary adds `hook_drained` and `hook_alive_after_drain`. Exit precedence **3 > 6 > 7 > 5 > 0** [F11, Q4]: 6 when any recorded process is unverified or survives the drain; 7 `EXIT_ORPHAN` when a survivor of the wait was drained |
+| R6-4 | **[F10]** `CAPTURE_CASES` (`:502`), `require_capture_cases` (`:541`), `measure_capture` (`:557-619`), `capture_exit` (`:737`) | exclusive key sets: whole read requires `{Path}` and forbids `StartLine, EndLine, ByteOffset`; bounded requires `{Path, StartLine, EndLine}` and forbids `ByteOffset`; start-only requires `{Path, StartLine}` and forbids `EndLine, ByteOffset`; the others require the guard's keys. `require_capture_cases` refuses a key unknown to `guard.TOOL_ARGS` and any pair of same-tool cases that one argument set could satisfy together. `measure_capture` assigns each PreToolUse record (distinct `stepIdx`) to at most one case and returns `unmatched_cases`, which gives exit 5 |
+
+Residuals kept and documented: the X14 hash-then-exec window; the stdlib files under the pinned folder's `Lib/` and `DLLs/` (host-owned, outside the builder's reach, the same trust prerequisite as X14). Optional and not taken now (review 1): a deny-write handle held from recheck to `CreateProcess`; acquiring the slot in-process. The hook would still need the pin. Both are listed under `Noticed, not done`.
+
+### S3. Pre-mortem
+
+| # | How it fails | Guard | Test |
+|---|---|---|---|
+| P1 | `test_slot.py` or the guard needs `site` and dies under `-S` | both import stdlib only (the review's probe 2: rc 0 under base `-I -S`) | **control** `test_limiter_and_guard_run_under_the_pinned_flags` (a real base run, green on head too) [F12] |
+| P2 | the pin folder leads PATH, so a bare `python` payload starts the base without pytest | D9 refusal at start; documentation [F13] | `test_test_command_must_name_the_venv_interpreter`, control `test_payload_spawning_sys_executable_keeps_the_venv` |
+| P3 | the loader or `sys.path` picks an entry outside the pin (`._pth`, `.local`, parent `pyvenv.cfg`, a new DLL or directory) | the top-level entry set and file bytes are pinned, and named entries are refused (D2) | `test_pin_refuses_an_entry_added_beside_the_base` (5 params), `test_parent_pyvenv_cfg_of_the_base_is_refused`, `test_changed_folder_dll_bytes_are_refused` [F3, F6] |
+| P4 | a Python upgrade or reinstall refuses every turn | the refusal names the entry and says "re-measure the pins"; fail-closed is intended | control `test_changed_base_exe_bytes_are_refused` |
+| P5 | agy splits the hook command at a space in the pin path | whitespace and quote refusal (D8), documented limit [F9] | `test_host_python_with_whitespace_is_refused` |
+| P6 | the drain kills another session's process (reused PID, same base image) [F2] | Job membership is the drain set; survivor facts need an exact creation-time match | `test_drain_never_touches_a_newer_same_image_process`, `test_drain_liveness_uses_a_wait_not_exit_code_259` |
+| P7 | a launcher variable reaches a pinned launch through the ambient shell, an `env_allow` entry, or agy's own environment for the hook [F1] | D10 drops both and refuses them in `env_allow`; the live case shows what the hook actually ran | `test_launcher_variables_never_reach_a_pinned_launch` (unit) and a real base run with both set (control) |
+| P8 | agy starts hooks with its own environment additions, or breaks away from the probe's Job | live case `H-pin` (PM): `GetModuleFileNameW(NULL)`, `sys.executable` and `sys.path[-1]` of the limiter and of one hook equal the pin; a hook outside the Job shows as `hook_state_unknown` (exit 6) | live, `not_run` until the PM measures |
+| P9 | a pin path through a junction or symlink admits a swapped target [F12] | normalized realpath equality (D2) | `test_pin_path_through_a_junction_is_refused` (`_winapi.CreateJunction`) |
+| P10 | the record pin and the digest disagree, so one is stale [F11b] | the digest is computed from the record's pins only | `test_digest_is_computed_from_the_record_pins` |
+
+### S4. Tests that must fail first on `fac604aa` (head copy, `test_slot.py`)
+
+"Weak" = red on head only because the new API is missing (labelled; it proves the behaviour after the fix, not a head defect).
+
+| Test | Row | Red on head because |
+|---|---|---|
+| `test_limiter_argv_starts_the_pinned_base_directly` | I1, I2, I8, R6-1 | argv[0] is the venv entry |
+| `test_relative_home_never_reaches_the_launch` (relative `home`, inert file under the venv, empty worktree twin; asserts admission succeeds and no launch path derives from `pyvenv.cfg`) | R6-1 | head hashes the venv file and launches the venv entry |
+| `test_stale_executable_metadata_does_not_refuse` | R6-3, I3 | head refuses the missing target |
+| `test_changed_folder_dll_bytes_are_refused` (`python312.dll` or `vcruntime140.dll` byte after the matrix) [F3] | I6, R5-2 class | head binds only the exe (`agy_backend.py:482-489`) |
+| control `test_changed_base_exe_bytes_are_refused` [F3] | I5 | green on head (the R5-2 test) |
+| `test_pin_refuses_an_entry_added_beside_the_base` (params: `python312._pth`, `pyvenv.cfg`, `python.exe.local` directory, new top-level directory, new `.dll`) [F6] | I4, I6, I17 | head checks only a `pyvenv.cfg` beside the venv entry, not the base folder |
+| `test_parent_pyvenv_cfg_of_the_base_is_refused` | I4 | head checks none |
+| `test_pin_path_through_a_junction_is_refused` [F12] | P9 | head follows `realpath` and refuses only inside the worktree |
+| `test_launcher_variables_never_reach_a_pinned_launch` (an `env_allow` naming `__PYVENV_LAUNCHER__` or `PYTHONEXECUTABLE` is refused; the limiter and agy environments lack both even when they are ambient) [F1, F12] | I16 | head accepts the `env_allow` entry and passes the value |
+| control `test_base_with_launcher_variables_set_reports_the_pin` (real base `-I -S` under `pinned_env`) | I16 | green on head (the helper runs the base directly) |
+| `test_limiter_and_hook_argv_carry_minus_S` | I7 | no `-S` on head |
+| control `test_limiter_and_guard_run_under_the_pinned_flags` [F12] | P1 | green on head |
+| `test_pin_recheck_precedes_the_codex_version_query` | I10 | head queries first |
+| `test_hook_command_starts_the_pinned_interpreter` | I11 | head uses `sys.executable` |
+| `test_pins_are_rechecked_at_turn_finish` [F11a] | I11 | head's `finish_turn` checks no interpreter |
+| `test_digest_is_computed_from_the_record_pins` [F11b] | P10 | weak |
+| `test_non_exe_suffix_is_refused` (Codex pin, `host_python`) [F4] | I9 | head accepts an extensionless absolute Codex path |
+| `test_host_python_with_whitespace_is_refused` | P5 | weak |
+| `test_test_command_must_name_the_venv_interpreter` (bare `python` refused) | I15 | head accepts the tests file |
+| control `test_payload_spawning_sys_executable_keeps_the_venv` [F13] | I15 | green on head |
+| `test_posix_pin_is_the_exe_and_its_absence_facts` (platform adapter patched) [F5] | D2 | weak; real POSIX `not_run` on this host |
+| `test_timeout_survivor_is_drained_and_fails` (exit 7) | R6-2, I13 | head returns 0 |
+| `test_exit_precedence_is_3_6_7_5_0` | R6-2 | partly weak (head has no 7; the 3 > 6 > 5 part is green on head) |
+| `test_drain_never_touches_a_newer_same_image_process` [F2, F12] | R6-2 | weak |
+| `test_drain_liveness_uses_a_wait_not_exit_code_259` (double: exited with code 259, wait signalled) [F2] | I13 | head's `pid_state` reads it as alive (`agy_probe.py:269-276`) |
+| `test_capture_without_the_start_only_read_is_incomplete` | R6-4, I14 | head: `unmeasured == []`, exit 0 |
+| `test_bounded_read_never_satisfies_the_start_only_case` [F10] | I14 | head exits 0 with whole and bounded reads only (the same red as above, a second shape) |
+| `test_capture_case_key_sets_are_exclusive_and_known` [F10] | I14 | weak |
+| control `test_agy_exe_binding_unchanged` | I12 | green on head by design |
+
+Fixtures in `test_agy_fix4.py`, `test_agy_fix5.py`, `test_agy_probe.py` (`good()` gains the start-only read) move to pins; no assertion is loosened, and each changed fixture is listed in the round report.
+
+### S5. Configuration impact
+
+| Setting | Kind | Schema / validation | Profile source | Example | Default | Override test | Refusal test | Class |
+|---|---|---|---|---|---|---|---|---|
+| `pins.interpreter.path` (`host_python`) [F9] | path of the host interpreter for the limiter and the hook | absolute, `.exe` on nt, normalized realpath equality, no whitespace or quotes, outside managed worktrees (`measure_pins`) | untracked record `agy.matrix_record` (`.tmp/pm-state/agy-matrix.json`), written by the PM; the tracked profile is unchanged | `C:\Users\<u>\AppData\Local\Programs\Python\Python312\python.exe` | none (missing refused) | second interpreter folder in a fixture record | relative, junction, whitespace, no `.exe`, missing | configurable |
+| record `pins` (interpreter bytes, folder entries, absence facts, Codex bytes) [F5, F6, F11b] | PM measurement; the only source of the digest's launch identity | exact shape, recomputed before every unsandboxed start and at turn finish | same record | `measure_pins` output | none | fixture record with another folder set | any byte, entry-set or absence change | artifact-bound |
+| `.exe` suffix on nt (Codex pin, interpreter pin) [F4] | validation | `measure_pins` | n/a | `codex.exe` | n/a | `.exe` accepted | extensionless refused | protocol-bound (CreateProcess suffix rule: documented, assumption) |
+| refused env names `__PYVENV_LAUNCHER__`, `PYTHONEXECUTABLE` [F1] | validation and launch env | `agy.env_allow`, the runner's `env_allow`, `pinned_env` | `agy_profiles.json` `env_allow` (tracked; unchanged), Codex config | n/a | dropped | an allowed other name passes | either name refused | protocol-bound (`<frozen getpath>:302,319`) |
+| PM test argv[0] | path | absolute venv interpreter | `--tests-file` | `<venv>/Scripts/python.exe` | none | venv path accepted | bare `python` refused | configurable (PM) |
+| `-B -I -S` flags | literal | code | n/a | n/a | n/a | n/a | flags test | safety-bound |
+| refused base-folder entry names `pyvenv.cfg`, `*._pth`, `*.local`, `*.manifest` [F6] | literal | `measure_pins` | n/a | n/a | n/a | n/a | entry tests | protocol-bound (S0; `.local` experiment: ineffective here, refused anyway) |
+| `EXIT_ORPHAN` 7, precedence 3 > 6 > 7 > 5 > 0; drain bound reuses `DRAIN_SECONDS` | probe | code | n/a | n/a | n/a | n/a | drain and precedence tests | test-only |
+| capture case key sets (exclusive) [F10] | probe | subset of `guard.TOOL_ARGS`, pairwise exclusive | n/a | n/a | n/a | n/a | unknown-key and overlap refusal | protocol-bound (N215) |
+| removed: `VENV_LAUNCHER_KEYS`, D7 | literal | gone | n/a | n/a | n/a | n/a | grep shows no unsandboxed `pyvenv.cfg` read | n/a |
+
+No `src/`, `configs/` or tracked-profile change. The record shape and digest change, so the live matrix must be re-measured (already required), with `pins` and case `H-pin`.
+
+### S6. Questions (ranked, each with a recommendation)
+
+1. Approve the pinned direct launch (S2) over the narrow patch? **Recommend yes:** it removes the host's model of the redirector, the root of three FAILs.
+2. Require every PM test command to name the absolute venv interpreter (D9)? **Recommend yes:** the pin folder leads PATH, and it pins the in-sandbox choice too.
+3. `host_python` as a profile key (chosen by the PM, bytes pinned in the record) or the record alone? **Recommend the profile key** (AGENTS.md section 5: a host choice is a validated profile value).
+4. A timeout survivor that the probe drains: exit 0 with the fact, or exit 7 `EXIT_ORPHAN`? **Recommend 7:** agy leaving its hook alive is a lifecycle fact the matrix must not count as a pass.
+5. Absolute `codex_command` only for the agy test runner, or for every Codex worker? **Recommend the test runner now**; the wider rule goes to `Noticed, not done`.
+
+**Revision 1:** the PM answered all five questions; they are PM decisions pending user review (header of this section). The design follows them: Q1 S2 with F1-F8, Q2 D9 plus the F13 note, Q3 D1, Q4 R6-2 exit 7, Q5 D7 dropped plus the `.exe` rule. No new question. Design review 2 (agy-security) reads this revision before code.
+
+### S7. Finish line and step budget (build)
+
+Done when: every S4 test is red on a `fac604aa` head copy at its stated reason and green after; `test_agy_fix4/5`, `test_agy_probe`, `test_agy_build`, `test_cli_worker_agy`, `test_slot` and the importer set of `agy_backend.py`/`agy_probe.py` pass through `test_slot.py`; 10 mutants on the changed lines killed (revision 1 set: pin compare, folder entry set, absence and name refusals, normalized-realpath check, launcher-variable drop, argv `-S`, hook command, recheck order and finish recheck, drain membership and verdict precedence, case exclusivity); `ruff check`, `ruff format --check`, mypy `--strict` win32 and linux clean on the changed files; no unsandboxed path reads `pyvenv.cfg` (grep); a docs/note entry for the S0 claims (frozen getpath lines, `._pth`, DotLocal, registry gate, launcher variables, CreateProcess and DLL-search assumptions); the agy runbook note for F13; live `H-pin` and the matrix `not_run` (PM). The importer set is every test importing `agy_backend.py`, `agy_probe.py` or `codex_backend.py`. **Budget (revision 1):** about 60 tool calls in 7 steps, up from 45 for the Job-based drain, the env rule, the folder pin and 12 more tests: (1) red tests on a head copy; (2) `measure_pins`, record and digest; (3) launch, env and hook; (4) probe R6-2 and R6-4; (5) fixture moves in fix4, fix5 and probe; (6) green, importer set, mutants, lint; (7) note, runbook and task file.
+
+Progress: Step 0 written (S1-S7); next: STOP for the design review.
+Progress (revision 1): F1-F13 answered in S0-S7 (F4 accepted as a correction of I9; F8 closed by `-I`, with evidence, not pinned); probes in `.tmp/T-AGYBUILD/dr1r/` (the scratch copy was removed); next: STOP for design review 2.
+
+### Step 0 revision 2 (design review 2, agy-security, `.tmp/pm-state/reviews/T-AGYBUILD2.design-review2-agy.md`, SOUND WITH CHANGES)
+
+Each change is marked `[DR2-Fn]`. It overrides S2-S7 where they differ. Every cited line was re-read at `fac604aa`. The probe is `.tmp/T-AGYBUILD/dr2/probe.py`, with output in `report.json`. It ran through `test_slot.py` under the base `-B -I -S`, and its only reads were ctypes and registry reads on its own process.
+
+#### T0. Evidence (revision 2)
+
+| Claim | Class | Source |
+|---|---|---|
+| The base folder `C:\Users\ADMIN\AppData\Local\Programs\Python\Python312` has no top-level `*.manifest` and no reparse entry (lstat `FILE_ATTRIBUTE_REPARSE_POINT`) [DR2-F7] | experiment | `report.json` `manifest_entries: []`, `reparse_entries: []` |
+| `python312.dll`, `python3.dll` and `VCRUNTIME140.dll` of the running base are loaded from the base folder (`GetModuleFileNameW`). `vcruntime140_1.dll` is present and not loaded by a bare start. No KnownDLLs value names python or vcruntime [DR2-F2] | experiment (on this host); the Microsoft search order (app folder, system folders, cwd, PATH) is documented and was not re-read here, so it stays an assumption | `report.json` `loaded`, `knowndlls_python_or_vcruntime: []` |
+| `DLLs\libcrypto-3.dll` and `_hashlib.pyd` ship with the base, so `import hashlib` (`hooks/agy_guard.py:29`) loads OpenSSL 3. That OpenSSL reads `OPENSSL_CONF` and `OPENSSL_MODULES` is an assumption (OpenSSL docs, not re-read) [DR2-F3] | experiment (files) + assumption (behaviour) | `ls DLLs` |
+| `OpenProcess(0x1000)` then `WaitForSingleObject(h, 0)` gives `0xFFFFFFFF` WAIT_FAILED and `GetLastError` 5. With `0x1000 or SYNCHRONIZE 0x00100000` it gives `0x102` WAIT_TIMEOUT on the live process [DR2-F4] | experiment | `report.json` `wait` |
+| Head's `pid_state` uses `GetExitCodeProcess`, not a wait (`agy_probe.py:269-276`). The WAIT_FAILED defect is in revision 1's R6-2 design, not in head. S4's double hid it | source-verified | re-read |
+| `os.waitid` is absent on this Windows build. `waitid(P_PID, pid, WEXITED or WNOWAIT)` leaves the child a zombie, so its PID and PGID cannot be reused | documented (Python `os` docs, POSIX `waitid`), not re-read: assumption. A POSIX run is `not_run` on this host | `os_has_waitid: false` |
+| `turn_gate` returns `None` before it reads the record for a role that is a builder neither stored nor loaded (`agy_backend.py:780-781`) [DR2-F1] | source-verified | re-read |
+| The hook (`:1090`), the probe hookfail hook (`agy_probe.py:382-384`) and the capture hook (`agy_probe.py:845`) all use `sys.executable` [DR2-F1] | source-verified | re-read |
+| `agy_probe` passes the raw environment, minus `AGY_ADC_AUTH` only, to agy (`agy_probe.py:394`, `:634`) [DR2-F3] | source-verified | re-read |
+| `agy_backend.child_env` already folds names (`k.upper() in names`, `:1197-1198`), and so does `codex_backend` (`:1125-1126`). Revision 1 left `pinned_env` unspecified on case. BASE_ENV (`:94-110`) holds no loader variable, and the tracked `agy.env_allow` is `[]` (`agy_profiles.json:20`) [DR2-F3, partial rebuttal] | source-verified | re-read |
+| `cli_worker` runs `check_version(worker["agy"]["exe"])` (`cli_worker.py:2614-2616`) before `preflight` (`:2619`) and `turn_gate` (`:2620`). Tests are loaded only at `start` (`:2222`, `:2600`). A `send` takes the stored `entry` (`:2603-2611`) [DR2-F5] | source-verified | re-read |
+| `startup_check`'s reader runs inside `codex sandbox -C <wt>` (`codex_backend.py:1236-1240`), so its venv interpreter is I15 (sandboxed). The outer `codex` is rechecked first (`agy_backend.py:2309`). Its process cwd is the worktree (`codex_backend.py:1256`) [DR2-F5, partial rebuttal] | source-verified | re-read |
+| `MATRIX_CASES` (`agy_backend.py:169-181`) has no `H-pin`, and `MATRIX_KEYS` is `:186` (used `:700`) [DR2-F5, F6] | source-verified | re-read |
+| `TOOL_ARGS["edit_file"]` requires `{Path}` and allows `{Target, Replacement}` (`hooks/agy_guard.py:60`, corrected in revision 3). The review's parenthetical (`edit_file: Path,Target,Replacement` as required) does not match the guard [DR2-F5, partial rebuttal] | source-verified | re-read |
+| The `_win_*` helpers are `agy_backend.py:1760-2109` (`_win_job` `:1760` .. `_win_active` `:2084`), and `CreateProcessW(None, line, ...)` is `:2050-2051` [DR2-F7] | source-verified | grep |
+| `parse_stat_start` returns float epoch seconds (`cli_worker.py:559-571`) [DR2-F4] | source-verified | re-read |
+
+#### T1. Root class, stated once
+
+**Pre-sandbox identity.** The host starts some processes before confinement. Each such process (the limiter, the agy hook, the outer `codex` with its `--version` query, agy and its `--version` query, and the probe's agy and hooks) must start from these PM-fixed facts, and the host re-verifies them before each start:
+
+- **(a) image:** an absolute pinned path with no link or reparse on it and pinned bytes, started with no search (`lpApplicationName` = the path, `.exe` required).
+- **(b) loader folder:** every file that the loader or getpath takes from the image folder is pinned. The required DLLs are present (so no later search location is reached), and `._pth`, `.local`, `.manifest` and `pyvenv.cfg` are absent. The entry set is pinned and contains no reparse point.
+- **(c) environment:** a closed, case-folded allowlist at every launch site, probes included. Launcher, loader and runtime-injection names are refused at validation.
+- **(d) cwd and temp:** cwd is a PM-owned folder (root), never the worktree. `PATH` has no empty, relative or in-worktree item. The `TEMP` folder is rechecked before each start.
+- **(e) lifetime:** the process is tracked by an identity that cannot be reused (Job membership, an unreaped zombie with integer start ticks) and through a handle with the rights the wait needs.
+- **(f) one source, checked first:** the pins are loaded for every role, from one file, and verified before anything is executed, `--version` included.
+
+The class is closed when every launch site meets (a)-(f). A site that cannot meet one is a named residual.
+
+| Site | (a) | (b) | (c) | (d) | (e) | (f) |
+|---|---|---|---|---|---|---|
+| L1 limiter (`test_step_argv`, `run_test_step` `:2323`) | pin, D5, [DR2-F2] app name | D2 + required DLLs [DR2-F2] | `pinned_env` [DR2-F3] | cwd=root, PATH strip, TEMP recheck per step [DR2-F2] | Job (Windows), session + WNOWAIT (POSIX) [DR2-F4] | pins file [DR2-F1], recheck per step (D6) |
+| L2 agy hook (`:1090`) | pin, `SAFE_HOOK_PATH` [DR2-F1] | as L1 | inherits agy's `pinned_env` (D10) | cwd = agy's (the workspace), **not ours**: closed by (b), because every DLL python.exe imports is present in its own folder, and by `-I -S` for `sys.path`. Extension-module DLL lookup leaves out cwd since 3.8 (documented, What's New 3.8; assumption, not re-read) | agy's Job | pins for every role [DR2-F1], D11 finish recheck |
+| L3/L4 outer `codex` (`startup_check`, test steps) | resolved absolute (`:1618-1626`), `.exe`, app name [DR2-F2] | `codex.exe.local` / `.manifest` absent, lstat no reparse [DR2-F2] | codex `child_env` folded (`:1125`) + deny names [DR2-F3] | cwd=root, `-C <wt>` kept [DR2-F2] | as L1 | recheck before `check_version` (D6) |
+| L5 `codex --version` | as L3 | as L3 | as L3 | cwd=root | `subprocess.run` with a timeout (existing) | after the recheck (D6) |
+| L6 `agy --version` (`cli_worker:2614`) | `agy_sha256` (builders); the location check for every role | - | `child_env` | cwd=root | `run` with a timeout | moved after `preflight` + `turn_gate` [DR2-F5] |
+| L7 agy turn | `agy_sha256` | `agy.exe.local` / `.manifest` absent [DR2-F2] | `child_env` + deny names | **residual Q-R2-1:** agy needs cwd = workspace | Job | gate order |
+| L8/L9 probe hooks | pin [DR2-F1] | as L1 | `pinned_env(child_env(...))` [DR2-F3] | as L2 | Job / WNOWAIT, `try...finally` [DR2-F4] | pins file |
+| L10 probe agy (`run_agy`, hookfail) | as L7 | as L7 | `pinned_env(child_env(...))` [DR2-F3] | cwd = ws (as L7) | as L8 | live gate |
+
+#### T2. Design changes (add to or replace S2)
+
+| Change | File:function | What |
+|---|---|---|
+| D1' [DR2-F1] (replaces D1) | new profile key `agy.pins_file` (tracked `agy_profiles.json`, project-relative value `.tmp/pm-state/agy-pins.json`, the same validation as `matrix_record`); new `load_pins(cfg, root)` called by `preflight` for **every** role | The pins live in a standalone, untracked, PM-written file. A missing or malformed file is refused for every role. The matrix record gains `pins_sha256` (the hash of the pins file's bytes), not a `pins` copy. Admission checks the hash and a fresh `measure_pins` against the file, and the digest hashes the file's content (F11b: one source) |
+| D2' [DR2-F1, F2] (adds to D2) | `measure_pins` | Every pin path must `fullmatch` `SAFE_HOOK_PATH` (`:55`, replacing D8's whitespace/quote rule) and must resolve outside `<main>/.tmp/worktrees` and outside the workspace. Every component is lstat'ed, and a reparse point is refused. On nt it requires, case-folded, exactly one `python3<N>.dll` beside `python3.dll`, plus `vcruntime140.dll`, as regular files. Every top-level entry and `DLLs`, `Lib` are lstat'ed with no reparse. For Codex and agy, a sibling `<exe>.local` or `<exe>.manifest` is refused and the exe is lstat'ed. A named entry (`pyvenv.cfg`, `*._pth`, `*.local`, `*.manifest`) is refused at measurement time. A later added or changed entry is drift, found by the admission equality check |
+| D4' [DR2-F2] | `host_paths_outside` (`:650-665`) | adds the interpreter pin and refuses it inside managed worktrees. `sys.executable` stays (cli_worker's own interpreter) |
+| D8' [DR2-F1] | hook (`:1090`), `agy_probe` hookfail (`:382-384`), capture (`:845`) | `pin -B -I -S` everywhere, with the pin from `load_pins` |
+| D10' [DR2-F3] | `pinned_env`; `agy_probe.run_agy` (`:634`), hookfail (`:394`); `validate`-time `agy.env_allow` (`:834`) and the runner `env_allow` (`codex_backend.py:342`) | Probe environments become `pinned_env(child_env(os.environ, cfg["env_allow"]))`. `pinned_env` compares upper-cased names. Validation refuses (case-folded) `__PYVENV_LAUNCHER__`, `PYTHONEXECUTABLE`, any `PYTHON*`, and the prefixes `LD_`, `DYLD_`, `OPENSSL_`, `COR_`, `CORECLR_`, plus `NODE_OPTIONS`, `ELECTRON_RUN_AS_NODE` and `_NT_SYMBOL_PATH`. These are protocol-bound loader and runtime names, not content rules. The allowlist stays the primary control |
+| D12 [DR2-F2] | `_win_spawn` (`:2050`) | `CreateProcessW(argv[0], line, ...)`, so there is no image search and no implicit `.exe` |
+| D13 [DR2-F2] | `run_test_step` (`:2323`), `startup_check` call (`:2310`), `check_version` | outer cwd = `root`. `codex sandbox -C <wt>` still sets the sandbox cwd. Whether `-C` alone sets the payload cwd is an assumption, checked in the build with `codex sandbox --help` (read-only). If help does not state it, the build stops and reports |
+| D14 [DR2-F2] | `limiter_env` | removes empty, relative and in-worktree `PATH` items (case-folded `normcase`) before it adds the pin folder |
+| D15 [DR2-F2] | `test_cycle` step loop | rechecks the scratch `tmp` plain-folder identity (the `codex_backend.py:1136` rule) before each step, since a sandboxed step can relink it before the next unsandboxed start. The limiter never reads `TEMP` (build: grep and a test). The outer codex's use of `TEMP` matches every Codex worker today (`codex_backend.py:1138-1139`): parity, documented |
+| R6-2' [DR2-F4] | `agy_probe.pid_state`, `hookfail`, `drain_hooks`; `agy_backend.run_contained` POSIX branch (`:2190-2202`); `cli_worker` new `posix_start_ticks` | **Windows:** first open `0x1000`, compare `(creation FILETIME, image == pin)` (a mismatch counts as EXITED), then open `SYNCHRONIZE or 0x1000` for `WaitForSingleObject` (`WAIT_OBJECT_0` exited, `WAIT_TIMEOUT` alive, else UNKNOWN). **POSIX:** `Popen`, then poll `waitid(P_PID, pid, WEXITED or WNOHANG or WNOWAIT)` until exit or timeout, then `killpg`, then reap. The same order is used in `run_contained`. Identity is the integer field-22 ticks. `hookfail` wraps drain, purge and reap in `try...finally` |
+| D9' [DR2-F5] | `turn_gate` (every role with tests), `test_cycle` | `worker["tests"]` argv[0] must equal `venv_layout(cx["venv_dir"])` interpreter on every turn (start and send) |
+| D16 [DR2-F5] | `cli_worker.agy_gates` (`:2612-2620`) | order: `check_stop`, load config, `preflight` (incl. pins), `turn_gate`, then `check_version` |
+| D17 [DR2-F5] | `MATRIX_CASES` | adds `"H-pin"` |
+| R6-4' [DR2-F5] | `CAPTURE_CASES` | read cases as in S2. "Others" means the case requires `TOOL_ARGS[t][0]` and may use only `TOOL_ARGS[t][1]` (`edit_file`: `{Path}` required, `Target`/`Replacement` optional). The keys `unmeasured` and `capture_exit` keep their contract (`test_agy_probe.py:47-48,135,337`). `unmatched_cases` is added |
+| startup_check [DR2-F5, rebuttal] | none | the reader is sandboxed (T0), so no pin is passed. Its outer cwd moves under D13 |
+| R6-2 citation [DR2-F7] | - | `_win_*` = `agy_backend.py:1760-2109` |
+
+Dropped narrow alternative: a deny list alone in `child_env`. The allowlist is kept and the deny names are added at validation, so the deny list never has to be complete.
+
+#### T3. Pre-mortem additions (S3 rows stay)
+
+| # | How it fails | Guard | Test |
+|---|---|---|---|
+| P11 | a missing pins file refuses read-only roles too | intended; the message names `agy.pins_file` and "measure the pins" | `test_missing_or_malformed_pins_file_is_refused` |
+| P12 | cwd=root changes the payload cwd | `-C` kept; checked in the build with `--help` (D13); stop if unclear | `test_outer_cwd_is_root_and_sandbox_dash_C_is_the_worktree` |
+| P13 | the PATH strip drops an item a payload needs | only empty, relative or in-worktree items are dropped | `test_limiter_path_drops_only_unsafe_items` |
+| P14 | a WNOWAIT poll leaves a zombie on interrupt | `finally` reaps | `test_posix_group_killed_before_reap` (POSIX adapter patched; real POSIX `not_run`) |
+| P15 | a deny name blocks a variable the PM needs (for example `OPENSSL_CONF` behind a proxy) | refused with the name; the PM decides | `test_loader_injection_names_refused_case_folded` |
+| P16 | a Python minor upgrade changes the DLL name | "exactly one `python3<N>.dll`" plus a re-measure; fail closed | `test_missing_required_base_dll_is_refused` (3 params) |
+| P17 | the agy cwd residual (L7) | documented; Q-R2-1 | live `not_run` |
+
+#### T4. Tests added to S4 (red on `fac604aa` for the stated reason; "weak" = red only because the API is missing)
+
+| Test | Red on head because |
+|---|---|
+| `test_pins_load_for_read_only_roles` [DR2-F1] | weak (no `pins_file`); behaviourally, head's read-only hook uses `sys.executable` |
+| `test_missing_or_malformed_pins_file_is_refused` [DR2-F6] | weak |
+| `test_pin_path_relative_worktree_or_metachar_is_refused` (params: relative, under `.tmp/worktrees`, `&`, space) [DR2-F1, F2, F6] | weak (no pin); the worktree half is red: head's `host_paths_outside` accepts `sys.executable` under another managed worktree |
+| `test_non_default_pins_file_is_used` [DR2-F6] | weak |
+| `test_admission_refuses_pin_byte_change_without_pyvenv_change` [DR2-F6] | weak: head already refuses a base byte change reached through `home` (the R5-2 control). This test binds the change to the pins file, with `pyvenv.cfg` untouched |
+| `test_missing_required_base_dll_is_refused` (`python312.dll`, `python3.dll`, `vcruntime140.dll`) [DR2-F2] | head checks no base folder |
+| `test_reparse_entry_in_base_is_refused` (junction `DLLs`) [DR2-F2] | head checks none |
+| `test_exe_companion_local_or_manifest_is_refused` (codex, agy) [DR2-F2] | head checks none |
+| `test_win_spawn_passes_the_application_name` [DR2-F2] | head passes `None` (`:2051`) |
+| `test_outer_cwd_is_root_and_sandbox_dash_C_is_the_worktree` [DR2-F2] | head `cwd=wt` (`:2323`) |
+| `test_limiter_path_drops_only_unsafe_items` [DR2-F2] | head keeps every item |
+| `test_scratch_tmp_relinked_between_steps_is_refused` [DR2-F2] | head checks once in `child_env` |
+| `test_probe_agy_env_is_pinned_and_allowlisted` (mixed-case `__pyvenv_launcher__`, `Path`) [DR2-F3, F6] | head passes `os.environ` (`agy_probe.py:394,634`) |
+| `test_loader_injection_names_refused_case_folded` (both validators) [DR2-F3] | head accepts them |
+| `test_real_process_exiting_259_is_exited` (a real child `sys.exit(259)`, Windows) [DR2-F4, F6] | head's `GetExitCodeProcess` reads ALIVE |
+| `test_wait_handle_has_synchronize` (opens its own process through the production helper) [DR2-F4] | weak (no helper) |
+| `test_posix_group_killed_before_reap` (adapter patched) [DR2-F4] | head reaps in `wait`, then `killpg` |
+| `test_posix_identity_uses_integer_ticks` [DR2-F4] | weak |
+| `test_hookfail_drains_in_finally` (purge raises) [DR2-F4] | head has no `finally` |
+| `test_agy_exe_not_run_before_preflight` (a workspace `agy` path; asserts no subprocess before refusal) [DR2-F5, F6] | head runs `--version` first (`cli_worker.py:2614`) |
+| `test_send_rechecks_test_interpreter` [DR2-F5, F6] | head validates at `start` only |
+| `test_matrix_cases_include_H_pin` [DR2-F5] | head lacks it |
+| `test_edit_file_case_requires_only_Path` [DR2-F5] | weak |
+| `test_production_built_limiter_and_hook_commands_run` (executes `test_step_argv` and the `prepare_turn` hook string under the base, `-B -I -S`) [DR2-F6] | the limiter half is red: head's argv lacks `-S` and starts the venv entry; the hook half has head's `sys.executable` |
+
+S4 row `:935` is split [DR2-F6]: `test_named_entry_refused_at_measurement` (`pyvenv.cfg`, `*._pth`, `*.local`, `*.manifest` present when `measure_pins` runs) and `test_entry_added_after_measurement_is_drift` (a new directory or `.dll` after the record). Both are red on head (no base folder check). The S4 controls `:934`, `:939`, `:941`, `:958` stay green controls, and each missing behaviour they were hiding now has its own red test above. Head-copy fixtures are gated on `"pins" in MATRIX_KEYS` (and `pins_file` in `AGY_KEYS`), so on head a test fails at its assertion and not at fixture setup. The run report lists each test by the reason it was red.
+
+#### T5. Configuration impact delta (adds to S5; replaces the `pins.interpreter.path` row)
+
+| Setting | Kind | Schema / validation | Profile source | Example | Default | Override test | Refusal test | Class |
+|---|---|---|---|---|---|---|---|---|
+| `agy.pins_file` [DR2-F1] | path | project-relative and inside root, like `matrix_record` | `agy_profiles.json` (tracked) | `.tmp/pm-state/agy-pins.json` | none (missing refused) | `test_non_default_pins_file_is_used` | `test_missing_or_malformed_pins_file_is_refused` | configurable |
+| pins file `interpreter.path`, `codex.path` | path | absolute, `.exe` on nt, `SAFE_HOOK_PATH`, no reparse, outside the workspace and managed worktrees | the pins file (PM, untracked) | `C:\Users\<u>\...\Python312\python.exe` | none | a second interpreter folder | relative, worktree, metacharacter, junction | configurable |
+| required base DLLs (`python3<N>.dll`, `python3.dll`, `vcruntime140.dll`) | literal | `measure_pins` | n/a | n/a | n/a | n/a | missing-DLL test | protocol-bound (T0 experiment) |
+| refused env names (D10') | literal | both `env_allow` validators | n/a | n/a | n/a | an unrelated name passes | case-folded refusal | protocol-bound |
+| outer cwd = root; PATH filter; per-step tmp recheck | code | n/a | n/a | n/a | n/a | n/a | the D13-D15 tests | safety-bound |
+| `SYNCHRONIZE` 0x00100000, `WNOWAIT` | literal | code | n/a | n/a | n/a | n/a | the R6-2' tests | protocol-bound (Win32, POSIX) |
+| POSIX WNOWAIT poll interval | literal | code; bounded by `test_timeout_seconds` / `DRAIN_SECONDS` | n/a | n/a | n/a | n/a | P14 test | protocol-bound (loop granularity, not a deployment choice) |
+| `H-pin` in `MATRIX_CASES` | literal | `check_matrix_record` | n/a | n/a | n/a | n/a | `test_matrix_cases_include_H_pin` | artifact-bound |
+
+The tracked change is one key in `agy_profiles.json`. There is no `src/` or `configs/` change. The record shape changes (`pins_sha256`), so the live matrix must be re-measured together with `H-pin`.
+
+#### T6. Question (ranked; recommendation)
+
+1. **Q-R2-1** agy itself starts with cwd = workspace (L7). Its DLL search could reach a builder-planted DLL if agy loads one that is absent from its folder and from System32 (assumption). Should the build add `H-agy-modules` to the live matrix (the PM lists agy's loaded modules in one decoy turn), or document the residual only? **Recommend adding the live case**: it costs about nothing in the build (one case ID), and the PM measures it.
+
+#### T7. Finish line and budget (replaces S7's budget; S7's done check stays, with T4 added)
+
+Done when S7 holds for S4 and T4, every T1 cell is implemented or named as a residual, `codex sandbox --help` confirms `-C` (D13), and a docs/note entry adds T0 (KnownDLLs, `SYNCHRONIZE`, WNOWAIT, OpenSSL environment assumption). Mutants: 14 (revision 1's 10, plus pins-file load for read-only roles, required DLL, app name, gate order). **Budget:** about 90 tool calls in 8 steps, about 6 hours (revision 1: 60 calls). (1) red tests on a head copy, gated fixtures; (2) pins file, `measure_pins`, record and digest; (3) launch: app name, cwd, PATH, tmp, env, hook; (4) R6-2' Windows and POSIX, `try...finally`; (5) gate order, D9', `H-pin`, R6-4'; (6) fixture moves; (7) green, importer set, mutants, lint, mypy; (8) note, runbook, task file.
+
+Progress (revision 2): DR2-F1..F7 answered in T0-T7. Accepted: F1, F2, F4, F6, F7. Accepted with partial rebuttals: F3 (case folding already exists in `child_env`), F5 (`startup_check`'s reader is sandboxed; the `edit_file` keys). The probe is in `.tmp/T-AGYBUILD/dr2/`. Next: STOP for PM approval.
+
+### Step 0 revision 3 (design review 3, agy-security delta, `.tmp/pm-state/reviews/T-AGYBUILD2.design-review3-agy.md`, SOUND WITH CHANGES; last revision before the user, decision 415)
+
+Each change is marked `[DR3-Fn]`, and revision 3 overrides T1-T7 where they differ. Both partial rebuttals of revision 2 held. Revision 3 changes the method: the launch inventory is produced by grep, not by reading. The raw output is in `.tmp/T-AGYBUILD/dr3/launches.txt`: 56 direct hits for `subprocess.*`, `Popen`, `CreateProcess*`, `os.exec*`, `os.spawn*`, `os.system`, `shutil.which`, `WinDLL`, `CDLL` and `LoadLibrary` across the six named files; 25 indirect call sites (`runner(`, `run_contained(`, `_win_spawn(`, `check_version(`, `startup_check(`, `run_agy(`, `call_hook(`, `make_link(`); and `test_slot.py` (`:301`, `:323`). `hooks/agy_guard.py` starts no process, since its only hit is the local function `run` at `:646`.
+
+#### U0. Evidence (revision 3)
+
+| Claim | Class | Source |
+|---|---|---|
+| `check_matrix_record` runs `[ag["exe"], "--version"]` with no `cwd` or `env` (`agy_backend.py:711-716`) [DR3-F2a] | source-verified | re-read |
+| `live_gate` resolves agy with `shutil.which(entry["cli"])` and runs `check_version` before any preflight (`agy_probe.py:347-356`) [DR3-F2a] | source-verified | re-read |
+| `call_hook` runs `[sys.executable, "-B", "-I", GUARD, ...]` with no `-S`, `env` or `cwd` (`agy_probe.py:108-114`) [DR3-F2a] | source-verified | re-read |
+| `make_link` runs a bare `["cmd", "/c", "mklink", "/J", ...]` (`agy_probe.py:41-43`, called `:66`). A bare name is found by the CreateProcess search, which includes the parent's cwd. Installed `Lib/subprocess.py` has no `NoDefaultCurrentDirectoryInExePath` handling (grep: 0 hits), so it does not narrow that search [DR3-F2a] | source-verified (grep); the search order is documented (Microsoft CreateProcess), not re-read: assumption | grep |
+| `startup_check` passes `cwd=str(cwd)` with `cwd = Path(worker["cwd"])` (`codex_backend.py:1216`, `:1256`), and `contained_runner` uses `kw.get("cwd") or cwd` (`agy_backend.py:2217`), so the worktree wins [DR3-F2b] | source-verified | re-read |
+| The guard refuses a hook whose stdin `cwd` is not the job workspace, and requires `workspacePaths == [ws]` exactly (`hooks/agy_guard.py:403-410`). N214 item 13 (`docs/note/N214...md:21`) says agy loads `.agents/` manifests "from every `.agents/` between cwd and the project root". `agy --help` documents `--add-dir` only as "Add a directory to the workspace (repeatable)". N216 does not say how stdin `cwd` and `workspacePaths` are derived [DR3-F3] | source-verified (guard); documented (help, N214, N216) | `agy --help` (read-only), notes |
+| `preflight`'s `owned` list holds only `matrix_record` and `check_dir` (`agy_backend.py:993`) [DR3-F5] | source-verified | re-read |
+| `resolve_test_runner` falls back to `shutil.which(first)` for a bare Codex command (`agy_backend.py:1621`) [DR3-F5] | source-verified | re-read |
+| `cli_worker.kill_tree` runs a bare `taskkill` (`cli_worker.py:736`) | source-verified | grep |
+
+**DR3-F3 read-only result.** Nothing that can be read without a live turn settles whether hooks still load, and still report `cwd == ws`, when agy starts in another folder with `--add-dir <ws>`. Two documented facts make the review's preferred option risky if it is adopted unmeasured:
+
+- With cwd under `.tmp/pm-state/`, agy would load manifests from every `.agents/` up to the root (N214:21), including the repository's own `.agents/`.
+- If agy reads workspace hooks only from its cwd workspace, the guard would not load at all, and the turn would run without a hook (fail open).
+
+The guard's `cwd == ws` rule (`:404-405`) would also refuse every call if stdin `cwd` reports the process cwd.
+
+#### U1. Launch inventory (every hit; replaces T1's site list; the (a)-(f) facts of T1 stay)
+
+| ID | Hit(s) | Process | Pre-sandbox | Design |
+|---|---|---|---|---|
+| L1 | `agy_backend.py:2120-2123`, `:2323` (`run_test_step` → `run_contained`); `test_slot.py:301,323` | limiter, then its child Codex | yes | T2 D5, D12-D15. `test_slot`'s `which` gets the absolute Codex path (no search on a path with a folder: `shutil.which` documented). Inherits cwd = root (D13) |
+| L2 | `agy_backend.py:1090` | agy hook | yes | D8', `load_pins` on every turn [DR3-F1] |
+| L3 | `codex_backend.py:1248-1256` via `agy_backend.py:2305-2310`, `:2207-2225` | outer Codex (startup check) | yes | **[DR3-F2b]** new `startup_check(..., outer_cwd)`. The agy path passes `root`. The Codex-worker path (`cli_worker.py:2565`) keeps its cwd (Q5 scope) |
+| L4 | `agy_backend.py:2162` / `:2185` (`run_contained`) | Codex and the limiter | yes | D12 app name; R6-2' |
+| L5 | `agy_backend.py:151,2299` → `codex_hooks.py:403-408` | `codex --version` | yes | **[DR3-F2b]** `cwd=root` passed through `check_version(..., cwd=)`. The env is already the limiter env (`:2291`), now `pinned_env` |
+| L6 | `agy_backend.py:960-962` via `cli_worker.py:2614`, `agy_probe.py:356` | `agy --version` | yes | D16 order. **[DR3-F2b]** `cwd=root`, `env=pinned_env(child_env(...))` |
+| L7 | `cli_worker.py:1391` → `run_contained` | agy turn | yes (agy is guarded, not OS-sandboxed) | **[DR3-F3]** U2 D18, D19 |
+| L8 | `agy_probe.py:382-384,409` | probe hookfail: hook and agy | yes | D8'. **[DR3-F2b]** agy through `run_contained` (Job / WNOWAIT), `try...finally` |
+| L9 | `agy_probe.py:845`, `:866` (`run_agy`) | probe capture: hook and agy | yes | as L8 |
+| L10 | `agy_probe.py:632-635`, `:940` (`guarded`: `prepare_turn` .. `finish_turn`) | probe agy | yes | **[DR3-F2b]** `run_agy` → `run_contained` + `pinned_env(child_env(...))`; `finish_turn` / `finish_live` in `finally` |
+| L11 | `agy_backend.py:682,711-716`, `:771` | `agy --version` in `check_matrix_record` | yes | **[DR3-F2a]** pinned `agy.path`, `cwd=root`, pinned env. It runs after the pins check |
+| L12 | `agy_backend.py:895` (start), `agy_probe.py:347` (`live_gate`) | resolution of the agy exe (`which`) | resolves only | **[DR3-F1, F2a]** the resolved path must equal the pins file's `agy.path` (lstat, `.exe`, no `.local` / `.manifest`) before any run |
+| L13 | `agy_backend.py:1621` | resolution of the Codex exe | resolves only | **[DR3-F5]** must equal the pins file's `codex.path` |
+| L14 | `agy_probe.py:41-43,66` | `cmd /c mklink` | yes (probe, PM-run) | **[DR3-F2a]** replaced by `_winapi.CreateJunction` (stdlib; no process) |
+| L15 | `agy_probe.py:108-114`, `:225` | guard replay | yes (probe) | **[DR3-F2a]** `pin -B -I -S`, `cwd=root`, `pinned_env` |
+| out | `agy_backend.py:1767,1940`, `agy_probe.py:260`, `cli_worker.py:511,613,625` | `WinDLL("kernel32")` | in-process | kernel32 is already loaded in every process; no file search |
+| out | `cli_worker.py:1396` | `Popen` for Claude and Codex workers | - | not agy (Q5 scope); `Noticed, not done` |
+| out | `cli_worker.py:2562,2565`, `codex_backend.py:1168,1193` | Codex worker `--version`, startup check, command check | - | Codex worker (Q5 scope); `Noticed, not done` |
+| out | `cli_worker.py:736` | `taskkill` by bare name | PM-run, cwd = the PM's (root); app folder = the host base | the builder cannot reach it. Absolute `GetSystemDirectoryW` path: `Noticed, not done` |
+| out | `agy_backend.py:1864-2225` remaining hits (`TimeoutExpired`, `DEVNULL`, `PIPE`, `list2cmdline`, `CompletedProcess`), `cli_worker.py:743-1412` (`stop_worker`, stdio constants), `codex_backend.py:1257-1259`, `codex_hooks.py:421`, `agy_guard.py:646` | no process start | - | type, constant or exception references |
+
+#### U2. Design changes (add to or replace T2)
+
+| Change | Where | What |
+|---|---|---|
+| D1'' [DR3-F1, F5] (replaces D1') | `load_pins(cfg, root, ws)` | It reads `agy.pins_file` after `refuse_link_components`, `_plain_file` (lstat, single link), an inside-root check and `strict_json`. The exact key set is `{interpreter, codex, agy}`. It then recomputes `measure_pins` and refuses any difference. It is called by `preflight` (every role, start and send), `prepare_turn` (every turn, including auto-fix turns) and `live_gate`. `agy` joins the pins: path, size, sha256, lstat with no reparse, `.exe`, no sibling `agy.exe.local` / `agy.exe.manifest`. `pins_file` joins `preflight`'s `owned` (`:993`), so a workspace holding it is refused |
+| D18 [DR3-F3] | `prepare_turn`, immediately before every agy start (L7-L10) | Refuse when the top level of `<ws>` (agy's cwd: the folder the loader and the CreateProcess search read) holds an entry whose case-folded suffix is `.dll` or any `PATHEXT` suffix of the pinned environment. Refuse a `*.local` or `*.manifest` there too. Nothing else writes `<ws>` at that moment: the previous turn's agy and the sandboxed tests have been drained (`finish_turn`, then the test cycle's `finally`). Both turn-1 writers (agy tools, sandboxed tests) are covered |
+| D19 [DR3-F3] | `hooks/agy_guard.py` `check_path` for writes | the same name rule for a write whose parent is the workspace root, so agy's own write tools cannot plant a loader file during a turn |
+| D20 [DR3-F4] | `agy_probe.pid_state`, `FAIL_HOOK` | Windows: the `SYNCHRONIZE or 0x1000` handle is opened first and alone. `(creation FILETIME, image == pin)` is verified **on that handle**, and the wait uses the same handle, so no second open can name another process. Open error 87 (`ERROR_INVALID_PARAMETER`) means EXITED, any other error UNKNOWN. POSIX: `FAIL_HOOK` records its field-22 ticks, and `pid_state` compares them |
+| D21 [DR3-F4] | `pinned_env` (nt), `_win_spawn` (`:2006-2007`) | On nt, keys are upper-cased. Two keys equal after folding are refused (never merged), so `Path` and `PATH` cannot both reach the block |
+| D13' [DR3-F2b] | `startup_check(outer_cwd)`, `codex_hooks.check_version(cwd)`, `agy_backend.check_version(cwd, env)` | L3, L5, L6 and L11 start in `root` with the pinned environment |
+| D22 [DR3-F2b] | `agy_probe.run_agy`, hookfail | through `run_contained` (Job on Windows, session + WNOWAIT on POSIX); the drain, `finish_turn` / `finish_live` and the purge run in `finally` |
+| D23 [DR3-F2a] | `agy_probe.make_link`, `call_hook` | `_winapi.CreateJunction`; the guard replay as L15 |
+| dropped [DR3-F3] | `H-agy-modules` | removed. It cannot see failed loads, as the review said. Replaced by live case `H-agy-cwd` (PM) in `MATRIX_CASES`: one decoy turn with cwd = an empty PM-owned folder and `--add-dir <ws>`, recording whether the hook loads and what stdin `cwd` and `workspacePaths` are. Its evidence decides whether a later change can move agy's cwd (U5 Q) |
+
+**Rebuttal of DR3-F3's preferred order, with a narrower adoption.** The review puts the empty PM-owned cwd first, and D18/D19 only when agy is proven to need cwd = ws. Revision 3 reverses that order. D18/D19 are built now, because they need no unmeasured agy semantics. The cwd move waits for `H-agy-cwd`, because U0's documented facts show that moving it unmeasured can load the root's `.agents/` or run with no hook. **Residual, named:** an approved `run_command` prefix that writes a loader-named file into the ws top level *during* a turn. D18 sees it only at the next start, and a delay-loaded DLL could already be picked up within that turn. Only the cwd move (`H-agy-cwd`) closes it. Until then the PM must approve run_command prefixes knowing it (U5 Q).
+
+#### U3. P1 cells: tests red on `fac604aa` for the intended reason (not only a missing API)
+
+| P1 cell | Test | Red on head because (behaviour, asserted through head's own entry points) |
+|---|---|---|
+| DR3-F1 read-only hook | `test_read_only_turn_hook_starts_no_venv_redirector` (`prepare_turn` for `agy-review`; parse `hooks.json`; assert that the hook's argv[0] has no `pyvenv.cfg` in its folder or parent, that it carries `-S`, and that its env lacks an ambient `__PYVENV_LAUNCHER__`) | head writes `sys.executable` (the venv entry under the test venv) with `-B -I` only (`:1090`) |
+| DR3-F1 auto-fix turn | `test_auto_fix_turn_rechecks_pins` (the base folder changes between turn 1 and auto-fix turn 2; turn 2 must refuse) | head checks no base folder on any turn |
+| DR3-F1 live_gate | `test_live_gate_refuses_drifted_pins_before_any_run` (runner double; no call recorded) | head runs `--version` (`agy_probe.py:356`) |
+| DR3-F1 probe hooks | `test_probe_hook_commands_start_the_pin` (hookfail and capture, `subprocess.run` patched, `hooks.json` read) | head writes `sys.executable -B -I` (`:384`, `:845`) |
+| DR3-F2a L11 | `test_matrix_version_query_runs_in_root_with_pinned_env` (runner double records kw) | head passes no `cwd`, no `env` (`:711-716`) |
+| DR3-F2a L14 | `test_make_link_starts_no_process` (patch `subprocess.run` to raise) | head runs `cmd` |
+| DR3-F2a L15 | `test_call_hook_starts_the_pin_with_minus_S_in_root` | head: `sys.executable`, no `-S`, no `cwd` |
+| DR3-F2b L3 | `test_startup_check_outer_cwd_is_root` (runner double records `kw["cwd"]`) | head passes the worktree (`codex_backend.py:1256`) |
+| DR3-F2b L5/L6 | `test_version_queries_run_in_root_with_pinned_env` (codex and agy) | head passes no `cwd` (both), no `env` (agy) |
+| DR3-F2b L10 | `test_run_agy_is_contained_and_finishes_in_finally` (`run_contained` patched to record; agy double raises; `finish_turn` must still run) | head uses `subprocess.run` (`:635`), and `finish_turn` at `:941` is skipped on a raise |
+| DR3-F3 | `test_agy_start_refused_when_ws_top_holds_a_loader_file` (params `version.dll`, `cmd.EXE`, `x.bat`, `agy.exe.local`) and `test_guard_denies_writing_a_loader_name_at_ws_top` | head's `prepare_turn` starts, and head's guard admits the write |
+| DR3-F4 PID reuse (replaces weak `:953`, `:1101`) | `test_pid_state_rejects_a_live_process_with_another_creation_time` (real: its own PID with a recorded FILETIME minus 1 tick must give EXITED, never ALIVE) and `test_real_process_exiting_259_is_exited` (T4) | head's `pid_state(pid)` takes no creation time and reads ALIVE |
+| DR3-F4 env keys | `test_win_env_block_never_holds_two_casings` (`Path` + `PATH`) | head's block holds both |
+
+The P2 rows (DR3-F5) may be weak, labelled: `test_pins_file_inside_workspace_is_refused`, `test_pins_file_link_hardlink_dotdot_absolute_nonjson_duplicate_keys_refused` (6 params), `test_missing_pins_file_key_refused`, `test_codex_which_result_must_equal_pin`. The last one is red on head, since head accepts any `which` result outside the worktree. T4's weak `test_pins_load_for_read_only_roles` is superseded by the first U3 row.
+
+#### U4. Pre-mortem, Configuration impact and budget (deltas)
+
+| # | How it fails | Guard | Test |
+|---|---|---|---|
+| P18 | D18 refuses a legitimate root-level `.dll`, `.bat` or `.cmd` in a worktree | this worktree's top level has none (experiment: `ls -A` filtered on `.dll` and the default `PATHEXT` suffixes, 0 hits). A `.py` is not in the default `PATHEXT`; if the pinned env's `PATHEXT` adds it, the build reports which root files would be refused before it enables the rule. The refusal names the file | D18 tests |
+| P19 | `load_pins` on every turn slows the turn (hashing the base folder) | top-level files only (`Lib/` and `DLLs/` are folder entries, not recursed: T2 residual) | timing noted in the run report |
+| P20 | `CreateJunction` behaves differently from `mklink /J` | the probe only needs a junction; the existing F12 test already uses `_winapi.CreateJunction` | `test_make_link_starts_no_process` |
+| P21 | the residual of U2 is exploited before `H-agy-cwd` | the PM approves run_command prefixes knowing it; U5 Q | live `not_run` |
+
+Configuration delta (adds to T5):
+
+| Setting | Kind | Validation | Source | Override test | Refusal test | Class |
+|---|---|---|---|---|---|---|
+| pins file `agy.path` | path | as `interpreter.path`, plus equality with the `which` result | pins file | second agy path in a fixture | mismatch, `.local`, `.manifest` | configurable |
+| `agy.pins_file` custody | path | link components, plain file, inside root, strict JSON, not in the workspace | `agy_profiles.json` | non-default file (T4) | U3 P2 rows | configurable |
+| D18 / D19 names (`.dll`, the `PATHEXT` suffixes from the pinned env, `.local`, `.manifest`) | literal plus env | code; `PATHEXT` is read from the pinned env, not typed | n/a | an unrelated `.txt` passes | D18 tests | protocol-bound (Windows loader and CreateProcess) |
+| `outer_cwd` = root (L3, L5, L6, L11, L15) | code | n/a | n/a | n/a | U3 cwd tests | safety-bound |
+| `H-agy-cwd` in `MATRIX_CASES` (replaces `H-agy-modules`) | literal | `check_matrix_record` | n/a | n/a | missing case refused | artifact-bound |
+
+**Budget:** about 110 tool calls in 9 steps, about 7.5 hours (revision 2: 90 calls). The extra work is L11-L15, `load_pins` custody, D18/D19, D20-D23, 13 P1 red tests and 4 P2 tests. Mutants: 18 (revision 2's 14, plus the per-turn pins load, the D18 name scan, identity checked on the wait handle, and `outer_cwd`). Steps:
+
+1. red tests on a head copy
+2. pins file and `load_pins`
+3. `measure_pins` with agy
+4. launch sites L1-L15
+5. D18/D19 and guard
+6. R6-2', D20-D22
+7. gate order, D9', `H-pin`, `H-agy-cwd`, R6-4'
+8. fixture moves, green, importer set (`agy_backend`, `agy_probe`, `codex_backend`, `cli_worker`), mutants, lint, mypy
+9. note (U0 additions), runbook, task file
+
+#### U5. Question (ranked; replaces Q-R2-1)
+
+1. **Q-R3-1:** accept the named residual (an approved `run_command` prefix that plants a loader file mid-turn) until the PM measures `H-agy-cwd`, or allow no `run_command` prefix for builders until then? **Recommend no `run_command` prefixes for builders until `H-agy-cwd` passes.** The builder still edits and the host runs the PM tests, so the role keeps its purpose, and the residual has no reachable route.
+
+Progress (revision 3): the inventory was grep-built (`.tmp/T-AGYBUILD/dr3/launches.txt`): 15 rows plus written reasons for every out-of-scope hit. DR3-F1, F2a, F2b, F4 and F5 are accepted. DR3-F3 is accepted in a reversed order (D18/D19 now, the cwd move after `H-agy-cwd`), with the residual named and Q-R3-1. Next: STOP for PM approval.
+
+### H-agy-cwd probe (decision 534; design review 4 `.tmp/pm-state/reviews/T-AGYBUILD2.design-review4-agy.md`)
+
+**Setup.** The script is `.tmp/T-AGYBUILD/cwdprobe/cwdprobe.py`, with the record-only hook `recorder.py`. It ran through `test_slot.py`. It drives one `agy-review` turn through the real machinery: `live_gate` (pinned agy, model `gemini-4-neon-medium`), `resolve_worker`, `preflight`, `prepare_turn` (real guard hook, real `--settings` file), `build_command` and `finish_turn`.
+
+The decoy workspace is `cwdprobe/ws`, holding `note.md` (a copy of tracked `docs/note/N216...md`). Deviation: the brief asked for `--add-dir` on the worktree itself. `preflight` refuses a workspace that contains the job-state folder (`agy_backend.py:991`), and the scope allows writes only under `.tmp/T-AGYBUILD/`. So the decoy workspace sits below the worktree, the way `agy_probe.guarded` (`:929-934`) places it.
+
+The script adds a record-only hook after the guard and re-pins `hooks_sha256` in `prepared` and in `policy.json` (the guard re-hashes the file, `agy_guard.py:319`).
+
+The two turns:
+- **Control:** cwd = `ws`, conversation `55fd740b-c90f-4139-8bf7-3f740042bd85`.
+- **Probe:** cwd = empty `cwdprobe/start/` plus `--add-dir <ws>`, conversation `a2a97d32-f81f-4a4c-a97c-c5f705a2880d`.
+
+| Fact | Control (cwd = ws) | Probe (cwd = start, `--add-dir ws`) |
+|---|---|---|
+| exit code | 0 | 0 |
+| guard hook ran on each tool call (receipts) | yes, 1 `read_file` pre receipt | **yes**, 2 `read_file` pre receipts. agy loaded `<ws>/.agents/hooks.json` from the added folder while cwd was elsewhere |
+| guard decision | deny `hook file changed during the turn`. My probe defect: the first run re-pinned only `prepared`, not `policy.json`. Fixed before the probe turn | deny `hook cwd is not the job workspace` (`agy_guard.py:404-405`) on both calls |
+| hook stdin `cwd`, `workspacePaths` | not recorded | **not recorded**. Only the fact `cwd != ws` (normalized) is known. The cwd check comes before the `workspacePaths` check (`:404-410`), so `workspacePaths` stays unknown |
+| record-only hook ran | no (`recorder.jsonl` absent) | no. After a pre-hook deny, agy did not run the next hook entry (an experiment fact for this order only) |
+| tools reach the workspace | the read was denied (probe defect) | the read was denied by the guard: not shown |
+| which `.agents/` settings loaded | the workspace hook file (the receipts). Whether the ancestor `.agents/` of the worktree loaded cannot be seen in stream or receipts: not measured | same |
+| `finish_turn` problems; hook file removed | `[]`; yes | `[]`; yes |
+| processes after | agy PID 22372 `exited` | agy PID 42972 `exited`. The guard hook PIDs are not recorded (the guard logs none). Both turns returned before the checks |
+| conversation purge | **REFUSED**: `agy_purge.py purge` (dry run): "a worker session may not delete conversation data; nothing deleted". **The PM must purge both IDs above** | same |
+
+**Verdict: partial; the full pass is not established.**
+- **Proven:** the precondition DR3-F3 feared might fail does not fail. With cwd outside the workspace, agy still loads the workspace hooks (`--add-dir`), so it does not run without the hook.
+- **Not proven:** that tools reach the workspace, and what the hook stdin `cwd` and `workspacePaths` are. Today's guard rule (`cwd == ws`) refuses every call in the moved layout, so a guard change is required.
+- **Out of reach under this brief:** both allowed live turns are spent. The missing values need one more turn with the record-only hook placed **first** (it allows, the guard then decides), which needs PM approval.
+
+**Design consequence (proposal, pending the third turn; marks `[DR4-Fn]`).** Moving agy's start folder stays the target. This probe removes its main risk (no hook at all). It adds:
+
+- **D24:** a per-job, empty, PM-owned start folder (lstat, plain, empty, recreated per turn).
+- **D25:** a guard rule of exact `cwd == start` and exact `workspacePaths` == the measured set (`[ws]` or `[start, ws]`), with values from turn 3, never guessed.
+
+D18/D19 (the workspace top-level loader scan) are dropped once D24/D25 pass, which removes the cwd-load class. Until turn 3, the revision-3 design (D18/D19, Q-R3-1) remains the fallback.
+
+| DR4 | Under the moved design | Answer |
+|---|---|---|
+| F1 (P1) PATH, `PATHEXT` floor, `send` after `drain_unverified` | The cwd part is closed: a relative `PATH` item resolves against the empty start folder, and D18/D19 go away with the `PATHEXT` question. Absolute in-worktree `PATH` items are not closed | accept: D14's filter moves into `pinned_env` (every launch); `send` is refused after `drain_unverified` (`cli_worker.py:1867`); the "no reachable route" wording at `:1255` is withdrawn; agy's internal subfolder DLL search stays an unmeasured vendor assumption |
+| F2 (P1) `run_contained` kills the timed-out hook first | not affected | accept: an optional `before_drain` callback in `run_contained` for `hookfail`; `run_agy` returns `(timed_out, containment)`, and a non-`job_empty` result fails `capture` and `guarded` |
+| F3 (P2) `antigravity_snapshot`, `send` exe | not affected | accept: `worker["agy"]["exe"]` must equal `pins["agy"]["path"]` in `preflight` / `prepare_turn`; `antigravity_command` on agy turns = the pin, with `cwd=ROOT` and `pinned_env(child_env(...))` |
+| F4 (P2) mixed-case keys | not affected | accept: on nt, refuse duplicate folded keys on the input mapping, then upper-case them at `child_env` ingress before `PATH` and `CHILD_PINS` are set |
+| F5 (P2) red tests through existing seams | not affected | accept: `:1208`, `:1213`, `:1214` run through `subprocess.run` / `SANDBOX_RUNNER` / `CODEX_VERSION_RUNNER` seams; `pid_state`'s new argument is gated on `inspect.signature`; a synthetic-`/proc` ticks case is kept |
+| P3 note | - | `agy_probe` offline `run` gets a config/pins seam (`Noticed, not done` unless the PM adds it) |
+
+New residual: with the start folder under the main checkout's `.tmp/pm-state/`, agy may load the main root's `.agents/` manifests (N214:21). That folder is PM-owned and not writable by builders, so it is not a builder input. Turn 3 should record it.
+
+**Budget (re-estimated):** with D24/D25 instead of D18/D19, plus DR4-F1..F5, about 120 tool calls in 9 steps, about 8 hours. The extra live turn (recorder first) is about 5 calls for the PM or a worker.
+
+Progress (H-agy-cwd): two live turns run; hooks load with cwd outside the workspace; the guard's cwd rule refuses; the stdin values are not recorded; the purge was refused in a worker session (PM to purge). Next: STOP. Decisions needed: turn 3 (recorder first), and the purge of both conversations.
+
+#### Turn 3 (approved, decision 534): `not_run`, blocked on the shared test slot
+
+**What was prepared.** `cwdprobe.py` gained kind `probe3`, which puts the record-only hook **first** in `hooks.json` and adds `--add-dir <ws>` with cwd = `start/`. `recorder.py` also logs the tool target (`Path`) and the argument key names, never content.
+
+**Why it did not run.** The command ran through `test_slot.py` and waited longer than the 600 s foreground limit. The limit file `.tmp/pm-state/test-slots/max` = `1`, and `locks/slot-0.lock` was held by another session. The harness moved the command to the background. A turn may not end waiting on a background command, so I stopped that recorded task (`banmhpi2g`).
+
+**Proof that nothing started.** Before the stop, and again after it, no `cwdprobe/probe3/` folder existed. The script creates that folder before `prepare_turn` and before agy starts, so neither `prepare_turn` nor agy ran. No agy conversation exists for turn 3. No hook file was left (`ws/` holds only `note.md`). No process of this task remains.
+
+The live turn is unspent. D24/D25 stay open, because the stdin `cwd` and `workspacePaths` values are still unmeasured. The design is **not** finished with guessed values.
+
+**To rerun.** When a slot is free, run the same single command in the foreground:
+
+```
+<venv python> -B tools/agent-workflow/test_slot.py -- <venv python> -B -I .tmp/T-AGYBUILD/cwdprobe/cwdprobe.py probe3 C:/Users/ADMIN/AppData/Local/Programs/Python/Python312/python.exe
+```
+
+That needs about 2 minutes of agy time (turns 1-2 took under 1 minute each). It needs a session where the slot wait fits within one foreground call: a free slot, or a PM-raised `max`.
+
+**Purge inputs (PM).** The `agy_purge.py purge --job-id <job> --conversation-id <conv>` CLI does not accept these turns as they are. It reads `_results/<job>.json` and a `.done` marker and checks that they record this conversation (`agy_purge.py` `read_done`, `read_result`, `check_ownership`). These probe turns are not cli-jobs and have no such records. The PM can either run `agy_purge.py record --job-id <job> --workspace <name> --started <ISO>` first, or use the in-process route `agy_probe.finish_live` (`purge_store` and `purge_conversation`, `agy_probe.py:662-676`), which takes the ID directly.
+
+| Turn | Proposed job id (free text, `JOB_ID`-valid) | Conversation | Started (stream file mtime, local +07:00) | Workspace |
+|---|---|---|---|---|
+| 1 control | `cwdprobe-control` | `55fd740b-c90f-4139-8bf7-3f740042bd85` | before 2026-11-26 07:34:10 | `.tmp/worktrees/agybuild/.tmp/T-AGYBUILD/cwdprobe/ws` |
+| 2 probe | `cwdprobe-probe` | `a2a97d32-f81f-4a4c-a97c-c5f705a2880d` | before 2026-11-26 07:35:03 | same (cwd `start/`) |
+| 3 probe3 | - | none (`not_run`) | - | - |
+
+**Budget.** The build estimate is unchanged at about 120 tool calls, about 8 hours, once D25 has its measured values. The rerun of turn 3 plus the D24/D25 write-up is about 6 calls.
+
+Progress (turn 3): prepared; blocked on test slot `max = 1` held by another session; the queued command was stopped before agy started; nothing remains. Next: STOP for the PM: a free slot for the rerun, and the purge of turns 1-2.
+
+## Build (T-AGYBUILD2, 2026-11-26)
+
+**Probe input.** Turn 3 is still `not_run` (no `cwdprobe/probe3/`; slot `max` = 1). So D24/D25 are not built, and the build keeps the fallback: D18/D19 (loader-file refusal at the workspace top) and Q-R3-1 (no `run_command` prefixes for builders until `H-agy-cwd` passes; PM decision pending user review).
+
+**Scope of this build (priority = the root class on the builder path).** The probe-only rows are listed last and are out of this session's budget unless noted.
+
+| # | Function (file) | Change | Design rows |
+|---|---|---|---|
+| B1 | `agy_backend`: `AGY_KEYS` + `pins_file`; `PINS_KEYS`; `measure_exe`, `measure_base_folder`, `measure_pins`, `load_pins`; tracked `agy_profiles.json` key | pins file custody (link components, plain file, inside root, strict JSON, exact keys), re-measure and compare; nt base folder: required DLLs, named-entry refusal, entry set, reparse refusal; `.exe` (`PIN_SUFFIXES`), `SAFE_HOOK_PATH`, normalized realpath equality, outside workspace and `<main>/.tmp/worktrees`; exe companions `.local` / `.manifest` | D1'', D2, D2', S0 |
+| B2 | `preflight` | `load_pins` for every role; `pins_file` in `owned`; stored `agy.exe` equals the agy pin | D1'', DR4-F3 (first half), L12 |
+| B3 | `check_matrix_record` | `MATRIX_KEYS` + `pins_sha256` (hash of the pins file bytes); `--version` runs the pin with `cwd=root` and `pinned_env`; `MATRIX_CASES` + `H-pin`, `H-agy-cwd` | D3, D17, L11, U2 |
+| B4 | remove `VENV_LAUNCHER_KEYS`, `interpreter_identity`; `launch_form`, `recheck_launch`, `test_step_argv`, `limiter_env`, new `pinned_env`, `refused_env_name` | the launch identity is the pins; argv `[pin, -B, -I, -S, root test_slot, --, prefix, --, test]`; PATH lead = pin folder; PATH items empty, relative or in the worktree dropped; launcher/loader names dropped and refused in `agy.env_allow` and the runner `env_allow`; nt: duplicate folded keys refused, keys upper-cased | D4, D5, D10', D14 (in `pinned_env`), D21, DR4-F1, DR4-F4 |
+| B5 | `test_cycle`, `run_test_step`, `codex_backend.startup_check(outer_cwd=)`, `codex_hooks.check_version(cwd=)` | outer cwd = root for the limiter, the startup check and `codex --version`; pins recheck before the version query; scratch `tmp` identity rechecked before each step | D6, D13', D15, L3, L5 |
+| B6 | `_win_spawn` | `CreateProcessW(argv[0], line, ...)` | D12 |
+| B7 | `prepare_turn`, `finish_turn` | hook = `pin -B -I -S GUARD`; pins re-loaded on every turn; D18 loader-name scan of the workspace top; policy key `loader_suffixes`; `finish_turn` re-measures the pins (D11) | D8', D11, D18, DR3-F1 |
+| B8 | `hooks/agy_guard.py` `check_path`, `load_policy` | a write whose parent is the workspace root and whose name ends in a loader suffix (typed floor `.dll .exe .com .bat .cmd .local .manifest` union the policy's `loader_suffixes`) is denied | D19, DR4-F1 floor |
+| B9 | `turn_gate` | every builder turn: `worker["tests"][i][0]` equals the venv interpreter | D9' |
+| B10 | `cli_worker.agy_gates` | order `check_stop`, config, `preflight`, `turn_gate`, then `check_version` | D16, L6 |
+| P | `agy_probe` (R6-2', R6-4', D20, D22, D23, L8-L10, L14, L15, `live_gate` pins), `antigravity_snapshot` (DR4-F3 second half), POSIX WNOWAIT in `run_contained` | **not in this build** (budget); the probe is PM-run, not a builder path. Recorded as open | - |
+
+### Build results (2026-11-26, checkpoint; step budget spent)
+
+**Red-first** (`fac604aa` bytes plus the new test file and fixture hooks, through `test_slot.py`, log `.tmp/T-AGYBUILD2/red.log`, ids `red-ids.txt`): 57 failed, 3 passed. Two passes are the labelled controls, `test_unrelated_ws_top_file_passes` and `test_read_turn_guard_runs_under_the_pin`, both absent from the failed-id list. The third pass is not identified, because the `-q` log names failures only: `not_run` for that detail. Behavioural reds (assertion on head's own entry points): limiter argv[0] = venv entry (`'d:\project_...\python.exe' == 'c:\users\...\python.exe'`), limiter cwd = worktree, relative `home` refused at admission (`test interpreter launcher target`), PATH items kept, launcher variables passed, `__PYVENV_LAUNCHER__` in `child_env`, loader names accepted in `env_allow` (`DID NOT RAISE`), two casings kept, `CreateProcessW(None, ...)` found bare `python` (`DID NOT RAISE OSError`), startup check and `codex --version` cwd (`('version', None), ('sandbox', <wt>)`), matrix `--version` without `cwd`/`env`, hook `sys.executable -B -I` without `-S`, read-only turn ran with no pins file, D18 loader files admitted (`('rc', '0')` x4), guard admitted loader-name writes (`DID NOT RAISE Denied` x3), bare `python` test accepted, two steps ran after the tmp relink (`2 == 1`), `H-pin`/`H-agy-cwd` absent, `finish_turn` returned `[]` after a base change. Weak (API missing, labelled): `measure_pins` x9, `measure_exe` x7, `load_pins` x2, and the `pins_file` config key x2.
+
+**Green** (`.tmp/T-AGYBUILD2/g1.log`): `test_agy_build2.py` 59 passed, 1 failed. The failure was a test defect: PATH was set after the record, and the digest binds PATH. Fixed by setting PATH before `Build`; the rerun is `not_run` (see below).
+
+**Implemented:** B1-B10 of the table above (agy_backend, codex_backend `startup_check(outer_cwd=)`, codex_hooks `check_version(cwd=)`, cli_worker gate order and the workspace-aware agy env, guard D19 and policy `loader_suffixes`, tracked `agy.pins_file`). Fixtures changed (no assertion loosened): `test_cli_worker_agy.World` writes a measured pins file (`write_pins`, `pin=`); `test_agy_build.Build` takes `base=`, pins the resolved Codex command, and names the fixture venv interpreter in its test command (D9'), and line 364 compares against `b.test_argv`; `write_matrix_record` adds `pins_sha256`; the `test_agy_guard` policy gains `loader_suffixes`.
+
+**Checks.** `ruff check`: "All checks passed!" (9 changed files). `ruff format --check`: "9 files already formatted" (rerun after the last edit; earlier runs said "2 files" and then "1 file would be reformatted", fixed with Edit).
+
+**Configuration audit (delta; full rows S5, T5, U4).** `agy.pins_file`: validated by `validate_check_dir` (project-relative, inside root), example `.tmp/pm-state/agy-pins.json` in the tracked profile, override test `test_non_default_pins_file_is_used`, refusal tests `test_pins_file_custody_is_enforced` (5 params) and `test_pins_file_inside_the_workspace_is_refused`; class configurable. Pins `interpreter`/`codex`/`agy` paths: `measure_exe`; override (a second interpreter folder) `fake_base` fixtures; refusals `test_pin_path_shape_is_refused` (6), `test_pin_path_through_a_junction_is_refused`; class configurable. Literals: `PINS_KEYS` artifact-bound; `REFUSED_BASE_NAMES`/`SUFFIXES`, `BASE_DLL(S)`, `LAUNCHER_ENV`, `REFUSED_ENV_*`, `LOADER_SUFFIX_FLOOR` (both copies) protocol-bound; `PIN_SUFFIXES` protocol-bound, with a labelled test seam (not used by the current fixtures); `-B -I -S`, outer cwd = root, PATH filter, per-step tmp recheck safety-bound; `H-pin`, `H-agy-cwd` artifact-bound. Policy key `loader_suffixes` is derived from the pinned PATHEXT (no new knob). No `src/` or `configs/` change.
+
+**Four labels.** Current status: B1-B10 built; the new test file was green except one test defect, since fixed; the importer set, the rerun and the mutants are `not_run` (slot). What was already done: the red run, the implementation, the fixture moves, ruff, format and mypy. What the next agent must do: (1) run `.tmp/T-AGYBUILD2/run.sh` for the importer set in two halves (the 13 agy files; then `test_cli_worker*.py test_codex*.py test_fs_links.py test_tool_guard.py test_guard_settings.py test_hook_robustness.py test_pm_*.py test_process_guard.py test_brief_lint.py test_clean_checkout.py test_ctx_nudge.py test_precompact_snapshot.py`) and fix fallout; (2) about 10 mutants on a scratch copy; (3) remove `.tmp/T-AGYBUILD2/bt-*` link-safely; (4) row P, then the note and runbook; (5) PM: measure the real pins file, run turn 3, `H-pin` and the matrix. What must not be repeated: the red run (the evidence is in `red.log`); redesigning the venv-redirector model (removed). mypy `--strict`: win32 and linux clean for `agy_backend.py`, `codex_backend.py`, `codex_hooks.py`, `hooks/agy_guard.py`. `cli_worker.py` reports `:1092`, `:1547` "Cannot infer type of lambda" (both platforms) and `:625` `WinDLL` (linux). These lines were not changed; they look pre-existing, but this was not verified on head (`not_run`).
+
+**not_run:** (a) the importer set (13 agy files, then cli_worker/codex/guard importers) and the green rerun of `test_agy_build2.py`. Two foreground attempts (08:20, 08:32) each waited 590 s for the single slot (`max` = 1), held by PID 58804, `.tmp/worktrees/failconv`, since 08:20:59. (b) Mutants (about 10 planned: pin compare, folder entry set, named-entry refusal, realpath check, launcher drop, `-S`, hook command, recheck before version, finish recheck, D18 scan), blocked on the same slot. (c) `codex sandbox --help` for D13's `-C` claim. (d) The whole probe row P, live `H-pin`, `H-agy-cwd` turn 3, and the matrix (PM). (e) A POSIX run.
+
+**Open, not built:** row P (`agy_probe`: R6-2', R6-4', D20, D22, D23, L8-L10, L14, L15, `live_gate` pins); `antigravity_snapshot` on the pinned agy (DR4-F3, second half); `send` refused after `drain_unverified` (DR4-F1, third item); POSIX WNOWAIT in `run_contained`; D24/D25 (they wait on turn 3); the docs/note entry for the S0/T0/U0 claims and the F13 runbook note. Scratch: `.tmp/T-AGYBUILD2/bt-*` holds pytest basetemps with test junctions. They are not removed yet, because they need a link-safe removal (no recursion through junctions).
+
+**Peer lead (PM note, 26/11 ~08:15, class: peer experiment, not re-measured here).** With agy 1.5.17 in headless `--mode accept-edits`, `run_command` was auto-denied by agy itself even though the hook allowed it. The caption project sets `toolPermission: "proceed-in-sandbox"`, `enableTerminalSandbox: true`, `allowNonWorkspaceAccess: false` (`caption_text_to_image_pipeline` `engines.py:543-548`, not read by me). This design gives builders no `run_command` (Q-R3-1; the host runs the tests), so nothing here relies on it. A future prefix grant must account for it in `session_settings` and in the matrix rows.
+
+### Build results, part 2 (2026-11-26, T-AGYBUILD2 build 2; step budget spent, not a green checkpoint)
+
+**Step 1.** The third pass of the red run is `test_launcher_variables_never_reach_the_limiter` (head already allowlisted the limiter env): now a labelled Control. 18 weak reds became behavioural: pin refusals now go through a real turn (`refused_turn`: fake base measured, damaged after measurement; `swap_pin`: interpreter path rewritten in the pins file; custody through the World turn). Red on `fac604aa` bytes (`.tmp/T-AGYBUILD2/red3.log`, scratch `head/` via `make_head.py`): 62 failed, 3 passed (the three Controls), 0 "weak" messages, 30 `('rc', '0')`; still weak (new key, labelled): `test_pins_file_inside_the_workspace_is_refused`, `test_non_default_pins_file_is_used`. 2 teardown ERRORs = conftest needs `<tree>/tests/protected_names.py` (scratch location, not a result).
+**Step 4, item 1 built (DR4-F1 third item):** `agy_backend.DRAIN_NOTE`/`DRAIN_STATE`, `drain_noted`, `refuse_after_drain(worker, job_dir)` (registry `last_agy_containment` + newest `NNN.tests.json`; unreadable newest record fails closed); `test_cycle` records `drain_unverified` when a step raises with the note; `cli_worker.launch_turn` records it on an agy launch error; `agy_gates` calls it first on `send`. Red (`red2.log`, current bytes before the change): 5 failed for behaviour (send reached the version query; state not recorded; record `not_run`). Green: `test_agy_build2.py` 65 passed inside `h1.log`.
+**Step 2 (importer half 1, 12 `test_agy*.py`):** `h1.log` 23 failed, 529 passed, 3 skipped. Fixture fallout fixed (no assertion loosened): `TB.pm_test_argv` / `b.test_argv` for D9' (fix1-fix5), absolute PATH in `test_child_env_allowlist_drops_credentials`, `limiter_env(env, launch, wt)` in fix3, argv `[pin, -B, -I, -S, slot, --, prefix, --, test]` in fix5, `check_version` params in test_agy_probe, `agy_probe.py` policy gains `loader_suffixes: []` (guard floor). Rerun of those 8 files `h1b.log`: **8 failed, 246 passed, 3 skipped**. Open: fix4 `:116 :135 :154 :175`, fix5 `:112 :144` test the removed venv-redirector identity (R4-2/R5-2: DID NOT RAISE, because D5 no longer reads the venv); fix4 `test_interpreter_changed_after_admission_is_refused` was retargeted by me (pyvenv.cfg no launch input) and still fails at `:154` (not diagnosed); fix2 `test_workspace_holding_a_pm_owned_path_is_refused` (FileExistsError: the fixture creates `.tmp/pm-state` that World's pins now create) and `test_version_timeout_override_reaches_both_version_queries` (not diagnosed). Half 2 (`test_cli_worker*`, `test_codex*`, guards, pm, ...): `not_run` (budget).
+**Step 3 mutants:** `not_run` (budget). **Step 4 items 2-5** (`agy_probe` rows, pinned `antigravity_snapshot`, POSIX WNOWAIT, docs note/runbook): `not_run` (budget).
+**Step 5.** `ruff check tools/agent-workflow/`: "All checks passed!". `ruff format --check tools/agent-workflow/`: "109 files already formatted". mypy `--strict` on `agy_backend.py cli_worker.py agy_probe.py`: win32 `cli_worker.py:1092, :1551` "Cannot infer type of lambda"; linux also `:625` `WinDLL`. Same errors on `fac604aa` bytes (`:1092, :1547, :625`): pre-existing.
+**Audit delta.** `DRAIN_NOTE`, `DRAIN_STATE`: protocol-bound (the note text `run_contained` already wrote; the containment state name). `refuse_after_drain`: safety-bound refusal, no knob; tests `test_send_refused_after_a_recorded_agy_drain_failure` (2), `test_agy_turn_error_with_a_failed_drain_is_recorded_and_blocks_send`, `test_test_step_drain_failure_is_recorded_and_blocks_send`, `test_unreadable_newest_tests_record_blocks_send`. Probe policy `loader_suffixes: []`: test-only (offline probe). No new profile key.
+**PM: create the real pins file (no CLI exists; noticed, not built).** From the root, write a script under `.tmp/pm-state/` and run it with `<root>/.venv/Scripts/python.exe -B -I`: load `tools/agent-workflow/agy_backend.py`; `cfg = load_agy_config()`; `paths = {"interpreter": os.path.realpath(sys._base_executable)` (the base CPython behind the project venv, not `.venv/Scripts/python.exe`), `"codex": resolve_test_runner(cfg, ROOT, ws, GATE_NAME, os.environ)["command"][0]` (must be a `.exe`), `"agy": <the agy.exe the worker records>` (the `.exe`, never a shim)`}`; `data = measure_pins(paths, ROOT, ws)`; write `json.dumps(data, indent=1)` to `ROOT/<cfg["pins_file"]>` (`.tmp/pm-state/agy-pins.json`); verify with `load_pins(cfg, ROOT, ws)` (returns `(pins, sha256)`, no SystemExit). Then rerun the live matrix: its record binds `pins_sha256`, so the record must be written after the pins file.
+**Scratch left:** `.tmp/T-AGYBUILD2/bt-red2`, `bt-red3`, `head/`: `purge_tmp.py purge-children` refused them ("protected tree" `.../root/.tmp/cli-jobs`; `head` "left partially"). Logs kept (small).
+
+**Four labels.** Current status: B1-B10 plus the drain refusal built; `test_agy_build2.py` green; half 1 at 8 failures (old removed-model tests plus 2 fix2 fixtures); half 2, mutants and items 2-5 `not_run`. What was already done: red runs `red2`/`red3`, the weak-red conversion, fixture fallout, lint/format/mypy, the head mypy comparison. What the next agent must do: decide (PM/reviewer) to retarget or retire the 6 R4-2/R5-2 venv-identity tests under D5; fix the 2 fix2 fixtures and fix4 `:154`; run half 2; ~10 mutants (drain refusal, pins compare, D18 scan, `-S`); then items 2-5; PM purges the 3 protected scratch trees. What must not be repeated: the red runs (`red3.log`, `red2.log`); the D9' fixture moves; the head mypy comparison.
+
+### Build results, part 2 follow-up (QA feedback, 2026-11-26; not a green checkpoint: the test slot)
+
+**(a) Retargets of the removed venv-launcher identity tests (PM decision pending user review; none retired, each attack still exists).** Each now asserts the new pin rule on the same plant. fix4 `test_interpreter_whose_launcher_target_is_in_the_workspace_is_refused` (a planted `home` interpreter in the workspace): the turn runs, and every host start is the pin `-B -I -S` with no workspace item on PATH (`assert_pin_launches`). fix4 `test_interpreter_entry_linked_into_the_workspace_is_refused` (`Scripts` junctioned into the workspace): it is either refused or every start is the pin. fix4 `test_interpreter_changed_after_admission_is_refused`: the stale `assert b.runs == []` that was left at `:154` is replaced by `assert_pin_launches`. fix4 `test_interpreter_changed_between_steps_is_refused_before_launch`: both steps start the same pin. fix5 `test_base_interpreter_must_be_a_regular_file`: the pin replaced by a folder refuses ("not a regular file", `refused_turn`). fix5 `test_base_interpreter_linked_into_the_workspace_is_refused`: the pin replaced by a link to workspace bytes refuses ("link"). fix5 `test_pyvenv_cfg_beside_the_interpreter_is_refused`: beside the venv python the file is never loaded (every start is the pin), and beside the pinned base it refuses. The dead helper `base_venv` was removed. The test names are kept for traceability.
+**(b) Stale fixtures, no code defect.** fix2 `test_workspace_holding_a_pm_owned_path_is_refused`: World's pins file already creates `.tmp/pm-state`, so `mkdir(exist_ok=True)`. fix2 `test_version_timeout_override_reaches_both_version_queries`: the `check_version` double now accepts the new `cwd`/`env` kwargs (L6).
+**(c) Peer lead** (`.tmp/pm-state/peer-agy-1.5.17-results.md` line 10: prompt-enhancer PM, agy 1.5.17, two live turns; class: peer experiment). This repository did not set `NODEFAULTCURRENTDIRECTORYINEXEPATH`. It was re-measured here (experiment, `.tmp/T-AGYBUILD2/cwdsearch.py` through `test_slot.py`, Win11 26300, Python 3.12.10): with the variable unset, `cmd /d /c agyplantbat` ran the planted `.bat` (`PLANTED-BAT`) and `agyplantexe` ran the planted `.exe` copy (rc 0); with `=1`, both gave "is not recognized" (rc 1). Built: `agy_backend.NO_CWD_SEARCH` (safety-bound, nt) is merged in `pinned_env`, so it reaches every host launch before the sandbox (`child_env` for agy and hooks, `limiter_env`, version queries). Test `test_bare_cmd_name_never_resolves_to_the_current_folder` (behaviour first, then env). Red: `nodef-red.log` was red only on the env assertion. That run's behaviour half passed for a reason not diagnosed, while the probe above shows the planted run. The behavioural red is left to mutant M7 (`not_run`). The Win32 rule that the variable's presence turns off `NeedCurrentDirectoryForExePathW` is recalled from Microsoft's `processenv` docs and was not re-read this session (assumption, URL to cite: learn.microsoft.com `nf-processenv-needcurrentdirectoryforexepathw`).
+**Test slot (`not_run`).** The 9-file rerun (`h1c`, `h1d`), importer half 2 and the mutants (`.tmp/T-AGYBUILD2/mutants.py`: M0 baseline plus M1-M8 on the drain refusal, the newest record, the unreadable record, cycle/launch recording, the send-gate call, `NO_CWD_SEARCH`, the state split) all waited out more than 45 minutes in total. Holders: PID 61324 (main root, from 09:36:01), PID 86564 (from 10:06:04), PID 24472 (from 10:17:38); `max` = 1. Only the probe got the slot (10:05).
+**Step 5.** `ruff check tools/agent-workflow/`: "All checks passed!"; `ruff format --check`: "109 files already formatted"; mypy `--strict` on `agy_backend.py cli_worker.py agy_probe.py`: win32 `cli_worker.py:1092, :1551`, linux also `:625`, the same as on `fac604aa` (pre-existing).
+**Audit delta.** `NO_CWD_SEARCH` (`NODEFAULTCURRENTDIRECTORYINEXEPATH=1`): safety-bound, nt only, no knob (there is no valid deployment that wants a cwd search); test above. No new profile key. `run.sh` now creates its base temp with `purge_tmp.py base-temp create` (pytest uses `<marked>/t`, because pytest clears its `--basetemp`).
+**Not built (next builder):** the `agy_probe` rows (R6-2', R6-4', D20, D22, D23, L8-L10, L14, L15, `live_gate` pins), `antigravity_snapshot` on the pinned agy (DR4-F3 second half), the POSIX WNOWAIT drain, the docs note (S0/T0/U0 claims plus this peer lead and the Win32 claim) and the F13 runbook entry, and a `measure-pins` CLI.
+**Scratch.** Removed: `cwdsearch/`, `bt-h1c`, `bt-h1d`, `bt-nodef-red`. Left for the PM (protected trees): `bt-red2`, `bt-red3`, `head/`, and unmarked `bt-h1`, `bt-h1b`, `bt-b2a` (the purge reported nothing for them).
+
+**Four labels.** Current status: (a), (b) and (c) written; ruff, format and mypy clean apart from the pre-existing errors; every test run of this round except the probe is `not_run` (slot). What was already done: the retargets, the fixture fixes, the `NO_CWD_SEARCH` pin and its probe evidence, the mutant script. What the next agent must do: run `sh .tmp/T-AGYBUILD2/run.sh h1e <wt> test_agy_build.py test_agy_build2.py test_agy_fix1.py ... test_agy_probe.py` (9 files), then half 2, then `test_slot.py -- <venv python> -B -I .tmp/T-AGYBUILD2/mutants.py` (M7 is the behavioural red of (c)); fix any fallout; then the not-built items. What must not be repeated: the cwd-search probe; the red runs `red2`/`red3`; the retarget decisions above (unless the PM reverses them).
+
+### Build results, part 3 (2026-11-26, T-AGYBUILD2 build 3; green checkpoint on the 10 changed test files)
+
+**Step 1 (10 changed test files: `test_agy_build.py`, `test_agy_build2.py`, `test_agy_fix1-5.py`, `test_agy_guard.py`, `test_agy_probe.py`, `test_cli_worker_agy.py`).** Eight foreground `run.sh` attempts (`p3a`-`p3h`, 10:29-11:53) waited out the slot (`max` = 1; holders PID 59112 from 10:35:55, then PID 101864, the GPUSTART builder `.tmp/worktrees/gpustart`, from 11:02:57). `p3i` got it: **1 failed, 369 passed, 3 skipped**. The failure was a code defect: fix4 `test_interpreter_entry_linked_into_the_workspace_is_refused` (`:72`) found a PATH item that is a junction into the workspace (the venv `Scripts` folder) still on the limiter PATH, because `pinned_env` compared PATH items with the worktree lexically only. Fix: `pinned_env` drops an item when its `abspath` or its `realpath` is inside the worktree's `abspath` or `realpath`. New unit test `test_path_item_linked_into_the_worktree_is_dropped` (junction on nt, symlink on POSIX). Rerun `p3j` (`test_agy_build2.py`, `test_agy_fix4.py`): **89 passed**. The other 8 files were green in `p3i` on bytes that differ from the current ones only in `pinned_env`'s PATH filter; their rerun is `not_run` (slot).
+**M7 weak spot, root cause (experiment).** The harness that runs this session exports `NODEFAULTCURRENTDIRECTORYINEXEPATH=1` to its tool processes (`$env:` = `1`; user and machine scopes empty; N217 row 10). The test passed `os.environ` into `pinned_env`, so the inherited value hid a missing pin; only the `child_env` half (allowlist drops it) was red. Fix: the test strips the name from its ambient input, adds a positive control (without the pin the planted `.bat` runs, rc 0 and `PLANTED-RAN`) and checks both `pinned_env` and `child_env` behaviourally. `test_agy_build2.py` green in `p3i`/`p3j`. M7 itself: `not_run` (below).
+**Step 2 (importer half 2) and step 3 (mutants M0-M10): `not_run`.** The slot wait budget (90 min) was spent in step 1; two `mut.sh` attempts (12:10, 12:20) waited out the slot again (holders: PID 57232 from 12:17:32, the T-GATEFIX mutants PID 64712). `mutants.py` gained M9 (PATH resolved form dropped) and M10 (`agy_pins` custody check before the write removed); `SELECT` covers the new tests. Run: `sh .tmp/T-AGYBUILD2/mut.sh` (log `mut.log`).
+**Step 4, item 1 built: measure-pins command `tools/agent-workflow/agy_pins.py`.** `measure --workspace <ws> [--config] [--interpreter] [--codex] [--agy]` and `verify`. Defaults: interpreter = `realpath(sys._base_executable)` of the running venv (outside a venv refused: "pass --interpreter"); Codex = `resolve_test_runner(...)["command"][0]`; agy = `which(agents.antigravity.cli)` from `<root>/.agents/project.json` (disabled or absent refused). Paths go through `measure_pins` (every path rule is `measure_exe`'s). Write: `refuse_link_components`, `outside_worktree`, an existing file must be a plain single-link file, then an `O_EXCL` temp file in the same folder and `os.replace`; then `load_pins` reads it back; prints each pin and `pins_sha256`. Tests (in `p3i`, green; red = weak, module missing, labelled): `test_measure_pins_writes_a_file_load_pins_and_a_turn_accept`, `..._verify_refuses_a_changed_pin`, `..._defaults_are_the_venv_base_and_the_configured_agy_cli`, `..._needs_the_agy_cli_name`, `..._outside_a_venv_needs_an_explicit_interpreter`, `..._default_codex_is_the_resolved_test_runner`, `..._refusal_keeps_the_old_file` (4: pin in workspace, hard-linked pins file, pins folder junction, relative pin; old bytes kept, no temp file left).
+**Step 4, item 5 built (docs):** note `docs/note/N217-pinned-launch-cpython-getpath-and-win32-search.md` (S0/T0/U0 external claims, the Win32 cwd-search rule with its URL as documented-not-re-read, the harness env observation, the agy 1.5.17 peer lead) and its index row; `tools/agent-workflow/README.md` "Antigravity workers": a **Pins** bullet (the PM's measure, verify, matrix-rerun order) and a **Test commands** bullet (D9', F13: tests spawn `sys.executable`). `PM_POLICY.md` not edited: it is already over its budget (20169 > 17500 characters; noticed, not done).
+**Step 4, items 2-4 not built (budget):** the `agy_probe` rows (R6-2', R6-4', D20, D22, D23, L8-L10, L14, L15, `live_gate` pins), the pinned `antigravity_snapshot` (DR4-F3 second half), the POSIX WNOWAIT drain.
+**Step 5.** `ruff check tools/agent-workflow/`: "All checks passed!". `ruff format --check tools/agent-workflow/`: "110 files already formatted". mypy `--strict`: `agy_pins.py` "Success: no issues found in 1 source file" (win32 and linux); with `agy_backend.py cli_worker.py agy_probe.py codex_backend.py codex_hooks.py hooks/agy_guard.py`: win32 `cli_worker.py:1092, :1551` "Cannot infer type of lambda"; linux also `:512`, `:625` `WinDLL`. `:512` and `:625` are `ctypes.WinDLL` lines unchanged from `fac604aa` (`git show fac604aa:... | grep WinDLL`: 511-512, 613, 625); the lambdas are the known pre-existing pair.
+**Audit delta.** `agy_pins.py` CLI flags `--interpreter`, `--codex`, `--agy`, `--config`, `--workspace`: configurable (PM inputs; defaults are derivations from the running venv, `agy.test_runner` and `agents.antigravity.cli`, not new knobs); override tests = the explicit-flag tests, refusal tests = `..._outside_a_venv_...`, `..._needs_the_agy_cli_name`, `..._refusal_keeps_the_old_file`. Temp name `.<name>.<pid>.tmp`: protocol-bound. JSON `indent=1, sort_keys=True`: artifact-bound (the file is hashed, `pins_sha256`). PATH realpath filter: safety-bound, no knob. No new profile key; no `src/` or `configs/` change.
+
+**Four labels.** Current status: green checkpoint on the 10 changed test files (`p3i` 369 passed with the one defect since fixed; `p3j` 89 passed); measure-pins command and docs built; importer half 2, the 8+2 mutants, the 8-file rerun and items 2-4 `not_run` or not built. What was already done: the M7 root cause and test fix, the PATH-link defect fix, `agy_pins.py`, N217, the README bullets, lint/format/mypy. What the next agent must do: `sh .tmp/T-AGYBUILD2/mut.sh` (unmutated baseline first; M7 must now be KILLED); importer half 2 (`run.sh` with `test_cli_worker*.py test_codex*.py test_fs_links.py test_tool_guard.py test_guard_settings.py test_hook_robustness.py test_pm_*.py test_process_guard.py test_brief_lint.py test_clean_checkout.py test_ctx_nudge.py test_precompact_snapshot.py`); then the `agy_probe` rows, the pinned `antigravity_snapshot`, the POSIX drain. PM: `agy_pins.py measure` then `verify`, probe 3, the matrix. What must not be repeated: the M7 diagnosis (harness env), the `p3i` run of the 10 files, the cwd-search probe, the red runs `red2`/`red3`.
+**Scratch (left for the PM).** Marked base temps `bt-p3a`-`bt-p3j` (`p3a`-`p3h` hold only the marker: the slot was never reached; `p3i`, `p3j` hold pytest trees with test junctions): `purge_tmp.py purge-children <wt>/.tmp/T-AGYBUILD2 "bt-p3*"` refused every one ("busy worker cwd" = this worker's worktree); it will pass once this worker is retired. Older leftovers as in part 2 (`bt-red2`, `bt-red3`, `head/`). No `mut/` or `bt-mut` was created. Logs `p3*.log`, `mut.log` kept (small).
+
+### Build results, part 3, turn 2 (2026-11-26; pins command vs the real Codex path)
+
+**Step 0, root cause (S31).** `measure_exe` applied `SAFE_HOOK_PATH` (`[A-Za-z0-9_:\\/.-]+`, protocol-bound "the hook command is one unquoted string") to all three pins. Only the interpreter pin is a hook word (`prepare_turn` builds `f"{interpreter} -B -I -S {GUARD} {mode} --policy {policy_file}"`, run by agy's own launcher, shell unknown). The Codex pin is argv[0] of the payload after `test_slot.py --` (`test_slot._prepare` keeps a path with a separator as is; `subprocess.call(list)`: `list2cmdline` + `CreateProcessW(None, ...)`; `test_slot.main` parses only the first `--`, no argparse, no `fromfile_prefix_chars` in `test_slot`/`codex_backend`/`agy_backend`/`codex_hooks`; `cli_worker:2067` has none either). The agy pin is argv[0] of `_win_spawn` (`CreateProcessW(argv[0], line)`) and of the `--version` lists. So no shell, splat or response-file parser sees either one; `@` matters only at the start of a whole word, and an absolute path starts with a drive letter or `/`. **Class audit (hook words):** the hook command has three path words: the interpreter (checked at measurement), `GUARD` and the policy file. `preflight` checked `ws` and `GUARD`, but nothing checked `policy_file`, which carries `JOBS/<worker name>` (no name validation in `cli_worker`). The probe's own hook strings (`agy_probe.py:385`, `:846`, `sys.executable`) are the probe rows (out of scope this turn).
+**Fix.** `ARGV_PIN_PATH` = the hook alphabet plus `@` (not as the first character); `HOOK_WORD_PINS = {"interpreter"}`; `measure_exe(..., hook_word=)`; `measure_pins` passes `key in HOOK_WORD_PINS`. `prepare_turn` checks every hook-command path word (interpreter, `GUARD`, policy file) with `SAFE_HOOK_PATH` before it creates `NNN.guard`. `agy_pins.default_codex`: a Codex runtime that cannot be resolved (worktree without `codex.local.json`) refuses with the resolver's reason plus "pass --codex <the native codex executable>". Runbook bullet updated (`--codex`, which checkout, the path shapes). Dropped alternative (wider): admit whitespace in argv pins (argv-safe through `list2cmdline`); not taken, since no install needs it and Codex's own re-quoting of its path is unmeasured.
+**Tests (red = mutants M11 (argv pins back on the hook rule = the part-3 bytes), M12 (no check at use), M13 (rule widened to space and leading `@`)).** `test_codex_pin_under_a_scoped_npm_folder_is_measured_and_a_turn_runs` (CLI with `--codex <...\node_modules\@openai\...\codex.exe>`, `load_pins`, a turn), `test_agy_pin_under_a_scoped_folder_is_measured`, `test_interpreter_pin_under_a_scoped_folder_stays_refused`, `test_argv_pin_with_a_shell_character_stays_refused` (13 characters x codex/agy), `test_hook_command_word_with_a_space_is_refused_before_the_turn_state`, `test_measure_pins_without_a_codex_runtime_names_the_codex_flag`.
+**Runs (all through `test_slot.py`; RAM 12.3 GiB free, commit 16.9 GiB free before the first).** `p4a`, `p4b` waited out the slot (holder PID 57232 from 12:17:32). `p4c`, the 10 agy files (the 8 of the PATH-link fix plus `test_agy_build2.py` and `test_agy_fix4.py`): **402 passed, 3 skipped**. `p4d`, importer half 2 (`test_cli_worker*.py test_codex*.py test_fs_links.py test_tool_guard.py test_guard_settings.py test_hook_robustness.py test_pm_*.py test_process_guard.py test_brief_lint.py test_clean_checkout.py test_ctx_nudge.py test_precompact_snapshot.py`): **2204 passed, 6 skipped**. Other importers of the changed modules: only the doubles `fake_agy.py` and `fake_codex.py` (no tests of their own).
+**Mutants (`mut.log`; scratch `mut/`, one copy of `tools/agent-workflow` plus `tests/protected_names.py`, basetemp `mut/.tmp/bt`, which the copy's conftest sweep requires).** Two harness errors first, fixed and rerun, not counted: the `bt-mut` parent was missing (pytest INTERNALERROR), then the basetemp lay outside the copy's `.tmp` (`SweepRefused`). Then M0 baseline rc 0, 48 passed; **M1-M13 all KILLED** (rc 1, failing tests): M1-M3, M6, M8 (the send gate reached the version query instead of the drain refusal), M4, M5 (state not recorded), **M7 (`(0, 'PLANTED-RAN')`: the behavioural red of part 3)**, M9 (linked PATH item kept), M10 (DID NOT RAISE), M11 (`pins.agy ... metacharacters` refused the scoped path: the part-3 bytes), M12 (DID NOT RAISE), M13 (regex did not match: space admitted). The script's own cleanup stopped at a read-only `hooks.json` fixture; `rm_mut.py` (same link check, write bit restored) removed `mut/`.
+**Step 4.** `ruff check tools/agent-workflow/`: "All checks passed!". `ruff format --check tools/agent-workflow/`: "110 files already formatted". mypy `--strict` `agy_backend.py agy_pins.py`: win32 "Success: no issues found in 2 source files"; linux "Success: no issues found in 2 source files".
+**Audit delta.** `ARGV_PIN_PATH`, `HOOK_WORD_PINS`: protocol-bound (how each executable reaches a process: argv item vs hook word); tests above; no knob, since the shape follows the launch form, not a deployment choice. `measure_exe(hook_word=)`: internal parameter, both values tested. Hook-word check in `prepare_turn`: safety-bound (refusal before turn state). `default_codex` refusal text: no new value. No profile key, `src/` or `configs/` change.
+**Scratch (left for the PM).** `purge_tmp.py purge-children <wt>/.tmp/T-AGYBUILD2 "bt-p3*" "bt-p4*" bt-mut bt-red2 bt-red3 head bt-h1 bt-h1b bt-b2a` refused every tree: "busy worker cwd" (this worker's worktree), plus "protected tree" for `bt-red2`/`bt-red3`. All but the `bt-red*`/`head` ones are marked base temps; `bt-mut`, `bt-p3a`-`h` and `bt-p4a`-`b` hold only the marker. Rerun the same command after retiring this worker. Logs and scripts (`p4*.log`, `mut.log`, `mutants.py`, `mut.sh`, `rm_mut.py`, `run.sh`) kept (small).
+**Noticed, not done.** `agy_probe.py:385`, `:846` build hook strings from `sys.executable` without the hook-word check (the probe rows); `PM_POLICY.md` is over its budget (20169 > 17500).
+
+**Four labels.** Current status: green checkpoint. `agy_pins.py measure` now accepts the npm Codex path through `--codex` (`@` mid-path in argv-only pins); hook words are checked at use; 10 agy files 402 passed, importer half 2 2204 passed, M0 green and M1-M13 killed; lint, format and mypy clean. What was already done: the root cause and class audit (hook words vs argv items), the fix, the tests, the runs above, the runbook bullet. What the next agent must do: PM: from this worktree, `.venv/Scripts/python.exe -B -I tools/agent-workflow/agy_pins.py measure --workspace <ws> --codex <native codex.exe>`, then `verify`, probe 3 and the matrix (the record binds `pins_sha256`); the next builder: the `agy_probe` rows (including the probe hook words above), the pinned `antigravity_snapshot`, the POSIX drain; the PM purges the scratch trees. What must not be repeated: the `@` root cause and the launch-form audit, the `p4c`/`p4d` runs and the M0-M13 mutant run on these bytes, the M7 diagnosis.
+
+Tests: new file `tests/test_agy_build2.py` (red-first on the current tree, then green). Fixtures: `World` and `Build` gain a pins file (the real base interpreter, the fake agy and Codex executables) through one helper; the `.exe` rule gets a labelled TEST SEAM (`PIN_SUFFIXES`) for the `.py` Codex double, as `seam_validate_command` already does.
+
 ## Steps
 
 1. Step 0 research: 3 agy files, cli_worker, codex_backend, tool_guard, agy help and changelog read; N214 written. Next: PM approval.

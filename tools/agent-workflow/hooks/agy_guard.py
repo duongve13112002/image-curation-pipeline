@@ -39,6 +39,9 @@ from pathlib import Path
 from typing import Any
 
 POLICY_SCHEMA = 1  # artifact-bound: the policy file version written by agy_backend
+# protocol-bound (T-AGYBUILD2 D19, DR4-F1): suffixes the Windows loader or the CreateProcess search pick from agy's
+# start folder; the same floor as `agy_backend.LOADER_SUFFIX_FLOOR`
+LOADER_SUFFIX_FLOOR = (".dll", ".exe", ".com", ".bat", ".cmd", ".local", ".manifest")
 MAX_INPUT_BYTES = (
     4 * 1024 * 1024
 )  # bound: a hook input larger than this is denied unread (write_file carries content)
@@ -224,6 +227,11 @@ def check_path(
         raise Denied("path is the workspace itself")
     if write and any(p.casefold() in policy["write_protected_names"] for p in below):
         raise Denied("write to a protected folder")
+    # T-AGYBUILD2 D19: agy starts in the workspace, so the loader and the CreateProcess search read its top level;
+    # no write creates a loader-named entry there (the typed floor always applies, the policy adds PATHEXT)
+    suffixes = (*LOADER_SUFFIX_FLOOR, *policy.get("loader_suffixes", ()))
+    if write and below[0].casefold().endswith(tuple(suffixes)):
+        raise Denied("a loader-named entry at the workspace top")
     check_workspace(workspace)
     current = existing = workspace
     for index, part in enumerate(below):
@@ -334,9 +342,16 @@ def load_policy(path: Path) -> dict[str, Any]:
         "hooks_sha256",
         "deadline_seconds",
         "command_min_wait_ms",
+        "loader_suffixes",
     }
     if not isinstance(data, dict) or set(data) != keys or data["schema"] != POLICY_SCHEMA:
         raise Denied("policy file has an unexpected shape")
+    loaders = data["loader_suffixes"]
+    if not isinstance(loaders, list) or not all(
+        isinstance(s, str) and s.startswith(".") and len(s) > 1 for s in loaders
+    ):
+        raise Denied("policy loader_suffixes is not a list of suffixes")
+    data["loader_suffixes"] = [s.casefold() for s in loaders]
     wait = data["command_min_wait_ms"]  # effective turn timeout in ms (prepare_turn)
     if not isinstance(wait, int) or isinstance(wait, bool) or not 0 <= wait <= MAX_LINE_NUMBER:
         raise Denied("policy command_min_wait_ms is not an integer")

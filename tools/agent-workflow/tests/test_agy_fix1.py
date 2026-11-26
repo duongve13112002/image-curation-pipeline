@@ -308,7 +308,7 @@ def test_test_argv_ends_codex_options(tmp_path: Path, monkeypatch: pytest.Monkey
     b = TB.Build(tmp_path, monkeypatch)
     assert b.turn() == 0, b.problems()
     argv = b.runs[0]["argv"]
-    assert argv[-len(TB.TEST_ARGV) - 1 :] == ["--", *TB.TEST_ARGV]
+    assert argv[-len(b.test_argv) - 1 :] == ["--", *b.test_argv]
     bad = tmp_path / "tests.json"
     bad.write_text(json.dumps([["-c", "x=1", "python"]]), encoding="utf-8")
     with pytest.raises(SystemExit, match="option"):
@@ -411,7 +411,7 @@ def test_builder_start_needs_a_passing_matrix_record(
     w = b.w
     monkeypatch.setattr(ab, "check_version", lambda *_a, **_k: None)
     tests = tmp_path / "tests.json"
-    tests.write_text(json.dumps([TB.TEST_ARGV]), encoding="utf-8")
+    tests.write_text(json.dumps([b.test_argv]), encoding="utf-8")
     args = argparse.Namespace(name="w1", cmd="start", tests_file=str(tests))
     with pytest.raises(SystemExit, match="matrix"):
         cw.agy_gates(args, w.entry["agy"])

@@ -85,6 +85,7 @@ def policy_file(tree: dict[str, Any], role: str, tools: dict[str, Any]) -> Path:
         "conversation_id": None,
         "protected_names": [".secrets"],
         "write_protected_names": [".agents", ".git"],
+        "loader_suffixes": [],  # D19: the guard's typed floor applies; the offline probe adds no PATHEXT entry
         "tools": tools,
         "hooks_file": str(hooks),
         "hooks_sha256": hashlib.sha256(hooks.read_bytes()).hexdigest(),

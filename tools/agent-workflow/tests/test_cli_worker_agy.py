@@ -97,6 +97,24 @@ class World:
             "agy": ag,
         }
         self.registry["w1"] = self.entry
+        # TEST FIXTURE (T-AGYBUILD2 D1''): the PM's pins file, measured by the production `measure_pins`: the
+        # interpreter is the real base of this venv (hooks run it) unless `pin` names another; agy and Codex are
+        # the fake agy's executable. Absent on older bytes (red runs).
+        self.pins = "pins_file" in getattr(ab, "AGY_KEYS", set())
+        if self.pins:
+            self.write_pins(interpreter=over.get("pin"))
+
+    def write_pins(self, interpreter: Path | None = None, codex: Path | None = None) -> Path:
+        paths = {
+            "interpreter": str(interpreter or Path(os.path.realpath(sys._base_executable))),
+            "codex": str(codex or self.entry["agy"]["exe"]),
+            "agy": self.entry["agy"]["exe"],
+        }
+        path = self.root.joinpath(*self.cfg["pins_file"].split("/"))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        data = ab.measure_pins(paths, self.root, self.ws)
+        path.write_text(json.dumps(data, indent=1), encoding="utf-8")
+        return path
 
     def turn(self, script: dict[str, Any], number: int = 1) -> int:
         self.script.write_text(json.dumps(script), encoding="utf-8")

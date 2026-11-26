@@ -1420,8 +1420,12 @@ def launch_turn(
                 )  # interrupted launcher: never leave the worker running unsupervised
                 raise
     except BaseException as exc:
-        # A launcher that dies here (missing executable, Ctrl-C) must not leave the worker `busy` forever.
-        mark_error(name, f"error {type(exc).__name__}", worker["session_id"])
+        # A launcher that dies here (missing executable, Ctrl-C) must not leave the worker `busy` forever. A failed
+        # Job drain travels as a note (agy turns): it is recorded so `send` refuses afterwards (DR4-F1).
+        changes: dict[str, Any] = {"status": f"error {type(exc).__name__}"}
+        if contained is not None and sibling("agy_backend").drain_noted(exc):
+            changes["last_agy_containment"] = sibling("agy_backend").DRAIN_STATE
+        update_entry(name, worker["session_id"], changes, drop=PROCESS_KEYS)
         raise
     return rc
 
@@ -1784,7 +1788,8 @@ def run_agy_turn(
             name,
             worker,
             cmd,
-            backend.child_env(os.environ, cfg["env_allow"]),
+            # pinned: no launcher variable, no empty, relative or in-workspace PATH item (DR4-F1)
+            backend.child_env(os.environ, cfg["env_allow"], Path(ag["workspace"])),
             log,
             timeout_minutes,
             stderr_path=stderr_log,
@@ -2609,15 +2614,22 @@ def agy_gates(a: argparse.Namespace, agy_start: dict[str, Any] | None) -> dict[s
             return None
         backend.require_worker(entry)
         worker = entry
+        # DR4-F1: no send after an unverified drain of the last turn or test step (a survivor may still write)
+        backend.refuse_after_drain(worker, JOBS / a.name)
     backend.check_stop(ROOT)
     cfg = backend.load_agy_config(Path(worker["agy"]["config_path"]))
-    backend.check_version(
-        worker["agy"]["exe"], cfg["tested_version"], cfg["version_timeout_seconds"]
-    )
-    # PM custody and workspace admission first, then the builder gate: platform, test set on every turn (an entry
-    # from before F1 included) and a passing live matrix (F1, R2-1, R2-2)
+    # PM custody and workspace admission first (the pins included, every role), then the builder gate: platform,
+    # test set on every turn (an entry from before F1 included) and a passing live matrix (F1, R2-1, R2-2). Only
+    # then does anything start: the version query runs the agy pin in the root with the pinned env (D16, L6).
     backend.preflight(worker, ROOT, JOBS, cfg)
     backend.turn_gate(ROOT, cfg, worker)
+    backend.check_version(
+        worker["agy"]["exe"],
+        cfg["tested_version"],
+        cfg["version_timeout_seconds"],
+        cwd=ROOT,
+        env=backend.child_env(os.environ, cfg["env_allow"]),
+    )
     try:
         return dict(sibling("codex_backend").load_usage_settings(None))
     except SystemExit as exc:

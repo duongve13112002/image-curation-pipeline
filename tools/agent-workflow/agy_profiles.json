@@ -23,7 +23,8 @@
     "test_timeout_seconds": 1800,
     "test_feedback_bytes": 4096,
     "check_dir": ".tmp/pm-state/agy-check",
-    "matrix_record": ".tmp/pm-state/agy-matrix.json"
+    "matrix_record": ".tmp/pm-state/agy-matrix.json",
+    "pins_file": ".tmp/pm-state/agy-pins.json"
   },
   "roles": {
     "agy-review": {"model": "gemini-4-neon-medium", "timeout_minutes": 20, "fail_on_denial": true, "tools": {"read_file": true, "write_file": false, "edit_file": false, "run_command": {"prefixes": [], "flags": [], "test_roots": []}}},

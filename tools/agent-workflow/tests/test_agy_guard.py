@@ -58,6 +58,7 @@ def make_world(
         "hooks_sha256": hashlib.sha256(hooks.read_bytes()).hexdigest(),
         "deadline_seconds": deadline,
         "command_min_wait_ms": 0,  # test-only: no async bound in the guard unit world
+        "loader_suffixes": [".dll"],  # T-AGYBUILD2 D19 (the guard adds its typed floor)
     }
     path = state / "policy.json"
     path.write_text(json.dumps(policy), encoding="utf-8")

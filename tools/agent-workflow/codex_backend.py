@@ -1194,8 +1194,11 @@ def startup_check(
     *,
     check_dir: Path | None = None,
     overrides: Sequence[str] | None = None,
+    outer_cwd: Path | None = None,
 ) -> None:
-    """Fail closed: the effective profile must deny `.secrets` before a job starts.
+    """Fail closed: the effective profile must deny `.secrets` before a job starts. `outer_cwd` (the agy test
+    runner passes the root, T-AGYBUILD2 D13') is the unsandboxed `codex` process's cwd; None keeps the worker cwd.
+    `-C <worker cwd>` sets the sandbox cwd either way.
 
     Seams for the agy builder's test runner (T-AGYBUILD B'): `check_dir` names an existing empty plain folder the
     caller created outside every worktree (default: the worker scratch `check/`, as before); `overrides` are the
@@ -1253,7 +1256,7 @@ def startup_check(
                 errors="replace",
                 timeout=cx["check_timeout_seconds"],
                 env=dict(env),
-                cwd=str(cwd),
+                cwd=str(outer_cwd or cwd),
                 stdin=subprocess.DEVNULL,
             )
         except (OSError, subprocess.SubprocessError) as exc:

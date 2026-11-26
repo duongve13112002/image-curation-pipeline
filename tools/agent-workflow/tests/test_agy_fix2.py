@@ -54,7 +54,7 @@ def old_record(w: Any) -> Path:
 
 def gate_args(tmp_path: Path, cmd: str = "start") -> argparse.Namespace:
     tests = tmp_path / "tests.json"
-    tests.write_text(json.dumps([TB.TEST_ARGV]), encoding="utf-8")
+    tests.write_text(json.dumps([TB.pm_test_argv(tmp_path)]), encoding="utf-8")
     return argparse.Namespace(name="w1", cmd=cmd, tests_file=str(tests))
 
 
@@ -128,7 +128,7 @@ def test_workspace_holding_a_pm_owned_path_is_refused(
     """R2-2: a workspace that contains the matrix record (here `.tmp/pm-state`) is never admitted."""
     w = AW.World(tmp_path, monkeypatch)
     ws = w.root / ".tmp" / "pm-state"
-    ws.mkdir(parents=True)
+    ws.mkdir(parents=True, exist_ok=True)  # T-AGYBUILD2: World's pins file already lives there
     ab.preflight(w.entry, w.root, w.root / ".tmp" / "cli-jobs")  # control
     with pytest.raises(SystemExit, match="PM-owned"):
         ab.preflight({"agy": {**w.entry["agy"], "workspace": str(ws)}}, w.root, w.root / "jobs")
@@ -525,7 +525,10 @@ def test_version_timeout_override_reaches_both_version_queries(
     monkeypatch.setattr(
         ab,
         "check_version",
-        lambda exe, tested, timeout, runner=None: seen.append(("gate", timeout)),
+        # T-AGYBUILD2 L6: the gate passes the root `cwd` and the pinned `env` too
+        lambda exe, tested, timeout, runner=None, cwd=None, env=None: seen.append(
+            ("gate", timeout)
+        ),
     )
     # turn_gate's default runner is bound at definition: replace that default only (the record check passes it on)
     monkeypatch.setattr(ab.turn_gate, "__defaults__", (recording_run,))

@@ -7,6 +7,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -54,6 +55,21 @@ def after_prepare(monkeypatch: pytest.MonkeyPatch, change: Any) -> None:
 
 def venv_python(b: Any) -> Path:
     return Path(ab.codex().venv_layout(b.cx.venv_dir)[1])
+
+
+def pin_started(run: dict[str, Any]) -> bool:
+    """T-AGYBUILD2 D5: one recorded host start is the pinned base (`Build`'s default pin) under `-B -I -S`."""
+    pin = os.path.normcase(os.path.realpath(sys._base_executable))
+    return os.path.normcase(run["argv"][0]) == pin and run["argv"][1:4] == ["-B", "-I", "-S"]
+
+
+def assert_pin_launches(b: Any) -> None:
+    """Every host start was the pin, and no workspace path is on its PATH (the planted file is never loaded)."""
+    assert b.runs, b.problems()
+    for run in b.runs:
+        assert pin_started(run), run["argv"][:4]
+        items = [i for i in run["env"].get("PATH", "").split(os.pathsep) if i]
+        assert not any(Path(i).resolve().is_relative_to(b.ws.resolve()) for i in items), items
 
 
 # R4-1 (L3, L4) and the scratch root (L8) ------------------------------------------------------------------------
@@ -106,22 +122,25 @@ def test_steps_launch_the_admitted_prefix(tmp_path: Path, monkeypatch: pytest.Mo
 def test_interpreter_whose_launcher_target_is_in_the_workspace_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """R4-2: the venv folder lies outside the workspace, but its launcher target (`pyvenv.cfg` `home`, which the
-    Windows redirector runs) resolves inside it: admission refuses, nothing runs unsandboxed."""
-    b, args = F3.gated(tmp_path, monkeypatch)
+    """R4-2, retargeted by T-AGYBUILD2 D5 (the attack stays): the venv's launcher target (`pyvenv.cfg` `home`)
+    names a builder-written interpreter in the workspace. The planted file is never started unsandboxed: every
+    step starts the pin `-B -I -S`, and no workspace item reaches the limiter's argv head or PATH."""
+    b = TB.Build(tmp_path, monkeypatch)
     planted = b.ws / "planted-python"
     planted.mkdir()
+    (planted / venv_python(b).name).write_bytes(b"builder bytes")
     (b.cx.venv_dir / "pyvenv.cfg").write_text(f"home = {planted}\n", encoding="utf-8")
-    with pytest.raises(SystemExit, match=INSIDE):
-        cw.agy_gates(args, b.w.entry["agy"])
+    assert b.turn() == 0, b.problems()
+    assert_pin_launches(b)
 
 
 def test_interpreter_entry_linked_into_the_workspace_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """R4-2: the venv's interpreter folder (`Scripts` / `bin`) is a junction or directory link into the workspace,
-    so the python entry resolves inside it: admission refuses."""
-    b, args = F3.gated(tmp_path, monkeypatch)
+    """R4-2, retargeted by T-AGYBUILD2 D5 (the attack stays): the venv's interpreter folder (`Scripts` / `bin`) is a
+    junction into the workspace, so its python entry is builder-written. It is refused, or never started outside
+    the sandbox: every step the host starts is the pin."""
+    b = TB.Build(tmp_path, monkeypatch)
     entry = venv_python(b)
     folder = entry.parent
     target = b.ws / "evil-scripts"
@@ -131,34 +150,41 @@ def test_interpreter_entry_linked_into_the_workspace_is_refused(
         child.unlink()
     folder.rmdir()
     TB.make_junction(folder, target)
-    with pytest.raises(SystemExit, match=INSIDE):
-        cw.agy_gates(args, b.w.entry["agy"])
+    try:
+        rc = b.turn()
+    except SystemExit:
+        return  # refused at admission: nothing started
+    if rc == 0:
+        assert_pin_launches(b)
+    else:
+        assert not b.runs or all(pin_started(r) for r in b.runs), b.runs
 
 
 def test_interpreter_changed_after_admission_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """R4-2: the interpreter identity is part of the admitted digest: a launcher target changed after the gate
-    (to a folder outside the workspace) fails the cycle before any step."""
+    """R4-2, retargeted by T-AGYBUILD2 D5: the venv's `pyvenv.cfg` is no launch input any more. A launcher target
+    rewritten after the gate (to a folder outside the workspace) changes nothing: the step still starts the
+    admitted pin, never the new `home`."""
     b = TB.Build(tmp_path, monkeypatch)
     other = tmp_path / "other-python"
     other.mkdir()
-    # round 5 (R5-2): on Windows the interpreter `home` names must exist; a placeholder, never run
     (other / venv_python(b).name).write_bytes(b"placeholder")
     cfg = b.cx.venv_dir / "pyvenv.cfg"
     after_prepare(monkeypatch, lambda: cfg.write_text(f"home = {other}\n", encoding="utf-8"))
-    assert b.turn() != 0
-    assert DIFFERS in b.problems()
-    assert b.runs == []
+    assert b.turn() == 0, b.problems()
+    pin = os.path.realpath(sys._base_executable)
+    assert os.path.normcase(b.runs[0]["argv"][0]) == os.path.normcase(pin)
+    assert_pin_launches(b)
 
 
 def test_interpreter_changed_between_steps_is_refused_before_launch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """R4-2: the interpreter identity is checked again just before each launch: a launcher target changed after
-    the first step (to a folder outside the workspace) stops the cycle before the second step."""
+    """R4-2, retargeted by T-AGYBUILD2 D5 (the attack stays): a launcher target rewritten after the first step
+    (to another interpreter) is never started: the second step starts the same admitted pin."""
     b = TB.Build(tmp_path, monkeypatch)
-    b.w.entry["tests"] = [TB.TEST_ARGV, TB.TEST_ARGV]
+    b.w.entry["tests"] = [b.test_argv, b.test_argv]
     other = tmp_path / "other-python"
     other.mkdir()
     (other / venv_python(b).name).write_bytes(b"placeholder")  # round 5 (R5-2), never run
@@ -170,9 +196,9 @@ def test_interpreter_changed_between_steps_is_refused_before_launch(
         return out
 
     monkeypatch.setattr(ab, "run_test_step", then_change)
-    assert b.turn() != 0
-    assert len(b.runs) == 1
-    assert "test interpreter changed after admission" in b.problems()
+    assert b.turn() == 0, b.problems()
+    assert len(b.runs) == 2
+    assert_pin_launches(b)
 
 
 # R4-3 (L6) ------------------------------------------------------------------------------------------------------

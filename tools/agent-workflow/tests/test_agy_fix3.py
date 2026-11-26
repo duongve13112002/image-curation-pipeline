@@ -37,7 +37,7 @@ win_only = pytest.mark.skipif(os.name != "nt", reason="Win32 process creation is
 
 def gate_args(tmp_path: Path) -> argparse.Namespace:
     tests = tmp_path / "tests.json"
-    tests.write_text(json.dumps([TB.TEST_ARGV]), encoding="utf-8")
+    tests.write_text(json.dumps([TB.pm_test_argv(tmp_path)]), encoding="utf-8")
     return argparse.Namespace(name="w1", cmd="start", tests_file=str(tests))
 
 
@@ -246,12 +246,13 @@ def test_limiter_path_keeps_only_an_exact_leading_folder(monkeypatch: pytest.Mon
     monkeypatch.setenv("PATH", exact)
     # control: an exact leading folder is kept
     assert TS._prepare(["python", "-V"])[1]["PATH"] == exact
-    venv = Path(sys.executable).parent.parent
-    cx = {"venv_dir": str(venv)}
-    _, python = ab.codex().venv_layout(venv)
-    folder = os.path.dirname(str(python))
-    spoofed = os.path.join(folder, "missing-part", "..") + os.pathsep + "elsewhere"
-    assert ab.limiter_env({"PATH": spoofed}, cx)["PATH"].split(os.pathsep)[0] == folder
+    # T-AGYBUILD2 D5: the limiter's own folder is the interpreter pin's (the launch form), no longer the venv's
+    pin = os.path.realpath(sys._base_executable)
+    launch = {"interpreter": {"path": pin}}
+    folder = os.path.dirname(pin)
+    spoofed = os.path.join(folder, "missing-part", "..") + os.pathsep + own
+    wt = Path(folder) / "no-such-worktree"
+    assert ab.limiter_env({"PATH": spoofed}, launch, wt)["PATH"].split(os.pathsep)[0] == folder
 
 
 # R3-6 (T8, T9) --------------------------------------------------------------------------------------------------

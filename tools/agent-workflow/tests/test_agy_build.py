@@ -44,6 +44,14 @@ HAS = "test_runner" in TRACKED["agy"]  # branch keys present
 TEST_ARGV = [sys.executable, "-m", "pytest", "-q", "tests/test_x.py"]
 
 
+def pm_test_argv(tmp_path: Path) -> list[str]:
+    """TEST FIXTURE (T-AGYBUILD2 D9'): TEST_ARGV started by the fixture runner's venv interpreter (`<root>/.venv`
+    of `World`), as `Build.test_argv`; the pre-build bytes (no pins) keep TEST_ARGV."""
+    if "pins_file" not in getattr(ab, "AGY_KEYS", set()):
+        return list(TEST_ARGV)
+    return [str(cb.venv_layout((tmp_path / "root").resolve() / ".venv")[1]), *TEST_ARGV[1:]]
+
+
 def sandbox_double(calls: list[list[str]]) -> Any:
     """TEST DOUBLE of `codex sandbox` for startup_check: control read echoes the token, every other read is denied."""
 
@@ -69,6 +77,7 @@ class Build:
         canary: bool = True,
         record: bool = True,
         matrix: bool = True,
+        base: Path | None = None,
     ) -> None:
         self.cx = CXW.World(tmp_path, monkeypatch)
 
@@ -87,7 +96,14 @@ class Build:
         if canary:
             (self.ws / ".secrets").mkdir()
             (self.ws / ".secrets" / "README.md").write_text("tracked readme", encoding="utf-8")
-        self.w.entry["tests"] = [TEST_ARGV]
+        # D9' (T-AGYBUILD2): a PM test command names the runner's venv interpreter (the fixture's empty file; the
+        # recording runner never starts it). The pins name the Codex command the runner resolves.
+        self.test_argv = list(TEST_ARGV)
+        if self.w.pins:
+            cx = ab.resolve_test_runner(self.w.cfg, self.root, self.ws, ab.GATE_NAME, os.environ)
+            self.test_argv[0] = str(cb.venv_layout(Path(cx["venv_dir"]))[1])
+            self.w.write_pins(interpreter=base, codex=Path(cx["command"][0]))
+        self.w.entry["tests"] = [self.test_argv]
         self.runs: list[dict[str, Any]] = []
         self.sandbox: list[list[str]] = []
         self.rc, self.output = rc, output
@@ -165,6 +181,9 @@ def write_matrix_record(w: Any, mutate: Any = None) -> Path:
         "roles": {ag["role"]: digest} if digest else [ag["role"]],
         "cases": cases,
     }
+    if "pins_sha256" in ab.MATRIX_KEYS:  # T-AGYBUILD2 D3: the record binds the pins file bytes
+        pins = w.root.joinpath(*w.cfg["pins_file"].split("/"))
+        data["pins_sha256"] = ab.hashlib.sha256(pins.read_bytes()).hexdigest()
     if mutate is not None:
         mutate(data)
     path = w.root.joinpath(*w.cfg["matrix_record"].split("/"))
@@ -306,10 +325,11 @@ def test_denial_does_not_fail_dev_turn_violation_does(
 
 # 6 -----------------------------------------------------------------------------------------------------------
 def test_child_env_allowlist_drops_credentials() -> None:
+    p = str(HERE)  # absolute: T-AGYBUILD2 D14 drops relative PATH items
     env = ab.child_env(
-        {"PATH": "p", "OWNED_DUMMY_API_KEY": "dummy", "AGY_ADC_AUTH": "x", "LOCALAPPDATA": "l"}
+        {"PATH": p, "OWNED_DUMMY_API_KEY": "dummy", "AGY_ADC_AUTH": "x", "LOCALAPPDATA": "l"}
     )
-    assert env["PATH"] == "p" and env["LOCALAPPDATA"] == "l"  # base control
+    assert env["PATH"] == p and env["LOCALAPPDATA"] == "l"  # base control
     assert "OWNED_DUMMY_API_KEY" not in env and "AGY_ADC_AUTH" not in env
     assert env["PYTHONNOUSERSITE"] == "1" and env["PYTHONDONTWRITEBYTECODE"] == "1"
     assert (
@@ -361,7 +381,7 @@ def test_tests_run_through_root_test_slot_in_codex_sandbox(
     sandbox = argv[slot + 1 :]
     head = sandbox.index("sandbox")  # the fixture's Codex command may span several argv items
     assert head >= 1 and sandbox[head : head + 3] == ["sandbox", "-C", str(b.ws)]
-    assert sandbox[-len(TEST_ARGV) :] == TEST_ARGV
+    assert sandbox[-len(TEST_ARGV) :] == b.test_argv
     assert sandbox[sandbox.index("-P") + 1] == "project-worker"
     record = json.loads((cw.JOBS / "w1" / "001.tests.json").read_text(encoding="utf-8"))
     assert record["prefix_sha256"] and record["env_sha256"] and record["containment"] == "proven"

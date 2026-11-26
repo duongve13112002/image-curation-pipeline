@@ -477,9 +477,10 @@ def test_the_worker_gate_ignores_the_probe_override() -> None:
         ab.check_version("agy", "1.5.16", 10, runner=lambda *a, **k: Done())
     import inspect
 
-    # agybuild adds the profile's `version_timeout_seconds`; still no override parameter
+    # agybuild adds the profile's `version_timeout_seconds`, T-AGYBUILD2 the root `cwd` and pinned `env` (L6,
+    # D13'); still no override parameter
     params = list(inspect.signature(ab.check_version).parameters)
-    assert params == ["exe", "tested", "timeout", "runner"]
+    assert params == ["exe", "tested", "timeout", "runner", "cwd", "env"]
 
 
 def test_pid_state_reads_without_signalling() -> None:
