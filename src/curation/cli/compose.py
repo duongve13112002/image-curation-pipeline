@@ -562,7 +562,7 @@ def run_mode(mode: str, config: Any, root: Path, run_id: str, r: Runners) -> lis
         store = Storage.open(plan.storage, root, run_id)
     except (StorageError, OSError) as exc:
         raise Refused(f"storage: {type(exc).__name__}: {exc}") from exc
-    close_error: Exception | None = None
+    close_error: BaseException | None = None
     terminals: list[BaseException] = []
     bodies: list[Body] = []
     try:
@@ -594,9 +594,14 @@ def run_mode(mode: str, config: Any, root: Path, run_id: str, r: Runners) -> lis
         cancel.set_phase(cancel.CLOSING)
         try:
             store.close(run_id)
-        except Exception as exc:  # noqa: BLE001  reported below; it must not hide the outcomes of the run
+        # reported below; it must not hide the outcomes of the run. The cooperative `Cancelled` of a close cut by the
+        # stop (a `KeyboardInterrupt`, T-GPUSTART t07) is an interruption of the close, never a command error; a
+        # genuine interrupt still leaves
+        except (Exception, cancel.Cancelled) as exc:  # noqa: BLE001
             close_error = exc
-    if close_error is not None:
+    if isinstance(close_error, cancel.Cancelled):
+        outcomes.append(oc.interrupted("storage close", close_error, INTERRUPTED))
+    elif close_error is not None:
         outcomes.append(oc.failed("storage close", close_error))
     if terminals:
         raise terminals[0]

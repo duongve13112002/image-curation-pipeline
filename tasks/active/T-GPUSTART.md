@@ -721,3 +721,64 @@ Lint on the 12 changed files: `ruff check` "All checks passed!"; `ruff format --
 - **What was already done:** root cause and class audit; red-first tests (r1); fixes R1-P2-1, R2-P3-1 to R2-P3-4; R1-P3-1 test (MC killed); R1-P3-2 and R1-P3-4 documented in `docs/execution.md`; W5 row and line 267 corrected; `FixedProbe.allowance_s`.
 - **What the next agent must do:** review the delta of this round (re-review covers the delta only); PM: decide the notice-drain point; PM purges `.tmp/gs` base temps `r1 g1 gA gB gC gD gD1 gD2 o o2 mut-*` and commits.
 - **What must not be repeated:** the r1 red run, gA-gD2 and the mutants on these bytes; the class audit.
+
+## Kill-path round 2 (t07) (2026-11-27; head `8412e49e`; decisions 445, 502, 520, 521, 527, 531; R-031, R-040)
+
+### Root cause (S31; source-verified unless marked)
+
+- Evidence (`runs/gpustart/gpustart-t07.log`, `.json`): one press at 35.86 s, exit 1 at 36.99 s, last line from `cli/main.py:294` `_hard_end`. `_hard_end` runs only for a non-`SystemExit` `body.error` of the command body (`main.py:243-247`), so the exception left `_run` on the command body's thread; `_run` catches only `Refused` around `run_mode` (`main.py:501-504`).
+- The text "storage operation cancelled" is built only by `storage/pool.py:135` (`detached_failure`) and `:183` (`reserved_failure`): any failure whose chain holds a `Cancelled` becomes `Cancelled("storage operation cancelled")`, and `Cancelled` subclasses `KeyboardInterrupt` (`cancel.py:68`).
+- Stage threads cannot be the leak: `_stage_result` (`compose.py:321-323`) turns every `KeyboardInterrupt` into `failed: interrupted`, and `_run_wave` keeps only a `SystemExit` candidate (`compose.py:440`). The command-thread calls of `run_mode` after the waves are `_with_facts` -> `rows.describe` (`rows.py:79`, `except Exception`) and `store.close` (`compose.py:597`, `except Exception`): both let a `Cancelled` through, `store.close` re-raises its closer's ranked error (`layer.py:366-367`, `rank` puts interrupts first, `teardown.py:484`).
+- Why t01-t03 passed and t07 failed (source-verified mechanism, exact raising call **not pinned**): t01-t03 (teardown 30 s) ended the S2 wave inside stop + C (graceful exit 11.5 s), so no observation epoch and the facts and close ran under stop + 30 s. In t07 (kill overlay, C = 0.3 s) the kill path settled S2 in about 1 s (> stop + C), so `_run_wave` ran `cancel.observe()` (`compose.py:428`) and the facts reads and the close ran under epoch + 0.3 s. Which storage call then produced the cooperative `Cancelled` is not identified by static reading (the only direct raise in storage is `Completion._wait`, `completion.py:135`, used by `read_ahead` of S1 and S7); assumption: a read or release of the S1/S2 wave cut by the 0.3 s window, surfacing through the close's ranked error or a facts read. t04 did exit 3 (its outcome lines were lost to the unflushed buffer, fixed in the finish round), so t04 did not reach this escape.
+- Fix round 1 involvement: not causal. `max(deadline, now + C)` acts only in `_flush_outputs` after the body ended; `new_session` is False on win32; the S4 epoch is S4 only (S4 was skipped); the start-cutoff reap only lengthens a kill window. The W13 `cancel.observe()` at the wave end (fix round 1 build) is the condition that puts the facts and close under the short window.
+
+### Class audit (every storage, pool or writer call that can raise `Cancelled` during a stop)
+
+| Site | Thread | Before | After |
+|---|---|---|---|
+| every stage body (S1-S9, incl. `_gpu_pass_step`, `_guarded`) | stage | `_stage_result` -> `failed: interrupted` | unchanged |
+| `run_mode` `Storage.open` (`compose.py:562`) | command | before any stage; no `Cancelled` source found in open | unchanged (noted) |
+| `run_mode` `plan.steps(store)` | command | reads nothing | unchanged |
+| `run_steps` / `_run_wave` | command | no storage call; never raises a stage error | unchanged |
+| `_with_facts` -> `rows.describe` -> `committed_rows` (`list_pages`, `read_state`, `map_reads`) | command | `Cancelled` escaped -> exit 1 | caught: `committed rows unavailable (Cancelled: ...)`, outcome lines kept |
+| `run_mode` `store.close` (closer's ranked error) | command | `Cancelled` escaped -> exit 1 | caught: `storage close: failed: interrupted: KeyboardInterrupt`, exit 3 |
+| `_timings` (`main.py:536`) | command | separate command, no stop path in the kill smoke | not changed (noted) |
+| a genuine `KeyboardInterrupt` (not `Cancelled`) at the two sites | command | leaves | still leaves (only the cooperative marker is caught) |
+
+### Changes
+
+| File | Function | Change |
+|---|---|---|
+| `src/curation/cli/rows.py` | `describe` | `except (Exception, cancel.Cancelled)`: a summary line never turns a stopped run into a command error |
+| `src/curation/cli/compose.py` | `run_mode` | the close handler also catches `cancel.Cancelled`; it becomes `oc.interrupted("storage close", ...)` (a failed outcome, exit 3); other close errors keep `oc.failed` |
+| `tests/cli/test_gpustart_killpath2.py` (new) | 3 cases: facts, close, both | one recorded press inside S2, `runtime.teardown_timeout_s: 0.3`, labelled doubles raise `Cancelled("storage operation cancelled")` at the facts read / after the real close; asserts exit 3, `S2 gpu_pass: failed: interrupted`, S3 and S5 `skipped`, `curate score: exit 3 (`, the close or facts line |
+
+### Results (worktree bytes; test_slot; RAM 15.6 / commit 23.8 GiB free before each run)
+
+- Red (pre-fix `src`, first version of the test): the `close` case raised `curation.cancel.Cancelled: storage operation cancelled` out of `main` and aborted the session (the t07 shape offline); the first facts double never fired (doubles commit no Parquet) and was retargeted to `rows.committed_rows`; the retargeted facts case was not run red (`not_run`).
+- Green: `tests/cli` + `tests/gpu_pass` (`-n 2`): 1252 passed, 20 skipped, 4 failed: `test_shared_preparation.py::test_shared_path_keeps_the_group_batch_cuts[3-3|3-4|2-3|2-4]`; that file imports neither changed module; `[3-3]` alone: 1 passed (load-dependent under `-n 2`, not caused by this change; the other 3 not rerun alone). New test on the final bytes: 3 passed.
+- Non-cli importers of `curation.cli.rows` / `compose`: `not_run` (step budget). Configs sweep, `test_config_key_effect`, digest pins: not applicable (no key or hashed input changed).
+- Lint: `ruff check` "All checks passed!"; `ruff format --check` "3 files already formatted"; mypy `--platform win32` and `--platform linux` on the two source files: "Success: no issues found in 2 source files".
+- Mutants: `not_run` (step budget); the pre-fix red is the only removal check (close handler).
+- The S2 `worker lifecycle durations (s)` line is built by S2's own outcome (`oc.interrupted` from the pass report) and is not covered offline: the doubles carry no pass report. Live check in t10.
+
+### Configuration audit (delta)
+
+No key, default or profile byte changed. Retained literals in the changed path: `"storage close"` (protocol-bound outcome label, existing); `0.3`, `30.0`, the test text `CANCELLED` (test-only). The overlay needs no re-record (approval `gpustart-kill2`).
+
+### READY FOR GPU (t10-t12)
+
+Same procedure as "READY FOR GPU (kill-path rerun)" with approval `gpustart-kill2` (gate `check --run gpustart-kill2`, 0 differences expected) and ids `gpustart-t10`, `gpustart-t11`, `gpustart-t12`, one at a time, `--stop-delay 3`. Pass: exit 3; the console log holds `S2 gpu_pass: failed: interrupted`, S3-S5 `skipped`, the S2 `worker lifecycle durations (s)` line (kill path: `reap_s`, `vram_return_s`, no `graceful_exit_s`), `curate score: exit 3 (`; a `storage close: failed: interrupted` or `committed rows unavailable (Cancelled: ...)` line names which site t07 hit; VRAM back to 0 MiB; 0 descendants. Stop on a nonzero driver exit other than 3.
+
+### Noticed, not done
+
+- Exact raising call of the t07 `Cancelled` not pinned statically; t10's close or facts line will name the site.
+- Non-cli importer set and 3-6 mutants on the fix: `not_run`.
+- `test_shared_preparation` `group_batch_cuts` flakes under `-n 2` load.
+
+### Four labels
+
+- **Current status:** fix built, red reproduced for the close site, tests/cli and the new test green, lint and mypy clean; 4 unrelated load flakes in `tests/gpu_pass`. STOPPED for review and t10-t12.
+- **What was already done:** root-cause trace to the command-thread `except Exception` sites; class audit; fix at `rows.describe` and the `run_mode` close handler; red and green runs above.
+- **What the next agent must do:** review the delta; run the non-cli importers and 3-6 mutants (remove each `cancel.Cancelled` catch; route the close `Cancelled` to `oc.failed`); PM runs t10-t12 and purges `.tmp/T-GPUSTART/kp2a kp2b kp2c` base temps.
+- **What must not be repeated:** the static search for `Cancelled` sources in `storage/`, `cli/`, `teardown.py`, `gpu_pass/custody.py` (results above); the `tests/cli` + `tests/gpu_pass` green run on these `src` bytes.
