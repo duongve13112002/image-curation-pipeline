@@ -8,11 +8,13 @@ from typing import Any
 
 import numpy as np
 import pytest
-from cal_helpers import ROLES, cal_settings, vlm_world
+from cal_helpers import ROLES, cal_settings, cal_values, vlm_world
 from hypothesis import given
 from hypothesis import strategies as st
 
+from curation.fit.cal_settings import CalSettings
 from curation.fit.calibration import CalibrationRefused, apply_isotonic, apply_platt, fit_isotonic, fit_platt
+from curation.fit.errors import FitConfigError
 from curation.fit.vlm import fit_vlm
 from curation.vlm.stage_calibration import CUT_TOLERANCE, at_or_above, parse_calibration
 
@@ -100,8 +102,27 @@ def test_pooled_maps_stay_monotone_keep_the_mean_and_load_in_the_reader(
         return  # one raw value left after pooling: no map between two knots
     assert all(b > a for a, b in zip(m.x, m.x[1:], strict=False))
     assert all(b >= a for a, b in zip(m.y, m.y[1:], strict=False))
+    # pooling keeps the levels strictly increasing (`_pool_small`: no equal neighbours to pool afterwards)
+    assert all(b.level > a.level for a, b in zip(m.blocks, m.blocks[1:], strict=False))
     assert float(np.mean(apply_isotonic(m, raw))) == pytest.approx(float(np.mean(y)), abs=1e-9)
     assert parse_calibration(_doc(m)).calibrate(_key(), raw[0]) == float(apply_isotonic(m, raw[0]))
+
+
+def test_the_fit_settings_carry_a_non_default_minimum_block_rows_from_the_profile() -> None:
+    v = cal_values()
+    v["fit"]["calibration"]["isotonic_min_block_rows"] = 7
+    assert CalSettings.from_values(v, router=False, vlm=True).isotonic_min_block_rows == 7
+
+
+@pytest.mark.parametrize("bad", [None, 0])
+def test_the_fit_settings_refuse_a_missing_or_zero_minimum_block_rows(bad: Any) -> None:
+    v = cal_values()
+    if bad is None:
+        del v["fit"]["calibration"]["isotonic_min_block_rows"]
+    else:
+        v["fit"]["calibration"]["isotonic_min_block_rows"] = bad
+    with pytest.raises(FitConfigError, match="isotonic_min_block_rows"):
+        CalSettings.from_values(v, router=False, vlm=True)
 
 
 # ---- the fit evidence -----------------------------------------------------------------------------------------------

@@ -170,8 +170,9 @@ def _pool_small(blocks: list[list[float]], min_rows: int) -> None:
     """T-KWFIX: no level rests on fewer than `min_rows` rows. The smallest such block (the lowest raw on a tie) is pooled
     into the neighbour whose pooling adds the least squared error, n_i n_j / (n_i + n_j) (m_i - m_j)^2 (a tie goes to the
     lower neighbour, the stricter level for a precision cut), until every block reaches the minimum or one block is left.
-    Pooling two adjacent levels gives a level between them, so the map stays non-decreasing; equal neighbours are then
-    pooled, as pool-adjacent-violators does."""
+    Pool-adjacent-violators leaves strictly increasing levels, and pooling two adjacent blocks gives a level strictly
+    between their outer neighbours' levels, so the levels stay strictly increasing: no equal neighbours arise to pool (the
+    property test of `tests/fit/test_kwfix_isotonic.py` checks it)."""
     while len(blocks) > 1:
         small = [i for i, b in enumerate(blocks) if b[1] < min_rows]
         if not small:
@@ -184,12 +185,6 @@ def _pool_small(blocks: list[list[float]], min_rows: int) -> None:
 
         j = min((k for k in (i - 1, i + 1) if 0 <= k < len(blocks)), key=lambda k: (cost(k), k))
         _pool(blocks, min(i, j))
-    k = 0
-    while k < len(blocks) - 1:
-        if blocks[k][0] / blocks[k][1] >= blocks[k + 1][0] / blocks[k + 1][1]:
-            _pool(blocks, k)
-        else:
-            k += 1
 
 
 def fit_isotonic(raw: Any, y: Any, *, min_block_rows: int) -> IsotonicMap:

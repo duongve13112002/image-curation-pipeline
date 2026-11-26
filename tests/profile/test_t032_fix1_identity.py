@@ -37,7 +37,9 @@ S8_INPUT = {
 }
 E2E = "configs/curation.dev.e2elarge.yaml"  # the shipped profile whose S8 settings load (no S8 sentinel)
 E2E_STAGE = "sha256:e4025a53c5d6480870084880ca9c34bc917d53a922172c2a31061f8719652cc1"  # main 6e04c563
-E2E_CONFIG = "sha256:e809b17f3e328391bed8562fa5bbc75cfbd659497c8b8cf1eb83738c206e5382"  # main 6e04c563
+# T-KWFIX: the whole-profile hash moved with the fit-only key `fit.calibration.isotonic_min_block_rows` (was
+# sha256:e809b17f..., main 6e04c563); E2E_STAGE, the S8 identity, is unchanged
+E2E_CONFIG = "sha256:2316a3447db290b8a25eb3881dc4aed52446b4c34a9fd16561f4bd5b17e60794"
 
 
 def _load(name: str) -> Config:

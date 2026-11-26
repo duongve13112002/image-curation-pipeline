@@ -33,10 +33,11 @@ PINNED = {
 # adds the probe keys, which every shipped profile holds disabled, so `hashed_values` leaves them out and these values
 # do not move (fix round 1, RV2-2).
 WITH_CLOCKS = {
-    "configs/curation.example.yaml": "sha256:132f058a07e65e6ee945751754c57a24f78f3043498b9347a2299d6db51adbc1",
-    "configs/curation.dev.example.yaml": "sha256:d0bb897d09ded5bfe4ad53da1dacf9db9d1d8855396f9fed844ec0b060bfa641",
-    "configs/curation.server.proposal.yaml": "sha256:f893c56e5f13948373c500f632e3b6b376633c04b5b86e13952c34d5cf47ebf8",
-    "configs/curation.dev.e2elarge.yaml": "sha256:e809b17f3e328391bed8562fa5bbc75cfbd659497c8b8cf1eb83738c206e5382",
+    # re-pinned by T-KWFIX: the new key `fit.calibration.isotonic_min_block_rows` in the example (all four inherit it)
+    "configs/curation.example.yaml": "sha256:e82979e45b5bbc4d7f884d43c8337ee2a5179d51524236e7578068b17391e376",
+    "configs/curation.dev.example.yaml": "sha256:7966cb9a4276da314548d22a0410429511e7bdca4eb423984233f0b42be0645e",
+    "configs/curation.server.proposal.yaml": "sha256:8c3e1bc9ea360a4f19bedbd6feeb133a213279ea32ee18102176eb53f07eb0c0",
+    "configs/curation.dev.e2elarge.yaml": "sha256:2316a3447db290b8a25eb3881dc4aed52446b4c34a9fd16561f4bd5b17e60794",
 }
 # T-032: the keys added after 4abaf2a; with the probe off none of them reaches a hash
 LATER_KEYS = (
@@ -99,6 +100,7 @@ def test_a_shipped_profile_is_eager_and_keeps_its_hash(name: str) -> None:
         assert leaf not in node
     # T-VLMCAL keys came after the 4abaf2a pins; any other change still moves PINNED
     del legacy["vlm"]["stage"]["calibration_use"], legacy["vlm"]["stage"]["calibration_sha256"]
+    del legacy["fit"]["calibration"]["isotonic_min_block_rows"]  # T-KWFIX (decision 545), after the pins too
     _restore_pre_480(legacy, name)
     assert "sha256:" + hashlib.sha256(canonical_bytes(legacy)).hexdigest() == PINNED[name]
 

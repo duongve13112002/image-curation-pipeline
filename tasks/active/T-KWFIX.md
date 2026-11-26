@@ -81,14 +81,41 @@
 - Step 7: mypy win32 and linux, 8 changed source files: `Success: no issues found in 8 source files` (both).
 - Cleanup: `bt1` (pytest basetemp) and the mutant copies were removed with `rm -rf`; the basetemp held test-made symlinks (`.../data/alias`, `.../elsewhere/view`), which `rm -rf` unlinks without following them.
 
+### Part 2 turn 2: root cause of the identity move (S31, source-verified)
+
+- The moving value is `DecisionSettings.config_hash` (tuple index 1), not the S8 identity: `stage_hash` stayed `sha256:e4025a53...` and `test_a_probe_off_profile_keeps_the_e1300ca5_s8_input` (S8 view) passed for all 4 profiles. `config_hash` is `Config.config_hash()`, the sha256 of the WHOLE profile's canonical JSON (`profile/config.py:221`); the new required key `fit.calibration.isotonic_min_block_rows` in `configs/curation.example.yaml` (inherited by `curation.dev.e2elarge.yaml`) changes it by design.
+- Intended, not a leak: `fit.**` is read by stage `FIT` only (`profile/reads.py:382`), so no S0-S9 stage view or stage hash moves. S8 resume keys on `stage_hash` (`decision/run.py:353, 444, 466`); `config_hash` is a provenance column of every decision row (`decision/run.py:330`, `decision/tables.py:37`).
+- Class audit, every other place the whole-profile hash reaches (all provenance, all move with any profile edit): fit run records (`fit/run.py:586`, `fit/combine.py:252`, `fit/external_run.py:87`), the ground-truth build record (`ground_truth/build.py:413`), the shipped-profile hash pins (`test_t030p3_schedule_profile.py`). The FIT stage view moves (it reads the key), so fit-side digests move too.
+
+### Part 2 turn 2: re-pins (each move explained above; values measured by `.tmp/T-KWFIX/pins.py` and `run1.log`)
+
+| Pin | Old -> new | Reason |
+|---|---|---|
+| `test_t032_fix1_identity.py` `E2E_CONFIG` | `e809b17f...` -> `2316a344...` | whole-profile hash, new key; `E2E_STAGE` (S8) unchanged |
+| `test_t030p3_schedule_profile.py` `WITH_CLOCKS` | example `132f058a`->`e82979e4`, dev `d0bb897d`->`7966cb9a`, server `f893c56e`->`8c3e1bc9`, e2elarge `e809b17f`->`2316a344` | whole-profile hash, new key |
+| same, `PINNED` (legacy) | unchanged | the new key is deleted from the legacy view like the T-VLMCAL keys, so any other change still moves it |
+| `test_probe_confirm_pins.py` | config `27c5ab30`->`e1bbb953`; stage inputs `3f5bc741`->`c03998f3` | whole-profile hash; the FIT view (`fit.**`) |
+| `test_fit_vlmheld.py` `VIEW_DIGEST` | vlm `4b0d51fa`->`f214a38f`, router `e5eb58b9`->`0faecd24`, both `cf07f4bb`->`7eb3c8a1`; `CALIBRATION_TABLES` + `vlm_isotonic_blocks` | new `CalSettings` field, in every view like `isotonic_min_per_class`; the new evidence table |
+| `test_noise_other_pins.py` | `fit_result.json` `659582e0`->`2b373b69`, `fit_evidence.md` `bb6d546e`->`50986f5a`, + `vlm_isotonic_blocks.parquet` `d85ed606` | block evidence; every curve file byte-equal |
+
+- m6 was an equivalent mutant: PAV leaves strictly increasing levels and pooling adjacent blocks keeps them strict, so the equal-level loop in `_pool_small` was dead. Removed; the Hypothesis property test now asserts strictly increasing block levels. m10 killed by the new `CalSettings` override (7) and refusal (missing, 0) tests.
+- Checks (through `test_slot.py`): the 5 failing files plus the 5 fit files of the changed module: `4 failed, 261 passed` (the 4: the `PINNED` legacy check, fixed as above); rerun `test_t030p3_schedule_profile.py`: `22 passed`. Mutant m10: killed (`.tmp/T-KWFIX/mut/run2.out`). ruff: "All checks passed!"; format: "8 files already formatted"; mypy win32 and linux on `fit/calibration.py`: "Success: no issues found in 1 source file". Free RAM 13.4 GiB, commit 22.5 GiB.
+
 ### Part 2 Configuration audit delta
 
 | Value | Change in part 2 | Test |
 |---|---|---|
 | `fit.calibration.isotonic_min_block_rows` | `test_validation.py` override case (5) and refusal cases (0, 1.5) added | ran in step 3, passed |
-| same, `CalSettings` read | none | mutant m10 survived: there is no non-default override test through `CalSettings` (open) |
+| same, `CalSettings` read | turn 2: override test (7) and refusal tests (missing, 0) through `CalSettings.from_values` | passed; m10 killed |
 
-### Part 2 labels
+### Part 2 labels (turn 2)
+
+- **Current status:** green checkpoint: every turn-1 failure fixed or re-pinned with its reason, mutants 9 of 9 applicable killed (m6 equivalent, code removed), lint/format/mypy clean. H2 decide stays `not_run` (keyword sentinel); the 23 negatives wait for the two-family judging (decision 552).
+- **What was already done:** turn 1 below plus the root cause, the re-pins, the m6/m10 fixes and their checks.
+- **What the next agent must do:** the decision 552 judging of `runs/kwfix/kw-negatives-dev.csv`, then refit; review of this branch.
+- **What must not be repeated:** the 115-file run; the turn-2 runs above; the identity root-cause analysis.
+
+### Part 2 labels (turn 1, superseded)
 
 - **Current status:** not green. Lint, format and mypy are clean; 24 pin/byte-equality failures are open (expected moves, not re-pinned); mutants m6 and m10 survived; H2 decide `not_run` (keyword sentinel blocks the S7 rebind); negatives table delivered.
 - **What was already done:** ruff and format fixes, `test_validation.py` cases, one run of the 115-file importer, configs-sweep and pin set, 10 mutants, negatives listing, mypy.

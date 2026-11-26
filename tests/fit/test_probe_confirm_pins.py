@@ -33,8 +33,10 @@ PIN_CALIBRATOR_POSIX = "sha256:602fbad4f7b333bb1b8149b15e0e7dc99ddc535ac587a088f
 # re-measured after the merge of main `6e04c563`. The d000ed3a values were `04a9de4c...` and `e84a893b...`. The same
 # probe-on profile with main's identity changes undone (T-VLMCAL keys removed, decision 480 credential name restored)
 # gives exactly those values again (tasks/active/T-032.md, "D1 build, step 2"), so the move is main's alone.
-PIN_CONFIG_HASH = "sha256:27c5ab3067a7e3f5030e9d3d9adab3e8fef575a05972f65372a688547b59f040"
-PIN_STAGE_INPUTS = "sha256:3f5bc7418201e681a0415e44c8b1e57fffd67f173c7be5a46195884f37f62c95"
+# T-KWFIX re-pin (was 27c5ab30... and 3f5bc741...): the new fit-only key `fit.calibration.isotonic_min_block_rows` moves
+# the whole-profile hash and the FIT stage view (`fit.**` is read by FIT alone); no S0-S9 stage view moves
+PIN_CONFIG_HASH = "sha256:e1bbb9533033f73ac017ba624da5ff60beca128ff1b48dd0db270d9ebf0689d6"
+PIN_STAGE_INPUTS = "sha256:c03998f3ddf40001963698fca48b6a7ec742635093ac72d001ea71e348c432ad"
 
 
 def _sha(data: bytes) -> str:
