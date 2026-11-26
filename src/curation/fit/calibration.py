@@ -178,7 +178,7 @@ def _pool_small(blocks: list[list[float]], min_rows: int) -> None:
             break
         i = min(small, key=lambda k: (blocks[k][1], k))
 
-        def cost(j: int) -> float:
+        def cost(j: int, i: int = i) -> float:
             (si, ni), (sj, nj) = blocks[i][:2], blocks[j][:2]
             return ni * nj / (ni + nj) * (si / ni - sj / nj) ** 2
 

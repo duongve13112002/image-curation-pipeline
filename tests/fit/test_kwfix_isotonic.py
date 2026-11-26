@@ -30,7 +30,9 @@ def _rows(*groups: tuple[float, int, int]) -> tuple[list[float], list[bool]]:
 
 
 # the decision 541 shape: a top block that starts at ONE row (0.25) far below the rest of it (0.9)
-KEYWORD_LIKE = _rows((0.01, 40, 0), (0.07, 10, 10), (0.1667, 11, 9), (0.25, 1, 1), (0.9, 30, 30), (1.0, 31, 30))
+KEYWORD_LIKE = _rows(
+    (0.01, 40, 0), (0.07, 10, 10), (0.1667, 11, 9), (0.25, 1, 1), (0.9, 30, 30), (1.0, 31, 30)
+)
 
 
 def test_the_blocks_are_reported_with_their_raw_range_rows_and_present_count() -> None:
@@ -55,7 +57,10 @@ def test_a_block_below_the_minimum_is_pooled_into_the_closer_neighbour() -> None
     raw, y = _rows((0.1, 40, 0), (0.3, 5, 1), (0.6, 40, 40))
     assert len(fit_isotonic(raw, y, min_block_rows=1).blocks) == 3
     m = fit_isotonic(raw, y, min_block_rows=30)
-    assert [(b.raw_lo, b.raw_hi, b.rows, b.present) for b in m.blocks] == [(0.1, 0.3, 45, 1), (0.6, 0.6, 40, 40)]
+    assert [(b.raw_lo, b.raw_hi, b.rows, b.present) for b in m.blocks] == [
+        (0.1, 0.3, 45, 1),
+        (0.6, 0.6, 40, 40),
+    ]
     assert float(apply_isotonic(m, 0.3)) == pytest.approx(1 / 45)
 
 
@@ -79,8 +84,13 @@ def test_the_minimum_block_rows_must_be_a_positive_integer(bad: Any) -> None:
         fit_isotonic(*KEYWORD_LIKE, min_block_rows=bad)
 
 
-@given(st.lists(st.tuples(st.floats(0, 1, allow_nan=False), st.booleans()), min_size=4, max_size=60), st.integers(1, 30))
-def test_pooled_maps_stay_monotone_keep_the_mean_and_load_in_the_reader(points: list[tuple[float, bool]], m_rows: int) -> None:
+@given(
+    st.lists(st.tuples(st.floats(0, 1, allow_nan=False), st.booleans()), min_size=4, max_size=60),
+    st.integers(1, 30),
+)
+def test_pooled_maps_stay_monotone_keep_the_mean_and_load_in_the_reader(
+    points: list[tuple[float, bool]], m_rows: int
+) -> None:
     raw, y = [p[0] for p in points], [p[1] for p in points]
     if all(y) or not any(y) or len(set(raw)) < 2:
         return
@@ -100,7 +110,8 @@ def test_the_vlm_fit_records_the_blocks_of_every_isotonic_entry() -> None:
     cal = next(r for r in fit_vlm(s, vlm_world(), ROLES, {}) if r.name == "vlm.calibration")
     table = cal.tables["vlm_isotonic_blocks"]
     iso = {k for k, v in cal.counts["keys"].items() if v.get("method") == "isotonic"}
-    assert iso and iso <= {r["key"] for r in table}  # an offered map that lost to the identity keeps its evidence too
+    # an offered map that lost to the identity keeps its evidence too
+    assert iso and iso <= {r["key"] for r in table}
     for key in iso:
         blocks = cal.counts["keys"][key]["isotonic_blocks"]
         assert blocks == [{k: r[k] for k in blocks[0]} for r in table if r["key"] == key]

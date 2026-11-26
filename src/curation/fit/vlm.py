@@ -390,7 +390,9 @@ def fit_vlm(
         if num:
             numbers[row["key"]] = {k: v for k, v in num.items() if k != "reliability"}
             reliab += [{"key": row["key"], **r} for r in num.get("reliability", [])]
-            blocks += [{"key": row["key"], "block": i, **b} for i, b in enumerate(num.get("isotonic_blocks", []))]
+            blocks += [
+                {"key": row["key"], "block": i, **b} for i, b in enumerate(num.get("isotonic_blocks", []))
+            ]
     tables = {
         "vlm_calibration_keys": tuple(table),
         "reliability_vlm_test": tuple(reliab),

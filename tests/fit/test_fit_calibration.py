@@ -31,7 +31,8 @@ from curation.fit.pairs import calibration_key_of
 from curation.vlm.stage_calibration import parse_calibration
 
 SOLVER: dict[str, Any] = {"l2": 1e-3, "max_iter": 100, "tolerance": 1e-9}
-CHOICE: dict[str, Any] = {**SOLVER, "isotonic_min_block_rows": 1}  # T-KWFIX: plain pool-adjacent-violators levels
+# T-KWFIX: plain pool-adjacent-violators levels
+CHOICE: dict[str, Any] = {**SOLVER, "isotonic_min_block_rows": 1}
 scores = st.lists(st.floats(0, 1, allow_nan=False), min_size=4, max_size=40)
 
 

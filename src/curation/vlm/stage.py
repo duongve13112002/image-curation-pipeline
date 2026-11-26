@@ -757,7 +757,8 @@ def row_from_answer(
         return _unusable(row, CALIBRATION_MISSING)
     row.p_present = calibrated
     if item.kind == KIND_KEYWORD:
-        row.verified = at_or_above(calibrated, settings.keyword_p_min)  # T-KWFIX: the fit's tie at the cut holds
+        # T-KWFIX: the fit's tie at the cut holds
+        row.verified = at_or_above(calibrated, settings.keyword_p_min)
     return row
 
 

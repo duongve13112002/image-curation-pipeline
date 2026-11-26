@@ -68,6 +68,33 @@
 - Step 2: the red run of `tests/fit/test_kwfix_isotonic.py` failed at collection (ImportError `CUT_TOLERANCE`), as expected. Built (below). Then 157 tests passed in 5 fit files, and a later `test_fit_calibration.py` run exited 0.
 - Step 3: refit `kwfix-vlmfit` exit 0 (`runs/kwfix/kwfix-vlmfit.log`; free RAM 13.7 GiB, commit 20.4 GiB). **Keyword cut `not_run`** (below). **STOP at budget (about 110 tool calls spent).**
 
+## Part 2 (fix round, decision 545)
+
+- Part 1 left: ruff 1 error and 4 unformatted files; no `test_validation.py` case for `fit.calibration.isotonic_min_block_rows`; importers, configs sweep, digest pins, `test_config_key_effect` and mutants `not_run`; H2 decide `not_run`.
+- Keyword cut at its sentinel (source-verified): S7 runs in mode `route` (`profile/reads.py:49`), and `ReadRule("vlm.keyword_verification.**", ("S7",))` (`:285`) makes the profile load refuse a `fit_from_*` there, so S7 refuses the run (no skip path). `decide` (S8, S9) does not read the key and runs, but S8 consumes S7's stored `p_present` and `verified` (`decision/bind.py:81`), i.e. the old map's values: the new own cut cannot be applied without an S7 rebind.
+- Step 2 done: ruff B023 fixed (`cost` binds `i` as a default), the 4 files formatted by hand (Edit); `ruff check` "All checks passed!", `ruff format --check` "12 files already formatted". `test_validation.py`: override case (5 rows) and refusal cases (0, 1.5).
+- Step 3: 115 test files listed (`.tmp/T-KWFIX/tests.txt`). First run never got the slot (1 slot, held by PID 21712, another worker's pytest since 22:33), killed at the background limit. Mutant runner (10 mutants, meta-path loader, scratch copies) and the read-only negatives listing written; both wait for the slot.
+- Step 3 result (one slot, 23:57-00:23, `.tmp/T-KWFIX/run1.log`): **24 failed, 4185 passed, 7 skipped** over 115 files. All 24 are pin or byte-equality checks that the change moves; none is a logic failure, but none is re-pinned yet (budget): `test_fit_vlmheld.py` 17 (fit output byte-equal to the base commit: the new `vlm_isotonic_blocks` table and `isotonic_blocks` numbers are new bytes, and `fit_result.json`/`fit_evidence.md` digests move); `test_noise_other_pins.py` 1 (report digests plus the new table file); `test_probe_confirm_pins.py` 1; `test_t030p3_schedule_profile.py` 4 (shipped profile hashes: the new key in `fit.calibration`); `test_t032_fix1_identity.py` 1 (decision-settings identity `sha256:e809b17f...` -> `sha256:2316a344...`; it must be checked why a fit-only key reaches the S8 settings view before re-pinning). Old/new values are in `run1.log`.
+- Step 4 (mutants, `.tmp/T-KWFIX/mut/run.out`): 8 of 10 killed. **Survived:** m6 (equal-level pooling `>=` -> `>` in `_pool_small`: no test produces equal neighbours after pooling); m10 (`CalSettings` reads the key -> hard-coded 1: no test loads a non-default value through `CalSettings.from_config`). Both need one test each.
+- Step 5 H2 decide: `not_run`. S8 can run but reads S7's stored `p_present`/`verified` from the old map; the S7 rebind that would apply the new own map is refused while `vlm.keyword_verification.p_min` holds its sentinel (above).
+- Step 6: the 23 dev keyword rows labelled absent at raw >= 0.85 are in `runs/kwfix/kw-negatives-dev.csv` (read from the fit's own rows through `.tmp/T-KWFIX/neglist.py`, which stops before the fit; dev split only, cal test not read again; no image opened). 2 are `own_wrong_folder` (`chó/55f31645f746.gif` asked `dog` 1.00 and `chó` 0.98); 21 are construction negatives, e.g. `cá voi sát thủ/*` asked `057.dolphin-101` (0.95, 0.94, 0.85) and the reverse, `helicopter/` asked `airplanes` 0.95, `swiss-army-knife/` asked `180.screwdriver` 0.85, `043/` asked `011` 0.96 x2. The own-folder keywords come from the same image's own-kind row (blank where the image has none).
+- Step 7: mypy win32 and linux, 8 changed source files: `Success: no issues found in 8 source files` (both).
+- Cleanup: `bt1` (pytest basetemp) and the mutant copies were removed with `rm -rf`; the basetemp held test-made symlinks (`.../data/alias`, `.../elsewhere/view`), which `rm -rf` unlinks without following them.
+
+### Part 2 Configuration audit delta
+
+| Value | Change in part 2 | Test |
+|---|---|---|
+| `fit.calibration.isotonic_min_block_rows` | `test_validation.py` override case (5) and refusal cases (0, 1.5) added | ran in step 3, passed |
+| same, `CalSettings` read | none | mutant m10 survived: there is no non-default override test through `CalSettings` (open) |
+
+### Part 2 labels
+
+- **Current status:** not green. Lint, format and mypy are clean; 24 pin/byte-equality failures are open (expected moves, not re-pinned); mutants m6 and m10 survived; H2 decide `not_run` (keyword sentinel blocks the S7 rebind); negatives table delivered.
+- **What was already done:** ruff and format fixes, `test_validation.py` cases, one run of the 115-file importer, configs-sweep and pin set, 10 mutants, negatives listing, mypy.
+- **What the next agent must do:** explain the `test_t032_fix1_identity` move (a fit key in the S8 identity?) before touching that pin; re-pin the other 23 with old -> new recorded; add tests that kill m6 and m10; rerun only the 5 failing files and the two mutants.
+- **What must not be repeated:** the full 115-file run (25 min plus a 70-minute slot wait), the 8 killed mutants, the negatives listing, the 282 probe calls.
+
 ## Results (cal side, conditional development evidence; the fit read cal test once; held-out not read; no GPU)
 
 Built: `fit_isotonic(..., min_block_rows)` with block pooling, gap steps and `blocks` evidence; `choose_method(..., isotonic_min_block_rows)`; new key `fit.calibration.isotonic_min_block_rows` (model, schema, example 30, `CalSettings`); fit evidence `counts.keys.<key>.isotonic_blocks` plus table `vlm_isotonic_blocks`; new module `curation/cuts.py` `at_or_above` (CUT_TOLERANCE 1e-9), used at `vlm/stage.py` keyword `verified` and at `decision/policy.py` own and candidate present cuts. Absent cuts stay exact `<=` (R-001: a tolerance there would add removals).
