@@ -11,7 +11,10 @@ is created INSIDE the job (the job is in the creation call's process attribute l
 exists outside the job); when the launcher dies at any moment, the OS closes the job handle and ends every process in it.
 POSIX: the child starts its own session between `fork` and `exec` (its process group id is its PID); the runner sweeps the
 group with SIGKILL before it reaps the child, so the group id cannot have been reused, and checks that no live member remains.
-What neither covers (a POSIX launcher that dies abruptly, a descendant that leaves the tree) is a residual the runner states:
+Inside a command the POSIX child is also listed with the hard supervisor before the identity write, and at the Linux hard
+entry it arms the parent death signal before the agent runs (`_Group`, N211). What none of this covers (outside the hard
+entry a POSIX launcher that dies abruptly; at it, the descendants of a root that died with an abruptly killed launcher; a
+descendant that leaves the tree) is a residual the runner states:
 after a call, `gone` is True only when the root is reaped AND the scope holds no live process; anything else is False and the
 caller must not close the call as done.
 
@@ -22,7 +25,9 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import errno
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -32,6 +37,8 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Protocol
+
+from .. import cancel
 
 # safety-bound: a recorded creation time and a re-read one are the same process when they differ by less than this. The
 # platforms round differently (Linux clock ticks and `btime`, Windows FILETIME), and a reused PID must also have been created
@@ -244,13 +251,85 @@ def _group_members(pgid: int) -> list[int]:
     return found
 
 
+class _Custody:
+    """The handle the hard supervisor (`cancel.children`) holds for a POSIX review child: the whole process group. Its
+    exit is observed without reaping (`WNOWAIT`): the runner reaps only after its own group sweep, so the group id stays
+    reserved. It counts as exited only when the root has exited AND no live process of its group remains, because the
+    supervisor reads an exit as "nothing left to kill". Its kill ends the whole group, and only while the root is not
+    reaped (afterwards the id may name another group, so the reaped code is the answer). N211."""
+
+    def __init__(self, proc: subprocess.Popen[bytes]) -> None:
+        self._proc = proc
+        self.pid = proc.pid
+
+    def _observe(self, block: bool) -> int | None:
+        code = self._root_code(block)
+        while code is not None and self._proc.returncode is None and _group_members(self.pid):
+            if not block:
+                return None
+            time.sleep(POLL_S)
+        return code
+
+    def _root_code(self, block: bool) -> int | None:
+        if self._proc.returncode is not None:
+            return self._proc.returncode
+        # test-only route (`_Group` is not the win32 scope): never blocks, fail closed
+        if sys.platform == "win32":
+            return self._proc.poll()
+        try:
+            info = os.waitid(os.P_PID, self.pid, os.WEXITED | os.WNOWAIT | (0 if block else os.WNOHANG))
+        except ChildProcessError:
+            # the runner reaped it: its code is on the Popen (None: not seen, fail closed)
+            return self._proc.returncode
+        if info is None:
+            return None
+        return info.si_status if info.si_code == os.CLD_EXITED else -info.si_status
+
+    def poll(self) -> int | None:
+        return self._observe(False)
+
+    def wait(self) -> int | None:
+        """Blocks until the root exits (POSIX); reached only from `cancel`'s exit observer thread."""
+        return self._observe(True)
+
+    def kill(self) -> None:
+        if sys.platform == "win32":
+            self._proc.kill()
+            return
+        if self._proc.returncode is None:
+            with contextlib.suppress(OSError):
+                os.killpg(self.pid, signal.SIGKILL)
+
+
+def _resolve(argv: Sequence[str], cwd: Path, env: Mapping[str, str] | None) -> list[str]:
+    """`argv` with the executable found as `Popen` would find it (the child's `PATH`, or a path relative to `cwd`), so
+    the parent-death guard of `cancel.external_argv` starts the same file. A name that is not found stays as given."""
+    name = argv[0]
+    if _is_path(name):
+        # absolute: the guard `execv`s it after `Popen` already changed into `cwd`
+        found: str | None = name if os.path.isabs(name) else os.path.abspath(cwd / name)
+    else:
+        found = shutil.which(name, path=os.pathsep.join(os.get_exec_path(None if env is None else dict(env))))
+    return [found or name, *argv[1:]]
+
+
+def _is_path(name: str) -> bool:
+    """Whether `Popen` takes this executable name as a path (it holds a separator), not as a name to search for."""
+    return os.sep in name or (os.altsep is not None and os.altsep in name)
+
+
 class _Group:
     """POSIX: the child's own session; its process group id is its PID. The session is created by the child itself between
     `fork` and `exec` (`start_new_session`), so the group exists from the child's first instruction and its id is known the
-    moment `Popen` returns; the only thing the launcher can still lose is its own life (stated residual, N170)."""
+    moment `Popen` returns. Inside a command the start is listed with the hard supervisor before it happens and adopted
+    the moment `Popen` returns (before `on_start`, the identity write), so a forced exit kills the group; at the Linux
+    hard entry the child also arms the parent death signal before it runs the agent (`cancel.external_argv`), so a
+    launcher that dies abruptly takes the root with it (N211). The root is kept (`root`) from the instant `Popen`
+    returns, so `run_child` ends and reaps it when a later step of `spawn` (the adoption) raises."""
 
     def __init__(self) -> None:
         self._pgid: int | None = None
+        self.root: subprocess.Popen[bytes] | None = None
 
     def spawn(
         self,
@@ -262,16 +341,30 @@ class _Group:
         stdout: IO[bytes],
         stderr: IO[bytes],
     ) -> Child:
-        proc = subprocess.Popen(
-            list(argv),
-            cwd=cwd,
-            env=None if env is None else dict(env),
-            stdin=stdin,
-            stdout=stdout,
-            stderr=stderr,
-            start_new_session=True,
-        )
-        self._pgid = proc.pid
+        if not argv:
+            raise ValueError("the command is empty")  # `spawn_failed`, as the Windows scope reports it
+        resolved = _resolve(argv, cwd, env)
+        # `Uncontained` (an OSError) refuses the launch: `spawn_failed`
+        launch = cancel.external_argv(resolved)
+        if launch == resolved:  # no guard (not the hard entry): the argv exactly as given, as before
+            launch = list(argv)
+        elif resolved[0] == argv[0] and not _is_path(argv[0]):
+            # not on the child's PATH: the guard would search this process's PATH instead; refused as `Popen` would
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), argv[0])
+        with cancel.children.starting("review agent", Path(resolved[0]).name) as slot:
+            proc = subprocess.Popen(
+                launch,
+                cwd=cwd,
+                env=None if env is None else dict(env),
+                stdin=stdin,
+                stdout=stdout,
+                stderr=stderr,
+                start_new_session=True,
+            )
+            self.root, self._pgid = proc, proc.pid
+            # admission closed meanwhile: `adopt` requests the group kill and raises `Cancelled`; that, or a failed
+            # adoption, leaves `spawn` with the root alive: `run_child` ends and reaps it (`root`)
+            slot.adopt(_Custody(proc))
         return proc
 
     def alive(self) -> bool:
@@ -456,10 +549,20 @@ def run_child(
             err = stack.enter_context(stderr_file.open("wb"))
             try:
                 proc = container.spawn(argv, cwd=cwd, env=env, stdin=stdin, stdout=out, stderr=err)
-            except ContainmentError as exc:
-                return _spawn_failed(f"ContainmentError: {exc}")
-            except (OSError, ValueError) as exc:
-                return _spawn_failed(f"{type(exc).__name__}: {exc}")
+            except BaseException as exc:
+                # The POSIX scope can raise after its root exists (the adoption): the child is ended and reaped like
+                # one whose `on_start` raised, and the exception is the caller's, never a spawn failure. The Windows
+                # job raises nothing after the creation, and its close below ends whatever it holds.
+                started = container.root if isinstance(container, _Group) else None
+                if started is not None:
+                    with contextlib.suppress(Exception):
+                        _teardown(started, container, kill_wait_s)
+                    raise
+                if isinstance(exc, ContainmentError):
+                    return _spawn_failed(f"ContainmentError: {exc}")
+                if isinstance(exc, (OSError, ValueError)):
+                    return _spawn_failed(f"{type(exc).__name__}: {exc}")
+                raise
             outcome = EXIT
             try:
                 created = own_start(proc.pid)
