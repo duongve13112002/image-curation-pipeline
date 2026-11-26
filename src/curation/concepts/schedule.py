@@ -62,12 +62,14 @@ from curation.gpu_pass.run import (
 )
 from curation.storage import Storage
 from curation.storage.adopt import AdoptRefused
-from curation.storage.pool import detached_failure
+from curation.storage.pool import converted_failure
 from curation.teardown import (
     Teardown,
+    _kind,
     attach,
     detached_exit,
     is_genuine,
+    is_interrupt,
     observe_preflight,
     safe_point,
     terminal_in,
@@ -260,12 +262,15 @@ class _Scheduler:
             # still leaves a locally ranked candidate for the owner's final observation.
             hidden = terminal_in(exc)
             winner = hidden if hidden is not None and (is_genuine(hidden) or not is_genuine(exc)) else exc
+            # Rank from the real type and MRO, never an overridable `__class__` (decision 523): `isinstance` reads
+            # it and may raise, which would end the step with no failure record.
+            rank = _kind(type(winner))
             candidate: BaseException
-            if isinstance(winner, SystemExit):
-                candidate = SystemExit(detached_exit(winner)[0])
-            elif isinstance(winner, cancel.Cancelled):
+            if rank == "exit":
+                candidate = SystemExit(detached_exit(winner)[0])  # type: ignore[arg-type]
+            elif rank == "cancelled":
                 candidate = cancel.Cancelled("parent step stopped")
-            elif not isinstance(winner, Exception):
+            elif is_interrupt(winner):
                 candidate = KeyboardInterrupt()
             else:
                 candidate = ConceptsError("parent step failed; diagnostic pending")
@@ -273,7 +278,7 @@ class _Scheduler:
                 step.effects_done = True
                 step.error = candidate
             self._wake()
-            projected = detached_failure(
+            projected = converted_failure(  # total: the record always gets the projection
                 winner, (AdoptRefused, ConceptsInputError, ConceptsMemoryError, ConceptsError)
             )
             with self.lock:

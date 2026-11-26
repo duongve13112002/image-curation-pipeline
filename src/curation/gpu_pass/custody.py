@@ -16,7 +16,7 @@ from typing import Any
 from curation import cancel, exit_record
 from curation.storage.authority import fence_directory
 from curation.storage.layer import scratch_directory
-from curation.storage.pool import detached_failure
+from curation.storage.pool import converted_failure
 from curation.teardown import copy_diagnostic
 
 from . import stdio
@@ -130,7 +130,7 @@ class WorkerLane:
                     self.phase = "job feeder/writer"
                     raw_jobs.put(message)
         except BaseException as exc:
-            self.error = detached_failure(exc)
+            self.error = converted_failure(exc)  # total (decision 523): `start()` always sees the failure
         finally:
             if raw_jobs is not None:
                 assert self.child is not None
@@ -142,7 +142,7 @@ class WorkerLane:
                     if join is not None:
                         join()
                 except BaseException as exc:
-                    failure = detached_failure(exc)
+                    failure = converted_failure(exc)
                     self.release_error = f"worker {self.wid} job queue close failed: {failure}"
                     self.release_failure = failure
             with cancel.publications:

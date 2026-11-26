@@ -18,7 +18,7 @@ from curation.storage import ReadOnlyView, StageAdoption, Storage, StorageError,
 from curation.storage.adopt import AdoptRefused
 from curation.storage.completion import StopClock
 from curation.storage.errors import StorageConfigError, StorageKeyError
-from curation.storage.pool import detached_failure, reserved_failure, same_record
+from curation.storage.pool import converted_failure, detached_failure, reserved_failure, same_record
 from curation.teardown import (
     Body,
     Teardown,
@@ -228,7 +228,7 @@ def run_decode_pass(
     try:
         return _run_pass(store, settings, pool=pool)
     except BaseException as exc:
-        failure = exc.with_traceback(None)
+        failure = BaseException.with_traceback(exc, None)  # the descriptor, never a received override (C4)
     finally:
         del store, settings, pool
     try:
@@ -241,7 +241,8 @@ _PRESERVED = (PoolError, DecodeConfigError, StorageConfigError, StorageKeyError,
 
 
 def _decode_failure(exc: BaseException) -> BaseException:
-    return detached_failure(exc, _PRESERVED)
+    # total (decision 523): `observe_preflight` calls it unguarded, and a raise would leave the preflight unsealed
+    return converted_failure(exc, _PRESERVED)
 
 
 def _run_pass(store: Storage, settings: DecodeSettings, *, pool: DecodeBackend | None) -> PassReport:
@@ -298,7 +299,7 @@ def _run_pass(store: Storage, settings: DecodeSettings, *, pool: DecodeBackend |
         # The slot is reserved before the stop, so an error the stop induces in another thread lists after its cause.
         # The reservation runs no code of the received classes and is the only authority for the slot's rank,
         # terminal identity, exit code and type (`reserved_failure`, T-CIFIX6 RV1, RV3, RV4). The projection renders
-        # the exception (`str`, `isinstance` through an overridable `__class__`), which may block, fail or lie, so it
+        # the exception (`str` runs received `__str__`), which may block, so it
         # runs after the stop, inside the bounded teardown, and only enriches the text: it replaces the reservation
         # when it is the same record kind, else it, or whatever it raised, is a note on this slot, never a new slot.
         try:
@@ -310,7 +311,8 @@ def _run_pass(store: Storage, settings: DecodeSettings, *, pool: DecodeBackend |
             stop_clock.stop()
             stop.set()
         try:
-            projected: BaseException | None = _decode_failure(exc)
+            # the rendering conversion itself: this handler guards it and notes its failure (T-CIFIX6)
+            projected: BaseException | None = detached_failure(exc, _PRESERVED)
             note = ""
         except BaseException as failed:  # noqa: BLE001 - a rendering failure is a diagnostic of this slot
             projected, note = None, f"projection failed: {detached_describe(failed)}"
