@@ -91,6 +91,10 @@ REASON_CODES: tuple[str, ...] = (
     "UNRESOLVED_REVIEW",
     # decision 375: kept in doubt although a judge rejected it, until a second independent judge also rejects it
     "UNCONFIRMED_REJECT",
+    # T-032 (decision 461): the per-folder probe's uses A (second absent signal), B (doubt flag) and C (doubt cleared)
+    "PROBE_ABSENT",
+    "PROBE_DOUBT",
+    "PROBE_CONFIRMED",
 )
 
 # Protocol-bound: a review directory cannot alias a sibling's extension-bearing review artifact.
@@ -171,6 +175,23 @@ DEDUP_FITTED_PREFIXES: tuple[str, ...] = ("dedup.",)
 # protocol-bound (T-RESID, T-DEVPROV Q3): the sentinels the fit mode produces (sentinels.py); `fit_from_bench` and
 # `fit_from_pilot` have other producers. `curation.fit.overlay.FIT_WRITTEN_SENTINELS` is this value.
 FIT_WRITTEN_SENTINELS: tuple[str, ...] = ("fit_from_gt", "fit_from_audit")
+FIT_FROM_GT = FIT_WRITTEN_SENTINELS[0]  # protocol-bound: the ground-truth fit sentinel (`sentinels.py`)
+# protocol-bound (T-VLMCAL, decision 513): the S7 calibration binding keys and `calibration_use` tokens, defined once here
+# (the profile reads them; `curation.vlm.stage_calibration` and `curation.fit` import them)
+VLM_ARTIFACT_KEY = "vlm.stage.calibration_artifact"
+VLM_DIGEST_KEY = "vlm.stage.calibration_sha256"
+VLM_USE_KEY = "vlm.stage.calibration_use"
+USE_COLLECT, USE_ADJUDICATE = "collect", "adjudicate"
+# protocol-bound: the fitted cuts on the probability scale of the VLM calibration file (`curation.fit.owned.SCALE_BOUND`)
+VLM_CUT_KEYS: tuple[str, ...] = (
+    "decision.vlm_present_p_min",
+    "decision.vlm_absent_p_max",
+    "decision.vlm_candidate_present_p_min",
+    "decision.vlm_candidate_absent_p_max",
+    "vlm.keyword_verification.p_min",
+)
+# protocol-bound: a fit record's `info` member {artifact name: canonical-body sha256 it wrote or froze}
+CALIBRATOR_ARTIFACTS = "calibrator_artifacts"
 # protocol-bound (T-RESID, PM decision pending user review): the keys the chain root holds as a fit-written sentinel but
 # that the fit mode only READS, never adopts (grep of `src/curation/fit/` finds no result that adopts them): the user's
 # start choices. A production profile may type them; every other fit-written key needs `fitted` or an operating point

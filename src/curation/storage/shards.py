@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
+from ..teardown import is_interrupt
 from .adopt import ADOPT, ADOPTED_REASON, StageAdoption, classify
 from .base import AtomicWriter, ObjectInfo, WriteResult, write_bytes
 from .errors import CommitError, ObjectNotFound, ReadOnlyError, StateFileError, StorageError
@@ -240,7 +241,9 @@ class ShardWriter:
         try:
             if exc_type is None:
                 self.commit()
-            elif isinstance(exc, Exception):
+            # Ranked by the real MRO (`is_interrupt`), never an overridable `__class__` (T-FAILCONV S7); the first
+            # check only narrows the type: a raised exception's real type always is a `BaseException`.
+            elif isinstance(exc, BaseException) and not is_interrupt(exc):
                 self.abort()
         finally:
             self._end()

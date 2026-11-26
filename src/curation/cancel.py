@@ -481,10 +481,21 @@ class Child:
             native = getattr(handle, "proc", handle)
             if isinstance(native, (Popen, multiprocessing.process.BaseProcess)):
                 self._pidfd = os.pidfd_open(pid)
-        self.pid, self.handle, self.state = pid, handle, RUNNING
+        # The handle is published together with its exit observer, under the lock `kill` takes: a thread start that
+        # fails takes the publication back (and the pidfd), so `starting` records the start as failed and no kill is
+        # ever issued on a handle that was taken back. The starter then ends its own child.
+        with publications:
+            self.pid, self.handle, self.state = pid, handle, RUNNING
+            try:
+                _thread.start_new_thread(self._observe, ())
+            except BaseException:
+                self.pid, self.handle, self.state = None, None, IN_FLIGHT
+                pidfd, self._pidfd = self._pidfd, None
+                if pidfd is not None:
+                    os.close(pidfd)
+                raise
         if self.revoked:
             self.kill()
-        _thread.start_new_thread(self._observe, ())
 
     def _observe(self) -> None:
         def record_error(exc: BaseException) -> None:

@@ -21,9 +21,10 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, cast
 
+from curation.profile.enums import CALIBRATOR_ARTIFACTS as _CALIBRATOR_ARTIFACTS
 from curation.router.artifact import body_sha256, canonical
 from curation.router.calibrator import (
     REFERENCE_SCHEMA_ID,
@@ -36,10 +37,14 @@ from curation.router.calibrator import SCHEMA_ID as ROUTER_SCHEMA
 from curation.router.settings import RouterSettings
 from curation.storage import ObjectNotFound, Storage
 from curation.storage.base import write_bytes
+from curation.storage.keys import same_key
 from curation.vlm.stage_calibration import (
     COLLECT_FIT_ID,
     IMAGE_SOURCE_ORIGINAL,
     KEY_FIELDS,
+    USE_ADJUDICATE,
+    VLM_DIGEST_KEY,
+    VLM_USE_KEY,
     load_calibration,
     parse_calibration,
 )
@@ -47,6 +52,7 @@ from curation.vlm.stage_calibration import SCHEMA_ID as VLM_SCHEMA
 
 from .cal_settings import CalSettings
 from .errors import FitError
+from .owned import VLM_ARTIFACT_KEY
 from .result import FitResult
 
 
@@ -78,7 +84,8 @@ class _RefShape:
     reference: _RefBlock
 
 
-CALIBRATOR_ARTIFACTS = "calibrator_artifacts"  # protocol-bound: the record's `info` field: {artifact name: sha256 it was written with}
+# protocol-bound: the record's `info` field (`profile/enums.py`, F3 reads it)
+CALIBRATOR_ARTIFACTS = _CALIBRATOR_ARTIFACTS
 
 
 @dataclass
@@ -128,6 +135,7 @@ def write_artifacts(
     store: Storage, results: Sequence[FitResult], s: CalSettings, run_id: str, evidence_report: str
 ) -> Written:
     """Write the artifact of every adopted result; verified by the real reader before and after the write."""
+    check_names(results, s)
     written = Written([], [])
     try:
         for r in results:
@@ -175,6 +183,45 @@ def write_artifacts(
         written.undo()
         raise
     return written
+
+
+def check_names(results: Sequence[FitResult], s: CalSettings) -> None:
+    """T-VLMCAL F6: before anything is written, refuse two adopted artifacts of one name (the second write would replace
+    the first, verified, file) and an artifact named like the collection file the profile's S7 reads."""
+    # fix round 1 (F5): names are compared up to case (`same_key`: one file on Windows and macOS)
+    seen: dict[str, tuple[str, str]] = {}
+    for r in results:
+        if not r.adopted:
+            continue
+        for name in r.artifacts:
+            if name.casefold() in seen:
+                other, owner = seen[name.casefold()]
+                raise FitError(
+                    f"artifact name {name!r} is written by both `{owner}` (as {other!r}) and `{r.name}` (names equal up to "
+                    "case are one file): one file holds one artifact; name the files apart (router.calibrator.artifact, "
+                    "router.reference.artifact, fit.vlm_artifact)"
+                )
+            if same_key(name, s.vlm_collection_artifact):
+                raise FitError(
+                    f"artifact {name!r} of `{r.name}` names the profile's vlm.stage.calibration_artifact "
+                    f"{s.vlm_collection_artifact!r} (the collection file S7 reads; equal up to case): the fit never "
+                    "overwrites it; "
+                    "name another file"
+                )
+            seen[name.casefold()] = (name, r.name)
+
+
+def bind_artifact_values(results: Sequence[FitResult], planned: Mapping[str, str]) -> list[FitResult]:
+    """T-VLMCAL (decision 513, F2/F3): an adopted VLM calibration file is adopted with its digest and the `adjudicate`
+    use, so the overlay activates the three together; the digest is the canonical-body hash `write_artifacts` gives the
+    file (`planned_artifact_hashes`), never typed. Pure; other results pass unchanged."""
+    out: list[FitResult] = []
+    for r in results:
+        name = r.values.get(VLM_ARTIFACT_KEY) if r.adopted else None
+        if isinstance(name, str) and name in planned:
+            r = replace(r, values={**r.values, VLM_DIGEST_KEY: planned[name], VLM_USE_KEY: USE_ADJUDICATE})
+        out.append(r)
+    return out
 
 
 def planned_artifact_hashes(

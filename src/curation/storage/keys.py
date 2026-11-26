@@ -134,6 +134,12 @@ def check_case_collisions(keys: Iterable[str]) -> None:
         seen[folded] = key
 
 
+def same_key(a: str, b: str) -> bool:
+    """Whether two keys may name one file: equal up to case (`check_case_collisions`'s rule, on every backend: a
+    case-sensitive store loses nothing by keeping such names apart, a case-insensitive one would overwrite)."""
+    return a.casefold() == b.casefold()
+
+
 def shard_id_for(*parts: str) -> str:
     """A storable, deterministic shard id from the parts that identify a shard (for example the source id, the
     first relative path and the count). Length-prefixed so that ('a','bc') and ('ab','c') differ."""

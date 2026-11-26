@@ -44,7 +44,9 @@ CAPABILITY_MISMATCH = (
 CLIENT_CONFIG = "CLIENT_CONFIG"  # a client-side configuration or credential error: fix it, retryable
 MALFORMED_RESPONSE = "MALFORMED_RESPONSE"  # a malformed 2xx answer: final, stored
 CLIENT_ERROR = "CLIENT_ERROR"  # any other named client error: final, stored
-CALIBRATION_MISSING = "CALIBRATION_MISSING"
+CALIBRATION_MISSING = "CALIBRATION_MISSING"  # no entry for exactly this key in the fitted file
+# T-VLMCAL: a `collect` run keeps the raw answer only (no probability)
+CALIBRATION_COLLECT = "CALIBRATION_COLLECT"
 INCOMPLETE_LETTERS = "INCOMPLETE_LETTERS"
 UNEXPECTED_FAILURE = "UNEXPECTED_FAILURE"
 

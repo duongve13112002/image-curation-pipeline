@@ -56,6 +56,7 @@ MODES: dict[str, tuple[str, ...]] = {
     "decide": ("CORE", "S8", "S9"),
     "apply": ("CORE", "APPLY"),
 }
+DECIDE_MODE = "decide"  # protocol-bound: the run mode name of S8 and S9 in `MODES`
 
 # protocol-bound (user decision 327): the backend of a role whose `backend` key is absent or null
 DEFAULT_ROLE_BACKEND = "main"
@@ -210,6 +211,11 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("concepts.health.**", ("S3", "S6"), tolerant_in=("score", "tree"), pending=_PEND_S3),
     ReadRule("concepts.references.**", ("S3",), tolerant_in=("score", "tree")),
     ReadRule("concepts.tree.**", ("S3",)),
+    # T-032 (decision 461): the probe stage runs in `score` after S3 and S4; S6 reads its scores and settings (the
+    # calibrator is bound to them); the fit trains the calibrator on its scores. S8 reads only `decision.probe`: the switch
+    # reaches it through the probe salt (`decision.settings`), so an inert S8 keeps its `e1300ca5` view (RV2-2). While the
+    # probe is off, `config.hashed_values` leaves every probe key out of every view
+    ReadRule("concepts.probe.**", ("S3", "S6", "FIT")),
     ReadRule("concepts.max_tags", ("S8",)),
     ReadRule("concepts.add_parent_tag", ("S8",)),
     # dedup
@@ -263,6 +269,8 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("router.candidate_recall_target", ("FIT",)),  # the recall `candidate_p_min` is fitted against
     ReadRule("router.keyword_present_p_min", ("S6", "S8")),
     ReadRule("router.precision_target", ("S6", "FIT")),
+    # T-032 (decision 461): use A's cuts; a `fit_from_gt` sentinel is inert (the use never fires), so `route` tolerates it
+    ReadRule("router.probe.**", ("S6",), tolerant_in=("route",)),
     # vlm
     ReadRule("vlm.backends.*.**", bound=True),
     ReadRule("vlm.budget_calls.*", bound=True),
@@ -277,6 +285,9 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("vlm.keyword_verification.**", ("S7",)),
     ReadRule("vlm.stage.**", ("S7",)),
     ReadRule("vlm.stage.chunk_set", ("S8",)),  # S8 reads the chunks of the set S7 wrote (T-VLMFITID)
+    # T-VLMCAL F4: S8 refuses a `collect` profile and chunks written under another calibration binding
+    ReadRule("vlm.stage.calibration_use", ("S8",)),
+    ReadRule("vlm.stage.calibration_sha256", ("S8",)),
     ReadRule("vlm.roles.scorer.**", (ROLE_STAGE["scorer"],)),
     ReadRule("vlm.roles.scorer.prompt_id", ("S8",)),  # the call ids of the S7 queue name the prompt
     ReadRule("vlm.roles.keyword_scorer.**", (ROLE_STAGE["keyword_scorer"],)),
@@ -331,6 +342,8 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("decision.user_reject_final", ("S8",)),  # decision 387: the user's own review reject is final
     ReadRule("decision.run.workers", ("S8",)),
     ReadRule("decision.uncertain_action.**", ("S8",)),  # T-NOREVIEW (decision 291)
+    # T-032 (decision 461): uses B and C; a `fit_from_gt` sentinel is inert, so `decide` tolerates it
+    ReadRule("decision.probe.**", ("S8",), tolerant_in=("decide",)),
     ReadRule("export.untagged_folder", ("S9", "APPLY")),
     # APPLY compares the S9 stage hash (the whole export block) with `exports/latest.json` (T-013b check b)
     ReadRule("export.format", ("S9", "APPLY")),
@@ -564,6 +577,17 @@ def refusals(values: Mapping[str, Any], mode: str) -> list[Refusal]:
             continue  # T-REFITFIX: with auto-accept off the keyword cut drives no decision (decision 223 analogue)
         if leaf.name in FIT_SENTINELS and all(mode in rule.tolerant_in for rule, _ in hit):
             continue
+        vlm_stage = (values.get("vlm") or {}).get("stage") if isinstance(values.get("vlm"), Mapping) else None
+        from .enums import FIT_FROM_GT, USE_COLLECT, VLM_DIGEST_KEY, VLM_USE_KEY  # leaf module, no cycle
+
+        if (
+            path == VLM_DIGEST_KEY
+            and leaf.name == FIT_FROM_GT
+            and isinstance(vlm_stage, Mapping)
+            and vlm_stage.get(VLM_USE_KEY.rpartition(".")[2]) == USE_COLLECT
+            and mode != DECIDE_MODE
+        ):
+            continue  # T-VLMCAL F2: a collection run consumes no probability, so it runs before the fit adopts a digest
         stages = tuple(sorted({s for _, st in hit for s in st}))
         out.append(Refusal(path, leaf.name, stages, next((r.pending for r, _ in hit if r.pending), "")))
     return out

@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from typing import Any, NoReturn
 
 from curation import cancel, teardown
+from curation.storage.pool import converted_text
 
 from . import scoring
 from .adapters import get_adapter
@@ -447,7 +448,8 @@ class VlmClient:
 
     def _unexpected(self, exc: Exception, backend_name: str | None) -> UnexpectedFailure:
         secret = self._secrets.get(backend_name) if backend_name else None
-        return UnexpectedFailure(f"{type(exc).__name__}: {redact_cut(str(exc), secret)}")
+        # the one total conversion (decision 523): an exact `str`, so a `str` subclass cannot slip past the scrub
+        return UnexpectedFailure(redact_cut(converted_text(exc), secret))
 
     def _raise_if_stopped(self, backend_name: str, *, admitted: bool = False) -> None:
         """Raise `_Stopped` when the breaker has tripped for this backend.

@@ -13,6 +13,7 @@ from typing import Any
 
 from curation import cancel
 from curation.teardown import (
+    _is,
     copy_diagnostic,
     detached_describe,
     detached_exit,
@@ -65,18 +66,19 @@ def _read_failure(exc: BaseException, publish: Callable[[BaseException], None]) 
     if candidate is not None:
         publish(candidate)
     try:
-        text = late_read_note(exc) if not isinstance(exc, SystemExit) else "SystemExit"
+        text = late_read_note(exc) if not _is(type(exc), SystemExit) else "SystemExit"
     except BaseException:
         text = "an error (diagnostic unavailable)"
     failure: BaseException
-    if isinstance(winner, SystemExit):
-        status, diagnostic = detached_exit(winner)
+    # rank from the real type and its MRO (decision 523): `isinstance` reads an overridable `__class__` and may raise
+    if _is(type(winner), SystemExit):
+        status, diagnostic = detached_exit(winner)  # type: ignore[arg-type]
         failure = SystemExit(status)
         if diagnostic is not None:
             failure.add_note(diagnostic)
     elif is_genuine(winner):
         failure = KeyboardInterrupt(text)
-    elif isinstance(winner, cancel.Cancelled):
+    elif _is(type(winner), cancel.Cancelled):
         failure = cancel.Cancelled(text)
     else:
         failure = GpuPassError(text)

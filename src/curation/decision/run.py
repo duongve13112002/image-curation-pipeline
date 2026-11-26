@@ -14,8 +14,8 @@ import json
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
-from typing import Any
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -38,6 +38,7 @@ from .policy import (
     Verdict,
     apply_verdicts,
     decide,
+    decide_reviewed,
     lead_verdict,
 )
 from .settings import FOLDER, DecisionSettings
@@ -53,6 +54,9 @@ from .tables import (
 )
 from .tags import TagBook
 from .verdicts import REFUSED, bound_key, judge_of, key_of, panel
+
+if TYPE_CHECKING:
+    from curation.probe.settings import DecisionProbe
 
 # protocol-bound: warning codes of the S8 report and of a queue row (contracts/README.md, Warnings)
 RELATIONS_ABSENT = "RELATIONS_ABSENT"
@@ -135,6 +139,7 @@ def build_policy(settings: DecisionSettings, inputs: DecisionInputs) -> tuple[Po
         uncertain_action=settings.uncertain_action,
         reject_min_judges=settings.reject_min_judges,
         user_reject_final=settings.user_reject_final,
+        probe=settings.probe,
     )
     return policy, warnings
 
@@ -244,6 +249,11 @@ def _queue_row(
     }
 
 
+def _queued(d: Decision) -> bool:
+    """A stored verdict may resolve the decision: in review, or kept in doubt (a sampled monitoring item)."""
+    return d.outcome == REVIEW or d.uncertain
+
+
 def decide_shard(data: ShardData, source_id: str, ctx: _Ctx) -> tuple[pa.Table, pa.Table, dict[str, int]]:
     """The `decisions` and `review_queue` tables of one decode shard and its counts. Pure in the shard's inputs."""
     paths = [r["relative_path"] for r in data.files]
@@ -255,14 +265,21 @@ def decide_shard(data: ShardData, source_id: str, ctx: _Ctx) -> tuple[pa.Table, 
         occ = occurrence(row["source_id"], row["relative_path"])
         cluster = by_path.get(row["relative_path"])
         facts, route = _facts(row, data, cluster, rep_content, ctx)
-        d = decide(facts, ctx.policy)
         path_key = (row["source_id"], row["relative_path"])
         v_rows = ctx.verdicts.get((*path_key, row["content_id"]), ())
+        d = decide(facts, ctx.policy)
+        if v_rows:
+            # a stored verdict always wins over a probe outcome (T-032 step 7): a judged item gets the probe-off decision
+            # whenever that one queues it (A and C cannot settle a judged item). When it does not, a review that came
+            # from use B alone keeps its verdict (RV2-1): only B queues an item the probe-off decision settles, and a
+            # hard decision is never queued by either, so it keeps its priority
+            off = decide_reviewed(facts, ctx.policy)
+            d = off if _queued(off) or not _queued(d) else d
         # a verdict names this path but judged other bytes: it says nothing about these pixels, so it is reported and the
         # item stays queued (a re-crawl must never turn an old `reject` into a removal of a new image)
         other_content = not v_rows and path_key in ctx.verdict_paths
         # a verdict may resolve it (kept in doubt: a sampled monitoring item)
-        queued = d.outcome == REVIEW or d.uncertain
+        queued = _queued(d)
         warnings: list[str] = [ORPHAN_VERDICT] if other_content and queued else []
         if other_content:
             counts[f"warning:{ORPHAN_VERDICT}"] += 1
@@ -342,6 +359,74 @@ def committed_shards(
     return out
 
 
+def bound_context(
+    settings: DecisionSettings, inputs: DecisionInputs, run_id: str
+) -> tuple[_Ctx | None, list[str], str]:
+    """The policy, bound routes and S7 answers, flags, clusters and verdict panel S8 decides every shard with (one
+    construction for `run_decisions` and the read-only `replay_decisions`, so the two cannot drift). Returns
+    `(context, construction warnings, "")`, or `(None, warnings, reason)` when a named chunk set is missing."""
+    policy, built = build_policy(settings, inputs)
+    routes, binding = bind_routes(
+        inputs.routing(),
+        inputs.vlm_rows(),
+        max_calls=settings.max_calls_per_cluster,
+        scorer_prompt=settings.scorer_prompt_id,
+        keyword_prompt=settings.keyword_prompt_id,
+        keyword_auto_accept=settings.keyword_auto_accept,
+    )
+    if binding["queued"]:
+        # T-VLMFITP3: a named chunk set S7 never wrote (a wrong name) would read as "every request unadjudicated";
+        # refused here, before any shard is written, so it is never mistaken for a run without answers
+        try:
+            inputs.require_chunk_set()
+        except DecisionNotRun as exc:
+            return None, built, str(exc)
+    verdict_rows = inputs.verdicts()
+    ctx = _Ctx(
+        settings,
+        policy,
+        bind_flags(inputs.flags()),
+        routes,
+        inputs.clusters(),
+        panel(verdict_rows, key=bound_key),
+        frozenset(key_of(r) for r in verdict_rows),
+        run_id,
+        binding,
+    )
+    return ctx, built, ""
+
+
+def replay_decisions(
+    settings: DecisionSettings,
+    inputs: DecisionInputs,
+    probes: Mapping[str, DecisionProbe | None],
+    *,
+    run_id: str = "replay",
+) -> dict[str, pa.Table]:
+    """Read-only S8 replay (T-032 Part 3, RV2-2): the `decisions` table of every decode shard under each named variant
+    of the run's policy, where a variant replaces only `Policy.probe` (uses B and C). Every variant shares one bound
+    context (`bound_context`), so they differ in the probe cuts alone. Nothing is written: no shard, state or log.
+    A missing named chunk set raises `DecisionNotRun`."""
+    ctx, _, refused = bound_context(settings, inputs, run_id)
+    if ctx is None:
+        raise DecisionNotRun(refused)
+    refs = inputs.shards()
+    variants = {name: replace(ctx, policy=replace(ctx.policy, probe=p)) for name, p in probes.items()}
+
+    def one(ref: ShardRef) -> dict[str, pa.Table]:
+        data = inputs.shard(ref)
+        return {name: decide_shard(data, ref.source_id, c)[0] for name, c in variants.items()}
+
+    parts: dict[str, list[pa.Table]] = {name: [] for name in variants}
+    with ThreadPoolExecutor(max_workers=max(1, min(settings.workers, len(refs) or 1))) as pool:
+        for res in pool.map(one, refs):
+            for name, t in res.items():
+                parts[name].append(t)
+    return {
+        name: pa.concat_tables(ts) if ts else table_of(DECISIONS_SCHEMA, []) for name, ts in parts.items()
+    }
+
+
 def run_decisions(
     store: Storage, settings: DecisionSettings, inputs: DecisionInputs, *, run_id: str
 ) -> DecideSummary:
@@ -368,35 +453,11 @@ def run_decisions(
     binding: dict[str, int] = {}
     results: dict[str, ShardResult] = {p[0].shard_id: p[3] for p in plan if p[3] is not None}
     if todo:
-        policy, built = build_policy(settings, inputs)
+        bound, built, refused = bound_context(settings, inputs, run_id)
         warnings.update(dict.fromkeys(built, 1))
-        routes, binding = bind_routes(
-            inputs.routing(),
-            inputs.vlm_rows(),
-            max_calls=settings.max_calls_per_cluster,
-            scorer_prompt=settings.scorer_prompt_id,
-            keyword_prompt=settings.keyword_prompt_id,
-            keyword_auto_accept=settings.keyword_auto_accept,
-        )
-        if binding["queued"]:
-            # T-VLMFITP3: a named chunk set S7 never wrote (a wrong name) would read as "every request unadjudicated";
-            # refused here, before any shard is written, so it is never mistaken for a run without answers
-            try:
-                inputs.require_chunk_set()
-            except DecisionNotRun as exc:
-                return DecideSummary("not_run", str(exc))
-        verdict_rows = inputs.verdicts()
-        ctx = _Ctx(
-            settings,
-            policy,
-            bind_flags(inputs.flags()),
-            routes,
-            inputs.clusters(),
-            panel(verdict_rows, key=bound_key),
-            frozenset(key_of(r) for r in verdict_rows),
-            run_id,
-            binding,
-        )
+        if bound is None:
+            return DecideSummary("not_run", refused)
+        ctx, binding = bound, bound.binding
 
         def one(item: tuple[ShardRef, str, str, ShardResult | None]) -> ShardResult:
             ref, shard, digest, _ = item
@@ -441,8 +502,10 @@ __all__ = [
     "NO_MATCH",
     "DecideSummary",
     "ShardResult",
+    "bound_context",
     "build_policy",
     "decide_shard",
+    "replay_decisions",
     "run_decisions",
     "shard_id",
 ]
