@@ -862,6 +862,26 @@ def build_profile_spec() -> Obj:
                 ),  # threads of the parent-side S3 steps (resume checks, parent shards)
             ),
             health=obj(coherence_rank_fraction=fraction(FG, lo_open=True), min_coherence=fraction(FG)),
+            # T-032 (decision 461): the per-folder linear probe on the frozen S2 vectors (docs/stages/S3-concept-scores.md)
+            probe=obj(
+                enabled=Bool(),  # false: no probe stage runs, S6 and S8 decide as before T-032
+                # gpu: the devices of runtime.gpus (one or several); cpu: cpu_processes
+                compute=enum(*GPU_COMPUTE),
+                cpu_processes=integer(min=1),
+                precision=enum("float32", "float64"),  # the solver's floating-point width
+                folds=integer(min=2),  # cross-fit folds (near-duplicate clusters stay in one fold)
+                min_positives=integer(min=1),  # training positives a fold model needs; fewer: null scores
+                negatives_per_concept=integer(min=1),  # sampled from other folders (never all pairs, R-032)
+                l2=number(min=0, min_open=True),
+                max_iter=integer(min=1),  # past it without convergence the block fails (never a silent model)
+                tolerance=number(min=0, min_open=True),  # largest absolute gradient component at convergence
+                seed=integer(min=0),
+                concept_block=integer(min=1),  # concepts per worker task and shard (a memory bound)
+                calibrator_artifact=Str(kind="filename"),  # `probe_calibrator.v0`, written by the probe fit
+                # T-032X (decision 473 arm a): extra negatives from the members of the nearest other concepts (member
+                # centroids, searched with concepts.tree.search: exact below its cut, FAISS at or above); count 0 is off
+                hard_negatives=obj(count=integer(min=0), neighbors=integer(min=1)),
+            ),
             # T-REFINFO B3: a reference is `far` when its leave-one-out robust z is below -outlier_z; until fitted no
             # reference gets a `far` verdict (listed with its statistics, never dropped)
             references=obj(
@@ -1099,6 +1119,17 @@ def build_profile_spec() -> Obj:
             candidate_strong_p_min=fraction(FG),
             precision_target=fraction(FG, lo_open=True),
             keyword_present_p_min=fraction(FG),
+            # T-032 (decision 461), use A per S3 health class: a single-keyword own concept is `absent` when the text
+            # probability is at or below `p_own_max` AND the calibrated probe probability at or below `p_probe_max` (two
+            # signals; the probe never pairs with the prototype). Read only while `concepts.probe.enabled`
+            probe=obj(
+                absent=obj(
+                    healthy=obj(p_own_max=fraction(FG), p_probe_max=fraction(FG)),
+                    unhealthy=obj(p_own_max=fraction(FG), p_probe_max=fraction(FG)),
+                ),
+                # T-032X (decision 473 arm c): the S7 queue order; p_own is today's, probe_doubt asks 1 - p_probe first
+                priority=enum("p_own", "probe_doubt"),
+            ),
         ),
         vlm=obj(
             backends=MapOf(value=_backend(), min_items=1),
@@ -1237,6 +1268,13 @@ def build_profile_spec() -> Obj:
             # has its own pair, on its own map's scale. A sentinel leaves every candidate `UNCERTAIN` in S8 (review, R-001)
             vlm_candidate_present_p_min=fraction(FG),
             vlm_candidate_absent_p_max=fraction(FG),
+            # T-032 (decision 461), per S3 health class: use B flags a kept image whose calibrated probe probability is at
+            # or below `doubt_p_max` (`PROBE_DOUBT`, kept, R-001); use C keeps an uncertain image unflagged at or above
+            # `confirm_p_min` (`PROBE_CONFIRMED`). Read only while `concepts.probe.enabled`; a sentinel is inert
+            probe=obj(
+                doubt_p_max=obj(healthy=fraction(FG), unhealthy=fraction(FG)),
+                confirm_p_min=obj(healthy=fraction(FG), unhealthy=fraction(FG)),
+            ),
             run=obj(workers=integer(min=1)),  # decode shards decided in parallel
         ),
         # T-022a: the `fit` mode (docs/execution.md); operating points other than the decision block's, the
@@ -1274,7 +1312,19 @@ def build_profile_spec() -> Obj:
             # `possible_dup_band`: the share of contents the flagged `possible` edges send to review; `folder_health`:
             # the share of clean folders the health gate flags. T-SILVERKEY (decision 313): `silver`: the share of valid
             # gold pairs whose teacher `concept` answers may differ (silver gold check). Required, no sentinel (R-001, R-004)
-            false_flag_budget=obj(possible_dup_band=fraction(), folder_health=fraction(), silver=fraction()),
+            # T-032: `probe_doubt` is the share of present images the probe's use B may flag (`PROBE_DOUBT`)
+            false_flag_budget=obj(
+                possible_dup_band=fraction(),
+                folder_health=fraction(),
+                silver=fraction(),
+                probe_doubt=fraction(),
+            ),
+            # T-032 Part 3 (decisions 499, 500): the estimator of use C's cut. `precision` = the legacy precision cut of
+            # `curation.fit.probe` (hash-inert: both keys leave every hash); `false_clear` = `curation.fit.probe_confirm`
+            # on the acting population, at most `false_clear_budget.probe_confirm` of its absent pairs cleared.
+            # Required, no sentinel (R-004: the budget is a user policy value, the cut is fitted)
+            probe_confirm=obj(rule=enum("precision", "false_clear")),
+            false_clear_budget=obj(probe_confirm=fraction(lo_open=True, hi_open=True)),
             min_folders_per_class=integer(DES, min=1),
             confirm=enum("point_estimate", "ci_lower"),
             # where `confirm` is applied: `test_split` = fit on dev, confirm on test (the default); `folds` = the router
@@ -1307,6 +1357,8 @@ def build_profile_spec() -> Obj:
                 ),  # largest Newton step at which a fit counts as converged
                 cv_folds=integer(min=2),  # folds of the Platt-or-isotonic choice (S7)
                 isotonic_min_per_class=integer(min=1),  # fewer items of a class: Platt only
+                # T-KWFIX: an isotonic level with fewer rows is pooled into its closer neighbour (a design setting, not fitted)
+                isotonic_min_block_rows=integer(min=1),
                 reliability_bins=integer(min=2),  # equal-width bins of the reliability table and the ECE
                 bootstrap_resamples=integer(
                     min=1

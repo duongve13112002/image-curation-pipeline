@@ -134,6 +134,21 @@ def test_s7s_the_original_image_is_prepared_by_vlm_image_max_side(
         assert Image.open(io.BytesIO(sent)).size == (16, 8)
 
 
+def test_kwfix_the_verified_rule_change_moves_the_s7_stage_hash(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R-031: T-KWFIX changed the keyword `verified` rule in code (`cuts.at_or_above`), which no profile key shows, so
+    the code version moved (v5 -> v6) and a chunk written under v5 is rebuilt on resume."""
+    from curation.vlm import stage as s7
+
+    s = StageSettings.from_config(s7s_config(root, urls={"main": "http://127.0.0.1:9"}), root)
+    cal = parse_calibration(s7s_calibration_doc(s))
+    assert s7.CODE_VERSION == "vlm_stage.v6"
+    new = stage_hash(s, cal)
+    monkeypatch.setattr(s7, "CODE_VERSION", "vlm_stage.v5")
+    assert stage_hash(s, cal) != new
+
+
 def test_s7s_the_calibration_and_the_image_size_enter_the_stage_hash(
     root: Path, posix_store: Storage
 ) -> None:

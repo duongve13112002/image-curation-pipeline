@@ -12,6 +12,9 @@ import time
 from collections.abc import Sequence
 from pathlib import Path
 
+from curation.storage.pool import converted_text
+from curation.teardown import _is, is_interrupt
+
 from .adapters import AdapterFactory, ModelAdapter
 from .artifacts import VerifyCache, resolve_files, verify_files
 from .errors import GpuPassError, ModelLoadError
@@ -26,9 +29,7 @@ def _discard(adapter: ModelAdapter) -> None:
     try:
         adapter.unload()
     except Exception as exc:  # noqa: BLE001 - best effort on an adapter that never finished loading
-        LOG.warning(
-            "unloading an adapter after a failed load also failed: %s: %s", exc.__class__.__name__, exc
-        )
+        LOG.warning("unloading an adapter after a failed load also failed: %s", converted_text(exc))
 
 
 def pack_groups(models: Sequence[ModelSpec], budget_gb: float) -> tuple[tuple[ModelSpec, ...], ...]:
@@ -98,10 +99,12 @@ class ModelHost:
                     _discard(
                         adapter
                     )  # a load that raised halfway may already hold memory (weights, a device)
-                    if isinstance(exc, ModelLoadError) or not isinstance(exc, Exception):
+                    # rank from the real type and text through the one total conversion (decision 523): `isinstance`
+                    # and `__class__` read an overridable attribute, and `str` runs received code
+                    if _is(type(exc), ModelLoadError) or is_interrupt(exc):
                         raise
                     raise ModelLoadError(
-                        f"models.{spec.model_id}: load failed: {exc.__class__.__name__}: {exc}"
+                        f"models.{spec.model_id}: load failed: {converted_text(exc)}"
                     ) from exc
                 self._loaded[spec.model_id] = adapter
                 self.loads += 1

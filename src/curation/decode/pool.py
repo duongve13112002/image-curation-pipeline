@@ -33,8 +33,8 @@ from pathlib import Path
 from typing import Protocol
 
 from curation import cancel
-from curation.storage.pool import detached_failure
-from curation.teardown import copy_diagnostic, terminal_in
+from curation.storage.pool import converted_failure
+from curation.teardown import _is, _type_name, copy_diagnostic, is_interrupt, terminal_in
 
 from .analyse import Analysis, analyse, configure_process, scoped_process, unknown_facts
 from .frames import StartFailure
@@ -323,16 +323,18 @@ class DecodePool:
                     if not self._closed:
                         cancel.wait_due(cancel.publications, began + max(0.0, remaining))
         except BaseException as exc:
+            # Rank and text from the real type and the one total conversion (decision 523): `isinstance` reads an
+            # overridable `__class__` and may raise, which would skip the publication and the fence.
             hidden = terminal_in(exc)
             ranked = hidden if hidden is not None else exc
-            if not isinstance(ranked, Exception):
-                self._manager_terminal = detached_failure(ranked)
+            if is_interrupt(ranked):
+                self._manager_terminal = converted_failure(ranked)
+            if _is(type(exc), PoolError):
+                failed = PoolError(str(converted_failure(exc)))  # built-in `str` of a project-built error
+            else:
+                failed = PoolError(f"decode manager failed: {_type_name(type(exc))}")
             with cancel.publications:
-                self._failed = (
-                    PoolError(str(exc))
-                    if isinstance(exc, PoolError)
-                    else PoolError(f"decode manager failed: {type(exc).__name__}")
-                )
+                self._failed = failed
                 self._fence(time.monotonic() + self._interval)
         finally:
             with cancel.publications:

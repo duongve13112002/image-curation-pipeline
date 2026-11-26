@@ -64,12 +64,14 @@ from curation.gpu_pass.run import (
 )
 from curation.storage import Storage
 from curation.storage.adopt import AdoptRefused
-from curation.storage.pool import detached_failure
+from curation.storage.pool import converted_failure
 from curation.teardown import (
     Teardown,
+    _kind,
     attach,
     detached_exit,
     is_genuine,
+    is_interrupt,
     observe_preflight,
     safe_point,
     terminal_in,
@@ -124,6 +126,10 @@ class Execution:
     clock: Callable[[], float]
     report: Any  # `run.ConceptsReport` (its `executions` gets the one `PassReport` of the stage)
     observe: Callable[[Snapshot], None] | None = None
+    # T-032: the stage the pool's channel, observer and timing record are filed under, and the step a cooperative stop
+    # names; S3 keeps its own, the probe stage (`curation.probe.run`) passes `concept_probe` and `S3 probe`
+    stage: str = STAGE_SCORES
+    safe_point: str = "S3 concepts"
 
 
 _WAITING, _PARENT, _TASKS, _DONE, _FAILED = range(5)
@@ -217,14 +223,14 @@ class _Scheduler:
         self.report = PassReport("concepts")
         self.launcher = ex.launcher or ProcessLauncher(entry=process_entry)
         observe_preflight(
-            STAGE_SCORES,
+            ex.stage,
             "check cache directory",
             ex.settings.gpu.teardown_timeout_s,
             lambda: check_cache_dir(ex.store.project_root, ex.settings.gpu.cache_dir),
         )
         # T-GPUSTART (decision 520): the S3 worker lifecycle keys
         self.bounds: WorkerBounds = run.bounds(ex.settings.gpu.teardown_timeout_s)
-        self.results = ResultChannel.open(STAGE_SCORES, self.launcher, self.bounds)
+        self.results = ResultChannel.open(ex.stage, self.launcher, self.bounds)
         self.workers: dict[int, Worker] = {}
         self.alive: set[int] = set()
         self.idle: set[int] = set()
@@ -262,12 +268,15 @@ class _Scheduler:
             # still leaves a locally ranked candidate for the owner's final observation.
             hidden = terminal_in(exc)
             winner = hidden if hidden is not None and (is_genuine(hidden) or not is_genuine(exc)) else exc
+            # Rank from the real type and MRO, never an overridable `__class__` (decision 523): `isinstance` reads
+            # it and may raise, which would end the step with no failure record.
+            rank = _kind(type(winner))
             candidate: BaseException
-            if isinstance(winner, SystemExit):
-                candidate = SystemExit(detached_exit(winner)[0])
-            elif isinstance(winner, cancel.Cancelled):
+            if rank == "exit":
+                candidate = SystemExit(detached_exit(winner)[0])  # type: ignore[arg-type]
+            elif rank == "cancelled":
                 candidate = cancel.Cancelled("parent step stopped")
-            elif not isinstance(winner, Exception):
+            elif is_interrupt(winner):
                 candidate = KeyboardInterrupt()
             else:
                 candidate = ConceptsError("parent step failed; diagnostic pending")
@@ -275,7 +284,7 @@ class _Scheduler:
                 step.effects_done = True
                 step.error = candidate
             self._wake()
-            projected = detached_failure(
+            projected = converted_failure(  # total: the record always gets the projection
                 winner, (AdoptRefused, ConceptsInputError, ConceptsMemoryError, ConceptsError)
             )
             with self.lock:
@@ -367,7 +376,7 @@ class _Scheduler:
             self.needs_models
         ):  # decision 122: found or downloaded once, before any GPU is read or process started
             observe_preflight(
-                SAFE_POINT,
+                ex.safe_point,
                 "model fetch",
                 gpu.teardown_timeout_s,
                 partial(
@@ -401,7 +410,7 @@ class _Scheduler:
         ex, run = self.ex, self.ex.settings.run
         device = self.slots.pop(0)
         wid = len(self.workers)
-        lane = WorkerLane(ex.run_id, SAFE_POINT, wid, self.launcher)
+        lane = WorkerLane(ex.run_id, ex.safe_point, wid, self.launcher)
         self.workers[wid] = Worker(lane, lane)
         make_args = partial(
             ConceptsWorkerArgs,
@@ -555,7 +564,7 @@ class _Scheduler:
             observer = self.ex.observe
             snapshot = Snapshot(len(self.heap), len(self.idle), starting, free, len(self.in_flight))
             observe_preflight(
-                STAGE_SCORES, "scheduler observer", self.results.interval, lambda: observer(snapshot)
+                self.ex.stage, "scheduler observer", self.results.interval, lambda: observer(snapshot)
             )
 
     # ---- the loop -----------------------------------------------------------------------------------------------
@@ -566,7 +575,8 @@ class _Scheduler:
         pool = ParentPool(run.parent_threads)
         try:
             while True:
-                safe_point(SAFE_POINT)  # between scheduler rounds: no shard of this thread is half written
+                # between scheduler rounds: no shard of this thread is half written
+                safe_point(self.ex.safe_point)
                 self._collect(pool)
                 with self.lock:
                     failed_parent = any(step.error is not None for step in self.steps)
@@ -670,9 +680,8 @@ class _Scheduler:
                 if not all(step.settled for step in pending):
                     self.report.timing_note = "timing not recorded: a parent step was not seen to end"
                     return
-                write_pass_timing(
-                    self.ex.store, STAGE_SCORES, self.ex.run_id, self.report, deadline=cpu_deadline()
-                )
+                ex = self.ex
+                write_pass_timing(ex.store, ex.stage, ex.run_id, self.report, deadline=cpu_deadline())
 
             # One teardown sequence (`curation.teardown`), as in S2: required steps in order, the optional write last
             seq = Teardown(primary, self.report.secondary)

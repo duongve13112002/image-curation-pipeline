@@ -600,14 +600,14 @@ def test_a_cancelled_unit_whose_take_fails_never_runs_its_diagnostic_before_the_
 
 
 def _waiting(entered: threading.Event, gate: threading.Event) -> BaseException:
-    """Labelled double: a failure whose `__class__` lookup (read by `isinstance` in the conversion) waits for `gate`."""
+    """Labelled double: a failure whose rendering (`str`, run by the conversion) waits for `gate`. T-FAILCONV: the
+    conversion no longer reads `__class__` (review 9 F24), so the hold moved from that lookup to `__str__`."""
 
     class _Slow(Exception):
-        @property  # type: ignore[misc]
-        def __class__(self) -> type:
+        def __str__(self) -> str:
             entered.set()
             gate.wait(PARK)
-            return Exception
+            return "slow diagnostic"
 
     return _Slow("slow diagnostic")
 

@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import pyarrow as pa
+from probe_values import decision_probe_values, probe_values, router_probe_values
 
 from curation.concepts.tables import REF_SCORES_SCHEMA
 from curation.router import RouterSettings
@@ -54,8 +55,10 @@ def s6_values(**overrides: Any) -> dict[str, Any]:
             "candidate_p_min": 0.3,
             "keyword_present_p_min": 0.6,
             "precision_target": 0.95,
+            "probe": router_probe_values(),  # T-032
         },
-        "concepts": {"top_k": 3},
+        "concepts": {"top_k": 3, "probe": probe_values()},
+        "decision": {"probe": decision_probe_values()},
         "input": {"sources": [{"id": SRC, "mode": "folder"}, {"id": FREE, "mode": "free_style"}]},
         "runtime": {"cpu_workers": 2},
     }

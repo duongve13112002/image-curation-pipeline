@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -99,10 +99,79 @@ def hashed_values(values: Mapping[str, Any]) -> Mapping[str, Any]:
     artifact-bound: `gpu_pass.schedule.mode: eager` is the behaviour every root had before the key existed, so the block
     is left out and an eager profile keeps its `config_hash`, stage views and stage hash inputs byte for byte (no stage
     of an existing root reruns, no paid call is repeated). Any other mode is hashed like every key."""
+    values = _probe_hashed(values)
     if schedule_mode(values) != SCHEDULE_EAGER:
         return values
     gp = values["gpu_pass"]
     return {**values, "gpu_pass": {k: v for k, v in gp.items() if k != "schedule"}}
+
+
+# artifact-bound (T-032, RV2-2): the probe blocks and where they sit; while the probe is off, or a use's block holds only
+# sentinels, no stage behaves differently from a profile without the block, so it is left out of every hash
+PROBE_SWITCH = ("concepts", "probe", "enabled")
+PROBE_STAGE_BLOCK = ("concepts", "probe")
+PROBE_USE_BLOCKS = (("router", "probe"), ("decision", "probe"))
+PROBE_FIT_KEY = ("fit", "false_flag_budget", "probe_doubt")
+# artifact-bound (T-032X, decision 473): options whose inert value behaves exactly as before they existed (no hard
+# negative; today's S7 order), so an enabled probe at those values keeps its T-032 hashes byte for byte
+PROBE_INERT_OPTIONS: tuple[tuple[tuple[str, ...], Callable[[Any], bool]], ...] = (
+    # count 0 draws no hard negative, whatever `neighbors` holds
+    (("concepts", "probe", "hard_negatives"), lambda b: isinstance(b, Mapping) and b.get("count") == 0),
+    (("router", "probe", "priority"), lambda v: v == "p_own"),
+)
+# artifact-bound (T-032 Part 3, F4): the C estimator keys. `rule: precision` is the fit as it was before the keys
+# existed, so both leave every hash then (and always while the probe is off); `false_clear` hashes both (FIT view)
+PROBE_CONFIRM_RULE = ("fit", "probe_confirm", "rule")
+PROBE_CONFIRM_FIT_KEYS = (("fit", "probe_confirm"), ("fit", "false_clear_budget"))
+
+
+def _probe_hashed(values: Mapping[str, Any]) -> Mapping[str, Any]:
+    """`values` without the inert probe keys: all four while `concepts.probe.enabled` is not true (the fit refuses a
+    disabled probe and S3, S6 and S8 skip it), and a use block (`router.probe`, `decision.probe`) whose leaves are all
+    sentinels (the use never fires). So an off probe hashes like `e1300ca5`, before the keys existed, in every view and
+    in `config_hash`; an enabled probe keeps its stage block, so it moves `config_hash` even while every use is inert
+    (the S8 view and stage hash stay equal then: S8 reads only `decision.probe`, `profile/reads.py`)."""
+    drop: list[tuple[str, ...]]
+    if _at(values, PROBE_SWITCH) is True:
+        # T-032X: an option at its inert value acts as if it were absent, so it leaves the hash like a sentinel does
+        drop = [p for p, inert in PROBE_INERT_OPTIONS if inert(_at(values, p))]
+        if _at(values, PROBE_CONFIRM_RULE) == "precision":
+            drop.extend(PROBE_CONFIRM_FIT_KEYS)
+        values = _without_all(values, drop)
+        drop = [b for b in PROBE_USE_BLOCKS if _all_sentinels(_at(values, b))]
+    else:
+        drop = [PROBE_STAGE_BLOCK, *PROBE_USE_BLOCKS, PROBE_FIT_KEY, *PROBE_CONFIRM_FIT_KEYS]
+    return _without_all(values, drop)
+
+
+def _without_all(values: Mapping[str, Any], paths: list[tuple[str, ...]]) -> Mapping[str, Any]:
+    out: Mapping[str, Any] = values
+    for path in paths:
+        out = _without(out, path)
+    return out
+
+
+def _at(values: Mapping[str, Any], path: tuple[str, ...]) -> Any:
+    cur: Any = values
+    for part in path:
+        cur = cur.get(part) if isinstance(cur, Mapping) else None
+    return cur
+
+
+def _all_sentinels(node: Any) -> bool:
+    if isinstance(node, Mapping):
+        return all(_all_sentinels(v) for v in node.values())
+    return isinstance(node, Sentinel)
+
+
+def _without(values: Mapping[str, Any], path: tuple[str, ...]) -> Mapping[str, Any]:
+    """A shallow copy of `values` without the key at `path`; unchanged when the path is absent."""
+    head, *rest = path
+    if not isinstance(values, Mapping) or head not in values:
+        return values
+    if not rest:
+        return {k: v for k, v in values.items() if k != head}
+    return {**values, head: _without(values[head], tuple(rest))}
 
 
 @dataclass(frozen=True, slots=True)

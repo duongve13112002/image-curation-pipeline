@@ -10,10 +10,13 @@ from typing import IO, Any
 
 from curation import cancel, exit_record
 from curation.teardown import (
+    _is,
     copy_diagnostic,
     describe,
     detached_exit,
     is_genuine,
+    is_interrupt,
+    snapshot,
     terminal_candidate,
     terminal_in,
 )
@@ -50,7 +53,8 @@ def project_error(
     """Project a foreign exception and any hidden terminal on its own lane."""
     hidden = terminal_in(error)
     winner = hidden if hidden is not None and (is_genuine(hidden) or not is_genuine(error)) else error
-    terminal = winner if not isinstance(winner, Exception) else None
+    # rank from the real type and its MRO (decision 523): `isinstance` reads an overridable `__class__` and may raise
+    terminal = winner if is_interrupt(winner) else None
 
     if terminal is not None and publish_terminal is not None:
         candidate = terminal_candidate(terminal)
@@ -63,23 +67,26 @@ def project_error(
         except BaseException:
             return "external operation failed (diagnostic unavailable)"
 
-    if isinstance(terminal, SystemExit):
-        status, note = detached_exit(terminal)
+    if terminal is not None and _is(type(terminal), SystemExit):
+        status, note = detached_exit(terminal)  # type: ignore[arg-type]
         projected: BaseException = SystemExit(status)
         if note is not None:
             projected.add_note(note)
-    elif isinstance(terminal, cancel.Cancelled):
+    elif terminal is not None and _is(type(terminal), cancel.Cancelled):
         projected = cancel.Cancelled(diagnostic(terminal))
     elif terminal is not None:
         projected = KeyboardInterrupt(diagnostic(terminal))
-    elif isinstance(error, cancel.Uncontained):
+    elif _is(type(error), cancel.Uncontained):
         projected = cancel.Uncontained(diagnostic(error))
     else:
         projected = OSError(diagnostic(error))
     if terminal is not None:
-        for line in getattr(terminal, "__notes__", ()):
-            if type(line) is str:
-                projected.add_note(line)
+        try:  # exact-`str` notes read by built-in descriptors, no received code
+            notes = snapshot(terminal).notes
+        except Exception:  # noqa: BLE001 - an unreadable record keeps the projection without its notes
+            notes = ()
+        for line in notes:
+            projected.add_note(line)
         if terminal is not error:
             projected.add_note(f"hidden by: {diagnostic(error)}")
     return projected

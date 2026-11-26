@@ -309,6 +309,8 @@ def test_the_shared_composition_hands_the_reader_what_decide_hands_it(
         # T-030 Part 3: an eager profile hands no chain check and no routing binding (both are lazy only)
         "lazy": None,
         "routing": None,
+        # T-032 fix round 1 (RV2-3): the profile's probe identity, None while its probe is off
+        "routing_probe": None,
         "vlm_binding": vlm_binding_of(config),
     }
     assert adopted_states(sentinel, config, concepts) is None  # the profile lists no adopted stage

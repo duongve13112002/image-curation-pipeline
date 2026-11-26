@@ -44,6 +44,7 @@ def cal_values(**overrides: Any) -> dict[str, Any]:
                 "tolerance": 1e-8,
                 "cv_folds": 3,
                 "isotonic_min_per_class": 20,
+                "isotonic_min_block_rows": 1,
                 "reliability_bins": 5,
                 "bootstrap_resamples": 50,
                 "ece_max": 0.2,

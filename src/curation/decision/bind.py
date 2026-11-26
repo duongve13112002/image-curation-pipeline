@@ -96,6 +96,9 @@ def bind_routes(
                 source_id=r["source_id"],
                 ordinal=r["concept_ordinal"],
                 p_present=r["p_present"],
+                # T-032: absent in a routing shard written before the probe columns (its probe was off): null
+                probe_p=r.get("probe_p"),
+                absent_by=r.get("absent_by"),
                 keywords=tuple(
                     KeywordFact(k["keyword_index"], bool(k["present_by_score"])) for k in r["keyword_p"]
                 ),

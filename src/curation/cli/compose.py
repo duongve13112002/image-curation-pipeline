@@ -639,6 +639,9 @@ def _score(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], 
     decode, gpu = DecodeSettings.from_config(config), GpuPassSettings.from_config(config)
     concepts, dedup = ConceptsSettings.from_config(config), DedupSettings.from_config(config)
     flags = FlagsSettings.from_config(config)
+    from curation.probe import ProbeSettings
+
+    probe = ProbeSettings.from_config(config)  # T-032: refused here, before any data is written, when invalid
     # T-030 Part 3: the schedule is the profile's value, never inferred from the data
     lazy = gpu.schedule_mode == SCHEDULE_LAZY
     # T-GPUSTART fix round 1 (W1): each GPU step's settle bound after a stop, from the formula its stage settles by
@@ -686,6 +689,21 @@ def _score(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], 
 
         def s4() -> Any:
             return current_clusters(store, dedup)
+
+        # T-032 (decision 461): the per-folder probe reads the S3 concepts and the S4 clusters, so it runs after both
+        probe_steps: list[Step] = []
+        if probe.enabled:
+            from curation.probe.run import run_probe
+            from curation.probe.tables import STAGE_BLOCK, STAGE_PLAN, STEP
+
+            probe_steps = [
+                Step(
+                    STEP,
+                    lambda: [oc.from_probe(run_probe(store, concepts, probe, dedup, run_id=run_id))],
+                    ("S3 concepts", "S4 dedup"),
+                    (STAGE_PLAN, STAGE_BLOCK),
+                )
+            ]
 
         s5: list[Step] = [
             Step(
@@ -761,6 +779,7 @@ def _score(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], 
                 settle_s=s4_settle,
             ),
             *s5,
+            *probe_steps,
         ]
 
     return steps
@@ -783,6 +802,7 @@ def _gpu_settles(gpu: Any, concepts: Any, dedup: Any) -> tuple[float, float, flo
 def _route(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], list[Step]]:
     from curation.concepts import ConceptsSettings
     from curation.router import RouterSettings, RoutingReader, StorageInputs
+    from curation.router.run import probe_identity
     from curation.vlm.client import check_requests
     from curation.vlm.stage import StorageStageInputs
     from curation.vlm.stage_settings import StageSettings
@@ -803,8 +823,10 @@ def _route(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], 
         inputs = StorageInputs(
             store, concepts, rep_stage_hash, election=None if hooks is None else hooks.election
         )
+        attach_probe(store, config, concepts, inputs)
         # S7 reads the router index through one reader: it refuses an index built for other sources and pins the attempt
-        reader: Any = RoutingReader(store, concepts.gpu.source_ids)
+        # T-032: and one made with other probe settings or another calibrator file than the profile's, on-to-off included
+        reader: Any = RoutingReader(store, concepts.gpu.source_ids, probe_identity(router))
         if hooks is not None:
             reader = current_routing(store, router, inputs)(reader)
         s7_inputs = StorageStageInputs(store, stage, reader, inputs.concepts)
@@ -823,6 +845,20 @@ def _route(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], 
         ]
 
     return steps
+
+
+def attach_probe(store: Any, config: Any, concepts: Any, inputs: Any) -> None:
+    """T-032: give the S6 inputs the probe scores while `concepts.probe.enabled` (S6 refuses an enabled probe without
+    them); with the probe off nothing is attached and S6 routes exactly as before."""
+    from curation.probe import ProbeSettings
+
+    probe = ProbeSettings.from_config(config)
+    if not probe.enabled:
+        return
+    from curation.dedup import DedupSettings
+    from curation.probe.reader import ProbeScores
+
+    inputs.probe = ProbeScores(store, concepts, probe, DedupSettings.from_config(config))
 
 
 def _decision_parts(config: Any) -> tuple[Any, Any]:
@@ -847,6 +883,7 @@ def decision_inputs(
     `rep_stage_hash` once at composition time and pass it, so an S5 key refusal surfaces before the store is opened; a
     caller that passes none (the apply command) gets it computed here."""
     from curation.decision import DecisionInputError, StorageDecisionInputs
+    from curation.router.run import probe_identity_of
     from curation.vlm.errors import VlmConfigError
     from curation.vlm.stage import expected_stage_hash
     from curation.vlm.stage_calibration import USE_COLLECT, VLM_USE_KEY
@@ -866,10 +903,12 @@ def decision_inputs(
     rep = _rep_stage_hash(config) if rep_stage_hash is None else rep_stage_hash
     routing = None
     if hooks is not None:
-        # lazy: S8 reads the routing through the same current-routing reader as S7, over the S6 inputs of this profile
+        # lazy: S8 reads the routing through the same current-routing reader as S7, over the S6 inputs of this profile;
+        # only this check needs the full router settings (eager reads none of them, RR1-4)
         from curation.router import RouterSettings, StorageInputs
 
         s6_inputs = StorageInputs(store, concepts, rep, election=hooks.election)
+        attach_probe(store, config, concepts, s6_inputs)
         routing = current_routing(store, RouterSettings.from_config(config), s6_inputs)
     return StorageDecisionInputs(
         store,
@@ -879,6 +918,9 @@ def decision_inputs(
         rep_stage_hash=rep,
         lazy=None if hooks is None else hooks.decided,
         routing=routing,
+        # T-032: eager too, the index must record the profile's probe settings and current calibrator file, on-to-off
+        # included; from the probe-specific settings only (RR1-3, RR1-4)
+        routing_probe=probe_identity_of(config),
         vlm_binding=binding,
         # fix round 1 (F1/G1): every committed S7 chunk is checked against the stage hash this profile's S7 settings give
         # (the project root is the store's; the settings' root enters no hash)

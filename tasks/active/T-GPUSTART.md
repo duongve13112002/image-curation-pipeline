@@ -825,3 +825,71 @@ No key, default or profile byte changed; no `src/` change. New literals: 30 s he
 - **What was already done:** the items above; t10-t12 live by the PM.
 - **What the next agent must do:** delta review (tests, driver, docs); PM purges the base temps and merges.
 - **What must not be repeated:** the mutants, the importer runs, the path-length experiment, the decision 445 computation.
+
+## Merge of main a804c232 (2026-11-27; decisions 531, 555; R-031, R-040; head `53a7e7ce`, merge base `d2e2ea13`)
+
+Resolution of the PM's staged `git merge --no-ff --no-commit main`. Both sides reviewed; the join keeps both behaviours, no new logic.
+
+### Conflicts and joins
+
+| File | gpustart side | main side | Join |
+|---|---|---|---|
+| `docs/execution.md` "Children after a forced exit" | unchanged from base | adds "and a POSIX review-agent call ends as `spawn_failed`" | main's sentence |
+| `docs/execution.md` "Teardown clocks" | appends the T-GPUSTART worker keys and the two clocks after a stop | unchanged from base (byte-equal, checked) | gpustart's paragraph |
+| `src/curation/concepts/schedule.py` `_Scheduler.__init__` | `self.bounds = run.bounds(gpu.teardown_timeout_s)`; `ResultChannel.open(STAGE_SCORES, launcher, self.bounds)` (decision 520: S3 worker lifecycle keys) | `ResultChannel.open(ex.stage, launcher, run.worker_stop_s, gpu.teardown_timeout_s)` (T-032: the probe stage files its channel, observer and timing under `Execution.stage`) | `self.bounds` kept; `ResultChannel.open(ex.stage, self.launcher, self.bounds)` |
+| `schedule.py` `write_timing` | `deadline=cpu_deadline()` (fix round 1: the observation clock after a GPU settle) | `ex.stage` instead of `STAGE_SCORES` | `write_pass_timing(ex.store, ex.stage, ex.run_id, self.report, deadline=cpu_deadline())` |
+| `tests/profile/test_config_key_effect.py` | exempts `reads.UNHASHED_CLOCKS` (adds the 4 GPU worker keys) | exempts the 2 CPU clocks or a key `_left_out_of_hashes` (T-032 probe keys) | `path in reads.UNHASHED_CLOCKS or _left_out_of_hashes(...)` (`UNHASHED_CLOCKS` holds both CPU clocks) |
+| `tests/profile/test_t030p3_schedule_profile.py` | `WITH_CLOCKS` pins + `GPU_LIFECYCLE` deletion loop | `WITH_CLOCKS` pins (T-KWFIX) + `LATER_KEYS` absence loop | both loops; pins re-measured (below); comment joined |
+
+`schedule.py` other main changes (T-032 `Execution.stage`/`safe_point`, T-FAILCONV `_kind`/`converted_failure`) auto-merged; no `STAGE_SCORES` use is left in the class (only the `Execution.stage` default).
+
+### Pins (third value, recomputed from the merged bytes)
+
+`WITH_CLOCKS` (`config_hash()`, `python -B -m curation.profile configs/<file> --project-root .` on the merged tree). Reason: the merged example holds both the T-KWFIX key `fit.calibration.isotonic_min_block_rows` and the four T-GPUSTART worker keys, so neither side's value can hold.
+
+| Profile | gpustart `53a7e7ce` | main `a804c232` | merged |
+|---|---|---|---|
+| `curation.example.yaml` | `227f3563…` | `e82979e4…` | `39cb02835834252b9cbb44696542a4ae0dac7748f2814d1744e097346cb7f54b` |
+| `curation.dev.example.yaml` | `fbdc1b8a…` | `7966cb9a…` | `c5f1cac2c7de3b393da878d64a04761eed1abc234e2b0ea05d85e18260e88180` |
+| `curation.server.proposal.yaml` | `7ad256b0…` | `8c3e1bc9…` | `3813344dc11cb4266bada3fc87e19aaa26607c78729c4dc12acb65e9cbcc9e59` |
+| `curation.dev.e2elarge.yaml` | `8fd5efda…` | `2316a344…` | `e18b914c16a6b3742bd38ac337b04d756b022b8ffae0b4aeff5ca89c553e34d2` |
+
+`PINNED` (legacy) is unchanged: the test deletes the GPU keys, asserts the T-032 keys absent and deletes the T-KWFIX key, then compares.
+
+### Merge-induced test fix
+
+- `tests/concepts/test_failconv_parent_step.py` (new on main, T-FAILCONV) built `ResultChannel(queue.Queue(), 1.0, 1.0)`, the pre-T-GPUSTART signature; failed `TypeError` on the merged tree. Changed to `ResultChannel(queue.Queue(), WorkerBounds(1.0, 1.0, 1.0, 1.0))`, the same conversion T-GPUSTART made in `test_s3_parent_steps.py`.
+
+### Progress
+
+- Step 1-2: 4 conflicts joined; `rg "^(<<<<<<<|=======|>>>>>>>)" docs src tests configs contracts tasks tools`: no match. Next: tests.
+- Step 3, run mB (configs sweep outside the 4 big dirs, the 6 `schedule` importers, the 8 digest-pin suites, `test_unbounded_waits`; 18 files): 2 failed, 353 passed, 1 skipped (480 s). Failures: `test_failconv_parent_step` (fixed above); `test_unbounded_waits` (below, not merge-induced).
+- Step 3, run mA (`tests/profile tests/fit tests/cli tests/gpu_pass`, includes `test_config_key_effect`, `test_t030p3_schedule_profile`, the configs sweep inside those dirs): 4 failed, 5154 passed, 23 skipped (1284 s). All 4 came from the merge, fixed below.
+- Step 3, run mC (the 6 fixed or re-pinned files): 69 passed (131 s), rc 0.
+
+### Further merge-induced fixes (run mA)
+
+- `tests/gpu_pass/test_failconv_custody.py` (main, T-FAILCONV): `lane.start(SimpleNamespace, None, 2.0)` used the pre-T-GPUSTART `interval` argument; now `WorkerBounds(2.0, 2.0, 2.0, 2.0)` (T-GPUSTART's `start(make_args, results, bounds)`, the conversion it made in its own tests).
+- `tests/profile/test_t032_fix1_identity.py` `E2E_CONFIG`: main `2316a344…` -> merged `e18b914c16a6b3742bd38ac337b04d756b022b8ffae0b4aeff5ca89c553e34d2` (same value as the `WITH_CLOCKS` e2elarge row); `E2E_STAGE` (S8 identity) unchanged and passing.
+- `tests/fit/test_probe_confirm_pins.py` `PIN_CONFIG_HASH` (probe-on profile): main `e1bbb953…` -> merged `4034b2728065f3dab8d217bb6c26f9e1445d0db8ce3f169d5bb66ddd5055515e`, the value the assertion printed on the merged tree; `PIN_STAGE_INPUTS` unchanged and passing.
+- Reason for both: the GPU worker keys are in `reads.UNHASHED_CLOCKS`, so they move the whole-profile hash only and no stage view; T-KWFIX's key is in both pre-merge values.
+
+### Not merge-induced (main `a804c232` as shipped)
+
+- `tests/test_unbounded_waits.py::test_every_unbounded_wait_is_classified` fails: `('src/curation/decision/run.py', 'replay_decisions', 'with ThreadPoolExecutor')` is missing from `tests/unbounded_waits.json`. Source check: `replay_decisions` exists only on main (`git show <rev>:src/curation/decision/run.py`: absent at `d2e2ea13` and `53a7e7ce`); main's json has no entry for it; neither side changed `tests/test_unbounded_waits.py`. So main fails it too (not run on main). I did not fix it: choosing its class (`defect` like `run_decisions`, or another) is outside the join.
+- mypy (win32 and linux): `tests/concepts/test_failconv_parent_step.py:25` `no-any-return` and `tests/fit/test_probe_confirm_pins.py:114` `attr-defined` (`curation.probe.calibrator.body_sha256` not explicitly exported). Both on main lines the merge did not touch.
+
+### Checks
+
+- `ruff check` on the 7 changed `.py` files: `All checks passed!`; `ruff format --check`: `4 files already formatted` and `3 files already formatted`.
+- mypy `--platform win32` and `--platform linux`, the same 7 files: `Found 1 error in 1 file` in each of the two groups (the two main lines above); no error on `schedule.py` or the profile tests.
+- Conflict markers: `rg "^(<<<<<<<|=======|>>>>>>>)" docs src tests configs contracts tasks tools`: no match.
+- `not_run`: `test_evidence_hash_scopes`, `test_json_depth` (absent from the repository); a run on main's own tree (not in scope); mutants (merge join, no new logic).
+- Configuration audit: no key added, removed or changed by the resolution; the only value changes are the measured test pins above.
+
+### Four labels
+
+- **Current status:** merge resolved in the working tree (not staged: no `git add`); the brief's test sets are green except `test_unbounded_waits`, which main already fails. STOPPED for PM.
+- **What was already done:** 4 conflicts joined; 3 main tests moved to the T-GPUSTART API or re-pinned; profile pins recomputed from the merged bytes; runs mB, mA, mC; lint.
+- **What the next agent must do:** PM: `git add` the 4 conflicted files, the 4 main-side test files edited after the merge (`test_failconv_parent_step.py`, `test_failconv_custody.py`, `test_t032_fix1_identity.py`, `test_probe_confirm_pins.py`) and the task file, then commit. Decide the `replay_decisions` classification on main (one json row). Purge the base temps `.tmp/gs/mA`, `mB`, `mC`.
+- **What must not be repeated:** the pin measurements; runs mA, mB, mC on these bytes.

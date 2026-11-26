@@ -91,6 +91,10 @@ REASON_CODES: tuple[str, ...] = (
     "UNRESOLVED_REVIEW",
     # decision 375: kept in doubt although a judge rejected it, until a second independent judge also rejects it
     "UNCONFIRMED_REJECT",
+    # T-032 (decision 461): the per-folder probe's uses A (second absent signal), B (doubt flag) and C (doubt cleared)
+    "PROBE_ABSENT",
+    "PROBE_DOUBT",
+    "PROBE_CONFIRMED",
 )
 
 # Protocol-bound: a review directory cannot alias a sibling's extension-bearing review artifact.

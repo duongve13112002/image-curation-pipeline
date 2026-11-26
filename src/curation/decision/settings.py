@@ -11,13 +11,19 @@ from dataclasses import dataclass
 from typing import Any
 
 from curation.ground_truth.keywords import Compare
+from curation.probe.errors import ProbeConfigError
+from curation.probe.settings import DecisionProbe
 from curation.profile.enums import DOUBT_KINDS, REJECT_MIN_JUDGES_FLOOR, UNCERTAIN_ACTIONS
 from curation.profile.sentinels import Sentinel
 from curation.source_mode import effective_mode, folder_of
 
 from .errors import DecisionConfigError
 
-POLICY_SALT = b"decisions.policy.v9"  # protocol-bound: S8 stage hash, decision 397 (user-only reject reason)
+# protocol-bound: S8 stage hash; v9 = decision 397 (user-only reject reason); v10 = T-KWFIX, the own and candidate present
+# cuts count a value one rounding error below the cut at the cut (`cuts.at_or_above`)
+POLICY_SALT = b"decisions.policy.v10"
+# protocol-bound: S8 stage hash of a probe-on profile; v1 = a stored review verdict wins over every probe use (T-032 step 7)
+PROBE_POLICY_SALT = b"decisions.probe.v1"
 
 FOLDER, FREE_STYLE = "folder", "free_style"  # protocol-bound: `input.sources[].mode`
 NORMALIZATIONS = ("NFC", "NFD", "NFKC", "NFKD")  # protocol-bound: `unicodedata.normalize` forms
@@ -64,6 +70,9 @@ class DecisionSettings:
     verdict_schema: str
     config_hash: str  # of the whole profile (written to every decision)
     stage_hash: str  # of the keys S8 reads and of the policy version
+    # T-032 (decision 461): `decision.probe` (uses B and C); None while `concepts.probe.enabled` is false or every cut
+    # holds its sentinel. Fitted cuts enter `stage_hash_input("S8")` through their read rule, with the probe salt
+    probe: DecisionProbe | None = None
 
     @classmethod
     def from_values(
@@ -127,8 +136,20 @@ class DecisionSettings:
         # `stage_hash_input("S8")`, so the hash moves once, with that key, and a profile that sets it differently moves it again.
         # Decision 387 (T-UREJECT) keeps v8 the same way: the new required key `decision.user_reject_final` is read by S8, so
         # the hash moves with it, and a profile without the key is refused; no cached decision can be reused across the rule
-        stage_hash = "sha256:" + hashlib.sha256(POLICY_SALT + b"\0" + stage_input).hexdigest()
+        try:
+            probe = DecisionProbe.from_values(values)
+        except ProbeConfigError as exc:
+            raise DecisionConfigError(str(exc)) from None
+        if probe is not None and not probe.any_fitted:
+            # every B and C cut holds its sentinel: S8 decides exactly as with the probe off (RV2-2)
+            probe = None
+        # T-032 step 7: with a use on, a judged item gets the probe-off decision (`decide_reviewed`), a code rule the
+        # keys do not show, so the probe salt joins the hash only then; an off or inert probe keeps the hash bytes of
+        # `e1300ca5` (its keys leave the S8 view through `profile.config.hashed_values`)
+        salt = POLICY_SALT if probe is None else POLICY_SALT + b"\0" + PROBE_POLICY_SALT
+        stage_hash = "sha256:" + hashlib.sha256(salt + b"\0" + stage_input).hexdigest()
         return cls(
+            probe=probe,
             vlm_present_p_min=present,
             vlm_absent_p_max=absent,
             vlm_candidate_present_p_min=cand_present,

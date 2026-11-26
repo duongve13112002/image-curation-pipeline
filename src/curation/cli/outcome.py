@@ -253,6 +253,25 @@ def from_concepts(report: Any) -> Outcome:
     return Outcome("S3 concepts", status, detail, tuple(lines))
 
 
+def from_probe(report: Any) -> Outcome:
+    """T-032: the probe stage (`curation.probe.run.ProbeReport`): per source the concepts, plan and blocks written or
+    resumed, then the pool's devices and timing lines."""
+    from curation.probe.tables import STEP
+
+    if not report.sources:
+        return Outcome(STEP, DONE, "no folder-mode source: the probe has nothing to do")
+    ran = any(c.get("plan_written") or c.get("blocks_queued") for c in report.sources.values())
+    detail = "; ".join(
+        f"{sid}: {c.get('concepts', 0)} concept(s), plan {'written' if c.get('plan_written') else 'resumed'}, "
+        f"{c.get('blocks_queued', 0)} block(s) run, {c.get('blocks_resumed', 0)} resumed"
+        for sid, c in sorted(report.sources.items())
+    )
+    lines: list[str] = []
+    for execution in getattr(report, "executions", ()):
+        lines.extend(_timing_lines(execution))
+    return Outcome(STEP, DONE if ran else RESUMED, detail, tuple(lines))
+
+
 def from_phases(prefix: str, summary: Any) -> list[Outcome]:
     """S4 and S5 summaries: one outcome per phase; `not_run` carries the phase's reason, filters that could not run count too."""
     out: list[Outcome] = []

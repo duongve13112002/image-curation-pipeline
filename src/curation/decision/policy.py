@@ -17,6 +17,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Protocol
 
+from curation.cuts import at_or_above
+from curation.probe.settings import DecisionProbe
 from curation.profile.enums import AI_MARKS, REJECT_MIN_JUDGES_FLOOR
 from curation.router.tables import VIA_BOTH, VIA_MEMBER, VIA_REFERENCE_MEMBER
 
@@ -89,6 +91,9 @@ UNCERTAIN_CONCEPT, FOLDER_UNHEALTHY, UNRESOLVED_REVIEW = (
     "FOLDER_UNHEALTHY",
     "UNRESOLVED_REVIEW",
 )
+# protocol-bound (T-032, contracts Enums): the probe's reason codes, uses A, B and C
+PROBE_ABSENT, PROBE_DOUBT, PROBE_CONFIRMED = "PROBE_ABSENT", "PROBE_DOUBT", "PROBE_CONFIRMED"
+BY_PROBE = "probe"  # protocol-bound: `routing.absent_by` of use A
 # protocol-bound: bands of `routing.band` and request kinds of `vlm_calls.request_kind`
 PRESENT, ABSENT, UNCERTAIN, PARTIAL, GENERAL_ONLY = (
     "present",
@@ -151,6 +156,10 @@ class RouteFact:
     asked: frozenset[RequestKey] = frozenset()  # the requests of the rebuilt S7 queue of this cluster
     answers: Mapping[RequestKey, VlmFact] = field(default_factory=dict)  # the rows S7 stored for them
     model_ids: tuple[str, ...] = ()
+    # T-032: `routing.probe_p` (calibrated probe probability of the own concept; None: probe off, unfitted or no score)
+    # and `routing.absent_by` (the second signal of an `absent` band)
+    probe_p: float | None = None
+    absent_by: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -211,6 +220,9 @@ class Policy:
     # is final, whatever the agents answered; the two-judge floor above then binds agent judges only. test-only default
     # False (the decision 375 rule): the settings always pass the profile value
     user_reject_final: bool = False
+    # T-032 (decision 461): `decision.probe` (uses B and C); None: the probe is off and no probe rule runs. test-only
+    # default: the settings always pass the profile value
+    probe: DecisionProbe | None = None
 
     def __post_init__(self) -> None:
         if self.reject_min_judges < REJECT_MIN_JUDGES_FLOOR:
@@ -247,6 +259,21 @@ def decide(f: Facts, p: Policy) -> Decision:
     if d.uncertain:
         flags.add(UNCERTAIN_FLAG)
     return replace(d, flags=tuple(sorted(flags)))
+
+
+def decide_reviewed(f: Facts, p: Policy) -> Decision:
+    """T-032 step 7 (R-002, R-034): the decision of an occurrence with a stored review verdict. A verdict reaches only an
+    item the policy queues (review or kept `uncertain`), so a probe outcome that settles doubt (use C) or calls the own
+    concept absent (use A) would skip the verdict and let a model signal undo a judge. A judged item therefore gets the
+    probe-off decision: no uses B and C (`probe=None`), and an S6 band `absent` whose second signal was the probe is the
+    band S6 gives with the probe off (`uncertain`, `router/bands.py`; S7 skipped the row, so its own concept stays doubt,
+    never a loss). An item the probe never touched decides exactly as `decide`."""
+    r = f.route
+    if p.probe is None and (r is None or r.absent_by != BY_PROBE):
+        return decide(f, p)
+    if r is not None and r.absent_by == BY_PROBE:
+        f = replace(f, route=replace(r, band=UNCERTAIN, absent_by=None))
+    return decide(f, replace(p, probe=None))
 
 
 def _keeps(p: Policy, kind: str) -> bool:
@@ -344,7 +371,7 @@ def _candidate_state(r: RouteFact, p: Policy, c: CandidateFact) -> str:
     if q is None:
         return UNCERTAIN
     # the candidate kind's own cuts: its calibrated probability is on another map's scale than the own kind's (T-VLMKINDS)
-    if p.vlm_candidate_present_p_min is not None and q >= p.vlm_candidate_present_p_min:
+    if p.vlm_candidate_present_p_min is not None and at_or_above(q, p.vlm_candidate_present_p_min):
         return PRESENT
     if p.vlm_candidate_absent_p_max is not None and q <= p.vlm_candidate_absent_p_max:
         return ABSENT
@@ -372,7 +399,7 @@ def _own_state(r: RouteFact, p: Policy, own: Concept) -> tuple[str, tuple[int, .
     if r.band == UNCERTAIN:
         q = _usable(r.answers.get((OWN, own[0], own[1], None)))
         if q is not None:
-            if q >= p.vlm_present_p_min:
+            if at_or_above(q, p.vlm_present_p_min):  # T-KWFIX: the fit's tie at the cut holds
                 return PRESENT, ()
             # absent needs two independent signals: the VLM's confident no and the embedding score at or below the
             # router's absent cut (the second signal of the band `absent` was missing, so the band stayed uncertain)
@@ -457,11 +484,45 @@ def _concept(f: Facts, p: Policy) -> Decision:
             generated_tags=gen,
         )
     if r.folder_review:
+        rest = _route_rules(r, p)
+        if PROBE_CONFIRMED in rest.reasons:
+            return rest  # use C already settled the image's own doubt and, with it, the folder-level doubt (below)
+        confirm = _probe_cut(r, p, "confirm")
+        if (
+            confirm is not None
+            and r.probe_p is not None
+            and r.probe_p >= confirm
+            and rest.outcome == KEEP
+            and not rest.uncertain
+        ):
+            # T-032 use C with the unhealthy class's own fitted cut: the per-image evidence keeps the image unflagged
+            # and the probe is sure it belongs to its folder, which settles the folder-level doubt for this image
+            # (wrong images it clears count as missed in the fit)
+            return replace(rest, reasons=(PROBE_CONFIRMED, *rest.reasons))
         unhealthy = _review(FOLDER_UNHEALTHY, Q_FOLDER)
         if not _keeps(p, Q_FOLDER):
             return unhealthy
-        return _flagged(unhealthy, _route_rules(r, p))  # the per-image evidence still decides the tags
+        return _flagged(unhealthy, rest)  # the per-image evidence still decides the tags
     return _route_rules(r, p)
+
+
+def _probe_cut(r: RouteFact, p: Policy, use: str) -> float | None:
+    """The fitted cut of probe use `doubt` (B) or `confirm` (C) for the route's health class, or None (inert)."""
+    if p.probe is None or r.probe_p is None:
+        return None
+    cuts = p.probe.doubt_p_max if use == "doubt" else p.probe.confirm_p_min
+    return cuts.of(not r.folder_review)
+
+
+def _probe_doubt(r: RouteFact, p: Policy, d: Decision) -> Decision:
+    """T-032 use B: an image kept with its folder's tags whose probe probability is at or below the fitted doubt cut is
+    doubt (`PROBE_DOUBT`): kept with the `uncertain` flag under `keep_flagged`, else review. Never a removal (R-001)."""
+    cut = _probe_cut(r, p, "doubt")
+    if cut is None or d.outcome != KEEP or d.uncertain or r.probe_p is None or r.probe_p > cut:
+        return d
+    if not _keeps(p, Q_UNCERTAIN):
+        return Decision(REVIEW, reasons=(*d.reasons, PROBE_DOUBT), queue_reason=Q_UNCERTAIN)
+    return replace(d, reasons=(*d.reasons, PROBE_DOUBT), queue_reason=Q_UNCERTAIN, uncertain=True)
 
 
 def _route_rules(r: RouteFact, p: Policy) -> Decision:
@@ -487,7 +548,8 @@ def _route_rules(r: RouteFact, p: Policy) -> Decision:
         state, idx = _own_state(r, p, own)
     if state == PRESENT:
         tags, added, gen = _compose(p, own, None, present)
-        return Decision(KEEP, tags, reasons=("MULTI_CONCEPT",) if added else (), generated_tags=gen)
+        reasons_present = ("MULTI_CONCEPT",) if added else ()
+        return _probe_doubt(r, p, Decision(KEEP, tags, reasons=reasons_present, generated_tags=gen))
     if state == PARTIAL and idx:
         assert own is not None
         reasons: list[str] = []
@@ -514,14 +576,31 @@ def _route_rules(r: RouteFact, p: Policy) -> Decision:
             tags, added, gen = _compose(p, own, idx, present)
             if added:
                 reasons.append("MULTI_CONCEPT")
-        return Decision(KEEP, tags, reasons=tuple(reasons), generated_tags=gen)
+        return _probe_doubt(r, p, Decision(KEEP, tags, reasons=tuple(reasons), generated_tags=gen))
     if state in (ABSENT, PARTIAL):
         if retag and not weak:
             tags, _, gen = _compose(p, None, None, retag)
             return Decision(KEEP, tags, reasons=("RETAGGED",), generated_tags=gen)
         # a candidate with a VLM yes but no strong evidence is doubt, never a no match (R-001)
         if state == ABSENT and own is not None and not doubtful and not present:
-            return Decision(NO_MATCH, reasons=("NO_MATCH",))
+            # T-032 use A: the reason code names the probe when it was the second signal (the fit's bar counts them)
+            by_probe = r.absent_by == BY_PROBE
+            return Decision(NO_MATCH, reasons=("NO_MATCH", PROBE_ABSENT) if by_probe else ("NO_MATCH",))
+    confirm = _probe_cut(r, p, "confirm")
+    if (
+        confirm is not None
+        and own is not None
+        and state in (UNCERTAIN, PARTIAL)
+        and not weak
+        and r.probe_p is not None
+        and r.probe_p >= confirm
+    ):
+        # T-032 use C: the probe is sure the image belongs to its folder (a precision cut fitted at the target), so the
+        # folder's tags are kept without the `uncertain` flag; a weak candidate still makes doubt (R-001)
+        tags, added, gen = _compose(p, own, None, retag)
+        return Decision(
+            KEEP, tags, reasons=(PROBE_CONFIRMED, *(("MULTI_CONCEPT",) if added else ())), generated_tags=gen
+        )
     # uncertain own concept, an unverified partial match, an unadjudicated candidate or no own concept: review
     if not _keeps(p, Q_UNCERTAIN):
         return _review(UNCERTAIN_CONCEPT, Q_UNCERTAIN)
