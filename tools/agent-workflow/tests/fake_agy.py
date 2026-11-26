@@ -48,7 +48,12 @@ def main() -> int:
     group = next(iter(hooks.values()))
     pre_cmd = group["PreToolUse"][0]["hooks"][0]["command"]
     post_cmd = group["PostToolUse"][0]["hooks"][0]["command"]
-    emit({"event": "init", "conversation_id": conv, "init": {"cwd": ws}})
+    # the live init record names the model (probe 3, agy 1.5.17); `init_model` (null = no model) tests a fallback
+    argv = sys.argv[1:]
+    model = argv[argv.index("--model") + 1] if "--model" in argv else None
+    model = script["init_model"] if "init_model" in script else model
+    init = {"cwd": ws, **({"model": model} if model is not None else {})}
+    emit({"event": "init", "conversation_id": conv, "init": init})
     for step, call in enumerate(script.get("calls", []), start=2):
         base = {
             "conversationId": call.get("hook_conversation", conv),

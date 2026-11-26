@@ -26,6 +26,7 @@ import signal
 import stat
 import subprocess
 import sys
+import time
 import tomllib
 import uuid
 from datetime import UTC, datetime
@@ -63,7 +64,20 @@ ARGV_PIN_PATH = re.compile(r"[A-Za-z0-9_:\\/.-][A-Za-z0-9_:\\/.@-]*")
 HOOK_WORD_PINS = frozenset({"interpreter"})
 VERSION = re.compile(r"\d+\.\d+\.\d+")
 ROLE_KEYS = {"model", "timeout_minutes", "fail_on_denial", "tools"}
+# artifact-bound (decision 557): the host-rendered words of a run_command prefix. `@venv_python` = the test runner's
+# venv interpreter (the one D9' requires of PM tests), `@test_slot` = the ROOT's limiter (`TEST_SLOT`). A builder's
+# prefix names no other path, since agy's terminal cwd is unmeasured and the worktree is builder-writable.
+PREFIX_PLACEHOLDERS = ("@venv_python", "@test_slot")
+# protocol-bound: the POSIX exit poll's granularity (loop step, bounded by the caller's timeout; not a deployment value)
+POSIX_POLL_SECONDS = 0.05
+# protocol-bound: agy settings names a command role's `--settings` file carries (values are profile values)
+TERMINAL_SETTINGS_KEYS = {
+    "toolPermission": str,
+    "enableTerminalSandbox": bool,
+    "allowNonWorkspaceAccess": bool,
+}
 AGY_KEYS = {
+    "terminal_settings",
     "tested_version",
     "version_timeout_seconds",
     "hook_timeout_seconds",
@@ -325,6 +339,20 @@ def validate_tools(owner: str, tools: object) -> dict[str, Any]:
     for prefix in prefixes:
         if any(ord(c) < 32 for c in prefix) or any(c in prefix for c in "&|;<>^%$`\"'()!*?[]{}~"):
             refuse(f"{owner_cmd}.prefixes: shell syntax in prefix {prefix!r}")
+        words = prefix.split(" ")
+        unknown = [w for w in words if w.startswith("@") and w not in PREFIX_PLACEHOLDERS]
+        if unknown:
+            refuse(
+                f"{owner_cmd}.prefixes: unknown placeholder {unknown[0]!r} (one of {PREFIX_PLACEHOLDERS})"
+            )
+        # decision 557: a builder writes its worktree, so its command starts and names only host-rendered paths
+        builder = tools["write_file"] is True or tools["edit_file"] is True
+        paths = [w for w in words if ("/" in w or "\\" in w) and w not in PREFIX_PLACEHOLDERS]
+        if builder and (paths or words[0] not in PREFIX_PLACEHOLDERS):
+            refuse(
+                f"{owner_cmd}.prefixes: a file-editing role's executable and script words must be a placeholder "
+                f"{PREFIX_PLACEHOLDERS}, not {(paths or words[:1])[0]!r}"
+            )
     flags = _names(f"{owner_cmd}.flags", cmd["flags"], allow_empty=True)
     unsafe = sorted(set(flags) - guard().READ_ONLY_FLAGS)
     if unsafe:
@@ -964,6 +992,18 @@ def load_agy_config(path: Path | None = None) -> dict[str, Any]:
     if agy["agent_mode"] in REFUSED_MODES or agy["agent_mode"] not in AGENT_MODES:
         refuse(f"agy.agent_mode: one of {list(AGENT_MODES)} (auto is refused)")
     cfg["agent_mode"] = agy["agent_mode"]
+    terminal = agy["terminal_settings"]
+    if (
+        not isinstance(terminal, dict)
+        or set(terminal) != set(TERMINAL_SETTINGS_KEYS)
+        or not all(type(terminal[k]) is t for k, t in TERMINAL_SETTINGS_KEYS.items())
+        or not terminal["toolPermission"]
+    ):
+        refuse(
+            f"agy.terminal_settings: exactly {sorted(TERMINAL_SETTINGS_KEYS)} "
+            "(toolPermission a non-empty string, the others true or false)"
+        )
+    cfg["terminal_settings"] = dict(terminal)
     if any(n.upper() == "AGY_ADC_AUTH" for n in cfg["env_allow"]):
         refuse("agy.env_allow: AGY_ADC_AUTH is never passed")
     credential = [n for n in cfg["env_allow"] if codex().CREDENTIAL_NAME.search(n)]
@@ -1256,11 +1296,36 @@ def session_settings(worker: dict[str, Any], root: Path, cfg: dict[str, Any]) ->
             allow.append(f"{tool}({ws})")
         else:
             deny.append(f"{tool}(*)")
-    if ag["tools"]["run_command"]["prefixes"]:
-        allow += [f"command({p})" for p in ag["tools"]["run_command"]["prefixes"]]
-    else:
+    prefixes = render_prefixes(ag["tools"], cfg, root, Path(ws))
+    if not prefixes:
         deny.append("command(*)")
-    return {"permissions": {"allow": allow, "deny": deny}}
+        return {"permissions": {"allow": allow, "deny": deny}}
+    # Windows command rules match exactly (N214 item 11): the bare prefix and the prefix with arguments; the guard
+    # hook stays the enforcement of the arguments (`agy_guard.check_command`)
+    allow += [rule for p in prefixes for rule in (f"command({p})", f"command({p} *)")]
+    # agy's own terminal settings of a command role (profile values; live proof G2 measures them)
+    return {**cfg["terminal_settings"], "permissions": {"allow": allow, "deny": deny}}
+
+
+def render_prefixes(tools: dict[str, Any], cfg: dict[str, Any], root: Path, ws: Path) -> list[str]:
+    """The run_command prefixes with every placeholder replaced by its host path (decision 557). A rendered word
+    passes agy's shell unquoted, so it must match the hook-word alphabet (`SAFE_HOOK_PATH`); else refused before any
+    turn state. Prefixes without a placeholder are returned unchanged (no runner is resolved for them)."""
+    prefixes: list[str] = tools["run_command"]["prefixes"]
+    if not any(w in PREFIX_PLACEHOLDERS for p in prefixes for w in p.split(" ")):
+        return list(prefixes)
+    cx = resolve_test_runner(cfg, root, ws, GATE_NAME, os.environ)
+    values = {
+        "@venv_python": str(codex().venv_layout(Path(cx["venv_dir"]))[1]),
+        "@test_slot": str(root.joinpath(*TEST_SLOT)),
+    }
+    for name, value in values.items():
+        if not SAFE_HOOK_PATH.fullmatch(value):
+            refuse(
+                f"run_command command word {name} = {value!r}: whitespace, quotes or shell "
+                "metacharacters are refused"
+            )
+    return [" ".join(values.get(w, w) for w in p.split(" ")) for p in prefixes]
 
 
 def prepare_turn(
@@ -1295,6 +1360,8 @@ def prepare_turn(
             refuse(
                 f"hook command word {word!r}: whitespace, quotes or shell metacharacters are refused"
             )
+    # decision 557: the command words are rendered (and refused) before any turn state, like the hook words
+    prefixes = render_prefixes(ag["tools"], cfg, root, ws)
     state.mkdir(parents=True, exist_ok=False)
     hooks_path = ws.joinpath(*HOOKS_FILE)
 
@@ -1313,7 +1380,14 @@ def prepare_turn(
         "conversation_id": ag["conversation_id"],
         "protected_names": cfg["protected_names"],
         "write_protected_names": cfg["write_protected_names"],
-        "tools": ag["tools"],
+        # the guard matches the host-rendered prefixes (decision 557), the same ones the settings allow
+        "tools": {
+            **ag["tools"],
+            "run_command": {
+                **ag["tools"]["run_command"],
+                "prefixes": prefixes,
+            },
+        },
         "hooks_file": str(hooks_path),
         "hooks_sha256": hashlib.sha256(data).hexdigest(),
         "deadline_seconds": cfg["hook_deadline_seconds"],
@@ -1617,6 +1691,7 @@ def parse_stream(text: str) -> dict[str, Any]:
     results: list[dict[str, Any]] = []
     other: list[str] = []
     conversations: set[str] = set()
+    models: list[Any] = []
     usage = {"input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0}
     seen_usage = False
     untyped: list[str] = []
@@ -1634,8 +1709,12 @@ def parse_stream(text: str) -> dict[str, Any]:
             other.append(line[:500])
             continue
         kind = event.get("event")
-        if kind == "init" and isinstance(event.get("conversation_id"), str):
-            conversations.add(event["conversation_id"])
+        if kind == "init":
+            if isinstance(event.get("conversation_id"), str):
+                conversations.add(event["conversation_id"])
+            # the model agy says it runs (live init record, probe 3); judge compares it with the configured one
+            init = event.get("init")
+            models.append(init.get("model") if isinstance(init, dict) else None)
         elif kind == "step_update" and isinstance(event.get("step_update"), dict):
             su = event["step_update"]
             why = step_shape_problem(su)
@@ -1682,6 +1761,7 @@ def parse_stream(text: str) -> dict[str, Any]:
         "results": results,
         "other": other,
         "conversations": conversations,
+        "models": models,
         "usage": usage if seen_usage else None,
         "untyped": untyped,
         "malformed": malformed,
@@ -1801,12 +1881,17 @@ def verify(
 
 
 def judge(
-    rc: int, parsed: dict[str, Any], expected: str | None
+    rc: int, parsed: dict[str, Any], expected: str | None, model: str | None = None
 ) -> tuple[list[str], str | None, str]:
-    """(problems, conversation id, reply) of the turn from the exit code and the result event."""
+    """(problems, conversation id, reply) of the turn from the exit code and the result event. With `model`, the
+    stream must hold exactly one init record naming exactly that model: a provider-side fallback or a model agy
+    no longer lists fails the turn, never an empty or silent success (PM note 5)."""
     problems: list[str] = []
     if rc != 0:
         problems.append(f"exit code {rc}")
+    if model is not None and parsed.get("models") != [model]:
+        seen = [str(m)[:64] for m in parsed.get("models", [])]
+        problems.append(f"the stream's init model {seen} is not the configured model {model!r}")
     if len(parsed["results"]) != 1:
         problems.append(f"{len(parsed['results'])} result events (expected 1)")
     result = parsed["results"][-1] if parsed["results"] else {}
@@ -2478,10 +2563,15 @@ def run_contained(
         try:
             if on_start is not None:
                 on_start(proc)
-            try:
-                proc.wait(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                timed_out = True
+            # R6-2': poll with WNOWAIT, so the exited child stays an unreaped zombie: its PID, which is also the
+            # group's ID, cannot be reused before `killpg` below; the reap comes last
+            deadline = time.monotonic() + timeout
+            flags = os.WEXITED | os.WNOHANG | os.WNOWAIT
+            while os.waitid(os.P_PID, proc.pid, flags) is None:
+                if time.monotonic() >= deadline:
+                    timed_out = True
+                    break
+                time.sleep(POSIX_POLL_SECONDS)
         finally:  # also on an interrupt: the recorded group never outlives the process
             try:
                 os.killpg(proc.pid, signal.SIGKILL)

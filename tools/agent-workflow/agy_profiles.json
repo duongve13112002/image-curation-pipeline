@@ -1,5 +1,5 @@
 {
-  "_comment": "Antigravity (agy) worker roles for cli_worker.py --backend agy (T-AGYPEER, T-AGYBUILD; decisions 477, 478, 482, 484, 503, 504). Validated by agy_backend.load_agy_config; every field is required. Model identifiers were listed by `agy models` on agy 1.5.16 (2026-11-24) and re-listed unchanged on 1.5.17 (2026-11-25, T-AGYVER) and 1.5.18 (2026-11-26, T-AGYVER2); the tool and hook contract was re-measured on 1.5.17 and 1.5.18 (probe logs in tasks/active/T-AGYVER.md, tasks/active/T-AGYVER2.md); a model outside allowed_models is refused. Review roles do QA, docs checks and approach notes only (decision 477); agy-dev is the builder of variant B' (T-AGYBUILD): it edits files in its worktree through the guard, runs no command, and the backend runs the PM's test set (cli_worker start --tests-file) in the Codex OS sandbox of the agy.test_runner role after each turn. run_command: a command passes only as one of `prefixes` followed by tokens that are each one of `flags` (a subset of agy_guard.READ_ONLY_FLAGS) or an existing test file or folder below one of `test_roots`; every other option is denied (agy_guard.check_command). fail_on_denial: a guard denial fails the turn (reviews) or is only recorded (builder); a violation always fails.",
+  "_comment": "Antigravity (agy) worker roles for cli_worker.py --backend agy (T-AGYPEER, T-AGYBUILD; decisions 477, 478, 482, 484, 503, 504). Validated by agy_backend.load_agy_config; every field is required. Model identifiers were listed by `agy models` on agy 1.5.16 (2026-11-24) and re-listed unchanged on 1.5.17 (2026-11-25, T-AGYVER) and 1.5.18 (2026-11-26, T-AGYVER2); the tool and hook contract was re-measured on 1.5.17 and 1.5.18 (probe logs in tasks/active/T-AGYVER.md, tasks/active/T-AGYVER2.md); a model outside allowed_models is refused. Review roles do QA, docs checks and approach notes only (decision 477); agy-dev is the builder of variant B' (T-AGYBUILD): it edits files in its worktree through the guard, may run its own tests through run_command (decision 557; in agy's terminal sandbox, configured by agy.terminal_settings, not ready until the PM's live proofs G0-G4 in tasks/active/T-AGYBUILD.md pass), and the backend still runs the PM's test set (cli_worker start --tests-file) in the Codex OS sandbox of the agy.test_runner role after each turn, which alone decides pass. A prefix word @venv_python (the test runner's venv interpreter) or @test_slot (the root's test_slot.py) is rendered by the host; a file-editing role's prefix names no other path. run_command: a command passes only as one of `prefixes` followed by tokens that are each one of `flags` (a subset of agy_guard.READ_ONLY_FLAGS) or an existing test file or folder below one of `test_roots`; every other option is denied (agy_guard.check_command). fail_on_denial: a guard denial fails the turn (reviews) or is only recorded (builder); a violation always fails.",
   "schema_version": 1,
   "agy": {
     "tested_version": "1.5.18",
@@ -17,6 +17,7 @@
       "gemini-4-hydrogen-low", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-high", "gemini-4-hydrogen-xhigh"
     ],
     "agent_mode": "accept-edits",
+    "terminal_settings": {"toolPermission": "proceed-in-sandbox", "enableTerminalSandbox": true, "allowNonWorkspaceAccess": false},
     "env_allow": [],
     "auto_fix_turns": 3,
     "test_runner": {"codex_config": null, "role": "codex-dev"},
@@ -32,7 +33,11 @@
     "agy-docs-check": {"model": "gemini-4-neon-low", "timeout_minutes": 15, "fail_on_denial": true, "tools": {"read_file": true, "write_file": false, "edit_file": false, "run_command": {"prefixes": [], "flags": [], "test_roots": []}}},
     "agy-digest": {"model": "gemini-4-hydrogen-medium", "timeout_minutes": 15, "fail_on_denial": true, "tools": {"read_file": true, "write_file": false, "edit_file": false, "run_command": {"prefixes": [], "flags": [], "test_roots": []}}},
     "agy-security": {"model": "gemini-4-carbon-high", "timeout_minutes": 30, "fail_on_denial": true, "tools": {"read_file": true, "write_file": false, "edit_file": false, "run_command": {"prefixes": [], "flags": [], "test_roots": []}}},
-    "agy-dev": {"model": "gemini-4-carbon-high", "timeout_minutes": 60, "fail_on_denial": false, "tools": {"read_file": true, "write_file": true, "edit_file": true, "run_command": {"prefixes": [], "flags": [], "test_roots": []}}},
+    "agy-dev": {"model": "gemini-4-carbon-high", "timeout_minutes": 60, "fail_on_denial": false, "tools": {"read_file": true, "write_file": true, "edit_file": true, "run_command": {
+      "prefixes": ["@venv_python -B @test_slot -- @venv_python -m pytest -p no:cacheprovider -q"],
+      "flags": ["-x", "-v", "-ra", "--tb=short"],
+      "test_roots": ["tests", "tools/agent-workflow/tests"]
+    }}},
     "agy-retest": {
       "model": "gemini-4-hydrogen-medium",
       "timeout_minutes": 30,

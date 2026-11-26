@@ -1773,11 +1773,17 @@ def run_agy_turn(
         mark_error(name, "error refused", worker["session_id"])
         raise
     settings = worker.get("_usage") or {}
-    before = snap.ledger_usage(
-        snap.antigravity_snapshot(
-            settings.get("antigravity_command"), settings.get("command_timeout_seconds")
-        )
-    )
+    # DR4-F3: a configured usage query on an agy turn starts the agy pin (never a PATH search for the configured
+    # name) in ROOT, with the turn's pinned environment
+    usage_query = {
+        "command": prepared["pins_check"]["pins"]["agy"]["path"]
+        if settings.get("antigravity_command") is not None
+        else None,
+        "timeout_seconds": settings.get("command_timeout_seconds"),
+        "cwd": str(ROOT),
+        "env": backend.child_env(os.environ, cfg["env_allow"], Path(ag["workspace"])),
+    }
+    before = snap.ledger_usage(snap.antigravity_snapshot(**usage_query))
     started = time.monotonic()
     # agy itself runs in the Job / process group of `run_contained` (G5); survivors it leaves are killed with the
     # job and recorded (`last_agy_containment`), never left running
@@ -1799,7 +1805,9 @@ def run_agy_turn(
         cleanup = backend.finish_turn(prepared)  # the hook file never outlives the turn
     seconds = time.monotonic() - started
     parsed = backend.parse_stream(log.read_text(encoding="utf-8", errors="replace"))
-    problems, conversation, reply = backend.judge(rc, parsed, ag["conversation_id"])
+    problems, conversation, reply = backend.judge(
+        rc, parsed, ag["conversation_id"], model=ag["model"]
+    )
     problems += cleanup
     builder = backend.is_builder(ag["tools"])
     for state in agy_containment:  # every containment result is a decision input (R2-3)
@@ -1857,11 +1865,7 @@ def run_agy_turn(
         reply or f"(no agent reply; {'; '.join(problems) or 'empty'}; see {log.name})",
         encoding="utf-8",
     )
-    after = snap.ledger_usage(
-        snap.antigravity_snapshot(
-            settings.get("antigravity_command"), settings.get("command_timeout_seconds")
-        )
-    )
+    after = snap.ledger_usage(snap.antigravity_snapshot(**usage_query))
     with RegistryLock():
         data = load()
         w = data.get(name)

@@ -447,9 +447,11 @@ def test_no_tracked_role_has_a_write_grant() -> None:
     assert roles and writers == {"agy-dev"}
     # the builder's denials are reported, not fatal
     assert roles["agy-dev"]["fail_on_denial"] is False
-    assert all(
-        not r["tools"]["run_command"]["prefixes"] for n, r in roles.items() if n != "agy-retest"
-    )
+    # decision 557: the builder runs its own tests too, and only through host-rendered words
+    commands = {n for n, r in roles.items() if r["tools"]["run_command"]["prefixes"]}
+    assert commands == {"agy-retest", "agy-dev"}
+    for prefix in roles["agy-dev"]["tools"]["run_command"]["prefixes"]:
+        assert prefix.split(" ")[0] in ab.PREFIX_PLACEHOLDERS
 
 
 def test_binding_uses_the_stream_projection_of_the_arguments() -> None:
