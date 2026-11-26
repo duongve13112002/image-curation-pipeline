@@ -106,4 +106,42 @@ No production code, tracked profile, key, default or stage hash changed.
 - **What was already done:** S8 replays on cal and H2 (validated against the H2 score), the (a) fits on three populations with H2 confirmation, folds and the rule's pass rate, the H2 ceiling diagnosis, (b) sizing, (c) reach and bounds.
 - **What the next agent must do:** PM and user choose: (1) a live two-family agent review of the 189 H2 `uncertain` to measure (c) — recommended; (2) adopt (a) P1 via a frozen-calibrator router fit (new code) for +2/42; (3) D2 (S7 on unhealthy folders, paid) is the only VLM route to the 32 unhealthy rows.
 - **What must not be repeated:** the replays, the (a) fits and the H2 read for `router.absent_p_max` (H2 is now used once for it).
-- **Noticed, not done:** the existing `router.absent` fit refits and overwrites `router_calibrator.json` while S6 shards keep the old scale (D1 step 4 already noted); the split rule's 51% pass rate applies to every recall cut confirmed by `point_estimate`, not only this one.
+- **Noticed, not done (part 1):** the existing `router.absent` fit refits and overwrites `router_calibrator.json` while S6 shards keep the old scale (D1 step 4 already noted); the split rule's 51% pass rate applies to every recall cut confirmed by `point_estimate`, not only this one.
+
+## Part 2: prepare the live two-family review of the H2 monitoring sample (direction (c); decision 549; PM decision pending user review)
+
+- **Plan:** run `review-export` on `data/e2elarge-h2-run` with a `runs/d3x/` layer whose monitoring sample takes all 189 `uncertain`, output under `runs/d3x/review/`; write one `runs/d3x/review/JUDGE.md` for both families (Claude Sonnet 5.5, agy Gemini); write `.tmp/T-D3X/score_review.py` (after import and an S8 rerun on a copy: off-topic removed of 42, correct lost of 504 and of 114, per-family and two-family agreement, Wilson) and test it on a synthetic verdict file; count judge turns. No judge is started; 0 VLM, paid, GPU or network calls.
+- **Unknown:** whether `review-export` writes into the run's data root (the output is under `review/<run_id>/` of the data root, contracts/README.md), so a copy or a data-root override may be needed; whether the export refuses a profile layer it did not decide with; the verdict schema agy can write (agy roles are read-only).
+
+### Part 2 steps
+
+- Copy (step 2): `review-export` writes into the store (`review/<run_id>/` of the data root), so `data/e2elarge-h2-run` was byte-copied to `runs/d3x/h2-run` (`.tmp/T-D3X/copy_tree.py`; listing sha256 `21c89837…`, 396 entries, 15.7 MB, equal on both sides). Layer `runs/d3x/h2-review.yaml` = `h2-s7full.yaml` + `storage.data_root` copy + `review.batch_size` 20, `contact_sheet` grid [4, 5] at 256 px (the stored thumbnails are 256 px). The first export answered `not_run` (no current `decisions` shard for this layer), so `decide` ran on the copy (`d3x-h2-decide0`, `runs/d3x/decide0.log`): binding 1,248/1,248, keep 637 with 189 `uncertain`, duplicate 38, the same as H2; ledger entries 2 before and 2 after; 0 VLM requests.
+- Export (`review-export.log`, run `d3x-h2-review`): **10 batches, 189 items (all `monitor_sample`), 10 contact sheets, PNG 1280 x 1024 px, 0.62-1.85 MB each (15.4 MB total)**; no `exclude_agents`, no cross-family check. `judge_inputs.py` (`judge-inputs.log`) wrote `runs/d3x/review/inputs/prompt-<n>.md` (the `review_batch_v0` template plus the same `Batch:` JSON as `review/run.py:768-795`) and a copy of each sheet; it refuses any batch whose columns are not `BATCH_SCHEMA`. Grep for key words in the prompts: 0 hits. **Prompt size 68-162 k characters (about 150 k for a full batch): about 10 concepts per item, about 75% of it concept descriptions** (`prompt-stats.log`).
+- Judge contract (step 3): the reply is one `agent_review.v0` object (`contracts/schemas/agent_review.v0.schema.json`; `review/answer.py` `one_object`, `judge_rows`, `checked_table`). There is ONE agent verdict file per batch (`review/run.py:747-751`). The second family is reached through the existing second-judge flow: after import + `decide`, Claude's rejects become `second_judge`, and the next `review-export` writes them in new batches excluding the first agent. Removal needs `decision.reject_min_judges` 2 (H2 chain) with no `keep` (`REVIEW_REJECT`). `unsure` leaves the item kept `uncertain` (`verdict:unresolved`). `runs/d3x/review/JUDGE.md` covers both families: inputs, verdicts, the R-001 doubt rule, the R-009 wording, the reply format, and the PM's conversion and round commands.
+- Scorer (step 4): `to_verdicts.py` (answer → verdict file through the runner's own checks; `reuse` fills a second-judge batch from the family's round-1 verdicts), `score_review.py` (H2 key only, Wilson), `check_removed.py`. **Test on a labelled double** (`synth_test.sh` through `test_slot.py`; `make_synth.py` seeded random verdicts, no key read; separate copy `runs/d3x/h2-synth`, deleted after): 20 conversions, import 189 rows, decide, second export 5 batches / 88 items, 5 reuse conversions, import, decide. **New removals 43 = 43 expected both-reject, all `REVIEW_REJECT`; exit 0** (`synth-check.log`). The scorer's key-side numbers agree with S8: off-topic 9/42 removed = 9 both-reject, correct 27/114 = 27 both-reject (`synth-score.log`). These are double numbers, not evidence. The first wait for the test slot timed out after 590 s (another holder); the second call ran.
+- Turns (step 5): **10 turns per family at one batch (one sheet) per turn: Claude 10, agy 10.** Round 2 adds 0 turns under the `reuse` assumption, or up to ceil(Claude rejects / 20) <= 10 agy turns without it. Each turn reads one prompt of about 150 k characters plus one 1280 x 1024 sheet. The token count is not measured (it depends on the tokenizer; Vietnamese text): an assumption for the quota check.
+
+### Configuration audit (part 2)
+
+| Operational value or behavior | Validated configuration path | Validation | Example/profile | Non-default override test and refusal test | Retained-literal class |
+|---|---|---|---|---|---|
+| Review batch size and sheet layout | `review.batch_size`, `review.contact_sheet.{grid,thumb_long_side}` (existing) | existing (`review/settings.py:52-61`) | `runs/d3x/h2-review.yaml` 20, [4, 5], 256 | live: export wrote 20-item 1280 x 1024 sheets; existing tests | configurable |
+| Store copy | `storage.data_root` (existing) | existing (inside the project) | `runs/d3x/h2-review.yaml` | live: every write landed in the copy (original listing unchanged) | configurable |
+| `PROMPT_ID` `review_batch_v0`, schema path in `to_verdicts.py` | none (scratch) | n/a | equals `/review/agents/prompt_id` of the H2 chain | n/a | artifact-bound |
+| H2 key prefix, spent-key refusal in `score_review.py` | none (scratch) | sha256 check | `runs/t032h2/verify_build.txt` | n/a | artifact-bound / test-only |
+
+No `src/`, `configs/` or stage-hash change.
+
+### Checks (part 2)
+
+- Synthetic end-to-end test: exit 0 (above). pytest, configs sweep, `test_config_key_effect`, digest pins, mutants, ruff, format, mypy: `not_run`: no tracked source, test or profile changed; scratch scripts are not part of the package.
+- 0 VLM, paid, GPU or network calls. No judge or agent started. Key `1a8eb3c7…` never read; the H2 key was read only by the scorer test. Free RAM 12.0-14.7 GiB, commit 16.9-23.2 GiB before runs. Scratch `.tmp/T-D3X/t` and the synthetic copy deleted; `runs/d3x/` holds the live copy (31 MB), the inputs (16 MB) and the small logs.
+
+### Labels (part 2)
+
+- **Current status:** ready for live judging, STOP. Export done (10 batches, 189 items). JUDGE.md, converter and scorer written. The flow is tested on a double.
+- **What was already done:** store copy, `decide0`, export, judge inputs, JUDGE.md, `to_verdicts.py`, `score_review.py`, the synthetic two-round test.
+- **What the next agent must do:** the PM runs 10 Claude turns and 10 agy turns on `prompt-<n>.md`, saves the replies, then runs the JUDGE.md "For the PM" commands; the scorer gives the (c) numbers. Before that, the PM decides whether to accept the `reuse` assumption.
+- **What must not be repeated:** the copy, `decide0`, the export (a rerun sends nothing new), the synthetic test.
+- **Noticed, not done:** the review prompt repeats each concept's full description per item (about 75% of 150 k characters); a per-batch concept table would cut the tokens (a `review/run.py` change, out of scope). The S8 shard of the H2 decide is not current under a layer that changes only `review.*` and `storage.data_root`, so a `decide` rerun was needed (cause not traced).
+
