@@ -131,3 +131,11 @@ No Python file, no `src/`, no `configs/` and no stage hash changed; no retained 
 - **What must not be repeated:** jobs A-D and the offline inventory on 1.5.18.
 - **not_run:** `hookfail --kind missing` (4-job cap; fail closed on 1.5.17, job E); `write_file.Overwrite` and `NotificationTimeoutSeconds` live; ruff, format and mypy (no Python file changed); Linux pytest; mutants (no code change); hooks page re-fetch (no network in scope).
 - **Noticed, not done:** `agy_probe.py:315` error text and test fixtures say "1.5.17" as an example version (harmless); `--new-project` flag possibly new, unused.
+
+## Review 1 (Claude Sonnet 5.5; PM summary)
+
+- Verdict PASS, 0 P0-P2, 4 P3; 108 passed (`test_agy_probe.py`, `test_cli_worker_agy.py`). Accepted by the PM without a fix round (P3 only).
+- P3-1: M2 should read "equal except the `conversationId` and `modelName` string counts in the binary (live stdin keys unchanged)".
+- P3-2: the raw `capture.jsonl` was deleted, so M4 and M6 rest on the quoted `keys.py` output; the step gaps (`write_file` 8 -> 9, `run_command` 9 -> 12) are non-tool steps.
+- P3-3: "models re-listed unchanged" means 11 of 11 allowed ids listed (no archived 1.5.17 list to diff); the missing-interpreter hook case is carried over from 1.5.17 as an accepted residual.
+- P3-4: the reviewer listed the top level of the decoy folder `B` (no file opened).
