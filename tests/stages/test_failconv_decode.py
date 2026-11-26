@@ -22,7 +22,8 @@ def _thrower(text: str) -> BaseException:
     def getter(self: object) -> type:
         raise RuntimeError("getter raised")
 
-    return type("Thrower", (ValueError,), {"__class__": property(getter)})(text)
+    failure: BaseException = type("Thrower", (ValueError,), {"__class__": property(getter)})(text)
+    return failure
 
 
 def test_the_decode_manager_publishes_and_fences_when_its_clock_raises_a_throwing_getter() -> None:

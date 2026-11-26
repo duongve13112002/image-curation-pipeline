@@ -19,7 +19,7 @@ class _Sneaky(str):
     def __contains__(self, item: object) -> bool:
         return False
 
-    def replace(self, *args: object, **kwargs: object) -> str:  # type: ignore[override]
+    def replace(self, *args: object, **kwargs: object) -> str:
         return self
 
     def __str__(self) -> str:

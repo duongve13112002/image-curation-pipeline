@@ -20,7 +20,8 @@ def _thrower(text: str) -> BaseException:
     def getter(self: object) -> type:
         raise RuntimeError("getter raised")
 
-    return type("Thrower", (ValueError,), {"__class__": property(getter)})(text)
+    failure: BaseException = type("Thrower", (ValueError,), {"__class__": property(getter)})(text)
+    return failure
 
 
 def _unfielded(text: str) -> BaseException:

@@ -107,7 +107,9 @@ class _Adapter:
 
 def _load(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, failure: BaseException) -> tuple[str, Any]:
     monkeypatch.setattr(host_module, "resolve_files", lambda root, models_dir, spec: {})
-    host = host_module.ModelHost(lambda spec: _Adapter(failure), tmp_path, "models", "cpu", verify=False)
+    # The double implements only what `use` calls; typed as Any so the full `ModelAdapter` protocol is not required.
+    adapter: Any = _Adapter(failure)
+    host = host_module.ModelHost(lambda spec: adapter, tmp_path, "models", "cpu", verify=False)
     return _outcome(lambda: host.use([SimpleNamespace(model_id="m")]))  # type: ignore[list-item]
 
 
