@@ -17,11 +17,11 @@
     ]
   },
   "roles": {
-    "agy-review": {"model": "gemini-4-neon-medium", "timeout_minutes": 20, "tools": {"read_file": true, "write_file": false, "run_command": {"prefixes": [], "flags": [], "test_roots": []}}},
-    "agy-scout": {"model": "gemini-4-neon-medium", "timeout_minutes": 20, "tools": {"read_file": true, "write_file": false, "run_command": {"prefixes": [], "flags": [], "test_roots": []}}},
-    "agy-docs-check": {"model": "gemini-4-neon-low", "timeout_minutes": 15, "tools": {"read_file": true, "write_file": false, "run_command": {"prefixes": [], "flags": [], "test_roots": []}}},
+    "agy-review": {"model": "gemini-4-hydrogen-high", "timeout_minutes": 20, "tools": {"read_file": true, "write_file": false, "run_command": {"prefixes": [], "flags": [], "test_roots": []}}},
+    "agy-scout": {"model": "gemini-4-hydrogen-medium", "timeout_minutes": 20, "tools": {"read_file": true, "write_file": false, "run_command": {"prefixes": [], "flags": [], "test_roots": []}}},
+    "agy-docs-check": {"model": "gemini-4-hydrogen-medium", "timeout_minutes": 15, "tools": {"read_file": true, "write_file": false, "run_command": {"prefixes": [], "flags": [], "test_roots": []}}},
     "agy-digest": {"model": "gemini-4-hydrogen-medium", "timeout_minutes": 15, "tools": {"read_file": true, "write_file": false, "run_command": {"prefixes": [], "flags": [], "test_roots": []}}},
-    "agy-security": {"model": "gemini-4-carbon-high", "timeout_minutes": 30, "tools": {"read_file": true, "write_file": false, "run_command": {"prefixes": [], "flags": [], "test_roots": []}}},
+    "agy-security": {"model": "gemini-4-hydrogen-high", "timeout_minutes": 30, "tools": {"read_file": true, "write_file": false, "run_command": {"prefixes": [], "flags": [], "test_roots": []}}},
     "agy-retest": {
       "model": "gemini-4-hydrogen-medium",
       "timeout_minutes": 30,

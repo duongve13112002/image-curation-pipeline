@@ -122,7 +122,7 @@ def test_clean_review_turn_is_ok_bound_and_cleaned(
     )
     assert (
         "--disable-slash-commands" in argv
-        and argv[argv.index("--model") + 1] == "gemini-4-neon-medium"
+        and argv[argv.index("--model") + 1] == "gemini-4-hydrogen-high"
     )
     assert "--conversation" not in argv
     settings = json.loads(
