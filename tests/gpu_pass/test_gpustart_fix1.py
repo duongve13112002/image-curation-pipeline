@@ -300,7 +300,8 @@ def test_the_pass_timing_after_a_settle_past_stop_plus_c_is_written_through_the_
                     sleep=lambda s: None,
                 )
             except (cancel.Cancelled, GpuPassError) as exc:
-                report = exc.report  # type: ignore[attr-defined]
+                carrier: Any = exc  # the pass report rides on the raised error; neither class declares it
+                report = carrier.report
             stop, origin = cancel.first_stop(), cancel.observe_origin()
             assert stop is not None and origin is not None
             began = time.monotonic()

@@ -54,7 +54,9 @@ class SlowLauncher(ThreadLauncher):
             handle = SlowHandle(None, self.probe)
             cancel.request("test: stop recorded after the worker start")
         else:
-            inner = super().start(args, jobs, results)
+            inner: Any = super().start(
+                args, jobs, results
+            )  # the thread launcher's handle keeps its `_thread`
             handle = SlowHandle(inner._thread, self.probe)
         self.slow.append(handle)
         return handle
@@ -176,7 +178,8 @@ class SlowSpawn:
 
     def __init__(self) -> None:
         self.stdout: Any = io.StringIO("")
-        self.pid, self.code = 5151, None
+        self.pid = 5151
+        self.code: int | None = None
         self.exited = threading.Event()
 
     def poll(self) -> int | None:

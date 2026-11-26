@@ -37,7 +37,7 @@ def test_the_s4_vram_step_moves_the_observation_epoch(monkeypatch: pytest.Monkey
             time.sleep(0.05)
             return dict(baseline)
 
-    monkeypatch.setattr(vram_mod.devices, "device_baseline", lambda gpu, probe, **kw: ((0,), dict(baseline)))
+    monkeypatch.setattr(devices, "device_baseline", lambda gpu, probe, **kw: ((0,), dict(baseline)))
     # test-only values: C 0.3 s, exit window 0.5 s, query 0.5 s, poll 0.05 s
     check = SimpleNamespace(
         before=True, after_must_match_baseline=True, query_timeout_s=0.5, tolerance_mb=1.0, poll_s=0.05

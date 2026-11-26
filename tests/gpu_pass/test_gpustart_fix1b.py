@@ -122,7 +122,7 @@ def test_the_parent_wait_returns_at_the_parent_end_of_a_closed_scheduler() -> No
     sched: Any = schedule_mod._Scheduler.__new__(schedule_mod._Scheduler)
     sched.lock = threading.Lock()
     sched.closed = True  # teardown has begun: `_wake` posts nothing
-    order = ("crawl", "concepts")
+    order = (0, 1)  # test-only: (source index, phase index)
     sched.nodes = {order: SimpleNamespace(finish=None)}
     authority = SimpleNamespace(claim=lambda *a: nullcontext(), session="s")
     sched.ex = SimpleNamespace(store=SimpleNamespace(lease=nullcontext, authority=authority))
@@ -172,5 +172,7 @@ def test_the_probe_sampler_and_worker_spawns_pass_the_new_group_flag(monkeypatch
             timing._popen(["sampler-fixture"])
         with pytest.raises(OSError):
             stdio.start(None, None, stdio.Channel(), stdio.Channel(), None)  # type: ignore[arg-type]
-    expected = subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0  # type: ignore[attr-defined]
+    expected = 0
+    if sys.platform == "win32":  # the constant exists on Windows only; mypy checks one branch per platform
+        expected = subprocess.CREATE_NEW_PROCESS_GROUP
     assert [flags for _, flags in seen] == [expected] * 3, seen

@@ -29,7 +29,7 @@ class SlowS3Launcher(ThreadLauncher):
         self.slow: list[SlowHandle] = []
 
     def start(self, args: Any, jobs: Any, results: Any) -> Any:
-        inner = super().start(args, jobs, results)
+        inner: Any = super().start(args, jobs, results)  # the thread launcher's handle keeps its `_thread`
         handle = SlowHandle(inner._thread, self.probe)
         self.slow.append(handle)
         return handle
