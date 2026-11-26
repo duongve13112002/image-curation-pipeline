@@ -373,30 +373,34 @@ def _run_pass(
                 cpu_clock["at"] = time.monotonic() + settings.teardown_timeout_s
             return cpu_clock["at"] + cpu_clock.get("paused", 0.0)
 
+        def stop_workers() -> None:
+            try:
+                teardown(workers, results, the_launcher, settings.worker_stop_s, report)
+            finally:
+                # fix round 1 (W11): the bounded worker step ended; the evidence writes after it observe from here
+                cancel.observe()
+
         def vram_step() -> None:
-            if not vram:
-                return
             began = time.monotonic()
             try:
-                check_vram_returned(
-                    report,
-                    the_probe,
-                    baseline,
-                    check.tolerance_mb,
-                    deadline=began + settings.worker_exit_timeout_s,
-                    poll_s=check.poll_s,
-                )
+                if vram:
+                    check_vram_returned(
+                        report,
+                        the_probe,
+                        baseline,
+                        check.tolerance_mb,
+                        deadline=began + settings.worker_bounds.exit_s,
+                        poll_s=check.poll_s,
+                    )
             finally:
                 cpu_clock["paused"] = time.monotonic() - began
+                cancel.observe()  # the bounded VRAM step ended (also without a check)
 
         seq = Teardown(primary, report.secondary)
         try:
             seq.run(
                 [
-                    (
-                        "stop workers",
-                        lambda: teardown(workers, results, the_launcher, settings.worker_stop_s, report),
-                    ),
+                    ("stop workers", stop_workers),
                     ("stop sampler", lambda: _stop_sampler(sampler, report, deadline=cutoff())),
                     ("VRAM check", vram_step),
                     (
@@ -481,7 +485,14 @@ def check_vram_returned(
         report.after = (
             read()
             if deadline is None
-            else devices.observe_probe(report.stage, "VRAM return query", 0.0, read, close_deadline=deadline)
+            # D2-2: the last read starts by `deadline` and keeps the probe's query allowance (and its reap)
+            else devices.observe_probe(
+                report.stage,
+                "VRAM return query",
+                0.0,
+                read,
+                close_deadline=deadline + devices.read_allowance(probe),
+            )
         )
         # evidence only (T-GPUSTART section 5)
         report.add_duration("vram_return_s", time.monotonic() - started)
@@ -718,7 +729,7 @@ def _make_sampler(
         return None
     if sampler is not None:
         sampler.teardown_timeout_s = settings.teardown_timeout_s
-        sampler.start_timeout_s = settings.worker_start_timeout_s  # decision 520: the stage start key
+        sampler.start_timeout_s = settings.worker_bounds.start_s  # decision 520: the stage start key
     else:
         report.sampler_note = "gpu_pass.profiling.sample_s is set but nvidia-smi was not found: no samples"
     return sampler
@@ -853,8 +864,11 @@ def _settle_stage(
     """Issue every eligible signal before observing any individual outcome."""
     # T-GPUSTART: a live worker is killed at the graceful cutoff (`worker_stop_s`, or stop + the CPU clock), then
     # reaped, its relay drained and the queue released within `worker_exit_timeout_s` after it
-    # (a lane killed earlier keeps its own `retire_at`, which is earlier than this deadline)
-    graceful = results.bounds.graceful_cutoff(time.monotonic())
+    # (a lane killed earlier keeps its own `retire_at`, which is earlier than this deadline). Fix round 1 (W2): the
+    # graceful cutoff is recomputed after every wake from the settle entry, so a stop during it kills at stop + C; this
+    # first value is the upper bound a second settle caller waits to
+    entry = time.monotonic()
+    graceful = results.bounds.graceful_cutoff(entry)
     deadline = graceful + results.bounds.exit_s
     lanes = [w.handle for w in workers.values() if isinstance(w.handle, WorkerLane)]
     with results.condition:
@@ -867,7 +881,7 @@ def _settle_stage(
             return
         results.settle_deadline = deadline
     try:
-        _finish_stage(lanes, results, launcher, report, graceful, deadline)
+        _finish_stage(lanes, results, launcher, report, entry)
     except BaseException as exc:
         # custody keeps a detached copy, never the raised instance
         results.settle_failure = copy_diagnostic(exc)
@@ -883,8 +897,7 @@ def _finish_stage(
     results: ResultChannel,
     launcher: WorkerLauncher,
     report: PassReport,
-    graceful: float,
-    deadline: float,
+    entry: float,
 ) -> None:
     stopped: dict[int, float] = {}  # lane wid -> when its stop message was sent (evidence only)
     for lane in lanes:
@@ -892,10 +905,14 @@ def _finish_stage(
             lane.put_stop()
             stopped[lane.wid] = time.monotonic()
     graceful_lanes = set(stopped)
+    bounds = results.bounds
     with cancel.publications:
+        graceful = bounds.graceful_cutoff(entry)
         while any(lane.started and lane.is_alive() and not lane.revoked for lane in lanes):
+            graceful = bounds.graceful_cutoff(entry)  # a stop recorded during the wait moves it earlier
             if not cancel.wait_due(cancel.publications, graceful):
                 break
+        deadline = graceful + bounds.exit_s
         for lane in lanes:
             if lane.child is not None:
                 lane.child.limit_status(deadline)
@@ -917,8 +934,10 @@ def _finish_stage(
             return left
 
         def lane_cutoff(lane: WorkerLane) -> float:
+            # R2-6: a lane killed earlier (its start cutoff) keeps its own `retire_at`, never this pass's later window
             feeder = lane.feeder_cutoff(graceful, deadline)
-            return deadline if feeder is None else feeder
+            cutoff = deadline if feeder is None else feeder
+            return cutoff if lane.retire_at is None else min(cutoff, lane.retire_at)
 
         while left := open_lanes():
             # the wait ends at the latest cutoff of the lanes still open: a reaped worker whose job feeder alone is

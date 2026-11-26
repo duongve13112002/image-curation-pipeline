@@ -130,7 +130,12 @@ Popen = Callable[[list[str]], SamplerProcess]
 
 def _popen(argv: list[str]) -> SamplerProcess:
     return subprocess.Popen(  # noqa: S603 - fixed argv, no shell
-        argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, text=True
+        argv,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        stdin=subprocess.DEVNULL,
+        text=True,
+        creationflags=cancel.spawn_flags(),  # R2-3: no console Ctrl-C reaches the sampler
     )
 
 
@@ -297,6 +302,9 @@ class UtilizationSampler:
         command = self._command
         if command is None or self._sealed is not None:
             return
+        # T-GPUSTART fix round 1 (W7, R2-2): an explicit deadline is the owner's (the stage's CPU tail) and is never
+        # re-clamped to an expired stop + C; without one the stop-relative CPU clock bounds the stop
+        stop_interval = None if deadline is not None else self.teardown_timeout_s
         if deadline is None:
             assert self.teardown_timeout_s is not None
             now = time.monotonic()
@@ -309,7 +317,7 @@ class UtilizationSampler:
                 command.limit_status(deadline)
                 command.kill()
             deadline = self._stop_deadline
-        command.wait(deadline, finish_after_error=True, stop_interval=self.teardown_timeout_s)
+        command.wait(deadline, finish_after_error=True, stop_interval=stop_interval)
         with cancel.publications:
             if self._sealed is not None:
                 return

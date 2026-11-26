@@ -199,6 +199,8 @@ READ_RULES: tuple[ReadRule, ...] = (
         "models.**", ("S2", "S3")
     ),  # the artifact registry; S3 reads the text tower of the main embedding
     ReadRule("gpu_pass.**", ("S2",)),
+    # T-GPUSTART fix round 1 (R2-5): S4's VRAM return window is the S2 exit key (`dedup/vram.py`)
+    ReadRule("gpu_pass.worker_exit_timeout_s", ("S2", "S4")),
     ReadRule("concepts.top_k", ("S3", "S6")),
     ReadRule("concepts.text_model", ("S3",)),
     ReadRule("concepts.query_text.**", ("S3",)),

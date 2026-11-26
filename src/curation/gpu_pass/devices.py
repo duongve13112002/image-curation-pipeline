@@ -166,7 +166,11 @@ def _run(argv: list[str], timeout_s: float, *, teardown_s: float | None = None) 
 
     def spawn() -> subprocess.Popen[str]:
         return subprocess.Popen(  # noqa: S603 - fixed argv, no shell
-            cancel.external_argv(argv), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+            cancel.external_argv(argv),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            creationflags=cancel.spawn_flags(),  # R2-3: no console Ctrl-C reaches the query
         )
 
     scope = _observation.get()
@@ -186,18 +190,17 @@ def _run(argv: list[str], timeout_s: float, *, teardown_s: float | None = None) 
             if time.monotonic() >= deadline:
                 raise DeviceUnavailable("VRAM query was not started before the teardown cutoff")
             stop_interval = None
-        end.limit_status(deadline)
+        # the status lane is shrink-only: it keeps room for the post-kill reap below (W6, D2-4)
+        end.limit_status(deadline if teardown_s is None else deadline + teardown_s)
         end.start(argv[0], spawn)
     if not end.wait(deadline, stop_interval=stop_interval):
         end.kill()
-        # The query deadline bounds both pipe readers. A failure before expiry can settle in its
-        # remaining budget. A separately configured teardown clock may only shorten that window.
+        # The query deadline bounds both pipe readers. Fix round 1 (W6, D2-4): a killed query is reaped within the
+        # CPU clock from the kill, never from an expired stop + C; without a clock the expired query deadline holds.
         if teardown_s is not None:
-            now = time.monotonic()
-            stop = cancel.first_stop()
-            deadline = min(deadline, (stop if stop is not None else now) + teardown_s)
+            deadline = time.monotonic() + teardown_s
         end.limit_status(deadline)
-        end.wait(deadline, finish_after_error=True, stop_interval=teardown_s)
+        end.wait(deadline, finish_after_error=True)
         with cancel.publications:
             snapshot = _record_probe(end, end.deadline if end.deadline is not None else deadline)
             failures = end.failures()
@@ -244,8 +247,15 @@ class NvidiaSmiProbe:
         teardown_s: float | None = None,
     ) -> None:
         self._timeout = timeout_s
+        self._teardown = teardown_s
         self._runner = runner or partial(_run, teardown_s=teardown_s)
         self._exe = executable
+
+    @property
+    def allowance_s(self) -> float:
+        """How long one read may take once started (D2-2): the query timeout, plus the reap after a kill (the CPU
+        clock) when one is configured."""
+        return self._timeout + (self._teardown or 0.0)
 
     def read(self) -> dict[int, VramReading]:
         return self.read_until(None)
@@ -402,6 +412,12 @@ def wait_for_free(
                 pass
 
 
+def read_allowance(probe: object) -> float:
+    """How long a probe's read may run once started (`NvidiaSmiProbe.allowance_s`); 0 for a probe without one (a
+    labelled test double that answers at once)."""
+    return float(getattr(probe, "allowance_s", 0.0))
+
+
 def check_returned(
     probe: VramProbe,
     baseline: Mapping[int, VramReading],
@@ -409,18 +425,26 @@ def check_returned(
     *,
     deadline: float | None = None,
     poll_s: float | None = None,
+    close_deadline: float | None = None,
 ) -> dict[int, VramReading]:
     """After the pass: used VRAM may exceed the baseline by at most `tolerance_mb`, else `VramNotReturned`. Less
     than the baseline is fine (another session may have freed memory). Returns the readings.
 
     With `deadline` and `poll_s` (T-GPUSTART, decision 520: the window is `worker_exit_timeout_s`, the pause
     `runtime.vram_check.poll_s`) a reading above the baseline is read again after each pause until it is back within
-    tolerance or the next pause would pass `deadline`; then the last excess is raised. The driver frees a CUDA
+    tolerance or the read at `deadline` still shows it; then the last excess is raised. The driver frees a CUDA
     context seconds after the process exit, so one read right after the exit is not evidence of a leak. A device that
-    disappears is never waited for."""
+    disappears is never waited for.
+
+    Fix round 1 (F1, F2, D2-2): the last pause ends at `deadline` and one read starts there, so a window shorter than
+    `poll_s` still reads at its exit and at its deadline; a read started by `deadline` may run to `close_deadline`
+    (default `deadline` + the probe's `read_allowance`), never cut to a zero budget."""
     read_until = getattr(probe, "read_until", None)
+    read_end = close_deadline
+    if read_end is None and deadline is not None:
+        read_end = deadline + read_allowance(probe)
     while True:
-        after: dict[int, VramReading] = read_until(deadline) if read_until is not None else probe.read()
+        after: dict[int, VramReading] = read_until(read_end) if read_until is not None else probe.read()
         gone = [d for d in baseline if d not in after]
         if gone:
             raise VramNotReturned(f"device(s) {gone} are no longer listed by nvidia-smi after the pass")
@@ -431,12 +455,13 @@ def check_returned(
         }
         if not grown:
             return {d: after[d] for d in baseline}
-        if deadline is None or poll_s is None or time.monotonic() + poll_s >= deadline:
+        now = time.monotonic()
+        if deadline is None or poll_s is None or now >= deadline:
             detail = ", ".join(f"GPU {d}: +{g:.0f} MiB" for d, g in sorted(grown.items()))
             raise VramNotReturned(
                 f"VRAM is above the baseline after the pass ({detail}; tolerance {tolerance_mb} MiB)"
             )
-        pause = time.monotonic() + poll_s
+        pause = min(now + poll_s, deadline)  # the last pause ends at the deadline, where one more read starts
         with cancel.publications:  # a bounded pause: every wake re-reads the clock, never past `pause`
             while cancel.wait_due(cancel.publications, pause):
                 pass

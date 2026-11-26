@@ -83,6 +83,9 @@ class _State:
     # the completion boundary (`seal`): how many deliveries belong to the command; None while it is open
     sealed: int | None = None
     phase: str = STARTUP
+    # T-GPUSTART fix round 1 (decision 531): the observation epoch, the latest end of a bounded settle (a GPU stage's
+    # worker step and VRAM check, a wave that waited for one). Written under `publications`, one-way, reset per command
+    epoch: float | None = None
 
 
 _state = _State()
@@ -150,6 +153,7 @@ def _clear() -> None:
     _state.active, _state.forced, _state.acted, _state.cut, _state.phase = False, False, 0, None, STARTUP
     _state.sealed = None
     _state.teardown_timeout_s = None
+    _state.epoch = None
     children.reset()
 
 
@@ -197,10 +201,12 @@ def requested() -> bool:
     return presses() > 0 or bool(_state.requests)
 
 
-def request(why: str = "") -> None:
-    """Ask the stages to stop at their next safe point (a stage ended with a terminal result; a test)."""
+def request(why: str = "", *, at: float | None = None) -> None:
+    """Ask the stages to stop at their next safe point (a stage ended with a terminal result; a test). `at` is the
+    monotonic instant the stop belongs to (compose passes the terminal publication, so the stages' kill clocks and the
+    wave cutoff share one anchor); default now."""
     with publications:
-        _state.requests.append(time.monotonic())
+        _state.requests.append(time.monotonic() if at is None else at)
         publications.notify_all()
 
 
@@ -230,6 +236,34 @@ def stop_cutoff(seconds: float | None, *, admitted: float | None = None) -> floa
     return earliest(
         None if stop is None else stop + seconds, None if admitted is None else admitted + seconds
     )
+
+
+def observe(at: float | None = None) -> None:
+    """Record the end of a bounded settle (T-GPUSTART fix round 1): the observation clock (`observe_origin`) of every
+    later evidence write and close restarts there. One-way (`max`), process-wide so any thread reads the same value;
+    the kill clocks (`stop_cutoff`, `first_stop`) never read it. Call it only after the bounded step returned or
+    raised, so every wait it lengthens is bounded by that step's own bound."""
+    instant = time.monotonic() if at is None else at
+    with publications:
+        _state.epoch = instant if _state.epoch is None else max(_state.epoch, instant)
+        publications.notify_all()
+
+
+def observe_origin() -> float | None:
+    """The anchor of an observation wait after a stop: the later of the first stop and the observation epoch; None
+    while no stop was recorded."""
+    stop = first_stop()
+    if stop is None:
+        return None
+    epoch = _state.epoch
+    return stop if epoch is None else max(stop, epoch)
+
+
+def observe_cutoff(seconds: float) -> float | None:
+    """The stop cap of an observation wait (storage pool, close, completion): `observe_origin` + `seconds`; None
+    without a stop. A kill clock uses `stop_cutoff` instead."""
+    origin = observe_origin()
+    return None if origin is None else origin + seconds
 
 
 def wait_due(
@@ -798,8 +832,22 @@ _PDEATHSIG_GUARD = (
     "import ctypes, os, signal, sys\n"
     f"armed = ctypes.CDLL(None, use_errno=True).prctl({_PR_SET_PDEATHSIG}, int(signal.SIGKILL), 0, 0, 0) == 0\n"
     f"if not armed or os.getppid() != int(sys.argv[1]):\n    sys.exit({_GUARD_REFUSED_EXIT})\n"
+    # R2-3: a console Ctrl-C reaches the whole foreground group; an ignored signal stays ignored across exec (POSIX
+    # execve), so the executable never sees it and only the command decides when it ends
+    "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
     "os.execv(sys.argv[2], sys.argv[2:])\n"
 )
+
+
+def spawn_flags() -> int:
+    """`creationflags` of every child a GPU stage starts (workers, the VRAM probe, the sampler), R2-3. win32: a new
+    process group, whose processes get no console Ctrl-C (the Job Object still applies), so the command alone decides
+    when its children stop; elsewhere 0 (the Linux guard and the worker ignore SIGINT before anything else)."""
+    if sys.platform == "win32":
+        import subprocess
+
+        return subprocess.CREATE_NEW_PROCESS_GROUP
+    return 0
 
 
 class Uncontained(OSError):

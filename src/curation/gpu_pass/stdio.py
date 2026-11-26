@@ -12,7 +12,12 @@ import sys
 import threading
 from typing import IO, Any
 
-from curation import cancel
+if __name__ == "__main__":
+    # R2-3: a spawned worker ignores a console Ctrl-C before its first package import (on win32 its new process group
+    # gets none); the parent decides when it stops
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+
+from curation import cancel  # noqa: E402 - after the worker's signal guard
 
 
 class Channel(queue.Queue[Any]):
@@ -124,6 +129,7 @@ def start(entry: Any, args: Any, jobs: Channel, results: Channel, slot: cancel.S
                 stdout=subprocess.PIPE,
                 env=env,
                 startupinfo=startup,
+                creationflags=cancel.spawn_flags(),  # R2-3: no console Ctrl-C reaches the worker
             )
         finally:
             _winapi.CloseHandle(parent)

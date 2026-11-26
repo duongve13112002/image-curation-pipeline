@@ -76,7 +76,8 @@ class WorkerLane:
             while not self.started and not self.ended:
                 cutoff = bounds.start_cutoff(admitted)
                 if not cancel.wait_due(cancel.publications, cutoff):
-                    self.retire_at = cutoff
+                    # the kill at the start cutoff keeps one exit window to reap (F4c)
+                    self.retire_at = cutoff + bounds.exit_s
                     self.kill()
                     raise GpuPassError(f"unsettled worker {self.wid} during {self.phase}")
             if self.error is not None:

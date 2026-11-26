@@ -17,6 +17,10 @@ BUSY = (4096.0, 8192.0)  # test-only reading: memory a just-exited worker still 
 class ReleaseProbe:
     """TEST DOUBLE of `nvidia-smi`: idle, except during `SLOW_S` after `release()` (the driver still frees VRAM)."""
 
+    # test-only: how long one read may run once started (`NvidiaSmiProbe.allowance_s`, T-GPUSTART fix round 1 D2-2);
+    # the read at the poll deadline needs it like the real probe's query timeout
+    allowance_s = 1.0
+
     def __init__(self) -> None:
         self.busy_until = 0.0
         self.reads = 0

@@ -742,6 +742,10 @@ def test_e1_the_timing_write_runs_once_after_every_shard_of_the_pass_settled(
 class GrowingProbe:
     """test-only `nvidia-smi` probe: GPU 0 idle until `grown`, then 256 MiB above its baseline."""
 
+    # test-only: how long one read may run once started (`NvidiaSmiProbe.allowance_s`, T-GPUSTART fix round 1 D2-2);
+    # the read at the poll deadline needs it like the real probe's query timeout
+    allowance_s = 1.0
+
     def __init__(self) -> None:
         self.grown = False
 

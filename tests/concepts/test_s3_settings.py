@@ -118,11 +118,11 @@ def test_the_gpu_compute_choice_is_a_profile_value() -> None:
         ("concepts.run.score_block", 0, "score_block"),
         ("concepts.run.shard_timeout_s", 0, "shard_timeout_s"),
         ("concepts.run.worker_stop_s", "soon", "worker_stop_s"),
-        # T-GPUSTART: zero, negative, bool, string and a sentinel of each new lifecycle key
+        # T-GPUSTART: zero, negative, bool and string of each new lifecycle key (a sentinel: the test below)
         *(
             (f"concepts.run.{key}", bad, f"concepts.run.{key}")
             for key in ("worker_start_timeout_s", "worker_exit_timeout_s")
-            for bad in (0, -1, True, "soon", Sentinel("deploy_required"))
+            for bad in (0, -1, True, "soon")
         ),
         ("concepts.run.overlap", "yes", "concepts.run.overlap"),
         ("concepts.run.overlap", 1, "concepts.run.overlap"),
@@ -143,6 +143,14 @@ def test_the_gpu_compute_choice_is_a_profile_value() -> None:
 def test_a_bad_value_is_refused_with_its_dotted_key(dotted: str, value: Any, message: str) -> None:
     with pytest.raises(ConceptsConfigError, match=message):
         load(**{dotted: value})
+
+
+@pytest.mark.parametrize("key", ["worker_start_timeout_s", "worker_exit_timeout_s"])
+def test_an_unmeasured_worker_key_loads_and_is_refused_where_s3_builds_its_workers(key: str) -> None:
+    # T-GPUSTART fix round 1 (R2-5): a mode without S3 builds these settings too, so only `run.bounds` refuses it
+    run = load(**{f"concepts.run.{key}": Sentinel("deploy_required")}).run
+    with pytest.raises(ConceptsConfigError, match=rf"concepts\.run\.{key}"):
+        run.bounds(0.3)
 
 
 @pytest.mark.parametrize(

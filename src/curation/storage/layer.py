@@ -347,7 +347,9 @@ class Storage:
         with cancel.publications:
             if self._close_deadline is None:
                 now = time.monotonic()
-                self._close_deadline = min(now, cancel.first_stop() or now) + self.settings.teardown_timeout_s
+                # an observation wait (T-GPUSTART fix round 1, W13): from the observation epoch after a bounded settle
+                origin = cancel.observe_origin()
+                self._close_deadline = min(now, origin or now) + self.settings.teardown_timeout_s
                 if self._authority is not None:
                     self._authority.fenced = True
                 for pool in (self.read_pool, self.write_pool):
@@ -652,9 +654,9 @@ class Storage:
                     bounds.append(self.read_pool.queue_due(head.ticket))
                 elif awaiting is not None:
                     bounds.append(max(awaiting, head.sealed) + window)
-            stop = cancel.first_stop()
-            if stop is not None:
-                bounds.append(stop + teardown)
+            stop_cap = cancel.observe_cutoff(teardown)  # W11b: an observation wait
+            if stop_cap is not None:
+                bounds.append(stop_cap)
             return min(bounds, default=begun + window)  # no unit in force: the wait itself is one
 
         def produce() -> None:
@@ -681,10 +683,10 @@ class Storage:
                                             break
                                         now = time.monotonic()
                                         leave(now)
-                                        stop = cancel.first_stop()
-                                        if stop is not None and now >= stop + teardown:
+                                        stop_cap = cancel.observe_cutoff(teardown)
+                                        if stop_cap is not None and now >= stop_cap:
                                             raise Unsettled(
-                                                f"prefetch admission closed at the stop cutoff {stop + teardown}"
+                                                f"prefetch admission closed at the stop cutoff {stop_cap}"
                                             )
                                         unit = _Load(Ticket("prefetch load"))
                                         pending.append(self.read_pool.enqueue(unit.ticket, timed, item, unit))
@@ -794,9 +796,9 @@ class Storage:
                 if gave_up is not None:
                     cutoff = min(cutoff, gave_up)
                 while not ended:
-                    stop = cancel.first_stop()
-                    if stop is not None:  # read on every wake: a later stop only moves it earlier
-                        cutoff = min(cutoff, stop + teardown)
+                    stop_cap = cancel.observe_cutoff(teardown)
+                    if stop_cap is not None:  # read on every wake: a later stop only moves it earlier
+                        cutoff = min(cutoff, stop_cap)
                     if not cancel.wait_due(cancel.publications, cutoff):
                         self._abandon()
                         raise Unsettled(f"unsettled prefetch release at cutoff {cutoff}")

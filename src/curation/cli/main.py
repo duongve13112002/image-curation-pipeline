@@ -309,7 +309,7 @@ def _hard_end(exc: BaseException, body: Body) -> NoReturn:
     raise AssertionError("unreachable: os._exit returned")  # only a labelled test seam returns
 
 
-def _flush_outputs(deadline: float) -> None:
+def _flush_outputs(deadline: float, *, forced: bool = False) -> None:
     """Everything `_exit` skips: the flush of `sys.stdout` and `sys.stderr` (a stream that goes to a file or a pipe is
     block-buffered, so the outcome lines of a finished run were lost, T-GPUSTART K3) and the `atexit` handler of
     `logging` (N210). One disposable lane per target (T-HANG F1): `logging.shutdown` takes every handler lock and
@@ -319,13 +319,23 @@ def _flush_outputs(deadline: float) -> None:
     command clock (`runtime.teardown_timeout_s`) from now, because a stop clock already spent by a slow teardown
     must not turn the record into a loss (PM decision pending user review). Then the caller exits whether the
     flushes ended, failed or are still held. A flush that ends in time keeps the order record, notices, streams,
-    `logging`, `_exit`."""
-    window = max(deadline, time.monotonic() + (cancel.teardown_seconds() or 0.0))
-    lanes = [
-        Body("curate-flush-stdout", lambda: sys.stdout.flush()),
-        Body("curate-flush-stderr", lambda: sys.stderr.flush()),
-        Body("curate-logging-flush", logging.shutdown),
+    `logging`, `_exit`. On the forced route (`forced`, the third press) the window is `deadline` itself: the forced
+    deadline is the user's ceiling over every link (R2-4). The original streams (`sys.__stdout__`, `sys.__stderr__`)
+    get their own lanes when they differ from the current ones (D2-5)."""
+    window = deadline if forced else max(deadline, time.monotonic() + (cancel.teardown_seconds() or 0.0))
+    # a stream may be None (no console, `pythonw`): it has nothing to flush
+    candidates = [
+        ("stdout", sys.stdout),
+        ("stderr", sys.stderr),
+        ("original-stdout", sys.__stdout__),
+        ("original-stderr", sys.__stderr__),
     ]
+    streams: list[tuple[str, Any]] = []
+    for name, stream in candidates:
+        if stream is not None and all(stream is not s for _, s in streams):
+            streams.append((name, stream))
+    lanes = [Body(f"curate-flush-{name}", stream.flush) for name, stream in streams]
+    lanes.append(Body("curate-logging-flush", logging.shutdown))
     started: list[Body] = []
     for lane in lanes:
         try:
@@ -421,9 +431,10 @@ def _force(notices: cancel.Notices, restore: Callable[[], None], body: Body, *, 
     notices.put("\n".join(lines))
     delivered = notices.drain(deadline)
     if hard:
+        # R2-4 (D2-5): the buffered output of the run is the evidence of what finished before the force: flushed
+        # before the exit record is sealed, and the whole route ends by the forced deadline (the user's ceiling)
+        _flush_outputs(deadline, forced=True)
         _publish_exit(EXIT_FORCED, notices, forced=True, ended=ended, delivered=delivered, deadline=deadline)
-        # the buffered output of the run is the evidence of what finished before the force
-        _flush_outputs(deadline)
         _exit(EXIT_FORCED)
     settled = notices.close(deadline)
     restore()

@@ -265,9 +265,10 @@ class GpuPassSettings:
     profiling_sample_s: float | None
     teardown_timeout_s: float
     worker_stop_s: float
-    # T-GPUSTART (decision 520): worker admission to adoption, and kill or exit to reaped with VRAM back
-    worker_start_timeout_s: float
-    worker_exit_timeout_s: float
+    # T-GPUSTART (decision 520): worker admission to adoption, and kill or exit to reaped with VRAM back. None: the key
+    # still holds its sentinel (fix round 1, R2-5); only a stage that starts GPU workers refuses it (`measured`)
+    worker_start_timeout_s: float | None
+    worker_exit_timeout_s: float | None
     shard_timeout_s: float
     slots: tuple[SlotSpec, ...]
     # `gpu_pass.schedule.mode` (T-030 Part 3). eager: `slots` holds every enabled slot. lazy: `slots` holds the early
@@ -366,8 +367,8 @@ class GpuPassSettings:
                 runtime.get("teardown_timeout_s"), "runtime.teardown_timeout_s", GpuPassConfigError
             ),
             worker_stop_s=_number(gp, "gpu_pass", "worker_stop_s"),
-            worker_start_timeout_s=_number(gp, "gpu_pass", "worker_start_timeout_s"),
-            worker_exit_timeout_s=_number(gp, "gpu_pass", "worker_exit_timeout_s"),
+            worker_start_timeout_s=worker_key(gp, "gpu_pass", "worker_start_timeout_s", GpuPassConfigError),
+            worker_exit_timeout_s=worker_key(gp, "gpu_pass", "worker_exit_timeout_s", GpuPassConfigError),
             shard_timeout_s=_number(gp, "gpu_pass", "shard_timeout_s"),
             slots=early,
             schedule_mode=mode,
@@ -406,11 +407,12 @@ class GpuPassSettings:
 
     @property
     def worker_bounds(self) -> WorkerBounds:
-        """The lifecycle bounds of the S2 workers (T-GPUSTART): never the CPU clock alone."""
+        """The lifecycle bounds of the S2 workers (T-GPUSTART): never the CPU clock alone. A worker key that still
+        holds its sentinel is refused here, by the builder of a stage that starts GPU workers (R2-5)."""
         return WorkerBounds(
-            self.worker_start_timeout_s,
+            measured(self.worker_start_timeout_s, "gpu_pass.worker_start_timeout_s", GpuPassConfigError),
             self.worker_stop_s,
-            self.worker_exit_timeout_s,
+            measured(self.worker_exit_timeout_s, "gpu_pass.worker_exit_timeout_s", GpuPassConfigError),
             self.teardown_timeout_s,
         )
 
@@ -821,6 +823,26 @@ def _get(block: Mapping[str, Any], where: str, key: str, *, allow_none: bool = F
         raise GpuPassConfigError(f"{where}.{key} still holds the sentinel {value.name!r}; set a real value")
     if value is None and not allow_none:
         raise GpuPassConfigError(f"{where}.{key} must not be null")
+    return value
+
+
+def worker_key(block: Mapping[str, Any], where: str, key: str, error: type[ValueError]) -> float | None:
+    """A machine-measured GPU worker key (T-GPUSTART fix round 1, R2-5): a number > 0, or None while it still holds
+    its sentinel (`deploy_required` until measured). A mode that starts no GPU worker builds these settings too, so
+    the sentinel is refused only by `measured`, where S2, S3 or S4 build their bounds; missing or another value is
+    refused here."""
+    if isinstance(block.get(key), Sentinel):
+        return None
+    try:
+        return _number(block, where, key)
+    except GpuPassConfigError as exc:
+        raise error(str(exc)) from None
+
+
+def measured(value: float | None, path: str, error: type[ValueError]) -> float:
+    """The value of a `worker_key`; its sentinel is refused (R2-5: only a stage that starts GPU workers calls this)."""
+    if value is None:
+        raise error(f"{path} still holds its sentinel; a GPU worker stage needs the measured value")
     return value
 
 
