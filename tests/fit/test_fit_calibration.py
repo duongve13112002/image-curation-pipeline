@@ -135,9 +135,11 @@ def test_isotonic_is_a_bounded_monotone_map_that_keeps_the_mean_and_loads_in_the
 
 def test_isotonic_pools_adjacent_violators_to_their_mean() -> None:
     m = fit_isotonic([0.1, 0.2, 0.3, 0.4], [False, True, False, True], min_block_rows=1)
-    # T-KWFIX: between two blocks the lower level holds up to one float below the next block's lowest row (a step)
-    below = [float(np.nextafter(v, 0.0)) for v in (0.2, 0.4)]
-    assert m.y == (0.0, 0.0, 0.5, 0.5, 0.5, 1.0) and m.x == (0.1, below[0], 0.2, 0.3, below[1], 0.4)
+    # T-KWFIX fix round 1: the open range between two blocks holds the level of the two blocks pooled
+    up = [float(np.nextafter(v, 1.0)) for v in (0.1, 0.3)]
+    down = [float(np.nextafter(v, 0.0)) for v in (0.2, 0.4)]
+    assert m.x == (0.1, up[0], down[0], 0.2, 0.3, up[1], down[1], 0.4)
+    assert m.y == (0.0, 1 / 3, 1 / 3, 0.5, 0.5, 2 / 3, 2 / 3, 1.0)
 
 
 @pytest.mark.parametrize(
@@ -151,10 +153,20 @@ def test_isotonic_refuses_one_class_one_raw_value_or_a_raw_outside_the_unit_inte
         fit_isotonic(raw, y, min_block_rows=1)
 
 
-# T-KWFIX: ten rows per raw value, as verbal answers repeat (0.02, 0.05, 0.10...), so every held-out raw of the K-fold choice
-# is also a training raw. With 100 distinct raws each hold-out at the step's edge fell in a raw range without rows, where the
-# map now keeps the lower level (no ramp), and Platt won on those edge rows alone.
+# T-KWFIX: two raw shapes. Continuous (logprob mode): 100 distinct raws, so each K-fold hold-out falls in a raw range
+# without training rows. Repeated (verbal answers 0.02, 0.05, 0.10...): ten rows per raw, so every hold-out is a training raw.
+CONTINUOUS_RAW = [i / 99 for i in range(100)]
 STEP_RAW = [i / 9 for i in range(10) for _ in range(10)]
+
+
+@pytest.mark.parametrize("min_block_rows", [1, 30])
+def test_on_continuous_raws_a_step_is_still_chosen_as_isotonic(min_block_rows: int) -> None:
+    """Review 1 P3-2: under the step gap rule Platt won this case on the edge hold-outs alone; a gap at its neighbours'
+    pooled level keeps the base choice (the pre-T-KWFIX fixture, restored)."""
+    step = [v > 0.5 for v in CONTINUOUS_RAW]
+    solver = {**CHOICE, "isotonic_min_block_rows": min_block_rows}
+    choice = choose_method(CONTINUOUS_RAW, step, folds=4, isotonic_min_per_class=10, **solver)
+    assert choice.method == "isotonic" and choice.cv_brier["isotonic"] < choice.cv_brier["platt"]
 
 
 def test_the_method_choice_is_the_lower_cross_validated_brier_and_a_tie_goes_to_platt() -> None:

@@ -1,6 +1,7 @@
 """T-KWFIX (decision 545): the isotonic map shows its blocks, pools a block below `fit.calibration.isotonic_min_block_rows`
-into its closer neighbour, keeps the lower level across a raw range without rows (a step, no ramp), and a calibrated
-value one rounding error below a cut still counts at the cut (`at_or_above`, `at_or_below`)."""
+into its closer neighbour, holds the pooled level of the two neighbours across a raw range without rows (no ramp, no
+step: fix round 1), and a calibrated value one rounding error below a present cut still counts at the cut
+(`at_or_above`). The rule changes advance the S7, S8 and FIT identities (R-031)."""
 
 from __future__ import annotations
 
@@ -44,15 +45,41 @@ def test_the_blocks_are_reported_with_their_raw_range_rows_and_present_count() -
     assert [b.level for b in m.blocks] == [0.0, 19 / 21, 61 / 62]
 
 
-def test_no_ramp_across_a_raw_range_without_rows_the_lower_level_holds_up_to_the_next_row() -> None:
+def test_a_raw_range_without_rows_holds_the_pooled_level_of_its_two_neighbours() -> None:
     m = fit_isotonic(*KEYWORD_LIKE, min_block_rows=1)
-    # 0.2 lies between the 0.1667 block and the 0.25 row: before T-KWFIX np.interp ramped it to ~0.95
-    assert float(apply_isotonic(m, 0.2)) == 19 / 21
-    assert float(apply_isotonic(m, float(np.nextafter(0.25, 0.0)))) == 19 / 21
-    assert float(apply_isotonic(m, 0.25)) == 61 / 62
-    assert float(apply_isotonic(m, 0.04)) == 0.0  # the gap 0.01-0.07 too
+    # 0.2 lies between the 0.1667 block (19/21) and the 0.25 block (61/62): before T-KWFIX np.interp ramped it to ~0.95
+    pooled = (19 + 61) / (21 + 62)
+    for raw in (float(np.nextafter(0.1667, 1.0)), 0.2, float(np.nextafter(0.25, 0.0))):
+        assert float(apply_isotonic(m, raw)) == pooled, raw
+    assert float(apply_isotonic(m, 0.1667)) == 19 / 21 and float(apply_isotonic(m, 0.25)) == 61 / 62
+    assert float(apply_isotonic(m, 0.04)) == (0 + 19) / (40 + 21)  # the gap 0.01-0.07 too
     reader = parse_calibration(_doc(m))
-    assert reader.calibrate(_key(), 0.2) == 19 / 21
+    assert reader.calibrate(_key(), 0.2) == pooled
+
+
+# the refit's own key (`runs/kwfix/evidence/kwfix-vlmfit`): blocks 80/1 [0.01-0.07] and 40/33 [0.1-0.9], no row between
+OWN_LIKE = _rows((0.01, 50, 1), (0.07, 30, 0), (0.1, 10, 6), (0.9, 30, 27), (0.96, 100, 100))
+
+
+def test_an_unseen_raw_in_a_gap_clears_neither_a_cut_at_the_lower_nor_at_the_upper_level() -> None:
+    """Review 1 P3-1 (R-001): fitted cuts are block levels. With the step (lower level held) raw 0.085 mapped to 1/80,
+    equal to the absent cut fitted at that level, so the gap became absent-eligible by construction."""
+    m = fit_isotonic(*OWN_LIKE, min_block_rows=30)
+    levels = [b.level for b in m.blocks]
+    assert [(b.raw_lo, b.raw_hi, b.rows, b.present) for b in m.blocks] == [
+        (0.01, 0.07, 80, 1),
+        (0.1, 0.9, 40, 33),
+        (0.96, 0.96, 100, 100),
+    ]
+    assert float(apply_isotonic(m, 0.085)) == 34 / 120  # was 1/80 under the step
+    for lower, upper in zip(levels, levels[1:], strict=False):
+        lo_raw = next(b.raw_hi for b in m.blocks if b.level == lower)
+        hi_raw = next(b.raw_lo for b in m.blocks if b.level == upper)
+        for raw in np.linspace(lo_raw, hi_raw, 9)[1:-1]:
+            q = float(apply_isotonic(m, raw))
+            # `q <= absent cut at lower` and `at_or_above(q, present cut at upper)` both fail
+            assert lower < q < upper
+            assert not q <= lower and not at_or_above(q, upper)
 
 
 def test_a_block_below_the_minimum_is_pooled_into_the_closer_neighbour() -> None:
@@ -104,6 +131,11 @@ def test_pooled_maps_stay_monotone_keep_the_mean_and_load_in_the_reader(
     assert all(b >= a for a, b in zip(m.y, m.y[1:], strict=False))
     # pooling keeps the levels strictly increasing (`_pool_small`: no equal neighbours to pool afterwards)
     assert all(b.level > a.level for a, b in zip(m.blocks, m.blocks[1:], strict=False))
+    # a gap lies strictly between its two levels (P3-1)
+    for a, b in zip(m.blocks, m.blocks[1:], strict=False):
+        inside = float(np.nextafter(a.raw_hi, np.inf))
+        if inside < b.raw_lo:
+            assert a.level < float(apply_isotonic(m, inside)) < b.level
     assert float(np.mean(apply_isotonic(m, raw))) == pytest.approx(float(np.mean(y)), abs=1e-9)
     assert parse_calibration(_doc(m)).calibrate(_key(), raw[0]) == float(apply_isotonic(m, raw[0]))
 

@@ -190,9 +190,13 @@ def _pool_small(blocks: list[list[float]], min_rows: int) -> None:
 def fit_isotonic(raw: Any, y: Any, *, min_block_rows: int) -> IsotonicMap:
     """Pool-adjacent-violators on the distinct raw values (equal raws share one weighted mean), then every block with fewer
     than `min_block_rows` rows pooled into a neighbour (`fit.calibration.isotonic_min_block_rows`, T-KWFIX), written as
-    knots: each block gives its lowest and highest raw value at its level. Between two blocks no row lies, so the map does
-    not ramp across that empty range: the lower block's level holds up to the next block's lowest row (an extra knot one
-    float below it). x is strictly increasing, y non-decreasing; `blocks` carries each level's rows for the evidence."""
+    knots: each block gives its lowest and highest raw value at its level. Between two blocks no row lies, so the map
+    extends neither neighbour's level into that empty range (no ramp, no step): from one float above the lower block's
+    highest row to one float below the upper block's lowest row it holds the level of the two blocks pooled,
+    (s_lo + s_hi) / (n_lo + n_hi), strictly between both levels (fix round 1, R-001). A fitted cut is a block level
+    (`cal_cuts` cuts on dev values), so an unseen raw in a gap clears neither a present cut at the upper level nor an
+    absent cut at the lower level: it stays doubt, which is kept. x is strictly increasing, y non-decreasing; `blocks`
+    carries each level's rows for the evidence."""
     if isinstance(min_block_rows, bool) or not isinstance(min_block_rows, int) or min_block_rows < 1:
         raise CalibrationRefused(f"min_block_rows must be an integer of at least 1, not {min_block_rows!r}")
     r, ys = _raw_scores(raw, y)
@@ -211,12 +215,14 @@ def fit_isotonic(raw: Any, y: Any, *, min_block_rows: int) -> IsotonicMap:
     _pool_small(blocks, min_block_rows)
     xs: list[float] = []
     out: list[float] = []
-    for s, c, lo, hi in blocks:
-        if xs:
-            gap_end = float(np.nextafter(lo, -np.inf))
-            if gap_end > xs[-1]:  # the step: the previous level up to one float below this block's lowest row
-                xs.append(gap_end)
-                out.append(out[-1])
+    for k, (s, c, lo, hi) in enumerate(blocks):
+        if k:
+            # the gap's open interior, at the pooled level of its two neighbours; floats the gap does not hold are skipped
+            level = (blocks[k - 1][0] + s) / (blocks[k - 1][1] + c)
+            start, end = float(np.nextafter(xs[-1], np.inf)), float(np.nextafter(lo, -np.inf))
+            for x in (start, end) if start < end else (start,) if start == end else ():
+                xs.append(x)
+                out.append(level)
         for x in (lo,) if lo == hi else (lo, hi):
             xs.append(x)
             out.append(s / c)

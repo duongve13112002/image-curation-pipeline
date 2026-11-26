@@ -122,6 +122,41 @@
 - **What the next agent must do:** explain the `test_t032_fix1_identity` move (a fit key in the S8 identity?) before touching that pin; re-pin the other 23 with old -> new recorded; add tests that kill m6 and m10; rerun only the 5 failing files and the two mutants.
 - **What must not be repeated:** the full 115-file run (25 min plus a 70-minute slot wait), the 8 killed mutants, the negatives listing, the 282 probe calls.
 
+## Fix round 1 (review 1, `.tmp/T-KWFIX/review1-sonnet.md`; decisions 541, 545, 552)
+
+### Step 0: root cause and class audit (S31, source-verified)
+
+- **Root cause P2-1:** the change moved two code rules (S7 `verified`, S8 present cuts through `at_or_above`) and one fit algorithm (block pooling, gap rule, evidence) without advancing the identities that stand for code rules. Each stage keys resume on a hash of profile keys plus a code version; a code-only rule is invisible to the keys.
+- **Class audit, every identity a rule of this change reaches:** (1) S7 `CODE_VERSION` `vlm/stage.py:127` (reads `cuts.at_or_above` at `:761`): bump v5 -> v6. (2) S8 `POLICY_SALT` `decision/settings.py:22` (`policy.py:374, 402`): bump v9 -> v10. (3) FIT `RULE_REVISIONS["vlm"]` `fit/run.py:91` (`fit_isotonic` pooling and gap rule; the view moved only through the new key, so a profile at `min_block_rows` 1 would resume a result of the old map): bump 1 -> 2. Checked and unaffected: `cuts.py` has no other importer (`stage_calibration` re-exports it for S7 only); `fit_isotonic`/`choose_method` are used by the VLM fit only (`fit/vlm.py`); the router, probe, flags and dedup code versions read neither; the S7 calibration reader (`np.interp` on stored knots) is unchanged, and a new map reaches S7 through the artifact digest already in its hash.
+- **Root cause P3-1:** fitted cuts are block levels (`precision_cut`/`recall_cut` pick dev calibrated values, which an isotonic map sends to levels). For a gap between levels L_k < L_k+1, a value strictly between them is reached by no cut fitted at either level beyond what monotonicity already forces; the ramp and the step both differ from that: the step equals L_k, so an absent cut at L_k (own: 0.0125) takes the whole gap; the ramp touches both levels at the gap ends. Plan: the gap holds the pooled level of its two neighbours, (s_k + s_k+1) / (n_k + n_k+1), strictly between them (doubt: kept, R-001), far from both levels for rounding.
+- **P3-2 plan:** (progress below) restore the continuous fixture (`i / 99`) as its own test of the real logprob case; keep `STEP_RAW` for the repeated (verbal) case; record choice counts on the dev rows of the refit for base ramp, step and the new gap rule.
+
+### Fix round 1 progress
+
+- P3-2 counts (`.tmp/T-KWFIX/choice.py`, dev rows only, stops before the fit; `runs/kwfix/kwfix-choice.txt`): own (831 dev, 37 raws), candidate (1948, 55), keyword (709, 44): isotonic under base ramp, step and pooled gap level, 3 of 3 each. CV Brier isotonic own 0.01241 / 0.0115 / 0.01161, keyword 0.05594 / 0.0578 / 0.05729 (Platt 0.02264, 0.06571).
+- Built: gap rule (`fit/calibration.py`), the three bumps, tests (S7 `test_s7s_stage.py`, S8 `test_t032_fix1_identity.py` with `E2E_STAGE` `e4025a53...` (v9, kept as `E2E_STAGE_V9`) -> `d1fbd77f...` (v10, `.tmp/T-KWFIX/s8pin.py`), FIT `test_fit_cal_fits.py`), continuous fixture restored, docs (VLM_VERIFIER_RULES item 6, S7-vlm, implementation-notes). First run of the 4 core files: 123 passed. Next: the 167-file set in 6 chunks.
+- Checks (all through `test_slot.py`, 1 slot; free RAM 10.3-15.9 GiB, commit 18.6-26.2 GiB): the 167 files (115 of Part 2 plus every importer of `fit.run`, `fit.calibration`, `decision`, `vlm.stage`; `.tmp/T-KWFIX/fr1-all.txt`, 13 chunks, logs `c00`-`c11.log`): 2 failures, both expected pins, re-pinned, then the 2 files rerun `100 passed`; every other chunk passed (first full pass: 5,456 passed, 2 failed, 8 skipped). Re-pins: `test_s8_settings.py` S8 numeric hash `04a3776b...` -> `a1a56861...` (salt v10); `test_noise_other_pins.py` `fit_result.json` `2b373b69...` -> `ca29cbb4...`, `fit_evidence.md` `50986f5a...` -> `09566ebf...` (the isotonic `cv_brier`; probe `rev1plug.py`: with `RULE_REVISIONS["vlm"]` back at 1 the same two digests move, so the gap rule, not the revision, moves them; all 12 tables and curves byte-equal). Two runs were killed by my 590 s bound after a slot wait (`c00` of the 6-chunk split, `c05`), rerun in smaller chunks; nothing left running.
+- Mutants (`.tmp/T-KWFIX/mut/run_mutants.py`, scratch copies, `mutants.log`): **8 of 8 killed**: reviewer mA, mB, mC; m11 gap back to the step, m12 gap at the upper level, m13 `CODE_VERSION` v5, m14 `POLICY_SALT` v9, m15 `RULE_REVISIONS["vlm"]` 1 (m13-m15 are also the red runs of the three identity tests).
+- ruff check: "All checks passed!"; ruff format --check: "11 files already formatted" (after 4 hand fixes); mypy win32 and linux, 4 changed source files: "Success: no issues found in 4 source files" (both).
+- Cleanup: `bt`, `t`, `mypyc` and the mutant copies removed (the reviewer's `mut/mA-mC` copies too, rebuilt and rerun above). Kept: `choice.py`, `s8pin.py`, `rev1plug.py`, `fr1.sh`, `lint.sh`, logs. Not mine: `scr/` (27 MB, earlier turns).
+
+### Fix round 1 Configuration audit delta
+
+| Value | Change | Test | Class |
+|---|---|---|---|
+| gap level of the isotonic map | pooled level of the two neighbour blocks (was the lower level) | `test_an_unseen_raw_in_a_gap_clears_neither...`, `test_a_raw_range_without_rows_holds...`, Hypothesis gap check; m11, m12 killed | protocol-bound (map form, no setting) |
+| S7 / S8 / FIT identities | `vlm_stage.v6`, `decisions.policy.v10`, `RULE_REVISIONS["vlm"]` 2 | three identity tests; m13-m15 killed | protocol-bound / artifact-bound |
+| `fit.calibration.isotonic_min_block_rows` | none (rows above corrected) | continuous fixture at 1 and 30 | configurable |
+
+### Fix round 1 labels
+
+- **Current status:** review 1 findings fixed: P2-1 (three identities bumped, red-first via m13-m15, re-pinned with old/new), P3-1 (gap holds the pooled neighbour level: no gap raw is absent- or present-eligible beyond monotonicity), P3-2 (continuous fixture restored at min rows 1 and 30; choice counts 3/3 isotonic under all three rules on dev rows), P3-3 (stale rows corrected), P3-4 (VLM_VERIFIER_RULES item 6, S7-vlm, implementation-notes). Tests, mutants, lint, mypy green.
+- **What was already done:** this round's checks above; Part 1 and Part 2 below.
+- **What the next agent must do:** re-review the delta only. PM: the refit evidence `runs/kwfix/evidence/kwfix-vlmfit` was made with the step map; test rows can fall in gaps, so its test numbers under the new rule are `not_run` (a refit reads cal test again: PM decision); the decision 552 judging of `runs/kwfix/kw-negatives-dev.csv` is still open.
+- **What must not be repeated:** the 167-file run, the 8 mutants, the choice-count probe, the pin probes.
+
+## Results (cal side, conditional development evidence; the fit read cal test once; held-out not read; no GPU)
+
 ## Results (cal side, conditional development evidence; the fit read cal test once; held-out not read; no GPU)
 
 Built: `fit_isotonic(..., min_block_rows)` with block pooling, gap steps and `blocks` evidence; `choose_method(..., isotonic_min_block_rows)`; new key `fit.calibration.isotonic_min_block_rows` (model, schema, example 30, `CalSettings`); fit evidence `counts.keys.<key>.isotonic_blocks` plus table `vlm_isotonic_blocks`; new module `curation/cuts.py` `at_or_above` (CUT_TOLERANCE 1e-9), used at `vlm/stage.py` keyword `verified` and at `decision/policy.py` own and candidate present cuts. Absent cuts stay exact `<=` (R-001: a tolerance there would add removals).
@@ -141,19 +176,20 @@ Refit blocks (dev; `runs/kwfix/evidence/kwfix-vlmfit/fit_result.json`; `.tmp/T-K
 ## Checks
 
 - pytest (through `test_slot.py`): `test_kwfix_isotonic.py`, `test_fit_calibration.py`, `test_vlmmaptie.py`, `test_fit_cal_fits.py`, `test_vlmfit2_identity.py`: 155 passed and 2 failed, then the 2 fixtures were fixed (`STEP_RAW`, repeated raws: with 100 distinct raws every CV hold-out at the step edge fell in a gap) and `test_fit_calibration.py` exited 0.
-- `not_run` (budget): importers of `policy.py`, `stage.py`, `stage_calibration.py`, `cal_settings.py` (tests/decision, tests/vlm); configs sweep; digest pins (the isotonic knots change, so fit pins may move); `test_config_key_effect`; `tests/profile/test_validation.py` (needs a case row for the new key); mutants (0 of about 8).
-- ruff check: `Found 1 error.` ruff format --check: `4 files would be reformatted, 8 files already formatted`. Both open: tracked files are changed only with Edit/Write, and the budget is spent. mypy win32 and linux: `Success: no issues found in 5 source files`.
+- Part 1 state, closed in Part 2 (step 3: importers, configs sweep, digest pins, `test_config_key_effect`, `test_validation.py` ran; mutants 9 of 9 applicable killed; ruff and format clean) and re-run in Fix round 1 (below).
 
 ## Configuration audit
 
 | Value | Path | Validation | Example/profile | Override / refusal test | Class |
 |---|---|---|---|---|---|
-| minimum rows per isotonic block | `fit.calibration.isotonic_min_block_rows` | `integer(min=1)` (model), schema, `_int(...,1)`, `fit_isotonic` refuses < 1 / bool / float | example 30; `runs/kwfix/kw-cal.yaml`, `kw-fit.yaml` 30 | override: `test_a_block_below_the_minimum...` (1 vs 30); refusal: `test_the_minimum_block_rows_must_be_a_positive_integer`; profile refusal seen live (`missing key`); `test_validation.py` row `not_run` | configurable |
+| minimum rows per isotonic block | `fit.calibration.isotonic_min_block_rows` | `integer(min=1)` (model), schema, `_int(...,1)`, `fit_isotonic` refuses < 1 / bool / float | example 30; `runs/kwfix/kw-cal.yaml`, `kw-fit.yaml` 30 | override: `test_a_block_below_the_minimum...` (1 vs 30); refusal: `test_the_minimum_block_rows_must_be_a_positive_integer`; profile refusal seen live (`missing key`); `test_validation.py` override (5) and refusal (0, 1.5), passed (Part 2); `CalSettings` override (7) and refusal (missing, 0) | configurable |
+| gap level | pooled level of the two neighbour blocks in `fit_isotonic` (Fix round 1) | n/a | n/a | `test_an_unseen_raw_in_a_gap_clears_neither...`, `test_a_raw_range_without_rows_holds_the_pooled_level...`, Hypothesis gap check | protocol-bound (map form) |
+| identities | S7 `CODE_VERSION` v6, S8 `POLICY_SALT` v10, FIT `RULE_REVISIONS["vlm"]` 2 (Fix round 1) | n/a | n/a | `test_kwfix_the_verified_rule_change_moves_the_s7_stage_hash`, `test_kwfix_the_present_cut_rule_change_moves_the_s8_stage_hash`, `test_kwfix_a_vlm_shard_stored_under_the_old_isotonic_rule_is_recomputed` | protocol-bound / artifact-bound |
 | cut tolerance | `curation/cuts.py` `CUT_TOLERANCE` 1e-9 | n/a | n/a | `test_a_value_one_rounding_error_below_the_cut...`, Hypothesis Platt test | safety-bound |
-| gap step knot | `np.nextafter(lo, -inf)` in `fit_isotonic` | n/a | n/a | `test_no_ramp_across...` | protocol-bound (map form) |
+| gap knots | `np.nextafter(hi, +inf)` and `np.nextafter(lo, -inf)` in `fit_isotonic` (Fix round 1; was the step knot) | n/a | n/a | `test_isotonic_pools_adjacent_violators_to_their_mean` | protocol-bound (map form) |
 | probe fraction, budget | existing keys | existing | `runs/kwfix/kw-collect.yaml` 0.095 / 9,960 | live: 282 sent, ledger at 9,960 | configurable |
 
-## Labels
+## Labels (Part 1, superseded by Part 2 and Fix round 1)
 
 - **Current status:** code built; the fit tests named above are green; lint/format open; refit done; keyword cut `not_run` (top level 0.9897 < 0.99); H2 decide `not_run`. STOP at the step budget.
 - **What was already done:** copy, pre-count, 282 paid probe calls, red-first tests, build, refit with block evidence.
