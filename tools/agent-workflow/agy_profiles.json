@@ -1,8 +1,8 @@
 {
-  "_comment": "Antigravity (agy) worker roles for cli_worker.py --backend agy (T-AGYPEER, decisions 477, 478, 482, 484). Validated by agy_backend.load_agy_config; every field is required. Model identifiers were listed by `agy models` on agy 1.5.16 (2026-11-24) and re-listed unchanged on 1.5.17 (2026-11-25, T-AGYVER); the tool and hook contract was re-measured on 1.5.17 (probe log in tasks/active/T-AGYVER.md); a model outside allowed_models is refused. Roles do QA, docs checks and approach notes only, no builds (decision 477). run_command: a command passes only as one of `prefixes` followed by tokens that are each one of `flags` (a subset of agy_guard.READ_ONLY_FLAGS) or an existing test file or folder below one of `test_roots`; every other option is denied (agy_guard.check_command).",
+  "_comment": "Antigravity (agy) worker roles for cli_worker.py --backend agy (T-AGYPEER, decisions 477, 478, 482, 484). Validated by agy_backend.load_agy_config; every field is required. Model identifiers were listed by `agy models` on agy 1.5.16 (2026-11-24) and re-listed unchanged on 1.5.17 (2026-11-25, T-AGYVER) and 1.5.18 (2026-11-26, T-AGYVER2); the tool and hook contract was re-measured on 1.5.17 and 1.5.18 (probe logs in tasks/active/T-AGYVER.md, tasks/active/T-AGYVER2.md); a model outside allowed_models is refused. Roles do QA, docs checks and approach notes only, no builds (decision 477). run_command: a command passes only as one of `prefixes` followed by tokens that are each one of `flags` (a subset of agy_guard.READ_ONLY_FLAGS) or an existing test file or folder below one of `test_roots`; every other option is denied (agy_guard.check_command).",
   "schema_version": 1,
   "agy": {
-    "tested_version": "1.5.17",
+    "tested_version": "1.5.18",
     "hook_timeout_seconds": 20,
     "hook_deadline_seconds": 10,
     "max_concurrent_jobs": 2,
