@@ -782,3 +782,46 @@ Same procedure as "READY FOR GPU (kill-path rerun)" with approval `gpustart-kill
 - **What was already done:** root-cause trace to the command-thread `except Exception` sites; class audit; fix at `rows.describe` and the `run_mode` close handler; red and green runs above.
 - **What the next agent must do:** review the delta; run the non-cli importers and 3-6 mutants (remove each `cancel.Cancelled` catch; route the close `Cancelled` to `oc.failed`); PM runs t10-t12 and purges `.tmp/T-GPUSTART/kp2a kp2b kp2c` base temps.
 - **What must not be repeated:** the static search for `Cancelled` sources in `storage/`, `cli/`, `teardown.py`, `gpu_pass/custody.py` (results above); the `tests/cli` + `tests/gpu_pass` green run on these `src` bytes.
+
+## Kill-path round 2, turn 2 (2026-11-27; head `04b57044`; QA feedback: close the `not_run` checks)
+
+Live (PM): t10-t12 exit 3, S0/S1 facts line `committed rows unavailable (Cancelled: storage operation cancelled)`: **t07 hit the facts site** (`rows.describe`), not the close.
+
+### 1. Turn-1 gaps
+
+- Tests added (`tests/cli/test_gpustart_killpath2.py`): a genuine `KeyboardInterrupt` still leaves `rows.describe` and the command when raised in the close (so the over-catch mutants can be killed). On the final bytes: 5 passed (the last edit moved one comment only).
+- Mutants (`.tmp/T-GPUSTART/kp2_mut.py`; scratch copy of `src`, about 4 MB each, removed after each; `-o pythonpath=<scratch src>` because `pyproject.toml` sets `pythonpath = ["src"]`; results `.tmp/T-GPUSTART/kpm/results.txt`): m1 describe catches `Exception` only KILLED (2 failed: facts, both; this is the facts-case red that was `not_run` in turn 1); m2 describe catches `BaseException` KILLED (1); m3 close catches `Exception` only KILLED (2); m4 close catches `BaseException` KILLED (1); m5 close `Cancelled` routed to `oc.failed` KILLED (2). **5 of 5 killed.**
+- Non-cli importers of `curation.cli` (22 test files; `tests/hang_*_child.py` are helpers, run by `test_hang_bounds`), `-n 2`, base temp `.tmp/T-GPUSTART/s`: part 1 (12 files) 182 passed, 1 failed `test_reference_listing::test_names_change` (key path 261 characters); serial rerun 1 passed. Part 2 (`tests/concepts`, 10 files) 82 passed, 5 failed (`test_info_tree` x4, `test_reference_discovery::test_unusable_refs`; key paths 260-262 characters); the two files serially: 31 passed.
+- `test_shared_preparation` (4 failures of turn 1): **environment, Windows path length**, not caused by the change and not flaky logic. Evidence: `-n 2` at the turn-1 base temp `.tmp/T-GPUSTART/kp2b/b`: `StorageKeyError: the path for key 'shards/…/gpu_pass/…' is 260 characters, over the Windows limit of 259` (`storage/keys.py:193`, the project's own refusal); the same file at the shorter base temp `.tmp/T-GPUSTART/s`, `-n 2`: 21 passed. Shared with the changed modules: nothing but the run (base-temp prefix plus the xdist `popen-gwN` folder, which lengthens every data-root path); no port, slot or timing dependency. Same class as gpB and gD1 of code fix round 1.
+
+### 2. Kill-path samples and decision 445
+
+Recorded in `runs/gpustart/measure.md` ("Kill-path round 2") and N217 limit 1. S2 reap + VRAM return per run 0.406 / 0.437 / 0.188 s; rule max + range = 0.686, rounded **0.7 s**; with the PM rule (+ dev `poll_s` 10) **10.7 s**. `gpu_pass.worker_exit_timeout_s` **12.3 holds** (no change). S3 skipped on every stop run: S3 kill-path reap `not_run`; `concepts.run.worker_exit_timeout_s` 11.0 rests on normal-close samples only.
+
+### 3. Driver (test-only tooling, `.tmp/T-GPUSTART/drive.py`)
+
+New `parse_skipped`: a `STAGES` entry whose headline is `<stage>: skipped…` is recorded in `rec["skipped"]` and not counted missing; a stage that ran, or has no headline, without a durations line stays missing (exit 3). Offline check on the recorded logs (`drive_probe.py`): t01, t10, t11, t12 skipped `['S3 concepts']`, missing `[]`; t07 skipped `[]`, missing `['S2 gpu_pass', 'S3 concepts']` (still a defect run).
+
+### 4. Docs at acceptance
+
+The list (build part 2) was written in the finish round (F5): `docs/gpu-execution.md`, `docs/stages/S2-gpu-pass.md`, `S3-concept-scores.md`, `docs/execution.md`, `contracts/README.md`, `docs/run-guide.md`, `docs/implementation-notes.md`, N137, N210, N217 and its index row, `tests/unbounded_waits.json`. Written now (this round's facts): `docs/execution.md` stop table, press 1 (summary and close after the stop stay in the report); `docs/implementation-notes.md` T-GPUSTART item (1) kill-path numbers and new item (9) (the fix, rejected `_run` mapping); N217 limit 1 (t10-t12 samples, rule, t07); `docs/note/README.md` N217 row; `docs/gpu-execution.md` worker-bounds sentence. Remaining: none known; `contracts/README.md` unchanged (no data shape changed).
+
+### 5. Lint (changed files)
+
+`ruff check` test file, `kp2_mut.py`, `drive_probe.py`: "All checks passed!"; `ruff check --select E9,F` `drive.py`: "All checks passed!"; `ruff format --check` test file: "1 file already formatted" (after one reformat edit); mypy win32 test file: "Success: no issues found in 1 source file". `src` unchanged this turn (turn-1 lint stands). `eol_check` not run (`not_run`, budget).
+
+### Configuration audit (delta)
+
+No key, default or profile byte changed; no `src/` change. New literals: 30 s helper bound and the `CANCELLED` text (test-only); driver `STAGES` unchanged (protocol-bound). Decision 445 applied to the kill-path samples: no value change.
+
+### Noticed, not done
+
+- Windows path length under `-n 2` breaks about 10 tests at any base temp inside this worktree (`.tmp/worktrees/gpustart/.tmp/T-GPUSTART/…`); a shorter project-level base temp would avoid it.
+- Base temps `kp2a kp2b kp2c s` under `.tmp/T-GPUSTART/` left for the PM purge (`purge_tmp.py`; no link followed).
+
+### Four labels
+
+- **Current status:** all turn-1 `not_run` items closed (mutants 5/5 killed, importers green except path-length failures that pass serially, `test_shared_preparation` explained); samples recorded; 12.3 holds; driver fixed; docs written. STOPPED for merge review.
+- **What was already done:** the items above; t10-t12 live by the PM.
+- **What the next agent must do:** delta review (tests, driver, docs); PM purges the base temps and merges.
+- **What must not be repeated:** the mutants, the importer runs, the path-length experiment, the decision 445 computation.

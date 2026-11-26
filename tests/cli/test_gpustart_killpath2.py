@@ -82,3 +82,31 @@ def test_a_cancelled_storage_operation_after_the_stop_is_an_interruption_not_a_c
     if "facts" in raised:
         assert "committed rows unavailable (Cancelled: storage operation cancelled)" in out, out
     assert pending() is None and not cancel.active()
+
+
+def test_the_facts_line_lets_a_genuine_interrupt_leave(monkeypatch: pytest.MonkeyPatch) -> None:
+    def interrupt(*a: Any, **k: Any) -> Any:  # labelled double: a real Ctrl-C delivered inside the read
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(rows_mod, "committed_rows", interrupt)
+    with pytest.raises(KeyboardInterrupt) as info:
+        rows_mod.describe(object(), ["decode"])
+    assert type(info.value) is KeyboardInterrupt
+
+
+def test_a_genuine_interrupt_from_the_close_still_leaves_the_command(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile = write_child(root, {"runtime.parallel_stages": True, "runtime.teardown_timeout_s": 0.3})
+    real_close = Storage.close
+
+    # labelled double: a real Ctrl-C in the close
+    def close(self: Storage, run_id: str | None = None) -> None:
+        real_close(self, run_id)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(Storage, "close", close)
+    with pytest.raises(KeyboardInterrupt) as info:
+        main(argv(root, profile), runners=make_runners(Calls()))
+    assert type(info.value) is KeyboardInterrupt
+    assert pending() is None and not cancel.active()
