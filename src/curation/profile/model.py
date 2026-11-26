@@ -1350,6 +1350,8 @@ def build_profile_spec() -> Obj:
                 ),  # largest Newton step at which a fit counts as converged
                 cv_folds=integer(min=2),  # folds of the Platt-or-isotonic choice (S7)
                 isotonic_min_per_class=integer(min=1),  # fewer items of a class: Platt only
+                # T-KWFIX: an isotonic level with fewer rows is pooled into its closer neighbour (a design setting, not fitted)
+                isotonic_min_block_rows=integer(min=1),
                 reliability_bins=integer(min=2),  # equal-width bins of the reliability table and the ECE
                 bootstrap_resamples=integer(
                     min=1

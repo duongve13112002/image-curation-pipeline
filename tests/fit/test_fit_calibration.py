@@ -31,6 +31,8 @@ from curation.fit.pairs import calibration_key_of
 from curation.vlm.stage_calibration import parse_calibration
 
 SOLVER: dict[str, Any] = {"l2": 1e-3, "max_iter": 100, "tolerance": 1e-9}
+# T-KWFIX: plain pool-adjacent-violators levels
+CHOICE: dict[str, Any] = {**SOLVER, "isotonic_min_block_rows": 1}
 scores = st.lists(st.floats(0, 1, allow_nan=False), min_size=4, max_size=40)
 
 
@@ -122,7 +124,7 @@ def test_isotonic_is_a_bounded_monotone_map_that_keeps_the_mean_and_loads_in_the
     raw, y = [p[0] for p in points], [p[1] for p in points]
     if all(y) or not any(y) or len(set(raw)) < 2:
         return
-    m = fit_isotonic(raw, y)
+    m = fit_isotonic(raw, y, min_block_rows=1)
     assert all(b > a for a, b in zip(m.x, m.x[1:], strict=False))
     assert all(b >= a for a, b in zip(m.y, m.y[1:], strict=False)) and 0 <= m.y[0] and m.y[-1] <= 1
     assert float(np.mean(apply_isotonic(m, raw))) == pytest.approx(float(np.mean(y)), abs=1e-9)
@@ -132,8 +134,12 @@ def test_isotonic_is_a_bounded_monotone_map_that_keeps_the_mean_and_loads_in_the
 
 
 def test_isotonic_pools_adjacent_violators_to_their_mean() -> None:
-    m = fit_isotonic([0.1, 0.2, 0.3, 0.4], [False, True, False, True])
-    assert m.y == (0.0, 0.5, 0.5, 1.0) and m.x == (0.1, 0.2, 0.3, 0.4)
+    m = fit_isotonic([0.1, 0.2, 0.3, 0.4], [False, True, False, True], min_block_rows=1)
+    # T-KWFIX fix round 1: the open range between two blocks holds the level of the two blocks pooled
+    up = [float(np.nextafter(v, 1.0)) for v in (0.1, 0.3)]
+    down = [float(np.nextafter(v, 0.0)) for v in (0.2, 0.4)]
+    assert m.x == (0.1, up[0], down[0], 0.2, 0.3, up[1], down[1], 0.4)
+    assert m.y == (0.0, 1 / 3, 1 / 3, 0.5, 0.5, 2 / 3, 2 / 3, 1.0)
 
 
 @pytest.mark.parametrize(
@@ -144,23 +150,39 @@ def test_isotonic_refuses_one_class_one_raw_value_or_a_raw_outside_the_unit_inte
     raw: list[float], y: list[bool]
 ) -> None:
     with pytest.raises(CalibrationRefused):
-        fit_isotonic(raw, y)
+        fit_isotonic(raw, y, min_block_rows=1)
+
+
+# T-KWFIX: two raw shapes. Continuous (logprob mode): 100 distinct raws, so each K-fold hold-out falls in a raw range
+# without training rows. Repeated (verbal answers 0.02, 0.05, 0.10...): ten rows per raw, so every hold-out is a training raw.
+CONTINUOUS_RAW = [i / 99 for i in range(100)]
+STEP_RAW = [i / 9 for i in range(10) for _ in range(10)]
+
+
+@pytest.mark.parametrize("min_block_rows", [1, 30])
+def test_on_continuous_raws_a_step_is_still_chosen_as_isotonic(min_block_rows: int) -> None:
+    """Review 1 P3-2: under the step gap rule Platt won this case on the edge hold-outs alone; a gap at its neighbours'
+    pooled level keeps the base choice (the pre-T-KWFIX fixture, restored)."""
+    step = [v > 0.5 for v in CONTINUOUS_RAW]
+    solver = {**CHOICE, "isotonic_min_block_rows": min_block_rows}
+    choice = choose_method(CONTINUOUS_RAW, step, folds=4, isotonic_min_per_class=10, **solver)
+    assert choice.method == "isotonic" and choice.cv_brier["isotonic"] < choice.cv_brier["platt"]
 
 
 def test_the_method_choice_is_the_lower_cross_validated_brier_and_a_tie_goes_to_platt() -> None:
-    raw = [i / 99 for i in range(100)]
+    raw = STEP_RAW
     step = [v > 0.5 for v in raw]  # a step: isotonic reproduces it, Platt cannot
-    choice = choose_method(raw, step, folds=4, isotonic_min_per_class=10, **SOLVER)
+    choice = choose_method(raw, step, folds=4, isotonic_min_per_class=10, **CHOICE)
     assert choice.method == "isotonic" and choice.cv_brier["isotonic"] < choice.cv_brier["platt"]
-    small = choose_method(raw, step, folds=4, isotonic_min_per_class=60, **SOLVER)
+    small = choose_method(raw, step, folds=4, isotonic_min_per_class=60, **CHOICE)
     assert small.method == "platt" and "isotonic" in small.skipped and small.isotonic is None
 
 
 def test_isotonic_is_eligible_at_exactly_the_per_class_minimum() -> None:
-    raw = [i / 99 for i in range(100)]
+    raw = STEP_RAW
     step = [v > 0.5 for v in raw]  # 50 present and 50 absent
-    assert choose_method(raw, step, folds=4, isotonic_min_per_class=50, **SOLVER).method == "isotonic"
-    assert "isotonic" in choose_method(raw, step, folds=4, isotonic_min_per_class=51, **SOLVER).skipped
+    assert choose_method(raw, step, folds=4, isotonic_min_per_class=50, **CHOICE).method == "isotonic"
+    assert "isotonic" in choose_method(raw, step, folds=4, isotonic_min_per_class=51, **CHOICE).skipped
 
 
 def test_one_class_too_small_on_either_split_is_reported_and_a_test_failure_is_unconfirmed() -> None:
@@ -187,9 +209,9 @@ def test_one_class_too_small_on_either_split_is_reported_and_a_test_failure_is_u
 
 def test_the_method_choice_refuses_one_class_and_bad_folds() -> None:
     with pytest.raises(CalibrationRefused, match="one class"):
-        choose_method([0.1, 0.9], [True, True], folds=2, isotonic_min_per_class=1, **SOLVER)
+        choose_method([0.1, 0.9], [True, True], folds=2, isotonic_min_per_class=1, **CHOICE)
     with pytest.raises(CalibrationRefused, match="folds"):
-        choose_method([0.1, 0.9], [True, False], folds=1, isotonic_min_per_class=1, **SOLVER)
+        choose_method([0.1, 0.9], [True, False], folds=1, isotonic_min_per_class=1, **CHOICE)
 
 
 # ---- reliability and ECE --------------------------------------------------------------------------------------------

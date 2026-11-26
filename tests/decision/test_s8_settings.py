@@ -280,7 +280,9 @@ def test_numeric_stage_hash_matches_94a11e0() -> None:
     # `sha256:ed72a29c1bcf9791ae9ca8e838f9e62b9eee76d2257e674b755fe8ed4a9aefb7`), so a v7 decision never resumes. This
     # move is deliberate: the salt alone changed, no S8 setting did.
     # v9 (decision 397): S8 gives user-only removals their own reason code.
-    assert settings().stage_hash == "sha256:04a3776bce66020ade36c0a8acb04260309009407c53f1dcc90b0e90272967b2"
+    # v10 (T-KWFIX): the present cuts count a value one rounding error below the cut at the cut (`cuts.at_or_above`);
+    # was v9 `sha256:04a3776bce66020ade36c0a8acb04260309009407c53f1dcc90b0e90272967b2`, so a v9 decision never resumes
+    assert settings().stage_hash == "sha256:a1a56861f0af022fef6e3ece3226044ef4298a887c88eb84cf7fc43b36a76e3a"
 
 
 def test_unfitted_router_absent_cut_loads() -> None:

@@ -2180,6 +2180,7 @@
             "tolerance",
             "cv_folds",
             "isotonic_min_per_class",
+            "isotonic_min_block_rows",
             "reliability_bins",
             "bootstrap_resamples",
             "ece_max"
@@ -2190,6 +2191,7 @@
             "tolerance": {"type": "number", "exclusiveMinimum": 0},
             "cv_folds": {"type": "integer", "minimum": 2},
             "isotonic_min_per_class": {"type": "integer", "minimum": 1},
+            "isotonic_min_block_rows": {"type": "integer", "minimum": 1},
             "reliability_bins": {"type": "integer", "minimum": 2},
             "bootstrap_resamples": {"type": "integer", "minimum": 1},
             "ece_max": {

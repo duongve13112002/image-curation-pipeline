@@ -88,7 +88,9 @@ RULE_REVISIONS: dict[str, int] = {
     # router 6 = T-P3BATCH2 item 6: the artifact `identity.reference_ann` is recorded when the toggle is on
     "router": 6,
     "external": 1,  # T-CANDEXT: the frozen-head external fit of the candidate-strong cut (external.py)
-    "vlm": 1,
+    # vlm 2 = T-KWFIX: isotonic blocks below `fit.calibration.isotonic_min_block_rows` pooled, a gap holds its neighbours'
+    # pooled level (no ramp), and the `vlm_isotonic_blocks` evidence
+    "vlm": 2,
 }
 RESULTS_FILE = "results.json"
 
