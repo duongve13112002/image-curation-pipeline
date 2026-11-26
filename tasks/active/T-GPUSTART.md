@@ -264,7 +264,7 @@ Same procedure as the K-round, from the main root with `PYTHONNOUSERSITE=1`, `PY
 | `docs/note/README.md` | both rows in number order: N216 (main) then N217 (branch) |
 | `tests/profile/test_t030p3_schedule_profile.py` | legacy check deletes both key groups (the four GPU lifecycle keys and the two T-VLMCAL keys); `WITH_CLOCKS` re-measured on the merged tree with `python -B -m curation.profile <file> --project-root .`: example `227f3563…`, dev `fbdc1b8a…`, server `7ad256b0…`, e2elarge `8fd5efda…`; comment updated |
 
-Tests of the merge: **not_run**. Three runs through `test_slot.py` hit the tool limit with no result: the slot limit is 1 (`test-slots/max`) and other sessions held slot 0; run 3 (3 files) never started in 400 s (no basetemp created). The set to run after staging: the importers of `profile/reads.py`/`waits.py` (12 files), the `configs/` sweep (28 files), the digest-pin suites (`concepts/test_s3_stage`, `decision/test_s8_settings`, `dedup/test_crop_off_path_pins`, `dedup/test_storage_inputs`, `gpu_pass/test_gpu_pass`, `ground_truth/test_gold_references`, `router/test_s6_refann`, `vlm/test_answer_modes`). `test_config_key_effect`, `test_evidence_hash_scopes`, `test_json_depth`: absent from `tests/` (named only in `tools/agent-workflow/brief_lint.py`).
+Tests of the merge: **not_run**. Three runs through `test_slot.py` hit the tool limit with no result: the slot limit is 1 (`test-slots/max`) and other sessions held slot 0; run 3 (3 files) never started in 400 s (no basetemp created). The set to run after staging: the importers of `profile/reads.py`/`waits.py` (12 files), the `configs/` sweep (28 files), the digest-pin suites (`concepts/test_s3_stage`, `decision/test_s8_settings`, `dedup/test_crop_off_path_pins`, `dedup/test_storage_inputs`, `gpu_pass/test_gpu_pass`, `ground_truth/test_gold_references`, `router/test_s6_refann`, `vlm/test_answer_modes`). `tests/profile/test_config_key_effect.py` exists (corrected in code fix round 1, review 2 item 4); `test_evidence_hash_scopes`, `test_json_depth`: absent from `tests/` (named only in `tools/agent-workflow/brief_lint.py`).
 
 Revision run (2026-11-26, after the PM staged the four files): chunk c1 (`test_t030p3_schedule_profile`, `test_gpustart_profile`, `test_vlmcal_binding`, `test_wait_limits`, `-n 2`) waited about 4 min for the slot (holder PID 61204, main root), then ran 121 tests passed (dots, 0 failures shown) until **xdist worker gw1 went down ("node down: Not properly terminated"; one `F` for the crashed test, its replacement worker failed with `OSError: [Errno 22] Invalid argument`) and the run hung until the 570 s tool cut** (rc 124; no process left, checked by command line). The crashing test is not named (`-q`). The `-v` rerun c2 waited all 570 s for the slot (holder PID 62752, another session's pytest in the main root, since 01:44:41) and never started. **Everything else in the list: `not_run`** (slot busy past 15 min, brief rule). Next: rerun c1 with `-v` (or `-p no:xdist`) to name the crash before anything else; then the rest of the list in about 4 chunks.
 
@@ -371,7 +371,7 @@ Class: W1, W2, W3/W4, W6, W7, W11, W13 (R2-1, R2-6, R2-2, F4c, DR1-C1) are one c
 | W2 graceful | `run.py:897` | K: earliest(entry + `stop_s`, first_stop + C), recomputed each wake |
 | W3 start kill | `custody.py:78` | K: start cutoff; `retire_at = cutoff + exit_s` |
 | W4 reap, relay, release | `run.py:926`, `run.py:863` (second settle caller), `channel.py:239,285,306` (`drain_deadline` `:296-299`), `cancel.py:728` (child reap) | A: min(`retire_at`, feeder, `graceful + E`), capped at first_stop + C + E |
-| W5 VRAM poll | `devices.py:441`, `run.py:484`, `teardown.py:596` | A: poll deadline `began + E` (capped at first_stop + C + 2E); close deadline = poll deadline + Q + C |
+| W5 VRAM poll | `devices.py:441`, `run.py:484`, `teardown.py:596` | A: poll deadline `began + E`; it starts after the sampler stop (`run.py:384,392,404`), so it ends by first_stop + 2C + 2E (corrected in code fix round 1, review 2 item 2); the total holds because the sampler stop and the CPU tail share one C (`run.py:371-374,396`); close deadline = poll deadline + Q + C |
 | W6 `nvidia-smi` | `devices.py:191,200` | A: read to its deadline; post-kill reap to kill + C (`limit_status` set to deadline + C at `:189`, `stop_interval=None` at `:200`) |
 | W6b busy-GPU pause | `devices.py:392,397` | out of chain: preflight before the pass; `:397` ends at the first stop |
 | W7 sampler | `timing.py:312`, `external.py:324-336` (outside the grep list, in the chain) | A: `cutoff()`; `stop_interval=None` with an explicit deadline |
@@ -644,3 +644,80 @@ No new key, no value change, no `src/` change in part 3.
 - **What was already done:** parts 1-2 (build, docs, red runs); part 3: T13 root cause and rewrite, six stale test doubles fixed, green runs of g4, `tests/gpu_pass`, `cli`, `storage`, `dedup`, `concepts`, the misc list, and the mutants.
 - **What the next agent must do:** review the whole fix round (parts 1-3); the PM purges the base temps above and commits.
 - **What must not be repeated:** the green runs and mutants above on these bytes; the T13 root cause; the red runs of parts 1-2.
+
+## Code fix round 1 (2026-11-26; reviews of `19927504`: review 1 Sonnet FAIL, review 2 Opus PASS with P3s)
+
+Progress: step 1 root cause and class audit written (source-read). Step 2 red run `r1` (unfixed src): 8 failed for the intended reasons (forced flush `'' `on disk; `new_session` absent; spawns pass no session; `retire_at` 9.5 s before the kill; S4 epoch) plus one test defect of mine (`VramReading` arity, fixed). Step 3 fixes built; `g1` 35 passed, 1 test defect (`record.error` default `''`, fixed). Next: chunks A-D (`.tmp/gs/cfr[A-D].txt`), mutants. Step 4: gA 503 passed, 1 failed (`FixedProbe` without `allowance_s`, class R2-P3-3, fixed in `gp_helpers`); gB (with the fixed test) 513 passed; gC 506 passed; gD stopped by the 1 h background cap at 89% (no failure until then), rerun as gD1/gD2 after the mutants (`.tmp/gs/rest.sh`); the first mutant baseline lost its slot wait (2400 s, holder gD).
+
+### Root cause and class audit (S31; source-verified at `19927504`)
+
+| Item | Root cause | Class and siblings | Fix |
+|---|---|---|---|
+| R1-P2-1 forced flush | `_flush_outputs(deadline, forced=True)` sets `window = deadline` (`cli/main.py:325`), and `_force` passes `cancel.forced_deadline()` = first stop + C (`cancel.py:300-305`), past at any human third press; `wait_ended` with an expired deadline returns at once and `_exit` follows before a lane ran | class W9/W11 (a wait cut by a clock that does not own its work: output already produced is lost on a hard-exit path). Siblings: `_hard_end` and the exits at `main.py:260,271` already use `max(deadline, now + C)` (unchanged); the notice drains `notices.drain(deadline)` of `_force` (`main.py:432`) and `_hard_end` also use the expired deadline: kept by `deadline` as review 1 states, an open PM point below | PM decision pending user review (brief): one window for both routes, `max(deadline, now + C)`; the `forced` parameter goes (no other use); seal and drain stay by `deadline` |
+| R1-P3-1 MC survived | no test asserts the wave's stop anchor; the `+ POLL_S` slack and an owner wake within ms hide the skew | test gap only | test: one terminal step with the compose clock shifted 1 s back (labelled); `first_stop()` must lie at the shifted `terminal_at` |
+| R1-P3-2 process-wide epoch | `cancel.observe()` keeps one value per command (D2-1, chosen to be thread-proof) | bounded: each epoch is set only after a bounded step, so a sibling lengthens an observation wait to at most its own bounded end + C | document in `docs/execution.md` (a per-stage epoch is not a one-line change) |
+| R1-P3-4 S4 conditional refusal | `dedup/vram.py` `_exit_s` is read only when S4 checks the GPU return (`settle_after_stop`, `vram_guard`) | by design of R2-5: a worker key is refused only where a stage runs its GPU path; S2 and S3 do the same | no code change; one sentence in `docs/execution.md` |
+| R2-P3-1 POSIX console group | `spawn_flags()` is 0 off win32 (`cancel.py:842-850`) and `external_argv` returns the plain argv without the hard entry (`cancel.py:865-866`), so the probe (`devices.py:168-174`) and the sampler (`timing.py:132-139`) stay in the console's process group | sibling: the Linux worker spawn (`stdio.py:136-138`), exposed during interpreter start (part 2 "Noticed, not done") | new `cancel.new_session()` (True off win32), passed as `start_new_session=` at the three spawns, as `review/process.py:272`; kills go by PID (`Popen.kill`) or to a group leader's group (`review/process.py:337`), both still right for a session leader |
+| R2-P3-2 S4 no epoch | `vram_guard`'s `finally` runs the bounded VRAM step without `cancel.observe()` (S2 `run.py:381,397` and S3 `schedule.py:641,655` call it) | every bounded settle step checked (S2 worker and VRAM, S3 worker and VRAM, S4 VRAM, the wave end): only S4 misses it | `cancel.observe()` in a `finally` of the S4 VRAM step |
+| R2-P3-3 `allowance_s` | not a `VramProbe` member, so `read_allowance` falls back to 0.0 through `getattr` | the production probes (`run.py:297`, `schedule.py:384`, `dedup/vram.py:88`) are all `NvidiaSmiProbe` | `allowance_s: float` in the protocol (mypy refuses a typed probe without it); the 0.0 fallback stays for untyped doubles, classified test-only |
+| R2-P3-4 start-cutoff reap | `retire_at = cutoff + exit_s` (`custody.py:80`) with a cutoff already past at admission (stop + C expired) | every `+ exit_s` anchored to a cutoff checked: the graceful kill reads `now` (`run.py` `_finish_stage`), the VRAM window anchors at `began`: only W3 | `max(cutoff, now) + exit_s` |
+| review 2 item 2 (W5 row), task line 267 | table error; wrong "absent" | docs | corrected in place (section 4c W5 row; section 1) |
+
+Open PM point (class sibling of R1-P2-1, not changed): the notice drain of `_force` and `_hard_end` runs by the expired forced deadline, so on a redirected stderr the forced-exit notice line may still miss the flush. Changing it would lengthen the user's ceiling past the PM's decision.
+
+### Changes (function by function)
+
+| File | Function | Change (item) |
+|---|---|---|
+| `cli/main.py` | `_flush_outputs`, `_force` | R1-P2-1: one window `max(deadline, now + C)` for both routes; `forced` parameter removed (its only use) |
+| `cancel.py` | new `new_session()` | R2-P3-1: True off win32 |
+| `gpu_pass/devices.py` | `_run.spawn`; `VramProbe.allowance_s`; `read_allowance` docstring | R2-P3-1 `start_new_session=`; R2-P3-3 protocol member, the 0.0 fallback classified test-only |
+| `timing.py` | `_popen` | R2-P3-1 `start_new_session=` |
+| `gpu_pass/stdio.py` | `start` (both branches) | R2-P3-1 `start_new_session=` (False on win32; one call shape) |
+| `gpu_pass/custody.py` | `WorkerLane.start` | R2-P3-4 `retire_at = max(cutoff, now) + exit_s` |
+| `dedup/vram.py` | `vram_guard` | R2-P3-2 `cancel.observe()` in a `finally` of the VRAM step |
+| `docs/execution.md` | "Teardown clocks" | forced-exit flush window; process-wide epoch (R1-P3-2); conditional worker-key refusal (R1-P3-4) |
+| tests | `tests/gpu_pass/test_gpustart_fix2.py` (new: S4 epoch, start-cutoff reap after an expired stop, `new_session` by platform, four spawn sites incl. the POSIX worker branch under a patched platform); `test_gpustart_fix1_force.py` (forced route with an expired deadline and a real file behind a slow flush; held flush bounded by now + C); `test_gpustart_fix1_wave.py` (terminal stop anchor, compose clock 1 s behind: MC); `test_gpustart_fix1.py` T14 bound from the kill; `gp_helpers.FixedProbe.allowance_s = 1.0` | |
+
+### Configuration audit (code fix round 1)
+
+| Value | Config | Example | Override test | Refusal test | Class |
+|---|---|---|---|---|---|
+| forced flush window `max(forced_deadline, now + C)` | `runtime.teardown_timeout_s` (existing) | existing | forced route test (C 1.0), held flush test (C 0.5) | n/a (no new key) | configurable |
+| `new_session()` True / False | none | n/a | `test_new_session_is_asked_for_off_windows_only` | n/a | protocol-bound (POSIX `setsid`) |
+| `retire_at = max(cutoff, now) + exit_s` | `gpu_pass.worker_exit_timeout_s` (existing) | existing | start-cutoff test (E 0.4) | existing worker-key refusals | configurable |
+| `read_allowance` 0.0 fallback | none | n/a | n/a | n/a | test-only (was safety-bound in fix round 1) |
+| `FixedProbe.allowance_s = 1.0`; fix2 test values (C 0.3, E 0.4/0.5, Q 0.5, poll 0.05, clock 1 s behind) | none | n/a | n/a | n/a | test-only |
+
+No new key, no value change; no digest pin input touched (`UNHASHED_CLOCKS`, keys and hashed values unchanged).
+
+### Results (worktree bytes; runner `.tmp/gs/gsrun.py`, RAM and commit ≥ 8 GiB checked per run, base temps by `purge_tmp.py base-temp create`, `-n 2`)
+
+| Run | Result |
+|---|---|
+| r1 red (unfixed `src`, new tests) | 8 failed for the intended reasons (step 2 line above) |
+| gA (`tests/gpu_pass` files 1-24 + fix2) | 503 passed, 1 skipped, 1 failed: `test_gpu_pass::test_the_vram_growth_after_the_pass_is_a_defect` (`FixedProbe` without `allowance_s`; fixed, test-only) |
+| gB (files 25-48 + `test_gpu_pass`) | 513 passed, 18 skipped |
+| gC (`tests/dedup`, `tests/cli`) | 506 passed, 1 skipped |
+| gD (other importers, configs sweep, digest pins, `test_config_key_effect`) | stopped by the 1 h background cap at 89%, no failure until then; rerun as gD1/gD2 |
+| gD1 (23 files) | 582 passed, 1 skipped, 4 failed: `test_s3_overlap` `[1]`, `[2]`, `[die]`, `[hang]`, all "260 characters, over the Windows limit of 259" (environment: base temp + xdist path) |
+| gD2 (23 files) | 1745 passed, 1 skipped |
+| o2 (`test_s3_overlap`, short base temp, `-n 0`) | 7 passed (the 4 gD1 failures were the path length only); `o` before it: `SLOT_WAIT` 481 s, holder PID 22088 (another session) |
+| mutant baseline (kill set: fix2, fix1_force, fix1_wave, fix1) | 26 passed |
+| mutants MC, N1-N7 | **8 of 8 KILLED**: MC by the terminal-anchor wave test (closes R1-P3-1); N1 forced/held flush; N2 `new_session` rule; N3, N4, N5 (the POSIX worker branch, reached on win32 under a patched platform) the spawn test; N6 the start-cutoff test; N7 the S4 epoch test |
+
+Lint on the 12 changed files: `ruff check` "All checks passed!"; `ruff format --check` "12 files already formatted"; mypy `--platform win32` and `--platform linux` on the 7 source files: "Success: no issues found in 7 source files".
+
+`not_run`: the live Ctrl-C delivery on Linux (no Linux host; the session rule is unit-tested), the GPU smokes t07-t09 (no GPU in scope).
+
+### Noticed, not done
+
+- The forced-route notice drain by the expired deadline (open PM point above).
+- `storage/pool.py:91` retry backoff does not wake on a stop (carried).
+
+### Four labels
+
+- **Current status:** code fix round 1 built, all reviewed items closed or documented, lint clean, mutants 8/8 killed; every listed set green (the 4 Windows path-length failures of gD1 passed in o2). **STOPPED for review.**
+- **What was already done:** root cause and class audit; red-first tests (r1); fixes R1-P2-1, R2-P3-1 to R2-P3-4; R1-P3-1 test (MC killed); R1-P3-2 and R1-P3-4 documented in `docs/execution.md`; W5 row and line 267 corrected; `FixedProbe.allowance_s`.
+- **What the next agent must do:** review the delta of this round (re-review covers the delta only); PM: decide the notice-drain point; PM purges `.tmp/gs` base temps `r1 g1 gA gB gC gD gD1 gD2 o o2 mut-*` and commits.
+- **What must not be repeated:** the r1 red run, gA-gD2 and the mutants on these bytes; the class audit.

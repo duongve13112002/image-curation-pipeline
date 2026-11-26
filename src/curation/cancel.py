@@ -850,6 +850,14 @@ def spawn_flags() -> int:
     return 0
 
 
+def new_session() -> bool:
+    """`start_new_session` of the same children (code fix round 1, R2-P3-1): off win32 each starts in a session and
+    process group of its own (`setsid` in the child before exec, as `review/process.py`), so a console Ctrl-C to the
+    foreground group never reaches it, also without the hard entry's guard; win32 uses `spawn_flags` instead. Kills
+    go by PID or to the child's own group, so a session leader is ended as before."""
+    return sys.platform != "win32"
+
+
 class Uncontained(OSError):
     """An external executable was not started: after a hard exit nothing would end it (R6-3)."""
 

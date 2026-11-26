@@ -130,12 +130,17 @@ def start(entry: Any, args: Any, jobs: Channel, results: Channel, slot: cancel.S
                 env=env,
                 startupinfo=startup,
                 creationflags=cancel.spawn_flags(),  # R2-3: no console Ctrl-C reaches the worker
+                start_new_session=cancel.new_session(),  # False on win32; one call shape on every platform
             )
         finally:
             _winapi.CloseHandle(parent)
     else:
         proc = subprocess.Popen(
-            [*argv, str(os.getpid())], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env
+            [*argv, str(os.getpid())],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            env=env,
+            start_new_session=cancel.new_session(),  # R2-P3-1: no console Ctrl-C, also during interpreter start
         )
     process = Process(proc)
     assert proc.stdin is not None and proc.stdout is not None

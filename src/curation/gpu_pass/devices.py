@@ -50,6 +50,12 @@ class VramProbe(Protocol):
         """Per-device used and total memory, by the ids `runtime.gpus` uses."""
         ...
 
+    @property
+    def allowance_s(self) -> float:
+        """How long one read may run once started (D2-2; code fix round 1 R2-P3-3: a protocol member, so a typed
+        probe cannot leave it out and get no budget for its read at the poll deadline)."""
+        ...
+
 
 def parse_nvidia_smi_csv(text: str) -> dict[int, VramReading]:
     """Parse `--query-gpu=index,memory.used,memory.total --format=csv,noheader,nounits`. Any malformed line raises
@@ -171,6 +177,7 @@ def _run(argv: list[str], timeout_s: float, *, teardown_s: float | None = None) 
             stderr=subprocess.PIPE,
             text=True,
             creationflags=cancel.spawn_flags(),  # R2-3: no console Ctrl-C reaches the query
+            start_new_session=cancel.new_session(),  # the same on POSIX (R2-P3-1)
         )
 
     scope = _observation.get()
@@ -413,8 +420,9 @@ def wait_for_free(
 
 
 def read_allowance(probe: object) -> float:
-    """How long a probe's read may run once started (`NvidiaSmiProbe.allowance_s`); 0 for a probe without one (a
-    labelled test double that answers at once)."""
+    """How long a probe's read may run once started (`VramProbe.allowance_s`). The 0.0 fallback is test-only: every
+    production probe is an `NvidiaSmiProbe`, and the protocol requires the member; only an untyped labelled double that
+    answers at once reaches it."""
     return float(getattr(probe, "allowance_s", 0.0))
 
 

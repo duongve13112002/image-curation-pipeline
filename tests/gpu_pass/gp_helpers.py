@@ -269,6 +269,11 @@ def build_decoded(root: Path, count: int = 10) -> tuple[Storage, DecodeSettings,
 class FixedProbe:
     """TEST DOUBLE of `nvidia-smi`: a scripted sequence of readings (the last one repeats)."""
 
+    # test-only: how long one read may run once started (`VramProbe.allowance_s`, D2-2). Without it a VRAM return that
+    # never comes is read at its deadline with no budget and, under load, reported as an unsettled query instead of
+    # `VramNotReturned` (code fix round 1: `test_the_vram_growth_after_the_pass_is_a_defect` failed once so)
+    allowance_s = 1.0
+
     def __init__(self, *steps: Mapping[int, tuple[float, float]]) -> None:
         self._steps = list(steps)
         self.calls = 0

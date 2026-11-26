@@ -136,6 +136,7 @@ def _popen(argv: list[str]) -> SamplerProcess:
         stdin=subprocess.DEVNULL,
         text=True,
         creationflags=cancel.spawn_flags(),  # R2-3: no console Ctrl-C reaches the sampler
+        start_new_session=cancel.new_session(),  # the same on POSIX (R2-P3-1)
     )
 
 

@@ -16,6 +16,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
+from curation import cancel
 from curation.gpu_pass import devices
 from curation.gpu_pass.devices import VramProbe, VramReading
 from curation.gpu_pass.errors import GpuPassError
@@ -118,3 +119,7 @@ def vram_guard(
                 record.error = str(problem)
                 if primary is None:
                     raise DedupError(f"after the GPU search: {problem}") from problem
+            finally:
+                # R2-P3-2: the bounded VRAM step ended (returned or raised); the reads after it observe from here,
+                # as S2 and S3 do after theirs
+                cancel.observe()

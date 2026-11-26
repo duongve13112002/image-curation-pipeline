@@ -7,6 +7,9 @@ from __future__ import annotations
 
 import threading
 import time
+from typing import Any
+
+import pytest
 
 from curation import cancel
 from curation.cli import outcome as oc
@@ -84,6 +87,33 @@ def test_a_gpu_step_past_its_own_bound_is_reported_still_running() -> None:
         release.set()
     assert by_name["S2 gpu_pass"][0].detail == "stage still running at teardown cutoff"
     assert 0.3 <= took < 0.3 + 1.0, took
+
+
+def test_the_stop_a_terminal_step_asks_for_is_anchored_at_its_terminal_publication(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # R1-P3-1 (D2-3, compose half): `first_stop()` must be `terminal_at`, never the owner's later wake. The compose
+    # clock is a labelled TEST DOUBLE running 1 s behind, so `terminal_at` lies 1 s before the real now and a stop
+    # stamped at the wake (no `at=`) is told apart without a race
+    import curation.cli.compose as compose_mod
+
+    class Behind:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(time, name)
+
+        @staticmethod
+        def monotonic() -> float:
+            return time.monotonic() - 1.0
+
+    def terminal() -> list[Outcome]:
+        raise SystemExit(3)
+
+    monkeypatch.setattr(compose_mod, "time", Behind())
+    with cancel.scope():
+        with pytest.raises(SystemExit):
+            run_steps([Step("S1 terminal", terminal)], parallel=True, teardown_s=C)
+        stop = cancel.first_stop()
+        assert stop is not None and stop < time.monotonic() - 0.5, stop
 
 
 def test_the_wave_end_after_a_gpu_settle_moves_the_observation_epoch() -> None:

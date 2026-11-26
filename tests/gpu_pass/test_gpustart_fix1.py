@@ -216,9 +216,10 @@ def test_a_worker_killed_at_its_start_cutoff_retires_one_exit_window_later_and_t
         try:
             with pytest.raises(GpuPassError, match="during"):
                 lane.start(SimpleNamespace, results.raw, bounds)
+            killed = time.monotonic()
             assert lane.admitted_at is not None and lane.retire_at is not None
-            # T14: the kill at the start cutoff keeps one exit window to reap
-            assert lane.retire_at == pytest.approx(lane.admitted_at + 0.1 + 0.4, abs=0.02)
+            # T14: the kill at the start cutoff keeps one exit window to reap, from the kill (code fix round 1)
+            assert lane.admitted_at + 0.1 + 0.4 - 0.02 <= lane.retire_at <= killed + 0.4 + 0.02
             began = time.monotonic()
             try:
                 teardown({0: Worker(lane, lane)}, results, launcher, 5.0, PassReport("probe"))

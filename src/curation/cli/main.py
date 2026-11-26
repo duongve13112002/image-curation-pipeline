@@ -309,7 +309,7 @@ def _hard_end(exc: BaseException, body: Body) -> NoReturn:
     raise AssertionError("unreachable: os._exit returned")  # only a labelled test seam returns
 
 
-def _flush_outputs(deadline: float, *, forced: bool = False) -> None:
+def _flush_outputs(deadline: float) -> None:
     """Everything `_exit` skips: the flush of `sys.stdout` and `sys.stderr` (a stream that goes to a file or a pipe is
     block-buffered, so the outcome lines of a finished run were lost, T-GPUSTART K3) and the `atexit` handler of
     `logging` (N210). One disposable lane per target (T-HANG F1): `logging.shutdown` takes every handler lock and
@@ -318,11 +318,12 @@ def _flush_outputs(deadline: float, *, forced: bool = False) -> None:
     process: the lanes are waited for until the later of `deadline` (absolute monotonic, fixed by the caller) and one
     command clock (`runtime.teardown_timeout_s`) from now, because a stop clock already spent by a slow teardown
     must not turn the record into a loss (PM decision pending user review). Then the caller exits whether the
-    flushes ended, failed or are still held. A flush that ends in time keeps the order record, notices, streams,
-    `logging`, `_exit`. On the forced route (`forced`, the third press) the window is `deadline` itself: the forced
-    deadline is the user's ceiling over every link (R2-4). The original streams (`sys.__stdout__`, `sys.__stderr__`)
-    get their own lanes when they differ from the current ones (D2-5)."""
-    window = deadline if forced else max(deadline, time.monotonic() + (cancel.teardown_seconds() or 0.0))
+    flushes ended, failed or are still held. The forced route (the third press) uses the same window: its deadline,
+    first stop + C, has passed at almost any human third press, and a flush cut there loses the buffered outcome lines
+    of a redirected run (code fix round 1, R1-P2-1; PM decision pending user review); the lanes are disposable, so the
+    exit is still bounded. The original streams (`sys.__stdout__`, `sys.__stderr__`) get their own lanes when they
+    differ from the current ones (D2-5)."""
+    window = max(deadline, time.monotonic() + (cancel.teardown_seconds() or 0.0))
     # a stream may be None (no console, `pythonw`): it has nothing to flush
     candidates = [
         ("stdout", sys.stdout),
@@ -432,8 +433,9 @@ def _force(notices: cancel.Notices, restore: Callable[[], None], body: Body, *, 
     delivered = notices.drain(deadline)
     if hard:
         # R2-4 (D2-5): the buffered output of the run is the evidence of what finished before the force: flushed
-        # before the exit record is sealed, and the whole route ends by the forced deadline (the user's ceiling)
-        _flush_outputs(deadline, forced=True)
+        # before the exit record is sealed; the drain and the seal end by the forced deadline, the flush lanes by
+        # the later of it and one command clock from now (R1-P2-1)
+        _flush_outputs(deadline)
         _publish_exit(EXIT_FORCED, notices, forced=True, ended=ended, delivered=delivered, deadline=deadline)
         _exit(EXIT_FORCED)
     settled = notices.close(deadline)
