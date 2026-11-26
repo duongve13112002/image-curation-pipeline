@@ -36,8 +36,15 @@ S8_INPUT = {
     "configs/curation.dev.e2elarge.yaml": "sha256:5f68c246f46d38c425f8dac879e6eff0468b5b63ca2bdb86ce26f33dc786b633",
 }
 E2E = "configs/curation.dev.e2elarge.yaml"  # the shipped profile whose S8 settings load (no S8 sentinel)
-E2E_STAGE = "sha256:e4025a53c5d6480870084880ca9c34bc917d53a922172c2a31061f8719652cc1"  # main 6e04c563
-E2E_CONFIG = "sha256:e809b17f3e328391bed8562fa5bbc75cfbd659497c8b8cf1eb83738c206e5382"  # main 6e04c563
+# main 6e04c563, POLICY_SALT v9
+E2E_STAGE_V9 = "sha256:e4025a53c5d6480870084880ca9c34bc917d53a922172c2a31061f8719652cc1"
+# T-KWFIX: POLICY_SALT v10 (the present cuts' `at_or_above` rule); the S8 input bytes are unchanged (`S8_INPUT`)
+E2E_STAGE = "sha256:d1fbd77f0d73cc9a1d4187a6586a16d4d713c527645516b9589ff812fc119c79"
+# T-KWFIX: the whole-profile hash moved with the fit-only key `fit.calibration.isotonic_min_block_rows` (was
+# sha256:e809b17f..., main 6e04c563); E2E_STAGE, the S8 identity, is unchanged. The merge of main a804c232 into
+# T-GPUSTART re-measured it (was sha256:2316a344... on main): the four GPU worker lifecycle keys are in
+# `reads.UNHASHED_CLOCKS`, so they move the whole-profile hash only; E2E_STAGE is unchanged
+E2E_CONFIG = "sha256:e18b914c16a6b3742bd38ac337b04d756b022b8ffae0b4aeff5ca89c553e34d2"
 
 
 def _load(name: str) -> Config:
@@ -69,6 +76,18 @@ def test_a_probe_off_profile_keeps_the_e1300ca5_s8_input(name: str) -> None:
 def test_decision_settings_from_config_keep_the_e1300ca5_identity() -> None:
     d = DecisionSettings.from_config(_load(E2E))
     assert (d.stage_hash, d.config_hash, d.probe) == (E2E_STAGE, E2E_CONFIG, None)
+
+
+def test_kwfix_the_present_cut_rule_change_moves_the_s8_stage_hash(monkeypatch: pytest.MonkeyPatch) -> None:
+    """R-031: T-KWFIX changed the own and candidate present cuts in code (`cuts.at_or_above`), which no profile key shows,
+    so the policy salt moved (v9 -> v10) and a shard decided under v9 is recomputed on resume. The S8 input is unchanged."""
+    from curation.decision import settings as s8
+
+    config = _load(E2E)
+    assert s8.POLICY_SALT == b"decisions.policy.v10"
+    assert _sha(config.stage_hash_input("S8")) == S8_INPUT[E2E]
+    monkeypatch.setattr(s8, "POLICY_SALT", b"decisions.policy.v9")
+    assert DecisionSettings.from_config(config).stage_hash == E2E_STAGE_V9 != E2E_STAGE
 
 
 def test_an_enabled_probe_with_inert_s8_uses_keeps_the_s8_identity() -> None:

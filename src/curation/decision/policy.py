@@ -17,6 +17,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Protocol
 
+from curation.cuts import at_or_above
 from curation.probe.settings import DecisionProbe
 from curation.profile.enums import AI_MARKS, REJECT_MIN_JUDGES_FLOOR
 from curation.router.tables import VIA_BOTH, VIA_MEMBER, VIA_REFERENCE_MEMBER
@@ -370,7 +371,7 @@ def _candidate_state(r: RouteFact, p: Policy, c: CandidateFact) -> str:
     if q is None:
         return UNCERTAIN
     # the candidate kind's own cuts: its calibrated probability is on another map's scale than the own kind's (T-VLMKINDS)
-    if p.vlm_candidate_present_p_min is not None and q >= p.vlm_candidate_present_p_min:
+    if p.vlm_candidate_present_p_min is not None and at_or_above(q, p.vlm_candidate_present_p_min):
         return PRESENT
     if p.vlm_candidate_absent_p_max is not None and q <= p.vlm_candidate_absent_p_max:
         return ABSENT
@@ -398,7 +399,7 @@ def _own_state(r: RouteFact, p: Policy, own: Concept) -> tuple[str, tuple[int, .
     if r.band == UNCERTAIN:
         q = _usable(r.answers.get((OWN, own[0], own[1], None)))
         if q is not None:
-            if q >= p.vlm_present_p_min:
+            if at_or_above(q, p.vlm_present_p_min):  # T-KWFIX: the fit's tie at the cut holds
                 return PRESENT, ()
             # absent needs two independent signals: the VLM's confident no and the embedding score at or below the
             # router's absent cut (the second signal of the band `absent` was missing, so the band stayed uncertain)

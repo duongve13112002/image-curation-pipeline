@@ -253,7 +253,7 @@ def test_dev_role_loads(tmp_path: Path) -> None:
     assert cfg["roles"]["agy-x"]["fail_on_denial"] is False
     dev = ab.load_agy_config()["roles"]["agy-dev"]
     assert (
-        dev["model"] == "gemini-4-carbon-high"
+        dev["model"] == "gemini-4-hydrogen-high"
         and dev["tools"]["write_file"]
         and not dev["fail_on_denial"]
     )

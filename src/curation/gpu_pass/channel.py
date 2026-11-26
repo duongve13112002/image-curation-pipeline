@@ -24,6 +24,7 @@ from curation.teardown import (
     terminal_in,
 )
 
+from .bounds import WorkerBounds
 from .errors import GpuPassError
 from .launch import WorkerLauncher, end_of_stream
 from .shard import ShardResult
@@ -88,10 +89,11 @@ def _read_failure(exc: BaseException, publish: Callable[[BaseException], None]) 
 
 
 class ResultChannel:
-    def __init__(self, raw: Any, grace: float, interval: float) -> None:
+    def __init__(self, raw: Any, bounds: WorkerBounds) -> None:
         self.raw = raw
-        self.grace = grace
-        self.interval = interval
+        self.bounds = bounds
+        self.grace = bounds.stop_s  # `worker_stop_s`: the graceful window of a normal close
+        self.interval = bounds.teardown_s  # the CPU command clock (stop-relative waits, CPU preflights)
         self.condition = cancel.publications
         self.items: deque[tuple[Any, ...]] = deque()
         self.error: BaseException | None = None
@@ -113,11 +115,11 @@ class ResultChannel:
         self.reader_id = _thread.start_new_thread(self._reader, ())
 
     @classmethod
-    def open(cls, stage: str, launcher: WorkerLauncher, grace: float, interval: float) -> ResultChannel:
+    def open(cls, stage: str, launcher: WorkerLauncher, bounds: WorkerBounds) -> ResultChannel:
         raw = observe_preflight(
-            stage, "create result queue", interval, launcher.new_queue, discard=launcher.close_queue
+            stage, "create result queue", bounds.teardown_s, launcher.new_queue, discard=launcher.close_queue
         )
-        return cls(raw, grace, interval)
+        return cls(raw, bounds)
 
     def wake_parent(self) -> None:
         with self.condition:

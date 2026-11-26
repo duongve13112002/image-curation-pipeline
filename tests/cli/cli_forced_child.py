@@ -68,17 +68,40 @@ def received_exit(index: int) -> None:
             payloads = [None, 0, 7, False, True, Integer(7), "fixture exit diagnostic", Hostile()]
             raise SystemExit(payloads[index])
 
-    channel = ResultChannel(RawExit(), 5, 5)
+    from curation.gpu_pass.bounds import WorkerBounds
+
+    channel = ResultChannel(RawExit(), WorkerBounds(5, 5, 5, 5))  # test-only bounds
     try:
         channel.drain(time.monotonic() + 5)
     finally:
         channel.retire()
 
 
+def held_in_the_gpu_settle_window() -> None:
+    """T-GPUSTART test 6b: two presses, then the body waits in the window a GPU worker settle has after a recorded
+    stop (stop + teardown, then `worker_exit_timeout_s` of 30 s, test-only bounds); the third press must force the
+    exit at `cancel.forced_deadline()`, never after the GPU window. `SETTLE ENDED` is never printed."""
+    from curation.gpu_pass.bounds import WorkerBounds
+
+    for count in (1, 2):
+        signal.raise_signal(signal.SIGINT)
+        until(lambda n=count: cancel.presses() >= n and cancel.acted() >= n)  # type: ignore[misc]
+    bounds = WorkerBounds(30, 30, 30, cancel.forced_deadline() - (cancel.first_stop() or time.monotonic()))
+    deadline = bounds.graceful_cutoff(time.monotonic()) + bounds.exit_s
+    say(f"SETTLE WINDOW {deadline - time.monotonic():.1f}")
+    signal.raise_signal(signal.SIGINT)
+    with cancel.publications:
+        while cancel.wait_due(cancel.publications, deadline):
+            pass
+    say("SETTLE ENDED")
+
+
 def stage(case: str, plain: Any) -> Callable[..., Any]:
     def concepts(*a: Any, **k: Any) -> Any:
         store = next(x for x in (*a, *k.values()) if isinstance(x, Storage))
         shard = shard_id_for(STAGE, "all")
+        if case == "gpu-settle":
+            held_in_the_gpu_settle_window()
         if case.startswith("status-"):
             received_exit(int(case.removeprefix("status-")))
         if case == "held-stderr":

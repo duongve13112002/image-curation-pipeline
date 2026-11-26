@@ -774,6 +774,8 @@
         "schedule",
         "shard_timeout_s",
         "worker_stop_s",
+        "worker_start_timeout_s",
+        "worker_exit_timeout_s",
         "heads"
       ],
       "properties": {
@@ -798,6 +800,8 @@
         },
         "shard_timeout_s": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"enum": ["design_required"]}]},
         "worker_stop_s": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"enum": ["design_required"]}]},
+        "worker_start_timeout_s": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"enum": ["deploy_required"]}]},
+        "worker_exit_timeout_s": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"enum": ["deploy_required"]}]},
         "heads": {
           "type": "object",
           "additionalProperties": false,
@@ -907,6 +911,8 @@
             "score_block",
             "shard_timeout_s",
             "worker_stop_s",
+            "worker_start_timeout_s",
+            "worker_exit_timeout_s",
             "overlap",
             "parent_threads"
           ],
@@ -916,6 +922,8 @@
             "score_block": {"type": "integer", "minimum": 1},
             "shard_timeout_s": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"enum": ["design_required"]}]},
             "worker_stop_s": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"enum": ["design_required"]}]},
+            "worker_start_timeout_s": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"enum": ["deploy_required"]}]},
+            "worker_exit_timeout_s": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"enum": ["deploy_required"]}]},
             "overlap": {"type": "boolean"},
             "parent_threads": {"type": "integer", "minimum": 1}
           }
@@ -2180,6 +2188,7 @@
             "tolerance",
             "cv_folds",
             "isotonic_min_per_class",
+            "isotonic_min_block_rows",
             "reliability_bins",
             "bootstrap_resamples",
             "ece_max"
@@ -2190,6 +2199,7 @@
             "tolerance": {"type": "number", "exclusiveMinimum": 0},
             "cv_folds": {"type": "integer", "minimum": 2},
             "isotonic_min_per_class": {"type": "integer", "minimum": 1},
+            "isotonic_min_block_rows": {"type": "integer", "minimum": 1},
             "reliability_bins": {"type": "integer", "minimum": 2},
             "bootstrap_resamples": {"type": "integer", "minimum": 1},
             "ece_max": {

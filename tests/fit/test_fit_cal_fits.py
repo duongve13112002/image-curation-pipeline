@@ -908,6 +908,24 @@ def test_a_router_shard_stored_before_the_identity_reference_ann_member_is_recom
         store.close("run-1")
 
 
+def test_kwfix_a_vlm_shard_stored_under_the_old_isotonic_rule_is_recomputed(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T-KWFIX (R-031): revision 2 pools small isotonic blocks and fills a gap with the pooled level; at
+    `isotonic_min_block_rows` 1 the view holds the same keys as before, so only the revision keeps a revision-1 shard
+    (computed by the ramp map) from resuming."""
+    store = fit_open_store(project)
+    s = cal_settings()
+    try:
+        assert fit_run.RULE_REVISIONS["vlm"] == 2
+        with monkeypatch.context() as old:
+            old.setitem(fit_run.RULE_REVISIONS, "vlm", 1)
+            assert run_experiments(store, fit_settings(), world_inputs(), cal_settings=s)[1] == []
+        assert run_experiments(store, fit_settings(), world_inputs(), cal_settings=s)[1] == ["router"]
+    finally:
+        store.close("run-1")
+
+
 def test_an_artifact_is_put_back_when_the_run_fails_after_writing_it(project: Path) -> None:
     store = fit_open_store(project)
     s = cal_settings(router=False)

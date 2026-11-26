@@ -21,14 +21,14 @@ The orchestrator is whatever session the user opens; this policy does not choose
 | Role | Claude Code (`cli_worker.py`) | Codex (`--backend codex`) | Antigravity (`agy`) |
 | --- | --- | --- | --- |
 | Read, search, digest logs and diffs, research reading, checker | Haiku 5.5 `low` | `gpt-6-luna` `low` | `gemini-4-hydrogen-medium` (digests; role `agy-digest`; `agy-retest` is not dispatched until T-AGYRETEST probes the parsed run_command allow-list) |
-| Pre-mortem, edge-case scout, approach note | Haiku 5.5 `medium` | `gpt-6.1-terra` `medium` | **`gemini-4-neon-medium`** (approach scout, first choice) |
+| Pre-mortem, edge-case scout, approach note | Haiku 5.5 `medium` | `gpt-6.1-terra` `medium` | **`gemini-4-hydrogen-medium`** (approach scout, first choice; decision 558) |
 | Implement: easy or medium, clear spec | Sonnet 5.5 `medium` | **`gpt-6.1-terra` `medium`** | - (no builds, decision 477) |
 | Implement: moderately hard, multi-file | **Sonnet 5.5 `high`** | **`gpt-6.2-sol` `high`** | - |
 | Implement: hard, high-risk, migration | **Opus 5.5 `high`** | **`gpt-6.2-sol` `xhigh`** | - |
 | Implement: Opus `high` failed or hardest architecture | Fable 5.2 `high` (before raising Opus past `high`) | `gpt-6.2-astra` `high` | - |
-| Review, ordinary work | Sonnet 5.5 `medium` | `gpt-6.2-sol` `medium` | **`gemini-4-neon-medium`** (first reviewer, never the only review) |
-| Review, high-risk (two reviewers, different families) | Sonnet 5.5 `high`, Opus 5.5 only on disagreement or P0/P1 | **`gpt-6.2-sol` `high`** | `gemini-4-carbon-high` (second reviewer, security) |
-| Docs, wording, config-value edit (`trivial`) | Haiku 5.5 `low` | `gpt-6-luna` `low` | `gemini-4-neon-low` (docs-vs-diff check only, no edits) |
+| Review, ordinary work | Sonnet 5.5 `medium` | `gpt-6.2-sol` `medium` | **`gemini-4-hydrogen-high`** (first reviewer, never the only review) |
+| Review, high-risk (two reviewers, different families) | Sonnet 5.5 `high`, Opus 5.5 only on disagreement or P0/P1 | **`gpt-6.2-sol` `high`** | `gemini-4-hydrogen-high` (second reviewer, security) |
+| Docs, wording, config-value edit (`trivial`) | Haiku 5.5 `low` | `gpt-6-luna` `low` | `gemini-4-hydrogen-medium` (docs-vs-diff check only, no edits) |
 
 - **Bold** is the default pick when quota allows; otherwise use the same row in another column. **Implementation is shared (decision 185):** never one CLI for all dev work. Pick by fit: Codex for well-specified, contained code and test or tooling fixes, mechanical refactors; Claude for ambiguous or design-heavy specs, cross-cutting root-cause work, doc-heavy changes, and areas a warm Claude worker already holds. When both fit, alternate so both CLIs implement each round (the user deletes locked Codex folders, decision 207); the other family reviews. Log the CLI per task in `.agents/log.md`.
 - **Ladder:** a task starts at the row its difficulty names; it moves one row down only after a failed attempt or a recorded blocker (at most 3 attempts per row, then the next row; after the last row the task is `BLOCKED` and goes to the user). Effort `max` or Codex `ultra` is never used (Codex `ultra` is refused by `codex_backend.py`).

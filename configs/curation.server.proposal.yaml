@@ -47,7 +47,7 @@ runtime:
   shard_size: fit_from_bench    # gap H
   retry_limit: 1                         # dev-tested, DE line 23: one more attempt of a failed shard
   vram_check: {wait_timeout_s: 600, poll_s: 10, query_timeout_s: 30}   # dev-tested, DE line 22; `tolerance_mb` (a VRAM bound) stays design_required
-gpu_pass: {shard_timeout_s: 900, worker_stop_s: 30}   # dev-tested, DE lines 59-60
+gpu_pass: {shard_timeout_s: 900, worker_stop_s: 30, worker_start_timeout_s: deploy_required, worker_exit_timeout_s: deploy_required}   # dev-tested, DE lines 59-60; T-GPUSTART bounds are machine-measured
 model_store:
   download:                             # dev-tested, DE lines 53-55 (`max_total_gb` is deploy_required, in the deploy example)
     timeouts: {connect_s: 15, read_s: 60}
@@ -60,7 +60,7 @@ storage:                                 # gap H: storage benchmark on the serve
   write: {shard_target_mb: fit_from_bench, parallel_writes: fit_from_bench}
 
 concepts:
-  run: {shard_timeout_s: 900, worker_stop_s: 30}   # dev-tested, DE line 67
+  run: {shard_timeout_s: 900, worker_stop_s: 30, worker_start_timeout_s: deploy_required, worker_exit_timeout_s: deploy_required}   # dev-tested, DE line 67; T-GPUSTART bounds are machine-measured
   # Decision 245 (user answer "Q3: Ok nha"): a USER-CHOSEN OPERATING POINT on the dev gold set, not a fitted value. Proposed for
   # production as PM recommendation pending user review: T-FINALCFG Q2. Bound to the main model above and to 43 gold folders:
   # refit when labelled real-crawl data exists.

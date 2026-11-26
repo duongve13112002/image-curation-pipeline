@@ -28,12 +28,12 @@
     "pins_file": ".tmp/pm-state/agy-pins.json"
   },
   "roles": {
-    "agy-review": {"model": "gemini-4-neon-medium", "timeout_minutes": 20, "fail_on_denial": true, "tools": {"read_file": true, "write_file": false, "edit_file": false, "run_command": {"prefixes": [], "flags": [], "test_roots": []}}},
-    "agy-scout": {"model": "gemini-4-neon-medium", "timeout_minutes": 20, "fail_on_denial": true, "tools": {"read_file": true, "write_file": false, "edit_file": false, "run_command": {"prefixes": [], "flags": [], "test_roots": []}}},
-    "agy-docs-check": {"model": "gemini-4-neon-low", "timeout_minutes": 15, "fail_on_denial": true, "tools": {"read_file": true, "write_file": false, "edit_file": false, "run_command": {"prefixes": [], "flags": [], "test_roots": []}}},
+    "agy-review": {"model": "gemini-4-hydrogen-high", "timeout_minutes": 20, "fail_on_denial": true, "tools": {"read_file": true, "write_file": false, "edit_file": false, "run_command": {"prefixes": [], "flags": [], "test_roots": []}}},
+    "agy-scout": {"model": "gemini-4-hydrogen-medium", "timeout_minutes": 20, "fail_on_denial": true, "tools": {"read_file": true, "write_file": false, "edit_file": false, "run_command": {"prefixes": [], "flags": [], "test_roots": []}}},
+    "agy-docs-check": {"model": "gemini-4-hydrogen-medium", "timeout_minutes": 15, "fail_on_denial": true, "tools": {"read_file": true, "write_file": false, "edit_file": false, "run_command": {"prefixes": [], "flags": [], "test_roots": []}}},
     "agy-digest": {"model": "gemini-4-hydrogen-medium", "timeout_minutes": 15, "fail_on_denial": true, "tools": {"read_file": true, "write_file": false, "edit_file": false, "run_command": {"prefixes": [], "flags": [], "test_roots": []}}},
-    "agy-security": {"model": "gemini-4-carbon-high", "timeout_minutes": 30, "fail_on_denial": true, "tools": {"read_file": true, "write_file": false, "edit_file": false, "run_command": {"prefixes": [], "flags": [], "test_roots": []}}},
-    "agy-dev": {"model": "gemini-4-carbon-high", "timeout_minutes": 60, "fail_on_denial": false, "tools": {"read_file": true, "write_file": true, "edit_file": true, "run_command": {"prefixes": [], "flags": [], "test_roots": []}}},
+    "agy-security": {"model": "gemini-4-hydrogen-high", "timeout_minutes": 30, "fail_on_denial": true, "tools": {"read_file": true, "write_file": false, "edit_file": false, "run_command": {"prefixes": [], "flags": [], "test_roots": []}}},
+    "agy-dev": {"model": "gemini-4-hydrogen-high", "timeout_minutes": 60, "fail_on_denial": false, "tools": {"read_file": true, "write_file": true, "edit_file": true, "run_command": {"prefixes": [], "flags": [], "test_roots": []}}},
     "agy-retest": {
       "model": "gemini-4-hydrogen-medium",
       "timeout_minutes": 30,

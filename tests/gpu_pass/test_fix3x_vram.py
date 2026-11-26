@@ -22,6 +22,10 @@ STOP_AFTER_S = 0.05  # test-only: when the stop is recorded, during the first pa
 class _Busy:
     """A probe double: GPU 0 always has 1 MiB free of 8192, so the availability wait never ends by itself."""
 
+    allowance_s = (
+        0.0  # test-only: the `VramProbe` member; 0.0 is the fallback `read_allowance` already applied
+    )
+
     def __init__(self) -> None:
         self.reads: list[float] = []
 

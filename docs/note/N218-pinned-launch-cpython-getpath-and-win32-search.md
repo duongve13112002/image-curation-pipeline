@@ -1,4 +1,4 @@
-# N217: Pinned host launch: CPython getpath inputs, Win32 executable search, agy 1.5.17 lead
+# N218: Pinned host launch: CPython getpath inputs, Win32 executable search, agy 1.5.17 lead
 
 - **Scope:** the external claims behind T-AGYBUILD2 (`agy_backend` pins, `pinned_env`, `agy_pins.py`). Host: Windows 11 26300, CPython 3.12.10 base `C:\Users\ADMIN\AppData\Local\Programs\Python\Python312`. Source-verified rows about this repository's own code stay in `tasks/active/T-AGYBUILD.md` (S0, T0, U0); this note holds only claims about CPython, Windows, OpenSSL and agy.
 - **Class key:** source-verified (bytecode or installed file read), experiment (run here through `test_slot.py`), documented-not-re-read (= assumption until a reader re-reads the URL), peer (another project's run, not re-measured).

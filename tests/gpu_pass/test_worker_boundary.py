@@ -16,7 +16,9 @@ from curation.profile.waits import local_interval
 
 def test_parent_wake_and_two_fifo_exits() -> None:
     raw: queue.Queue[Any] = queue.Queue()
-    reader = ResultChannel(raw, 1, 1)
+    from curation.gpu_pass.bounds import WorkerBounds
+
+    reader = ResultChannel(raw, WorkerBounds(1, 1, 1, 1))  # test-only bounds
     reader.wake_parent()
     with pytest.raises(queue.Empty):
         reader.get(1)

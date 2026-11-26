@@ -99,6 +99,14 @@ class PassReport:
     stage: str = STAGE  # the state stage this pass wrote: `gpu_pass`, or `gpu_pass_late` for the late pass
     # late pass: shards whose job named no content, committed by the parent with empty tables and no model work
     empty: list[str] = field(default_factory=list)
+    # T-GPUSTART section 5, evidence only (no decision reads it): seconds per sample, one per worker (one per pass
+    # for `vram_return_s`). `start_s` admission to adoption, `ready_s` adoption to the "ready" message,
+    # `graceful_exit_s` stop message to observed exit (workers never killed), `reap_s` kill (else exit) to reaped,
+    # relay drained and job feeder released, `vram_return_s` start of the VRAM return check to within tolerance
+    durations: dict[str, list[float]] = field(default_factory=dict)
+
+    def add_duration(self, name: str, seconds: float) -> None:
+        self.durations.setdefault(name, []).append(seconds)
 
     def record_message(self, message: tuple[Any, ...]) -> None:
         """Consume report evidence from one frame removed by the sole FIFO reader."""
@@ -299,9 +307,7 @@ def _run_pass(
     else:
         chosen = [None] * min(settings.cpu_processes, len(pending))
     the_launcher = launcher or ProcessLauncher()
-    results = ResultChannel.open(
-        spec.stage, the_launcher, settings.worker_stop_s, settings.teardown_timeout_s
-    )
+    results = ResultChannel.open(spec.stage, the_launcher, settings.worker_bounds)
     workers: dict[int, Worker] = {}
     primary: BaseException | None = None
     sampler: UtilizationSampler | None = None
@@ -330,7 +336,7 @@ def _run_pass(
                 spec=spec if spec.selected_only else None,
                 writer_session=store.authority.session,
             )
-            lane.start(make_args, results.raw, settings.teardown_timeout_s)
+            lane.start(make_args, results.raw, settings.worker_bounds)
             if lane.pid is not None:
                 report.pids.append(lane.pid)
         drive(
@@ -356,32 +362,47 @@ def _run_pass(
             and bool(baseline)
             and the_probe is not None
         )
-        now = time.monotonic()
-        origin = cancel.first_stop()
-        deadline = min(now, origin if origin is not None else now) + settings.teardown_timeout_s
+        # T-GPUSTART: the worker step is bounded by the stage keys (`WorkerBounds`); the VRAM return gets
+        # `worker_exit_timeout_s` from its own start; the CPU steps after the worker step share one CPU clock
+        # (`runtime.teardown_timeout_s`) anchored where the worker step ended, as the whole sequence was before; the
+        # clock pauses while the VRAM return is polled, so a GPU wait never spends the budget of a later CPU step
+        cpu_clock: dict[str, float] = {}
 
         def cutoff() -> float:
-            return min(deadline, results.settle_deadline) if results.settle_deadline is not None else deadline
+            if "at" not in cpu_clock:
+                cpu_clock["at"] = time.monotonic() + settings.teardown_timeout_s
+            return cpu_clock["at"] + cpu_clock.get("paused", 0.0)
+
+        def stop_workers() -> None:
+            try:
+                teardown(workers, results, the_launcher, settings.worker_stop_s, report)
+            finally:
+                # fix round 1 (W11): the bounded worker step ended; the evidence writes after it observe from here
+                cancel.observe()
+
+        def vram_step() -> None:
+            began = time.monotonic()
+            try:
+                if vram:
+                    check_vram_returned(
+                        report,
+                        the_probe,
+                        baseline,
+                        check.tolerance_mb,
+                        deadline=began + settings.worker_bounds.exit_s,
+                        poll_s=check.poll_s,
+                    )
+            finally:
+                cpu_clock["paused"] = time.monotonic() - began
+                cancel.observe()  # the bounded VRAM step ended (also without a check)
 
         seq = Teardown(primary, report.secondary)
         try:
             seq.run(
                 [
-                    (
-                        "stop workers",
-                        lambda: teardown(workers, results, the_launcher, settings.worker_stop_s, report),
-                    ),
+                    ("stop workers", stop_workers),
                     ("stop sampler", lambda: _stop_sampler(sampler, report, deadline=cutoff())),
-                    (
-                        "VRAM check",
-                        lambda: (
-                            check_vram_returned(
-                                report, the_probe, baseline, check.tolerance_mb, deadline=cutoff()
-                            )
-                            if vram
-                            else None
-                        ),
-                    ),
+                    ("VRAM check", vram_step),
                     (
                         "sampler samples",
                         lambda: _keep_samples(sampler, store, run_id, report, deadline=cutoff()),
@@ -448,19 +469,33 @@ def check_vram_returned(
     tolerance_mb: float,
     *,
     deadline: float | None = None,
+    poll_s: float | None = None,
 ) -> None:
     """The required VRAM return check of a pass (S2, S3). A mismatch, an error or an interrupt of the check itself
     is recorded in `report.vram_error` before it propagates: an unverified return is never read as a clean one.
     Whatever the result, it names every VRAM probe still owned (`devices.unsettled`): in `vram_error` when the
-    check failed, else as a line of `report.secondary` (`name_owned_probes`)."""
+    check failed, else as a line of `report.secondary` (`name_owned_probes`). With `poll_s` the check reads again
+    until the VRAM is back or `deadline` (the stage's `worker_exit_timeout_s`; `devices.check_returned`)."""
     assert probe is not None
+    started = time.monotonic()
     try:
-        read = partial(devices.check_returned, probe, baseline.copy(), tolerance_mb, deadline=deadline)
+        read = partial(
+            devices.check_returned, probe, baseline.copy(), tolerance_mb, deadline=deadline, poll_s=poll_s
+        )
         report.after = (
             read()
             if deadline is None
-            else devices.observe_probe(report.stage, "VRAM return query", 0.0, read, close_deadline=deadline)
+            # D2-2: the last read starts by `deadline` and keeps the probe's query allowance (and its reap)
+            else devices.observe_probe(
+                report.stage,
+                "VRAM return query",
+                0.0,
+                read,
+                close_deadline=deadline + devices.read_allowance(probe),
+            )
         )
+        # evidence only (T-GPUSTART section 5)
+        report.add_duration("vram_return_s", time.monotonic() - started)
     except OperationCutoff as exc:
         report.vram_error = devices.with_unsettled(f"the VRAM return was not verified: {exc}")
         raise DeviceUnavailable(report.vram_error) from None
@@ -581,6 +616,8 @@ def drive(
         report.record_message(message)
         kind, wid = message[0], message[1]
         if kind == "ready":
+            if wid in workers:
+                note_ready(workers[wid].handle)
             if wid in alive:
                 idle.add(wid)
         elif kind == "done":
@@ -692,6 +729,7 @@ def _make_sampler(
         return None
     if sampler is not None:
         sampler.teardown_timeout_s = settings.teardown_timeout_s
+        sampler.start_timeout_s = settings.worker_bounds.start_s  # decision 520: the stage start key
     else:
         report.sampler_note = "gpu_pass.profiling.sample_s is set but nvidia-smi was not found: no samples"
     return sampler
@@ -824,11 +862,15 @@ def _settle_stage(
     workers: dict[int, Worker], results: ResultChannel, launcher: WorkerLauncher, report: PassReport
 ) -> None:
     """Issue every eligible signal before observing any individual outcome."""
-    now = time.monotonic()
-    origin = cancel.first_stop()
-    deadline = min(origin, now) + results.interval if origin is not None else now + results.interval
+    # T-GPUSTART: a live worker is killed at the graceful cutoff (`worker_stop_s`, or stop + the CPU clock), then
+    # reaped, its relay drained and the queue released within `worker_exit_timeout_s` after it
+    # (a lane killed earlier keeps its own `retire_at`, which is earlier than this deadline). Fix round 1 (W2): the
+    # graceful cutoff is recomputed after every wake from the settle entry, so a stop during it kills at stop + C; this
+    # first value is the upper bound a second settle caller waits to
+    entry = time.monotonic()
+    graceful = results.bounds.graceful_cutoff(entry)
+    deadline = graceful + results.bounds.exit_s
     lanes = [w.handle for w in workers.values() if isinstance(w.handle, WorkerLane)]
-    deadline = min([deadline, *(lane.retire_at for lane in lanes if lane.retire_at is not None)])
     with results.condition:
         if results.settle_deadline is not None:
             while not results.settled:
@@ -839,7 +881,7 @@ def _settle_stage(
             return
         results.settle_deadline = deadline
     try:
-        _finish_stage(lanes, results, launcher, report, deadline)
+        _finish_stage(lanes, results, launcher, report, entry)
     except BaseException as exc:
         # custody keeps a detached copy, never the raised instance
         results.settle_failure = copy_diagnostic(exc)
@@ -855,29 +897,55 @@ def _finish_stage(
     results: ResultChannel,
     launcher: WorkerLauncher,
     report: PassReport,
-    deadline: float,
+    entry: float,
 ) -> None:
-    graceful = min(deadline, time.monotonic() + results.grace)
+    stopped: dict[int, float] = {}  # lane wid -> when its stop message was sent (evidence only)
     for lane in lanes:
         if lane.started and not lane.revoked:
             lane.put_stop()
+            stopped[lane.wid] = time.monotonic()
+    graceful_lanes = set(stopped)
+    bounds = results.bounds
     with cancel.publications:
+        graceful = bounds.graceful_cutoff(entry)
         while any(lane.started and lane.is_alive() and not lane.revoked for lane in lanes):
+            graceful = bounds.graceful_cutoff(entry)  # a stop recorded during the wait moves it earlier
             if not cancel.wait_due(cancel.publications, graceful):
                 break
+        deadline = graceful + bounds.exit_s
         for lane in lanes:
             if lane.child is not None:
                 lane.child.limit_status(deadline)
             if lane.is_alive():
+                graceful_lanes.discard(lane.wid)
                 lane.kill()
             else:
                 lane.release()
-        while any(
-            lane.settling() or (lane.child is not None and lane.child.signal_pending) for lane in lanes
-        ):
-            if not cancel.wait_due(cancel.publications, deadline):
+        settled_at: dict[int, float] = {}
+
+        def open_lanes() -> list[WorkerLane]:
+            now = time.monotonic()
+            left = []
+            for lane in lanes:
+                if lane.settling() or (lane.child is not None and lane.child.signal_pending):
+                    left.append(lane)
+                else:
+                    settled_at.setdefault(lane.wid, now)
+            return left
+
+        def lane_cutoff(lane: WorkerLane) -> float:
+            # R2-6: a lane killed earlier (its start cutoff) keeps its own `retire_at`, never this pass's later window
+            feeder = lane.feeder_cutoff(graceful, deadline)
+            cutoff = deadline if feeder is None else feeder
+            return cutoff if lane.retire_at is None else min(cutoff, lane.retire_at)
+
+        while left := open_lanes():
+            # the wait ends at the latest cutoff of the lanes still open: a reaped worker whose job feeder alone is
+            # left has the shorter feeder window (`WorkerLane.feeder_cutoff`), a live one the exit deadline
+            if not cancel.wait_due(cancel.publications, max(lane_cutoff(lane) for lane in left)):
                 break
         now = time.monotonic()
+        _record_durations(report, lanes, stopped, graceful_lanes, settled_at)
         report.workers_alive = {
             lane.wid: lane.pid for lane in lanes if lane.pid is not None and lane.is_alive()
         }
@@ -885,7 +953,7 @@ def _finish_stage(
         effects: list[BaseException] = []
         for lane in lanes:
             if lane.settling() or lane.release_error:
-                pending.append(lane.pending(deadline, now))
+                pending.append(lane.pending(lane_cutoff(lane), now))
             if lane.release_error:
                 report.secondary.append(lane.release_error)
             if lane.child is not None and lane.child.signal_pending:
@@ -915,3 +983,31 @@ def _finish_stage(
     if failure is not None:
         # the step failure stays in the cleanup record; the caller raises its own copy (class c, design B 1109)
         raise copy_diagnostic(failure)
+
+
+def _record_durations(
+    report: PassReport,
+    lanes: list[WorkerLane],
+    stopped: dict[int, float],
+    graceful_lanes: set[int],
+    settled_at: dict[int, float],
+) -> None:
+    """Evidence-only lifecycle samples of each lane whose two marks exist (T-GPUSTART section 5)."""
+    for lane in lanes:
+        exited = lane.child.exit_observed_at if lane.child is not None else None
+        if lane.admitted_at is not None and lane.adopted_at is not None:
+            report.add_duration("start_s", lane.adopted_at - lane.admitted_at)
+        if lane.adopted_at is not None and lane.ready_at is not None:
+            report.add_duration("ready_s", lane.ready_at - lane.adopted_at)
+        sent = stopped.get(lane.wid)
+        if lane.wid in graceful_lanes and sent is not None and exited is not None and exited >= sent:
+            report.add_duration("graceful_exit_s", exited - sent)
+        reaped_from = lane.killed_at if lane.killed_at is not None else exited
+        if reaped_from is not None and lane.wid in settled_at:
+            report.add_duration("reap_s", settled_at[lane.wid] - reaped_from)
+
+
+def note_ready(handle: object) -> None:
+    """Mark a worker's "ready" message on its lane (evidence only, `PassReport.durations`; S2 and S3)."""
+    if isinstance(handle, WorkerLane) and handle.ready_at is None:
+        handle.ready_at = time.monotonic()

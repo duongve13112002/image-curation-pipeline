@@ -301,6 +301,18 @@ def test_received_exit_status_at_the_hard_entry(root: Path, index: int, status: 
     assert exit_record.HEADER.unpack(header.read_bytes())[:5] == (1, 0, 1, 1, status)
 
 
+def test_the_third_press_forces_the_exit_inside_a_long_gpu_settle_window(root: Path) -> None:
+    # T-GPUSTART test 6b (decision 470): the GPU worker exit key (30 s here) never delays the forced exit, which
+    # stays at the first stop + `runtime.teardown_timeout_s` (2 s)
+    began = time.monotonic()
+    done = _forced("gpu-settle", root, write_child(root, {"runtime.teardown_timeout_s": 2}))
+    took = time.monotonic() - began
+    _check_forced(done)
+    window = float(next(ln.split()[-1] for ln in done.stdout.splitlines() if ln.startswith("SETTLE WINDOW")))
+    assert window > 25 and "SETTLE ENDED" not in done.stdout, done.stdout
+    assert took < window, (took, window)
+
+
 def test_hard_exit_seals_external_evidence_while_stderr_is_held(root: Path) -> None:
     done = _forced("held-stderr", root, write_child(root, {"runtime.teardown_timeout_s": 2}))
     assert done.returncode == 1 and "STDERR BLOCKED" in done.stdout, (done.stdout, done.stderr)

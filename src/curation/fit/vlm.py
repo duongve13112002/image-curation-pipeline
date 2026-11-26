@@ -195,8 +195,11 @@ def _fit_key(
             tolerance=s.tolerance,
             folds=s.cv_folds,
             isotonic_min_per_class=s.isotonic_min_per_class,
+            isotonic_min_block_rows=s.isotonic_min_block_rows,
         )
         chosen: PlattMap | IsotonicMap = choice.platt if choice.method == PLATT else choice.isotonic  # type: ignore[assignment]
+        if isinstance(chosen, IsotonicMap):  # T-KWFIX: each dev level with its raw range and rows
+            numbers["isotonic_blocks"] = [b.view() for b in chosen.blocks]
         map_fit = KeyFit(key, role, choice.method, chosen)
         p_test = map_fit.apply(raw_test)
         shown = _test_reliability(p_test, y_test, s)
@@ -378,6 +381,7 @@ def fit_vlm(
     table: list[dict[str, Any]] = []
     numbers: dict[str, Any] = {}
     reliab: list[dict[str, Any]] = []
+    blocks: list[dict[str, Any]] = []
     for key, members in groups.items():
         fit, row, num = _fit_key(key, members, s)
         table.append(row)
@@ -386,16 +390,21 @@ def fit_vlm(
         if num:
             numbers[row["key"]] = {k: v for k, v in num.items() if k != "reliability"}
             reliab += [{"key": row["key"], **r} for r in num.get("reliability", [])]
+            blocks += [
+                {"key": row["key"], "block": i, **b} for i, b in enumerate(num.get("isotonic_blocks", []))
+            ]
     tables = {
         "vlm_calibration_keys": tuple(table),
         "reliability_vlm_test": tuple(reliab),
         "vlm_kind_balance": balance_table(rows),
+        "vlm_isotonic_blocks": tuple(blocks),  # T-KWFIX: the dev levels of every offered isotonic map
     }
     target = {
         "confirm": s.confirm,
         "min_items_per_class": s.min_items_per_class,
         "cv_folds": s.cv_folds,
         "isotonic_min_per_class": s.isotonic_min_per_class,
+        "isotonic_min_block_rows": s.isotonic_min_block_rows,
     }
     if not fits:
         why = (

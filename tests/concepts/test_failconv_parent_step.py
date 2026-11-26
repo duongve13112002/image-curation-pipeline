@@ -10,6 +10,7 @@ from typing import Any, cast
 
 from curation.concepts import schedule
 from curation.concepts.schedule import Node, ParentStep, _Scheduler
+from curation.gpu_pass.bounds import WorkerBounds
 from curation.gpu_pass.channel import ResultChannel
 
 ORDER = (0, 0)
@@ -36,7 +37,7 @@ def test_a_parent_step_failed_by_a_throwing_getter_keeps_a_failure_record() -> N
     sched.state = {ORDER: schedule._WAITING}
     sched.lock, sched.steps, sched.closed = threading.Lock(), [], False
     sched.parent_errors, sched.stop = [], False
-    sched.results = ResultChannel(queue.Queue(), 1.0, 1.0)
+    sched.results = ResultChannel(queue.Queue(), WorkerBounds(1.0, 1.0, 1.0, 1.0))  # test-only bounds
     step = ParentStep(ORDER, "start")
     try:
         sched._call(step)
