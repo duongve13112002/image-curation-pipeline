@@ -11,7 +11,7 @@ Every function is pure; a degenerate input raises `CalibrationRefused` with the 
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
@@ -120,9 +120,34 @@ class PlattMap:
 
 
 @dataclass(frozen=True)
+class IsotonicBlock:
+    """One level of an isotonic map, as the fit's evidence (T-KWFIX): the raw range of its rows, how many, how many present."""
+
+    raw_lo: float
+    raw_hi: float
+    rows: int
+    present: int
+
+    @property
+    def level(self) -> float:
+        return self.present / self.rows
+
+    def view(self) -> dict[str, Any]:
+        return {
+            "raw_lo": self.raw_lo,
+            "raw_hi": self.raw_hi,
+            "rows": self.rows,
+            "present": self.present,
+            "level": self.level,
+        }
+
+
+@dataclass(frozen=True)
 class IsotonicMap:
     x: tuple[float, ...]
     y: tuple[float, ...]
+    # the fit's evidence, not part of the artifact (`KeyFit.entry` writes x and y only)
+    blocks: tuple[IsotonicBlock, ...] = field(default=(), compare=False)
 
 
 def fit_platt(raw: Any, y: Any, *, l2: float, max_iter: int, tolerance: float) -> PlattMap:
@@ -135,9 +160,46 @@ def fit_platt(raw: Any, y: Any, *, l2: float, max_iter: int, tolerance: float) -
     return PlattMap(model.coef[0], model.intercept)
 
 
-def fit_isotonic(raw: Any, y: Any) -> IsotonicMap:
-    """Pool-adjacent-violators on the distinct raw values (equal raws share one weighted mean), written as knots: each
-    block gives its lowest and highest raw value at its mean, so x is strictly increasing and y non-decreasing."""
+def _pool(blocks: list[list[float]], a: int) -> None:
+    """Pool blocks a and a + 1 in place (a block is [sum of labels, count, x_lo, x_hi])."""
+    lo, hi = blocks[a], blocks[a + 1]
+    blocks[a : a + 2] = [[lo[0] + hi[0], lo[1] + hi[1], lo[2], hi[3]]]
+
+
+def _pool_small(blocks: list[list[float]], min_rows: int) -> None:
+    """T-KWFIX: no level rests on fewer than `min_rows` rows. The smallest such block (the lowest raw on a tie) is pooled
+    into the neighbour whose pooling adds the least squared error, n_i n_j / (n_i + n_j) (m_i - m_j)^2 (a tie goes to the
+    lower neighbour, the stricter level for a precision cut), until every block reaches the minimum or one block is left.
+    Pooling two adjacent levels gives a level between them, so the map stays non-decreasing; equal neighbours are then
+    pooled, as pool-adjacent-violators does."""
+    while len(blocks) > 1:
+        small = [i for i, b in enumerate(blocks) if b[1] < min_rows]
+        if not small:
+            break
+        i = min(small, key=lambda k: (blocks[k][1], k))
+
+        def cost(j: int) -> float:
+            (si, ni), (sj, nj) = blocks[i][:2], blocks[j][:2]
+            return ni * nj / (ni + nj) * (si / ni - sj / nj) ** 2
+
+        j = min((k for k in (i - 1, i + 1) if 0 <= k < len(blocks)), key=lambda k: (cost(k), k))
+        _pool(blocks, min(i, j))
+    k = 0
+    while k < len(blocks) - 1:
+        if blocks[k][0] / blocks[k][1] >= blocks[k + 1][0] / blocks[k + 1][1]:
+            _pool(blocks, k)
+        else:
+            k += 1
+
+
+def fit_isotonic(raw: Any, y: Any, *, min_block_rows: int) -> IsotonicMap:
+    """Pool-adjacent-violators on the distinct raw values (equal raws share one weighted mean), then every block with fewer
+    than `min_block_rows` rows pooled into a neighbour (`fit.calibration.isotonic_min_block_rows`, T-KWFIX), written as
+    knots: each block gives its lowest and highest raw value at its level. Between two blocks no row lies, so the map does
+    not ramp across that empty range: the lower block's level holds up to the next block's lowest row (an extra knot one
+    float below it). x is strictly increasing, y non-decreasing; `blocks` carries each level's rows for the evidence."""
+    if isinstance(min_block_rows, bool) or not isinstance(min_block_rows, int) or min_block_rows < 1:
+        raise CalibrationRefused(f"min_block_rows must be an integer of at least 1, not {min_block_rows!r}")
     r, ys = _raw_scores(raw, y)
     order = np.argsort(r, kind="stable")
     r, t = r[order], ys[order].astype(np.float64)
@@ -150,17 +212,23 @@ def fit_isotonic(raw: Any, y: Any) -> IsotonicMap:
         blocks.append([float(t[i:j].sum()), float(j - i), float(r[i]), float(r[i])])
         i = j
         while len(blocks) > 1 and blocks[-2][0] / blocks[-2][1] >= blocks[-1][0] / blocks[-1][1]:
-            top = blocks.pop()
-            blocks[-1] = [blocks[-1][0] + top[0], blocks[-1][1] + top[1], blocks[-1][2], top[3]]
+            _pool(blocks, len(blocks) - 2)
+    _pool_small(blocks, min_block_rows)
     xs: list[float] = []
     out: list[float] = []
     for s, c, lo, hi in blocks:
+        if xs:
+            gap_end = float(np.nextafter(lo, -np.inf))
+            if gap_end > xs[-1]:  # the step: the previous level up to one float below this block's lowest row
+                xs.append(gap_end)
+                out.append(out[-1])
         for x in (lo,) if lo == hi else (lo, hi):
             xs.append(x)
             out.append(s / c)
     if len(xs) < 2:
         raise CalibrationRefused("isotonic regression found one raw value only: no map between two knots")
-    return IsotonicMap(tuple(xs), tuple(out))
+    found = tuple(IsotonicBlock(lo, hi, int(c), int(s)) for s, c, lo, hi in blocks)
+    return IsotonicMap(tuple(xs), tuple(out), found)
 
 
 def apply_platt(m: PlattMap, raw: Any) -> F64:
@@ -220,6 +288,7 @@ def choose_method(
     tolerance: float,
     folds: int,
     isotonic_min_per_class: int,
+    isotonic_min_block_rows: int,
 ) -> MethodChoice:
     """Platt or isotonic by the lower K-fold Brier score on the given rows (the dev split). Isotonic is compared only when
     both classes reach `isotonic_min_per_class`; a tie goes to Platt. A method whose fold cannot be fitted is skipped with
@@ -227,8 +296,10 @@ def choose_method(
     offered, on dev rows alone; the decision-268 interval (`brier_difference`) is then taken on the test rows for that one map
     against raw, so choosing the method by the test interval would select on the test split."""
     r, ys = _raw_scores(raw, y)
-    if folds < 2 or isotonic_min_per_class < 1:
-        raise CalibrationRefused("folds must be at least 2 and isotonic_min_per_class at least 1")
+    if folds < 2 or isotonic_min_per_class < 1 or isotonic_min_block_rows < 1:
+        raise CalibrationRefused(
+            "folds must be at least 2, isotonic_min_per_class and isotonic_min_block_rows at least 1"
+        )
     platt = fit_platt(r, ys, l2=l2, max_iter=max_iter, tolerance=tolerance)
     scores: dict[str, float] = {}
     skipped: dict[str, str] = {}
@@ -237,7 +308,7 @@ def choose_method(
         return apply_platt(fit_platt(tr, ty, l2=l2, max_iter=max_iter, tolerance=tolerance), te)
 
     def iso_fold(tr: F64, ty: NDArray[np.bool_], te: F64) -> F64:
-        return apply_isotonic(fit_isotonic(tr, ty), te)
+        return apply_isotonic(fit_isotonic(tr, ty, min_block_rows=isotonic_min_block_rows), te)
 
     try:
         scores[PLATT] = _cv(r, ys, folds, platt_fold)
@@ -251,7 +322,7 @@ def choose_method(
         )
     else:
         try:
-            isotonic = fit_isotonic(r, ys)
+            isotonic = fit_isotonic(r, ys, min_block_rows=isotonic_min_block_rows)
             scores[ISOTONIC] = _cv(r, ys, folds, iso_fold)
         except CalibrationRefused as exc:
             isotonic = None

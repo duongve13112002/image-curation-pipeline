@@ -52,6 +52,7 @@ class CalSettings:
     tolerance: float
     cv_folds: int
     isotonic_min_per_class: int
+    isotonic_min_block_rows: int  # T-KWFIX: no isotonic level rests on fewer rows (a smaller block is pooled)
     reliability_bins: int
     bootstrap_resamples: int
     ece_max: float
@@ -248,6 +249,7 @@ class CalSettings:
             tolerance=_number(cal, where, "tolerance", lambda v: v > 0, "a number above 0"),
             cv_folds=_int(cal, where, "cv_folds", 2),
             isotonic_min_per_class=_int(cal, where, "isotonic_min_per_class", 1),
+            isotonic_min_block_rows=_int(cal, where, "isotonic_min_block_rows", 1),
             reliability_bins=_int(cal, where, "reliability_bins", 2),
             bootstrap_resamples=_int(cal, where, "bootstrap_resamples", 1),
             ece_max=fraction(cal, where, "ece_max"),

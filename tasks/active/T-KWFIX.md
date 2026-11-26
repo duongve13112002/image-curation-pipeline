@@ -1,0 +1,108 @@
+# T-KWFIX: fix the keyword calibration map (decision 545)
+
+## Brief header
+
+- Kind: code. R-IDs: R-001, R-004, R-006, R-007, R-008, R-031. Decisions 514, 519, 535, 541, 545, 548.
+- Worktree `.tmp/worktrees/kwfix` (branch kwfix from main `31cddcac`). Scope approved by decision 545: Step 0 written, then continued.
+- Writes: this worktree, `runs/kwfix/` (main root), the c-cal copy `runs/kwfix/c-cal`. The H2 decide also writes its stage outputs in `data/e2elarge-h2-run` (S7 rebind, S8, S9) and one new calibration file there (S7 reads `vlm.stage.calibration_artifact` as a plain name in the data root, `stage_settings.py:130`); the file in place is not touched.
+
+## Step 0
+
+### Root cause (confirmed by reading; source-verified + experiment of decision 541)
+
+- `fit_isotonic` (`src/curation/fit/calibration.py:138-163`) writes each pool-adjacent-violators (PAV) block as two knots (its lowest and highest raw) at the block mean. `apply_isotonic` is `np.interp` (`:172`).
+- Two effects follow. (a) A block's level holds from its lowest row, even when that row is alone and far from the rest: the keyword top block [0.25, 1.0] has 537 rows but one row in [0.25, 0.65). (b) Between two blocks the map is a linear ramp across a raw range with no rows. The fit evidence shows neither the block counts nor the ranges.
+- The keyword labels: every gold folder keyword counts present (`pairs.py:659-667`, `label_keyword`). The only negatives are 55 `own_wrong_folder` rows (51 at raw <= 0.05), because the collection ran with `vlm.stage.calibration_probes` both fractions 0.0 (resolved profile, `runs/kwfix/precount.log`). So raw 0.07-0.13 is 17/17 present on dev, and the map passes any raw >= 0.07.
+- Tie: the cut `p_min` is an observed calibrated value (`cal_cuts.precision_cut` -> `soft.loosest_cut`), so with an isotonic map it always equals a knot level. S7 compares `calibrated >= p_min` (`vlm/stage.py:759`) on a value the reader recomputes. For Platt the reader's arithmetic differs from the fit's (`stage_calibration.Entry.apply` uses the exp form, `calibration.apply_platt` uses the tanh form), so a one-ulp difference can flip a row that the fit counted at the cut.
+
+### Class audit (S31)
+
+- Same fit code for every kind: `_fit_key` -> `choose_method` -> `fit_isotonic` serves own, candidate and keyword keys (`fit/vlm.py:189-200`). The block and gap rules therefore change every isotonic key, not only keyword.
+- Every reader comparison against a cut fitted on S7-calibrated values: `vlm/stage.py:759` (keyword `p_min`), `decision/policy.py:373, 375` (candidate present/absent), `:401, 406` (own present/absent). All get the same guard.
+- Router cuts (`policy.py:388, 409`; S6 head versus `predict_logistic`) are a different map family: listed under Noticed, not changed.
+
+### Design
+
+1. **Evidence.** Every isotonic map that is offered records its dev blocks (raw_lo, raw_hi, rows, present, level). They go in the key's numbers (`counts.keys.<key>.isotonic_blocks`) and in a new table `vlm_isotonic_blocks`.
+2. **Minimum rows per block** (new key `fit.calibration.isotonic_min_block_rows`, integer >= 1). After PAV, a block with fewer rows is pooled into the neighbour whose level is closer (smaller squared-error increase; a tie goes to the lower neighbour). The pooled block is one step. Adjacent equal levels are pooled. Fewer than two levels left: the isotonic map is refused (Platt or identity takes over, as today).
+3. **No ramp across an empty raw range.** Between two blocks the map keeps the lower block's level up to the upper block's lowest row. That is a step, written as an extra knot at `nextafter(lo_upper, 0)` (x stays strictly increasing; the reader is unchanged). Rows of the fit never lie in a gap, so the fit's own evidence is unchanged by this rule; only unseen raws in gaps move.
+4. **Keyword negatives** (data, existing mechanism of decision 260; no code). `vlm.stage.calibration_probes.other_keyword_fraction` 0.095, source `top_candidate`: on a seeded share of clusters, ask one keyword of the top-ranked OTHER concept. The label is a construction negative from the gold answer key (`label_keyword`; R-007: gold mixes, never an AI label; the same assumption as candidate rows, stated in `CONSTRUCTION_NOTE`). Refit on the copy.
+5. **Tie guard.** A shared `at_or_above(p, cut)` / `at_or_below(p, cut)` in `vlm/stage_calibration.py` with tolerance `CUT_TOLERANCE` 1e-9, used at the five comparisons above. Class: safety-bound numeric tolerance, the same value and meaning as `fit/result.py` `EPS`, not a threshold. Calibrated levels differ by at least 1/rows, far above 1e-9.
+
+- **Value class of the new key:** configurable (a statistical design setting of the fit, like `isotonic_min_per_class`; never fitted, so no `fit_from_*` sentinel). Example and run value 30 = `ground_truth.min_items_per_class`, the smallest sample the project already accepts as evidence for a rate. It was chosen before the refit and not tuned on its result.
+- **Narrow option dropped:** raising `vlm.keyword_verification.p_min` (it only moves the step to raw 0.25 on one-row support).
+
+### S7 calls (pre-count, `runs/kwfix/precount.log`, read only on the copy)
+
+- Routed queue 9,396, all with stored answers (0 new).
+- Probe requests not stored: 144 at fraction 0.05, 270 at 0.09, **282 at 0.095**, 301 at 0.1. Chosen: 0.095, so 282 new paid calls, under the 300 limit.
+- Ledger already spent: copy `vlm-budget-e2elarge` 9,678 units (the original collection); H2 root 1,226 units (decision 519 cap 10,000). Budget set to 9,960 = 9,678 + 282, a hard cap.
+
+### Unknowns and questions
+
+- Unknown: the raw distribution of the new negatives. If few land in raw 0.07-0.30, the map at 0.10 stays above the cut. This gets reported as is; no rule is tuned on the result.
+- No question needed; scope approved (decision 545).
+
+### Plan and finish line
+
+1. S7 collection on the copy (282 calls).
+2. Red-first tests: the one-row 0.25-1.0 block, an empty-range step, a block below the minimum, the tie at the cut.
+3. Build: key, schema, example, model; fit; evidence; guard.
+4. Refit on the copy (cal test read once by the fit). H2 rebind and decide; held-out numbers labelled "re-mixed held-out (seen images)".
+5. Tests, configs sweep, digest pins, `test_config_key_effect`, about 8 mutants, ruff/format/mypy; audit; labels; STOP.
+
+- **Finish line:** tests green; the fit evidence lists per-block counts; H2 keyword kept/removed counts and the 7 low-raw cases re-read.
+
+### Configuration impact
+
+| Value | Path | Class |
+|---|---|---|
+| minimum rows per isotonic block | `fit.calibration.isotonic_min_block_rows` (new, required, integer >= 1) | configurable |
+| tolerance at a calibrated cut | `CUT_TOLERANCE` in `vlm/stage_calibration.py` | safety-bound (float rounding, not a threshold) |
+| probe fraction and budget of this run | `vlm.stage.calibration_probes.other_keyword_fraction`, `vlm.budget_calls.cloud_claude` (existing) | configurable (run layer `runs/kwfix/kw-collect.yaml`) |
+
+## Progress
+
+- Step 1: copy `runs/kwfix/c-cal` made (3,649 files, 0.19 GB, listing `runs/kwfix/c-cal.listing.txt`). Pre-count done. S7 collection `kwfix-collect` started (282 calls). Next: red-first tests.
+- Step 1 done: `kwfix-collect` exit 0, "9678 queued, 282 request(s) sent". Ledger 9,678 → 9,960 units (`runs/kwfix/kwfix-collect.ledger-{before,after}.txt`). **Paid calls this task: 282.**
+- Step 2: the red run of `tests/fit/test_kwfix_isotonic.py` failed at collection (ImportError `CUT_TOLERANCE`), as expected. Built (below). Then 157 tests passed in 5 fit files, and a later `test_fit_calibration.py` run exited 0.
+- Step 3: refit `kwfix-vlmfit` exit 0 (`runs/kwfix/kwfix-vlmfit.log`; free RAM 13.7 GiB, commit 20.4 GiB). **Keyword cut `not_run`** (below). **STOP at budget (about 110 tool calls spent).**
+
+## Results (cal side, conditional development evidence; the fit read cal test once; held-out not read; no GPU)
+
+Built: `fit_isotonic(..., min_block_rows)` with block pooling, gap steps and `blocks` evidence; `choose_method(..., isotonic_min_block_rows)`; new key `fit.calibration.isotonic_min_block_rows` (model, schema, example 30, `CalSettings`); fit evidence `counts.keys.<key>.isotonic_blocks` plus table `vlm_isotonic_blocks`; new module `curation/cuts.py` `at_or_above` (CUT_TOLERANCE 1e-9), used at `vlm/stage.py` keyword `verified` and at `decision/policy.py` own and candidate present cuts. Absent cuts stay exact `<=` (R-001: a tolerance there would add removals).
+
+Refit blocks (dev; `runs/kwfix/evidence/kwfix-vlmfit/fit_result.json`; `.tmp/T-KWFIX/show.py`):
+
+| Key | Blocks [raw range] rows/present → level |
+|---|---|
+| keyword (isotonic) | [0.01-0.03] 59/0 → 0; [0.04-0.07] 44/4 → 0.091; **[0.08-0.83] 50/24 → 0.48**; [0.85-0.95] 155/140 → 0.903; [0.9545-0.97] 110/105 → 0.955; [0.97-1.0] 291/288 → **0.9897** |
+| own (isotonic) | [0.01-0.07] 80/1 → 0.0125; [0.1-0.9] 40/33 → 0.825; [0.9-0.96] 296/294 → 0.9932; [0.97-1.0] 415/415 → 1.0 |
+| candidate (isotonic) | 7 blocks, top [0.98-1.0] 43/16 → 0.372 |
+
+- **Keyword:** with the 282 probe negatives, raw 0.08-0.83 is 24/50 present. Each of the 7 low-raw H2 cases (raw 0.10 x5, 0.18, 0.30) now maps to 0.48 instead of 0.9048-0.9963. But even the top level, 288/291 = 0.9897, is below `fit.vlm_precision_min.keyword` 0.99, so **no dev cut reaches 0.99**: `vlm.keyword` `not_run`, and the overlay released `vlm.keyword_verification.{form,p_min}`. Most of the new absents at raw >= 0.85 (about 20) are construction negatives the model calls visible. They are probably visible sibling keywords (the pessimistic label of `CONSTRUCTION_NOTE`; assumption, no image opened).
+- **Own (class effect):** the old present cut 0.8333 = 5/6 rested on a 6-row block. Pooled to 30 rows, it becomes `decision.vlm_present_p_min` **0.9932** (test 1017/1019) and `vlm_absent_p_max` 0.0125 (test recall 1072/1075). Candidate is unchanged (`not_run` / unconfirmed as in D1).
+- **H2 decide `not_run`.** S7 reads `vlm.keyword_verification.p_min` as a number (`stage_settings.py:134`), and the old 0.9048 sits on the old map's scale. Without a fitted keyword cut there is no valid S7 rebind, so H2 keyword kept/removed counts were not measured. The 7 low-raw cases come from the map above, not from a run.
+
+## Checks
+
+- pytest (through `test_slot.py`): `test_kwfix_isotonic.py`, `test_fit_calibration.py`, `test_vlmmaptie.py`, `test_fit_cal_fits.py`, `test_vlmfit2_identity.py`: 155 passed and 2 failed, then the 2 fixtures were fixed (`STEP_RAW`, repeated raws: with 100 distinct raws every CV hold-out at the step edge fell in a gap) and `test_fit_calibration.py` exited 0.
+- `not_run` (budget): importers of `policy.py`, `stage.py`, `stage_calibration.py`, `cal_settings.py` (tests/decision, tests/vlm); configs sweep; digest pins (the isotonic knots change, so fit pins may move); `test_config_key_effect`; `tests/profile/test_validation.py` (needs a case row for the new key); mutants (0 of about 8).
+- ruff check: `Found 1 error.` ruff format --check: `4 files would be reformatted, 8 files already formatted`. Both open: tracked files are changed only with Edit/Write, and the budget is spent. mypy win32 and linux: `Success: no issues found in 5 source files`.
+
+## Configuration audit
+
+| Value | Path | Validation | Example/profile | Override / refusal test | Class |
+|---|---|---|---|---|---|
+| minimum rows per isotonic block | `fit.calibration.isotonic_min_block_rows` | `integer(min=1)` (model), schema, `_int(...,1)`, `fit_isotonic` refuses < 1 / bool / float | example 30; `runs/kwfix/kw-cal.yaml`, `kw-fit.yaml` 30 | override: `test_a_block_below_the_minimum...` (1 vs 30); refusal: `test_the_minimum_block_rows_must_be_a_positive_integer`; profile refusal seen live (`missing key`); `test_validation.py` row `not_run` | configurable |
+| cut tolerance | `curation/cuts.py` `CUT_TOLERANCE` 1e-9 | n/a | n/a | `test_a_value_one_rounding_error_below_the_cut...`, Hypothesis Platt test | safety-bound |
+| gap step knot | `np.nextafter(lo, -inf)` in `fit_isotonic` | n/a | n/a | `test_no_ramp_across...` | protocol-bound (map form) |
+| probe fraction, budget | existing keys | existing | `runs/kwfix/kw-collect.yaml` 0.095 / 9,960 | live: 282 sent, ledger at 9,960 | configurable |
+
+## Labels
+
+- **Current status:** code built; the fit tests named above are green; lint/format open; refit done; keyword cut `not_run` (top level 0.9897 < 0.99); H2 decide `not_run`. STOP at the step budget.
+- **What was already done:** copy, pre-count, 282 paid probe calls, red-first tests, build, refit with block evidence.
+- **What the next agent must do:** fix the ruff error and format the 4 files; add the `test_validation.py` case; run the importers, configs sweep, digest pins, `test_config_key_effect` and mutants. PM/user: choose how keyword verification proceeds: (a) agent sight review of the about 20 high-raw construction negatives (R-034 `user_verdicts`), then refit; (b) a keyword precision target the user sets; (c) keep keyword verification without a fitted cut (R-004 sentinel). The own present cut also moved to 0.9932.
+- **What must not be repeated:** the 282 probe calls (stored in `runs/kwfix/c-cal`; a rerun sends 0); the copy; the pre-count.
+- **Noticed, not done:** router cut comparisons (`policy.py:388, 409`) have the same rounding class (S6 head versus `predict_logistic`); `fit/soft.at_cut` counts exactly; the isotonic blocks are not written into the `vlm_calibration.v1` artifact (evidence only); the main-root `configs/` lack the new key, so any profile chain that extends them is refused until merge.
