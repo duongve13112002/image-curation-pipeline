@@ -216,6 +216,90 @@ def test_version_query_of_an_agy_start_is_contained(
     assert len(seen) == 1 and getattr(seen[0], "contained", False)
 
 
+def test_query_runner_refuses_an_unverified_drain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Re-review N3: a query whose tree could not be proven gone is an error, never a result."""
+    seen: list[Any] = []
+
+    def drain_unverified(*args: Any, **kw: Any) -> tuple[int, bool, str]:
+        """TEST DOUBLE of `run_contained`: the process exited, its Job drain was not verified."""
+        seen.append(args[0])
+        return 0, False, ab.DRAIN_STATE
+
+    monkeypatch.setattr(ab, "run_contained", drain_unverified)
+    run = ab.query_runner(tmp_path / "q")
+    with pytest.raises(OSError, match="drain_unverified"):
+        run(["agy", "--version"], timeout=5, cwd=str(tmp_path), env={})
+    assert seen == [["agy", "--version"]] and list((tmp_path / "q").iterdir()) == []
+
+
+# Re-review N1 -----------------------------------------------------------------------------------------------------
+
+
+def test_a_read_only_role_with_a_prefix_needs_the_matrix_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A read-only command role runs workspace code in agy's terminal too: no record, no turn."""
+    retest = AW.World(tmp_path / "r", monkeypatch, role="agy-retest")
+    assert retest.entry["agy"]["tools"]["run_command"]["prefixes"]  # tracked prefix kept
+    with pytest.raises(SystemExit, match="matrix_record"):
+        ab.turn_gate(retest.root, retest.cfg, retest.entry)
+    # through the worker: refused before agy starts (no stream written)
+    retest.script.write_text(json.dumps({"calls": [], "response": "done"}), encoding="utf-8")
+    with pytest.raises(SystemExit, match="matrix_record"):
+        cw.run_agy_turn("w1", retest.entry, "Reply in English. brief", 5, 1)
+    assert not list((cw.JOBS / "w1").glob("*.jsonl"))
+    # a stored entry without the prefix still meets the loaded role's prefix: refused, never admitted as read-only
+    stale = json.loads(json.dumps(retest.entry))
+    stale["agy"]["tools"]["run_command"] = NO_COMMAND
+    with pytest.raises(SystemExit, match="differ from the loaded role"):
+        ab.turn_gate(retest.root, retest.cfg, stale)
+    # control: a read-only role without a prefix needs no record
+    review = AW.World(tmp_path / "v", monkeypatch)
+    assert ab.turn_gate(review.root, review.cfg, review.entry) is None
+
+
+# PM note 1 (peer lead, agy 1.5.18): `edit_file` hook args are {Path, Target, Replacement} -------------------------
+
+
+TURNS = iter(range(1, 1000))  # each prepared turn gets its own guard folder
+
+
+def _edit_decision(w: Any, b_root: Path, entry: dict[str, Any], args: dict[str, Any]) -> Any:
+    prepared = ab.prepare_turn(entry, cw.JOBS / "w1", next(TURNS), "brief", b_root, w.cfg, 5)
+    try:
+        policy = B1.guard.load_policy(Path(prepared["policy_file"]))
+        return B1.guard.decide("edit_file", args, policy)
+    finally:
+        ab.finish_turn(prepared)
+
+
+def test_edit_file_with_the_live_argument_names_is_allowed_only_where_granted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    b = B1.Build(tmp_path / "dev", monkeypatch)
+    target = b.ws / "notes.txt"
+    target.write_text("alpha", encoding="utf-8")
+    args = {"Path": str(target), "Target": "alpha", "Replacement": "beta"}
+    assert _edit_decision(b.w, b.root, b.w.entry, args) == str(target)
+    # the path rules apply to `Path`: outside the workspace and a protected name are refused
+    outside = tmp_path / "outside.txt"
+    outside.write_text("alpha", encoding="utf-8")
+    for bad in (str(outside), str(b.ws / "AGENTS.md")):
+        with pytest.raises(B1.guard.Denied):
+            _edit_decision(b.w, b.root, b.w.entry, {**args, "Path": bad})
+    # every tracked role without `edit_file` refuses the same call
+    readers = [n for n, r in TRACKED["roles"].items() if not r["tools"]["edit_file"]]
+    assert readers
+    for name in readers:
+        w = AW.World(tmp_path / name, monkeypatch, role=name)
+        (w.ws / "notes.txt").write_text("alpha", encoding="utf-8")
+        call = {**args, "Path": str(w.ws / "notes.txt")}
+        with pytest.raises(B1.guard.Denied, match="edit_file"):
+            _edit_decision(w, w.root, w.entry, call)
+
+
 # F7 R1 ------------------------------------------------------------------------------------------------------------
 
 

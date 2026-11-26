@@ -367,6 +367,20 @@ def test_live_gate_reads_the_stop_file_of_the_canonical_checkout(
         probe.live_gate(root, "gemini-4-neon-low")
 
 
+def test_live_gate_version_query_is_contained(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Re-review P3: the probe's `agy --version` runs through `query_runner` in the root with the allowlist env."""
+    monkeypatch.setattr("shutil.which", lambda name: "agy-exe")
+    seen: list[dict[str, Any]] = []
+    monkeypatch.setattr(ab, "check_version", lambda exe, tested, timeout, **k: seen.append(k))
+    main, root = worktree_root(tmp_path)
+    (main / ".tmp" / "pm-state" / "cli-workers.json").write_text("{}", encoding="utf-8")
+    probe.live_gate(root, "gemini-4-neon-low")
+    assert len(seen) == 1 and getattr(seen[0].get("runner"), "contained", False)
+    assert Path(seen[0]["cwd"]) == root and isinstance(seen[0]["env"], dict)
+
+
 def test_live_gate_counts_the_registry_of_the_canonical_checkout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -439,7 +453,10 @@ def test_accept_version_still_requires_equality_with_the_installed_version(
     monkeypatch.setattr(
         ab,
         "check_version",
-        lambda exe, tested, timeout: real(exe, tested, timeout, runner=lambda *a, **k: Done()),
+        # the gate's own runner, cwd and env (re-review P3) are replaced by the double here
+        lambda exe, tested, timeout, **_k: real(
+            exe, tested, timeout, runner=lambda *a, **k: Done()
+        ),
     )
     root = project(tmp_path)
     probe.live_gate(root, "gemini-4-neon-low", accept_version="1.5.16")

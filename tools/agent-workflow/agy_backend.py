@@ -927,17 +927,22 @@ def turn_gate(
     """The builder gate of every agy turn, start, send and auto-fix recursion alike (R2-1, R2-2, R2-3, R3-1,
     R3-2): a file-editing role runs only with the tools its loaded role has, on a platform with verified
     containment, with the PM's test set, in a PM-managed worktree holding no host-consumed file, and after a
-    passing live-matrix record. Returns the effective-policy digest the test cycle re-checks; None for a
-    read-only role."""
+    passing live-matrix record. A read-only role with a command prefix needs the matching tools and the record too
+    (re-review N1): its command runs workspace code in agy's terminal, bounded only by agy's sandbox, so the record
+    must hold CONTAINMENT_CASES. Returns the effective-policy digest; None for a read-only role without a prefix."""
     ag = worker["agy"]
     current = cfg["roles"].get(ag["role"])
-    if not is_builder(ag["tools"]) and not (current is not None and is_builder(current["tools"])):
+    sets = [ag["tools"]] + ([current["tools"]] if current is not None else [])
+    builder = any(is_builder(t) for t in sets)
+    if not builder and not any(t["run_command"]["prefixes"] for t in sets):
         return None
     if current is None or current["tools"] != ag["tools"]:
         refuse(
             f"role {ag['role']!r}: the stored tools of this worker differ from the loaded role (R3-2); "
             "start a new worker"
         )
+    if not builder:
+        return check_matrix_record(root, cfg, worker, runner)
     if sys.platform not in CONTAINED_PLATFORMS:
         refuse(
             f"file-editing agy roles run only on {list(CONTAINED_PLATFORMS)}: containment unverified"

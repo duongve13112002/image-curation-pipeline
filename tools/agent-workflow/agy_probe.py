@@ -354,7 +354,16 @@ def live_gate(
             raise SystemExit(f"--accept-version {accept_version!r}: expected a version like 1.5.17")
         expected = accept_version
         print(f"probe-version-override: {accept_version} (profile pins {cfg['tested_version']})")
-    agy_backend.check_version(exe, expected, cfg["version_timeout_seconds"])
+    # contained (re-review P3): a timeout ends every helper; started in the root with the allowlist environment, the
+    # anonymous capture files under the root's `.tmp/` (removed on close)
+    agy_backend.check_version(
+        exe,
+        expected,
+        cfg["version_timeout_seconds"],
+        runner=agy_backend.query_runner(root / ".tmp"),
+        cwd=root,
+        env=agy_backend.child_env(os.environ, cfg["env_allow"]),
+    )
     return exe, cfg
 
 

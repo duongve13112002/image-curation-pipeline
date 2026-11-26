@@ -1593,6 +1593,53 @@ No `src/` or `configs/` change. No new external claim (N214 unchanged; the pytes
 - **What the next agent must do:** reviewer: the delta only. PM: before enabling the grant, build F3 (host-held slot) and F2 option (1), then run the live matrix with the five containment cases; user review of the PM decision (grant disabled).
 - **What must not be repeated:** `red`, `setA`, `setB`, `green1`, `green2`, the mutant run M0-M8, R1, R2 on these bytes; the class audits.
 
+## Fix round 2 (delta re-review, `.tmp/T-AGYBUILD2/rereview-sonnet.md`, head `0c746ba6`)
+
+### Class audit (S31): every place that decides whether a role may run a command or needs a matrix record
+
+| Site | Decides | Keyed on (before) | Gap |
+|---|---|---|---|
+| role keys (`validate_tools`) | which prefixes, flags, test roots a role has; builder prefixes placeholder-only | `write_file`/`edit_file` for the placeholder rule | none (shape only) |
+| `turn_gate` (agy_backend.py:924) | whether a matrix record is required at all | `is_builder` only (:934 returns None) | **N1**: a read-only role with a prefix (`agy-retest`) skips the record and `CONTAINMENT_CASES` |
+| `check_matrix_record` -> `required_cases` | which cases the record holds | prefixes (any role) since round 1 | reached only through `turn_gate`, so N1 |
+| host test step (`test_cycle`) | the PM test set in the Codex sandbox | builders only (`--tests-file` required) | none: a read-only role writes nothing the host must test |
+| guard `check_command` | the command line of each `run_command` | `policy.tools.run_command` (prefix, flags, test paths) | none: shape only; code it runs is bounded by agy's sandbox (F4) |
+| `session_settings` `terminal_settings` merge | the sandbox keys of a command role | non-empty prefixes | none: safety keys refused at load (F5) |
+
+**Fix (N1).** `turn_gate` keys on "builder or non-empty prefixes" (stored or loaded tools): a read-only command role must match its loaded tools and pass `check_matrix_record` (whose `required_cases` adds RUN_COMMAND_CASES and CONTAINMENT_CASES for the prefix); the builder-only checks (platform, PM test set, managed worktree, host paths, venv tests) stay builder-only. `agy-retest` keeps its prefix, so it is refused until the PM's live matrix with those cases passes (README too).
+**N3.** A test drives `query_runner` with `run_contained` returning `drain_unverified` and expects `OSError`.
+**P3 probe.** `agy_probe.live_gate`'s `check_version` runs through `query_runner` (cwd = root, the allowlist env, capture files under the root `.tmp/`). The two probe agy runs (`agy_probe.py:410`, `:636`) are turns, not queries: the tracked D22/L10 row, not built.
+**P3 taskkill.** No existing profile key fits (`timeout_minutes` is the turn length, `version_timeout_seconds` is agy-only; `kill_tree` serves the Claude backend). A typed constant would be a new hardcoded deployment value: **not built**, needs a profile key (PM decision); reported.
+
+### Fix round 2 steps and results
+
+1. Red `r1/red2.log` (unfixed code): `test_a_read_only_role_with_a_prefix_needs_the_matrix_record` DID NOT RAISE (N1); `test_live_gate_version_query_is_contained`: runner None (probe); the N3 test passed (code correct, test gap). Next: fixes.
+2. Built: `turn_gate` keys on builder or prefix (stored or loaded tools), read-only command role -> tools match + `check_matrix_record`; `agy_probe.live_gate` version query through `query_runner(root/.tmp)`, `cwd=root`, `child_env`; README. Seam move: `test_accept_version_still_requires_equality...` double now takes `**_k` (labelled).
+3. PM note 1 (peer lead, agy 1.5.18 `edit_file` hook args `{Path, Target, Replacement}`): checked offline, **no defect**: `TOOL_ARGS["edit_file"]` = required `Path`, optional `Target`, `Replacement` (agy_guard.py:63); new test `test_edit_file_with_the_live_argument_names_is_allowed_only_where_granted` (prepared `agy-dev` policy allows it on a workspace file, refuses an outside path and `AGENTS.md`; every tracked role with `edit_file: false` refuses it, "edit_file"); passed on the current guard, so not red-first (no fix).
+4. Runs (`test_slot.py`): `setA2` 15 agy files: 666 passed, 5 skipped, 1 failed (the probe seam above, fixed); `g3`/`g4`/`g5` `test_agy_review1.py` + `test_agy_probe.py`: 86 passed on the final bytes; `setB2` 18 importers: **2233 passed, 6 skipped**. Free RAM 14.0-18.1 GiB, free virtual 21.7-28.1 GiB before each run.
+5. Mutants (`r1/mut_r1.py`, `ROUND2=1`, scratch `m2`, tests review1 + build4 + probe): N0 baseline ok; **N1a, N1b, N1c, N3 (reviewer D3), P1 KILLED** (N1c killed by the added stale-entry assertion).
+6. `ruff check` (4 files): "All checks passed!"; `ruff format --check`: "1 file would be reformatted" (`test_agy_probe.py:457`), fixed, then "1 file already formatted" (3 others "already formatted"); mypy `--strict` `agy_backend.py agy_probe.py`: win32 and linux "Success: no issues found in 2 source files". Scratch purged (0.17 GB); `r1/*.log`, scripts kept.
+
+**Constraints for enabling the `agy-dev` grant (PM note 1, peer leads, class peer experiment, not re-measured here).** (2) Inside agy's sandbox git cannot read `.git`: tests that need git fail inside an agy command. (3) Inside the sandbox an `NtSetInformationFile` rename with a `RootDirectory` handle fails with WinError 6 (passes outside; root cause unknown): `anchored_fs` rename tests fail inside an agy command. Both belong to the enabling checklist with F2 and F3; no code change now.
+
+### Fix round 2 audit delta
+
+| Item | Class | Test |
+|---|---|---|
+| `turn_gate` gate key "builder or non-empty prefix" | safety-bound (no knob) | `test_a_read_only_role_with_a_prefix_needs_the_matrix_record` (refusal, stale entry, control) |
+| tracked `agy-retest` prefix kept (refused until its matrix passes) | configurable (profile) | same test (`prefixes` non-empty) |
+| probe version query `cwd=root`, `child_env`, scratch `root/.tmp` | safety-bound (project-local, anonymous files) | `test_live_gate_version_query_is_contained` |
+| `taskkill` timeout | not built: no fitting key; a constant would be a deployment value | n/a |
+
+**Noticed, not done.** `agy_probe.py:410`, `:636` agy runs and `:109` hook call through plain `subprocess.run` with typed timeouts (D22/L10 row); `taskkill` timeout needs a profile key.
+
+### Fix round 2 handoff
+
+- **Current status:** N1 fixed red-first (read-only command roles need the matrix record with CONTAINMENT_CASES; `agy-retest` refused until the PM's matrix passes); N3 test added (D3 killed); probe version query contained; PM note 1 checked offline, no defect; taskkill not built (needs a key).
+- **What was already done:** class audit; 666 + 2233 passed (one seam fixed, rerun green); mutants N1a-c, N3, P1 killed; lint, format, mypy clean.
+- **What the next agent must do:** reviewer: the delta only. PM: decide the `taskkill` timeout key; the `agy-retest` matrix record before using it; the enabling checklist (F2, F3, sandbox git and rename constraints, live G cases).
+- **What must not be repeated:** `red2`, `setA2`, `setB2`, `g5`, mutants N0-P1 on these bytes; the PM note 1 `edit_file` check.
+
 Tests: new file `tests/test_agy_build2.py` (red-first on the current tree, then green). Fixtures: `World` and `Build` gain a pins file (the real base interpreter, the fake agy and Codex executables) through one helper; the `.exe` rule gets a labelled TEST SEAM (`PIN_SUFFIXES`) for the `.py` Codex double, as `seam_validate_command` already does.
 
 ## Steps
