@@ -21,6 +21,9 @@ from concurrent.futures import Future
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from curation.storage.pool import converted_text
+from curation.teardown import _is
+
 from .artifacts import FileProblem, inspect_files, resolve_files
 from .errors import ArtifactError
 from .fetch import FetchResult, fetch_file, read_token, source_url
@@ -138,13 +141,10 @@ def ensure_models(
     # make a normal hard entry wait again after the pass owner has sealed that operation.
     for _ in range(min(cfg.parallel_files, len(to_fetch))):
         _thread.start_new_thread(fetch_files, ())
-    failures = [f.exception() for f in futures if f.exception() is not None]
+    failures = [failed for f in futures if (failed := f.exception()) is not None]
     if failures:
         first = failures[0]
-        raise (
-            first
-            if isinstance(first, ArtifactError)
-            else ArtifactError(f"{first.__class__.__name__}: {first}")
-        )
+        # rank from the real type, text through the one total conversion (decision 523)
+        raise first if _is(type(first), ArtifactError) else ArtifactError(converted_text(first))
     report.fetched.extend(f.result() for f in futures)
     return report

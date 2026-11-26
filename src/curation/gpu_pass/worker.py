@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from curation.storage import Storage, StorageSettings
+from curation.storage.pool import converted_text
 
 from .adapters import AdapterFactory
 from .environment import pin_caches
@@ -62,7 +63,8 @@ def process_entry(args: WorkerArgs, jobs: Any, results: Any) -> None:
 
 
 def _text(exc: BaseException) -> str:
-    return f"{exc.__class__.__name__}: {exc}"
+    # total (decision 523): a raising `__class__` or `__str__` must not turn a retryable job failure into a fatal one
+    return converted_text(exc)
 
 
 def worker_main(args: WorkerArgs, jobs: Any, results: Any) -> None:

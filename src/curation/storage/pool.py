@@ -129,6 +129,15 @@ def _record_text(exc: BaseException) -> str:
         return "storage operation failed (diagnostic unavailable)"
 
 
+def _rendered_text(exc: BaseException) -> str:
+    """`str(exc)` when it is an exact `str` (F25: a `str` subclass may hold the exception), else the record's text."""
+    try:
+        rendered: object = str(exc)
+    except BaseException:  # noqa: BLE001 - a failed rendering keeps the record's text
+        rendered = None
+    return rendered if type(rendered) is str else _record_text(exc)
+
+
 def detached_failure(exc: BaseException, preserve: tuple[type[Exception], ...] = ()) -> BaseException:
     """The rank comes from the real type and its MRO (`_kind(type(exc))`, the rank `reserved_failure` records), never
     from `isinstance`, which consults an overridable `__class__` (review 9 F24): a rendering can only bring text, and
@@ -153,11 +162,7 @@ def detached_failure(exc: BaseException, preserve: tuple[type[Exception], ...] =
         fields = (exc.operation, exc.key, exc.backend)  # type: ignore[attr-defined]
         if all(type(value) is str for value in fields):
             return ReadOnlyError(*fields)
-    try:
-        rendered: object = str(exc)
-    except BaseException:  # noqa: BLE001 - a failed rendering keeps the record's text
-        rendered = None
-    text = rendered if type(rendered) is str else _record_text(exc)
+    text = _rendered_text(exc)
     if rank == "base":
         return RecordedInterrupt(f"{_type_name(cls)}: {text}")
     for kind in (
@@ -253,6 +258,16 @@ def converted_failure(exc: BaseException, preserve: tuple[type[Exception], ...] 
         return reserved_failure(exc, preserve)
     except BaseException:  # noqa: BLE001 - even the trusted record failed: a fixed failure still settles the unit
         return StorageError("storage operation failed (diagnostic unavailable)")
+
+
+def converted_text(exc: BaseException) -> str:
+    """`Type: message` of a caught failure, total and an exact `str` (T-FAILCONV part 2), for a log line or the text of
+    a project error: the real type's name and, for an ordinary failure, `detached_failure`'s rendering of `exc` itself
+    (an exact-`str` `str(exc)`, else the built-in record); an interrupt's text comes from its trusted record only, so
+    no code of its class runs. It ranks nothing: a caller decides from the real type (`_kind`, `is_interrupt`)."""
+    if _kind(type(exc)) not in ("ordinary", "os"):
+        return detached_describe(exc)
+    return f"{_type_name(type(exc))}: {_rendered_text(exc)}"
 
 
 def same_record(projected: BaseException, reserved: BaseException) -> bool:
