@@ -790,7 +790,10 @@ def test_a_row_without_an_ask_key_is_refused_by_the_reader_and_the_merge() -> No
 
 
 def _structured_roles() -> tuple[dict[str, RoleIdentity], list[VlmRow]]:
-    return dict(ROLES), vlm_world(mode="structured_answer")
+    # fix round 1 (F4): the client's fallback stores `structured_answer` for a backend without logprobs, and for that
+    # backend S7 expects `structured_answer` only (`expected_modes_of`, as `load_cal_inputs` derives it)
+    roles = {n: replace(r, answer_modes=("structured_answer",)) for n, r in ROLES.items()}
+    return roles, vlm_world(mode="structured_answer")
 
 
 def test_the_mode_of_an_answer_is_the_stored_one_not_the_profiles() -> None:
@@ -828,6 +831,17 @@ def test_a_fit_on_answers_scored_in_another_mode_than_the_profiles_gets_its_limi
         )
     )
     assert res["vlm.present"].status == FITTED
+    # F4: the same followed rows for a backend S7 expects first-token answers from fit no key it reads: not adopted
+    first_only = {n: replace(r, answer_modes=("score_first_token",)) for n, r in followed.items()}
+    refused = by_name(
+        fit_vlm(
+            cal_settings(router=False), rows, first_only, {"calibration": {"vlm_mode_follows_answers": notes}}
+        )
+    )
+    assert (
+        refused["vlm.present"].status != FITTED
+        and "S7 expects answers in score_first_token" in refused["vlm.present"].reason
+    )
     assert "stored structured_answer, configured score_first_token" in res["vlm.calibration"].reason
     # S7's start check follows the mode the role's backend answers in (F4), so the fit no longer says it refuses to start
     assert (

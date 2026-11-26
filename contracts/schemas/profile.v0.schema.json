@@ -1686,6 +1686,8 @@
             "commit_answers",
             "chunk_set",
             "calibration_artifact",
+            "calibration_use",
+            "calibration_sha256",
             "calibration_kinds",
             "calibration_probes"
           ],
@@ -1700,6 +1702,13 @@
               ]
             },
             "calibration_artifact": {"type": "string", "minLength": 1, "x-curation-kind": "filename"},
+            "calibration_use": {"enum": ["collect", "adjudicate"]},
+            "calibration_sha256": {
+              "anyOf": [
+                {"type": "string", "minLength": 1, "pattern": "^(?:sha256:[0-9a-f]{64})$"},
+                {"enum": ["fit_from_gt"]}
+              ]
+            },
             "calibration_kinds": {
               "type": "object",
               "additionalProperties": false,

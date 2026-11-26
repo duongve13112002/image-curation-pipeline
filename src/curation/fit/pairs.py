@@ -538,6 +538,9 @@ class RoleIdentity:
     revision: str | None
     image_max_side: int | None
     mode: str  # the role's configured scoring mode (the cuts are fitted on that mode's calibration only)
+    # fix round 1 (F4): every mode S7 expects the role's answers to carry (`vlm.answer_modes.expected_modes_of`, as S7's
+    # start check under `adjudicate`); the fit adopts a file only when each has its own fitted entry
+    answer_modes: tuple[str, ...]
 
 
 POP_GOLD, POP_CONSTRUCTION, POP_OWN_WRONG_FOLDER, POP_USER_VERDICT = (

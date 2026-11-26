@@ -20,6 +20,7 @@ import re
 from typing import Any, Final
 
 from curation.profile.enums import CHUNK_SET_MAX_LEN, CHUNK_SET_PATTERN
+from curation.router.inputs import digest_parts
 from curation.storage.keys import shard_id_for
 
 # the profile schema (`profile/model.py`) carries the same pattern, so a hand-built settings object is checked the same way
@@ -27,6 +28,9 @@ _TOKEN = re.compile(CHUNK_SET_PATTERN)
 VLM_CHUNK_STAGE_PART: Final = "vlm"  # protocol-bound: the first part of every S7 chunk shard id
 # artifact-bound: the third part of a named set's marker id; never digits, so it cannot equal a chunk id (`name`, index)
 CHUNK_MARKER_PART: Final = "set"
+# artifact-bound (fix round 1, F6): the last part of a set's extent state id and the domain of its digest
+CHUNK_EXTENT_PART: Final = "extent"
+EXTENT_DOMAIN: Final = "vlm.chunk_set.extent"
 
 
 def chunk_set_problem(value: object) -> str | None:
@@ -53,6 +57,20 @@ def chunk_shard_id(chunk_set: str | None, index: int) -> str:
 def chunk_marker_shard(chunk_set: str) -> str:
     """The shard id of the marker of a named set (the unnamed layout has none)."""
     return shard_id_for(VLM_CHUNK_STAGE_PART, chunk_set, CHUNK_MARKER_PART)
+
+
+def chunk_extent_shard(chunk_set: str | None) -> str:
+    """Fix round 1 (F6): the shard id of the extent state of a set (the unnamed layout has one too): S7 commits it before
+    chunk 0 under its stage hash, with `chunk_extent_digest(n)` for a queue of n chunks. Its last part is never digits and
+    never the marker's, so it cannot equal a chunk or marker id."""
+    if chunk_set is None:
+        return shard_id_for(VLM_CHUNK_STAGE_PART, CHUNK_EXTENT_PART)
+    return shard_id_for(VLM_CHUNK_STAGE_PART, chunk_set, CHUNK_EXTENT_PART)
+
+
+def chunk_extent_digest(n_chunks: int) -> str:
+    """The input digest of an extent state of `n_chunks` chunks (a reader finds n by comparing this for 0, 1, ...)."""
+    return digest_parts(EXTENT_DOMAIN, str(n_chunks))
 
 
 def chunk_set_status(store: Any, stage: str, chunk_set: str) -> tuple[bool, bool]:

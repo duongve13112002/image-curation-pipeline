@@ -32,7 +32,7 @@ from curation.profile.sentinels import Sentinel
 from .artifacts import CALIBRATOR_ARTIFACTS
 from .errors import FitError
 from .operating import ineligible_reason
-from .owned import OWNED_KEYS, SCALE_BOUND
+from .owned import DIGEST_OF, OWNED_KEYS, SCALE_BOUND
 from .result import FitResult
 
 MARKER = FIT_OVERLAY_MARKER  # protocol-bound: splits the file; defined once in curation.profile.rules (the loader checks it)
@@ -237,6 +237,15 @@ def _replaced_scale(
                 )
                 + ": a cut on one probability scale never stands on another (R-004)"
             )
+    # T-VLMCAL F3: the artifact a held cut stands on is also named by its digest sibling; a held or adopted digest that is
+    # not the hash the cut's record cites (a renamed or copied file, another fit) means another scale
+    digest_key = DIGEST_OF.get(pointer)
+    digest = adopted.get(digest_key, previous.values.get(digest_key)) if digest_key else None
+    if isinstance(named, str) and isinstance(digest, str) and cited.get(named) != digest:
+        return (
+            f"{digest_key} binds {named!r} to artifact sha256 {digest}, but the record the cut was fitted with cites "
+            f"{cited.get(named) or 'no hash'} for it: a cut on one probability scale never stands on another (R-004)"
+        )
     return None
 
 

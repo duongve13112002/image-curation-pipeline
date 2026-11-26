@@ -18,12 +18,13 @@ from pathlib import Path
 from curation.profile import ProfileError, load_profile, thaw
 from curation.profile.paths import against_cwd
 from curation.router.artifact import canonical
-from curation.storage import Storage, StorageError, StorageSettings
+from curation.storage import ObjectNotFound, Storage, StorageError, StorageSettings
 from curation.storage.base import write_bytes
+from curation.storage.keys import same_key
 from curation.vlm.answer_modes import expected_modes_of
 from curation.vlm.errors import VlmConfigError
 from curation.vlm.settings import VlmSettings
-from curation.vlm.stage_calibration import load_calibration
+from curation.vlm.stage_calibration import CalibrationError, load_calibration
 from curation.vlm.stage_settings import calibration_kinds_of
 
 from .artifacts import collect_document
@@ -46,18 +47,36 @@ def write_collect_file(
     file's own name (`fit.vlm_artifact`)."""
     if not name or "/" in name or "\\" in name or name in (".", ".."):
         raise FitError(f"--name must be a plain file name directly under the data root, got {name!r}")
-    if name == fitted_name:
+    if same_key(name, fitted_name):
         raise FitError(
-            f"--name {name!r} is the profile's fit.vlm_artifact: the collection file must not overwrite "
-            "the fitted calibration; name another file and point the collection run's vlm.stage.calibration_artifact at it"
+            f"--name {name!r} names the profile's fit.vlm_artifact {fitted_name!r} (equal up to case): the collection file "
+            "must not overwrite the fitted calibration; name another file and point the collection run's "
+            "vlm.stage.calibration_artifact at it"
         )
+    # fix round 1 (G2): an existing file is replaced only when it is a collection file itself (a rewrite after a role or
+    # backend change); a router head, a fitted VLM map or any other file under that name is never overwritten
+    try:
+        store.backend.read(name)
+    except ObjectNotFound:
+        pass
+    else:
+        try:
+            existing = load_calibration(store, name).collect
+        except CalibrationError:
+            existing = False
+        if not existing:
+            raise FitError(
+                f"--name {name!r}: a file of that name exists under the data root and is not a VLM collection file (a "
+                "router head, a fitted VLM map or another file); the collection file never replaces it: name another file"
+            )
     keys: list[tuple[object, ...]] = []
     for kind in (KIND_OWN, KIND_CANDIDATE, KIND_KEYWORD):
         role = vlm.roles[KEYWORD_SCORER if kind == KIND_KEYWORD else SCORER]
         backend = vlm.backends[role.backend]
-        identity = RoleIdentity(role.prompt_id, backend.model_revision, vlm.image_max_side, role.mode)
+        modes = expected_modes_of(role, backend)
+        identity = RoleIdentity(role.prompt_id, backend.model_revision, vlm.image_max_side, role.mode, modes)
         # the mode the answers will carry (`vlm/answer_modes.py`), the one S7's start check looks for
-        mode = expected_modes_of(role, backend)[0]
+        mode = modes[0]
         keys.append(calibration_key_of(identity, mode, backend.provider, backend.model_id, kind_groups[kind]))
     doc = collect_document(keys)
     write_bytes(store.backend, name, canonical(doc))

@@ -52,7 +52,7 @@ runtime:                                 # R-033: no fixed hardware
   redo_undecided_shards: true            # a resume redoes a decode shard that holds an unprocessed row with problem read_failed, worker_crash or decode_timeout; false keeps such a shard as committed (PM decision pending review)
 
 storage:                                 # decision 60, docs/storage-backends.md
-  map_timeout_s: deploy_required         # whole ordered map, including input iteration
+  map_timeout_s: deploy_required         # per unit (decision 468): an item or load from its start, a source step from its call, queued work from its admission, renewed by a same-pool worker start or end only while still live; a started unit's deadline is fixed
   data_root: data                        # decision 56: inside the repository (Git-ignored) by default; any path or s3:// URI
   backend: posix                         # posix | object; capabilities probed at start
   object:
@@ -552,6 +552,10 @@ vlm:
     commit_answers: 16
     chunk_set: null
     calibration_artifact: vlm_calibration.json
+    # T-VLMCAL (decision 513): `collect` = the collection run on the identity file (raw answers, no probability; `decide`
+    # refuses it). The VLM fit's overlay adopts the fitted file name, its digest and `adjudicate` together
+    calibration_use: collect
+    calibration_sha256: fit_from_gt
     calibration_kinds: {own: design_required, candidate: design_required, keyword: design_required}
     calibration_probes: {seed: 0, other_keyword_fraction: 0, own_keyword_fraction: 0, other_keyword_source: top_candidate}
   budget_ledger: vlm-budget              # decision 92: a folder under the data root; one small object per request that left the client, shared by every machine and run (docs/stages/S7-vlm.md)

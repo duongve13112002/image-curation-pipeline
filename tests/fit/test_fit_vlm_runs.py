@@ -16,6 +16,11 @@ from curation.storage.keys import shard_id_for
 from curation.vlm.stage_tables import STAGE
 
 
+def _row(call_id: str) -> dict[str, Any]:
+    """The columns the reader looks at: every real S7 chunk row has `retryable` (T-VLMFITEXT fix round 1); a final row has none."""
+    return {"call_id": call_id, "reason": None, "retryable": False}
+
+
 class ChunkStore:
     """TEST DOUBLE: `read_state(STAGE, shard)` for chunks 0..n-1, each with a stage hash and its call rows."""
 
@@ -28,13 +33,13 @@ class ChunkStore:
         """`chunks` are the unnamed `vlm/N` layout; `sets` maps a chunk set name to its `vlm/<name>/N` chunks; `markers`
         names the sets whose marker state (`vlm/<name>/set`, written out here, T-VLMFITP3) is committed."""
         self.states = {
-            shard_id_for("vlm", str(i)): SimpleNamespace(stage_hash=h, calls=[{"call_id": c} for c in ids])
+            shard_id_for("vlm", str(i)): SimpleNamespace(stage_hash=h, calls=[_row(c) for c in ids])
             for i, (h, ids) in enumerate(chunks)
         }
         for name, named in (sets or {}).items():
             for i, (h, ids) in enumerate(named):
                 self.states[shard_id_for("vlm", name, str(i))] = SimpleNamespace(
-                    stage_hash=h, calls=[{"call_id": c} for c in ids]
+                    stage_hash=h, calls=[_row(c) for c in ids]
                 )
         for name in markers:
             self.states[shard_id_for("vlm", name, "set")] = SimpleNamespace(stage_hash="sha256:m", calls=[])

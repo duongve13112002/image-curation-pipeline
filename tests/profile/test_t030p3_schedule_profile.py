@@ -28,15 +28,16 @@ PINNED = {
 
 
 # Full profile identity includes the deployment clocks (decision 445 sets only the dev family) and, since decision 480,
-# the user's credential file names; measured after decision 480 with `config_hash()`. T-GPUSTART (decisions 520, 521)
-# re-measured every row with `python -B -m curation.profile <file> --project-root .` after adding the four GPU worker
-# lifecycle keys; the legacy pin below still holds once those keys are removed too (no other value moved). The two dev
-# rows moved again when the measured dev values replaced `deploy_required` and the e2elarge interim 30 s (decision 527).
+# the user's credential file names and, since T-VLMCAL (decision 513), `vlm.stage.calibration_use` and
+# `calibration_sha256`; measured after T-VLMCAL with `config_hash()` (`.tmp/T-VLMCAL/pins.py`). T-GPUSTART (decisions
+# 520, 521, 527) added the four GPU worker lifecycle keys (measured dev values in the dev family); the merge of main
+# into T-GPUSTART re-measured every row with `python -B -m curation.profile <file> --project-root .`. The legacy pin
+# below still holds once both key groups are removed (no other value moved).
 WITH_CLOCKS = {
-    "configs/curation.example.yaml": "sha256:36e4ff061fcf6ff68d0b57b3f2e04d991694d64f7c20965b7b2deb21bd476ec2",
-    "configs/curation.dev.example.yaml": "sha256:aad62871f5456cedcde73575de4981d6c539f33c9306f57bb72d4e0252a735ac",
-    "configs/curation.server.proposal.yaml": "sha256:a5b2b03d8201446613d1a5db431c72eed9183aedebc74097ac4e9c0216451759",
-    "configs/curation.dev.e2elarge.yaml": "sha256:5d65d8d099164391dba6b8d889ee0dac6ed3d60eae2686a1aeb5f82044bc0b1e",
+    "configs/curation.example.yaml": "sha256:227f356304d464cd6ce07ce5a82d74b3457bd66e3a60c71d257461c38f26f58a",
+    "configs/curation.dev.example.yaml": "sha256:fbdc1b8aca92331f70d4f4efe6e5e8dc8ce8cb7ff4c986e47f772824c710dee6",
+    "configs/curation.server.proposal.yaml": "sha256:7ad256b02d4e03e9c16e631af60648fbcba79f4ade250876d4330defe7350971",
+    "configs/curation.dev.e2elarge.yaml": "sha256:8fd5efda51df798600e3f3ea66054bb4c4b954062686cbddf6b578e2b9c7a922",
 }
 GPU_LIFECYCLE = (("gpu_pass",), ("concepts", "run"))  # T-GPUSTART: blocks holding the two new keys each
 
@@ -89,6 +90,8 @@ def test_a_shipped_profile_is_eager_and_keeps_its_hash(name: str) -> None:
         for part in block:
             node = node[part]
         del node["worker_start_timeout_s"], node["worker_exit_timeout_s"]
+    # T-VLMCAL keys came after the 4abaf2a pins; any other change still moves PINNED
+    del legacy["vlm"]["stage"]["calibration_use"], legacy["vlm"]["stage"]["calibration_sha256"]
     _restore_pre_480(legacy, name)
     assert "sha256:" + hashlib.sha256(canonical_bytes(legacy)).hexdigest() == PINNED[name]
 

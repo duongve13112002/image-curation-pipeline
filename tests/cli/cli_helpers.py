@@ -43,4 +43,10 @@ def write_ready(root: Path, over: dict[str, Any] | None = None, name: str = "rea
     it), plus `over`. The real pins of the smoke profile and its examples stay as they are."""
     config = load_profile(write_child(root, {}, "_probe.yaml"), project_root=root)
     filled = {s.path: READY_VALUES[s.path] for s in config.sentinels if s.path in READY_VALUES}
+    if VLM_DIGEST in filled:  # T-VLMCAL: the fit overlay adopts the digest together with `adjudicate`
+        filled[VLM_USE] = READY_VALUES[VLM_USE]
     return write_child(root, {**filled, **(over or {})}, name)
+
+
+# test-only: the profile keys
+VLM_DIGEST, VLM_USE = "vlm.stage.calibration_sha256", "vlm.stage.calibration_use"

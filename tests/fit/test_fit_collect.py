@@ -63,7 +63,7 @@ def test_write_collect_file_writes_one_key_per_request_kind_and_refuses_the_fitt
     try:
         keys = write_collect_file(store, _vlm(), "vlm_collect.json", "vlm_fitted.json", GROUPS)
         assert KEY in keys and load_calibration(store, "vlm_collect.json").collect
-        role = RoleIdentity("p", None, None, "score_first_token")
+        role = RoleIdentity("p", None, None, "score_first_token", ("score_first_token",))
         expected = [
             calibration_key_of(role, "score_first_token", "openai_compatible", "m", g)
             for g in ("own", "candidate", "keyword")

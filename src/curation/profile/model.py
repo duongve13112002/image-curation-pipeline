@@ -1129,6 +1129,11 @@ def build_profile_spec() -> Obj:
                 commit_answers=integer(min=1),
                 chunk_set=Str(pattern=CHUNK_SET_PATTERN, nullable=True),
                 calibration_artifact=Str(kind="filename"),
+                # T-VLMCAL (decision 513): `collect` reads only the identity file (raw answers, no probability; `decide`
+                # refuses it); `adjudicate` reads only the fitted file whose canonical-body digest is `calibration_sha256`.
+                # The fit's overlay adopts name, digest and `adjudicate` together; before it the digest is `fit_from_gt`
+                calibration_use=enum("collect", "adjudicate"),
+                calibration_sha256=Str(pattern=r"sha256:[0-9a-f]{64}", sentinels=(FG,)),
                 calibration_kinds=obj(
                     own=text(DES),
                     candidate=text(DES),
