@@ -13,7 +13,7 @@ The authoritative rules are sections 4, 6, 7 and 8 of `AGENTS.md`, `docs/rules/P
 2. GPU peers (standing rule S07): `nvidia-smi --query-gpu=name,memory.used,memory.total --format=csv` first; if another session uses the GPU, wait and recheck, never kill it; announce "starting GPU job" and "GPU free".
 3. Verify the model artifact against its manifest (repository, revision, file, size, SHA-256) without downloading; download only when the brief authorizes it, into the configured project-local path.
 4. Never open, print, hash or copy anything under `.secrets/`. No paid or cloud call.
-5. When the project has a runtime package, `python tools/agent-workflow/run_approval_gate.py check --run <name> --profile <profile>` must pass: it refuses a resolved profile that differs from the one the user approved.
+5. When the project has a runtime package, `python tools/agent-workflow/run_approval_gate.py check --run <name> --profile <profile>` must pass: it refuses a resolved profile that differs from the one the user approved. A run on a branch worktree adds `--worktree <worktree>` before `check` (and `record`), so the branch's own source loads the profile; a missing tree or one outside the project root refuses.
 6. Dev-machine runs use the dev profile (`purpose: smoke_only`, `calibration_allowed: false`): their outputs never enter thresholds, calibration, bake-offs, ground truth or timing claims.
 
 ## One job at a time
