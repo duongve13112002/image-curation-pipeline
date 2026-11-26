@@ -806,13 +806,17 @@ def compose_arm_b(store: Any, config: Any, project_root: Path) -> ArmB:
     from curation.export import ExportSettings
     from curation.flags import FlagsSettings, rep_hash
     from curation.router import RouterSettings, RoutingReader, StorageInputs
+    from curation.router.run import probe_identity_of
 
     ds, concepts = compose.decision_parts(config)
     rep = rep_hash(FlagsSettings.from_config(config))
     # None under eager: S6 then reads the election by its stage hash
     hooks = compose.lazy_hooks(store, config)
     s6_inputs = StorageInputs(store, concepts, rep, election=None if hooks is None else hooks.election)
-    reader = RoutingReader(store, concepts.gpu.source_ids)
+    # T-032 (RR2-2): the probe scores the lazy currency check plans with, and the profile's own probe identity, as
+    # `route` and `decide` compose them; nothing is attached and the identity is None while the probe is off
+    compose.attach_probe(store, config, concepts, s6_inputs)
+    reader = RoutingReader(store, concepts.gpu.source_ids, probe_identity_of(config))
     return ArmB(
         routing=compose.current_routing(store, RouterSettings.from_config(config), s6_inputs)(reader),
         inputs=compose.decision_inputs(store, config, ds, concepts, rep),

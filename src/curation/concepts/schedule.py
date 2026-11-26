@@ -124,6 +124,10 @@ class Execution:
     clock: Callable[[], float]
     report: Any  # `run.ConceptsReport` (its `executions` gets the one `PassReport` of the stage)
     observe: Callable[[Snapshot], None] | None = None
+    # T-032: the stage the pool's channel, observer and timing record are filed under, and the step a cooperative stop
+    # names; S3 keeps its own, the probe stage (`curation.probe.run`) passes `concept_probe` and `S3 probe`
+    stage: str = STAGE_SCORES
+    safe_point: str = "S3 concepts"
 
 
 _WAITING, _PARENT, _TASKS, _DONE, _FAILED = range(5)
@@ -217,13 +221,13 @@ class _Scheduler:
         self.report = PassReport("concepts")
         self.launcher = ex.launcher or ProcessLauncher(entry=process_entry)
         observe_preflight(
-            STAGE_SCORES,
+            ex.stage,
             "check cache directory",
             ex.settings.gpu.teardown_timeout_s,
             lambda: check_cache_dir(ex.store.project_root, ex.settings.gpu.cache_dir),
         )
         self.results = ResultChannel.open(
-            STAGE_SCORES, self.launcher, run.worker_stop_s, ex.settings.gpu.teardown_timeout_s
+            ex.stage, self.launcher, run.worker_stop_s, ex.settings.gpu.teardown_timeout_s
         )
         self.workers: dict[int, Worker] = {}
         self.alive: set[int] = set()
@@ -367,7 +371,7 @@ class _Scheduler:
             self.needs_models
         ):  # decision 122: found or downloaded once, before any GPU is read or process started
             observe_preflight(
-                SAFE_POINT,
+                ex.safe_point,
                 "model fetch",
                 gpu.teardown_timeout_s,
                 partial(
@@ -401,7 +405,7 @@ class _Scheduler:
         ex, run = self.ex, self.ex.settings.run
         device = self.slots.pop(0)
         wid = len(self.workers)
-        lane = WorkerLane(ex.run_id, SAFE_POINT, wid, self.launcher)
+        lane = WorkerLane(ex.run_id, ex.safe_point, wid, self.launcher)
         self.workers[wid] = Worker(lane, lane)
         make_args = partial(
             ConceptsWorkerArgs,
@@ -553,7 +557,7 @@ class _Scheduler:
             observer = self.ex.observe
             snapshot = Snapshot(len(self.heap), len(self.idle), starting, free, len(self.in_flight))
             observe_preflight(
-                STAGE_SCORES, "scheduler observer", self.results.interval, lambda: observer(snapshot)
+                self.ex.stage, "scheduler observer", self.results.interval, lambda: observer(snapshot)
             )
 
     # ---- the loop -----------------------------------------------------------------------------------------------
@@ -564,7 +568,8 @@ class _Scheduler:
         pool = ParentPool(run.parent_threads)
         try:
             while True:
-                safe_point(SAFE_POINT)  # between scheduler rounds: no shard of this thread is half written
+                # between scheduler rounds: no shard of this thread is half written
+                safe_point(self.ex.safe_point)
                 self._collect(pool)
                 with self.lock:
                     failed_parent = any(step.error is not None for step in self.steps)
@@ -649,7 +654,8 @@ class _Scheduler:
                 if not all(step.settled for step in pending):
                     self.report.timing_note = "timing not recorded: a parent step was not seen to end"
                     return
-                write_pass_timing(self.ex.store, STAGE_SCORES, self.ex.run_id, self.report, deadline=deadline)
+                ex = self.ex
+                write_pass_timing(ex.store, ex.stage, ex.run_id, self.report, deadline=deadline)
 
             # One teardown sequence (`curation.teardown`), as in S2: required steps in order, the optional write last
             seq = Teardown(primary, self.report.secondary)

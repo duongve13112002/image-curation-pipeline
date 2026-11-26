@@ -70,15 +70,24 @@ filters:                                # [SAFE] the five unfitted filters stay 
 
 router:
   # [SAFE] the router cuts the calibration pass fits (`fit --router --router-only`); the fit overlay overrides them only for a
-  # confirmed key. At these extremes nothing is auto-accepted and nothing auto-rejected.
+  # confirmed key. Measured (T-032 D1 step 5): these extremes are live cuts (`>=` / `<=`, router/bands.py:56,62-66), not
+  # "off"; nothing is auto-accepted or auto-removed only because the logistic router score never reaches exactly 1.0 or
+  # 0.0 and `proto_cos_own` -1.0 is practically never met (exactly antiparallel embeddings). The S8 own removal also needs
+  # `p_present <= absent_p_max` (decision/policy.py:409), so it stays off for the same reason.
   present_p_min: 1.0
   absent_p_max: 0.0
-  absent_proto_cos_max: -1.0            # the second absent signal can never agree
+  absent_proto_cos_max: -1.0            # met only at exactly -1.0 (see above)
   keyword_present_p_min: 1.0            # keyword_auto_accept is false (decision 210): every keyword goes to S7
   candidate_strong_p_min: 1.0           # no candidate is strong, so S8 sends every candidate that needs score evidence to review (curation.example.yaml:452)
 
 decision:
-  # [SAFE] the S7 cuts the Haiku calibration fits; extreme values mean an S7 answer cannot change a decision (E2E-3 smoke values)
+  # [SAFE] the S7 cuts the Haiku calibration fits (E2E-3 smoke values). Measured (T-032 D1 step 5): these extremes are live
+  # cuts, not "off". A fitted isotonic map outputs exactly 1.0 and 0.0, and `decide` accepts only numbers in [0, 1] here
+  # (profile/reads.py:335-338), so an S7 answer CAN change a decision. An own answer calibrated to exactly 1.0 meets
+  # `vlm_present_p_min` and turns doubt into keep (decision/policy.py:401). A candidate answer of exactly 0.0 meets
+  # `vlm_candidate_absent_p_max` and counts as a "no" (policy.py:375); with no candidate left in doubt, that can open
+  # `NO_MATCH` (policy.py:584). An own `vlm_absent_p_max` hit removes nothing alone: the removal also needs the router cut
+  # above, which is not met. Pinned by tests/decision/test_t032_d1_policy.py (the e2elarge extremes test).
   vlm_present_p_min: 1.0
   vlm_absent_p_max: 0.0
   vlm_candidate_present_p_min: 1.0

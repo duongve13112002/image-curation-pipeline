@@ -146,6 +146,9 @@ class StorageInputs:
         self._chains: dict[str, Any] = {}
         self._reps: pa.Table | None = None
         self._rep_pinned: ShardState | None = None
+        # T-032: the probe scores (`curation.probe.reader.ProbeScores`) when `concepts.probe.enabled`; the caller sets
+        # it (`cli/compose.py`, `attach_probe`), and S6 refuses an enabled probe without it
+        self.probe: Any = None
 
     # ---- the S3 chain -----------------------------------------------------------------------------------
     def _chain(self, source_id: str) -> Any:

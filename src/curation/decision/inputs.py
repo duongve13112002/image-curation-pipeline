@@ -31,6 +31,7 @@ from curation.flags.tables import REP_FILE as S5_REP_FILE
 from curation.flags.tables import REP_STAGE as S5_REP_STAGE
 from curation.flags.tables import rep_shard_id
 from curation.router import RouterError, RouterInputError, RouterPopulationError, RoutingReader
+from curation.router.run import RoutingProbe
 from curation.storage import ShardState, Storage, shard_id_for
 from curation.vlm.chunk_sets import (
     chunk_extent_digest,
@@ -198,6 +199,7 @@ class StorageDecisionInputs:
         rep_stage_hash: str,
         lazy: Callable[[], tuple[ShardState, ShardState]] | None = None,
         routing: Callable[[RoutingReader], Callable[[], tuple[list[pa.Table], str]]] | None = None,
+        routing_probe: RoutingProbe | None = None,
         vlm_binding: VlmBinding | None = None,
         vlm_stage_hash: Callable[[], str] | None = None,
     ) -> None:
@@ -207,7 +209,8 @@ class StorageDecisionInputs:
         whole lazy chain is current, or raises; the two tables are then read only from those attempts. `routing`
         (required with `lazy`): wraps this reader's `RoutingReader` into the current-routing reader S7 uses
         (`router.run.CurrentRoutingReader`), so S8 and every consumer of its digest refuse a routing older than
-        the election."""
+        the election. `routing_probe` (`router.run.probe_identity_of` of the profile, None while its probe is off): the
+        router index must record these probe settings and the current probe calibrator file (T-032; eager and lazy)."""
         if (lazy is None) != (routing is None):
             raise DecisionInputError(
                 "the lazy chain check and the current-routing reader are given together (lazy) or not at all (eager)"
@@ -224,7 +227,7 @@ class StorageDecisionInputs:
         self.rep_stage_hash = rep_stage_hash
         self._relations = relations
         # one reader per run: the first read of the router index is checked and pinned, later reads must be that attempt
-        reader = RoutingReader(store, self.source_ids)
+        reader = RoutingReader(store, self.source_ids, routing_probe)
         self._routing: Callable[[], tuple[list[pa.Table], str]] = (
             reader if routing is None else routing(reader)
         )

@@ -55,6 +55,10 @@ ROUTING_SCHEMA = pa.schema(
         pa.field(
             "folder_review", pa.bool_(), nullable=False
         ),  # the own folder is unhealthy: whole-folder review, no VLM
+        # T-032: the calibrated out-of-fold probe probability of the own concept (null: probe off, calibrator not
+        # fitted, or no probe score) and the second signal of an `absent` band (`prototype` or `probe`; null otherwise)
+        pa.field("probe_p", pa.float64()),
+        pa.field("absent_by", S),
         pa.field("keyword_p", pa.list_(KEYWORD_P), nullable=False),
         pa.field("candidates", pa.list_(CANDIDATE), nullable=False),
         pa.field("model_id", S),
@@ -88,6 +92,8 @@ class RoutingRow:
     keyword_p: list[dict[str, Any]] = field(default_factory=list)
     candidates: list[dict[str, Any]] = field(default_factory=list)
     model_id: str | None = None
+    probe_p: float | None = None  # T-032
+    absent_by: str | None = None
 
 
 def routing_table(rows: Sequence[RoutingRow], stage_hash: str) -> pa.Table:

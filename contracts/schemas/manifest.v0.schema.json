@@ -44,7 +44,10 @@
           "REVIEW_REJECT",
           "USER_REJECT",
           "UNRESOLVED_REVIEW",
-          "UNCONFIRMED_REJECT"
+          "UNCONFIRMED_REJECT",
+          "PROBE_ABSENT",
+          "PROBE_DOUBT",
+          "PROBE_CONFIRMED"
         ]
       }
     },
