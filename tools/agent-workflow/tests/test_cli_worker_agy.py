@@ -447,11 +447,10 @@ def test_no_tracked_role_has_a_write_grant() -> None:
     assert roles and writers == {"agy-dev"}
     # the builder's denials are reported, not fatal
     assert roles["agy-dev"]["fail_on_denial"] is False
-    # decision 557: the builder runs its own tests too, and only through host-rendered words
+    # decision 557 grant shipped disabled (code review 1, F1; PM decision pending user review): only the read-only
+    # `agy-retest` runs commands until the live matrix with the containment cases passes
     commands = {n for n, r in roles.items() if r["tools"]["run_command"]["prefixes"]}
-    assert commands == {"agy-retest", "agy-dev"}
-    for prefix in roles["agy-dev"]["tools"]["run_command"]["prefixes"]:
-        assert prefix.split(" ")[0] in ab.PREFIX_PLACEHOLDERS
+    assert commands == {"agy-retest"}
 
 
 def test_binding_uses_the_stream_projection_of_the_arguments() -> None:

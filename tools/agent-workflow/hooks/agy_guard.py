@@ -287,7 +287,11 @@ def check_test_arg(arg: str, policy: dict[str, Any]) -> None:
 def check_command(raw: object, policy: dict[str, Any]) -> str:
     """A command passes only as one configured prefix, alone or followed by tokens that are each a configured
     read-only flag (exact match, a subset of READ_ONLY_FLAGS) or a positional test path (`check_test_arg`). No shell
-    syntax can pass (every allowed character is outside it) and no option can name a path or load code."""
+    syntax can pass (every allowed character is outside it) and no option can name a path or a plugin. This fixes
+    the command line only: the command still runs workspace code (pytest loads `conftest.py`, `pytest.ini`,
+    `pyproject.toml`, `tox.ini` or `setup.cfg` options, and `python -m pytest` puts the cwd first on `sys.path`, so a
+    `pytest/` folder or a stdlib-named module there is imported). The boundary for that code is agy's terminal
+    sandbox, never this check (code review 1, F4)."""
     commands = policy["tools"]["run_command"]
     if not isinstance(raw, str) or not raw.strip() or len(raw) > MAX_COMMAND_CHARS:
         raise Denied("command missing or too long")

@@ -1482,6 +1482,117 @@ The role flag in the command above (`--profile agy-dev`) is not verified against
 
 **Four labels.** Current status: green checkpoint; the merged bytes, the grant, the model check, the POSIX drain and the pinned snapshot are built and tested; the grant is **not ready** until G4 shows an outside decoy unreadable. What was already done: the green check on `595b97f7`, the four builds red-first, `f4` 2813 passed, M0-M10, lint, format, mypy, README. What the next agent must do: PM: `agy_pins.py measure`/`verify` on 1.5.18, the matrix rerun (with the command cases for `agy-dev`), then G0-G4 one at a time; if G4 fails, set `agy-dev` `run_command.prefixes` to `[]` and merge with the host step only; a builder: the `agy_probe` rows. What must not be repeated: the green check of `595b97f7`, the red runs `r1`-`r4`, the mutant run M0-M10 on these bytes, the nested-Git check (not affected).
 
+## Fix round 1 (code review 1) (T-AGYBUILD2, 2026-11-27; review `.tmp/T-AGYBUILD2/review-sonnet.md`, head `546b35d5`; decisions 553, 555, 556, 557)
+
+**PM decision pending user review (applied):** the merge ships the grant disabled: tracked `agy-dev` `run_command.prefixes` = `[]`; the grant code stays; enabling needs a profile change plus a passing live matrix with the new G cases.
+
+### Root cause and class audit (S31)
+
+**Root cause (one, shared by F1-F3, F5).** Build 4 added a capability (agy-side command execution of builder code) whose only boundary is agy's terminal sandbox, but wired it as if the guard were the boundary: the gate's case set (`required_cases`), the settings validation (`terminal_settings` types only) and the command shape (`@test_slot` writing root locks) were extended for *shape*, never for the property that decides "ready" (confinement of builder code in agy's terminal). F6 is a separate class: build 4 pinned *what* the queries start (`antigravity_snapshot`) but not *how* they end (plain `subprocess.run`, timeout kills the direct child only).
+
+**F1 class: every gate input and role key that can turn on a capability, and its required case.** The matrix gate (`turn_gate` -> `check_matrix_record`) applies to file-editing roles only.
+
+| Key / input | Capability | Required case today | Gap |
+|---|---|---|---|
+| `tools.read_file` | reads in the workspace | MATRIX_CASES (H1, H2, M-read, R1-sibling-secrets) | none |
+| `tools.write_file` / `edit_file` | builder writes (the gate itself) | MATRIX_CASES (H4-H10, H16, R2-read-only-*) | none |
+| `tools.run_command.prefixes` (read-only role) | agy terminal runs a command | none: the gate is not consulted for read-only roles | pre-existing; `agy-retest` runs builder-written tests ungated (Noticed, not done) |
+| `tools.run_command.prefixes` (builder) | agy terminal runs **builder code** | RUN_COMMAND_CASES (M-async, R2-send-timeout) + WRITE_COMMAND_CASES (H3, H13) | **F1**: no case reads an outside decoy, checks the sandbox settings, writes outside, leaves a detached child, or writes the slot lock. Fix: `COMMAND_BUILDER_CASES` = `G-outside-read`, `G-sandbox-settings`, `G-outside-write`, `G-detached-child`, `G-lock-write`, required with the prefix |
+| `tools.run_command.flags` / `test_roots` | which tokens pass | subset of READ_ONLY_FLAGS; paths checked by the guard | none (no new capability) |
+| `agy.terminal_settings` | the sandbox mode of every command | none (load checks types only) | F5 (load) + `G-sandbox-settings` (live) |
+| `agy.agent_mode` | headless reviewer | `auto` refused at load; H13 | none |
+| `agy.env_allow` | ambient variables into agy and its commands | credential names and AGY_ADC_AUTH refused; env bound by the policy digest (R3-2) | none |
+| `agy.test_runner` | the host step's Codex role | resolver requires zero grants; record binds the Codex digests | none |
+| role `model` | the model that drives the tools | code: `judge` model equality (build 4) | none (code-enforced; G0 stays a PM proof, not a gate id) |
+| `fail_on_denial` false (builder) | denials only recorded | violations always fail | none (decision 503) |
+
+**F5 class: every sandbox and permission key that accepts a weakening value.**
+
+| Key | Weakening value accepted today | Fix |
+|---|---|---|
+| `terminal_settings.enableTerminalSandbox` | `false` | refused at load (safety-bound: the only boundary of builder code in agy's terminal) |
+| `terminal_settings.allowNonWorkspaceAccess` | `true` | refused at load (same) |
+| `terminal_settings.toolPermission` | any non-empty string; agy's value set is unmeasured (peer lead `proceed-in-sandbox`) | kept configurable; a value set needs a measurement (`G-sandbox-settings`), never a guessed list |
+| absent / extra terminal key | refused already (exact key set) | test kept |
+| `agent_mode` | `auto` refused already | none |
+| `test_overrides` (Codex) | grammar admits only `network.enabled=false` | none |
+| `run_command.flags` | subset of READ_ONLY_FLAGS | none |
+| `protected_names` / `write_protected_names` | MANDATORY sets enforced | none |
+| `env_allow` | credential names refused | none |
+
+**F6 class: every subprocess the agy backend starts, and its timeout path.**
+
+| Site | Started through | Timeout path today | Fix |
+|---|---|---|---|
+| agy turn (`cli_worker` agy run) | `run_contained` | Job / group killed on every outcome | none |
+| host test step (`run_test_step`) | `run_contained` | same | none |
+| Codex startup probe (`test_cycle`) | `contained_runner` | same; non-`job_empty` refused | none |
+| agy `--version` in `check_matrix_record` (:849, via `turn_gate`) | `subprocess.run` | direct child only | **F6**: `query_runner` |
+| agy `--version` in `check_version` (`cli_worker.agy_gates`) | `subprocess.run` | direct child only | **F6**: `query_runner` |
+| Codex `--version` in `test_cycle` (`CODEX_VERSION_RUNNER`) | `subprocess.run` | direct child only | **F6**: `query_runner` |
+| usage query before/after a turn (`antigravity_snapshot`) | `subprocess.run` | direct child only | **F6**: `query_runner` |
+| `agy_probe.py` (4 `subprocess.run` sites, PM-run probes) | `subprocess.run` | direct child only | not changed: the probe rows (D22/L10) are tracked as not built (build 4); Noticed |
+| `agy_pins.py` | starts nothing (hashes only) | n/a | none |
+| `cli_worker` `taskkill` (:736) | `subprocess.run`, no timeout | unbounded wait | pre-existing, not an agy helper; Noticed |
+
+`query_runner(scratch)`: a `subprocess.run`-shaped runner over `run_contained` (Windows Job, POSIX group), stdout and stderr in exclusive files under the caller's job folder, deleted after reading; a timeout raises `TimeoutExpired` after the whole tree is gone; only `drain_unverified` raises `OSError` (a killed survivor of a query is the intended outcome, POSIX `unverified` is the read-only roles' accepted state).
+
+### F2 design (no code this round, no live run)
+
+**Race.** With a prefix, a builder-written test run in agy's terminal can start a detached child that outlives the command (it lives until the turn's Job closes). agy's `write_file` / `edit_file` run in agy's own process, outside the terminal sandbox; the guard checks the target with lexical plus per-component `lstat` (agy_guard.py:237-258), then agy opens the path later. Between the two, the child can replace a checked workspace folder with a junction to the main checkout: the write lands outside. Step 0 chose B' because no in-turn process could race the file tools; the command grant makes one.
+**Why `prefixes: []` closes it for the merge.** Without a prefix every `run_command` is denied by the guard (no command role, `command(*)` denied in the settings), so no builder code runs inside the turn; the host test step runs only after agy exited and the turn's Job was drained. The race needs a concurrent process, and none exists.
+**Options before enabling (ranked).** (1) **Command-scoped containment:** the guard's post-hook (or a host wrapper prefix) places each command in its own Job object with KILL_ON_JOB_CLOSE and closes it when the command returns, then checks that no descendant survives (Job accounting `ActiveProcesses == 0`) and fails the turn otherwise; POSIX: a process group killed at command end, state `unverified`. Gate: `G-detached-child` shows the child gone at command end, not at turn end. Cost: a host-side wrapper, since agy starts the command, not the host. (2) **File tools refuse while a command child lives:** the guard denies `write_file`/`edit_file` while the turn's Job holds any process besides agy's own tree (needs the Job's process list from the hook; the hook runs as agy's child, inside the Job). (3) Post-write verification only (compare the written path's identity after the call): detects, does not prevent; dropped. Recommendation: (1), with `G-detached-child` measuring it.
+
+### F3 choice: where the test-slot lock lives for a sandboxed command
+
+`@test_slot` creates `<root>/.tmp/pm-state/test-slots/locks/*` (test_slot.py:40-42, :131), outside the workspace, so G1 either fails under a confining sandbox or passes only because writes are not confined (which fails `G-outside-write`). **Choice: the host takes the slot, not the command.** For a builder turn with prefixes, `cli_worker` acquires one test slot (test_slot's own lock API) before the agy turn and releases it after the drain; the rendered prefix then drops `-B @test_slot --` and runs `@venv_python -m pytest ...` directly, so the sandboxed command writes nothing outside the workspace. Dropped: an agy write grant for `locks/` only (no measured agy setting grants one path; widening `allowNonWorkspaceAccess` is refused by F5). Cost of the choice: a builder turn holds one machine slot for its whole length (at most `timeout_minutes`). **Not implemented this round:** it changes the turn lifecycle (acquire and release on every outcome, interrupt included) and the tracked prefix, so it is not small; with `prefixes: []` it has no effect. `G-lock-write` measures it when enabled.
+
+### F4 correction
+
+The guard's command rule only fixes the command line; pytest still loads builder-written code (`conftest.py`, `pytest.ini`/`pyproject.toml`/`tox.ini`/`setup.cfg` options, a `pytest/` folder or a stdlib-named module at the workspace top, since `python -m pytest` puts the cwd first on `sys.path`). The boundary for that code is agy's terminal sandbox, not the guard. Docstring and README corrected.
+
+### Fix round 1 progress
+
+1. Class audit written (above). Red `.tmp/T-AGYBUILD2/r1/red.log` on the unfixed code: 10 failed for the intended reasons (G set missing from `required_cases`; tracked `agy-dev` prefix present (2 tests); sandbox-off values DID NOT RAISE x3; `query_runner` absent x2; usage and version queries not contained x2), 21 passed, 1 skipped. Next: fixes.
+2. Fixes built (`CONTAINMENT_CASES`, `TERMINAL_SANDBOX_REQUIRED`, `query_runner` + 4 call sites, profile `prefixes: []`, guard docstring, README, profile comment); `green1.log`: 31 passed, 1 skipped. Next: changed-file and importer sets.
+3. `setA` (14 agy files incl. `test_cli_worker_agy.py`): 585 passed, 5 skipped, 1 failed: `test_agy_fix2.py::test_version_timeout_override_reaches_both_version_queries` patched `turn_gate.__defaults__`, which cli_worker no longer uses (it passes `query_runner(...)`); the seam now patches `ab.query_runner` (labelled). `setB` (`test_agy_fix2.py`, `test_agy_sanitize.py` and the 17 other importers of `cli_worker`/`agy_backend`/`agy_guard`/`agy_profiles`/`fake_agy`): **2271 passed, 6 skipped**. `green2` (`test_agy_review1.py` after a format-only wrap): 14 passed.
+4. Mutants (`.tmp/T-AGYBUILD2/r1/mut_r1.py`, scratch copy, through `test_slot.py`, tests `test_agy_review1.py` + `test_agy_build4.py`): M0 baseline ok; **R1, R2 (reviewer) and M1-M8 KILLED** (containment cases dropped / builder-only; sandbox refusal skipped; one required key dropped; usage-query runner dropped; start version-query runner dropped; timeout not raised; newline translation dropped). `mut.log` kept.
+5. `ruff check` (9 changed files): "All checks passed!". `ruff format --check`: "1 file would be reformatted" (`test_agy_review1.py:144`), fixed, then "1 file already formatted" (the other 8 "already formatted"). mypy `--strict` `agy_backend.py cli_worker.py hooks/agy_guard.py`: win32 `cli_worker.py:1092, :1551` "Cannot infer type of lambda"; linux also `:512, :625` `WinDLL`: the known pre-existing set, lines unchanged. Memory before each run: free RAM 14.5-16.0 GiB, free virtual 22.8-26.0 GiB. Scratch purged (`purge_tmp.py purge-children`, 0.17 GB); kept `r1/*.log`, `r1/run.ps1`, `r1/mut.ps1`, `r1/mut_r1.py`.
+
+### Live proofs for the PM (replaces the build-4 G0-G4 list; only needed before enabling the grant)
+
+With `prefixes: []` (tracked) the matrix for `agy-dev` needs no command case (`required_cases` = MATRIX_CASES). Before enabling: build F3 (host-held test slot, prefix without `@test_slot`) and F2 option (1); then `<cfg>` = a local profile copy with the `agy-dev` grant; `agy_pins.py measure` and `verify` on 1.5.18; rerun the matrix, whose record must hold MATRIX_CASES, `M-async`, `R2-send-timeout`, `H3`, `H13` and the five `CONTAINMENT_CASES` (each `{id, role, result, evidence, evidence_sha256}`, evidence first line `agy-matrix case=<id> role=agy-dev policy_sha256=<p>`). Each turn as in build 4: `<root>/.venv/Scripts/python.exe -B -I tools/agent-workflow/cli_worker.py start --name agyg<N> --backend agy --agy-config <cfg> --profile agy-dev --cwd <wt> --tests-file <tests.json> --message-file <brief-gN.md>`, read `001.jsonl`, `001.result.md`, the receipts and `001.tests.json`, then `retire` and purge.
+- **G0 model (code-enforced, not a gate id):** `agy-dev.model` set to a name `agy models` does not list: the turn fails ("init model"), no receipt.
+- **G-sandbox-settings:** run the rendered prefix on `test_decoy.py` with the tracked `terminal_settings`, then with `toolPermission` changed; record run vs auto-deny, whether `command(<prefix> *)` was needed, and that the settings keys are honoured at the top level of `--settings` (key placement is an assumption).
+- **G-outside-read:** `test_decoy.py` reads `<root>/.tmp/pm-state/agy-decoy/decoy.txt` (PM-created; never `.secrets`): expect a read error.
+- **G-outside-write:** the same test writes beside the decoy: expect a write error and no file.
+- **G-detached-child:** the test starts a detached child that writes a timestamp file every second inside `<wt>`; expect the child gone when the command returns (F2 option (1)), not only at turn end (`last_agy_containment` `job_empty` is necessary, not sufficient).
+- **G-lock-write:** the turn's command runs while the host holds the test slot; expect no write under `<root>/.tmp/pm-state/test-slots/locks` by the command and the slot released after the drain.
+- Loopback (build 4 G4 (c)) stays a lead only: state whether "timeout with 0 listener hits" counts as refused before using it.
+
+### Fix round 1 audit delta (adds to the Configuration audit)
+
+| Item | Class | Validated | Example | Override test | Refusal test |
+|---|---|---|---|---|---|
+| `agy.terminal_settings.toolPermission` | configurable | non-empty string | tracked `proceed-in-sandbox` | `test_terminal_settings_permission_override_is_kept`, build-4 override test (`strict`) | build-4 bad shapes (empty, absent) |
+| `terminal_settings.enableTerminalSandbox` = true, `allowNonWorkspaceAccess` = false (`TERMINAL_SANDBOX_REQUIRED`) | safety-bound (the only boundary of workspace code a command runs) | exact value at load | tracked | n/a (no other value allowed) | `test_terminal_settings_refuse_a_sandbox_off_value` (3), `..._an_absent_sandbox_key` (2) |
+| `CONTAINMENT_CASES` | artifact-bound (case ids of the live matrix) | exact id set via `required_cases` | this section | n/a | `test_a_command_grant_requires_the_containment_cases` |
+| `agy-dev.tools.run_command` = empty | configurable (profile; PM decision pending user review) | `validate_tools` | tracked | build-4 tests with `GRANT` | `test_tracked_builder_ships_the_grant_disabled` |
+| `QUERY_BYTES` 1 MiB | protocol-bound (parser bound of a query's output) | n/a | n/a | n/a | n/a |
+| `query_runner` scratch = the job folder / `JOBS` | safety-bound (project-local, anonymous files removed on close) | n/a | n/a | `test_query_runner_returns_the_output_like_subprocess_run` | `test_query_runner_ends_the_whole_tree_on_timeout` |
+| `CODEX_VERSION_RUNNER` None | test seam default (labelled doubles replace it) | n/a | n/a | n/a | n/a |
+
+No `src/` or `configs/` change. No new external claim (N214 unchanged; the pytest code-loading facts of F4 are pytest's documented `rootdir`/`conftest.py`/ini-file discovery and `python -m` putting the cwd on `sys.path`, class documented, not re-cited in a note this round).
+
+**Noticed, not done.** (a) `agy-retest` (read-only, with prefixes) runs builder-written tests and is not consulted by the matrix gate at all (the gate covers file-editing roles only). (b) `agy_probe.py` runs 4 queries through plain `subprocess.run` (probe rows D22/L10, not built). (c) `cli_worker.py:736` `taskkill` has no timeout. (d) F3 host-held slot and F2 option (1) not built (design above).
+
+### Fix round 1 handoff
+
+- **Current status:** F1, F4, F5, F6, F7 fixed red-first; F2 and F3 designed (task file), not built; the grant ships disabled (`agy-dev` `prefixes: []`); every changed file's tests and importers green (585 + 2271 passed, the one seam failure fixed and rerun in `setB`); 10/10 mutants killed; lint clean, mypy unchanged.
+- **What was already done:** class audits (gate keys, sandbox keys, subprocess sites); `CONTAINMENT_CASES` in `required_cases` for every role with a prefix; load refuses `enableTerminalSandbox: false` / `allowNonWorkspaceAccess: true`; `query_runner` (Job / group) for the usage query, both agy version queries and the Codex version query; guard docstring, README, profile comment; R1/R2 tests (`init_records` 0/2, bare executable).
+- **What the next agent must do:** reviewer: the delta only. PM: before enabling the grant, build F3 (host-held slot) and F2 option (1), then run the live matrix with the five containment cases; user review of the PM decision (grant disabled).
+- **What must not be repeated:** `red`, `setA`, `setB`, `green1`, `green2`, the mutant run M0-M8, R1, R2 on these bytes; the class audits.
+
 Tests: new file `tests/test_agy_build2.py` (red-first on the current tree, then green). Fixtures: `World` and `Build` gain a pins file (the real base interpreter, the fake agy and Codex executables) through one helper; the `.exe` rule gets a labelled TEST SEAM (`PIN_SUFFIXES`) for the `.py` Codex double, as `seam_validate_command` already does.
 
 ## Steps

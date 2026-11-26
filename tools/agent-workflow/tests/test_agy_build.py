@@ -78,6 +78,7 @@ class Build:
         record: bool = True,
         matrix: bool = True,
         base: Path | None = None,
+        dev_command: dict[str, Any] | None = None,
     ) -> None:
         self.cx = CXW.World(tmp_path, monkeypatch)
 
@@ -88,6 +89,9 @@ class Build:
                     "role": "codex-dev",
                 }
                 data["agy"].update(agy or {})
+                # the tracked builder ships without a command grant (code review 1, F1); a test enables one here
+                if dev_command is not None:
+                    data["roles"][ROLE]["tools"]["run_command"] = dev_command
 
         # a builder works in a PM-managed linked worktree (R3-1)
         parts = (".tmp", "worktrees", "ws")

@@ -31,10 +31,16 @@ def _load(name: str, path: Path) -> Any:
 B1 = _load("t_agy_build_b4", HERE / "test_agy_build.py")
 AW, ab, cw, cb, guard = B1.AW, B1.ab, B1.cw, B1.cb, B1.guard
 TRACKED = AW.TRACKED
+# the build-4 grant (decision 557): the tracked `agy-dev` ships it disabled (code review 1, F1), so tests enable it
+GRANT = {
+    "prefixes": ["@venv_python -B @test_slot -- @venv_python -m pytest -p no:cacheprovider -q"],
+    "flags": ["-x", "-v", "-ra", "--tb=short"],
+    "test_roots": ["tests", "tools/agent-workflow/tests"],
+}
 
 
 def prepared_dev(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Any, dict[str, Any]]:
-    b = B1.Build(tmp_path, monkeypatch)
+    b = B1.Build(tmp_path, monkeypatch, dev_command=GRANT)
     tests = b.ws / "tools" / "agent-workflow" / "tests"
     tests.mkdir(parents=True)
     (tests / "test_x.py").write_text("def test_x():\n    pass\n", encoding="utf-8")
@@ -117,6 +123,8 @@ def _role(prefix: str, builder: bool) -> dict[str, Any]:
             "placeholder",
         ),
         ("@venv_python -B @slot -- @venv_python -m pytest", "unknown placeholder"),
+        # F7 R2: a bare executable word (resolved by agy's terminal cwd or PATH) is no placeholder either
+        ("python -B @test_slot -- @venv_python -m pytest", "placeholder"),
     ],
 )
 def test_builder_prefix_path_words_must_be_placeholders(
@@ -142,12 +150,15 @@ def test_read_only_role_keeps_a_literal_prefix(tmp_path: Path) -> None:
 def test_terminal_settings_override_reaches_the_settings_file_and_bad_shapes_refuse(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # the permission value is the configurable one; the sandbox keys are safety-bound (code review 1, F5)
     override = {
         "toolPermission": "strict",
-        "enableTerminalSandbox": False,
+        "enableTerminalSandbox": True,
         "allowNonWorkspaceAccess": False,
     }
-    b = B1.Build(tmp_path / "o", monkeypatch, agy={"terminal_settings": override})
+    b = B1.Build(
+        tmp_path / "o", monkeypatch, agy={"terminal_settings": override}, dev_command=GRANT
+    )
     assert b.w.cfg["terminal_settings"] == override
     settings = ab.session_settings(b.w.entry, b.root, b.w.cfg)
     assert {k: settings[k] for k in override} == override
@@ -170,7 +181,7 @@ def test_terminal_settings_override_reaches_the_settings_file_and_bad_shapes_ref
 def test_rendered_word_outside_the_hook_alphabet_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    b = B1.Build(tmp_path, monkeypatch)
+    b = B1.Build(tmp_path, monkeypatch, dev_command=GRANT)
     monkeypatch.setattr(ab, "TEST_SLOT", ("tools", "agent workflow", "test_slot.py"))
     with pytest.raises(SystemExit, match="command word"):
         ab.session_settings(b.w.entry, b.root, b.w.cfg)

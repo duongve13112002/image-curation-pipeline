@@ -530,7 +530,8 @@ def test_version_timeout_override_reaches_both_version_queries(
             ("gate", timeout)
         ),
     )
-    # turn_gate's default runner is bound at definition: replace that default only (the record check passes it on)
-    monkeypatch.setattr(ab.turn_gate, "__defaults__", (recording_run,))
+    # TEST SEAM: cli_worker passes `query_runner(...)` to turn_gate (code review 1 F6); the record check gets the
+    # recorder instead (the containment of that runner has its own tests in test_agy_review1.py)
+    monkeypatch.setattr(ab, "query_runner", lambda scratch: recording_run)
     cw.agy_gates(gate_args(tmp_path), b.w.entry["agy"])
     assert ("gate", 7) in seen and ("record", 7) in seen

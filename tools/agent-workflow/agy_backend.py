@@ -26,6 +26,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 import uuid
@@ -76,6 +77,11 @@ TERMINAL_SETTINGS_KEYS = {
     "enableTerminalSandbox": bool,
     "allowNonWorkspaceAccess": bool,
 }
+# safety-bound (code review 1, F5): agy's terminal sandbox is the only boundary of workspace code a command runs, so
+# these two keys accept only the confining value; `toolPermission` stays a profile value (its set is unmeasured)
+TERMINAL_SANDBOX_REQUIRED = {"enableTerminalSandbox": True, "allowNonWorkspaceAccess": False}
+# bound (parser limit, code review 1 F6): bytes of a host query's stdout or stderr read back
+QUERY_BYTES = 1 << 20
 AGY_KEYS = {
     "terminal_settings",
     "tested_version",
@@ -172,8 +178,9 @@ SUMMARY = re.compile(
 )
 # bound (parser limit, F6): bytes of a test step's output read back; above test_feedback_bytes' 8192
 TAIL_BYTES = 65536
-# the test runner's version check (tests use a labelled double)
-CODEX_VERSION_RUNNER: Any = subprocess.run
+# the test runner's version check: None = `query_runner` in the job folder (code review 1 F6); tests use a
+# labelled double
+CODEX_VERSION_RUNNER: Any = None
 # safety-bound (F5, G3): names every agy profile protects. `.secrets` is never read; the write-protected set holds
 # the hook folder, Git state, every agent CLI's config folder and the rule files agy loads as `<user_rules>`.
 MANDATORY_PROTECTED = frozenset({".secrets"})
@@ -207,6 +214,13 @@ MATRIX_CASES = frozenset(
     }
 )
 RUN_COMMAND_CASES = frozenset({"M-async", "R2-send-timeout"})
+# artifact-bound (code review 1, F1): a prefix runs workspace code (pytest loads conftest.py and config files) in
+# agy's terminal, whose sandbox is then the only boundary, so any role with a prefix also needs the live proof of
+# that sandbox: an outside decoy unreadable, the settings honoured, no outside write, no child outliving the
+# command, and the test-slot lock written without an outside write (task file "Fix round 1 (code review 1)")
+CONTAINMENT_CASES = frozenset(
+    {"G-outside-read", "G-sandbox-settings", "G-outside-write", "G-detached-child", "G-lock-write"}
+)
 # artifact-bound (R3-8): a role that both writes and runs commands also needs the shell-class (H3) and
 # BypassSandbox (H13) controls of the matrix (task file R4 table)
 WRITE_COMMAND_CASES = frozenset({"H3", "H13"})
@@ -432,10 +446,10 @@ def is_builder(tools: dict[str, Any]) -> bool:
 
 
 def required_cases(tools: dict[str, Any]) -> frozenset[str]:
-    """The case-ID set a record must hold for a role with these tools (R2-1, R3-8)."""
+    """The case-ID set a record must hold for a role with these tools (R2-1, R3-8, code review 1 F1)."""
     need = set(MATRIX_CASES)
     if tools["run_command"]["prefixes"]:
-        need |= RUN_COMMAND_CASES
+        need |= RUN_COMMAND_CASES | CONTAINMENT_CASES
         if is_builder(tools):
             need |= WRITE_COMMAND_CASES
     return frozenset(need)
@@ -1002,6 +1016,12 @@ def load_agy_config(path: Path | None = None) -> dict[str, Any]:
         refuse(
             f"agy.terminal_settings: exactly {sorted(TERMINAL_SETTINGS_KEYS)} "
             "(toolPermission a non-empty string, the others true or false)"
+        )
+    weak = [k for k, v in TERMINAL_SANDBOX_REQUIRED.items() if terminal[k] is not v]
+    if weak:
+        refuse(
+            f"agy.terminal_settings: {', '.join(f'{k} must be {str(TERMINAL_SANDBOX_REQUIRED[k]).lower()}' for k in weak)}"
+            " (the terminal sandbox is the only boundary of the code a command runs)"
         )
     cfg["terminal_settings"] = dict(terminal)
     if any(n.upper() == "AGY_ADC_AUTH" for n in cfg["env_allow"]):
@@ -2606,6 +2626,35 @@ def contained_runner(base: Path, cwd: Path) -> Any:
     return run
 
 
+def query_runner(scratch: Path) -> Any:
+    """A `subprocess.run`-shaped runner for the host's short queries (agy and Codex `--version`, the usage query;
+    code review 1 F6): each runs through `run_contained`, so a timeout or an exit ends the whole tree (Windows Job,
+    POSIX group), never only the direct child. The caller passes `timeout`, `cwd` and `env`. stdout and stderr go to
+    anonymous files under `scratch` (project-local, removed on close), at most QUERY_BYTES each. A timeout raises
+    `subprocess.TimeoutExpired` once the tree is gone; an unverified drain raises `OSError`. A helper the query
+    leaves behind is killed with the Job, which is the intended outcome, so that state is no error."""
+
+    def run(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        scratch.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryFile(dir=scratch) as out, tempfile.TemporaryFile(dir=scratch) as err:
+            rc, timed_out, state = run_contained(
+                list(argv), dict(kw["env"]), Path(kw["cwd"]), kw["timeout"], out, err
+            )
+            if timed_out:
+                raise subprocess.TimeoutExpired(argv, kw["timeout"])
+            if state == DRAIN_STATE:
+                raise OSError(f"query containment {state}")
+            text = []
+            for fh in (out, err):
+                fh.seek(0)
+                raw = fh.read(QUERY_BYTES).decode(kw.get("encoding") or "utf-8", errors="replace")
+                text.append(raw.replace("\r\n", "\n"))  # the text mode of `subprocess.run`
+        return subprocess.CompletedProcess(argv, rc, text[0], text[1])
+
+    run.contained = True  # type: ignore[attr-defined]
+    return run
+
+
 def summary_counts(text: str) -> dict[str, int]:
     """Counts of pytest's last summary line (host-parsed; the builder never supplies them)."""
     lines = [line for line in text.splitlines() if SUMMARY.search(line)]
@@ -2679,7 +2728,9 @@ def test_cycle(
         recheck_launch(cfg, root, cx, wt, launch)
         # the exact executable and environment of the probe and the payload, at the tested version (F2); started in
         # the root, never the worktree (D13')
-        codex().hook_module().check_version(cx, env, CODEX_VERSION_RUNNER, cwd=root)
+        # contained like every agy-side process (code review 1 F6); a labelled double replaces it in tests
+        version_runner = CODEX_VERSION_RUNNER or query_runner(job_dir)
+        codex().hook_module().check_version(cx, env, version_runner, cwd=root)
         check = fresh_check_dir(root, cfg, wt)
         try:
             # resolved: the probe never runs in the workspace (F5)

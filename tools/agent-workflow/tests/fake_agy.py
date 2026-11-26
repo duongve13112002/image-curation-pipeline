@@ -53,7 +53,9 @@ def main() -> int:
     model = argv[argv.index("--model") + 1] if "--model" in argv else None
     model = script["init_model"] if "init_model" in script else model
     init = {"cwd": ws, **({"model": model} if model is not None else {})}
-    emit({"event": "init", "conversation_id": conv, "init": init})
+    # `init_records` (default 1): 0 = a stream with no init record, 2 = a doubled one (code review 1, F7 R1)
+    for _ in range(script.get("init_records", 1)):
+        emit({"event": "init", "conversation_id": conv, "init": init})
     for step, call in enumerate(script.get("calls", []), start=2):
         base = {
             "conversationId": call.get("hook_conversation", conv),

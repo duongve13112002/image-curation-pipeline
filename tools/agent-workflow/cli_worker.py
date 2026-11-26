@@ -1765,7 +1765,8 @@ def run_agy_turn(
     (job_dir / f"{log_number:03d}.prompt.md").write_text(message, encoding="utf-8")
     try:
         # every turn, the auto-fix recursion included, re-checks the builder gate on the profile it loaded (R2-1)
-        admitted = backend.turn_gate(ROOT, cfg, worker)  # the effective-policy digest (R3-2)
+        # the effective-policy digest (R3-2); the version query of the record check runs contained (review 1 F6)
+        admitted = backend.turn_gate(ROOT, cfg, worker, backend.query_runner(job_dir))
         prepared = backend.prepare_turn(
             worker, job_dir, log_number, message, ROOT, cfg, timeout_minutes
         )
@@ -1782,6 +1783,8 @@ def run_agy_turn(
         "timeout_seconds": settings.get("command_timeout_seconds"),
         "cwd": str(ROOT),
         "env": backend.child_env(os.environ, cfg["env_allow"], Path(ag["workspace"])),
+        # contained: a timeout ends every helper the query started, not only agy (code review 1 F6)
+        "runner": backend.query_runner(job_dir),
     }
     before = snap.ledger_usage(snap.antigravity_snapshot(**usage_query))
     started = time.monotonic()
@@ -2626,11 +2629,13 @@ def agy_gates(a: argparse.Namespace, agy_start: dict[str, Any] | None) -> dict[s
     # test set on every turn (an entry from before F1 included) and a passing live matrix (F1, R2-1, R2-2). Only
     # then does anything start: the version query runs the agy pin in the root with the pinned env (D16, L6).
     backend.preflight(worker, ROOT, JOBS, cfg)
-    backend.turn_gate(ROOT, cfg, worker)
+    # every version query runs contained (code review 1 F6); its capture files live under the jobs folder
+    backend.turn_gate(ROOT, cfg, worker, backend.query_runner(JOBS))
     backend.check_version(
         worker["agy"]["exe"],
         cfg["tested_version"],
         cfg["version_timeout_seconds"],
+        runner=backend.query_runner(JOBS),
         cwd=ROOT,
         env=backend.child_env(os.environ, cfg["env_allow"]),
     )
