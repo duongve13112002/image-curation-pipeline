@@ -298,14 +298,19 @@ class ExternalCommand:
                     failures.append(self.child.signal_failure)
             return [copy_diagnostic(error) for error in failures]
 
-    def wait_started(self, teardown_s: float) -> None:
+    def wait_started(self, teardown_s: float, *, start_s: float | None = None) -> None:
         # The pre-PID reservation is bounded from admission (design 1021, 1078; F1): one cutoff, never re-armed.
+        # T-GPUSTART (decision 520): `start_s` (the stage start key) bounds it from admission when given; the CPU
+        # clock `teardown_s` then bounds it only from a recorded stop.
         admitted = time.monotonic()
         with cancel.publications:
             while not self.adopted and self.start_error is None:
                 if self.start_failed:
                     raise cancel.Cancelled(f"{self.name}: revoked before spawn")
-                cutoff = cancel.stop_cutoff(teardown_s, admitted=admitted)
+                if start_s is None:
+                    cutoff = cancel.stop_cutoff(teardown_s, admitted=admitted)
+                else:
+                    cutoff = cancel.earliest(admitted + start_s, cancel.stop_cutoff(teardown_s))
                 assert cutoff is not None
                 if not cancel.wait_due(cancel.publications, cutoff):
                     self.limit_status(cutoff)

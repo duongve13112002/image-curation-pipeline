@@ -249,6 +249,8 @@ CONCEPTS: dict[str, Any] = {
         "score_block": 4,
         "shard_timeout_s": 60,
         "worker_stop_s": 10,
+        "worker_start_timeout_s": 10,  # test-only (T-GPUSTART)
+        "worker_exit_timeout_s": 10,  # test-only
         "overlap": True,
         "parent_threads": 2,
     },

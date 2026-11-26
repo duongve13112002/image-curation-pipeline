@@ -31,14 +31,18 @@ PINNED = {
 # the user's credential file names and, since T-VLMCAL (decision 513), `vlm.stage.calibration_use` and
 # `calibration_sha256`; measured after T-VLMCAL with `config_hash()` (`.tmp/T-VLMCAL/pins.py`). T-032 (decision 461)
 # adds the probe keys, which every shipped profile holds disabled, so `hashed_values` leaves them out and these values
-# do not move (fix round 1, RV2-2).
+# do not move (fix round 1, RV2-2). T-KWFIX added `fit.calibration.isotonic_min_block_rows` in the example (all four
+# inherit it); T-GPUSTART (decisions 520, 521, 527) added the four GPU worker lifecycle keys (measured dev values in the
+# dev family). The merge of main a804c232 into T-GPUSTART re-measured every row (both key groups present) with
+# `python -B -m curation.profile <file> --project-root .`. The legacy pin below still holds once the later key groups
+# are removed (no other value moved).
 WITH_CLOCKS = {
-    # re-pinned by T-KWFIX: the new key `fit.calibration.isotonic_min_block_rows` in the example (all four inherit it)
-    "configs/curation.example.yaml": "sha256:e82979e45b5bbc4d7f884d43c8337ee2a5179d51524236e7578068b17391e376",
-    "configs/curation.dev.example.yaml": "sha256:7966cb9a4276da314548d22a0410429511e7bdca4eb423984233f0b42be0645e",
-    "configs/curation.server.proposal.yaml": "sha256:8c3e1bc9ea360a4f19bedbd6feeb133a213279ea32ee18102176eb53f07eb0c0",
-    "configs/curation.dev.e2elarge.yaml": "sha256:2316a3447db290b8a25eb3881dc4aed52446b4c34a9fd16561f4bd5b17e60794",
+    "configs/curation.example.yaml": "sha256:39cb02835834252b9cbb44696542a4ae0dac7748f2814d1744e097346cb7f54b",
+    "configs/curation.dev.example.yaml": "sha256:c5f1cac2c7de3b393da878d64a04761eed1abc234e2b0ea05d85e18260e88180",
+    "configs/curation.server.proposal.yaml": "sha256:3813344dc11cb4266bada3fc87e19aaa26607c78729c4dc12acb65e9cbcc9e59",
+    "configs/curation.dev.e2elarge.yaml": "sha256:e18b914c16a6b3742bd38ac337b04d756b022b8ffae0b4aeff5ca89c553e34d2",
 }
+GPU_LIFECYCLE = (("gpu_pass",), ("concepts", "run"))  # T-GPUSTART: blocks holding the two new keys each
 # T-032: the keys added after 4abaf2a; with the probe off none of them reaches a hash
 LATER_KEYS = (
     ("concepts", "probe"),
@@ -93,6 +97,11 @@ def test_a_shipped_profile_is_eager_and_keeps_its_hash(name: str) -> None:
     assert config.config_hash() == WITH_CLOCKS[name]
     legacy = thaw(hashed_values(config.values))
     del legacy["runtime"]["teardown_timeout_s"], legacy["storage"]["map_timeout_s"]
+    for block in GPU_LIFECYCLE:
+        node = legacy
+        for part in block:
+            node = node[part]
+        del node["worker_start_timeout_s"], node["worker_exit_timeout_s"]
     for *parents, leaf in LATER_KEYS:
         node = legacy
         for part in parents:

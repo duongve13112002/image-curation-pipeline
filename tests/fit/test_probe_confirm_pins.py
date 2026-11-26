@@ -34,8 +34,10 @@ PIN_CALIBRATOR_POSIX = "sha256:602fbad4f7b333bb1b8149b15e0e7dc99ddc535ac587a088f
 # probe-on profile with main's identity changes undone (T-VLMCAL keys removed, decision 480 credential name restored)
 # gives exactly those values again (tasks/active/T-032.md, "D1 build, step 2"), so the move is main's alone.
 # T-KWFIX re-pin (was 27c5ab30... and 3f5bc741...): the new fit-only key `fit.calibration.isotonic_min_block_rows` moves
-# the whole-profile hash and the FIT stage view (`fit.**` is read by FIT alone); no S0-S9 stage view moves
-PIN_CONFIG_HASH = "sha256:e1bbb9533033f73ac017ba624da5ff60beca128ff1b48dd0db270d9ebf0689d6"
+# the whole-profile hash and the FIT stage view (`fit.**` is read by FIT alone); no S0-S9 stage view moves.
+# Merge of main a804c232 into T-GPUSTART (was e1bbb953... on main): the four GPU worker lifecycle keys
+# (`reads.UNHASHED_CLOCKS`) move the whole-profile hash only; PIN_STAGE_INPUTS is unchanged
+PIN_CONFIG_HASH = "sha256:4034b2728065f3dab8d217bb6c26f9e1445d0db8ce3f169d5bb66ddd5055515e"
 PIN_STAGE_INPUTS = "sha256:c03998f3ddf40001963698fca48b6a7ec742635093ac72d001ea71e348c432ad"
 
 

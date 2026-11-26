@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 
 from curation import cancel
+from curation.gpu_pass.bounds import WorkerBounds
 from curation.gpu_pass.custody import WorkerLane
 from curation.storage.errors import ReadOnlyError, StorageError
 
@@ -45,7 +46,7 @@ def test_a_lane_start_failed_by_a_throwing_getter_raises_the_failure(
 ) -> None:
     lane = WorkerLane("failconv", "scores", 0, _FailingLauncher(make))  # type: ignore[arg-type]
     with cancel.scope(), pytest.raises(BaseException) as info:  # noqa: PT011 - a silent return is the defect
-        lane.start(SimpleNamespace, None, 2.0)
+        lane.start(SimpleNamespace, None, WorkerBounds(2.0, 2.0, 2.0, 2.0))  # test-only bounds
     assert lane.ended and not lane.started
     assert type(info.value) is StorageError, type(info.value)
     assert "job queue creation failed" in str(info.value)

@@ -24,6 +24,7 @@ from curation.concepts.errors import ConceptsError
 from curation.concepts.run import ConceptsReport, run_concepts
 from curation.concepts.schedule import Snapshot
 from curation.concepts.tables import STAGE_HEALTH, STAGE_REF_SCORES
+from curation.gpu_pass.bounds import WorkerBounds
 from curation.gpu_pass.launch import WorkerHandle
 from curation.timing import collect
 from gp_doubles import FaultPlan
@@ -355,7 +356,16 @@ def test_cancel_stops_workers_before_the_parent_settles(
             raise KeyboardInterrupt("labelled cancellation")
 
     run = NS(
-        overlap=True, parent_threads=1, compute="cpu", cpu_processes=1, worker_stop_s=0.01, shard_timeout_s=60
+        overlap=True,
+        parent_threads=1,
+        compute="cpu",
+        cpu_processes=1,
+        worker_stop_s=0.01,
+        shard_timeout_s=60,
+        worker_start_timeout_s=5,  # T-GPUSTART test-only bounds
+        worker_exit_timeout_s=5,
+        # `RunSettings.bounds` (T-GPUSTART fix round 1 R2-5): start, stop, exit, then the CPU clock
+        bounds=lambda teardown_s: WorkerBounds(5, 0.01, 5, teardown_s),
     )
     gpu = NS(
         cache_dir=".cache",

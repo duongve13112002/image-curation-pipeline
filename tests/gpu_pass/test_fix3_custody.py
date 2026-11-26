@@ -43,7 +43,9 @@ def test_abandoned_worker_channel_retains_caller_frame() -> None:
             return self.get()
 
     launcher: Any = SimpleNamespace(close_queue=lambda value: None)
-    results = ResultChannel(HeldRaw(), 0.05, 0.2)
+    from curation.gpu_pass.bounds import WorkerBounds
+
+    results = ResultChannel(HeldRaw(), WorkerBounds(0.2, 0.05, 0.2, 0.2))  # test-only bounds
 
     def caller() -> weakref.ref[_Sentinel]:
         sentinel = _Sentinel()

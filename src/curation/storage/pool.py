@@ -655,9 +655,10 @@ class BoundedPool:
             interrupted: BaseException | None = None
             while True:
                 cutoff = min(limit, state.close_deadline or limit)
-                stop = cancel.first_stop()
-                if stop is not None:
-                    cutoff = min(cutoff, stop + self.teardown_timeout_s)
+                # an observation wait (T-GPUSTART fix round 1, W11): the stop cap restarts at the observation epoch
+                stop_cap = cancel.observe_cutoff(self.teardown_timeout_s)
+                if stop_cap is not None:
+                    cutoff = min(cutoff, stop_cap)
                 if exhausted and not pending:
                     break
                 bound = min(cutoff, min(running.values(), default=cutoff), stepping or cutoff)
@@ -740,7 +741,7 @@ class BoundedPool:
         with state.condition:
             if state.close_deadline is None:
                 now = time.monotonic()
-                state.close_deadline = min(now, cancel.first_stop() or now) + self.teardown_timeout_s
+                state.close_deadline = min(now, cancel.observe_origin() or now) + self.teardown_timeout_s
             state.stop()
             if worker:
                 state.closers += 1

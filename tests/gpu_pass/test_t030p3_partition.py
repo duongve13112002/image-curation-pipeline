@@ -231,6 +231,8 @@ def test_a_missing_schedule_block_is_refused_by_the_settings(tmp_path: Path) -> 
 def test_the_shipped_profile_under_lazy_defers_the_three_design_slots() -> None:
     values = {name: _shipped(name) for name in _shipped_names()}
     set_in(values, "runtime.teardown_timeout_s", 5)  # resolved fixture clock for the stage loader
+    for key in ("worker_start_timeout_s", "worker_exit_timeout_s"):  # T-GPUSTART: shipped `deploy_required`
+        set_in(values, f"gpu_pass.{key}", 30)
     set_in(values, "gpu_pass.schedule.mode", "lazy")
     lazy = GpuPassSettings.from_values(values)
     assert [s.slot for s in lazy.late] == ["watermark_p", "text_area_ratio", "nudenet"]  # design section 2

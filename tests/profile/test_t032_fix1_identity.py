@@ -41,8 +41,10 @@ E2E_STAGE_V9 = "sha256:e4025a53c5d6480870084880ca9c34bc917d53a922172c2a31061f871
 # T-KWFIX: POLICY_SALT v10 (the present cuts' `at_or_above` rule); the S8 input bytes are unchanged (`S8_INPUT`)
 E2E_STAGE = "sha256:d1fbd77f0d73cc9a1d4187a6586a16d4d713c527645516b9589ff812fc119c79"
 # T-KWFIX: the whole-profile hash moved with the fit-only key `fit.calibration.isotonic_min_block_rows` (was
-# sha256:e809b17f..., main 6e04c563); E2E_STAGE, the S8 identity, is unchanged
-E2E_CONFIG = "sha256:2316a3447db290b8a25eb3881dc4aed52446b4c34a9fd16561f4bd5b17e60794"
+# sha256:e809b17f..., main 6e04c563); E2E_STAGE, the S8 identity, is unchanged. The merge of main a804c232 into
+# T-GPUSTART re-measured it (was sha256:2316a344... on main): the four GPU worker lifecycle keys are in
+# `reads.UNHASHED_CLOCKS`, so they move the whole-profile hash only; E2E_STAGE is unchanged
+E2E_CONFIG = "sha256:e18b914c16a6b3742bd38ac337b04d756b022b8ffae0b4aeff5ca89c553e34d2"
 
 
 def _load(name: str) -> Config:

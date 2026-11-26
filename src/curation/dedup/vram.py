@@ -14,6 +14,7 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from typing import Any
 
 from curation import cancel
 from curation.gpu_pass import devices
@@ -45,6 +46,26 @@ class VramRecord:
         if self.error:
             out["error"] = self.error
         return out
+
+
+def _exit_s(gpu: Any) -> float:
+    """S4's VRAM return window, the S2 exit key; its sentinel is refused here, where S4 checks the GPU (R2-5)."""
+    from curation.gpu_pass.settings import GpuPassConfigError, measured
+
+    return measured(gpu.worker_exit_timeout_s, "gpu_pass.worker_exit_timeout_s", GpuPassConfigError)
+
+
+def settle_after_stop(settings: DedupSettings) -> float:
+    """S4's settle bound after a recorded stop (T-GPUSTART fix round 1, D2-6), read by the compose wave: the search
+    work before the guard ends by stop + C, then, when the VRAM return is checked, one exit window of polling
+    (`gpu_pass.worker_exit_timeout_s`), the last read in flight (`runtime.vram_check.query_timeout_s`) and its reap
+    (C), then the CPU tail (C): 3C + E + Q. Without a GPU return check (CPU search or a check turned off): 2C."""
+    gpu = settings.gpu_pass
+    check = gpu.vram_check
+    c = gpu.teardown_timeout_s
+    if settings.compute == "gpu" and check.before and check.after_must_match_baseline:
+        return 3 * c + _exit_s(gpu) + check.query_timeout_s
+    return 2 * c
 
 
 @contextmanager
@@ -82,19 +103,23 @@ def vram_guard(
         if check.after_must_match_baseline:
             gc.collect()  # a searcher in a reference cycle would otherwise still hold its device memory
             try:
-                now = time.monotonic()
-                stop = cancel.first_stop()
-                deadline = (min(now, stop) if stop is not None else now) + gpu.teardown_timeout_s
+                # T-GPUSTART (decision 520): the VRAM return window is the GPU exit key, never the CPU clock
+                deadline = time.monotonic() + _exit_s(gpu)
                 record.after = devices.observe_probe(
                     "dedup",
                     "VRAM return query",
                     gpu.teardown_timeout_s,
                     lambda: devices.check_returned(
-                        the_probe, record.baseline, check.tolerance_mb, deadline=deadline
+                        the_probe, record.baseline, check.tolerance_mb, deadline=deadline, poll_s=check.poll_s
                     ),
-                    close_deadline=deadline,
+                    # D2-2: a read started by the poll deadline keeps the probe's query allowance
+                    close_deadline=deadline + devices.read_allowance(the_probe),
                 )
             except (GpuPassError, OperationCutoff) as problem:
                 record.error = str(problem)
                 if primary is None:
                     raise DedupError(f"after the GPU search: {problem}") from problem
+            finally:
+                # R2-P3-2: the bounded VRAM step ended (returned or raised); the reads after it observe from here,
+                # as S2 and S3 do after theirs
+                cancel.observe()

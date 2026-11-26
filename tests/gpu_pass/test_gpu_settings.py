@@ -54,6 +54,8 @@ OVERRIDES: list[Any] = [
     ("gpu_pass.prepared_buffer_mb", 17, lambda s: s.prepared_buffer_mb, 17),
     ("gpu_pass.shard_timeout_s", 7, lambda s: s.shard_timeout_s, 7.0),
     ("gpu_pass.worker_stop_s", 3, lambda s: s.worker_stop_s, 3.0),
+    ("gpu_pass.worker_start_timeout_s", 4.5, lambda s: s.worker_bounds.start_s, 4.5),  # T-GPUSTART
+    ("gpu_pass.worker_exit_timeout_s", 6.5, lambda s: s.worker_bounds.exit_s, 6.5),  # T-GPUSTART
     (
         "gpu_pass.heads.iqa.enabled",
         False,
@@ -284,6 +286,12 @@ REFUSALS: list[Any] = [
     ("gpu_pass.prefetch_batches", 0, "gpu_pass.prefetch_batches"),
     ("gpu_pass.shard_timeout_s", 0, "gpu_pass.shard_timeout_s"),
     ("gpu_pass.worker_stop_s", -3, "gpu_pass.worker_stop_s"),
+    # T-GPUSTART: zero, negative, bool and string of each new lifecycle key
+    *(
+        (f"gpu_pass.{key}", bad, f"gpu_pass.{key}")
+        for key in ("worker_start_timeout_s", "worker_exit_timeout_s")
+        for bad in (0, -1, True, "soon")
+    ),
     ("gpu_pass.heads.iqa.enabled", "yes", "gpu_pass.heads.iqa.enabled"),
     ("gpu_pass.heads.iqa.model", "ghost", "not a key of models"),
     ("gpu_pass.heads.iqa.model", "freepik-nsfw", "needs 'pyiqa_metric'"),  # wrong adapter for the slot
@@ -368,6 +376,8 @@ MISSING = [
     "gpu_pass.prefetch_batches",
     "gpu_pass.shard_timeout_s",
     "gpu_pass.worker_stop_s",
+    "gpu_pass.worker_start_timeout_s",
+    "gpu_pass.worker_exit_timeout_s",
     "gpu_pass.heads.iqa.enabled",
     "gpu_pass.heads.iqa.model",
     "gpu_pass.heads.watermark_p.positive_label",
@@ -452,6 +462,16 @@ SENTINEL_KEYS = [
 @pytest.mark.parametrize("path", SENTINEL_KEYS)
 def test_a_sentinel_left_in_a_read_key_is_refused(root: Path, path: str) -> None:
     _refuse(_with(root, path, Sentinel("pin_required")), path.split(".")[-1].split("[")[0])
+
+
+@pytest.mark.parametrize("path", ["gpu_pass.worker_start_timeout_s", "gpu_pass.worker_exit_timeout_s"])
+def test_a_sentinel_in_a_worker_key_loads_and_is_refused_by_the_s2_worker_bounds(
+    root: Path, path: str
+) -> None:
+    # T-GPUSTART fix round 1 R2-5: a mode that starts no GPU worker loads these settings too; the S2 builder refuses
+    settings = GpuPassSettings.from_values(_with(root, path, Sentinel("deploy_required")))
+    with pytest.raises(GpuPassConfigError, match=f"{path} still holds its sentinel"):
+        settings.worker_bounds  # noqa: B018 - the property is the builder's read
 
 
 def test_vram_check_after_needs_before(root: Path) -> None:

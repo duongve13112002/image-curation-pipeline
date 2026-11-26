@@ -802,7 +802,11 @@ def build_profile_spec() -> Obj:
             shard_timeout_s=number(DES, min=0, min_open=True),  # one shard held longer kills its worker
             worker_stop_s=number(
                 DES, min=0, min_open=True
-            ),  # a worker still alive after this is killed at teardown
+            ),  # a worker still alive this long after its stop message is killed (the graceful window)
+            # T-GPUSTART (decision 520): admission to adoption of one worker (also the sampler spawn)
+            worker_start_timeout_s=number(DEP, min=0, min_open=True),
+            # T-GPUSTART: kill or exit to reaped, relay drained and VRAM back within tolerance (also S4's VRAM return)
+            worker_exit_timeout_s=number(DEP, min=0, min_open=True),
             heads=obj(
                 iqa=obj(enabled=Bool(), model=text()),
                 nsfw_level=obj(enabled=Bool(), model=text()),
@@ -849,6 +853,9 @@ def build_profile_spec() -> Obj:
                 worker_stop_s=number(
                     DES, min=0, min_open=True
                 ),  # a worker alive this long after stop is killed
+                worker_start_timeout_s=number(DEP, min=0, min_open=True),  # T-GPUSTART: admission to adoption
+                # T-GPUSTART: kill or exit to reaped, VRAM back
+                worker_exit_timeout_s=number(DEP, min=0, min_open=True),
                 overlap=Bool(),  # true: every S3 node starts when what it reads is done; false: one node at a time
                 parent_threads=integer(
                     min=1

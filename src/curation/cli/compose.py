@@ -190,6 +190,9 @@ class Step:
     ] = ()  # stage names whose committed Parquet rows the summary counts (none: no rows line)
     # S2 only (T-REFINFO): the sources whose reference shards are counted apart from the image shards of the same stage
     reference_sources: tuple[str, ...] | None = None
+    # T-GPUSTART fix round 1 (W1): a GPU step's settle bound after a stop, from its own keys (`settle_s`); None: the
+    # CPU clock (`runtime.teardown_timeout_s`) bounds the step after a stop
+    settle_s: float | None = None
 
 
 @dataclass(frozen=True)
@@ -391,8 +394,18 @@ def _run_wave(
         except Exception as exc:  # noqa: BLE001  the thread never ran: the step failed, nothing is unsettled
             by_name[s.name] = [oc.failed(s.name, exc)]
     asked = False
+
+    def step_cutoff(step: Step, stop_at: float) -> float | None:
+        # W1: a GPU step settles within its own bound from the one anchor (+ one heartbeat for the resolve and the
+        # render); any other step keeps stop + the CPU clock
+        if step.settle_s is not None:
+            return stop_at + step.settle_s + cancel.POLL_S
+        return None if teardown_s is None else stop_at + teardown_s
+
     # One owner wait (`cancel.wait_due`) on the condition that a stop, a terminal publication and a body end all
-    # notify: the cutoff is recomputed after every wake, so a stop armed during the wait shortens it (RR2-1).
+    # notify: the cutoff is recomputed after every wake, so a stop armed during the wait shortens it (RR2-1). It waits
+    # to the latest cutoff of a step still running, so each step is cut only past its own cutoff.
+    stop_at: float | None = None
     with cancel.publications:
         while True:
             if not asked and (
@@ -401,13 +414,20 @@ def _run_wave(
             ):
                 asked = True
                 if cancel.active():
-                    cancel.request("a stage ended with a terminal result")
+                    # D2-3: the stop belongs to the terminal publication, so `first_stop` is the wave's anchor
+                    cancel.request("a stage ended with a terminal result", at=terminal_at)
             if all(b.settled for _, b in records):
                 break
             stop_at = cancel.earliest(cancel.first_stop(), terminal_at)
-            due = None if stop_at is None or teardown_s is None else stop_at + teardown_s
+            due = None
+            if stop_at is not None:
+                cuts = [step_cutoff(s, stop_at) for s, b in records if not b.settled]
+                due = None if any(c is None for c in cuts) else max(c for c in cuts if c is not None)
             if not cancel.wait_due(cancel.publications, due, heartbeat=cancel.POLL_S):
                 break
+    if stop_at is not None and teardown_s is not None and time.monotonic() > stop_at + teardown_s:
+        # W13: the wave waited for a bounded GPU settle past stop + C; the facts and the final close observe from here
+        cancel.observe()
     stopped = False
     for step, body in records:
         if step.name in by_name:
@@ -542,7 +562,7 @@ def run_mode(mode: str, config: Any, root: Path, run_id: str, r: Runners) -> lis
         store = Storage.open(plan.storage, root, run_id)
     except (StorageError, OSError) as exc:
         raise Refused(f"storage: {type(exc).__name__}: {exc}") from exc
-    close_error: Exception | None = None
+    close_error: BaseException | None = None
     terminals: list[BaseException] = []
     bodies: list[Body] = []
     try:
@@ -574,9 +594,14 @@ def run_mode(mode: str, config: Any, root: Path, run_id: str, r: Runners) -> lis
         cancel.set_phase(cancel.CLOSING)
         try:
             store.close(run_id)
-        except Exception as exc:  # noqa: BLE001  reported below; it must not hide the outcomes of the run
+        # reported below; it must not hide the outcomes of the run. The cooperative `Cancelled` of a close cut by the
+        # stop (a `KeyboardInterrupt`, T-GPUSTART t07) is an interruption of the close, never a command error; a
+        # genuine interrupt still leaves
+        except (Exception, cancel.Cancelled) as exc:  # noqa: BLE001
             close_error = exc
-    if close_error is not None:
+    if isinstance(close_error, cancel.Cancelled):
+        outcomes.append(oc.interrupted("storage close", close_error, INTERRUPTED))
+    elif close_error is not None:
         outcomes.append(oc.failed("storage close", close_error))
     if terminals:
         raise terminals[0]
@@ -619,6 +644,8 @@ def _score(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], 
     probe = ProbeSettings.from_config(config)  # T-032: refused here, before any data is written, when invalid
     # T-030 Part 3: the schedule is the profile's value, never inferred from the data
     lazy = gpu.schedule_mode == SCHEDULE_LAZY
+    # T-GPUSTART fix round 1 (W1): each GPU step's settle bound after a stop, from the formula its stage settles by
+    s2_settle, s3_settle, s4_settle = _gpu_settles(gpu, concepts, dedup)
     # T-CTXGEN: the `concept_context` step runs only when enabled; its client settings are built here, so a bad role or
     # backend is refused before any data is written
     ctx = concepts.create_context
@@ -707,6 +734,7 @@ def _score(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], 
                     lambda: _gpu_pass_late_step(r, store, gpu, flags, s4, run_id),
                     (ELECTION_STEP, "S3 concepts"),
                     (LATE_STAGE,),
+                    settle_s=s2_settle,
                 ),
                 Step(
                     "S5 flags",
@@ -723,6 +751,7 @@ def _score(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], 
                 ("S0/S1 decode",),
                 (GPU_PASS,),
                 reference_sources=gpu.source_ids,
+                settle_s=s2_settle,
             ),
             *context,  # after S2 in the report, as it runs
             # S3 and S4 read only S2 outputs and write different stages: they run together when the profile allows it
@@ -740,18 +769,34 @@ def _score(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], 
                     ct.STAGE_REF_STATS,
                     ct.STAGE_REF_SCORES,
                 ),
+                settle_s=s3_settle,
             ),
             Step(
                 "S4 dedup",
                 lambda: oc.from_phases("S4", r.dedup(store, dedup)),
                 ("S2 gpu_pass",),
                 (dt.CENTER_STAGE, dt.PAIRS_STAGE, dt.RECALL_STAGE, dt.CLUSTERS_STAGE),
+                settle_s=s4_settle,
             ),
             *s5,
             *probe_steps,
         ]
 
     return steps
+
+
+def _gpu_settles(gpu: Any, concepts: Any, dedup: Any) -> tuple[float, float, float]:
+    """The settle bounds of S2, S3 and S4 after a stop (T-GPUSTART fix round 1): S2 and S3 from their worker bounds
+    (`WorkerBounds.settle_after_stop`, 3C + 2E + Q), S4 from its VRAM guard (`dedup.vram.settle_after_stop`)."""
+    from curation.dedup.vram import settle_after_stop as s4_settle
+
+    s3_gpu = concepts.gpu
+    s3 = concepts.run.bounds(s3_gpu.teardown_timeout_s)  # refuses an unmeasured worker key at build (R2-5)
+    return (
+        gpu.worker_bounds.settle_after_stop(gpu.vram_check.query_timeout_s),
+        s3.settle_after_stop(s3_gpu.vram_check.query_timeout_s),
+        s4_settle(dedup),
+    )
 
 
 def _route(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], list[Step]]:

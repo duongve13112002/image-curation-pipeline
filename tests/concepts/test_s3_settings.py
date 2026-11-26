@@ -68,6 +68,8 @@ def test_nested_non_default_values_reach_their_groups() -> None:
             "concepts.run.worker_stop_s": 3,
             "concepts.run.overlap": False,  # c_helpers: true
             "concepts.run.parent_threads": 7,  # c_helpers: 2
+            "concepts.run.worker_start_timeout_s": 4.5,  # T-GPUSTART; c_helpers: 10
+            "concepts.run.worker_exit_timeout_s": 6.5,  # T-GPUSTART; c_helpers: 10
             "concepts.health.coherence_rank_fraction": 0.25,
             "concepts.health.min_coherence": 1.0,
         }
@@ -84,6 +86,7 @@ def test_nested_non_default_values_reach_their_groups() -> None:
         3.0,
     )
     assert (s.run.overlap, s.run.parent_threads) == (False, 7)
+    assert (s.run.worker_start_timeout_s, s.run.worker_exit_timeout_s) == (4.5, 6.5)
     assert (s.health.coherence_rank_fraction, s.health.min_coherence) == (0.25, 1.0)
 
 
@@ -115,6 +118,12 @@ def test_the_gpu_compute_choice_is_a_profile_value() -> None:
         ("concepts.run.score_block", 0, "score_block"),
         ("concepts.run.shard_timeout_s", 0, "shard_timeout_s"),
         ("concepts.run.worker_stop_s", "soon", "worker_stop_s"),
+        # T-GPUSTART: zero, negative, bool and string of each new lifecycle key (a sentinel: the test below)
+        *(
+            (f"concepts.run.{key}", bad, f"concepts.run.{key}")
+            for key in ("worker_start_timeout_s", "worker_exit_timeout_s")
+            for bad in (0, -1, True, "soon")
+        ),
         ("concepts.run.overlap", "yes", "concepts.run.overlap"),
         ("concepts.run.overlap", 1, "concepts.run.overlap"),
         ("concepts.run.parent_threads", 0, "concepts.run.parent_threads"),
@@ -134,6 +143,14 @@ def test_the_gpu_compute_choice_is_a_profile_value() -> None:
 def test_a_bad_value_is_refused_with_its_dotted_key(dotted: str, value: Any, message: str) -> None:
     with pytest.raises(ConceptsConfigError, match=message):
         load(**{dotted: value})
+
+
+@pytest.mark.parametrize("key", ["worker_start_timeout_s", "worker_exit_timeout_s"])
+def test_an_unmeasured_worker_key_loads_and_is_refused_where_s3_builds_its_workers(key: str) -> None:
+    # T-GPUSTART fix round 1 (R2-5): a mode without S3 builds these settings too, so only `run.bounds` refuses it
+    run = load(**{f"concepts.run.{key}": Sentinel("deploy_required")}).run
+    with pytest.raises(ConceptsConfigError, match=rf"concepts\.run\.{key}"):
+        run.bounds(0.3)
 
 
 @pytest.mark.parametrize(
@@ -161,6 +178,8 @@ def test_a_missing_block_is_refused_not_defaulted(block: str) -> None:
         ("concepts.run", "score_block"),
         ("concepts.run", "overlap"),  # T-RESOPT-CONCEPTS: never defaulted
         ("concepts.run", "parent_threads"),
+        ("concepts.run", "worker_start_timeout_s"),  # T-GPUSTART
+        ("concepts.run", "worker_exit_timeout_s"),  # T-GPUSTART
         ("concepts.health", "min_coherence"),
         ("concepts.query_text", "lowercase"),
         ("embedding", "query_pooling"),
