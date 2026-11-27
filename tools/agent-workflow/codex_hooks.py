@@ -105,6 +105,8 @@ TRUST_FILES = (
     "hooks/shell_targets.py",
     "hooks/guard_config.py",
     "hooks/tool_health.py",
+    # run at import by codex_hooks.py, tool_guard.py, shell_targets.py and tool_health.py (T-NOWIN fix round 1)
+    "hooks/no_window.py",
 )
 
 

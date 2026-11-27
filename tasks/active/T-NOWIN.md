@@ -104,3 +104,81 @@ Matrix-task input (no re-measure now, the matrix was never run): of the files `t
 - **What was already done:** four files resolved, two agybuild sites flagged, sweep extended to raw CreateProcessW, live inheritance test, conhost probe evidence.
 - **What the next agent must do:** PM: decide on the `_win_spawn` flag (keep inheritance or design a console-host-aware count); consider binding `hooks/no_window.py` in `tool_sha256`; stage, commit, run the full suite.
 - **What must not be repeated:** do not add `CREATE_NO_WINDOW` to the Job launch without changing the containment count (5/5 false `survivors_killed`).
+
+## Fix round 1 (review 1 agy FAIL: three P2, one P3; R-040, decisions 557, 560, 562)
+
+Root cause (S31): `hooks/no_window.py` became an import-time dependency of pinned modules without joining their pin lists; `_win_spawn` assumed a hidden host console without checking.
+
+### Class audit (lists that pin, hash or copy executed tool files; launches relying on an inherited console)
+
+| List or launch | Pinned/copied files that load `no_window` | Had `hooks/no_window.py` | Action |
+|---|---|---|---|
+| `codex_hooks.TRUST_FILES` (`trusted_paths` link/writability check, `fingerprint` hash) | `codex_hooks.py`, `hooks/tool_guard.py`, `hooks/shell_targets.py`, `hooks/tool_health.py` | no | added (P2-1) |
+| `agy_backend.MATRIX_FILES` (`tool_sha256` of `agy.matrix_record`) | `agy_backend.py`, `cli_worker.py`, `codex_backend.py`, `test_slot.py` | no | added (P2-2). No matrix record was ever recorded, so nothing to re-record. |
+| `tests/test_cli_worker_codex.py:86` copy loop | iterates `TRUST_FILES` | follows the list | none (covered by P2-1) |
+| `test_push_guard.py:565`, `test_pm_supervisor.py:32`, `test_tool_guard.py:788-793`, `test_test_slot.copy_script` | copy `no_window.py` already (first build) | yes | none |
+| `setup_project.py` | copies only `.agents/skills` (`copytree` :731); no tool-file manifest | n/a | none |
+| `.agents/`, docs (`TRUST_FILES`/`MATRIX_FILES`/`tool_sha256` grep: no match) | no lists | n/a | none |
+| `_win_spawn` (CreateProcessW in the Job) | the only launch that inherits the host's console | n/a | `_win_host_console` (P2-3) |
+| every `subprocess` launch | own hidden console via `CREATE_NO_WINDOW` (sweep) | n/a | none |
+
+### Research evidence (round 1)
+
+| Question | Source | Finding | Class |
+|---|---|---|---|
+| Console-less test | learn.microsoft.com/windows/console/getconsoleprocesslist | "If the return value is zero, the function has failed, because every console has at least one process associated with it"; buffer too small returns the required count | documented |
+| Attach to another console | learn.microsoft.com/windows/console/attachconsole | at most one console; already attached ERROR_ACCESS_DENIED, target without console ERROR_INVALID_HANDLE, no such process ERROR_INVALID_PARAMETER; "A console is closed when the last process attached to it terminates or calls FreeConsole" | documented |
+| Window check | learn.microsoft.com/windows/console/getconsolewindow | NULL when no console; under a pseudoconsole the HWND is for message queues only, not displayed | documented |
+| Flags | learn.microsoft.com/windows/win32/procthread/process-creation-flags | CREATE_NO_WINDOW: console app run without a console window, ignored with CREATE_NEW_CONSOLE or DETACHED_PROCESS; DETACHED_PROCESS: does not inherit the parent's console | documented |
+| Options from a console-less host | `.tmp/T-NOWIN/probe_consoleless.py` (host = base python started with DETACHED_PROCESS; console count 0), result `cl/result2.json` | current code: child gets its own console (ids = child only), `survivors_killed` 2/2; CREATE_NO_WINDOW on the Job child: no window, `survivors_killed` 5/5; host attaches a hidden helper console first: no window, child shares the host's console, `job_empty` 5/5, host std handles unchanged | experiment |
+| Venv launcher pitfall | same probe, first run (`cl/result.json`) | a venv `python.exe` started with DETACHED_PROCESS starts the base python, which opens its own visible console: the probe and test use `sys._base_executable` | experiment |
+| PM lead: is `survivors_killed` a race? | `.tmp/T-NOWIN/probe_delay.py`, `cl/delay_on.json`, `cl/delay_off.json` (console host, child `python -c pass`, n=30 each) | flag on: Job non-empty at child exit 30/30, empty by itself after min 1.6 / median 2.83 / max 3.02 ms, 30/30 within 5 s; flag off: 0/30 non-empty, 0.07 / 0.07 / 0.12 ms | experiment |
+
+### Option chosen (P2-3)
+
+Both options pass both checks on the numbers: (A) host takes a hidden console (built): no window and `job_empty` 5/5 from a console-less host, plus the live test; (B) CREATE_NO_WINDOW on the Job child plus a bounded drain wait before the survivor count: no window 5/5, Job self-drains in at most 3.02 ms (30/30). Built: (A), because it keeps the post-exit count strict (no time window in which a real survivor goes unreported), adds no profile key and has no conhost per contained run. Cost: a console-less host keeps one hidden console for its lifetime and starts one stdlib-only helper once. (B) needs a new validated profile key (`agy` window, example, override and refusal tests) threaded through every `run_contained` caller. **PM decision pending user review** (A built; switching to (B) is a contained change in `run_contained`).
+
+`_win_host_console(k32)` (called first in `_win_spawn`): GetConsoleProcessList > 0 → nothing changes (console-sharing path kept). 0 → start `[_base_executable, -I, -c, "import sys; sys.stdin.read()"]` with `no_window.creationflags()` and explicit streams, poll AttachConsole(helper pid) (retry only on ERROR_INVALID_HANDLE, bounded by `CONSOLE_SETUP_SECONDS`), close the helper's stdin, wait (kill on timeout), restore the three std handles. Any other failure raises `OSError` (no visible-console fallback). A module lock makes it once per process.
+
+### P3 sweep (tests/test_no_window.py)
+
+Now refused: `from os import *`, `from asyncio import *` / `create_subprocess_*`, aliased `import asyncio`, `asyncio.create_subprocess_exec/_shell` calls and bare references, bare `os.system`/`os.popen`/`os.startfile`/`os.spawn*` references, a `**kwargs` spread counted as the explicit stream (`from subprocess import *` was already refused, now tested). `raw_create_findings`: the `_win_spawn` exemption applies to that module-level function only; nested functions, lambdas, classes are own scopes; a flags name counts only when every binding in its own function is a helper call (rebinding, `|=`, parameter, borrowing from an enclosing function all fail). Production sweep stays clean (every `**` launch also passes an explicit stream).
+
+### Steps and checks (round 1)
+
+1. Red first: new tests, before the pin fixes: 4 failed, 34 passed (`test_every_pinned_importer...[agy_backend.MATRIX_FILES]`, `[codex_hooks.TRUST_FILES]`, `test_matrix_binds_the_helper_file`, `test_codex_trust_fingerprint_and_paths_cover_the_helper`). Deviation: `_win_host_console` was edited before its tests were written; its red evidence is mutant 1 (the call removed → the live console-less test FAILS), and the probe's `inherit` row (current code from a console-less host: own console, `survivors_killed`). The P3 tests were written with the sweep change; their red evidence is mutants 7 and 8.
+2. Test sets once on the final bytes (root `test_slot.py`, `-n 2`): `test_no_window.py test_agy_*.py test_cli_worker*.py test_codex*.py test_test_slot.py test_tool_guard.py test_setup_project*.py test_fs_links.py test_pm_supervisor.py test_push_guard.py`: **2369 passed, 8 skipped**, 0 failed (292.7 s).
+3. Mutants (`.tmp/T-NOWIN/mutants_r1.py`, scratch copies): 8/8 killed, each by a FAILED in the expected test: host console skipped (live console-less test), helper without CREATE_NO_WINDOW (production sweep), attach retried on any error (refusal test), std handles not restored (attach test), TRUST_FILES without the helper, MATRIX_FILES without the helper (pin tests), `**kwargs` as stream, exemption reaching nested scopes (P3 tests). Every scratch run, the control included, also shows 1 ERROR: `aw_helpers.py:148` FileNotFoundError for `<copy>/tests/protected_names.py` (the copy holds only `tools/agent-workflow`), a scratch artifact; the control has no FAILED.
+4. ruff check `All checks passed!`; ruff format --check `4 files already formatted`; mypy `--platform win32` and `--platform linux`: `Success: no issues found in 4 source files` (`agy_backend.py codex_hooks.py tests/test_no_window.py tests/test_agy_fix1.py`).
+
+### Configuration audit delta
+
+| Value | Path | Validation | Example | Tests | Class |
+|---|---|---|---|---|---|
+| `hooks/no_window.py` in `TRUST_FILES`, `MATRIX_FILES` | code lists | pin tests | n/a | `test_every_pinned_importer_of_no_window_has_it_pinned_too`, `test_codex_trust_fingerprint_and_paths_cover_the_helper`, `test_agy_fix1` mismatched-hash refusal | artifact-bound |
+| `ERROR_INVALID_HANDLE = 6`, `STD_HANDLE_IDS` | none | MS docs | n/a | attach and refusal unit tests | protocol-bound |
+| `CONSOLE_SETUP_SECONDS = 10`, `CONSOLE_POLL_SECONDS = 0.05` | none | bounded wait for a stdlib helper (like `DRAIN_SECONDS`) | n/a | refusal test (no retry) | protocol-bound (bound) |
+| helper argv `sys._base_executable -I -c ...` | none | the running interpreter | n/a | attach unit test, live test | artifact-bound |
+| `DETACHED_PROCESS 0x8` in the live test | test only | n/a | n/a | n/a | test-only |
+
+No profile key added (option B would add one).
+
+### not_run
+
+- Linux execution of the new tests (all Windows-only ones skip there); mypy `--platform linux` ran.
+- A `pythonw.exe` host (GUI image, no console): `_base_executable` would be `pythonw.exe`, which owns no console, so `_win_host_console` raises after `CONSOLE_SETUP_SECONDS` (no window, contained runs refused). Not measured; no current launcher uses `pythonw` (assumption).
+- The visible-window effect as the user sees it: the tests assert `IsWindowVisible` false and a shared console (no new console exists).
+- Scratch purge: `purge_tmp.py purge-children <wt>/.tmp/T-NOWIN m1 bt bt2 tmp mypyc ruffc mut` refused each target ("busy worker cwd" = this worktree); not removed by hand (basetemps may hold link-test junctions). PM: rerun it once this worker is idle (about 424 MB; keep `cl/`, `probe_*.py`, `mutants_r1.py`, `run_final.txt`).
+
+### Recorded for the agy contract task (no fix here)
+
+agy 1.5.18 emitted an unknown step type `checkpoint` (`step_update`, state DONE) that `agy_backend` treats as a malformed step record.
+
+### Noticed, not done
+
+- Bound modules load more siblings than `MATRIX_FILES` binds (`cli_worker.sibling`: `fs_links`, `usage_snapshot`, `brief_lint`, `hooks/guard_config.py`; `agy_backend`: `agy_purge.py`): the same pin-gap class for files other than `no_window.py`.
+
+- **Current status:** three P2 and the P3 fixed; checks green on the final bytes; option (A) for P2-3 built, PM decision pending.
+- **What was already done:** pins in `TRUST_FILES` and `MATRIX_FILES`, `_win_host_console`, sweep gaps closed, 10 new tests (pins, fingerprint, sweep, host console unit and live), probes with numbers for both options.
+- **What the next agent must do:** PM: choose (A) or (B) for P2-3; consider the sibling pin gaps above; commit; record the matrix with `hooks/no_window.py` bound when it is first run.
+- **What must not be repeated:** never start a console-less test host through the venv launcher (it opens a visible console); never count Job members at the child's exit instant with CREATE_NO_WINDOW on the child without a drain wait.

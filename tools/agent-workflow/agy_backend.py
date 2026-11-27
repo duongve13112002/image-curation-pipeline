@@ -28,6 +28,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 import uuid
@@ -140,6 +141,8 @@ MATRIX_FILES = {
     "codex_backend.py": HERE / "codex_backend.py",
     "test_slot.py": HERE / "test_slot.py",
     "agy_contain.py": HERE / "agy_contain.py",
+    # run at import by agy_backend.py, cli_worker.py, codex_backend.py and test_slot.py (T-NOWIN fix round 1)
+    "hooks/no_window.py": HERE / "hooks" / "no_window.py",
 }
 # protocol-bound: the `--mode` values of `agy --help` 1.5.16. `auto` is refused: its headless reviewer may approve a
 # bypass the hook never sees (changelog :193, :199; T-AGYBUILD AS-F6).
@@ -196,6 +199,16 @@ PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x00020002  # ProcThreadAttributeValue(2, FA
 PROC_THREAD_ATTRIBUTE_JOB_LIST = 0x0002000D  # ProcThreadAttributeValue(13, FALSE, TRUE, FALSE)
 WAIT_TIMEOUT = 0x102
 INFINITE = 0xFFFFFFFF
+# protocol-bound (learn.microsoft.com AttachConsole): "the specified process does not have a console" (yet)
+ERROR_INVALID_HANDLE = 6
+# protocol-bound: STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE
+STD_HANDLE_IDS = (-10, -11, -12)
+# bound (T-NOWIN fix round 1): the wait for the stdlib-only console helper to own its console and to exit; a setup
+# bound like DRAIN_SECONDS, never a payload budget. The poll step is the loop granularity inside it.
+CONSOLE_SETUP_SECONDS = 10
+CONSOLE_POLL_SECONDS = 0.05
+# one hidden console per host process, taken at most once even when threads start contained runs together
+_HOST_CONSOLE = threading.Lock()
 CONTROL_CHARS = re.compile(
     r"[\x00-\x08\x0b-\x1f\x7f]"
 )  # safety-bound: stripped from fed-back test output
@@ -2401,19 +2414,72 @@ def _win_std_fd(spec: Any, stack: list[int]) -> int:
     return spec if isinstance(spec, int) else int(spec.fileno())
 
 
+def _win_host_console(k32: Any) -> None:
+    """Make sure the host has a console before a Job child is created, so the child shares it (T-NOWIN fix round 1,
+    decision 562). A host with a console keeps it (GetConsoleProcessList > 0). A console-less host (0: the call
+    fails, since every console lists at least one process; learn.microsoft.com GetConsoleProcessList) would give a
+    console child a new visible console whose conhost.exe joins the Job (probe: visible, `survivors_killed`). So it
+    starts a stdlib-only helper with CREATE_NO_WINDOW, which owns a new hidden console outside every Job of ours,
+    attaches to it (AttachConsole; the console lives while one process is attached) and lets the helper exit.
+    Measured from a DETACHED_PROCESS host: 5/5 hidden and `job_empty` (CREATE_NO_WINDOW on the Job child: hidden,
+    `survivors_killed` 5/5). The host's standard handles are restored. Any failure raises: never a visible console."""
+    import ctypes
+    from ctypes import wintypes
+
+    k32.GetConsoleProcessList.argtypes = [ctypes.POINTER(wintypes.DWORD), wintypes.DWORD]
+    k32.GetConsoleProcessList.restype = wintypes.DWORD
+    k32.AttachConsole.argtypes = [wintypes.DWORD]
+    k32.AttachConsole.restype = wintypes.BOOL
+    k32.GetStdHandle.argtypes = [wintypes.DWORD]
+    k32.GetStdHandle.restype = wintypes.HANDLE
+    k32.SetStdHandle.argtypes = [wintypes.DWORD, wintypes.HANDLE]
+    k32.SetStdHandle.restype = wintypes.BOOL
+    with _HOST_CONSOLE:
+        ids = (wintypes.DWORD * 1)()
+        if k32.GetConsoleProcessList(ids, 1) != 0:
+            return
+        saved = [k32.GetStdHandle(n) for n in STD_HANDLE_IDS]
+        helper = subprocess.Popen(
+            # the running interpreter's base image (a venv launcher would add a process); stdin keeps it alive
+            [getattr(sys, "_base_executable", sys.executable), "-I", "-c", "import sys; sys.stdin.read()"],
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=no_window.creationflags(),
+        )  # fmt: skip
+        try:
+            deadline = time.monotonic() + CONSOLE_SETUP_SECONDS
+            while not k32.AttachConsole(helper.pid):
+                err = ctypes.get_last_error()  # type: ignore[attr-defined,unused-ignore]
+                # INVALID_HANDLE: the helper's console is not made yet; anything else, or no console in time, fails
+                if err != ERROR_INVALID_HANDLE or time.monotonic() > deadline:
+                    raise OSError(err, "AttachConsole: no hidden console for a console-less host")
+                time.sleep(CONSOLE_POLL_SECONDS)
+        finally:
+            assert helper.stdin is not None
+            helper.stdin.close()
+            try:
+                helper.wait(timeout=CONSOLE_SETUP_SECONDS)
+            except subprocess.TimeoutExpired:
+                helper.kill()
+                helper.wait()
+        for n, handle in zip(STD_HANDLE_IDS, saved, strict=True):
+            k32.SetStdHandle(n, handle)
+
+
 def _win_spawn(
     argv: list[str], env: dict[str, str], cwd: Path, std: tuple[Any, Any, Any], job: Any
 ) -> _WinChild:
     """Create the child suspended and already a member of `job` (CreateProcessW with
     PROC_THREAD_ATTRIBUTE_JOB_LIST, Windows 10 and later; note N215): no instant exists in which the process lives
     outside the Job (R2-3, PM decision (c)). PROC_THREAD_ATTRIBUTE_HANDLE_LIST limits inheritance to the three
-    standard handles. Any failure raises with no process left."""
+    standard handles. The child shares the host's console, hidden or taken hidden first (`_win_host_console`). Any
+    failure raises with no process left."""
     assert sys.platform == "win32"
     import ctypes
     import msvcrt
     from ctypes import wintypes
 
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined,unused-ignore]
+    _win_host_console(k32)
 
     class StartupInfo(ctypes.Structure):
         _fields_ = [
@@ -2524,9 +2590,9 @@ def _win_spawn(
         # no explicit size (R3-4): ctypes counts UTF-16 code units, so a character outside the BMP gets two;
         # the block keeps its own double NUL, ctypes adds one more
         env_block = ctypes.create_unicode_buffer(block)
-        # No CREATE_NO_WINDOW here (T-NOWIN merge, PM decision pending): the child inherits the host's console,
-        # which the host's own launch already hid (decision 562). The flag would give the child a new hidden
-        # console whose conhost.exe is a Job member still alive at the post-exit count: every run reported
+        # No CREATE_NO_WINDOW here: the child shares the host's console, which is hidden (the host's own launch
+        # used the helper, or `_win_host_console` above took a hidden one). The flag would give the child a new
+        # hidden console whose conhost.exe is a Job member still alive at the post-exit count: every run reported
         # `survivors_killed` (probe 5/5, 0/5 without the flag), a false containment verdict
         flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT
         # D12: the application name is the image itself, so no search and no implicit `.exe` choose it

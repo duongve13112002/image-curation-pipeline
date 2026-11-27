@@ -283,14 +283,23 @@ STREAMS = {"stdin", "stdout", "stderr", "capture_output"}
 
 def uses_helper(call: ast.Call) -> bool:
     """`creationflags=<...>.no_window.creationflags(...)` and at least one explicit stream: with none, Windows
-    gives the hidden-console child that console's handles and its output is lost (measured, T-NOWIN)."""
+    gives the hidden-console child that console's handles and its output is lost (measured, T-NOWIN). A `**kwargs`
+    spread is never taken as the stream (fix round 1, P3): its keys are unknown here; a spread cannot replace the
+    flag itself (a repeated keyword raises TypeError)."""
     names = {kw.arg for kw in call.keywords}
     for kw in call.keywords:
         if kw.arg == "creationflags" and isinstance(kw.value, ast.Call):
             name = dotted(kw.value.func)
             helper = len(name) >= 2 and name[-2:] == ("no_window", "creationflags")
-            return helper and bool(names & STREAMS or None in names)  # None: a `**kwargs` spread
+            return helper and bool(names & STREAMS)
     return False
+
+
+def forbidden_ref(name: tuple[str, ...]) -> bool:
+    """`os.system`, `os.popen`, `os.startfile`, `os.spawn*`, `os.posix_spawn*`, `asyncio.create_subprocess_*`."""
+    if len(name) != 2:
+        return False
+    return name in FORBIDDEN or (name[0] == "os" and name[1].startswith(SPAWN_PREFIXES))
 
 
 def annotation_ids(tree: ast.AST) -> set[int]:
@@ -311,47 +320,81 @@ def is_helper_call(node: ast.AST) -> bool:
 # the Win32 launch agybuild's `_win_spawn` calls through ctypes (T-AGYBUILD2)
 RAW_CREATE = "CreateProcessW"
 RAW_FLAGS_ARG = 5  # protocol-bound: dwCreationFlags is CreateProcessW's sixth parameter
-# test-only: the one raw launch that inherits the host's (already hidden) console; CREATE_NO_WINDOW there makes the
-# new console's conhost.exe a Job member and every contained run `survivors_killed` (T-NOWIN merge probe)
+# test-only: the one raw launch that inherits the host's console (hidden, or taken hidden by `_win_host_console`);
+# CREATE_NO_WINDOW there makes the new console's conhost.exe a Job member and every contained run
+# `survivors_killed` (T-NOWIN merge probe)
 RAW_CREATE_INHERITS = frozenset({("agy_backend.py", "_win_spawn")})
 
 
+SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
+
+
+def own_nodes(scope: ast.AST) -> list[ast.AST]:
+    """The nodes of `scope`'s own body: a nested function, lambda or class is its own scope (fix round 1, P3)."""
+    found: list[ast.AST] = []
+    stack = list(ast.iter_child_nodes(scope))
+    while stack:
+        node = stack.pop()
+        found.append(node)
+        if not isinstance(node, SCOPES):
+            stack.extend(ast.iter_child_nodes(node))
+    return found
+
+
+def helper_only_names(scope: ast.AST) -> set[str]:
+    """Names whose every binding in `scope`'s own body is `name = <...>.no_window.creationflags(...)`: a later
+    `flags = 0`, `flags |= ...`, a loop or `with` target, a walrus or a parameter of that name disqualifies it."""
+    good: dict[str, bool] = {}
+    if isinstance(scope, ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda):
+        a = scope.args
+        for arg in [*a.posonlyargs, *a.args, *a.kwonlyargs, a.vararg, a.kwarg]:
+            if arg is not None:
+                good[arg.arg] = False
+    nodes = own_nodes(scope)
+    sole = {
+        id(n.targets[0])
+        for n in nodes
+        if isinstance(n, ast.Assign)
+        and len(n.targets) == 1
+        and isinstance(n.targets[0], ast.Name)
+        and is_helper_call(n.value)
+    }
+    for node in nodes:
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store | ast.Del):
+            good[node.id] = good.get(node.id, True) and id(node) in sole
+    return {name for name, ok in good.items() if ok}
+
+
 def raw_create_findings(
-    tree: ast.AST, rel: str, inherits: frozenset[tuple[str, str]] = RAW_CREATE_INHERITS
+    tree: ast.Module, rel: str, inherits: frozenset[tuple[str, str]] = RAW_CREATE_INHERITS
 ) -> tuple[int, list[str]]:
     """Every `<k32>.CreateProcessW(...)` call: its dwCreationFlags is the helper's result, directly or through a
-    name that a helper call assigns in the same function, unless its function is a listed inheriting launch
-    (merge with agybuild, T-NOWIN)."""
-    # id(call) -> (line, helper-backed in some enclosing function)
-    seen: dict[int, tuple[int, bool]] = {}
-    for scope in [tree, *ast.walk(tree)]:
-        if scope is not tree and not isinstance(scope, ast.FunctionDef | ast.AsyncFunctionDef):
-            continue
-        # the module scope finds every call; only a function vouches for its own `flags = helper(...)` name
-        helper_names: set[str] = set()
-        if scope is not tree:
-            helper_names = {
-                t.id
-                for n in ast.walk(scope)
-                if isinstance(n, ast.Assign) and is_helper_call(n.value)
-                for t in n.targets
-                if isinstance(t, ast.Name)
-            }
-        for call in ast.walk(scope):
+    name only helper calls bind in the call's innermost function, unless that function is a listed inheriting
+    launch at module level (merge with agybuild, T-NOWIN). An exemption or a helper name never reaches a nested
+    function (fix round 1, P3)."""
+    count, problems = 0, []
+    top = {id(n) for n in tree.body}
+    for scope in [tree, *(n for n in ast.walk(tree) if isinstance(n, SCOPES))]:
+        helper_names = helper_only_names(scope) if scope is not tree else set()
+        exempt = (
+            isinstance(scope, ast.FunctionDef | ast.AsyncFunctionDef)
+            and id(scope) in top
+            and (rel, scope.name) in inherits
+        )
+        for call in own_nodes(scope):
             if isinstance(call, ast.Call) and dotted(call.func)[-1:] == (RAW_CREATE,):
+                count += 1
                 flags = call.args[RAW_FLAGS_ARG] if len(call.args) > RAW_FLAGS_ARG else None
-                ok = flags is not None and (
-                    is_helper_call(flags)
-                    or (isinstance(flags, ast.Name) and flags.id in helper_names)
+                ok = exempt or (
+                    flags is not None
+                    and (
+                        is_helper_call(flags)
+                        or (isinstance(flags, ast.Name) and flags.id in helper_names)
+                    )
                 )
-                ok = ok or (scope is not tree and (rel, scope.name) in inherits)  # type: ignore[attr-defined]
-                seen[id(call)] = (call.lineno, ok or seen.get(id(call), (0, False))[1])
-    problems = [
-        f"{rel}:{line}: `{RAW_CREATE}` flags lack the helper"
-        for line, ok in seen.values()
-        if not ok
-    ]
-    return len(seen), problems
+                if not ok:
+                    problems.append(f"{rel}:{call.lineno}: `{RAW_CREATE}` flags lack the helper")
+    return count, problems
 
 
 def spawn_findings(path: Path) -> tuple[int, list[str]]:
@@ -366,12 +409,17 @@ def spawn_findings(path: Path) -> tuple[int, list[str]]:
         if isinstance(node, ast.ImportFrom) and node.module == "subprocess":
             problems.append(f"{rel}:{node.lineno}: `from subprocess import` hides launches")
         if isinstance(node, ast.Import) and any(
-            a.name in ("subprocess", "os") and a.asname not in (None, a.name) for a in node.names
+            a.name in ("subprocess", "os", "asyncio") and a.asname not in (None, a.name)
+            for a in node.names
         ):
-            problems.append(f"{rel}:{node.lineno}: an aliased subprocess/os import hides launches")
-        if isinstance(node, ast.ImportFrom) and node.module == "os":
-            if any(a.name.startswith(SPAWN_PREFIXES) or a.name in OS_LAUNCH for a in node.names):
-                problems.append(f"{rel}:{node.lineno}: `from os import` of a launch function")
+            problems.append(f"{rel}:{node.lineno}: an aliased launch-module import hides launches")
+        if isinstance(node, ast.ImportFrom) and node.module in ("os", "asyncio"):
+            # a star import binds every launch function under a bare name (fix round 1, P3)
+            if any(
+                a.name == "*" or forbidden_ref((node.module, a.name)) or a.name in OS_LAUNCH
+                for a in node.names
+            ):
+                problems.append(f"{rel}:{node.lineno}: `from {node.module} import` of a launcher")
         if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
             args = node.args
             positional = [*args.posonlyargs, *args.args]
@@ -393,13 +441,17 @@ def spawn_findings(path: Path) -> tuple[int, list[str]]:
                     launches += 1
                     if not uses_helper(inner):
                         problems.append(f"{rel}:{inner.lineno}: `{inner.func.id}(...)` no helper")
+    called = {id(n.func) for n in ast.walk(tree) if isinstance(n, ast.Call)}
     for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Attribute)
+            and forbidden_ref(dotted(node))
+            and id(node) not in called | skip
+        ):
+            problems.append(f"{rel}:{node.lineno}: bare `{'.'.join(dotted(node))}` reference")
         if isinstance(node, ast.Call):
             name = ".".join(dotted(node.func))
-            spawn = len(dotted(node.func)) == 2 and dotted(node.func)[0] == "os"
-            if dotted(node.func) in FORBIDDEN or (
-                spawn and dotted(node.func)[1].startswith(SPAWN_PREFIXES)
-            ):
+            if forbidden_ref(dotted(node.func)):
                 problems.append(f"{rel}:{node.lineno}: `{name}` is forbidden")
             if is_launcher(node.func):
                 allowed.add(id(node.func))
@@ -517,3 +569,244 @@ def test_contained_child_shares_the_hosts_console(tmp_path: Path) -> None:
     # a shared console lists the host as well; 1 would be a console of the child's own
     assert (rc, timed_out, containment) == (0, False, "job_empty")
     assert int(out.read_text(encoding="utf-8").strip()) >= 2
+
+
+# Fix round 1 -------------------------------------------------------------------------------------------------------
+
+
+def test_the_sweep_catches_star_asyncio_bare_and_spread_gaps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P3: star imports, asyncio launches (bare, aliased, imported), bare `os.system`/`os.spawn*` references, and
+    a `**kwargs` spread standing in for the explicit stream."""
+    bad = tmp_path / "gaps.py"
+    bad.write_text(
+        "from os import *\n"
+        "from subprocess import *\n"
+        "from asyncio import create_subprocess_exec\n"
+        "import asyncio as aio\n"
+        "asyncio.create_subprocess_exec('x')\n"
+        "asyncio.create_subprocess_shell('x')\n"
+        "f = os.system\n"
+        "g = asyncio.create_subprocess_shell\n"
+        "subprocess.run(['x'], **kw, creationflags=no_window.creationflags())\n"
+        "subprocess.run(['x'], stdout=1, **kw, creationflags=no_window.creationflags())\n"
+        "from asyncio import *\n"
+        "h = os.spawnv\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sys.modules[__name__], "AW", tmp_path)
+    count, problems = spawn_findings(bad)
+    assert count == 2
+    lines = sorted({p.split(":")[1] for p in problems}, key=int)
+    assert lines == ["1", "2", "3", "4", "5", "6", "7", "8", "9", "11", "12"]
+
+
+def test_raw_exemption_and_helper_names_stay_in_their_own_function() -> None:
+    """P3: the `_win_spawn` exemption covers that module-level function only, never a nested one or a method of the
+    same name; a helper-bound name rebound later, augmented, or borrowed from an enclosing function fails."""
+    tree = ast.parse(
+        "def _win_spawn(k32):\n"
+        "    k32.CreateProcessW(None, 'x', None, None, True, 4, None, None, 0, 0)\n"
+        "    def inner():\n"
+        "        k32.CreateProcessW(None, 'x', None, None, True, 4, None, None, 0, 0)\n"
+        "def later(k32):\n"
+        "    flags = no_window.creationflags(4)\n"
+        "    flags = 0\n"
+        "    k32.CreateProcessW(None, 'x', None, None, True, flags, None, None, 0, 0)\n"
+        "def outer(k32):\n"
+        "    flags = no_window.creationflags(4)\n"
+        "    def inner2():\n"
+        "        k32.CreateProcessW(None, 'x', None, None, True, flags, None, None, 0, 0)\n"
+        "def aug(k32):\n"
+        "    flags = no_window.creationflags(4)\n"
+        "    flags |= 0x10\n"
+        "    k32.CreateProcessW(None, 'x', None, None, True, flags, None, None, 0, 0)\n"
+        "class C:\n"
+        "    def _win_spawn(self, k32):\n"
+        "        k32.CreateProcessW(None, 'x', None, None, True, 4, None, None, 0, 0)\n"
+        "lam = lambda k32: k32.CreateProcessW(None, 'x', None, None, True, 4, None, None, 0, 0)\n"
+        "def good(k32):\n"
+        "    flags = no_window.creationflags(4)\n"
+        "    k32.CreateProcessW(None, 'x', None, None, True, flags, None, None, 0, 0)\n"
+    )
+    count, problems = raw_create_findings(tree, "raw.py", frozenset({("raw.py", "_win_spawn")}))
+    assert count == 8
+    lines = sorted((p.split(":")[1] for p in problems), key=int)
+    assert lines == ["4", "8", "12", "16", "19", "20"]
+
+
+def loads_module(path: Path, name: str) -> bool:
+    """`path` imports `name`: an import statement, or a by-path load naming `<name>.py`."""
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        if isinstance(node, ast.Import) and any(a.name == name for a in node.names):
+            return True
+        if isinstance(node, ast.ImportFrom) and node.module == name:
+            return True
+        if isinstance(node, ast.Constant) and node.value == f"{name}.py":
+            return True
+    return False
+
+
+PIN_LISTS = {
+    "codex_hooks.TRUST_FILES": lambda: list(ch.TRUST_FILES),
+    "agy_backend.MATRIX_FILES": lambda: list(ab.MATRIX_FILES),
+}
+
+
+@pytest.mark.parametrize("pin_list", sorted(PIN_LISTS))
+def test_every_pinned_importer_of_no_window_has_it_pinned_too(pin_list: str) -> None:
+    """P2-1, P2-2: a module a pin list hashes runs `hooks/no_window.py` at import, so the same list pins it."""
+    pins = PIN_LISTS[pin_list]()
+    importers = [p for p in pins if p.endswith(".py") and loads_module(AW / p, "no_window")]
+    assert importers, f"{pin_list}: the scan sees no importer (a broken walk)"
+    assert "hooks/no_window.py" in pins, f"{pin_list}: {importers} load hooks/no_window.py unpinned"
+
+
+def test_matrix_binds_the_helper_file() -> None:
+    assert ab.MATRIX_FILES["hooks/no_window.py"] == HOOKS / "no_window.py"
+
+
+def test_codex_trust_fingerprint_and_paths_cover_the_helper(tmp_path: Path) -> None:
+    """P2-1: an edit of `hooks/no_window.py` changes the trust fingerprint, and `trusted_paths` link-checks it."""
+    root, tools = tmp_path / "root", tmp_path / "root" / "tools" / "agent-workflow"
+    for relative in {*ch.TRUST_FILES, "hooks/no_window.py"}:
+        (tools / relative).parent.mkdir(parents=True, exist_ok=True)
+        (tools / relative).write_bytes((AW / relative).read_bytes())
+    (root / "guard.json").write_text("{}", encoding="utf-8")
+    opts = {"guard_config": "guard.json", "policy_dir": "policy"}
+    first = ch.fingerprint(root, opts)
+    with (tools / "hooks" / "no_window.py").open("a", encoding="utf-8") as fh:
+        fh.write("# changed\n")
+    assert ch.fingerprint(root, opts) != first
+    paths = ch.trusted_paths(root, tmp_path / "wt", [], opts)
+    assert tools / "hooks" / "no_window.py" in paths
+
+
+class FakeK32:
+    """Labelled double of the kernel32 console calls `_win_host_console` makes (argtypes are accepted, unused)."""
+
+    def __init__(self, console: int, attach: list[tuple[int, int]]) -> None:
+        import ctypes
+
+        self.attached: list[int] = []
+        self.restored: list[tuple[int, int]] = []
+
+        def processes(ids: Any, n: int) -> int:
+            return console
+
+        def attach_console(pid: int) -> int:
+            self.attached.append(pid)
+            ok, err = attach.pop(0)
+            ctypes.set_last_error(err)  # type: ignore[attr-defined,unused-ignore]
+            return ok
+
+        def set_std(n: int, handle: int) -> int:
+            self.restored.append((n, handle))
+            return 1
+
+        self.GetConsoleProcessList = processes
+        self.AttachConsole = attach_console
+        self.GetStdHandle = lambda n: 100 - n
+        self.SetStdHandle = set_std
+
+
+class RecordingPopen(subprocess.Popen):  # type: ignore[type-arg]
+    made: list[Any] = []
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.kw = kwargs
+        RecordingPopen.made.append(self)
+
+
+windows_only = pytest.mark.skipif(sys.platform != "win32", reason="Windows console calls only")
+
+
+@windows_only
+def test_host_console_is_kept_when_the_host_has_one(monkeypatch: pytest.MonkeyPatch) -> None:
+    RecordingPopen.made = []
+    monkeypatch.setattr(ab.subprocess, "Popen", RecordingPopen)
+    k32 = FakeK32(console=2, attach=[])
+    ab._win_host_console(k32)
+    assert (RecordingPopen.made, k32.attached, k32.restored) == ([], [], [])
+
+
+@windows_only
+def test_console_less_host_attaches_a_hidden_helper(monkeypatch: pytest.MonkeyPatch) -> None:
+    """P2-3: no console (GetConsoleProcessList 0): a CREATE_NO_WINDOW helper is started, attached to (retrying
+    while its console is not made yet), and has exited; the host's standard handles are restored."""
+    RecordingPopen.made = []
+    monkeypatch.setattr(ab.subprocess, "Popen", RecordingPopen)
+    k32 = FakeK32(console=0, attach=[(0, ab.ERROR_INVALID_HANDLE), (1, 0)])
+    ab._win_host_console(k32)
+    (helper,) = RecordingPopen.made
+    assert helper.kw["creationflags"] & NO_WINDOW and helper.kw["stdin"] == subprocess.PIPE
+    assert k32.attached == [helper.pid, helper.pid] and helper.returncode is not None
+    assert k32.restored == [(n, 100 - n) for n in ab.STD_HANDLE_IDS]
+
+
+@windows_only
+def test_console_less_host_refuses_when_attach_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    RecordingPopen.made = []
+    monkeypatch.setattr(ab.subprocess, "Popen", RecordingPopen)
+    # ERROR_ACCESS_DENIED: never retried, never a visible console
+    k32 = FakeK32(console=0, attach=[(0, 5)])
+    with pytest.raises(OSError, match="AttachConsole"):
+        ab._win_host_console(k32)
+    (helper,) = RecordingPopen.made
+    assert helper.returncode is not None and k32.restored == []
+
+
+DRIVER = """\
+import ctypes, importlib.util, json, os, subprocess, sys
+from pathlib import Path
+aw, out = Path(sys.argv[1]), Path(sys.argv[2])
+spec = importlib.util.spec_from_file_location("drv_agy_backend", aw / "agy_backend.py")
+ab = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ab)
+ids = (ctypes.c_uint32 * 16)()
+before = ctypes.WinDLL("kernel32").GetConsoleProcessList(ids, 16)
+child = (
+    "import ctypes, json\\n"
+    "k = ctypes.WinDLL('kernel32'); u = ctypes.WinDLL('user32')\\n"
+    "k.GetConsoleWindow.restype = ctypes.c_void_p\\n"
+    "ids = (ctypes.c_uint32 * 16)(); n = k.GetConsoleProcessList(ids, 16)\\n"
+    "w = k.GetConsoleWindow()\\n"
+    "print(json.dumps({'visible': bool(w and u.IsWindowVisible(ctypes.c_void_p(w))), 'ids': list(ids)[:n]}))\\n"
+)
+env = {k: v for k, v in os.environ.items() if k.upper() in ("SYSTEMROOT", "PATH")}
+log = out.with_suffix(".child")
+with log.open("wb") as sink:
+    rc, timed_out, state = ab.run_contained(
+        [sys.executable, "-I", "-c", child], env, out.parent, 60, sink, subprocess.STDOUT
+    )
+report = {"pid": os.getpid(), "before": before, "rc": rc, "timed_out": timed_out, "containment": state}
+report["child"] = json.loads(log.read_text(encoding="utf-8"))
+out.write_text(json.dumps(report), encoding="utf-8")
+"""
+
+
+@windows_only
+def test_live_console_less_host_gives_no_visible_console_and_an_empty_job(tmp_path: Path) -> None:
+    """P2-3, live: a host started with DETACHED_PROCESS (test-only: the console-less parent under test) runs a
+    console child through `run_contained`; the child shares the host's (hidden) console, so no new console window
+    exists, and the Job drains empty. Before the fix the child got a console of its own and `survivors_killed`."""
+    import json
+
+    driver, out = tmp_path / "driver.py", tmp_path / "report.json"
+    driver.write_text(DRIVER, encoding="utf-8")
+    # the base interpreter: a detached venv launcher would start the real python with a visible console of its own
+    base = getattr(sys, "_base_executable", sys.executable)
+    detached = 0x00000008  # test-only: DETACHED_PROCESS
+    proc = subprocess.run(
+        [base, "-B", "-I", str(driver), str(AW), str(out)],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        creationflags=detached, timeout=180,
+    )  # fmt: skip
+    assert proc.returncode == 0
+    report = json.loads(out.read_text(encoding="utf-8"))
+    assert report["before"] == 0, "the driver had a console: nothing was tested"
+    assert (report["rc"], report["timed_out"], report["containment"]) == (0, False, "job_empty")
+    assert report["pid"] in report["child"]["ids"], "the child has a console of its own"
+    assert report["child"]["visible"] is False
