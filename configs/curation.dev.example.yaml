@@ -198,6 +198,7 @@ vlm:
   # `admission.block_calls: 16` (example) from the base profile
   stage:
     calibration_kinds: {own: own, candidate: candidate, keyword: keyword}
+    request_kinds: [own, candidate, keyword]   # T-KWHOLD: every kind (production)
     prefetch_requests: 64
     commit_answers: 16
   budget_calls: {main: 200, cloud_claude: 5000, cloud_gemini: 5}   # decision 188: 5000 Claude calls in total (replaces decision 88's 2000); decision 88 keeps the Gemini total of 5

@@ -154,6 +154,7 @@ READY_VALUES: dict[str, Any] = {
     "vlm.stage.calibration_kinds.own": "own",  # T-VLMKINDS: one calibration group per request kind
     "vlm.stage.calibration_kinds.candidate": "candidate",
     "vlm.stage.calibration_kinds.keyword": "keyword",
+    "vlm.stage.request_kinds": ["own", "candidate", "keyword"],  # T-KWHOLD: every kind (production)
     # T-VLMCAL: the ready profile is an adjudicating one; its digest is test-only (a well-formed value no file has; the
     # fit overlay sets the real one), so every mode loads without a sentinel
     "vlm.stage.calibration_use": "adjudicate",

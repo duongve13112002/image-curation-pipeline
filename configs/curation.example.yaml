@@ -578,7 +578,8 @@ vlm:
     calibration_sha256: fit_from_gt
     calibration_kinds: {own: design_required, candidate: design_required, keyword: design_required}
     calibration_probes: {seed: 0, other_keyword_fraction: 0, own_keyword_fraction: 0, other_keyword_source: top_candidate}
-  budget_ledger: vlm-budget              # decision 92: a folder under the data root; one small object per request that left the client, shared by every machine and run (docs/stages/S7-vlm.md)
+    request_kinds: [own, candidate, keyword]   # T-KWHOLD: the kinds a run sends; a subset only under calibration_use collect
+  budget_ledger: vlm-budget             # decision 92: a folder under the data root; one small object per request that left the client, shared by every machine and run (docs/stages/S7-vlm.md)
   roles:
     scorer:                              # S7; decision 69: bind to main (user backend) or a cloud backend for calibration
       backend: main

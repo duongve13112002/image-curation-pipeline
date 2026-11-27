@@ -801,10 +801,8 @@ def _gpu_settles(gpu: Any, concepts: Any, dedup: Any) -> tuple[float, float, flo
 
 def _route(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], list[Step]]:
     from curation.concepts import ConceptsSettings
-    from curation.router import RouterSettings, RoutingReader, StorageInputs
-    from curation.router.run import probe_identity
+    from curation.router import RouterSettings
     from curation.vlm.client import check_requests
-    from curation.vlm.stage import StorageStageInputs
     from curation.vlm.stage_settings import StageSettings
 
     router, stage = RouterSettings.from_config(config), StageSettings.from_config(config, root)
@@ -816,20 +814,7 @@ def _route(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], 
     rep_stage_hash = _rep_stage_hash(config)
 
     def steps(store: Any) -> list[Step]:
-        # `relations` stays None: S6 does not read the concept tree yet (the `tree` mode writes it, T-023)
-        # lazy schedule (T-030 Part 3): S6 reads the election only when the chain is current through it, and S7 the
-        # routing only when it is what S6 would compute now; None under eager, whose readers are unchanged
-        hooks = lazy_hooks(store, config)
-        inputs = StorageInputs(
-            store, concepts, rep_stage_hash, election=None if hooks is None else hooks.election
-        )
-        attach_probe(store, config, concepts, inputs)
-        # S7 reads the router index through one reader: it refuses an index built for other sources and pins the attempt
-        # T-032: and one made with other probe settings or another calibrator file than the profile's, on-to-off included
-        reader: Any = RoutingReader(store, concepts.gpu.source_ids, probe_identity(router))
-        if hooks is not None:
-            reader = current_routing(store, router, inputs)(reader)
-        s7_inputs = StorageStageInputs(store, stage, reader, inputs.concepts)
+        inputs, s7_inputs = s7_inputs_of(store, config, router, stage, concepts, rep_stage_hash)
         from curation.router.tables import STAGE as ROUTER
         from curation.vlm.stage_answers import STAGE as VLM_ANSWERS
         from curation.vlm.stage_tables import STAGE as VLM_CALLS
@@ -845,6 +830,31 @@ def _route(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], 
         ]
 
     return steps
+
+
+def s7_inputs_of(
+    store: Any, config: Any, router: Any, stage: Any, concepts: Any, rep_stage_hash: str
+) -> tuple[Any, Any]:
+    """(S6 inputs, S7 inputs) of the `route` mode; also the free S7 pre-count's reader (T-KWHOLD), so both read the
+    routing exactly as a run would."""
+    from curation.router import RoutingReader, StorageInputs
+    from curation.router.run import probe_identity
+    from curation.vlm.stage import StorageStageInputs
+
+    # `relations` stays None: S6 does not read the concept tree yet (the `tree` mode writes it, T-023)
+    # lazy schedule (T-030 Part 3): S6 reads the election only when the chain is current through it, and S7 the
+    # routing only when it is what S6 would compute now; None under eager, whose readers are unchanged
+    hooks = lazy_hooks(store, config)
+    inputs = StorageInputs(
+        store, concepts, rep_stage_hash, election=None if hooks is None else hooks.election
+    )
+    attach_probe(store, config, concepts, inputs)
+    # S7 reads the router index through one reader: it refuses an index built for other sources and pins the attempt
+    # T-032: and one made with other probe settings or another calibrator file than the profile's, on-to-off included
+    reader: Any = RoutingReader(store, concepts.gpu.source_ids, probe_identity(router))
+    if hooks is not None:
+        reader = current_routing(store, router, inputs)(reader)
+    return inputs, StorageStageInputs(store, stage, reader, inputs.concepts)
 
 
 def attach_probe(store: Any, config: Any, concepts: Any, inputs: Any) -> None:

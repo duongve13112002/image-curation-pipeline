@@ -1176,6 +1176,9 @@ def build_profile_spec() -> Obj:
                     own_keyword_fraction=fraction(),
                     other_keyword_source=enum("top_candidate", "seeded_concept"),
                 ),
+                # T-KWHOLD (decision 563): the request kinds a run sends; all three is the production value, a subset
+                # (a keyword-only confirmation collection) is accepted only under `calibration_use: collect`
+                request_kinds=ListOf(item=enum("own", "candidate", "keyword"), min_items=1, unique=True),
             ),
             roles=obj(
                 scorer=RoleSpec(),

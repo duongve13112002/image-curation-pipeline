@@ -1,0 +1,11 @@
+# T-KWHOLD freeze (decisions 549, 564, 566): written before any fresh image was read; read by
+# `python -m curation.fit.vlm_confirm --freeze experiments/e2elarge/kwhold.freeze.yaml ...`. Every key is required.
+# Paths are relative to the project root. Values and their evidence: tasks/active/T-KWHOLD.md "Freeze".
+artifact: runs/kwrefit/c-cal/vlm_calibration_kwrefit.json   # file sha256 e42df6b72fdf4c401814049cf248ec4fea8d7bee2907c17eb604e9e91d3a9e00
+artifact_sha256: "sha256:d38d2a563ef1f2bc6f303859ffd5b680f99cbb7c459615423d4d34fc982630bc"   # body digest (its `sha256` member)
+request_kind: keyword
+cut: 0.978494623655914          # = 91/93, the keyword map level the fit chose (printed 0.978495); must be a level of the map
+precision_min: 0.99             # fit.vlm_precision_min.keyword of the kwrefit fit
+confirm: point_estimate         # decision 566; the Wilson 95% interval is reported beside it
+min_rows_at_cut: 1000           # n target (Step 0 section 4): fewer rows at or above the cut = insufficient, no decision
+marker_dir: runs/kwhold/confirm-markers   # one marker per scored split digest: a second read is refused

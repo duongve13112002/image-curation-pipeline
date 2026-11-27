@@ -123,8 +123,141 @@ Order: A (measure, done here) -> user answers -> B code (needs `BẮT ĐẦU IMP
 - **E. Confirm once:** score the frozen cut on the fresh rows; report k/n at and above the cut, Wilson 95% interval, the other levels' reliability, and both numbers of question 2 if allowed. *Finish line:* `vlm.keyword` is **confirmed** (k/n >= 0.99 with n >= 1,000 above the cut) or **rejected** (below 0.99 with the interval); the sentinel rule follows the result, and no number is read twice.
 - **F. Report:** counts, commands, `not_run`, ledger, docs at acceptance (`docs/implementation-notes.md`, `docs/rules/VLM_VERIFIER_RULES.md` if the cut moves).
 
+## Steps A-B (decisions 563-568, 570; implementation command 568)
+
+### Step 0 delta (code step)
+
+1. **Exact cut.** The fit chose an observed calibrated level: `91/93 = 0.978494623655914` (the artifact's keyword map,
+   block [0.9545-0.96]); `0.978495` is its 6-digit print (`cal_cuts.py:91`). Typing 0.978495 would drop the 93-row level.
+   The confirmation therefore takes the cut from the freeze file and refuses one that is not a level of the frozen map.
+2. **Two artifact hashes.** File bytes `sha256` e42df6b7...; body digest (its `sha256` member, `fit/artifacts.py:12-17`)
+   `d38d2a56...`. The confirmation checks the body digest (survives a re-save); both are frozen below.
+3. **calx items:** `data/e2elarge-x` is gone; its 104 images were decoded in the calibration run roots. Default (PM decision
+   pending): every content id of the c-cal S1 export (`export-run`) is a used input (all of them were seen), so calx is
+   excluded by sha256 even without item ids.
+4. **Kind filter vs `max_calls_per_cluster`:** the filter keeps the listed kinds of the queue S7 would build (after the
+   per-cluster cut), so the fresh keyword requests are exactly those a full run asks; only `collect` may filter (S8 rebuilds
+   the full queue). Default chain (all three kinds) keeps every stage hash.
+5. **Gold:** decision 570, public images only; no gold path is built.
+- Questions: none blocking (defaults above).
+
+### Configuration impact
+
+| Value | Path | Class |
+|---|---|---|
+| extras side | spec `side` (`calibration` or `held_out`, required) | configurable |
+| used inputs | spec `used_inputs` (list of `{kind: label_table|content_ids, path, column}`, required, may be empty only on the calibration side) | configurable |
+| dev share | spec `dev_share` (float on calibration, `null` required on held_out) | configurable |
+| request kinds | profile `vlm.stage.request_kinds` (required, non-empty unique subset of own/candidate/keyword; a subset only under `collect`) | configurable |
+| confirmation freeze | freeze YAML (`artifact`, `artifact_sha256`, `request_kind`, `cut`, `precision_min`, `confirm`, `min_rows_at_cut`, `marker_dir`), all required | configurable (run layer) |
+| interval method, confidence | profile `ground_truth.intervals` (existing, read through `CalSettings`) | configurable |
+| read-once marker | `<marker_dir>/<split digest>.json`, exclusive create | safety-bound (R-004/R-007 single read) |
+| request kind names | `REQUEST_KINDS` | protocol-bound |
+| digest stability | extras digest omits `side`/`used_inputs` when `calibration` and `[]`; S7 hash adds `request_kinds` only when a subset | artifact-bound (existing builds and chunks) |
+
+### Freeze (written before any fresh image is read; decision 549)
+
+- **Cut:** `vlm.keyword_verification.p_min` = `0.978494623655914` (= 91/93, the keyword map level; printed 0.978495), on
+  the calibrated probability of key `structured_answer | anthropic | claude-haiku-5-5 | keyword_visibility_abcd_v0 | 1024 |
+  original | keyword`. Rows at or above the cut: calibrated p >= cut (`cal_cuts.at_cut`).
+- **Artifact:** `runs/kwrefit/c-cal/vlm_calibration_kwrefit.json`, file sha256
+  `e42df6b72fdf4c401814049cf248ec4fea8d7bee2907c17eb604e9e91d3a9e00`, body digest
+  `sha256:d38d2a563ef1f2bc6f303859ffd5b680f99cbb7c459615423d4d34fc982630bc` (both computed from the file today by
+  `.tmp/T-KWHOLD/freeze_read.py`; the plan's prefix `d38d2a56...630bc` is the body digest). Fit `kwrefit-vlmfit`: dev
+  393/395, test 613/623, status `unconfirmed` (`fit_result.json`).
+- **Rule:** `point_estimate`, `k/n >= 0.99 - 1e-9` (`fit/result.py:168-176`, decision 566); Wilson 95% reported beside it.
+  **Confirmed** only with n >= 1,000 rows at or above the cut and the rule met; **rejected** when the rule fails with
+  n >= 1,000; n < 1,000 is `insufficient` (no decision, the sentinel stays). Scored uncorrected (decision 564); no user
+  verdict or exclusion row may touch a fresh row (refused).
+- **Exclusion rule:** a fresh item is refused when its source item id or its file sha256 equals any item of:
+  `data/e2elarge/label_table.parquet` (15,474 rows, gold copy included by sha256), `data/e2elarge-x2/label_table.parquet`
+  (1,540 rows), every content id of the c-cal run export (covers `calx`, 104 images, and every image any calibration fit
+  read), and `data/e2elarge-h2/label_table.parquet` (675 rows, read by the T-KWFIX diagnosis). Used public items by set
+  (section 2, 1c): caltech256 8,872, voc2012 1,043, food101 2,570, flowers102 1,048, oxfordpet 1,932. The build prints the
+  overlap count by id and by sha256; it must be 0.
+- **One read:** the confirmation writes `<marker_dir>/<split digest>.json` before it reports; a second run on the same
+  rows is refused.
+
+### Progress
+
+- A: Freeze written (hashes verified from the file); `experiments/e2elarge/kwhold.freeze.yaml` holds the same values.
+- B1 extras: `side`, `used_inputs`, nullable `dev_share`; held-out key; overlap counts printed and refused. **Deviation:**
+  code was written before its tests (not red-first); tests `experiments/e2elarge/test_extras_heldout.py`.
+- B2 `vlm.stage.request_kinds` (model, schema, both examples, helpers); filter after the per-cluster cut; S7 stage hash
+  and `hashed_values` leave a full set out, so no pin moved (no re-pin). Tests `tests/vlm/test_kwhold_request_kinds.py`.
+- B3 `src/curation/fit/vlm_confirm.py` (freeze, artifact body digest, one fresh test split, exclusive marker, k/n,
+  Wilson, per-level reliability). Tests `tests/fit/test_kwhold_confirm.py`.
+- B4 no pre-count existed (greps of `src/curation/vlm`, `cli`); `src/curation/vlm/precount.py` + `compose.s7_inputs_of`
+  (factored out of `_route`, same reader). Tests in `test_kwhold_request_kinds.py`.
+- Checks: ruff check "All checks passed!"; mypy win32 "Success: no issues found in 6 source files"; `ruff format` applied
+  to 9 changed files (tool, not Edit). Test slot: single slot (`max` 1) held by `testhyg2` from 11:28; see Checks.
+
+### Commands for C, D, E (not run; PM/user run them in order)
+
+- **C build** (main root, after merge): export the c-cal S1 content ids, then write the held-out spec and build:
+  `python -m experiments.e2elarge export-run --profile runs/kwrefit/kr-cal.yaml --project-root . --run-id kwhold-export --out runs/kwhold/ccal-export`
+  (its S1 table gives `content_id`); spec `runs/kwhold/corpus.kwhold.e2elarge.yaml` = `corpus.extras2.e2elarge.yaml` with
+  `output_root: data/e2elarge-kh`, `seed: 20261127`, `source.name: calk`, `side: held_out`, `dev_share: null`,
+  `used_inputs: [{kind: label_table, path: data/e2elarge-x2/label_table.parquet, column: null}, {kind: label_table, path:
+  data/e2elarge-h2/label_table.parquet, column: null}, {kind: content_ids, path: <S1 export file>, column: content_id}]`
+  (`data/e2elarge/label_table.parquet` is always read as the base), folder counts PROPOSED for about 2,250 images in
+  translated/ambiguous folders; dry plan `python -m experiments.e2elarge plan-extras --spec <spec>`, then
+  `python -m experiments.e2elarge build-extras --spec <spec> --out data/e2elarge-kh` (must print `overlap with earlier
+  builds: by item id 0, by sha256 0`), then `install-key --built data/e2elarge-kh --side held_out --profile <kh profile>
+  --project-root .`.
+- **D run:** profile `runs/kwhold/kh.yaml` (kr-cal chain, data root of the fresh mix, `vlm.stage.calibration_use: collect`,
+  `vlm.stage.request_kinds: [keyword]`, probe fractions 0, Haiku budget cap 3,000); S1-S6 on the dev GPU (`nvidia-smi`
+  before/after, one job); `python -m curation.vlm.precount --profile runs/kwhold/kh.yaml --project-root .` (free; > 3,000
+  goes back to the user); 20-request smoke (`vlm.budget_calls` 20, chunk set `kh-smoke`); collection under the cap; ledger
+  sum before and after.
+- **E confirm once:** `python -m curation.fit.vlm_confirm --profile runs/kwhold/kh-fit.yaml --project-root . --freeze
+  experiments/e2elarge/kwhold.freeze.yaml --scenario calk-<held_out suffix> --run-id kwhold-confirm --out
+  runs/kwhold/confirm.json` (`fit.vlm_runs` names the collection; no `fit.user_verdicts` rows on it).
+
+### Configuration audit
+
+| Value | Path | Validation | Example/profile | Override / refusal test | Class |
+|---|---|---|---|---|---|
+| side | spec `side` | `v_enum(calibration, held_out)`, required | both extras specs `calibration` | held-out build tests / `test_refusals` `both`, missing-key sweep (`test_extras.py`) | configurable |
+| used inputs | spec `used_inputs` | list of `{kind, path, column}`; column null/text by kind; inside project, file; no duplicate; held_out needs one; bad column or hash refused | specs `[]` | `test_the_content_id_input_changes_the_plan` / `test_refusals`, `test_a_missing_column_or_a_bad_hash_is_refused`, `test_hash_reader_property` | configurable |
+| dev share | spec `dev_share` | float [0.01, 0.99] on calibration, null on held_out | specs 0.5, 0.25 | existing override / `test_refusals` (0.5 on held_out), `test_a_calibration_side_without_a_dev_share_is_refused` | configurable |
+| extras digest | `digest_values` | n/a | n/a | `test_a_calibration_spec_keeps_the_digest_its_builds_carry` | artifact-bound |
+| request kinds | `vlm.stage.request_kinds` | model `ListOf(enum, min 1, unique)`, schema; `request_kinds_of` (list, known, distinct, subset only under collect) | both examples, helpers: all three | `test_a_keyword_only_collection_...` / `test_a_bad_value_is_refused`, `test_the_key_left_out_is_refused`, `test_a_subset_is_refused_for_a_deciding_run` | configurable |
+| hash stability | `_stage_hash`, `hashed_values` | full set left out | n/a | `test_the_stage_hash_moves_only_for_a_subset`, `test_every_kind_leaves_every_profile_hash...`, unchanged pins | artifact-bound |
+| freeze values | `kwhold.freeze.yaml` (8 keys) | `freeze_of`: exact keys, types, ranges, digest pattern, paths inside project | shipped freeze | `test_a_non_default_floor_and_target_reach_the_decision` / `test_a_bad_freeze_value_is_refused`, `test_a_missing_freeze_key_is_refused`, `test_the_shipped_freeze_file_holds_the_frozen_values` | configurable |
+| interval | `ground_truth.intervals` (existing) | `CalSettings` | existing | `ci_lower` case of the boundary test | configurable |
+| read once | marker `<marker_dir>/<digest>.json` (`open(..., "x")`) | after refusals, before scoring | n/a | `test_a_second_read_...`, `test_a_refusal_writes_no_marker` | safety-bound |
+| cut is a level | `prepare` | isotonic level equality | n/a | `test_a_refusal_writes_no_marker` (0.978495) | safety-bound |
+| statuses, rules, kinds | `CONFIRMED`..., `RULES`, `KINDS`, `SCHEMA` | n/a | n/a | boundary and insufficient tests | protocol-bound |
+
+### Checks (through `test_slot.py`, `-n 2`; free RAM 13.0 GiB, commit 21.0 GiB)
+
+- Run f1 (12 files: new tests, extras, `test_s7s_settings/queue/probes`, probe pins, `test_t030p3_schedule_profile`,
+  `test_t032_fix1_identity`, `test_validation`): **3 failed, 824 passed** (386 s). Pins and validation: green, no re-pin.
+  Failures: (1) **real S8 defect** I introduced: `decision/inputs._QueueSettings` (S8's queue rebuild) lacked
+  `kinds_filtered` (fixed: always False, S8 rebuilds every kind); (2) pre-count test data asked keyword index 1 of a
+  one-keyword concept (fixed); (3) the extras override test compared plans that cannot differ (rewritten: content-id
+  hashes reach `read_used_inputs`, absent without the input).
+- Rerun f3 of the fixed files + `tests/decision`: **not_run** (slot wait plus run exceeded the 10-minute call; stopped by
+  me with no result). Not run at all: the rest of `tests/vlm`, `tests/fit`, `tests/profile`, `experiments/e2elarge`,
+  the configs sweep and `test_config_key_effect` (slot held by `testhyg2` ~35 min; step budget spent). Mutants: not_run.
+- ruff check "All checks passed!"; ruff format applied, then `--check` "14 files already formatted" (before the last 3
+  fix files, which `ruff format` reformatted: "2 files reformatted"); mypy win32 and linux "Success: no issues found in 7
+  source files" and in `decision/inputs.py`.
+
+### Labels (steps A-B)
+
+- **Current status:** A done; B built (4 pieces), lint and mypy clean; tests: see Checks below. No build, stage, GPU,
+  VLM, network or paid call ran; nothing is running.
+- **What was already done:** freeze (hashes from the file), the four code pieces with tests, audit, the C/D/E commands.
+- **What the next agent must do:** fresh review of the delta (high-risk: evidence binding); then C, D, E in order.
+- **What must not be repeated:** reading the kwrefit test split again; recomputing the freeze hashes (cited above).
+
 ## Noticed, not done
 
+- The kr-cal profile chain lacks `vlm.stage.request_kinds` now required; any reuse (C/D) must add it (all three or
+  `[keyword]` under collect).
+- `docs/stages/S7-vlm.md`, `contracts/README.md`, `docs/implementation-notes.md`: docs at acceptance (decision 13 rule).
 - The "5 kwfix scenarios" list includes `calxb-cal`; the main e2elarge cal side holds 4 sources. No action.
 - The `calx` build (`data/e2elarge-x`) no longer exists on disk; its item ids are unknown (hash check covers it only if the files survive in a data root). Unverified.
 - `tasks/STATUS.md` and the DECISIONS_INDEX rows 87/88 are in the archive (`tasks/archive/DECISIONS_INDEX-2026-11-15.md`); the live index has no row for 88's current total.

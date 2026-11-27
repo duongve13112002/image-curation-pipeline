@@ -69,6 +69,7 @@ def cal_values(**overrides: Any) -> dict[str, Any]:
             "stage": {
                 "calibration_artifact": "vlm_cal.json",
                 "calibration_kinds": {"own": "own", "candidate": "candidate", "keyword": "keyword"},
+                "request_kinds": ["own", "candidate", "keyword"],
             }
         },
         "concepts": {"top_k": 3},
