@@ -213,7 +213,11 @@ def test_tracked_retest_runs_the_contained_prefix_without_a_limiter() -> None:
 
 
 def _policy(prefix: str) -> dict[str, Any]:
-    return {"tools": {"write_file": True, "edit_file": True, "run_command": {"prefixes": [prefix]}}}
+    # T-AGYMATRIX P3-2: the agy pin the hook's Job lists (the doubles below include it)
+    return {
+        "agy_image": "C:/agy/agy.exe",
+        "tools": {"write_file": True, "edit_file": True, "run_command": {"prefixes": [prefix]}},
+    }
 
 
 @pytest.mark.parametrize("tool", ["write_file", "edit_file"])
@@ -223,6 +227,8 @@ def test_a_file_tool_is_denied_while_a_command_image_lives_in_the_job(
     venv = os.path.join(str(Path(sys.executable).parent), "python.exe")
     policy = _policy(f"{venv} -B -I x/agy_contain.py -- {venv} -m pytest")
     same = venv.upper() if os.name == "nt" else venv  # Windows compares case-folded
+    # TEST SEAM (labelled): the Job check runs on every host here (T-AGYMATRIX JOB_QUERY_PLATFORMS)
+    monkeypatch.setattr(guard, "JOB_QUERY_PLATFORMS", (sys.platform,), raising=False)
     monkeypatch.setattr(guard, "job_images", lambda: ["C:/agy/agy.exe", same])
     with pytest.raises(guard.Denied, match="still running"):
         guard.decide(tool, {"Path": "p", "Content": "", "Target": "", "Replacement": ""}, policy)

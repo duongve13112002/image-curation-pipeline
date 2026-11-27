@@ -1,0 +1,8 @@
+# N220: agy 1.5.18 `checkpoint` step record and the unmeasured hook order of one model step
+
+Task: T-AGYMATRIX (2026-11-27). Used by `agy_backend.STEP_SHAPES`, `hooks/agy_guard.py` (`exclusive_checks`, `pending_steps`) and `cli_worker.CommandSlotHolder`.
+
+1. **agy 1.5.18 prints a `checkpoint` step.** Recorded stream `.tmp/cli-jobs/nowrev/001.jsonl` line 165 (agy 1.5.18, T-NOWIN review job; the only record of the type in every `.tmp/cli-jobs/*/0*.jsonl` searched 2026-11-27): `{"event":"step_update","step_update":{"conversation_id":…,"step_index":90,"state":"DONE","step_type":"checkpoint","duration_seconds":72.06,"usage":{"input_tokens":19171,"output_tokens":15560,"thinking_tokens":5229,"cache_read_tokens":509019,"total_tokens":34731}}}`. No `tool_name` or `tool_info`. Class: experiment (one record, one machine).
+2. **What `checkpoint` means** (a context-compaction summary or another internal step) and whether its `usage` is new spend or a recap of earlier steps is not documented in anything read here. Class: assumption. The backend counts its usage (an over-count never hides quota spend) and binds nothing to it.
+3. **Hook order of two tool calls in one model step** (sequential, or both PreToolUse hooks before either tool runs) is unmeasured. Class: assumption. The guard is built for the parallel case (one decision lock per turn, two-way pending check); live case `G-write-command-same-step` records the order.
+4. **PostToolUse of `run_command` runs after the command returns**, not when it starts. Class: assumption (the receipts of earlier builds show a post receipt per finished step, `agy_backend.verify`; the time point is unmeasured). `pending_steps` relies on it; live cases `M-async` and `G-slot-scope` measure it.

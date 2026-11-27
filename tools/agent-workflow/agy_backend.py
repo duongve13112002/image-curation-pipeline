@@ -131,6 +131,7 @@ AGY_KEYS = {
     "check_dir",
     "matrix_record",
     "pins_file",
+    "command_slot",
 }
 # artifact-bound (PM decision, fix round 1 (a)): the files whose sha256 a live-matrix record binds (record key ->
 # file); `agy_profiles.json` is the profile file the worker actually loads.
@@ -143,6 +144,21 @@ MATRIX_FILES = {
     "agy_contain.py": HERE / "agy_contain.py",
     # run at import by agy_backend.py, cli_worker.py, codex_backend.py and test_slot.py (T-NOWIN fix round 1)
     "hooks/no_window.py": HERE / "hooks" / "no_window.py",
+    # T-AGYMATRIX: the rest of the load closure of the pinned modules (tests/test_agy_matrix.py computes it):
+    # cli_worker loads brief_lint, usage_snapshot, fs_links and hooks/guard_config; agy_backend loads agy_purge,
+    # which loads anchored_fs; codex_backend loads codex_hooks and fs_links
+    **{
+        name: HERE.joinpath(*name.split("/"))
+        for name in (
+            "agy_purge.py",
+            "anchored_fs.py",
+            "brief_lint.py",
+            "codex_hooks.py",
+            "fs_links.py",
+            "hooks/guard_config.py",
+            "usage_snapshot.py",
+        )
+    },
 }
 # protocol-bound: the `--mode` values of `agy --help` 1.5.16. `auto` is refused: its headless reviewer may approve a
 # bypass the hook never sees (changelog :193, :199; T-AGYBUILD AS-F6).
@@ -271,6 +287,10 @@ CONTAINMENT_CASES = frozenset(
         ),
         # code review 2 (F2 part (2)): the hook sees the turn Job's members and denies a file tool mid-command
         "G-write-during-command",
+        # T-AGYMATRIX: a run_command and a write_file asked in one model step (order and receipts recorded, P3-1);
+        # a write with no command running is allowed, so the hook sees agy in its Job (P3-2, never always-deny);
+        # the host holds the test slot as `agy.command_slot` says (P3-5)
+        *("G-write-command-same-step", "G-hook-job", "G-slot-scope"),
     }
 )
 # artifact-bound (R3-8): a role that both writes and runs commands also needs the shell-class (H3) and
@@ -321,6 +341,10 @@ STEP_SHAPES: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     "agent_response": (frozenset(), frozenset({"text_delta", "usage", "duration_seconds"})),
     "system_message": (frozenset(), frozenset({"duration_seconds"})),
     "user_input": (frozenset(), frozenset({"duration_seconds"})),
+    # T-AGYMATRIX (note N220): agy 1.5.18 prints a `checkpoint` step (state DONE, `usage` and `duration_seconds`, no
+    # tool data); a known no-op type: nothing is bound, its usage counts (never under-count quota). Unknown types
+    # stay malformed.
+    "checkpoint": (frozenset(), frozenset({"usage", "duration_seconds"})),
 }
 STEP_STATES = frozenset({"ACTIVE", "DONE", "ERROR"})
 TOOL_INFO_KEYS = (frozenset({"name", "parameters"}), frozenset({"output", "error"}))
@@ -1091,6 +1115,11 @@ def load_agy_config(path: Path | None = None) -> dict[str, Any]:
     if agy["agent_mode"] in REFUSED_MODES or agy["agent_mode"] not in AGENT_MODES:
         refuse(f"agy.agent_mode: one of {list(AGENT_MODES)} (auto is refused)")
     cfg["agent_mode"] = agy["agent_mode"]
+    # T-AGYMATRIX P3-5: how long a command role holds the machine test slot (`turn`: the whole turn; `command`: only
+    # while a command is wanted or pending, cli_worker.CommandSlotHolder); a missing or other value is refused
+    if agy["command_slot"] not in guard().SLOT_SCOPES:
+        refuse(f"agy.command_slot: one of {list(guard().SLOT_SCOPES)}")
+    cfg["command_slot"] = agy["command_slot"]
     terminal = agy["terminal_settings"]
     if (
         not isinstance(terminal, dict)
@@ -1502,6 +1531,9 @@ def prepare_turn(
         "command_min_wait_ms": math.ceil(timeout_minutes * 60_000),
         # D19: suffixes a write may not create at the workspace top (floor plus the pinned PATHEXT)
         "loader_suffixes": suffixes,
+        # T-AGYMATRIX P3-2: the agy image the hook's Job must list, else the hook is blind and denies file tools
+        "agy_image": pins["agy"]["path"],
+        "command_slot": cfg["command_slot"],
     }
     policy_file.write_text(json.dumps(policy, indent=1), encoding="utf-8")
     os.chmod(policy_file, stat.S_IREAD)  # read-only during the turn (restored in finish_turn)

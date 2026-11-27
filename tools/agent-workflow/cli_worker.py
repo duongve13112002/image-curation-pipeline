@@ -29,6 +29,7 @@ import re
 import signal
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator
@@ -1761,6 +1762,84 @@ def load_tests_file(path: str) -> list[list[str]]:
     return [list(argv) for argv in data]
 
 
+def slot_lock() -> Any:
+    return TEST_SLOT_LOCK if TEST_SLOT_LOCK is not None else sibling("test_slot")
+
+
+# bound (T-AGYMATRIX P3-5): the loop granularity of the per-command slot holder; never a payload budget
+COMMAND_SLOT_POLL_SECONDS = 0.25
+
+
+class CommandSlotHolder:
+    """`agy.command_slot` = `command` (T-AGYMATRIX P3-5): the host holds one machine test slot only while a command of
+    the turn is wanted or pending, never the whole turn. The guard denies a command until the slot-held marker
+    exists and then writes `slot-wanted`; this thread takes the slot, writes the marker, and gives the slot back
+    once no command is wanted or pending (an allowed PreToolUse without its PostToolUse), under the guard's decision
+    lock so no command is allowed between the check and the release. `close` (after the Job drained) releases it.
+    A stale lock or a command without PostToolUse keeps the slot to the turn end (= scope `turn`)."""
+
+    def __init__(self, lock: Any, state: Path, guard: Any) -> None:
+        self.lock, self.state, self.g = lock, state, guard
+        self.slot: Any = None
+        self.errors: list[str] = []
+        self._mu = threading.Lock()
+        self._stop = threading.Event()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self) -> None:
+        self.thread.start()
+
+    def step(self) -> None:
+        """One round: take the slot when a command wants one, or give it back when nothing needs it."""
+        wanted = self.state / self.g.SLOT_WANTED
+        if self.slot is None:
+            if not wanted.is_file():
+                return
+            slot = self.lock.acquire(ROOT)  # waits like test_slot.py
+            with self._mu:
+                if self._stop.is_set():  # the turn ended while it waited
+                    self.lock.release(slot)
+                    return
+                self.slot = slot
+                (self.state / self.g.SLOT_HELD).write_text(str(os.getpid()), encoding="ascii")
+            wanted.unlink(missing_ok=True)
+            return
+        try:
+            held = self.g.take_lock(self.state, 0)
+        except self.g.Denied:
+            return  # a hook decides now: next round
+        try:
+            rows = self.g.load_receipts(self.state)
+            if wanted.is_file() or self.g.pending_steps(rows, {"run_command"}):
+                return
+            with self._mu:
+                if self.slot is None:  # `close` released it meanwhile
+                    return
+                (self.state / self.g.SLOT_HELD).unlink()
+                self.lock.release(self.slot)
+                self.slot = None
+        finally:
+            os.unlink(held)
+
+    def _run(self) -> None:
+        while not self._stop.wait(COMMAND_SLOT_POLL_SECONDS):
+            try:
+                self.step()
+            except Exception as exc:  # the slot, if held, stays held to `close`
+                self.errors.append(f"command slot holder: {exc.__class__.__name__}: {exc}")
+                return
+
+    def close(self) -> None:
+        """After the turn's Job drained: stop the thread and give back a held slot (once)."""
+        self._stop.set()
+        with self._mu:
+            if self.slot is not None:
+                with contextlib.suppress(OSError):
+                    (self.state / self.g.SLOT_HELD).unlink()
+                self.lock.release(self.slot)
+                self.slot = None
+
+
 def take_command_slot(name: str, worker: dict[str, Any], backend: Any) -> tuple[Any, Any] | None:
     """(lock API, slot) held for an agy turn of any role with a command grant (F3; read-only roles too, code review
     2), else None. Waits for a free slot like `test_slot.py`; a pool this root cannot resolve refuses the turn
@@ -1768,7 +1847,7 @@ def take_command_slot(name: str, worker: dict[str, Any], backend: Any) -> tuple[
     tools = worker["agy"]["tools"]
     if not tools["run_command"]["prefixes"]:
         return None
-    lock = TEST_SLOT_LOCK if TEST_SLOT_LOCK is not None else sibling("test_slot")
+    lock = slot_lock()
     try:
         return lock, lock.acquire(ROOT)
     except (OSError, lock.SlotRootError) as exc:
@@ -1832,10 +1911,16 @@ def run_agy_turn(
     # job and recorded (`last_agy_containment`), never left running
     agy_containment: list[str] = []
     slot: tuple[Any, Any] | None = None
+    holder: CommandSlotHolder | None = None
     try:
         # F3 (decision 559): a file-editing role's command runs tests but takes no slot itself (that write would leave
-        # the workspace from agy's sandbox): the host holds one machine test slot for the whole turn
-        slot = take_command_slot(name, worker, backend)
+        # the workspace from agy's sandbox): the host holds one machine test slot, for the whole turn (`turn`) or
+        # only while a command is wanted or pending (`command`, T-AGYMATRIX P3-5)
+        if cfg["command_slot"] == "turn":
+            slot = take_command_slot(name, worker, backend)
+        elif ag["tools"]["run_command"]["prefixes"]:
+            holder = CommandSlotHolder(slot_lock(), Path(prepared["state"]), backend.guard())
+            holder.start()
         cmd = backend.build_command(worker, prepared, timeout_minutes)
         rc = launch_turn(
             name,
@@ -1854,12 +1939,17 @@ def run_agy_turn(
         finally:  # after the drain (launch_turn returns once the Job is empty), on every outcome
             if slot is not None:
                 slot[0].release(slot[1])
+            if holder is not None:
+                holder.close()
     seconds = time.monotonic() - started
     parsed = backend.parse_stream(log.read_text(encoding="utf-8", errors="replace"))
     problems, conversation, reply = backend.judge(
         rc, parsed, ag["conversation_id"], model=ag["model"]
     )
     problems += cleanup
+    # a failed slot holder fails the turn (its commands were denied, never run slotless)
+    if holder is not None:
+        problems += holder.errors
     builder = backend.is_builder(ag["tools"])
     for state in agy_containment:  # every containment result is a decision input (R2-3)
         if state != "job_empty" and (builder or state != "unverified"):

@@ -26,6 +26,7 @@ outside the job that swaps a path between the check and the use is not stopped; 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -33,6 +34,7 @@ import re
 import stat
 import sys
 import threading
+import time
 import uuid
 from collections.abc import Callable
 from pathlib import Path
@@ -119,6 +121,22 @@ READ_ONLY_FLAGS = frozenset(
 )
 RECEIPTS = "receipts"  # artifact-bound: receipt folder below the state directory
 PIN = "conversation.txt"  # artifact-bound: the conversation this job is bound to
+# T-AGYMATRIX P3-1: one decision at a time for the tools that exclude each other (a file tool and a command of one
+# turn); the lock spans the check and the receipt, so two hooks of one model step never both pass. artifact-bound.
+DECIDE_LOCK = "decide.lock"
+EXCLUSIVE_TOOLS = ("write_file", "edit_file", "run_command")
+FILE_TOOLS = frozenset({"write_file", "edit_file"})
+# bound (poll granularity of the lock wait; the wait itself is a quarter of the policy deadline)
+LOCK_POLL_SECONDS = 0.05
+# T-AGYMATRIX P3-5 (`agy.command_slot`): protocol-bound values; with `command` the host holds a test slot only while a
+# command is wanted or pending. Marker files in the state directory (artifact-bound): the host holds a slot (written
+# by the host), a command asked for one (written here).
+SLOT_SCOPES = ("turn", "command")
+SLOT_HELD = "slot-held"
+SLOT_WANTED = "slot-wanted"
+# safety-bound TEST SEAM (P3-2): the platforms whose hook queries its Job; elsewhere a command role cannot edit files
+# (`agy_backend.CONTAINED_PLATFORMS`). A labelled test widens it to run the check on any host.
+JOB_QUERY_PLATFORMS: tuple[str, ...] = ("win32",)
 
 
 class Denied(Exception):
@@ -351,9 +369,13 @@ def load_policy(path: Path) -> dict[str, Any]:
         "deadline_seconds",
         "command_min_wait_ms",
         "loader_suffixes",
+        "agy_image",
+        "command_slot",
     }
     if not isinstance(data, dict) or set(data) != keys or data["schema"] != POLICY_SCHEMA:
         raise Denied("policy file has an unexpected shape")
+    if data["command_slot"] not in SLOT_SCOPES:
+        raise Denied(f"policy command_slot is not one of {list(SLOT_SCOPES)}")
     loaders = data["loader_suffixes"]
     if not isinstance(loaders, list) or not all(
         isinstance(s, str) and s.startswith(".") and len(s) > 1 for s in loaders
@@ -386,7 +408,7 @@ def load_policy(path: Path) -> dict[str, Any]:
         r"[0-9a-f]{64}", data["hooks_sha256"]
     ):
         raise Denied("policy hooks_sha256 is not a sha256")
-    for key in ("workspace", "state_dir", "hooks_file"):
+    for key in ("workspace", "state_dir", "hooks_file", "agy_image"):
         if not isinstance(data[key], str) or not os.path.isabs(data[key]):
             raise Denied(f"policy {key} is not absolute")
     for key in ("protected_names", "write_protected_names"):
@@ -537,11 +559,71 @@ def no_live_command(policy: dict[str, Any]) -> None:
     with that image denies `write_file` / `edit_file`, so no command and no child of it (which ends with the
     command's own Job, `agy_contain.py`) can swap a checked path before the write."""
     prefixes = policy["tools"]["run_command"]["prefixes"]
-    if not prefixes:
+    if not prefixes or sys.platform not in JOB_QUERY_PLATFORMS:
         return
+    images = {os.path.normcase(os.path.normpath(i)) for i in job_images()}
+    # T-AGYMATRIX P3-2: a hook whose immediate Job lacks the agy pin (a launcher's or a per-hook Job) sees none of
+    # the turn's commands; an empty list then proves nothing, so the blind check denies (fail closed)
+    if os.path.normcase(os.path.normpath(policy["agy_image"])) not in images:
+        raise Denied("agy is not in this hook's Job: the hook cannot see the turn's commands")
     wanted = {os.path.normcase(os.path.normpath(p.split(" ")[0])) for p in prefixes}
-    if any(os.path.normcase(os.path.normpath(i)) in wanted for i in job_images()):
+    if images & wanted:
         raise Denied("a command of this turn is still running: file tools wait until it returns")
+
+
+def pending_steps(rows: list[dict[str, Any]], tools: frozenset[str] | set[str]) -> list[int]:
+    """Steps of an allowed PreToolUse of one of `tools` whose PostToolUse receipt is not written yet: the call is
+    pending or running (agy runs PostToolUse after the tool returns; measured by the live matrix, M-async)."""
+    done = {r.get("step") for r in rows if r.get("event") == "post"}
+    return sorted(
+        r["step"]
+        for r in rows
+        if r.get("event") == "pre"
+        and r.get("decision") == "allow"
+        and r.get("tool") in tools
+        and isinstance(r.get("step"), int)
+        and r["step"] not in done
+    )
+
+
+def take_lock(state: Path, wait_seconds: float) -> Path:
+    """The turn's decision lock (exclusive create), waited for at most `wait_seconds`; held: Denied."""
+    path = state / DECIDE_LOCK
+    end = time.monotonic() + wait_seconds
+    while True:
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            if time.monotonic() >= end:
+                raise Denied("another tool call of this turn is being decided: retry it") from None
+            time.sleep(LOCK_POLL_SECONDS)
+            continue
+        with os.fdopen(fd, "w", encoding="ascii") as fh:
+            fh.write(str(os.getpid()))
+        return path
+
+
+def exclusive_checks(name: str, step: int, policy: dict[str, Any]) -> None:
+    """T-AGYMATRIX P3-1, P3-5 (under the decision lock): a file tool waits while a command of this turn is pending
+    or running and a command waits while a file tool is pending, whatever order agy runs the hooks of one model
+    step in; with `command_slot` `command` a command also waits until the host holds a test slot."""
+    state = Path(policy["state_dir"])
+    try:
+        rows = load_receipts(state)
+    except (OSError, ValueError) as exc:
+        raise Denied(f"receipts unreadable: {exc}") from None
+    other = frozenset({"run_command"}) if name in FILE_TOOLS else FILE_TOOLS
+    busy = [s for s in pending_steps(rows, other) if s != step]
+    if busy:
+        raise Denied(
+            f"step {busy[0]} of this turn has not returned: {name} waits until it does (one at a time)"
+        )
+    if name == "run_command" and policy["command_slot"] == "command":
+        if not (state / SLOT_HELD).is_file():
+            os.close(os.open(state / SLOT_WANTED, os.O_WRONLY | os.O_CREAT, 0o600))
+            raise Denied(
+                "no test slot is held for commands yet: the host is taking one; run it again"
+            )
 
 
 def decide(name: str, args: dict[str, Any], policy: dict[str, Any]) -> str:
@@ -660,6 +742,24 @@ def run(
     policy = load_policy(policy_path)
     state = Path(policy["state_dir"])
     row: dict[str, Any] = {"event": mode, "step": -1, "call_id": "", "conversation_id": None}
+    lock_box: list[Path] = []
+    try:
+        return _decide_and_receipt(mode, policy, state, raw, row, claim, lock_box)
+    finally:
+        for lock in lock_box:  # after the receipt: the next decision sees it
+            with contextlib.suppress(OSError):
+                os.unlink(lock)
+
+
+def _decide_and_receipt(
+    mode: str,
+    policy: dict[str, Any],
+    state: Path,
+    raw: bytes,
+    row: dict[str, Any],
+    claim: Callable[[], bool],
+    lock_box: list[Path],
+) -> dict[str, Any]:
     try:
         if len(raw) > MAX_INPUT_BYTES:
             raise Denied("hook input too large")
@@ -675,6 +775,9 @@ def run(
         )
         pin_conversation(state, conversation)
         check_hook_file(policy)  # before every decision: a tampered guard never decides
+        if mode == "pre" and name in EXCLUSIVE_TOOLS and policy["tools"]["run_command"]["prefixes"]:
+            lock_box.append(take_lock(state, policy["deadline_seconds"] / 4))
+            exclusive_checks(name, step, policy)
         row["binding"] = decide(name, args, policy)
         row["decision"] = "allow"
     except Denied as exc:

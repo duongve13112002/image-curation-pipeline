@@ -99,8 +99,9 @@ class World:
         self.slot = SlotDouble(self.slot_events)
         monkeypatch.setattr(cw, "TEST_SLOT_LOCK", self.slot, raising=False)
         # TEST DOUBLE (labelled): in-process guard decisions see no live command (this pytest process is in no
-        # turn Job); hook subprocesses of the fake agy run the real Job query inside the turn's Job
-        monkeypatch.setattr(ab.guard(), "job_images", lambda: [], raising=False)
+        # turn Job); hook subprocesses of the fake agy run the real Job query inside the turn's Job. The list holds
+        # the fake agy (`shutil.which` double below = the agy pin), as the turn Job does (T-AGYMATRIX P3-2)
+        monkeypatch.setattr(ab.guard(), "job_images", lambda: [sys.executable], raising=False)
         monkeypatch.setattr(cw, "record_ledger", lambda *a, **k: self.ledger.append(a))
         monkeypatch.setattr(ab.shutil, "which", lambda cli: sys.executable)
         real_build = self.real_build = ab.build_command
