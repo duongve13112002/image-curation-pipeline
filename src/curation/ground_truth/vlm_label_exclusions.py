@@ -15,7 +15,8 @@ Table `vlm_label_exclusions.v1`, one row per (scenario, image, request kind, ask
 - `keywords`: the asked text split by the profile's `input.folder_mode.keyword_separator` (verbatim pieces); a keyword
   request asks one keyword, so exactly one piece; compared through `input.folder_mode.keyword_compare` at join time;
 - `decision`: the DECISIONS_INDEX row that approved the exclusion; `reason`: a code of the fixed vocabulary;
-- `evidence_sha256`: the SHA-256 of each judge file the import was given (computed by the CLI, never typed);
+- `evidence_sha256`: the SHA-256 of each judge file the import was given (computed by the CLI, never typed); at least two
+  distinct digests (decision 552: two judge families agree), refused at import and at load otherwise;
 - `source_sha256`, `source_row`: the digest of the CSV and the data row number in it.
 
 The CSV is read by header names (any column order); a row it cannot read or resolve refuses the import, naming the line.
@@ -54,6 +55,9 @@ REASON_TWO_FAMILY = (
 )
 REASONS = (REASON_TWO_FAMILY,)
 CSV_HEADER = ("source_id", "relative_path", "request_kind", "asked", "decision", "reason")  # artifact-bound
+MIN_JUDGE_DIGESTS = (
+    2  # protocol-bound: decision 552 needs two judge families to agree, so two distinct judge files
+)
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")  # protocol-bound: a lowercase hex SHA-256 digest
 STATUS_OK = "ok"  # protocol-bound: `files.status` of a decoded image
 
@@ -128,9 +132,14 @@ def check_rows(rows: Sequence[Mapping[str, Any]], compare: Compare, where: str) 
                 f"{where}: row {i} has reason {r['reason']!r}, expected one of {list(REASONS)}"
             )
         digests = list(r["evidence_sha256"])
-        if not digests or len(set(digests)) != len(digests) or not all(_SHA256.match(d) for d in digests):
+        if (
+            len(set(digests)) != len(digests)
+            or len(digests) < MIN_JUDGE_DIGESTS
+            or not all(_SHA256.match(d) for d in digests)
+        ):
             raise ExclusionError(
-                f"{where}: row {i} needs distinct SHA-256 digests of its evidence, got {digests!r}"
+                f"{where}: row {i} needs at least {MIN_JUDGE_DIGESTS} distinct SHA-256 digests of its evidence "
+                f"(two judge families agree, decision 552), got {digests!r}"
             )
         key = match_key(r, compare)
         if key in seen:
@@ -174,11 +183,13 @@ def build_rows(
 ) -> list[dict[str, Any]]:
     """Exclusion rows of the CSV, each path resolved to the decoded content of the committed S0 `files` of its scenario.
     `evidence`: (file name, SHA-256) of each judge file; every row records the digests. Nothing is dropped silently."""
-    if not evidence:
-        raise ExclusionError(
-            "no evidence file given: an exclusion records the digests of the judge files behind it"
-        )
     digests = [d for _, d in evidence]
+    if len(set(digests)) < MIN_JUDGE_DIGESTS:
+        raise ExclusionError(
+            f"evidence: {len(evidence)} file(s) with {len(set(digests))} distinct digest(s); decision 552 needs the "
+            f"judge files of at least {MIN_JUDGE_DIGESTS} distinct judge families, so at least {MIN_JUDGE_DIGESTS} "
+            "distinct judge files (two distinct digests); a file given twice is one judge"
+        )
     parsed = parse_csv(text)
     if not parsed:
         raise ExclusionError("the exclusion CSV holds no row")

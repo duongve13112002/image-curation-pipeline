@@ -79,7 +79,8 @@ refusal.
   [0.08-0.83] 50/24 -> 0.48; [0.85-0.95] 152/140 -> 0.9211; [0.9545-0.96] 93/91 -> 0.9785; [0.96-1.0] 302/302 -> 1.0
   (T-KWFIX: top block [0.97-1.0] 291/288 -> 0.9897). Test ECE **0.0172**, test Brier **0.0500** (raw 0.0537).
 - **Keyword cut** `vlm.keyword`: **unconfirmed**. Cut 0.978495 (the 93-row level): dev precision 393/395 = 0.9949, Wilson
-  [0.9817, 0.9986]; **test 613/623 = 0.9839, Wilson [0.9707, 0.9913] < 0.99** (`point_estimate` rule): the sentinel stays.
+  [0.9817, 0.9986]; **test 613/623 = 0.9839 (Wilson [0.9707, 0.9913]): the point estimate is below 0.99** (`point_estimate`
+  rule, `fit/result.py:173`; the Wilson upper bound 0.9913 is above 0.99 and is not what the rule tests): the sentinel stays.
 - **Unchanged (class check):** own blocks 80/40/296/415 and candidate 7 blocks (top 43/16 -> 0.372) equal T-KWFIX;
   `vlm.present` 1017/1019, `vlm.absent` 1072/1075, candidate cuts as before. Overlay wrote the same 5 keys as T-KWFIX.
 
@@ -110,8 +111,9 @@ refusal.
 
 ## Labels
 
-- **Current status:** built and refit. Keyword dev rows 709 -> 700 (9 excluded), 0 VLM calls; keyword cut 0.978495 reaches
-  0.99 on dev (393/395) but not on test (613/623 = 0.9839): `unconfirmed`, sentinel stays.
+- **Current status:** built and refit. Keyword dev rows 709 -> 700 (9 excluded), 0 VLM calls; keyword cut 0.978495 has a dev
+  point estimate of 0.9949 (393/395; Wilson lower bound 0.9817, itself below 0.99) and a test point estimate of 0.9839
+  (613/623) below 0.99: `unconfirmed` under the `point_estimate` rule, sentinel stays.
 - **What was already done:** design of decision 561 (option A) built with 11+ tests; 174-file set; re-pins; lint; copy,
   import, one fit.
 - **What the next agent must do:** review the delta (fresh reviewer). PM/user: the keyword cut still misses 0.99 on test
@@ -120,3 +122,44 @@ refusal.
 - **What must not be repeated:** the copy, the import, the refit (the fit read cal test once), the pin probes.
 - **Noticed, not done:** `test_kwfix_isotonic::test_the_reader_value_at_a_platt_cut...` raised Hypothesis `nested_given`
   once under `-n 2` (passed serially); the t032 profile chain lacks the T-GPUSTART keys (any reuse needs them).
+
+## Review fixes (round 1: four P3 findings, PASS review)
+
+Root cause (S31): the tests stopped at the helper boundary (`vlm_rows`, a hand-made report) instead of the public loader,
+the job digest, the evidence line and the command. Audit of the change's other entry points found two more gaps (the
+`render_markdown` line and the `vlm-exclusions-import` success path through `main`); both closed.
+
+- **F1 wording:** this file now says the test **point estimate** 0.9839 is below 0.99 (`point_estimate` rule,
+  `fit/result.py:173`; Wilson upper bound 0.9913 is above 0.99 and is not tested) and that dev 0.9949 is a point estimate
+  (Wilson lower bound 0.9817). The evidence report `runs/kwrefit/evidence/kwrefit-vlmfit/fit_evidence.md` only lists the numbers
+  (line 45), so it needed no edit.
+- **F2:** `test_the_loader_reads_the_named_table_and_leaves_its_rows_out` (real store, `load_cal_inputs` with a named table:
+  row left out, `info["vlm_label_exclusions"]` file/digest/rows/used/unused, count `excluded_ground_truth_error`) and
+  `test_a_table_name_never_imported_is_a_fit_input_error_naming_the_setting` (the `ExclusionError` -> `FitInputError` mapping).
+  `_load_vlm` (`test_fit_keyword_labels.py`) gained optional `store` and `settings`.
+- **F3 (red first, 3 tests failed before the fix):** `MIN_JUDGE_DIGESTS = 2` (protocol-bound, decision 552):
+  `build_rows` refuses fewer than two distinct digests (one file, or one file given twice), `check_rows` refuses them in a
+  stored table (load and the `VlmLabelExclusions` wrapper). The old one-file import test now uses two digests.
+- **F4:** `test_another_stored_table_digest_changes_the_vlm_job_digest_end_to_end`: import, `load_cal_inputs`,
+  `run_experiments` (job runner `_experiment` a labelled double); same bytes give the same VLM digest, the same rows
+  re-imported under other evidence digests move it.
+- **Audit additions:** `test_the_evidence_report_states_the_exclusions_and_stays_silent_without_them`,
+  `test_the_import_command_commits_the_table_with_hashed_evidence_and_refuses_one_judge` (real parser `main`, real store;
+  profile loader and scenario readers doubles; digests equal the SHA-256 of the files' bytes).
+- **Checks** (through `test_slot.py`, free RAM 13.7 GiB, commit 23.2 GiB): `tests/fit` 1383 passed 1 skipped;
+  `tests/ground_truth` + `tests/profile/test_validation.py` 1304 passed 1 skipped (both before the import-order and format
+  edits of the new test file); the three changed test files again after them: 72 passed, then the new file alone 14 passed.
+  No pinned hash moved (no config, profile or example edit; digest-pin tests inside `tests/fit` passed); the configs sweep and
+  `test_config_key_effect` were therefore not run (`not_run`, by the brief's condition). ruff check "All checks passed!";
+  ruff format --check "4 files already formatted"; mypy win32 and linux (`vlm_label_exclusions.py`, `label_exclusions.py`,
+  `cal_inputs.py`) "Success: no issues found in 3 source files".
+- **Mutants** (scratch copy of `src`, `-o pythonpath`; all killed): M3 `None` for `exclusions` in the loader -> loader test
+  fails; M4 `MIN_JUDGE_DIGESTS = 1` -> 3 tests fail; M5 `len(digests)` instead of `len(set(digests))` at import -> F3 test
+  fails; M6 the `ExclusionError` re-raised unmapped -> mapping test fails; M7 constant digest in the wrapper -> loader and
+  job-digest tests fail; M8 report left out of the VLM job digest -> digest tests fail.
+- **Current status:** four P3 findings fixed, two audit gaps closed; uncommitted in the worktree.
+- **What was already done:** the build, the refit and the review (PASS); this round's tests, fix, checks and mutants.
+- **What the next agent must do:** PM: commit; the keyword cut route decision (test point estimate 0.9839 < 0.99) is open;
+  docs at acceptance as listed above (add: at least two distinct judge digests, `contracts/README.md`).
+- **What must not be repeated:** the refit and the import of the real table (its two evidence digests satisfy the new rule);
+  the three test sets above.

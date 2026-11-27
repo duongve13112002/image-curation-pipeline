@@ -103,6 +103,25 @@ def test_an_import_without_evidence_or_without_rows_is_refused() -> None:
         build_rows(TEXT.splitlines()[0] + "\n", files(), NFC, SEP, EVIDENCE)
 
 
+def test_two_distinct_judge_files_are_required_at_import_and_at_load(store: Any) -> None:
+    """T-KWREFIT F3 (decision 552: two judge families agree): one evidence file, or two files with the same bytes, is one
+    judge's word and is refused at import; a stored row with fewer than two distinct digests is refused at load."""
+    one = (("judge-a.csv", "a" * 64),)
+    same = (("judge-a.csv", "a" * 64), ("copy-of-a.csv", "a" * 64))
+    for evidence in (one, same):
+        with pytest.raises(ExclusionError, match="two distinct"):
+            build_rows(TEXT, files(), NFC, SEP, evidence)
+        with pytest.raises(ExclusionError, match="two distinct"):
+            import_exclusions(store, "ex", TEXT, files(), NFC, SEP, evidence)
+    row = rows_of()[0]
+    for digests in (["a" * 64], ["a" * 64, "a" * 64], []):
+        with pytest.raises(ExclusionError, match="distinct"):
+            check_rows([{**row, "evidence_sha256": digests}], NFC, "t")
+    check_rows([row], NFC, "t")  # two distinct digests pass
+    three = (*EVIDENCE, ("judge-c.txt", "c" * 64))
+    assert len(build_rows(TEXT, files(), NFC, SEP, three)[0]["evidence_sha256"]) == 3
+
+
 def test_check_rows_refuses_a_kind_other_than_keyword_in_a_stored_table() -> None:
     rows = rows_of()
     with pytest.raises(ExclusionError, match="request kind"):
@@ -120,7 +139,9 @@ def test_the_table_is_committed_read_back_and_resumed(store: Any) -> None:
     assert record["digest"] == report.digest == canonical_digest(rows) and len(rows) == 2
     again = import_exclusions(store, "ex", TEXT, files(), NFC, SEP, EVIDENCE)
     assert again.resumed and again.digest == report.digest
-    other = import_exclusions(store, "ex", TEXT, files(), NFC, SEP, (("judge-a.csv", "c" * 64),))
+    other = import_exclusions(
+        store, "ex", TEXT, files(), NFC, SEP, (("judge-a.csv", "c" * 64), ("judge-b.txt", "d" * 64))
+    )
     assert not other.resumed and other.digest != report.digest
 
 
