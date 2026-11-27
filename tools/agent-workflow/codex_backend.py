@@ -768,6 +768,24 @@ def filesystem_table(cx: Mapping[str, Any]) -> str:
     return "{" + ",".join(entries) + "}"
 
 
+# safety-bound (T-AGYBUILD fix round 1 (b), PM decision): the only leaf names a `"read"` filesystem entry may name
+# (a `FileSystemAccessMode` of Codex 0.172.0, note N215): agent and Git state an agy builder's tests may read but
+# never write. A path with a `.secrets` component is never one of them.
+SANDBOX_READ_ONLY_NAMES = (".agents", ".git", "AGENTS.md", "CLAUDE.md", "GEMINI.md")  # on-disk case
+SANDBOX_READ_ONLY = frozenset(n.casefold() for n in SANDBOX_READ_ONLY_NAMES)
+
+
+def _read_only_entry(path: object, access: object, read_grants: Sequence[str]) -> bool:
+    """A `"read"` entry only for one of the caller's approved absolute paths (T-AGYBUILD R2-5), whose leaf is a
+    SANDBOX_READ_ONLY name and which has no `.secrets` component; a relative path never matches."""
+    if access != "read" or not isinstance(path, str) or path not in read_grants:
+        return False
+    if not os.path.isabs(path):
+        return False
+    parts = [p.casefold() for p in re.split(r"[\\/]", path) if p]
+    return bool(parts) and parts[-1] in SANDBOX_READ_ONLY and ".secrets" not in parts
+
+
 def permission_overrides(cx: Mapping[str, Any]) -> list[str]:
     """`-c` values that define the effective permission profile (never `--sandbox`: it replaces the profile)."""
     require_stored_codex(cx)
@@ -810,6 +828,9 @@ PERMISSION_KEY = re.compile(
     r"^permissions\.(?P<name>[A-Za-z][A-Za-z0-9_-]*)\.(?P<field>extends|filesystem)$"
 )
 QUOTED_WORD = re.compile(r'^"(?P<word>[A-Za-z][A-Za-z0-9_-]*)"$')
+# protocol-bound: `PermissionProfileToml.network` / `NetworkToml.enabled` of the installed Codex (0.172.0 binary
+# strings, T-AGYBUILD step 1); only the restricting value `false` is accepted.
+NETWORK_KEY = re.compile(r"^permissions\.[A-Za-z][A-Za-z0-9_-]*\.network\.enabled$")
 
 
 def _deny_only(value: object) -> bool:
@@ -819,7 +840,10 @@ def _deny_only(value: object) -> bool:
 
 
 def check_override(
-    item: str, write_grants: Sequence[str] = (), hooks_table: str | None = None
+    item: str,
+    write_grants: Sequence[str] = (),
+    hooks_table: str | None = None,
+    read_grants: Sequence[str] = (),
 ) -> tuple[str, str]:
     """One `-c key=value` of the allowlist: the key must be known and the value must have its exact safe shape.
     Returns (key, value). Anything else is refused, so no equivalent spelling of a forbidden setting gets through."""
@@ -848,6 +872,8 @@ def check_override(
         ok = word is not None and word["word"] not in REFUSED_EFFORTS
     elif key == "web_search":
         ok = word is not None and word["word"] in WEB_SEARCH
+    elif NETWORK_KEY.match(key):
+        ok = value == "false"
     elif permission is not None and permission["field"] == "extends":
         ok = value == '":workspace"'
     elif permission is not None:
@@ -859,7 +885,9 @@ def check_override(
             isinstance(table, dict)
             and bool(table)
             and all(
-                _deny_only(access) or (path in write_grants and access == "write")
+                _deny_only(access)
+                or (path in write_grants and access == "write")
+                or _read_only_entry(path, access, read_grants)
                 for path, access in table.items()
             )
         )
@@ -872,7 +900,11 @@ def check_override(
 
 
 def check_argv(
-    args: Sequence[str], mode: str, write_grants: Sequence[str] = (), hooks_table: str | None = None
+    args: Sequence[str],
+    mode: str,
+    write_grants: Sequence[str] = (),
+    hooks_table: str | None = None,
+    read_grants: Sequence[str] = (),
 ) -> int:
     """Fail-closed grammar of the arguments after the executable. `mode` is `exec`, `resume` or `sandbox`.
 
@@ -900,7 +932,7 @@ def check_argv(
             )
         value = args[index + 1]
         if flag == "-c":
-            key, _ = check_override(value, write_grants, hooks_table)
+            key, _ = check_override(value, write_grants, hooks_table, read_grants)
             if key in keys:
                 refuse(f"refused arguments: -c {key} is given twice")
             keys[key] = value
@@ -1099,6 +1131,10 @@ def child_env(worker: Mapping[str, Any], base: Mapping[str, str], root: Path) ->
     scratch = prepare_scratch(cx, Path(worker["cwd"]))
     tmp = scratch / "tmp"
     tmp.mkdir(exist_ok=True)
+    # sandboxed code can plant a link here between turns: a linked or foreign `tmp` is never exported (T-AGYBUILD
+    # R2-6), since TEMP through it would send the next payload's files outside the scratch folder
+    if is_link(tmp) or not tmp.is_dir() or tmp.resolve() != tmp:
+        refuse(f"scratch directory {tmp} is a link or not a plain folder; it is never used")
     for key in ("TEMP", "TMP", "TMPDIR"):
         env[key] = str(tmp)
     # Tool caches default to the checkout root (`.pytest_cache`, `.ruff_cache`, `.hypothesis`, `.mypy_cache`), where
@@ -1155,8 +1191,19 @@ def startup_check(
     root: Path,
     env: Mapping[str, str],
     runner: Callable[..., Any] = subprocess.run,
+    *,
+    check_dir: Path | None = None,
+    overrides: Sequence[str] | None = None,
+    outer_cwd: Path | None = None,
 ) -> None:
-    """Fail closed: the effective profile must deny `.secrets` before a job starts.
+    """Fail closed: the effective profile must deny `.secrets` before a job starts. `outer_cwd` (the agy test
+    runner passes the root, T-AGYBUILD2 D13') is the unsandboxed `codex` process's cwd; None keeps the worker cwd.
+    `-C <worker cwd>` sets the sandbox cwd either way.
+
+    Seams for the agy builder's test runner (T-AGYBUILD B'): `check_dir` names an existing empty plain folder the
+    caller created outside every worktree (default: the worker scratch `check/`, as before); `overrides` are the
+    exact `-c` items of the caller's payload (default: `permission_overrides(cx)`), so probe and payload share one
+    prefix.
 
     Through `codex sandbox` with the exact permission overrides of the job: (1) a control read of a project file
     must succeed (the sandbox and the reader work), (2) a read of each existing tracked `.secrets/README.md` must
@@ -1182,20 +1229,24 @@ def startup_check(
             "codex startup check: no tracked .secrets/README.md to probe; the check cannot prove the deny"
         )
     check_prefix(cx["command"])
-    check_dir = prepare_scratch(cx, cwd) / "check"
-    check_dir.mkdir(exist_ok=True)
+    if check_dir is None:
+        check_dir = prepare_scratch(cx, cwd) / "check"
+        check_dir.mkdir(exist_ok=True)
+    elif is_link(check_dir) or not check_dir.is_dir() or any(check_dir.iterdir()):
+        refuse(f"codex startup check: check_dir {check_dir} is not an existing empty plain folder")
     control = check_dir / "control.txt"
     control.write_text(CONTROL_TOKEN, encoding="utf-8")
     reader_script = check_dir / "reader.py"
     reader_script.write_text(READER_SOURCE, encoding="utf-8")
     prefix = [*cx["command"], "sandbox", "-C", str(cwd)]
-    for item in permission_overrides(cx):
+    for item in permission_overrides(cx) if overrides is None else overrides:
         prefix += ["-c", item]
     prefix += ["-P", cx["permission_profile"]]
 
     def read(path: Path, echo: bool = False) -> tuple[int, str, str]:
         argv = [*prefix, *reader_argv(interpreter, reader_script, path, echo)]
-        check_argv(argv[len(cx["command"]) :], "sandbox", cx["write"])
+        # `read`: the approved read-only paths of an agy test runner (T-AGYBUILD R2-5); a Codex worker has none
+        check_argv(argv[len(cx["command"]) :], "sandbox", cx["write"], None, cx.get("read", ()))
         try:
             done = runner(
                 argv,
@@ -1205,7 +1256,7 @@ def startup_check(
                 errors="replace",
                 timeout=cx["check_timeout_seconds"],
                 env=dict(env),
-                cwd=str(cwd),
+                cwd=str(outer_cwd or cwd),
                 stdin=subprocess.DEVNULL,
             )
         except (OSError, subprocess.SubprocessError) as exc:
