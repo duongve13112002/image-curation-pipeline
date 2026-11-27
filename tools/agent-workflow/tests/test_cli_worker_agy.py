@@ -41,6 +41,26 @@ def write_config(path: Path, mutate: Any = None) -> Path:
 TIMEOUT = (5,) if "timeout_minutes" in ab.prepare_turn.__code__.co_varnames else ()
 
 
+class SlotDouble:
+    """TEST DOUBLE of `test_slot`'s lock API (`acquire(root)`, `release(slot)`): records calls; `refuse` makes
+    `acquire` raise its SlotRootError."""
+
+    class SlotRootError(Exception):
+        pass
+
+    def __init__(self, events: list[str]) -> None:
+        self.events, self.refuse = events, False
+
+    def acquire(self, root: Path) -> str:
+        self.events.append(f"acquire:{root}")
+        if self.refuse:
+            raise self.SlotRootError("double refuses")
+        return "slot-0"
+
+    def release(self, slot: str) -> None:
+        self.events.append(f"release:{slot}")
+
+
 class World:
     def __init__(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, role: str = "agy-review", **over: Any
@@ -74,6 +94,13 @@ class World:
         monkeypatch.setattr(cw, "load", lambda: self.registry)
         monkeypatch.setattr(cw, "save", lambda data: None)
         monkeypatch.setattr(cw, "RegistryLock", contextlib.nullcontext)
+        # TEST DOUBLE (labelled): the host's test-slot lock of a command turn (F3), never the machine's pool
+        self.slot_events: list[str] = []
+        self.slot = SlotDouble(self.slot_events)
+        monkeypatch.setattr(cw, "TEST_SLOT_LOCK", self.slot, raising=False)
+        # TEST DOUBLE (labelled): in-process guard decisions see no live command (this pytest process is in no
+        # turn Job); hook subprocesses of the fake agy run the real Job query inside the turn's Job
+        monkeypatch.setattr(ab.guard(), "job_images", lambda: [], raising=False)
         monkeypatch.setattr(cw, "record_ledger", lambda *a, **k: self.ledger.append(a))
         monkeypatch.setattr(ab.shutil, "which", lambda cli: sys.executable)
         real_build = self.real_build = ab.build_command
@@ -447,10 +474,10 @@ def test_no_tracked_role_has_a_write_grant() -> None:
     assert roles and writers == {"agy-dev"}
     # the builder's denials are reported, not fatal
     assert roles["agy-dev"]["fail_on_denial"] is False
-    # decision 557 grant shipped disabled (code review 1, F1; PM decision pending user review): only the read-only
-    # `agy-retest` runs commands until the live matrix with the containment cases passes
+    # decision 559 (fixture move): the builder's test-only grant is enabled; each command role is still admitted only
+    # by a live-matrix record with the containment cases
     commands = {n for n, r in roles.items() if r["tools"]["run_command"]["prefixes"]}
-    assert commands == {"agy-retest"}
+    assert commands == {"agy-retest", "agy-dev"}
 
 
 def test_binding_uses_the_stream_projection_of_the_arguments() -> None:

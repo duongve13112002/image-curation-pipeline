@@ -31,12 +31,8 @@ def _load(name: str, path: Path) -> Any:
 B1 = _load("t_agy_build_b4", HERE / "test_agy_build.py")
 AW, ab, cw, cb, guard = B1.AW, B1.ab, B1.cw, B1.cb, B1.guard
 TRACKED = AW.TRACKED
-# the build-4 grant (decision 557): the tracked `agy-dev` ships it disabled (code review 1, F1), so tests enable it
-GRANT = {
-    "prefixes": ["@venv_python -B @test_slot -- @venv_python -m pytest -p no:cacheprovider -q"],
-    "flags": ["-x", "-v", "-ra", "--tb=short"],
-    "test_roots": ["tests", "tools/agent-workflow/tests"],
-}
+# the grant (decisions 557, 559): the tracked `agy-dev` test-only allowlist (F2 wrapper head, no `@test_slot`)
+GRANT = TRACKED["roles"]["agy-dev"]["tools"]["run_command"]
 
 
 def prepared_dev(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Any, dict[str, Any]]:
@@ -59,12 +55,14 @@ def test_agy_dev_command_grant_renders_absolute_root_words_and_the_guard_admits_
         words = prefixes[0].split(" ")
         cx = ab.resolve_test_runner(b.w.cfg, b.root, b.ws, ab.GATE_NAME, os.environ)
         venv_python = str(cb.venv_layout(Path(cx["venv_dir"]))[1])
-        slot = str(b.root.joinpath(*ab.TEST_SLOT))
-        # the interpreter and the limiter are the root's, absolute; nothing resolves against agy's terminal cwd
+        contain = str(b.root.joinpath(*ab.CONTAIN_SCRIPT))
+        # the interpreter and the command wrapper are the root's, absolute; nothing resolves against agy's
+        # terminal cwd; no test slot in the command (F3, decision 559)
         assert words == [
             venv_python,
             "-B",
-            slot,
+            "-I",
+            contain,
             "--",
             venv_python,
             "-m",

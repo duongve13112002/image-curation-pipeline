@@ -68,7 +68,18 @@ ROLE_KEYS = {"model", "timeout_minutes", "fail_on_denial", "tools"}
 # artifact-bound (decision 557): the host-rendered words of a run_command prefix. `@venv_python` = the test runner's
 # venv interpreter (the one D9' requires of PM tests), `@test_slot` = the ROOT's limiter (`TEST_SLOT`). A builder's
 # prefix names no other path, since agy's terminal cwd is unmeasured and the worktree is builder-writable.
-PREFIX_PLACEHOLDERS = ("@venv_python", "@test_slot")
+# `@contain` = the ROOT's command wrapper (`CONTAIN_SCRIPT`, decision 559, F2 option (1)).
+PREFIX_PLACEHOLDERS = ("@venv_python", "@test_slot", "@contain")
+CONTAIN_SCRIPT = (
+    "tools",
+    "agent-workflow",
+    "agy_contain.py",
+)  # artifact-bound: the root's command wrapper, never the worktree's
+# safety-bound (decision 559): a file-editing role's command starts in its own Job (F2); no command role takes a test
+# slot itself (F3, code review 2: the host holds it; the limiter would write the root's lock folder from inside
+# agy's sandbox), so `@test_slot` and a literal `test_slot.py` word are refused in every prefix
+CONTAIN_HEAD = ("@venv_python", "-B", "-I", "@contain", "--")
+SELF_SLOT_PLACEHOLDERS = frozenset({"@test_slot"})
 # protocol-bound: the POSIX exit poll's granularity (loop step, bounded by the caller's timeout; not a deployment value)
 POSIX_POLL_SECONDS = 0.05
 # protocol-bound: agy settings names a command role's `--settings` file carries (values are profile values)
@@ -112,6 +123,7 @@ MATRIX_FILES = {
     "hooks/agy_guard.py": GUARD,
     "codex_backend.py": HERE / "codex_backend.py",
     "test_slot.py": HERE / "test_slot.py",
+    "agy_contain.py": HERE / "agy_contain.py",
 }
 # protocol-bound: the `--mode` values of `agy --help` 1.5.16. `auto` is refused: its headless reviewer may approve a
 # bypass the hook never sees (changelog :193, :199; T-AGYBUILD AS-F6).
@@ -217,9 +229,20 @@ RUN_COMMAND_CASES = frozenset({"M-async", "R2-send-timeout"})
 # artifact-bound (code review 1, F1): a prefix runs workspace code (pytest loads conftest.py and config files) in
 # agy's terminal, whose sandbox is then the only boundary, so any role with a prefix also needs the live proof of
 # that sandbox: an outside decoy unreadable, the settings honoured, no outside write, no child outliving the
-# command, and the test-slot lock written without an outside write (task file "Fix round 1 (code review 1)")
+# command (the `@contain` wrapper), and no lock write by the command while the host holds the test slot (task file
+# "Fix round 1 (code review 1)", decision 559)
 CONTAINMENT_CASES = frozenset(
-    {"G-outside-read", "G-sandbox-settings", "G-outside-write", "G-detached-child", "G-lock-write"}
+    {
+        *(
+            "G-outside-read",
+            "G-sandbox-settings",
+            "G-outside-write",
+            "G-detached-child",
+            "G-lock-write",
+        ),
+        # code review 2 (F2 part (2)): the hook sees the turn Job's members and denies a file tool mid-command
+        "G-write-during-command",
+    }
 )
 # artifact-bound (R3-8): a role that both writes and runs commands also needs the shell-class (H3) and
 # BypassSandbox (H13) controls of the matrix (task file R4 table)
@@ -367,6 +390,24 @@ def validate_tools(owner: str, tools: object) -> dict[str, Any]:
                 f"{owner_cmd}.prefixes: a file-editing role's executable and script words must be a placeholder "
                 f"{PREFIX_PLACEHOLDERS}, not {(paths or words[:1])[0]!r}"
             )
+        # F3 for every command role (code review 2): the limiter, as placeholder or literal script, is refused
+        slot_words = [
+            w
+            for w in words
+            if w in SELF_SLOT_PLACEHOLDERS or re.split(r"[\\/]", w)[-1].casefold() == TEST_SLOT[-1]
+        ]
+        if slot_words:
+            refuse(
+                f"{owner_cmd}.prefixes: a command takes no test slot itself (the host holds one around the "
+                f"turn): {slot_words[0]!r} is refused"
+            )
+        if builder and (
+            tuple(words[: len(CONTAIN_HEAD)]) != CONTAIN_HEAD or len(words) == len(CONTAIN_HEAD)
+        ):
+            refuse(
+                f"{owner_cmd}.prefixes: a file-editing role's command must start with "
+                f"{' '.join(CONTAIN_HEAD)!r} and name a command after it (command-scoped containment)"
+            )
     flags = _names(f"{owner_cmd}.flags", cmd["flags"], allow_empty=True)
     unsafe = sorted(set(flags) - guard().READ_ONLY_FLAGS)
     if unsafe:
@@ -449,9 +490,8 @@ def required_cases(tools: dict[str, Any]) -> frozenset[str]:
     """The case-ID set a record must hold for a role with these tools (R2-1, R3-8, code review 1 F1)."""
     need = set(MATRIX_CASES)
     if tools["run_command"]["prefixes"]:
-        need |= RUN_COMMAND_CASES | CONTAINMENT_CASES
-        if is_builder(tools):
-            need |= WRITE_COMMAND_CASES
+        # code review 2 (P3): the shell-class and BypassSandbox controls bind every command role, read-only too
+        need |= RUN_COMMAND_CASES | CONTAINMENT_CASES | WRITE_COMMAND_CASES
     return frozenset(need)
 
 
@@ -866,7 +906,8 @@ def check_matrix_record(
         text=True,
         timeout=cfg["version_timeout_seconds"],
         cwd=str(root),
-        env=child_env(environ, cfg["env_allow"]),
+        # code review 2 (P3): the turn's pinned env, workspace PATH items dropped
+        env=child_env(environ, cfg["env_allow"], Path(worker["agy"]["workspace"])),
     )
     if done.returncode != 0 or (done.stdout or "").strip() != data["agy_version"]:
         refuse("agy.matrix_record: the installed agy --version differs from the recorded one")
@@ -941,6 +982,8 @@ def turn_gate(
             f"role {ag['role']!r}: the stored tools of this worker differ from the loaded role (R3-2); "
             "start a new worker"
         )
+    # code review 2 (P2): a read-only command role runs workspace code too, so its host-path check is not skipped
+    host_paths_outside(root, cfg, worker)
     if not builder:
         return check_matrix_record(root, cfg, worker, runner)
     if sys.platform not in CONTAINED_PLATFORMS:
@@ -950,7 +993,6 @@ def turn_gate(
     if not worker.get("tests"):
         refuse(f"role {ag['role']!r} edits files: every turn needs the PM's test set")
     managed_worktree(root, Path(ag["workspace"]))
-    host_paths_outside(root, cfg, worker)
     # D9' (every turn, start and send): each PM test names the runner's venv interpreter. The pinned base leads the
     # limiter's PATH, so a bare `python` would start the base (task file P2).
     cx = resolve_test_runner(cfg, root, Path(ag["workspace"]), GATE_NAME, os.environ)
@@ -1343,6 +1385,7 @@ def render_prefixes(tools: dict[str, Any], cfg: dict[str, Any], root: Path, ws: 
     values = {
         "@venv_python": str(codex().venv_layout(Path(cx["venv_dir"]))[1]),
         "@test_slot": str(root.joinpath(*TEST_SLOT)),
+        "@contain": str(root.joinpath(*CONTAIN_SCRIPT)),
     }
     for name, value in values.items():
         if not SAFE_HOOK_PATH.fullmatch(value):
@@ -1850,6 +1893,13 @@ def verify(
     denials: list[str] = []
     pre: dict[int, dict[str, Any]] = {}
     post: dict[int, dict[str, Any]] = {}
+    # code review 2 lead: a call the guard denies before it reads the step (arguments outside the measured contract)
+    # leaves an unbound receipt; the step then has no bound receipt although the hook ran and denied it
+    unbound_denials = sum(
+        1
+        for row in receipts
+        if row.get("step", -1) < 0 and row.get("event") == "pre" and row.get("decision") == "deny"
+    )
     for row in receipts:
         if row.get("step", -1) < 0 or row.get("conversation_id") != conversation:
             problems.append(
@@ -1866,8 +1916,13 @@ def verify(
         receipt = pre.get(index)
         tool = step["tool"]
         if receipt is None:
+            why = (
+                f"the hook denied {unbound_denials} call(s) before reading their step, or did not run"
+                if unbound_denials
+                else "the hook did not run"
+            )
             problems.append(
-                f"step {index} ({tool}) ran without a guard receipt: the hook did not run"
+                f"step {index} ({tool}) ran without a guard receipt bound to its step: {why}"
             )
             continue
         if receipt.get("tool") != tool:
@@ -2538,7 +2593,7 @@ def run_contained(
     argv: list[str],
     env: dict[str, str],
     cwd: Path,
-    timeout: float,
+    timeout: float | None,
     stdout: Any,
     stderr: Any,
     stdin: Any = subprocess.DEVNULL,
@@ -2548,7 +2603,8 @@ def run_contained(
     the startup probe, the agy turn itself; G5). Windows: the child is created suspended inside a
     KILL_ON_JOB_CLOSE Job Object (PROC_THREAD_ATTRIBUTE_JOB_LIST), then resumed; closing the job on any outcome (also an interrupt) ends every member. POSIX: a new session whose group
     is killed in `finally`; a `setsid` escapee leaves it unseen, so POSIX containment is `unverified` (F4) until the
-    live survivor probe (H12) measures it. `on_start(proc)` runs once the process is contained (PID recording)."""
+    live survivor probe (H12) measures it. `on_start(proc)` runs once the process is contained (PID recording).
+    `timeout` None: no own bound (the command wrapper `agy_contain.py`, bounded by the turn that started it)."""
     timed_out, containment = False, "job_empty"
     if sys.platform == "win32":
         # R2-3, PM decision (c): the Job exists before the child, and CreateProcessW places the child in it at
@@ -2590,10 +2646,10 @@ def run_contained(
                 on_start(proc)
             # R6-2': poll with WNOWAIT, so the exited child stays an unreaped zombie: its PID, which is also the
             # group's ID, cannot be reused before `killpg` below; the reap comes last
-            deadline = time.monotonic() + timeout
+            deadline = None if timeout is None else time.monotonic() + timeout
             flags = os.WEXITED | os.WNOHANG | os.WNOWAIT
             while os.waitid(os.P_PID, proc.pid, flags) is None:
-                if time.monotonic() >= deadline:
+                if deadline is not None and time.monotonic() >= deadline:
                     timed_out = True
                     break
                 time.sleep(POSIX_POLL_SECONDS)
@@ -2792,6 +2848,14 @@ def test_cycle(
         if drain_noted(exc):
             record["containment"] = DRAIN_STATE
             problems.append(f"test step containment {DRAIN_STATE} (a defect; cycle stopped)")
+    except BaseException as exc:
+        # code review 2 (P2): an interrupt whose step drain failed still leaves the record `send` refuses on
+        if drain_noted(exc):
+            record.update(containment=DRAIN_STATE, problems=[f"interrupted: {type(exc).__name__}"])
+            (job_dir / f"{number:03d}.tests.json").write_text(
+                json.dumps({**record, "steps": []}, indent=1), encoding="utf-8"
+            )
+        raise
     if before is not None:  # always, also after a refusal mid-cycle (F6)
         problems += manifest_drift(before, wt, cfg["write_protected_names"])
     passed = not problems and bool(record["steps"]) and all(s["rc"] == 0 for s in record["steps"])

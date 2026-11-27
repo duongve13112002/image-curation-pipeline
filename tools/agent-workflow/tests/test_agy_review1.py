@@ -41,10 +41,11 @@ CONTAINMENT_CASES = {
     "G-lock-write",
 }
 NO_COMMAND = {"prefixes": [], "flags": [], "test_roots": []}
+# decision 559: the tracked test-only grant (F2 wrapper head, no `@test_slot`)
 GRANT = {
-    "prefixes": ["@venv_python -B @test_slot -- @venv_python -m pytest -p no:cacheprovider -q"],
-    "flags": ["-x"],
-    "test_roots": ["tests"],
+    "prefixes": ["@venv_python -B -I @contain -- @venv_python -m pytest -p no:cacheprovider -q"],
+    "flags": ["-x", "-v", "-ra", "--tb=short"],
+    "test_roots": ["tests", "tools/agent-workflow/tests"],
 }
 
 
@@ -60,11 +61,61 @@ def test_a_command_grant_requires_the_containment_cases() -> None:
     assert CONTAINMENT_CASES <= ab.required_cases(retest)
 
 
-def test_tracked_builder_ships_the_grant_disabled() -> None:
-    """PM decision pending user review: `agy-dev` keeps the host test step only until the G cases pass live."""
+def test_tracked_builder_ships_the_test_only_grant() -> None:
+    """Decision 559 (replaces "ship it disabled"): `agy-dev` runs pytest only, each command in its own Job (F2), with
+    no test slot of its own (F3), read-only flags and the two test roots."""
     roles = ab.load_agy_config()["roles"]
-    assert roles["agy-dev"]["tools"]["run_command"] == NO_COMMAND
+    command = roles["agy-dev"]["tools"]["run_command"]
+    assert command == GRANT
+    assert set(command["flags"]) <= B1.guard.READ_ONLY_FLAGS
+    assert not any("@test_slot" in p for p in command["prefixes"])
     assert roles["agy-dev"]["tools"]["write_file"] and roles["agy-dev"]["tools"]["edit_file"]
+
+
+@pytest.mark.parametrize(
+    "change, match",
+    [
+        # F3: the command itself would write the root's lock folder from inside agy's sandbox
+        (
+            {
+                "prefixes": [
+                    GRANT["prefixes"][0].replace("-I @contain --", "-I @contain -- @test_slot --")
+                ]
+            },
+            "test slot",
+        ),
+        (
+            {
+                "prefixes": [
+                    "@venv_python -B @test_slot -- @venv_python -m pytest -p no:cacheprovider -q"
+                ]
+            },
+            "test slot",
+        ),
+        # F2: no command-scoped Job (head missing, reordered, or `-I` dropped), or the wrapper alone
+        ({"prefixes": ["@venv_python -m pytest -p no:cacheprovider -q"]}, "must start with"),
+        (
+            {"prefixes": ["@venv_python -B @contain -- @venv_python -m pytest -q"]},
+            "must start with",
+        ),
+        ({"prefixes": ["@venv_python -B -I @contain --"]}, "must start with"),
+        ({"prefixes": [GRANT["prefixes"][0], "@venv_python -m pytest"]}, "must start with"),
+        # widened tokens: a path or plugin option as a flag, a test root above the workspace
+        ({"flags": ["-x", "--rootdir=.."]}, "READ_ONLY_FLAGS"),
+        ({"flags": ["-p"]}, "READ_ONLY_FLAGS"),
+        ({"test_roots": ["tests", ".."]}, "test_roots"),
+    ],
+)
+def test_a_widened_builder_grant_is_refused(
+    tmp_path: Path, change: dict[str, Any], match: str
+) -> None:
+    value = {**GRANT, **change}
+    path = AW.write_config(
+        tmp_path / "c.json",
+        lambda d: d["roles"]["agy-dev"]["tools"].update({"run_command": value}),
+    )
+    with pytest.raises(SystemExit, match=match):
+        ab.load_agy_config(path)
 
 
 # F5 ---------------------------------------------------------------------------------------------------------------
@@ -292,8 +343,14 @@ def test_edit_file_with_the_live_argument_names_is_allowed_only_where_granted(
     # every tracked role without `edit_file` refuses the same call
     readers = [n for n, r in TRACKED["roles"].items() if not r["tools"]["edit_file"]]
     assert readers
+
+    def no_prefix(data: dict[str, Any]) -> None:
+        # TEST FIXTURE: a read-only command role's placeholders need a Codex test runner this World lacks; the
+        # edit_file refusal does not depend on the prefix (code review 2 moved `agy-retest` to placeholders)
+        data["roles"][name]["tools"]["run_command"] = NO_COMMAND
+
     for name in readers:
-        w = AW.World(tmp_path / name, monkeypatch, role=name)
+        w = AW.World(tmp_path / name, monkeypatch, role=name, mutate=no_prefix)
         (w.ws / "notes.txt").write_text("alpha", encoding="utf-8")
         call = {**args, "Path": str(w.ws / "notes.txt")}
         with pytest.raises(B1.guard.Denied, match="edit_file"):

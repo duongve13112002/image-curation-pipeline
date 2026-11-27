@@ -41,6 +41,9 @@ NATIVE_WINDOWS = hasattr(sys, "getwindowsversion")
 REGISTRY = ROOT / ".tmp" / "pm-state" / "cli-workers.json"
 LOCK = REGISTRY.with_suffix(".lock")
 JOBS = ROOT / ".tmp" / "cli-jobs"
+# TEST SEAM: the test-slot lock API an agy command turn holds (T-AGYBUILD2 F3); None = this folder's `test_slot.py`
+# (`acquire(root)`, `release(slot)`); tests replace it with a labelled double
+TEST_SLOT_LOCK: Any = None
 # Same directory as hooks/ctx_nudge.py DEFAULT_INBOX (the hook's state root is <ROOT>/.tmp/pm-state).
 INBOX = ROOT / ".tmp" / "pm-state" / "inbox"
 # Claude Code keeps each session as <projects>/<cwd-slug>/<session_id>.jsonl plus a <session_id>/ directory;
@@ -1738,6 +1741,23 @@ def load_tests_file(path: str) -> list[list[str]]:
     return [list(argv) for argv in data]
 
 
+def take_command_slot(name: str, worker: dict[str, Any], backend: Any) -> tuple[Any, Any] | None:
+    """(lock API, slot) held for an agy turn of any role with a command grant (F3; read-only roles too, code review
+    2), else None. Waits for a free slot like `test_slot.py`; a pool this root cannot resolve refuses the turn
+    before agy starts."""
+    tools = worker["agy"]["tools"]
+    if not tools["run_command"]["prefixes"]:
+        return None
+    lock = TEST_SLOT_LOCK if TEST_SLOT_LOCK is not None else sibling("test_slot")
+    try:
+        return lock, lock.acquire(ROOT)
+    except (OSError, lock.SlotRootError) as exc:
+        mark_error(name, "error refused", worker["session_id"])
+        raise SystemExit(
+            f"agy turn refused: no machine test slot for the command grant ({exc})"
+        ) from None
+
+
 def run_agy_turn(
     name: str,
     worker: dict[str, Any],
@@ -1791,7 +1811,11 @@ def run_agy_turn(
     # agy itself runs in the Job / process group of `run_contained` (G5); survivors it leaves are killed with the
     # job and recorded (`last_agy_containment`), never left running
     agy_containment: list[str] = []
+    slot: tuple[Any, Any] | None = None
     try:
+        # F3 (decision 559): a file-editing role's command runs tests but takes no slot itself (that write would leave
+        # the workspace from agy's sandbox): the host holds one machine test slot for the whole turn
+        slot = take_command_slot(name, worker, backend)
         cmd = backend.build_command(worker, prepared, timeout_minutes)
         rc = launch_turn(
             name,
@@ -1805,7 +1829,11 @@ def run_agy_turn(
             contained=agy_containment,
         )
     finally:
-        cleanup = backend.finish_turn(prepared)  # the hook file never outlives the turn
+        try:
+            cleanup = backend.finish_turn(prepared)  # the hook file never outlives the turn
+        finally:  # after the drain (launch_turn returns once the Job is empty), on every outcome
+            if slot is not None:
+                slot[0].release(slot[1])
     seconds = time.monotonic() - started
     parsed = backend.parse_stream(log.read_text(encoding="utf-8", errors="replace"))
     problems, conversation, reply = backend.judge(
@@ -1857,6 +1885,19 @@ def run_agy_turn(
                 scratch=captured,
             )
             problems += cycle
+        except BaseException as exc:
+            # code review 2 (P2): a failed step drain under an interrupt is recorded, so `send` refuses afterwards
+            if backend.drain_noted(exc):
+                update_entry(
+                    name,
+                    worker["session_id"],
+                    {
+                        "status": f"error {type(exc).__name__}",
+                        "last_agy_containment": backend.DRAIN_STATE,
+                    },
+                    drop=PROCESS_KEYS,
+                )
+            raise
         finally:  # G5, R2-6: nothing of a test run is left, also after an exception
             problems += agy_clean_test_scratch(name, worker, drop=False, captured=captured)
     ok = not problems
@@ -2637,7 +2678,8 @@ def agy_gates(a: argparse.Namespace, agy_start: dict[str, Any] | None) -> dict[s
         cfg["version_timeout_seconds"],
         runner=backend.query_runner(JOBS),
         cwd=ROOT,
-        env=backend.child_env(os.environ, cfg["env_allow"]),
+        # code review 2 (P3): the turn's pinned env, workspace PATH items dropped
+        env=backend.child_env(os.environ, cfg["env_allow"], Path(worker["agy"]["workspace"])),
     )
     try:
         return dict(sibling("codex_backend").load_usage_settings(None))

@@ -65,6 +65,10 @@ TOOL_ARGS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
 }
 # protocol-bound: `update_steps.steps` `jsonschema:"required,maxItems=12"` (agy.exe 1.5.16)
 MAX_STEPS = 12
+# protocol-bound: Win32 constants (winnt.h JOBOBJECTINFOCLASS, process access right); bound: Job members listed
+JOB_OBJECT_BASIC_PROCESS_ID_LIST = 3
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+MAX_JOB_PIDS = 4096
 # safety-bound: the path separators of this host. POSIX treats `\` as a name character, so a raw `/ws\x` names a
 # sibling of `/ws`; splitting it as a separator would check `/ws/x` instead (F3). On POSIX a `\` is denied.
 PATH_SEPARATORS = "\\/" if os.name == "nt" else "/"
@@ -464,9 +468,87 @@ def _step_value(value: object) -> bool:
     return isinstance(value, int)  # bool is an int subclass: both admitted
 
 
+def job_images() -> list[str]:
+    """Image paths of every process in the Job of this hook process (Windows: QueryInformationJobObject with a NULL
+    handle = the caller's immediate Job, JobObjectBasicProcessIdList; QueryFullProcessImageNameW per PID). Any
+    failure (no Job, a truncated list, a process that cannot be queried) is a Denied: the caller cannot prove no
+    command runs. Other platforms return [] unqueried: a file-editing role with a command grant is refused there
+    before any turn (`agy_backend.turn_gate`, CONTAINED_PLATFORMS), so this check is unreachable."""
+    if sys.platform != "win32":
+        return []
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined,unused-ignore]
+    k32.QueryInformationJobObject.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+    ]
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+    class IdList(ctypes.Structure):
+        _fields_ = [
+            ("assigned", wintypes.DWORD),
+            ("listed", wintypes.DWORD),
+            ("ids", ctypes.c_size_t * MAX_JOB_PIDS),
+        ]
+
+    ids = IdList()
+    if not k32.QueryInformationJobObject(
+        None, JOB_OBJECT_BASIC_PROCESS_ID_LIST, ctypes.byref(ids), ctypes.sizeof(ids), None
+    ):
+        raise Denied(
+            f"job query failed (error {ctypes.get_last_error()}): a command may be running"
+        )  # type: ignore[attr-defined,unused-ignore]
+    if ids.assigned != ids.listed:
+        raise Denied("job process list truncated: a command may be running")
+    images = []
+    for pid in ids.ids[: ids.listed]:
+        if pid == os.getpid():
+            continue
+        handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            raise Denied(f"job member {pid} cannot be queried: a command may be running")
+        try:
+            size = wintypes.DWORD(32768)
+            buf = ctypes.create_unicode_buffer(size.value)
+            if not k32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                raise Denied(f"job member {pid} has no readable image: a command may be running")
+            images.append(buf.value)
+        finally:
+            k32.CloseHandle(handle)
+    return images
+
+
+def no_live_command(policy: dict[str, Any]) -> None:
+    """Code review 2 (F2 part (2)): a file tool waits while a command of this turn runs. A role with a prefix runs
+    every command as the rendered interpreter (the first word of each prefix, host-written); any live Job member
+    with that image denies `write_file` / `edit_file`, so no command and no child of it (which ends with the
+    command's own Job, `agy_contain.py`) can swap a checked path before the write."""
+    prefixes = policy["tools"]["run_command"]["prefixes"]
+    if not prefixes:
+        return
+    wanted = {os.path.normcase(os.path.normpath(p.split(" ")[0])) for p in prefixes}
+    if any(os.path.normcase(os.path.normpath(i)) in wanted for i in job_images()):
+        raise Denied("a command of this turn is still running: file tools wait until it returns")
+
+
 def decide(name: str, args: dict[str, Any], policy: dict[str, Any]) -> str:
     """The binding value (checked path or command) of an allowed call, or Denied."""
     tools = policy["tools"]
+    if name in ("write_file", "edit_file") and tools[name]:
+        no_live_command(policy)
     if name == "read_file":
         if not tools["read_file"]:
             raise Denied("tool 'read_file' is not allowed for this run")
