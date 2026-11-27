@@ -105,6 +105,7 @@ refusal.
 | exclusion table | `fit.vlm_label_exclusions.file` | model `obj(file=Str(filename, nullable))` required; schema; `CalSettings._exclusions_file` (block exactly `file`, plain name) | example `{file: null}`; `runs/kwrefit/kr-cal.yaml` `kwrefit_exclusions` | override: `test_validation` "named exclusion table", test (9) NFKC; refusal: `test_validation` missing block / `../x` / extra key, test (9) | configurable |
 | allowed kind | `ALLOWED_KINDS` | import and load (`check_rows`) | n/a | refusals own/candidate/router/concept at import, `own` at load (option A) | protocol-bound |
 | reason, header, layout | `REASONS`, `CSV_HEADER`, `vlm_label_exclusions.v1` | import | n/a | bad reason, bad header refused | protocol-bound / artifact-bound |
+| judge families | `MIN_JUDGE_DIGESTS = 2` (`vlm_label_exclusions.py:59`) | import (`build_rows`, `check_rows`) and load (`read_exclusions`, `VlmLabelExclusions`) | n/a | fewer than two distinct judge digests refused at import and at load (`test_vlm_label_exclusions.py:106-122`, `test_kwrefit_exclusions.py:298-301`) | protocol-bound (decision 552) |
 | test split | `TEST` in `vlm_rows` | n/a | n/a | `test_the_test_split_is_never_corrected` | safety-bound |
 | fit identity | `RULE_REVISIONS["vlm"]` 3; report in VLM job digest; block in `view()` when named | n/a | n/a | test (10), `test_kwrefit_a_vlm_shard...`, `test_fit_round1` key sweep | protocol-bound |
 | keyword compare | `input.folder_mode.keyword_compare` (existing) read when a table is named | existing | existing | test (1) case fold, (9) | configurable |
