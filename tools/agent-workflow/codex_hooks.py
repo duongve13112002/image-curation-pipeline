@@ -415,10 +415,15 @@ def prepare(worker: Mapping[str, Any]) -> Path:
 
 
 def check_version(
-    cx: Mapping[str, Any], env: Mapping[str, str], runner: Any = subprocess.run
+    cx: Mapping[str, Any],
+    env: Mapping[str, str],
+    runner: Any = subprocess.run,
+    cwd: Path | None = None,
 ) -> None:
+    """`cwd` (the agy test runner passes the root, T-AGYBUILD2 D13') is the query's process cwd; None inherits."""
     expected = cx["tested_codex_version"]
     help_text = "PM must pass tools/agent-workflow/codex_hook_probe.py on the host before updating tested_codex_version"
+    where = {} if cwd is None else {"cwd": str(cwd)}
     try:
         result = runner(
             [*cx["command"], "--version"],
@@ -428,6 +433,7 @@ def check_version(
             timeout=cx["check_timeout_seconds"],
             check=False,
             creationflags=no_window.creationflags(),
+            **where,
         )
         actual = result.stdout.strip()
         if result.returncode != 0 or actual != "codex-cli " + expected:

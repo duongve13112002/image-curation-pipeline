@@ -53,10 +53,12 @@ def make_world(
         "conversation_id": None,
         "protected_names": [".secrets"],
         "write_protected_names": [".agents", ".git"],
-        "tools": {"read_file": read, "write_file": write, "run_command": cmd},
+        "tools": {"read_file": read, "write_file": write, "edit_file": write, "run_command": cmd},
         "hooks_file": str(hooks),
         "hooks_sha256": hashlib.sha256(hooks.read_bytes()).hexdigest(),
         "deadline_seconds": deadline,
+        "command_min_wait_ms": 0,  # test-only: no async bound in the guard unit world
+        "loader_suffixes": [".dll"],  # T-AGYBUILD2 D19 (the guard adds its typed floor)
     }
     path = state / "policy.json"
     path.write_text(json.dumps(policy), encoding="utf-8")
@@ -244,7 +246,8 @@ def test_write_role_allows_new_file_but_not_protected_folders(tmp_path: Path) ->
     deep = reply(
         w, event(w["ws"], "write_file", {"Path": str(w["ws"] / "new" / "x.md"), "Content": "x"}, 3)
     )
-    assert deep["decision"] == "deny" and "does not exist" in deep["reason"]
+    # fix round 1 (G1): write_file creates parent folders; the new names are checked lexically
+    assert deep["decision"] == "allow", deep
 
 
 def test_command_allowlist(tmp_path: Path) -> None:
@@ -441,16 +444,18 @@ def test_paged_reads_are_allowed_with_bounds(tmp_path: Path) -> None:
     path = str(w["ws"] / "code.py")
     good = [{"Path": path, "StartLine": 801}, {"Path": path, "StartLine": 0, "EndLine": 0}]
     good.append({"Path": path, "StartLine": 801, "EndLine": 1600})
+    # fix round 1 (G1): `{Path, EndLine}` and `ByteOffset` are agy 1.5.16 shapes (N215)
+    good += [{"Path": path, "EndLine": 9}, {"Path": path, "StartLine": 1, "ByteOffset": 0}]
     for step, args in enumerate(good, start=3):
         assert reply(w, event(w["ws"], "read_file", args, step=step)) == {"decision": "allow"}
     bad: list[tuple[dict[str, Any], str]] = [
-        ({"Path": path, "StartLine": 10, "EndLine": 9}, "EndLine without StartLine or below"),
-        ({"Path": path, "EndLine": 9}, "EndLine without StartLine or below"),
+        ({"Path": path, "StartLine": 10, "EndLine": 9}, "EndLine below StartLine"),
+        ({"Path": path, "ByteOffset": -1}, "ByteOffset is not an integer"),
         ({"Path": path, "StartLine": -1}, "StartLine is not an integer"),
         ({"Path": path, "StartLine": True}, "StartLine is not an integer"),
         ({"Path": path, "StartLine": "1"}, "StartLine is not an integer"),
         ({"Path": path, "StartLine": 1, "EndLine": g.MAX_LINE_NUMBER + 1}, "EndLine is not an"),
-        ({"Path": path, "StartLine": 1, "ByteOffset": 0}, "outside the measured contract"),
+        ({"Path": path, "StartLine": 1, "Offset": 0}, "outside the measured contract"),
     ]
     for step, (args, reason) in enumerate(bad, start=10):
         out = reply(w, event(w["ws"], "read_file", args, step=step))

@@ -38,6 +38,7 @@ ts = load(AW / "test_slot.py", "nw_test_slot")
 pi = load(HOOKS / "pm_invariants.py", "nw_pm_invariants")
 ab = load(AW / "agy_backend.py", "nw_agy_backend")
 us = load(AW / "usage_snapshot.py", "nw_usage_snapshot")
+ch = load(AW / "codex_hooks.py", "nw_codex_hooks")
 
 
 def on(module: ModuleType, platform: str, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -186,12 +187,21 @@ def test_injected_runners_get_the_flag(platform: str, monkeypatch: pytest.Monkey
     version = Spy(stdout="agy 1.5.16\n")
     on(ab, platform, monkeypatch)
     monkeypatch.setattr(ab, "VERSION", re.compile(r"1\.5\.16"))
-    ab.check_version("agy", "1.5.16", runner=version)
+    # merge with agybuild: the flag and the pinned `cwd` / `env` both reach the runner
+    ab.check_version("agy", "1.5.16", 5, runner=version, cwd=Path("w"), env={"A": "1"})
     assert version.kwargs["creationflags"] == expected(platform)
+    assert (version.kwargs["cwd"], version.kwargs["env"]) == (str(Path("w")), {"A": "1"})
     usage = Spy(stdout="{}")
     on(us, platform, monkeypatch)
-    us.antigravity_snapshot("agy", 5, runner=usage)
+    us.antigravity_snapshot("agy", 5, runner=usage, cwd="w", env={"A": "1"})
     assert usage.kwargs["creationflags"] == expected(platform)
+    assert (usage.kwargs["cwd"], usage.kwargs["env"]) == ("w", {"A": "1"})
+    codex = Spy(stdout="codex-cli 1.2.3\n")
+    on(ch, platform, monkeypatch)
+    cx = {"tested_codex_version": "1.2.3", "command": ["codex"], "check_timeout_seconds": 5}
+    ch.check_version(cx, {"A": "1"}, runner=codex, cwd=Path("w"))
+    assert codex.kwargs["creationflags"] == expected(platform)
+    assert codex.kwargs["cwd"] == str(Path("w"))
 
 
 # --- live: capture, exit code and the worker launch path with a real child ----------------------
@@ -294,13 +304,64 @@ def annotation_ids(tree: ast.AST) -> set[int]:
     return {id(n) for root in roots for n in ast.walk(root)}
 
 
+def is_helper_call(node: ast.AST) -> bool:
+    return isinstance(node, ast.Call) and dotted(node.func)[-2:] == ("no_window", "creationflags")
+
+
+# the Win32 launch agybuild's `_win_spawn` calls through ctypes (T-AGYBUILD2)
+RAW_CREATE = "CreateProcessW"
+RAW_FLAGS_ARG = 5  # protocol-bound: dwCreationFlags is CreateProcessW's sixth parameter
+# test-only: the one raw launch that inherits the host's (already hidden) console; CREATE_NO_WINDOW there makes the
+# new console's conhost.exe a Job member and every contained run `survivors_killed` (T-NOWIN merge probe)
+RAW_CREATE_INHERITS = frozenset({("agy_backend.py", "_win_spawn")})
+
+
+def raw_create_findings(
+    tree: ast.AST, rel: str, inherits: frozenset[tuple[str, str]] = RAW_CREATE_INHERITS
+) -> tuple[int, list[str]]:
+    """Every `<k32>.CreateProcessW(...)` call: its dwCreationFlags is the helper's result, directly or through a
+    name that a helper call assigns in the same function, unless its function is a listed inheriting launch
+    (merge with agybuild, T-NOWIN)."""
+    # id(call) -> (line, helper-backed in some enclosing function)
+    seen: dict[int, tuple[int, bool]] = {}
+    for scope in [tree, *ast.walk(tree)]:
+        if scope is not tree and not isinstance(scope, ast.FunctionDef | ast.AsyncFunctionDef):
+            continue
+        # the module scope finds every call; only a function vouches for its own `flags = helper(...)` name
+        helper_names: set[str] = set()
+        if scope is not tree:
+            helper_names = {
+                t.id
+                for n in ast.walk(scope)
+                if isinstance(n, ast.Assign) and is_helper_call(n.value)
+                for t in n.targets
+                if isinstance(t, ast.Name)
+            }
+        for call in ast.walk(scope):
+            if isinstance(call, ast.Call) and dotted(call.func)[-1:] == (RAW_CREATE,):
+                flags = call.args[RAW_FLAGS_ARG] if len(call.args) > RAW_FLAGS_ARG else None
+                ok = flags is not None and (
+                    is_helper_call(flags)
+                    or (isinstance(flags, ast.Name) and flags.id in helper_names)
+                )
+                ok = ok or (scope is not tree and (rel, scope.name) in inherits)  # type: ignore[attr-defined]
+                seen[id(call)] = (call.lineno, ok or seen.get(id(call), (0, False))[1])
+    problems = [
+        f"{rel}:{line}: `{RAW_CREATE}` flags lack the helper"
+        for line, ok in seen.values()
+        if not ok
+    ]
+    return len(seen), problems
+
+
 def spawn_findings(path: Path) -> tuple[int, list[str]]:
     """(launch count, problems) for one file: every launch, direct or through a parameter defaulting to a
     `subprocess` launcher, must pass the helper; any other launch form or bare launcher reference fails."""
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     skip = annotation_ids(tree)
-    launches, problems, allowed = 0, [], set()
     rel = path.relative_to(AW).as_posix()
+    launches, problems = raw_create_findings(tree, rel)
+    allowed: set[int] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom) and node.module == "subprocess":
             problems.append(f"{rel}:{node.lineno}: `from subprocess import` hides launches")
@@ -388,3 +449,71 @@ def test_the_sweep_catches_a_launch_without_the_helper(
     assert count == 5
     lines = sorted((p.split(":")[1] for p in problems), key=int)
     assert lines == ["3", "5", "7", "8", "9", "10", "11", "12", "13", "14"]
+
+
+def test_the_sweep_checks_raw_create_process_flags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The ctypes `CreateProcessW` launch (agybuild `_win_spawn`) keeps CREATE_NO_WINDOW in dwCreationFlags."""
+    raw = tmp_path / "raw.py"
+    raw.write_text(
+        "def good(k32):\n"
+        "    flags = no_window.creationflags(4 | 0x400)\n"
+        "    k32.CreateProcessW(None, 'x', None, None, True, flags, None, None, 0, 0)\n"
+        "def direct(k32):\n"
+        "    k32.CreateProcessW(None, 'x', None, None, True, no_window.creationflags(4), None, None, 0, 0)\n"
+        "def plain(k32):\n"
+        "    flags = 4 | 0x400\n"
+        "    k32.CreateProcessW(None, 'x', None, None, True, flags, None, None, 0, 0)\n"
+        "def borrowed(k32):\n"
+        "    k32.CreateProcessW(None, 'x', None, None, True, flags, None, None, 0, 0)\n"
+        "def short(k32):\n"
+        "    k32.CreateProcessW(None, 'x')\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sys.modules[__name__], "AW", tmp_path)
+    count, problems = spawn_findings(raw)
+    assert count == 5
+    assert sorted((p.split(":")[1] for p in problems), key=int) == ["8", "10", "12"]
+
+
+def test_win_spawn_is_the_only_inheriting_raw_launch() -> None:
+    """The sweep sees the real `_win_spawn` CreateProcessW and passes it only through the named exemption: any
+    other raw launch, or this one outside the list, needs the helper."""
+    tree = ast.parse((AW / "agy_backend.py").read_text(encoding="utf-8"))
+    assert raw_create_findings(tree, "agy_backend.py") == (1, [])
+    count, problems = raw_create_findings(tree, "agy_backend.py", frozenset())
+    assert count == 1 and len(problems) == 1 and "CreateProcessW" in problems[0]
+
+
+CONSOLE_CHILD = (
+    "import ctypes\n"
+    "ids = (ctypes.c_uint32 * 16)()\n"
+    "print(ctypes.WinDLL('kernel32').GetConsoleProcessList(ids, 16))\n"
+)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows Job launch (CreateProcessW) only")
+def test_contained_child_shares_the_hosts_console(tmp_path: Path) -> None:
+    """Live: `run_contained` (agy turns, test steps, queries, `agy_contain.py`) starts the child in the host's
+    console, hidden when the host's own launch used the helper, so no console host joins the Job and it drains
+    empty. CREATE_NO_WINDOW here gives the child a console of its own (count 1) and `survivors_killed`."""
+    import ctypes
+
+    ids = (ctypes.c_uint32 * 16)()
+    if ctypes.WinDLL("kernel32").GetConsoleProcessList(ids, 16) == 0:  # type: ignore[attr-defined,unused-ignore]
+        pytest.skip("the test process has no console: a shared console cannot be told apart")
+    out = tmp_path / "child.out"
+    with out.open("wb") as sink:
+        rc, timed_out, containment = ab.run_contained(
+            # the base interpreter: a venv `python.exe` is a launcher that would share the console with its child
+            [getattr(sys, "_base_executable", sys.executable), "-I", "-c", CONSOLE_CHILD],
+            {k: v for k, v in ab.os.environ.items() if k.upper() in ("SYSTEMROOT", "PATH")},
+            tmp_path,
+            60,
+            sink,
+            subprocess.STDOUT,
+        )
+    # a shared console lists the host as well; 1 would be a console of the child's own
+    assert (rc, timed_out, containment) == (0, False, "job_empty")
+    assert int(out.read_text(encoding="utf-8").strip()) >= 2

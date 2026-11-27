@@ -298,10 +298,32 @@ def _acquire() -> Path:
         time.sleep(POLL_SECONDS)
 
 
+def acquire(root: Path | None = None) -> Path:
+    """Public lock API (T-AGYBUILD2 F3): wait for one slot of the main checkout's pool and hold it for this process
+    until `release`. `root` (the caller's project root) must belong to this script's main checkout, else
+    SlotRootError: a caller never takes a slot of another pool, and an unresolvable checkout takes none."""
+    slots_dir()
+    if root is not None and SLOTS is None and main_checkout(root) != main_checkout(ROOT):
+        raise SlotRootError("the caller's root is not this script's main checkout")
+    return _acquire()
+
+
+def release(slot: Path) -> None:
+    """Give back a slot of `acquire` (idempotent)."""
+    slot.unlink(missing_ok=True)
+
+
 def _prepare(command: list[str]) -> tuple[list[str], dict[str, str]]:
     """The command with a bare first name resolved against this interpreter's directory, and the child's environment."""
     own = os.path.dirname(sys.executable)
-    path = own + os.pathsep + os.environ.get("PATH", "")
+    path = os.environ.get("PATH", "")
+    # an environment already led by this folder is passed unchanged, so a caller that hashed it (the agy test
+    # cycle, T-AGYBUILD R2-5) binds the payload's exact bytes
+    first = path.split(os.pathsep, 1)[0]
+    # `normcase` only (T-AGYBUILD R3-5): `normpath` would equate `<own>/missing/..`, which POSIX traversal rejects,
+    # and a later PATH entry could then supply the bare program
+    if os.path.normcase(first) != os.path.normcase(own):
+        path = own + os.pathsep + path
     env = {**os.environ, "PATH": path}
     first = command[0]
     if os.sep in first or (os.altsep is not None and os.altsep in first):
@@ -335,7 +357,7 @@ def main(argv: list[str]) -> int:
             file=sys.stderr,
         )
         return 2
-    slot = _acquire()
+    slot = acquire()
     previous_mode = _suppress_error_dialogs()
     try:
         # Explicit streams: a hidden-console child with no redirection would write into its own console (lost).
@@ -352,7 +374,7 @@ def main(argv: list[str]) -> int:
         return 127
     finally:
         _restore_error_mode(previous_mode)
-        slot.unlink(missing_ok=True)
+        release(slot)
 
 
 if __name__ == "__main__":
