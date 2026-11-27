@@ -917,9 +917,25 @@ def test_kwfix_a_vlm_shard_stored_under_the_old_isotonic_rule_is_recomputed(
     store = fit_open_store(project)
     s = cal_settings()
     try:
-        assert fit_run.RULE_REVISIONS["vlm"] == 2
+        assert fit_run.RULE_REVISIONS["vlm"] >= 2  # T-KWREFIT moved it to 3
         with monkeypatch.context() as old:
             old.setitem(fit_run.RULE_REVISIONS, "vlm", 1)
+            assert run_experiments(store, fit_settings(), world_inputs(), cal_settings=s)[1] == []
+        assert run_experiments(store, fit_settings(), world_inputs(), cal_settings=s)[1] == ["router"]
+    finally:
+        store.close("run-1")
+
+
+def test_kwrefit_a_vlm_shard_stored_before_the_label_exclusions_is_recomputed(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T-KWREFIT (R-031): revision 3 leaves excluded keyword rows out; a revision-2 shard must not resume."""
+    store = fit_open_store(project)
+    s = cal_settings()
+    try:
+        assert fit_run.RULE_REVISIONS["vlm"] == 3
+        with monkeypatch.context() as old:
+            old.setitem(fit_run.RULE_REVISIONS, "vlm", 2)
             assert run_experiments(store, fit_settings(), world_inputs(), cal_settings=s)[1] == []
         assert run_experiments(store, fit_settings(), world_inputs(), cal_settings=s)[1] == ["router"]
     finally:

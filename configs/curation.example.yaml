@@ -769,6 +769,8 @@ fit:                                     # `fit` mode (docs/execution.md, T-022a
   keyword_labels: {cross_concept_rows: keep}
   # T-LABELFIX (decisions 270-272, 277): the table of the user's sight verdicts the router and VLM fits read as gold label overrides (user over gold over construction), a plain name under the data root written by `python -m curation.ground_truth user-verdicts-import`; null (or the block left out) = none, the labels are gold and construction alone. The fit evidence names the table and its digest
   user_verdicts: {file: null}
+  # T-KWREFIT (decisions 552, 561): the table of keyword pairs whose gold-key label two independent judge families found wrong (`request_kind` keyword only); the VLM fit leaves those keyword rows out, counted `excluded_ground_truth_error`, except on the test split and where a user verdict judged the pair. A plain name under the data root written by `python -m curation.ground_truth vlm-exclusions-import`; required, null = none
+  vlm_label_exclusions: {file: null}
   positive_levels: {blur: [severe], compression: [severe]}
   # T-SYNTH (decision 221; PM decision pending user review): which label classes the blur, compression and watermark fits read (silver | synthetic | benchmark), which one decides each value (the others are cross-checks, never pooled; Kwentar has real camera blur, so it decides blur), and the crawl prevalence of the defect that the constructed label sets are re-weighted to (F3 of T-022). While a prevalence is a sentinel, a fit decided by a constructed set is `not_run`. Leave the block out for silver only
   label_sources:

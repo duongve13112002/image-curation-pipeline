@@ -632,9 +632,12 @@ def _load_vlm(
     runs: list[dict[str, Any]] | None = None,
     asked: list[tuple[str, str | None]] | None = None,
     run_id: str | None = None,
+    store: Any = None,
+    settings: Any = None,
 ) -> Any:
     """The VLM branch of `load_cal_inputs` over `_loaded` and stored calls (the profile's roles are TEST DOUBLES).
-    `by_set` gives each chunk set its own stored calls (T-VLMFITID) and `asked` records (run id, chunk set) per read."""
+    `by_set` gives each chunk set its own stored calls (T-VLMFITID) and `asked` records (run id, chunk set) per read;
+    `store` and `settings` default to none and the plain VLM settings (T-KWREFIT F2: a real store holds a named table)."""
     import types
 
     from curation.fit import cal_inputs
@@ -666,9 +669,10 @@ def _load_vlm(
 
     monkeypatch.setattr(cal_inputs, "_vlm_calls", stored)
     monkeypatch.setattr(cal_inputs, "_check_request", check)
-    settings = cal_settings(vlm=True, **({"fit.vlm_runs": runs} if runs is not None else {}))
+    if settings is None:
+        settings = cal_settings(vlm=True, **({"fit.vlm_runs": runs} if runs is not None else {}))
     data = cal_inputs.load_cal_inputs(
-        None, _Config(), Path("."), ["s"], settings, router=False, vlm=True, run_id=run_id
+        store, _Config(), Path("."), ["s"], settings, router=False, vlm=True, run_id=run_id
     )
     want = [(r["id"], r["chunk_set"]) for r in runs] if runs is not None else None
     assert want is None or checked == want  # every run read is checked against the request identity

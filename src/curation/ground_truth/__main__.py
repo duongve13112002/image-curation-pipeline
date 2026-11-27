@@ -146,6 +146,27 @@ def main(argv: list[str] | None = None) -> int:
     uv.add_argument(
         "--from", dest="source", required=True, type=Path, help="the user's verdict file (Markdown tables)"
     )
+    ex = sub.add_parser(
+        "vlm-exclusions-import",
+        help="turn a CSV of keyword pairs whose gold label is wrong into the table of fit.vlm_label_exclusions.file "
+        "(T-KWREFIT, decisions 552, 561)",
+    )
+    ex.add_argument("--profile", required=True, type=Path)
+    ex.add_argument("--project-root", required=True, type=Path)
+    ex.add_argument("--run-id", required=True, help="one path component naming this run")
+    ex.add_argument(
+        "--scenario", action="append", required=True, help="a finished scenario the rows refer to; repeatable"
+    )
+    ex.add_argument(
+        "--from", dest="source", required=True, type=Path, help="the exclusion CSV (header by name)"
+    )
+    ex.add_argument(
+        "--evidence",
+        action="append",
+        required=True,
+        type=Path,
+        help="a judge file behind the rows; its SHA-256 is recorded in every row; repeatable",
+    )
     rt = sub.add_parser(
         "review-truth",
         help="turn user verdicts on agent-judged review items into the evaluation-only table review_truth.v1 (T-025)",
@@ -162,6 +183,12 @@ def main(argv: list[str] | None = None) -> int:
         from .user_verdicts_cli import run_import_command as import_verdicts
 
         return import_verdicts(args.profile, args.project_root, args.run_id, args.scenario, args.source)
+    if args.command == "vlm-exclusions-import":
+        from .vlm_label_exclusions_cli import run_exclusions_import
+
+        return run_exclusions_import(
+            args.profile, args.project_root, args.run_id, args.scenario, args.source, args.evidence
+        )
     if args.command == "review-truth":
         from .review_truth_cli import run_review_truth_command
 

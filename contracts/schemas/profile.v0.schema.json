@@ -2056,6 +2056,7 @@
       "type": "object",
       "additionalProperties": false,
       "required": [
+        "vlm_label_exclusions",
         "dup_merge_precision_min",
         "false_flag_budget",
         "probe_confirm",
@@ -2075,6 +2076,14 @@
       ],
       "properties": {
         "user_verdicts": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["file"],
+          "properties": {
+            "file": {"anyOf": [{"type": "string", "minLength": 1, "x-curation-kind": "filename"}, {"type": "null"}]}
+          }
+        },
+        "vlm_label_exclusions": {
           "type": "object",
           "additionalProperties": false,
           "required": ["file"],

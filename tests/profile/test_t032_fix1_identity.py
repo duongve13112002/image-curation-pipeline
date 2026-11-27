@@ -44,7 +44,9 @@ E2E_STAGE = "sha256:d1fbd77f0d73cc9a1d4187a6586a16d4d713c527645516b9589ff812fc11
 # sha256:e809b17f..., main 6e04c563); E2E_STAGE, the S8 identity, is unchanged. The merge of main a804c232 into
 # T-GPUSTART re-measured it (was sha256:2316a344... on main): the four GPU worker lifecycle keys are in
 # `reads.UNHASHED_CLOCKS`, so they move the whole-profile hash only; E2E_STAGE is unchanged
-E2E_CONFIG = "sha256:e18b914c16a6b3742bd38ac337b04d756b022b8ffae0b4aeff5ca89c553e34d2"
+# T-KWREFIT re-pin (was e18b914c...): the new key `fit.vlm_label_exclusions` moves the whole-profile hash only (removing it
+# gives the old value, `.tmp/T-KWREFIT/pins2.py`); E2E_STAGE is unchanged
+E2E_CONFIG = "sha256:ec5e6b029af05a1430f207960effe61751e0758e8f02ad28c80a5beb225fd21f"
 
 
 def _load(name: str) -> Config:

@@ -39,6 +39,8 @@ from curation.vlm.stage_calibration import IMAGE_SOURCE_ORIGINAL, Key
 
 from .errors import FitInputError
 from .inputs import STATUS_OK, files_by_occurrence, occurrence, split_of
+from .label_exclusions import REASON_TEST, REASON_USER_WINS, USED, VlmLabelExclusions
+from .result import TEST
 from .user_verdicts import (
     LABEL_SOURCE,
     PRIOR_CONSTRUCTION,
@@ -607,12 +609,17 @@ def vlm_rows(
     roles: Mapping[str, RoleIdentity],
     kind_groups: Mapping[str, str],
     user: Mapping[str, ScenarioVerdicts] | None = None,
+    exclusions: VlmLabelExclusions | None = None,
 ) -> tuple[list[VlmRow], dict[str, int]]:
     """The raw `P_present` of every answered call with its label, keyed like S7's calibration entry (the key's last field is
     the request kind's calibration group, `kind_groups`).
 
     A user's sight verdict (`user`, by scenario id; T-LABELFIX) comes first: it sets the label of the call whatever gold,
     construction or the pessimistic assumption said (population `user_verdict`); `unsure` leaves the call out, counted.
+
+    T-KWREFIT (decisions 552, 561): a keyword call that `exclusions` names (scenario, image, kind, folded keyword) is left
+    out, counted `excluded_ground_truth_error` (and by the population it would have had), unless a user verdict judged the
+    same pair (the verdict wins) or the image is on the `test` split (never corrected; counted `vlm_label_exclusion_test_kept`).
 
     Labels: gold present, or a construction negative (a concept or keyword the key neither supports nor cannot judge for
     the image), or, for an own-concept or own-keyword request about the image's own folder that the key places elsewhere
@@ -675,6 +682,14 @@ def vlm_rows(
             if scoped is None
             else scoped.lookup(c["content_id"], [keyword] if keyword is not None else words)
         )
+        excluded = (
+            None
+            if exclusions is None or kind != KIND_KEYWORD or keyword is None
+            else exclusions.match(c["source_id"], c["content_id"], kind, [keyword])
+        )
+        if excluded is not None and hit is not None and exclusions is not None:
+            exclusions.mark(excluded, REASON_USER_WINS)  # the user's sight outranks the agents
+            excluded = None
         if scoped is not None and hit is not None:
             prior = (
                 PRIOR_GOLD
@@ -697,6 +712,15 @@ def vlm_rows(
             continue
         if not label and population == POP_GOLD:
             population = POP_CONSTRUCTION
+        if excluded is not None and exclusions is not None:
+            if item.split == TEST:
+                exclusions.mark(excluded, REASON_TEST)
+                counts["vlm_label_exclusion_test_kept"] += 1
+            else:
+                exclusions.mark(excluded, USED)
+                counts["excluded_ground_truth_error"] += 1
+                counts[f"excluded_ground_truth_error_{population}"] += 1
+                continue
         counts[f"{kind}_{'present' if label else 'absent'}_{population}"] += 1
         key = calibration_key_of(role, c["scoring_mode"], c["provider"], c["model_id"], kind_groups[kind])
         out.append(

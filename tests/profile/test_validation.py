@@ -300,6 +300,7 @@ OVERRIDES = [
     case("fit.calibration.cv_folds", 3, "3 folds"),
     case("fit.calibration.isotonic_min_per_class", 10, "10 per class"),
     case("fit.calibration.isotonic_min_block_rows", 5, "5 rows per block"),  # T-KWFIX
+    case("fit.vlm_label_exclusions.file", "kw_exclusions", "named exclusion table"),  # T-KWREFIT
     case("fit.calibration.reliability_bins", 20, "20 bins"),
     case("fit.calibration.bootstrap_resamples", 200, "200 resamples"),
     case("fit.calibration.ece_max", 0.1, "ece 0.1"),
@@ -670,6 +671,9 @@ REFUSALS = [
     case("fit.calibration.isotonic_min_per_class", 0, "zero per class"),
     case("fit.calibration.isotonic_min_block_rows", 0, "zero rows per block"),  # T-KWFIX
     case("fit.calibration.isotonic_min_block_rows", 1.5, "fractional rows per block"),
+    case("fit.vlm_label_exclusions", DELETE, "missing exclusion block"),  # T-KWREFIT: never defaulted
+    case("fit.vlm_label_exclusions.file", "../x", "exclusion table outside the data root"),
+    case("fit.vlm_label_exclusions", {"file": None, "kind": "own"}, "exclusion block with another key"),
     case("fit.calibration.reliability_bins", 1, "one bin"),
     case("fit.calibration.bootstrap_resamples", 0, "zero resamples"),
     case("fit.calibration.ece_max", 0, "ece zero"),

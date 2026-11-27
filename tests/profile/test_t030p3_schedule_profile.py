@@ -35,12 +35,14 @@ PINNED = {
 # inherit it); T-GPUSTART (decisions 520, 521, 527) added the four GPU worker lifecycle keys (measured dev values in the
 # dev family). The merge of main a804c232 into T-GPUSTART re-measured every row (both key groups present) with
 # `python -B -m curation.profile <file> --project-root .`. The legacy pin below still holds once the later key groups
-# are removed (no other value moved).
+# are removed (no other value moved). T-KWREFIT added `fit.vlm_label_exclusions` in the example (all four inherit it; was
+# 39cb0283..., c5f1cac2..., 3813344d..., e18b914c...; with only that key removed the old values come back,
+# `.tmp/T-KWREFIT/pins2.py`).
 WITH_CLOCKS = {
-    "configs/curation.example.yaml": "sha256:39cb02835834252b9cbb44696542a4ae0dac7748f2814d1744e097346cb7f54b",
-    "configs/curation.dev.example.yaml": "sha256:c5f1cac2c7de3b393da878d64a04761eed1abc234e2b0ea05d85e18260e88180",
-    "configs/curation.server.proposal.yaml": "sha256:3813344dc11cb4266bada3fc87e19aaa26607c78729c4dc12acb65e9cbcc9e59",
-    "configs/curation.dev.e2elarge.yaml": "sha256:e18b914c16a6b3742bd38ac337b04d756b022b8ffae0b4aeff5ca89c553e34d2",
+    "configs/curation.example.yaml": "sha256:64b34ad6f0e32b4b926910af50af5daf463fa2dadb8edd57865331440ef93203",
+    "configs/curation.dev.example.yaml": "sha256:f7cf4b066c36df426697604ff9a01a70ecf745db642706a29b418ae20c5f75e5",
+    "configs/curation.server.proposal.yaml": "sha256:7146a752dcdccdd0577922942017e7e7427aa32a5f0f1a7aaf75a7c2c794f294",
+    "configs/curation.dev.e2elarge.yaml": "sha256:ec5e6b029af05a1430f207960effe61751e0758e8f02ad28c80a5beb225fd21f",
 }
 GPU_LIFECYCLE = (("gpu_pass",), ("concepts", "run"))  # T-GPUSTART: blocks holding the two new keys each
 # T-032: the keys added after 4abaf2a; with the probe off none of them reaches a hash
@@ -110,6 +112,7 @@ def test_a_shipped_profile_is_eager_and_keeps_its_hash(name: str) -> None:
     # T-VLMCAL keys came after the 4abaf2a pins; any other change still moves PINNED
     del legacy["vlm"]["stage"]["calibration_use"], legacy["vlm"]["stage"]["calibration_sha256"]
     del legacy["fit"]["calibration"]["isotonic_min_block_rows"]  # T-KWFIX (decision 545), after the pins too
+    del legacy["fit"]["vlm_label_exclusions"]  # T-KWREFIT (decision 561), after the pins too
     _restore_pre_480(legacy, name)
     assert "sha256:" + hashlib.sha256(canonical_bytes(legacy)).hexdigest() == PINNED[name]
 
