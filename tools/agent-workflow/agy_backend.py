@@ -18,6 +18,7 @@ import hashlib
 import importlib.util
 import json
 import math
+import ntpath
 import os
 import platform
 import re
@@ -80,6 +81,8 @@ CONTAIN_SCRIPT = (
 # agy's sandbox), so `@test_slot` and a literal `test_slot.py` word are refused in every prefix
 CONTAIN_HEAD = ("@venv_python", "-B", "-I", "@contain", "--")
 SELF_SLOT_PLACEHOLDERS = frozenset({"@test_slot"})
+# the words a file-editing role's prefix may name (the refusal message lists these, not the limiter)
+BUILDER_PLACEHOLDERS = tuple(p for p in PREFIX_PLACEHOLDERS if p not in SELF_SLOT_PLACEHOLDERS)
 # protocol-bound: the POSIX exit poll's granularity (loop step, bounded by the caller's timeout; not a deployment value)
 POSIX_POLL_SECONDS = 0.05
 # protocol-bound: agy settings names a command role's `--settings` file carries (values are profile values)
@@ -384,17 +387,25 @@ def validate_tools(owner: str, tools: object) -> dict[str, Any]:
             )
         # decision 557: a builder writes its worktree, so its command starts and names only host-rendered paths
         builder = tools["write_file"] is True or tools["edit_file"] is True
-        paths = [w for w in words if ("/" in w or "\\" in w) and w not in PREFIX_PLACEHOLDERS]
+        # code review 3 (P3): a drive-qualified word (`C:foo.py`) is a path against that drive's cwd, so it counts
+        # as a path although it has no separator; `ntpath` splits the drive on every platform
+        paths = [
+            w
+            for w in words
+            if ("/" in w or "\\" in w or ntpath.splitdrive(w)[0]) and w not in PREFIX_PLACEHOLDERS
+        ]
         if builder and (paths or words[0] not in PREFIX_PLACEHOLDERS):
             refuse(
                 f"{owner_cmd}.prefixes: a file-editing role's executable and script words must be a placeholder "
-                f"{PREFIX_PLACEHOLDERS}, not {(paths or words[:1])[0]!r}"
+                f"{BUILDER_PLACEHOLDERS}, not {(paths or words[:1])[0]!r}"
             )
-        # F3 for every command role (code review 2): the limiter, as placeholder or literal script, is refused
+        # F3 for every command role (code review 2): the limiter, as placeholder or literal script, is refused;
+        # the drive is stripped first (`C:test_slot.py` names the limiter too)
         slot_words = [
             w
             for w in words
-            if w in SELF_SLOT_PLACEHOLDERS or re.split(r"[\\/]", w)[-1].casefold() == TEST_SLOT[-1]
+            if w in SELF_SLOT_PLACEHOLDERS
+            or re.split(r"[\\/]", ntpath.splitdrive(w)[1])[-1].casefold() == TEST_SLOT[-1]
         ]
         if slot_words:
             refuse(

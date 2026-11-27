@@ -40,6 +40,14 @@ cb = cw.sibling("codex_backend")
 guard = ab.guard()
 TRACKED = AW.TRACKED
 ROLE = "agy-dev" if "agy-dev" in TRACKED["roles"] else "agy-review"  # base has no dev role
+# test-only (decision 560): the builder's command grant, built but not shipped. The one form every grant test
+# uses (decisions 557, 559: F2 wrapper head, no `@test_slot`); the tracked profile ships `NO_COMMAND`.
+GRANT: dict[str, Any] = {
+    "prefixes": ["@venv_python -B -I @contain -- @venv_python -m pytest -p no:cacheprovider -q"],
+    "flags": ["-x", "-v", "-ra", "--tb=short"],
+    "test_roots": ["tests", "tools/agent-workflow/tests"],
+}
+NO_COMMAND: dict[str, Any] = {"prefixes": [], "flags": [], "test_roots": []}
 HAS = "test_runner" in TRACKED["agy"]  # branch keys present
 TEST_ARGV = [sys.executable, "-m", "pytest", "-q", "tests/test_x.py"]
 

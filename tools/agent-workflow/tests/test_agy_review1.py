@@ -40,13 +40,9 @@ CONTAINMENT_CASES = {
     "G-detached-child",
     "G-lock-write",
 }
-NO_COMMAND = {"prefixes": [], "flags": [], "test_roots": []}
-# decision 559: the tracked test-only grant (F2 wrapper head, no `@test_slot`)
-GRANT = {
-    "prefixes": ["@venv_python -B -I @contain -- @venv_python -m pytest -p no:cacheprovider -q"],
-    "flags": ["-x", "-v", "-ra", "--tb=short"],
-    "test_roots": ["tests", "tools/agent-workflow/tests"],
-}
+NO_COMMAND = B1.NO_COMMAND
+# decisions 559, 560: the one test-only grant form (the tracked profile ships it off)
+GRANT = B1.GRANT
 
 
 # F1 ---------------------------------------------------------------------------------------------------------------
@@ -61,15 +57,29 @@ def test_a_command_grant_requires_the_containment_cases() -> None:
     assert CONTAINMENT_CASES <= ab.required_cases(retest)
 
 
-def test_tracked_builder_ships_the_test_only_grant() -> None:
-    """Decision 559 (replaces "ship it disabled"): `agy-dev` runs pytest only, each command in its own Job (F2), with
-    no test slot of its own (F3), read-only flags and the two test roots."""
+def test_tracked_builder_ships_the_grant_disabled() -> None:
+    """Decision 560: the tracked `agy-dev` still edits files but ships no command (the live matrix has not run)."""
     roles = ab.load_agy_config()["roles"]
-    command = roles["agy-dev"]["tools"]["run_command"]
-    assert command == GRANT
-    assert set(command["flags"]) <= B1.guard.READ_ONLY_FLAGS
-    assert not any("@test_slot" in p for p in command["prefixes"])
-    assert roles["agy-dev"]["tools"]["write_file"] and roles["agy-dev"]["tools"]["edit_file"]
+    tools = roles["agy-dev"]["tools"]
+    assert tools["run_command"] == NO_COMMAND
+    assert tools["write_file"] and tools["edit_file"]
+    assert not ab.CONTAINMENT_CASES & ab.required_cases(tools)
+
+
+def test_the_grant_form_is_valid_pytest_only_and_the_tracked_profile_accepts_it(
+    tmp_path: Path,
+) -> None:
+    """Decision 559 (kept as the test constant): pytest only, each command in its own Job (F2), no test slot of its
+    own (F3), read-only flags, two test roots; the tracked profile with it swapped in still validates."""
+    assert set(GRANT["flags"]) <= B1.guard.READ_ONLY_FLAGS
+    assert not any("@test_slot" in p for p in GRANT["prefixes"])
+    path = AW.write_config(
+        tmp_path / "on.json",
+        lambda d: d["roles"]["agy-dev"]["tools"].update({"run_command": GRANT}),
+    )
+    on = ab.load_agy_config(path)["roles"]["agy-dev"]["tools"]
+    assert on["run_command"] == GRANT
+    assert CONTAINMENT_CASES <= ab.required_cases(on)
 
 
 @pytest.mark.parametrize(

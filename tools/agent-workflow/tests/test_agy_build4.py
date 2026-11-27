@@ -31,8 +31,8 @@ def _load(name: str, path: Path) -> Any:
 B1 = _load("t_agy_build_b4", HERE / "test_agy_build.py")
 AW, ab, cw, cb, guard = B1.AW, B1.ab, B1.cw, B1.cb, B1.guard
 TRACKED = AW.TRACKED
-# the grant (decisions 557, 559): the tracked `agy-dev` test-only allowlist (F2 wrapper head, no `@test_slot`)
-GRANT = TRACKED["roles"]["agy-dev"]["tools"]["run_command"]
+# the grant (decisions 557, 559, 560): the one test-only form of `test_agy_build.py`; the tracked profile ships it off
+GRANT = B1.GRANT
 
 
 def prepared_dev(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Any, dict[str, Any]]:
@@ -123,6 +123,10 @@ def _role(prefix: str, builder: bool) -> dict[str, Any]:
         ("@venv_python -B @slot -- @venv_python -m pytest", "unknown placeholder"),
         # F7 R2: a bare executable word (resolved by agy's terminal cwd or PATH) is no placeholder either
         ("python -B @test_slot -- @venv_python -m pytest", "placeholder"),
+        # code review 3 (P3): a drive-qualified word (no separator) is a path relative to that drive's cwd
+        ("@venv_python -B -I @contain -- @venv_python -m pytest C:foo.py", "placeholder"),
+        ("@venv_python -B -I @contain -- @venv_python C:test_slot.py", "placeholder"),
+        ("C:python.exe -B -I @contain -- @venv_python -m pytest", "placeholder"),
     ],
 )
 def test_builder_prefix_path_words_must_be_placeholders(
@@ -133,6 +137,17 @@ def test_builder_prefix_path_words_must_be_placeholders(
     )
     with pytest.raises(SystemExit, match=match):
         ab.load_agy_config(path)
+
+
+def test_the_builder_refusal_lists_only_the_words_a_builder_may_name(tmp_path: Path) -> None:
+    prefix = "@venv_python -B -I @contain -- @venv_python C:foo.py"
+    path = AW.write_config(
+        tmp_path / "c.json", lambda d: d["roles"].update({"agy-x": _role(prefix, True)})
+    )
+    with pytest.raises(SystemExit) as info:
+        ab.load_agy_config(path)
+    assert "('@venv_python', '@contain')" in str(info.value)
+    assert "@test_slot" not in str(info.value)
 
 
 def test_read_only_role_keeps_a_literal_prefix(tmp_path: Path) -> None:

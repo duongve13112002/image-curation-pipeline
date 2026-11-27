@@ -474,10 +474,10 @@ def test_no_tracked_role_has_a_write_grant() -> None:
     assert roles and writers == {"agy-dev"}
     # the builder's denials are reported, not fatal
     assert roles["agy-dev"]["fail_on_denial"] is False
-    # decision 559 (fixture move): the builder's test-only grant is enabled; each command role is still admitted only
-    # by a live-matrix record with the containment cases
+    # decision 560: the builder's grant ships disabled; only the read-only `agy-retest` carries a command, and it is
+    # admitted only by a live-matrix record with the containment cases
     commands = {n for n, r in roles.items() if r["tools"]["run_command"]["prefixes"]}
-    assert commands == {"agy-retest", "agy-dev"}
+    assert commands == {"agy-retest"}
 
 
 def test_binding_uses_the_stream_projection_of_the_arguments() -> None:

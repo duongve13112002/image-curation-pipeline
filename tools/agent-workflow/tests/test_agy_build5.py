@@ -184,7 +184,7 @@ def _spy_launch(monkeypatch: pytest.MonkeyPatch, events: list[str], fail: bool =
 def test_a_command_turn_holds_one_slot_from_before_agy_until_after_the_drain(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    b = B1.Build(tmp_path, monkeypatch)  # the tracked agy-dev grant
+    b = B1.Build(tmp_path, monkeypatch, dev_command=B1.GRANT)  # decision 560: the test-only grant
     events = b.w.slot_events
     _spy_launch(monkeypatch, events)
     release = b.w.slot.release
@@ -206,7 +206,7 @@ def test_a_command_turn_holds_one_slot_from_before_agy_until_after_the_drain(
 def test_an_interrupted_command_turn_still_releases_the_slot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    b = B1.Build(tmp_path, monkeypatch)
+    b = B1.Build(tmp_path, monkeypatch, dev_command=B1.GRANT)
     _spy_launch(monkeypatch, b.w.slot_events, fail=True)
     with pytest.raises(KeyboardInterrupt):
         b.turn()
@@ -216,7 +216,7 @@ def test_an_interrupted_command_turn_still_releases_the_slot(
 def test_a_slot_the_root_cannot_take_refuses_the_turn_before_agy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    b = B1.Build(tmp_path, monkeypatch)
+    b = B1.Build(tmp_path, monkeypatch, dev_command=B1.GRANT)
     b.w.slot.refuse = True
     _spy_launch(monkeypatch, b.w.slot_events)
     with pytest.raises(SystemExit, match="test slot"):

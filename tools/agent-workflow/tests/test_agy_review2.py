@@ -35,8 +35,11 @@ AW, ab, guard = B1.AW, B1.ab, B1.guard
 
 def test_every_command_role_needs_the_shell_and_bypass_cases() -> None:
     roles = ab.load_agy_config()["roles"]
-    for name in ("agy-retest", "agy-dev"):
-        assert ab.WRITE_COMMAND_CASES <= ab.required_cases(roles[name]["tools"]), name
+    # the tracked builder ships its command off (decision 560): switch the test grant on
+    dev_on = {**roles["agy-dev"]["tools"], "run_command": B1.GRANT}
+    for name, tools in (("agy-retest", roles["agy-retest"]["tools"]), ("agy-dev", dev_on)):
+        assert ab.WRITE_COMMAND_CASES <= ab.required_cases(tools), name
+    assert not ab.WRITE_COMMAND_CASES & ab.required_cases(roles["agy-dev"]["tools"])
     assert not ab.WRITE_COMMAND_CASES & ab.required_cases(roles["agy-review"]["tools"])
 
 
@@ -185,6 +188,9 @@ def _readonly(prefix: str) -> dict[str, Any]:
         ".venv/Scripts/python.exe -B tools/agent-workflow/test_slot.py -- .venv/Scripts/python.exe -m pytest",
         ".venv/bin/python -B tools/agent-workflow/TEST_SLOT.PY -- .venv/bin/python -m pytest",
         "@venv_python -B @test_slot -- @venv_python -m pytest",
+        # code review 3 (P3): a drive-qualified word names the limiter relative to that drive's cwd
+        "@venv_python -B C:test_slot.py -- @venv_python -m pytest",
+        "@venv_python -B c:TEST_SLOT.PY -- @venv_python -m pytest",
     ],
 )
 def test_no_command_role_names_the_test_limiter(tmp_path: Path, prefix: str) -> None:
@@ -197,9 +203,10 @@ def test_no_command_role_names_the_test_limiter(tmp_path: Path, prefix: str) -> 
 
 def test_tracked_retest_runs_the_contained_prefix_without_a_limiter() -> None:
     retest = ab.load_agy_config()["roles"]["agy-retest"]["tools"]["run_command"]
-    dev = ab.load_agy_config()["roles"]["agy-dev"]["tools"]["run_command"]
-    assert retest["prefixes"] == dev["prefixes"]
+    # decision 560: the contained prefix is `agy-retest`'s shipped form and the builder's test constant
+    assert retest["prefixes"] == B1.GRANT["prefixes"]
     assert not any("test_slot" in p for p in retest["prefixes"])
+    assert ab.load_agy_config()["roles"]["agy-dev"]["tools"]["run_command"]["prefixes"] == []
 
 
 # F2 part (2): file tools wait while a command runs -------------------------------------------------------------
@@ -231,6 +238,50 @@ def test_a_file_tool_is_denied_while_a_command_image_lives_in_the_job(
     guard.no_live_command(policy)
     monkeypatch.setattr(guard, "job_images", unknown)
     guard.no_live_command({"tools": {"run_command": {"prefixes": []}}})
+
+
+class _Kernel32:
+    """Test double (labelled): a kernel32 whose Job query fills a canned list, so the fail-closed branches of
+    `job_images` run without a real Job (code review 3, P3-3). Not live evidence."""
+
+    def __init__(self, assigned: int, listed: int, ok: bool = True, opens: bool = False) -> None:
+        self.state = (assigned, listed, ok, opens)
+
+        def query(_job: Any, _cls: int, ref: Any, _size: int, _ret: Any) -> int:
+            ids = ref._obj
+            ids.assigned, ids.listed = self.state[0], self.state[1]
+            for index in range(min(self.state[1], 4)):
+                ids.ids[index] = 4242 + index  # never this process's PID
+            return int(self.state[2])
+
+        self.QueryInformationJobObject = query
+        self.OpenProcess = lambda *_a: 7 if self.state[3] else 0
+        self.QueryFullProcessImageNameW = lambda *_a: 0
+        self.CloseHandle = lambda *_a: 1
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows Job query")
+@pytest.mark.parametrize(
+    "kernel, match",
+    [
+        (_Kernel32(0, 0, ok=False), "job query failed"),
+        # an unqueryable member: a command may hide behind it
+        (_Kernel32(1, 1, opens=False), "cannot be queried"),
+        # a list cut at MAX_JOB_PIDS (assigned > listed): the members past the cut are unknown
+        (_Kernel32(guard.MAX_JOB_PIDS + 1, guard.MAX_JOB_PIDS, opens=True), "truncated"),
+        (_Kernel32(3, 2, opens=False), "truncated"),
+        # a member whose image cannot be read
+        (_Kernel32(1, 1, opens=True), "no readable image"),
+    ],
+)
+def test_the_job_query_fails_closed(
+    monkeypatch: pytest.MonkeyPatch, kernel: _Kernel32, match: str
+) -> None:
+    import ctypes
+
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *_a, **_k: kernel, raising=False)
+    with pytest.raises(guard.Denied, match=match):
+        guard.job_images()
 
 
 @pytest.mark.skipif(
