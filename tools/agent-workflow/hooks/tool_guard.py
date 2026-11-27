@@ -35,6 +35,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import guard_config as gc
+import no_window
 import process_guard as pg
 import shell_targets as st
 import tool_health as th
@@ -520,6 +521,7 @@ def _git_alias(ctx: Context, name: str) -> tuple[str | None, str | None]:
             capture_output=True,
             timeout=ctx.cfg["git_timeout_seconds"],
             check=False,
+            creationflags=no_window.creationflags(),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return None, type(exc).__name__
@@ -818,6 +820,7 @@ def _head_sha(repo: Path, timeout: int) -> str | None:
             capture_output=True,
             timeout=timeout,
             check=False,
+            creationflags=no_window.creationflags(),
         )
     except (OSError, subprocess.TimeoutExpired):
         return None

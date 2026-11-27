@@ -422,6 +422,7 @@ def test_builder_start_needs_a_passing_matrix_record(
     for bad in (
         {**good, "cases": failed},
         {**good, "tool_sha256": {**good["tool_sha256"], "test_slot.py": "0" * 64}},
+        {**good, "tool_sha256": {**good["tool_sha256"], "hooks/no_window.py": "0" * 64}},
         {**good, "agy_version": "0.0.0"},
     ):
         record.write_text(json.dumps(bad), encoding="utf-8")

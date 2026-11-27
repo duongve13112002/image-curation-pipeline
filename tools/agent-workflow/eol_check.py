@@ -14,13 +14,27 @@ Standard library only (also imported by hooks/tool_monitor.py, which runs with `
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import os
 import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
+
+def _load_no_window() -> Any:
+    """hooks/no_window.py, the shared hidden-console `creationflags` (decision 562); loaded by path."""
+    path = Path(__file__).resolve().parent / "hooks" / "no_window.py"
+    spec = importlib.util.spec_from_file_location("no_window", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+no_window = _load_no_window()
 ROOT = Path(__file__).resolve().parents[2]
 BAD_ENDINGS = ("crlf", "mixed")  # git ls-files --eol states (protocol-bound)
 
@@ -62,7 +76,13 @@ def ls_eol(
         command.append("-m")
     if paths is not None:
         command += ["--", *(f":(literal){p}" for p in paths)]
-    proc = subprocess.run(command, capture_output=True, timeout=timeout, check=False)
+    proc = subprocess.run(
+        command,
+        capture_output=True,
+        timeout=timeout,
+        check=False,
+        creationflags=no_window.creationflags(),
+    )
     if proc.returncode != 0:
         raise subprocess.SubprocessError(
             proc.stderr.decode("utf-8", "replace").strip()[:200] or "git failed"

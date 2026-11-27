@@ -39,6 +39,19 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any
 
+
+def _load_no_window() -> Any:
+    """hooks/no_window.py, the shared hidden-console `creationflags` (decision 562); loaded by path."""
+    path = Path(__file__).resolve().parent / "no_window.py"
+    spec = importlib.util.spec_from_file_location("no_window", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+no_window = _load_no_window()
 ROOT = Path(__file__).resolve().parents[3]
 STATE = Path(os.environ.get("AGENT_WORKFLOW_STATE_DIR") or ROOT / ".tmp" / "pm-state")
 NOTE_NAME = "pm-continuation.md"
@@ -199,6 +212,7 @@ def run_git(args: list[str], deadline: float) -> tuple[str | None, str]:
             errors="replace",
             timeout=remaining,
             check=False,
+            creationflags=no_window.creationflags(),
             stdin=subprocess.DEVNULL,
             env={**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"},
         )

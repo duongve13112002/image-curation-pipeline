@@ -22,6 +22,19 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, NoReturn
 
+
+def _load_no_window() -> Any:
+    """hooks/no_window.py, the shared hidden-console `creationflags` (decision 562); loaded by path."""
+    path = Path(__file__).resolve().parent / "hooks" / "no_window.py"
+    spec = importlib.util.spec_from_file_location("no_window", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+no_window = _load_no_window()
 HERE = Path(__file__).resolve().parent
 CONFIG = HERE / "codex_profiles.json"
 # artifact-bound: the lock directory of the limiter below the project root, not its parent, which holds `max`;
@@ -1258,6 +1271,7 @@ def startup_check(
                 env=dict(env),
                 cwd=str(outer_cwd or cwd),
                 stdin=subprocess.DEVNULL,
+                creationflags=no_window.creationflags(),
             )
         except (OSError, subprocess.SubprocessError) as exc:
             refuse(

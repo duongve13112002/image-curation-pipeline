@@ -10,12 +10,27 @@ which note is meant.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import re
 import subprocess
 import sys
 from collections import defaultdict
 from pathlib import Path
+from typing import Any
 
+
+def _load_no_window() -> Any:
+    """hooks/no_window.py, the shared hidden-console `creationflags` (decision 562); loaded by path."""
+    path = Path(__file__).resolve().parent / "hooks" / "no_window.py"
+    spec = importlib.util.spec_from_file_location("no_window", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+no_window = _load_no_window()
 NOTE_NAME = re.compile(r"^N(\d+)([a-z]?)-.*\.md$")
 DECISION_ROW = re.compile(r"^\|\s*(\d+[a-z]?)\s*\|")
 
@@ -43,7 +58,12 @@ def duplicate_decisions(index_text: str) -> dict[str, list[int]]:
 def _git_lines(root: Path, *args: str) -> set[str] | None:
     try:
         done = subprocess.run(
-            ["git", "-C", str(root), *args], capture_output=True, text=True, check=True, timeout=60
+            ["git", "-C", str(root), *args],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=60,
+            creationflags=no_window.creationflags(),
         )
     except (OSError, subprocess.SubprocessError):
         return None
