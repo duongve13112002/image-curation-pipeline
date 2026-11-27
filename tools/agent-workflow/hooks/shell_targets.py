@@ -22,6 +22,7 @@ from typing import NamedTuple
 
 # Sibling module: `python -I` leaves the script directory off sys.path.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import no_window
 import process_guard as pg
 
 Word = pg.Word
@@ -1955,6 +1956,7 @@ class PathPolicy:
                 capture_output=True,
                 timeout=self.git_timeout,
                 check=False,
+                creationflags=no_window.creationflags(),
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             return -1, type(exc).__name__.encode()

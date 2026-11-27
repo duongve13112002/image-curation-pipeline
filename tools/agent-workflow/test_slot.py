@@ -25,6 +25,7 @@ docs/note/N186). Linux is unchanged.
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import shutil
 import stat
@@ -34,6 +35,20 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+
+
+def _load_no_window() -> Any:
+    """hooks/no_window.py, the shared hidden-console `creationflags` (decision 562); loaded by path."""
+    path = Path(__file__).resolve().parent / "hooks" / "no_window.py"
+    spec = importlib.util.spec_from_file_location("no_window", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+no_window = _load_no_window()
 
 ROOT = Path(__file__).resolve().parents[2]
 # artifact-bound: the slot directory holding `max`; Codex workers may NOT write it (they could change the limit)
@@ -295,6 +310,16 @@ def _prepare(command: list[str]) -> tuple[list[str], dict[str, str]]:
     return ([found, *command[1:]] if found else command), env
 
 
+def _inheritable(stream: Any) -> Any:
+    """`stream` when it has an OS handle to pass to the child, else None (inherit): a replaced stream without
+    one (pytest's stdin, pythonw's None) raises `io.UnsupportedOperation`, an `OSError`, from `fileno()`."""
+    try:
+        stream.fileno()
+    except (AttributeError, OSError, ValueError):
+        return None
+    return stream
+
+
 def main(argv: list[str]) -> int:
     if "--" not in argv or argv.index("--") == len(argv) - 1:
         print("usage: test_slot.py -- <command> [args...]", file=sys.stderr)
@@ -313,7 +338,15 @@ def main(argv: list[str]) -> int:
     slot = _acquire()
     previous_mode = _suppress_error_dialogs()
     try:
-        return subprocess.call(command, env=env)
+        # Explicit streams: a hidden-console child with no redirection would write into its own console (lost).
+        return subprocess.call(
+            command,
+            env=env,
+            stdin=_inheritable(sys.stdin),
+            stdout=_inheritable(sys.stdout),
+            stderr=_inheritable(sys.stderr),
+            creationflags=no_window.creationflags(),
+        )
     except OSError as exc:  # no such program: say so and give the slot back (shell convention 127)
         print(f"test_slot: cannot run {command[0]!r}: {exc}", file=sys.stderr)
         return 127

@@ -27,6 +27,19 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+
+def _load_no_window() -> Any:
+    """hooks/no_window.py, the shared hidden-console `creationflags` (decision 562); loaded by path."""
+    path = Path(__file__).resolve().parent / "hooks" / "no_window.py"
+    spec = importlib.util.spec_from_file_location("no_window", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+no_window = _load_no_window()
 HERE = Path(__file__).resolve().parent
 TRACKED_CONFIG = HERE / "agy_profiles.json"
 GUARD = HERE / "hooks" / "agy_guard.py"
@@ -305,6 +318,7 @@ def check_version(exe: str, tested: str, runner: Any = subprocess.run) -> None:
         timeout=60,
         encoding="utf-8",
         errors="replace",
+        creationflags=no_window.creationflags(),
     )
     found = VERSION.search(done.stdout or "")
     if done.returncode != 0 or not found or found.group(0) != tested:

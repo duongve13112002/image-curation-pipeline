@@ -58,7 +58,21 @@ CI_WATCH_GLOB = (
 )
 STATE_FILE = "pm-invariants.json"
 READS_DIR = "pm-invariants-reads"
-WINDOWS_NO_WINDOW = 0x08000000  # CREATE_NO_WINDOW (protocol-bound)
+
+
+def _load_no_window() -> Any:
+    """hooks/no_window.py, the shared hidden-console `creationflags` (decision 562); loaded by path."""
+    path = HERE / "no_window.py"
+    spec = importlib.util.spec_from_file_location("no_window", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+no_window = _load_no_window()
+WINDOWS_NO_WINDOW = no_window.CREATE_NO_WINDOW  # protocol-bound value, owned by hooks/no_window.py
 
 Processes = Callable[[int], "list[str] | None"]
 
@@ -245,10 +259,13 @@ def names_project(line: str, identity: Identity) -> bool:
 
 
 def _run_lines(argv: list[str], timeout: int) -> list[str] | None:
-    flags = WINDOWS_NO_WINDOW if sys.platform == "win32" else 0
     try:
         proc = subprocess.run(
-            argv, capture_output=True, timeout=timeout, check=False, creationflags=flags
+            argv,
+            capture_output=True,
+            timeout=timeout,
+            check=False,
+            creationflags=no_window.creationflags(),
         )
     except (OSError, subprocess.TimeoutExpired):
         return None

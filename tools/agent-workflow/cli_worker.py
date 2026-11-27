@@ -168,6 +168,20 @@ def sibling(name: str) -> Any:
     return module
 
 
+def _load_no_window() -> Any:
+    """hooks/no_window.py, the shared hidden-console `creationflags` (decision 562); loaded by path."""
+    path = HOOKS / "no_window.py"
+    spec = importlib.util.spec_from_file_location("no_window", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+no_window = _load_no_window()
+
+
 def venv_python() -> str:
     exe = ROOT / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     if not exe.is_file():
@@ -733,7 +747,11 @@ def kill_tree(pid: int, created: float | None) -> bool:
     if created is None or process_state(pid, created) != ALIVE:
         return False
     if sys.platform == "win32":
-        subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)], capture_output=True)
+        subprocess.run(
+            ["taskkill", "/T", "/F", "/PID", str(pid)],
+            capture_output=True,
+            creationflags=no_window.creationflags(),
+        )
     else:
         with contextlib.suppress(OSError):
             os.killpg(pid, signal.SIGKILL)
@@ -1384,6 +1402,8 @@ def launch_turn(
                 stderr=err,
                 stdin=stdin,
                 start_new_session=os.name != "nt",
+                # Every backend's turn starts here: a hidden console its cmd, node and hook children inherit.
+                creationflags=no_window.creationflags(),
             )
             created = own_start(proc.pid)
             recorded: dict[str, Any] = {"worker_pid": proc.pid}

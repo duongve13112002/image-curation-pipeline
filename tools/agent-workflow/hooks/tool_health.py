@@ -23,6 +23,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import guard_config as gc
+import no_window
 
 # Windows: a reader can hold the file open for a moment (as precompact_snapshot).
 REPLACE_ATTEMPTS = 40
@@ -197,6 +198,7 @@ def probe(cfg: dict[str, Any]) -> str | None:
             timeout=tb["probe_timeout_seconds"],
             check=False,
             stdin=subprocess.DEVNULL,
+            creationflags=no_window.creationflags(),
         )
     except subprocess.TimeoutExpired:
         return f"probe of {shell} timed out after {tb['probe_timeout_seconds']} s"

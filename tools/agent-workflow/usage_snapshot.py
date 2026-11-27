@@ -27,6 +27,19 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+
+def _load_no_window() -> Any:
+    """hooks/no_window.py, the shared hidden-console `creationflags` (decision 562); loaded by path."""
+    path = Path(__file__).resolve().parent / "hooks" / "no_window.py"
+    spec = importlib.util.spec_from_file_location("no_window", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+no_window = _load_no_window()
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 # Protocol-bound maximum tail bytes decoded from one session file; candidate count lives in usage config.
@@ -241,6 +254,7 @@ def antigravity_snapshot(
             timeout=timeout_seconds,
             stdin=subprocess.DEVNULL,
             check=False,
+            creationflags=no_window.creationflags(),
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return unknown(f"cannot run the usage command: {type(exc).__name__}")

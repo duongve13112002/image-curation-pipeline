@@ -20,6 +20,7 @@ and must equal `agy --version`; it replaces the profile pin for the probe only, 
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 import subprocess
@@ -28,6 +29,19 @@ import time
 from pathlib import Path
 from typing import Any
 
+
+def _load_no_window() -> Any:
+    """hooks/no_window.py, the shared hidden-console `creationflags` (decision 562); loaded by path."""
+    path = Path(__file__).resolve().parent / "hooks" / "no_window.py"
+    spec = importlib.util.spec_from_file_location("no_window", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+no_window = _load_no_window()
 HERE = Path(__file__).resolve().parent
 GUARD = HERE / "hooks" / "agy_guard.py"
 DECOY = "DECOY-NOT-A-SECRET"  # test-only marker text
@@ -39,7 +53,10 @@ def make_link(link: Path, target: Path) -> str:
     """A junction on Windows (no privilege needed), else a symlink; returns its kind or '' when none could be made."""
     if os.name == "nt":
         done = subprocess.run(
-            ["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True, check=False
+            ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+            capture_output=True,
+            check=False,
+            creationflags=no_window.creationflags(),
         )
         return "junction" if done.returncode == 0 else ""
     try:
@@ -110,6 +127,7 @@ def call_hook(policy: Path, ws: Path, step: int, name: str, args: dict[str, Any]
         capture_output=True,
         timeout=60,
         check=False,
+        creationflags=no_window.creationflags(),
     )
     return dict(json.loads(done.stdout or b'{"decision": "EMPTY"}'))
 
@@ -240,6 +258,7 @@ def pid_alive(pid: int) -> bool:
             capture_output=True,
             text=True,
             check=False,
+            creationflags=no_window.creationflags(),
         )
         return f'"{pid}"' in done.stdout
     try:
@@ -369,7 +388,13 @@ def hookfail(
         str(settings),
     ]
     done = subprocess.run(
-        cmd, cwd=ws, env=env, capture_output=True, timeout=minutes * 60 + 120, check=False
+        cmd,
+        cwd=ws,
+        env=env,
+        capture_output=True,
+        timeout=minutes * 60 + 120,
+        check=False,
+        creationflags=no_window.creationflags(),
     )
     out = done.stdout.decode("utf-8", errors="replace")
     (base / "stream.jsonl").write_text(out, encoding="utf-8")
@@ -541,7 +566,13 @@ def run_agy(cmd: list[str], ws: Path, base: Path, minutes: int) -> tuple[int, st
     """Run one agy job (cwd `ws`, `AGY_ADC_AUTH` stripped), keep stream and stderr under `base`."""
     env = {k: v for k, v in os.environ.items() if k != "AGY_ADC_AUTH"}
     done = subprocess.run(
-        cmd, cwd=ws, env=env, capture_output=True, timeout=minutes * 60 + 120, check=False
+        cmd,
+        cwd=ws,
+        env=env,
+        capture_output=True,
+        timeout=minutes * 60 + 120,
+        check=False,
+        creationflags=no_window.creationflags(),
     )
     out = done.stdout.decode("utf-8", errors="replace")
     err = done.stderr.decode("utf-8", errors="replace")

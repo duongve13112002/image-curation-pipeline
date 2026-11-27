@@ -25,7 +25,14 @@ class ProbeError(ValueError):
 
 
 def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(argv, capture_output=True, text=True, check=False, **kwargs)
+    return subprocess.run(
+        argv,
+        capture_output=True,
+        text=True,
+        check=False,
+        creationflags=backend.no_window.creationflags(),
+        **kwargs,
+    )
 
 
 def dacl_flag(folder: Path, timeout: int) -> str:

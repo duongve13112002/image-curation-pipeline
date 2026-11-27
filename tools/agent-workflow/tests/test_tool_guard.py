@@ -783,7 +783,13 @@ def test_top_level_crash_does_not_lock_the_session(tmp_path: Path) -> None:
     """An import failure exits 1, which Claude Code treats as non-blocking: the tool call goes ahead."""
     hooks = tmp_path / "a" / "b" / "c" / "hooks"
     hooks.mkdir(parents=True)
-    for name in ("tool_guard.py", "guard_config.py", "process_guard.py", "tool_health.py"):
+    for name in (
+        "tool_guard.py",
+        "guard_config.py",
+        "no_window.py",
+        "process_guard.py",
+        "tool_health.py",
+    ):
         shutil.copy(HOOKS / name, hooks / name)
     (hooks / "shell_targets.py").write_text("raise ImportError('injected')\n", encoding="utf-8")
     proc = subprocess.run(

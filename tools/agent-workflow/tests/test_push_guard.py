@@ -562,6 +562,7 @@ def test_prepush_mark_script_runs_standalone_in_a_copied_tree(proj: Path, tmp_pa
     (tools / "hooks").mkdir(parents=True)
     shutil.copy(SCRIPT, tools / "prepush_mark.py")
     shutil.copy(Path(gc.__file__), tools / "hooks" / "guard_config.py")
+    shutil.copy(Path(gc.__file__).with_name("no_window.py"), tools / "hooks" / "no_window.py")
     shutil.copy(gc.DEFAULT_PATH, tools / "guard_config.json")
     proc = subprocess.run(
         [sys.executable, "-B", "-I", str(tools / "prepush_mark.py"), str(proj)],

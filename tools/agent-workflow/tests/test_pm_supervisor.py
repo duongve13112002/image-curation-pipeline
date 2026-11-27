@@ -27,7 +27,8 @@ WAIT_SECONDS = 90
 def tree(tmp_path: Path) -> Path:
     tools = tmp_path / "tools" / "agent-workflow"
     tools.mkdir(parents=True)
-    for name in ("pm-supervisor.ps1", "cli_worker.py"):
+    (tools / "hooks").mkdir()
+    for name in ("pm-supervisor.ps1", "cli_worker.py", "hooks/no_window.py"):
         shutil.copy2(TOOLS / name, tools / name)
     (tmp_path / ".tmp" / "pm-state").mkdir(parents=True)
     return tmp_path
