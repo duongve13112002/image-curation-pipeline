@@ -32,6 +32,7 @@ from .inputs import (
     files_by_occurrence,
     one_build,
 )
+from .label_exclusions import VlmLabelExclusions
 from .pairs import (
     KEYWORD_SCORER,
     REFERENCE_HEAD,
@@ -364,6 +365,17 @@ def load_cal_inputs(
                 truth[sid].keys(),
                 gold_copies(loaded[sid].labels, files_by_occurrence(files[sid])),
             )
+    exclusions: VlmLabelExclusions | None = None
+    if vlm and s.vlm_label_exclusions_file is not None and s.keyword_compare is not None:
+        from curation.ground_truth.vlm_label_exclusions import ExclusionError, read_exclusions
+
+        try:
+            x_rows, x_record = read_exclusions(store, s.vlm_label_exclusions_file, s.keyword_compare)
+            exclusions = VlmLabelExclusions(
+                s.vlm_label_exclusions_file, x_rows, x_record["digest"], s.keyword_compare
+            )
+        except ExclusionError as exc:
+            raise FitInputError(f"fit.vlm_label_exclusions.file: {exc}") from exc
     if router:
         data.pairs = []
         models = {t[4] for t in tables.values()}
@@ -534,7 +546,7 @@ def load_cal_inputs(
                 finally:
                     other.close(run_id)
             run_rows, run_counts[entry_id] = vlm_rows(
-                calls, truth, keywords_of, data.roles, s.vlm_kind_groups, scoped or None
+                calls, truth, keywords_of, data.roles, s.vlm_kind_groups, scoped or None, exclusions
             )
             per_run.append((entry_id, run_rows))
         data.vlm, merged = merge_runs(per_run)
@@ -553,4 +565,6 @@ def load_cal_inputs(
         }
     if user_table is not None:
         info["user_verdicts"] = user_table.report(list(scoped.values()))
+    if exclusions is not None:
+        info["vlm_label_exclusions"] = exclusions.report()
     return data

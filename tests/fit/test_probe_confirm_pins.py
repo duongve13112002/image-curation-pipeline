@@ -37,8 +37,10 @@ PIN_CALIBRATOR_POSIX = "sha256:602fbad4f7b333bb1b8149b15e0e7dc99ddc535ac587a088f
 # the whole-profile hash and the FIT stage view (`fit.**` is read by FIT alone); no S0-S9 stage view moves.
 # Merge of main a804c232 into T-GPUSTART (was e1bbb953... on main): the four GPU worker lifecycle keys
 # (`reads.UNHASHED_CLOCKS`) move the whole-profile hash only; PIN_STAGE_INPUTS is unchanged
-PIN_CONFIG_HASH = "sha256:4034b2728065f3dab8d217bb6c26f9e1445d0db8ce3f169d5bb66ddd5055515e"
-PIN_STAGE_INPUTS = "sha256:c03998f3ddf40001963698fca48b6a7ec742635093ac72d001ea71e348c432ad"
+# T-KWREFIT re-pin (was 4034b272... and c03998f3...): the new fit-only key `fit.vlm_label_exclusions` moves the whole-profile
+# hash and the FIT stage view; the same profile with only that key removed gives the old values (.tmp/T-KWREFIT/pins.py)
+PIN_CONFIG_HASH = "sha256:272a3a6b47438a1f9f61dfdd105323af7478218f277d6deb540b7aac7babea91"
+PIN_STAGE_INPUTS = "sha256:44bc019e558ef2ceb8394e06b9eb6e63c31e3b49874d63756897bd0206219595"
 
 
 def _sha(data: bytes) -> str:

@@ -222,6 +222,17 @@ def render_markdown(
             "is `label_source` `user_verdict` (router pairs) or population `user_verdict` (VLM rows) and no longer rests "
             "on the construction or pessimistic assumption; the other negatives are still unchecked"
         )
+    exclusions = info.get("vlm_label_exclusions")
+    if isinstance(
+        exclusions, Mapping
+    ):  # T-KWREFIT (decisions 552, 561): keyword rows whose gold label is wrong
+        out.append(
+            f"- VLM label exclusions (R-007; agent judgements, never user verdicts) from table `{exclusions.get('file')}` "
+            f"(digest `{exclusions.get('digest')}`): {exclusions.get('rows')} rows, {exclusions.get('used')} keyword rows "
+            "left out of the VLM fit (counted `excluded_ground_truth_error` in the VLM row counts); unused "
+            f"{json.dumps(exclusions.get('unused', []), sort_keys=True, ensure_ascii=False)}. Test-split rows are never "
+            "left out; a user verdict on the same pair wins"
+        )
     scope = info.get("confirm_scope")
     if isinstance(
         scope, Mapping
