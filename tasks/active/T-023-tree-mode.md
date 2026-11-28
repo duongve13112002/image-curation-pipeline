@@ -174,3 +174,30 @@ Rows updated above: health/reference tolerance (F4 corrected), wire settings bef
 Behaviour change to note: `VlmClient` now runs its request checks before reading key files (before: key files first), so a profile that is wrong in both places reports the request error first.
 
 Noticed, not done: the S7/`concept_context`/aesthetic gaps above (PM files them); `answer_modes.py:3` still names `VlmClient._initial_plan`, which now delegates to the module function (accurate, not updated).
+
+## Item 3 smoke run (R-006, R-031, R-040)
+
+Run of 2026-11-29 on main `6c0f5fd6`, dev GPU, 0 paid calls, user go = decision 603 (smoke overlay only). `.venv` python of the main checkout, `PYTHONPATH` = `src`, `PYTHONNOUSERSITE=1`, `PYTHONDONTWRITEBYTECODE=1`.
+
+### Step 0 (user-approved scope, decision 603; continuing without stopping)
+
+Unknowns: none blocks; the plan (lines 42-80) and decision 603 settle overlay values, the two timeouts (30, 300), budget 60 and the commands. Plan: (1) overlay and gate; (2) preflight, `score` (S3 must be rebuilt, the old data root is gone), server, run 1 (budget stop), 5-pair review, budget raise, run 2 (Ctrl-C), run 3 (resume), run 4 (unchanged rerun); (3) teardown, VRAM, report. Finish line: gate passes; run 1 `not_run` exit 4; run 3 `done` with "N committed before" > 0; run 4 `resumed` with 0 requests; VRAM back to baseline; no process of mine alive.
+
+### Overlay and gate
+
+- Overlay `configs/curation.dev.tree-smoke.yaml` (new; the plan's values, `extends: ../.tmp/T-RCON-SMOKE/rc.yaml`, plus `runtime.teardown_timeout_s: 30` and `storage.map_timeout_s: 300` of decision 603). One value added beyond the plan and the two timeouts: `vlm.backends.main.model.revision: e87f176479d0855a907a41277aca2f8ee7a09523` (class `test-only`/smoke; reason: the base smoke profile carries the load-only `rev-test`, which would mislabel the served model; the value is the repo sha of unsloth/Qwen3.5-4B-GGUF copied from `.tmp/T-RCON-SMOKE/rc-route.yaml`, T-022a download record). `apply.journal` is accepted by the schema (kept).
+- Step 0 check: `python -B -m curation.profile configs/curation.dev.tree-smoke.yaml --project-root . --mode tree`: exit 0, "accepted at tree level: ready profile, hash sha256:a00fa55f...".
+- `run_approval_gate.py record --run t023-tree-smoke --profile configs/curation.dev.tree-smoke.yaml --approved-by "28/11 21:5x, decision 603, the user's words: Tui accept nha"`: recorded 1094 keys; `check`: "1094 keys compared ... 0 difference(s), 0 approved, 0 NOT approved", exit 0.
+- `gpu_preflight` does not exist in this repository (no such file); `nvidia-smi` stands in.
+- Preflight (before any job): GPU 0 RTX 5070 Laptop 0 MiB used of 8151, no compute apps; port 8089 free; no `llama-server` process. `verify_models.py` on the overlay: RESULT PASS (7 models OK).
+
+### Jobs (logs under `runs/t023-tree-smoke/`)
+
+- `score` run `t023-score-1` (PID 31648, sampler `score-1.vram.txt`): S0-S5 done, exit 4 (the expected not_run filters); S3 concepts `done`, `folder_src: keywords from text_file 34`; VRAM baseline 0, peak 2974 MiB, back to 0 after exit. Data root `data/t023-tree-smoke/work` rebuilt.
+- `llama-server` (PID 13024, plan step 3 flags, `/health` 200): resident 3232 MiB (baseline 0). Gate `check` before it: 0 differences, exit 0.
+- **Run 1 `t023-tree-1` (PID 15300): REFUSED, exit not 0, before any storage open: `refused: VlmConfigError: vlm.image_resample: holds the sentinel 'design_required' (decided by the implementing task with evidence)`** (`tree-1.err.log`; `tree-1.out.log` empty). 0 requests reached the server (0 `chat/completions` lines in its logs). Cause: `VlmSettings.from_config` (`src/curation/vlm/settings.py:194`, `_resample` at `:341`) is built for the tree role and demands the image-only key `vlm.image_resample`, which neither the plan's overlay nor `configs/curation.dev.example.yaml`/the base smoke profile set (`rc-route.yaml` sets `image_resample: LANCZOS`, "value of the T-022a scratch profiles; unfitted key"). The tree sends text only, so the refusal is either a plan omission (overlay lacks a value) or a `tree`-mode defect (an image-only key refused in a text-only mode). Not decided here.
+- Stopped as briefed (first refusal). Not added: `vlm.image_resample` in the overlay. Reason: it is a value outside decision 603 and the plan; adding it changes the profile the gate recorded, and I may not extend the user's approval (`record --replace` / `approve` need the user's words). Minimal fix for the PM to authorize, either (a) overlay `vlm.image_resample: LANCZOS` (smoke value, as `rc-route.yaml`), then `record --replace` or `approve --key /vlm/image_resample` under the user's words, rerun from run 1 (S3 data and the server steps stay valid); or (b) a source change so `tree` does not require image-only VLM keys (a separate task, `reads.MODES["tree"]` / `VlmSettings`).
+- Teardown: `llama-server` stopped by PID 13024, sampler 31004 ended (`tree-vram.txt` peak 3232 MiB), no process of mine alive (PIDs 13024, 31004, 15300, 31648 checked); `nvidia-smi` 0 MiB, no compute apps; port 8089 only `TIME_WAIT` from the closed health probe, no listener.
+- Not run (blocked by the refusal): 5-pair review, budget raise, run 2 (Ctrl-C), run 3 (resume), run 4 (unchanged rerun), every contradiction/requests-per-second figure.
+- Config sweep for the new overlay: `tests/fit/test_fit_header.py tests/profile/test_t_qwen8b_profile.py tests/profile/test_config_key_effect.py` (the two that glob `configs/curation.dev*.yaml`, plus key effect) through `test_slot.py`, `-n 2`, basetemp `.tmp/t023s1/b`: 43 passed in 180.7 s; basetemp removed. Digest pins, `test_evidence_hash_scopes`: not run (no source change); `test_json_depth`: absent.
+- Changed files: `configs/curation.dev.tree-smoke.yaml` (new), this section. New data: `data/t023-tree-smoke/work` (score), `runs/t023-tree-smoke/*`, `.tmp/pm-state/approvals/t023-tree-smoke.json`. No Git write, no `.secrets/` access, 0 paid calls.
