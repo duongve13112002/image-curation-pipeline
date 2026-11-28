@@ -1,6 +1,6 @@
 """T-AGYACLFIX: the workspace DACL restore must not leave inherited ACEs the before DACL lacked.
 
-Root cause (measured, docs/note/acl-restore-reinheritance.md): the restore is one code path for every outcome
+Root cause (measured, docs/note/N222-win32-dacl-reinheritance-on-restore.md): the restore is one code path for every outcome
 (`restore_turn_acl`, `recover_turn_acl`; both call `WinDacl.remove`). When the workspace DACL is not auto-inherited
 (a folder DACL without the `AI` control flag whose inherited ACEs are stored without the `ID` flag), the removal's
 `SetNamedSecurityInfoW` write re-inherits the parent's ACEs into it. `settle_dacl` writes the recorded before DACL
@@ -13,8 +13,11 @@ measurement shows. `test_real_*` are the Windows-only tests on a scratch folder 
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
+import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -42,7 +45,13 @@ TRAVERSE = f"(A;;0x100020;;;{SID})"
 # ACEs as the measurement shows them (mxt12): explicit copies without the inherited flag, inherit-only generic ones
 EXPLICIT = ["(D;OICI;FA;;;S-1-5-21-1)", TRAVERSE, "(A;;FA;;;BA)", "(A;;FA;;;SY)"]
 INHERIT_ONLY = ["(A;OICIIOID;GA;;;BA)", "(A;OICIIOID;GA;;;SY)"]
-RE_INHERITED = ["(D;OICIID;FA;;;S-1-5-21-1)", "(A;ID;FA;;;BA)", "(A;ID;FA;;;SY)"]
+# T-AGYACLFIX2 (changed): the double's re-inherited ACEs are allows only. The new exact rule refuses an inherited deny the
+# folder holds now and `before` lacks (the old double added `(D;OICIID;FA;;;S-1-5-21-1)` here and reset it away)
+RE_INHERITED = ["(A;ID;FA;;;BA)", "(A;ID;FA;;;SY)"]
+PARENT_DENY = (
+    "(D;OICIID;FA;;;S-1-5-21-1)"  # the inherited twin of EXPLICIT[0] `(D;OICI;FA;;;S-1-5-21-1)`
+)
+FOREIGN_DENY = "(D;OICIID;FA;;;S-1-5-21-7)"  # an inherited deny with no explicit twin in EXPLICIT
 
 
 class LegacyDacl:
@@ -50,10 +59,17 @@ class LegacyDacl:
     DACL is not auto-inherited (header `D:`), as measured; `reset` writes a DACL back verbatim."""
 
     def __init__(
-        self, aces: list[str], header: str = "D:", fail_reset: bool = False, foreign: str = ""
+        self,
+        aces: list[str],
+        header: str = "D:",
+        fail_reset: bool = False,
+        foreign: str = "",
+        on_remove: Callable[[], None] | None = None,
+        re_inherited: list[str] | None = None,
     ) -> None:
+        self.re_inherited = RE_INHERITED if re_inherited is None else list(re_inherited)
         self.header, self.aces = header, list(aces)
-        self.fail_reset, self.foreign = fail_reset, foreign
+        self.fail_reset, self.foreign, self.on_remove = fail_reset, foreign, on_remove
         self.calls: list[str] = []
 
     def sddl(self, path: str) -> str:
@@ -76,10 +92,12 @@ class LegacyDacl:
         if self.header == "D:":  # not auto-inherited: SetNamedSecurityInfoW re-inherits and sets AI
             explicit = [a for a in self.aces if not ab._ace_inherited(a)]
             inherited = [a for a in self.aces if ab._ace_inherited(a)]
-            self.aces = explicit + RE_INHERITED + inherited
+            self.aces = explicit + self.re_inherited + inherited
             self.header = "D:AI"
         if self.foreign:
             self.aces.insert(0, self.foreign)
+        if self.on_remove is not None:
+            self.on_remove()  # a race between the removal and the reset
         return True
 
     def reset(self, path: str, sddl: str) -> None:
@@ -192,8 +210,20 @@ BEFORE = "D:" + "".join(EXPLICIT + INHERIT_ONLY)
         ("D:AI" + "".join(EXPLICIT + RE_INHERITED + INHERIT_ONLY), True),  # the measured case
         (
             "D:AI" + "".join(EXPLICIT + INHERIT_ONLY[::-1] + RE_INHERITED),
-            True,
-        ),  # inherited ACEs move
+            False,
+        ),  # T-AGYACLFIX2 (was True): inherited ACEs of `before` in another order are a reorder
+        # round 2: an inherited deny with an explicit twin is dropped (the T12 shape); without a twin it is refused
+        ("D:AI" + "".join(EXPLICIT + [PARENT_DENY] + RE_INHERITED + INHERIT_ONLY), True),
+        ("D:AI" + "".join(EXPLICIT + RE_INHERITED + INHERIT_ONLY + [FOREIGN_DENY]), False),
+        ("D:AI" + "".join(EXPLICIT + [FOREIGN_DENY] + RE_INHERITED + INHERIT_ONLY), False),
+        # twins that differ in trustee, rights, type or inheritance flags are no twin
+        ("D:AI" + "".join(EXPLICIT + ["(D;OICIID;FA;;;S-1-5-21-2)"] + INHERIT_ONLY), False),
+        ("D:AI" + "".join(EXPLICIT + ["(D;OICIID;0x1;;;S-1-5-21-1)"] + INHERIT_ONLY), False),
+        ("D:AI" + "".join(EXPLICIT + ["(D;CIID;FA;;;S-1-5-21-1)"] + INHERIT_ONLY), False),
+        ("D:AI" + "".join(EXPLICIT + ["(OD;OICIID;FA;;;S-1-5-21-1)"] + INHERIT_ONLY), False),
+        # the twin must be explicit and kept, and must come first
+        ("D:AI" + "".join([PARENT_DENY] + EXPLICIT + INHERIT_ONLY), False),
+        ("D:AI" + "".join(EXPLICIT[1:] + [PARENT_DENY] + INHERIT_ONLY), False),
         (BEFORE, True),
         (
             "D:AI" + "".join(EXPLICIT + ["(A;;0x1;;;S-1-5-21-9)"] + INHERIT_ONLY),
@@ -201,14 +231,57 @@ BEFORE = "D:" + "".join(EXPLICIT + INHERIT_ONLY)
         ),  # explicit added
         ("D:AI" + "".join(EXPLICIT[:-1] + INHERIT_ONLY), False),  # explicit removed
         ("D:AI" + "".join(EXPLICIT[::-1] + INHERIT_ONLY), False),  # explicit order changed
-        ("D:AI" + "".join(EXPLICIT + INHERIT_ONLY[:1]), True),  # a stale inherited ACE dropped
+        # T-AGYACLFIX2 (was True): `before` holds an inherited allow `after` lacks; writing it back would grant it
+        ("D:AI" + "".join(EXPLICIT + INHERIT_ONLY[:1]), False),
         ("D:PAI" + "".join(EXPLICIT + RE_INHERITED + INHERIT_ONLY), False),  # protection differs
         ("D:AI" + "".join(EXPLICIT + ["(A;ID;FA;;;S-1-5-21-9)"] + INHERIT_ONLY), True),
         ("D:AI" + "".join(EXPLICIT + ["(A;OICI;FA;;;S-1-5-21-9)"] + INHERIT_ONLY), False),
+        ("D:AI" + "".join(EXPLICIT + ["(XA;ID;FA;;;WD;(@User.a==1))"] + INHERIT_ONLY), False),
+        ("D:AI" + "".join(EXPLICIT + ["(AU;ID;FA;;;WD)"] + INHERIT_ONLY), False),  # not an allow
     ],
 )
-def test_reinherited_only_rule(after: str, expected: bool) -> None:
-    assert ab.reinherited_only(BEFORE, after) is expected
+def test_reset_exact_rule(after: str, expected: bool) -> None:
+    assert ab.reset_is_exact(BEFORE, after) is expected
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "expected"),
+    [
+        # review P3-1: the inherited allow moved ahead of the explicit deny (Everyone would get full control)
+        (
+            "D:(A;OICIID;FA;;;WD)(D;;FA;;;WD)(A;OICI;FA;;;SY)",
+            "D:AI(D;;FA;;;WD)(A;OICI;FA;;;SY)(A;OICIID;FA;;;WD)",
+            False,
+        ),
+        # the same for an inherited deny and allow swapped
+        ("D:(D;ID;FA;;;WD)(A;ID;FA;;;WD)", "D:AI(A;ID;FA;;;WD)(D;ID;FA;;;WD)", False),
+        # review P3-2: `before` omits an inherited deny the folder holds now
+        ("D:(A;;FA;;;BA)", "D:AI(A;;FA;;;BA)(D;OICIID;FA;;;WD)", False),
+        ("D:(A;;FA;;;BA)", "D:AI(D;ID;FA;;;WD)(A;;FA;;;BA)", False),
+        ("D:(A;;FA;;;BA)(A;ID;FA;;;SY)", "D:AI(A;ID;FA;;;AU)(A;;FA;;;BA)(A;ID;FA;;;SY)", True),
+        ("D:(A;ID;FA;;;SY)(A;ID;FA;;;SY)", "D:AI(A;ID;FA;;;SY)", False),  # before has one more copy
+        ("D:(A;ID;FA;;;SY)", "D:AI(A;ID;FA;;;SY)(A;ID;FA;;;SY)", True),
+        # round 2: an inherited deny with an explicit twin is dropped only when the twin comes first
+        ("D:(D;;FA;;;WD)", "D:AI(D;;FA;;;WD)(D;ID;FA;;;WD)", True),
+        ("D:(A;;FA;;;BA)(D;;FA;;;WD)", "D:AI(A;;FA;;;BA)(D;ID;FA;;;WD)(D;;FA;;;WD)", False),
+        (
+            "D:(D;ID;FA;;;WD)",
+            "D:AI(D;ID;FA;;;WD)(D;ID;FA;;;WD)",
+            False,
+        ),  # the twin must be explicit
+        ("D:(D;;FA;;;WD)", "D:AI(D;;FA;;;WD)(D;ID;0x1;;;WD)", False),  # another mask
+        ("D:(D;;FA;;;WD)", "D:AI(D;;FA;;;WD)(D;ID;FA;;;AU)", False),  # another trustee
+        (
+            "D:(A;;FA;;;WD)",
+            "D:AI(A;;FA;;;WD)(D;ID;FA;;;WD)",
+            False,
+        ),  # an allow is no twin of a deny
+        ("D:", "D:AI(A;ID;FA;;;SY)", True),
+        ("D:", "D:AI", True),
+    ],
+)
+def test_reset_exact_review_cases(before: str, after: str, expected: bool) -> None:
+    assert ab.reset_is_exact(before, after) is expected
 
 
 def test_the_inherited_flag_is_read_from_the_flags_field_only() -> None:
@@ -227,15 +300,336 @@ _inherited = st.sampled_from(RE_INHERITED + INHERIT_ONLY + ["(A;ID;0x1301bf;;;AU
     other=st.lists(_inherited, max_size=5),
     extra_explicit=_explicit,
 )
-def test_reinherited_only_property(
+def test_reset_exact_property_explicit(
     explicit: list[str], inherited: list[str], other: list[str], extra_explicit: str
 ) -> None:
-    """Any other set of inherited ACEs is accepted; adding one explicit ACE never is."""
+    """Adding inherited allows after the explicit ACEs is accepted; adding one explicit ACE never is."""
     before = "D:" + "".join(explicit + inherited)
-    assert ab.reinherited_only(before, "D:AI" + "".join(explicit + other))
-    assert not ab.reinherited_only(
-        before, "D:AI" + "".join(explicit + [extra_explicit] + inherited)
+    assert ab.reset_is_exact(before, "D:AI" + "".join(explicit + inherited + other))
+    assert not ab.reset_is_exact(before, "D:AI" + "".join(explicit + [extra_explicit] + inherited))
+
+
+# ---- T-AGYACLFIX2: the reset never grants access the folder lacks ----------------------------------------------
+
+EVERYONE = "(A;OICIID;FA;;;WD)"  # inherited-flagged allow ACE a forged record adds to `before`
+
+
+def test_restore_refuses_a_before_dacl_with_an_extra_inherited_allow(
+    tmp_path: Path, legacy: LegacyDacl
+) -> None:
+    main, ws = DENY.managed(tmp_path)
+    prepared = DENY.turn(tmp_path, ws)
+    ab.grant_turn_acl(prepared, DENY.worker(ws), main, DENY.CFG)
+    prepared["acl"]["before"] += EVERYONE
+    problems = ab.restore_turn_acl(prepared)
+    assert any("differs" in p and "(A;OICIID;FA;;;WD)" in p for p in problems)
+    assert "reset" not in legacy.calls and EVERYONE not in legacy.sddl("")
+    assert DENY.wal(main, ws).exists() and DENY.record(prepared)["outcome"] == "differs"
+
+
+def test_recovery_refuses_a_forged_record_that_would_give_everyone_full_control(
+    tmp_path: Path, legacy: LegacyDacl
+) -> None:
+    """The review's reproduction: a record whose `before` is the current DACL plus `(A;OICIID;FA;;;WD)`."""
+    main, ws = DENY.managed(tmp_path)
+    ab.grant_turn_acl(DENY.turn(tmp_path, ws), DENY.worker(ws), main, DENY.CFG)
+    wal = DENY.wal(main, ws)
+    record = json.loads(wal.read_text(encoding="utf-8"))
+    record["before"] += EVERYONE
+    wal.write_text(json.dumps(record), encoding="utf-8")
+    with pytest.raises(SystemExit, match="differs from the recorded before DACL") as exc:
+        ab.recover_turn_acl(main, DENY.CFG, ws, legacy)
+    assert EVERYONE in str(exc.value) and wal.exists()  # both SDDLs reported, record kept
+    assert "reset" not in legacy.calls and EVERYONE not in legacy.sddl("")
+
+
+def _swap_identity(monkeypatch: pytest.MonkeyPatch) -> Callable[[], None]:
+    real = ab._identity
+    state = {"swapped": False}
+    monkeypatch.setattr(ab, "_identity", lambda p: (0, 0) if state["swapped"] else real(p))
+    return lambda: state.update(swapped=True)
+
+
+def test_restore_rechecks_the_identity_before_the_reset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    swap = _swap_identity(monkeypatch)
+    double = LegacyDacl(EXPLICIT + INHERIT_ONLY, on_remove=swap)
+    monkeypatch.setattr(ab, "dacl_api", lambda: double)
+    monkeypatch.setattr(ab, "windows_host", lambda: True)
+    main, ws = DENY.managed(tmp_path)
+    prepared = DENY.turn(tmp_path, ws)
+    ab.grant_turn_acl(prepared, DENY.worker(ws), main, DENY.CFG)
+    problems = ab.restore_turn_acl(prepared)
+    assert any("not restored" in p and "replaced" in p for p in problems)
+    assert "reset" not in double.calls and DENY.wal(main, ws).exists()
+    assert DENY.record(prepared)["outcome"] == "error"
+
+
+def test_recovery_rechecks_the_identity_before_the_reset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    swap = _swap_identity(monkeypatch)
+    double = LegacyDacl(EXPLICIT + INHERIT_ONLY)
+    monkeypatch.setattr(ab, "dacl_api", lambda: double)
+    monkeypatch.setattr(ab, "windows_host", lambda: True)
+    main, ws = DENY.managed(tmp_path)
+    ab.grant_turn_acl(DENY.turn(tmp_path, ws), DENY.worker(ws), main, DENY.CFG)
+    double.on_remove = swap
+    with pytest.raises(SystemExit, match="replaced"):
+        ab.recover_turn_acl(main, DENY.CFG, ws, double)
+    assert "reset" not in double.calls and DENY.wal(main, ws).exists()
+
+
+_DOM = "S-1-5-21-3688838450-3707993571-3219203929"
+_CAP = "S-1-15-3-1024-132000074-4282653157-1538399343-3756252210-1772340707-3911835171-3004464742-3244162316"
+# the archived T-AGYMATRIX turn 12 pair, copied verbatim from `mxt12.acl.20261129-inherited-dup.json` (`before`) and
+# `mxt12.after.sddl.txt` (without its `O:`/`G:` prefix, which `WinDacl.sddl` never returns)
+T12_BEFORE = (
+    f"D:(D;OICI;FA;;;{_DOM}-1006)(A;;0x100020;;;{_CAP})(A;;FA;;;BA)(A;;FA;;;SY)(A;;0x1301bf;;;AU)"
+    "(A;;0x1200a9;;;BU)(A;OICIIOID;GA;;;BA)(A;OICIIOID;GA;;;SY)(A;OICIIOID;SDGXGWGR;;;AU)(A;OICIIOID;GXGR;;;BU)"
+)
+T12_AFTER = (
+    f"D:AI(D;OICI;FA;;;{_DOM}-1006)(A;;0x1301bf;;;AU)(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;BU)"
+    f"(A;;0x100020;;;{_CAP})(D;OICIID;FA;;;{_DOM}-1006)(A;ID;FA;;;BA)(A;OICIIOID;GA;;;BA)(A;ID;FA;;;SY)"
+    "(A;OICIIOID;GA;;;SY)(A;ID;0x1301bf;;;AU)(A;OICIIOID;SDGXGWGR;;;AU)(A;ID;0x1200a9;;;BU)(A;OICIIOID;GXGR;;;BU)"
+)
+
+
+def test_the_archived_t12_pair_is_refused_only_for_its_explicit_reorder() -> None:
+    """Verdict on the archived pair: it does NOT reset, because `after` lists the six explicit ACEs in another order than
+    `before` (N222 claim 9: no writer used here reorders them). Its five extra ACEs are four inherited allows and one
+    inherited deny with an explicit twin, so with `before`'s explicit order they reset."""
+    assert not ab.reset_is_exact(T12_BEFORE, T12_AFTER)
+    aces_b = ab._sddl_aces(T12_BEFORE)[1]
+    aces_a = ab._sddl_aces(T12_AFTER)[1]
+    explicit_b = [a for a in aces_b if not ab._ace_inherited(a)]
+    explicit_a = [a for a in aces_a if not ab._ace_inherited(a)]
+    assert explicit_a != explicit_b and sorted(explicit_a) == sorted(
+        explicit_b
+    )  # the same set, another order
+    inherited_a = [a for a in aces_a if ab._ace_inherited(a)]
+    assert len(inherited_a) - len([a for a in aces_b if ab._ace_inherited(a)]) == 5
+    assert ab.reset_is_exact(
+        T12_BEFORE, "D:AI" + "".join(f"({a})" for a in explicit_b + inherited_a)
     )
+    # without the explicit twin of the inherited deny the same shape is refused
+    no_twin = [a for a in explicit_b if not a.startswith("D;OICI;")] + inherited_a
+    before_no_twin = T12_BEFORE.replace(f"(D;OICI;FA;;;{_DOM}-1006)", "")
+    assert not ab.reset_is_exact(before_no_twin, "D:AI" + "".join(f"({a})" for a in no_twin))
+
+
+def test_restore_and_recovery_reset_a_parent_deny_that_has_an_explicit_twin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The fresh-folder shape (N222 claim 9): the removal re-inherits the parent's deny next to its explicit copy."""
+    double, genuine = _forged_double(monkeypatch, {"re_inherited": RE_INHERITED + [PARENT_DENY]})
+    main, ws = DENY.managed(tmp_path)
+    prepared = DENY.turn(tmp_path, ws)
+    ab.grant_turn_acl(prepared, DENY.worker(ws), main, DENY.CFG)
+    assert ab.restore_turn_acl(prepared) == [] and double.sddl("") == genuine
+    assert "reset" in double.calls
+    double.calls.clear()
+    (tmp_path / "t2").mkdir()
+    ab.grant_turn_acl(
+        DENY.turn(tmp_path / "t2", ws), DENY.worker(ws), main, DENY.CFG
+    )  # never restored
+    assert ab.recover_turn_acl(main, DENY.CFG, ws, double) is not None
+    assert double.sddl("") == genuine and "reset" in double.calls
+
+
+def test_the_t12_allow_shape_still_resets(tmp_path: Path, legacy: LegacyDacl) -> None:
+    """The T12 shape through the restore with the extras that are allows: five extra `ID` ACEs after the removal, none
+    of the before DACL's missing (the double's re-inherited ACEs are allows; the deny case is the test above)."""
+    main, ws = DENY.managed(tmp_path)
+    five = [
+        "(A;OICIID;GA;;;BA)",
+        "(A;OICIID;GA;;;SY)",
+        "(A;OICIID;0x1301bf;;;AU)",
+        "(A;ID;FA;;;BA)",
+        "(A;ID;FA;;;SY)",
+    ]
+    legacy.aces += (
+        five  # the before DACL itself holds inherited ACEs; the removal adds RE_INHERITED on top
+    )
+    before = legacy.sddl("")
+    prepared = DENY.turn(tmp_path, ws)
+    ab.grant_turn_acl(prepared, DENY.worker(ws), main, DENY.CFG)
+    assert ab.restore_turn_acl(prepared) == [] and legacy.sddl("") == before
+    assert "reset" in legacy.calls
+
+
+@pytest.mark.parametrize(
+    ("before_extra", "after_extra", "accepted"),
+    [
+        ([EVERYONE], [], False),  # an inherited allow only in before
+        (["(OA;ID;FA;;;WD)"], [], False),  # object allow
+        (["(garbage)"], [], False),  # unparsable
+        (
+            ["(D;ID;FA;;;WD)"],
+            [],
+            False,
+        ),  # a deny only in before is no longer "added back": it is not in after
+        ([], ["(D;ID;FA;;;WD)"], False),  # a deny only in after would be dropped
+        ([EVERYONE], [EVERYONE], True),  # equal
+        ([], [EVERYONE, "(A;ID;FA;;;AU)"], True),  # only inherited allows dropped
+    ],
+)
+def test_reset_exact_extras(
+    before_extra: list[str], after_extra: list[str], accepted: bool
+) -> None:
+    before = "D:" + "".join(EXPLICIT + INHERIT_ONLY + before_extra)
+    after = "D:AI" + "".join(EXPLICIT + INHERIT_ONLY + after_extra)
+    assert ab.reset_is_exact(before, after) is accepted
+
+
+# T-AGYACLFIX2 fix round 1: forged or unlucky `before` forms the earlier rules accepted (red before the fix), each
+# against the restore (in-memory before) and the recovery (before read from the record file)
+_FORGED = {
+    # review P3-1: an inherited allow listed ahead of the explicit deny
+    "reorder-allow-before-explicit": ({}, "D:(A;ID;FA;;;BA)" + "".join(EXPLICIT + INHERIT_ONLY)),
+    # review P3-1: an inherited deny and allow swapped
+    "swapped-inherited-deny-and-allow": (
+        {"re_inherited": ["(A;ID;FA;;;WD)", "(D;ID;FA;;;WD)"]},
+        "D:" + "".join(EXPLICIT + ["(D;ID;FA;;;WD)", "(A;ID;FA;;;WD)"] + INHERIT_ONLY),
+    ),
+    # review P3-2: `before` omits an inherited deny the folder holds now
+    "dropped-inherited-deny": (
+        {"aces": EXPLICIT + INHERIT_ONLY + ["(D;ID;FA;;;WD)"]},
+        "D:" + "".join(EXPLICIT + INHERIT_ONLY),
+    ),
+    # the parent gains a deny with no explicit twin during the turn: the genuine before lacks it, the reset would drop it
+    "parent-deny-gained": ({"re_inherited": RE_INHERITED + [FOREIGN_DENY]}, None),
+}
+
+
+def _forged_double(monkeypatch: pytest.MonkeyPatch, spec: dict[str, Any]) -> tuple[LegacyDacl, str]:
+    """(the double, the genuine before DACL)."""
+    kwargs = dict(spec)
+    double = LegacyDacl(kwargs.pop("aces", EXPLICIT + INHERIT_ONLY), **kwargs)
+    monkeypatch.setattr(ab, "dacl_api", lambda: double)
+    monkeypatch.setattr(ab, "windows_host", lambda: True)
+    return double, double.sddl("")
+
+
+@pytest.mark.parametrize("name", list(_FORGED))
+def test_restore_refuses_a_reset_that_would_reorder_or_drop_an_ace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    spec, forged = _FORGED[name]
+    double, genuine = _forged_double(monkeypatch, spec)
+    main, ws = DENY.managed(tmp_path)
+    prepared = DENY.turn(tmp_path, ws)
+    ab.grant_turn_acl(prepared, DENY.worker(ws), main, DENY.CFG)
+    prepared["acl"]["before"] = forged or genuine
+    problems = ab.restore_turn_acl(prepared)
+    assert any("differs" in p for p in problems) and "reset" not in double.calls
+    assert DENY.wal(main, ws).exists() and DENY.record(prepared)["outcome"] == "differs"
+
+
+@pytest.mark.parametrize("name", list(_FORGED))
+def test_recovery_refuses_a_reset_that_would_reorder_or_drop_an_ace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    spec, forged = _FORGED[name]
+    double, _ = _forged_double(monkeypatch, spec)
+    main, ws = DENY.managed(tmp_path)
+    ab.grant_turn_acl(DENY.turn(tmp_path, ws), DENY.worker(ws), main, DENY.CFG)
+    wal = DENY.wal(main, ws)
+    if forged:
+        record = json.loads(wal.read_text(encoding="utf-8"))
+        record["before"] = forged
+        wal.write_text(json.dumps(record), encoding="utf-8")
+    with pytest.raises(SystemExit, match="differs from the recorded before DACL") as exc:
+        ab.recover_turn_acl(main, DENY.CFG, ws, double)
+    assert "before D:" in str(exc.value) and "after D:" in str(exc.value)  # both SDDLs reported
+    assert wal.exists() and "reset" not in double.calls
+
+
+class _Rec:
+    """TEST DOUBLE: `sddl` returns a fixed post-removal DACL; `reset` records what was written."""
+
+    def __init__(self, after: str) -> None:
+        self.current, self.written = after, ""
+
+    def sddl(self, path: str) -> str:
+        return self.current
+
+    def reset(self, path: str, sddl: str) -> None:
+        self.written = self.current = sddl
+
+
+def _parts(ace: str) -> tuple[str, set[str], list[str]]:
+    kind, flags, *rest = ace.strip("()").split(";")
+    return kind, {flags[i : i + 2] for i in range(0, len(flags), 2)}, rest
+
+
+def _removable(ace: str, kept_before_it: list[str]) -> bool:
+    """Judged independently of the code under test: an inherited allow, or an inherited deny with an explicit twin
+    (same type, rights, objects, trustee, flags apart from `ID`) among the kept ACEs before it."""
+    kind, flags, rest = _parts(ace)
+    if "ID" not in flags:
+        return False
+    if kind in ("A", "OA", "XA"):
+        return True
+    return kind in ("D", "OD") and any(
+        (k, f, r) == (kind, flags - {"ID"}, rest)
+        for k, f, r in (_parts(a) for a in kept_before_it)
+        if "ID" not in f
+    )
+
+
+def _is_ordered_subsequence_lacking_only_removable(before: list[str], after: list[str]) -> bool:
+    """Brute force over every position set of `after` that could be dropped (at most 2**7 subsets)."""
+    for mask in range(1 << len(after)):
+        kept_at = [i for i in range(len(after)) if not mask >> i & 1]
+        if [after[i] for i in kept_at] != before:
+            continue
+        if all(
+            _removable(after[i], [after[j] for j in kept_at if j < i])
+            for i in range(len(after))
+            if mask >> i & 1
+        ):
+            return True
+    return False
+
+
+_pool = st.sampled_from(
+    EXPLICIT
+    + INHERIT_ONLY
+    + RE_INHERITED
+    + [
+        EVERYONE,
+        "(D;ID;FA;;;WD)",
+        "(D;;FA;;;WD)",  # the explicit twin of the line above
+        PARENT_DENY,  # the inherited twin of EXPLICIT[0]
+        "(OA;ID;FA;;;AU)",
+        "(A;ID;0x1;;;S-1-5-21-9)",
+        "(A;;0x1;;;S-1-5-21-9)",
+    ]
+)
+
+
+@given(
+    before=st.lists(_pool, max_size=7),
+    after=st.lists(_pool, max_size=7),
+    protected=st.booleans(),
+)
+def test_every_accepted_reset_is_an_ordered_subsequence_lacking_only_inherited_allows(
+    before: list[str], after: list[str], protected: bool
+) -> None:
+    """Property (both directions): `settle_dacl` writes `before` exactly when it equals `after` minus inherited allow
+    ACEs in the same order (`before == after` needs no write), and then writes `before` itself, unchanged."""
+    sddl_before = ("D:P" if protected else "D:") + "".join(before)
+    sddl_after = ("D:PAI" if protected else "D:AI") + "".join(after)
+    api = _Rec(sddl_after)
+    result, reset = ab.settle_dacl(api, str(HERE), sddl_before, ab._identity(HERE))
+    expected = before != after and _is_ordered_subsequence_lacking_only_removable(before, after)
+    assert reset is expected
+    if reset:
+        assert api.written == sddl_before
+    else:
+        assert result == sddl_after and api.written == ""
 
 
 # ---- real Win32 (Windows only; a scratch folder under the pytest basetemp) -------------------------------------
@@ -243,13 +637,13 @@ def test_reinherited_only_property(
 # `AU` (Authenticated Users, Modify) keeps the scratch folder usable by the test's own user, as on the measured one
 LEGACY_BEFORE = (
     f"D:(D;OICI;FA;;;S-1-5-21-1)(A;;0x100020;;;{SID})(A;;FA;;;BA)(A;;FA;;;SY)(A;OICI;0x1301bf;;;AU)"
-    "(A;OICIIOID;GA;;;BA)(A;OICIIOID;GA;;;SY)"
 )
-# interleaved: the measured fresh-folder form, inherit-only ACEs between explicit ones
+# another explicit order. T-AGYACLFIX2: no inherit-only `ID` ACEs here: the scratch parent does not produce them, so
+# the OS write drops them as stale and the reset would have to add an allow ACE back, which it now refuses
 LEGACY_INTERLEAVED = (
-    "D:(D;OICI;FA;;;S-1-5-21-1)(A;;FA;;;BA)(A;OICIIOID;GA;;;BA)(A;;FA;;;SY)(A;OICIIOID;GA;;;SY)"
-    f"(A;OICI;0x1301bf;;;AU)(A;;0x100020;;;{SID})"
+    f"D:(D;OICI;FA;;;S-1-5-21-1)(A;;FA;;;BA)(A;;FA;;;SY)(A;OICI;0x1301bf;;;AU)(A;;0x100020;;;{SID})"
 )
+STALE_INHERIT_ONLY = "(A;OICIIOID;GA;;;BA)"  # not produced by the scratch parent
 
 
 def _parent_inherits(api: Any, ws: Path) -> bool:
@@ -260,6 +654,21 @@ def _parent_inherits(api: Any, ws: Path) -> bool:
         for a in rest.split("(")
         if sep and a.count(";") >= 5
     )
+
+
+def _with_parent_aces(api: Any, folder: Path, base: str) -> str:
+    """`base` (explicit ACEs, no `AI`) plus the inherited ACEs the OS computes from the parent for this folder, as in
+    the measured T1-T11 worktrees (their `ID` ACEs are ones the parent really produces; a writer-made `ID` ACE the
+    parent does not produce is dropped as stale, which the guard refuses to add back)."""
+    # a scratch folder made by Python's mkdir is protected (no inheritance): enable it to read what the parent yields
+    subprocess.run(["icacls", str(folder), "/inheritance:e"], check=True, capture_output=True)
+    _, aces = ab._sddl_aces(api.sddl(str(folder)))
+    ids = [f"({a})" for a in aces if ab._ace_inherited(a)]
+    if len(ids) < 2:
+        pytest.skip("the scratch parent yields fewer than two inherited ACEs for the folder")
+    return base + "".join(
+        ids[:-1]
+    )  # the last one is missing: the restore's write adds it (the measured defect)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows DACL calls (the step is a no-op elsewhere)")
@@ -276,6 +685,7 @@ def test_real_legacy_dacl_restore_is_exact_on_scratch(
     api = ab.WinDacl()
     if not _parent_inherits(api, ws):
         pytest.skip("the scratch parent holds no inheritable ACE; nothing is re-inherited")
+    form = _with_parent_aces(api, ws, form)
     api.reset(str(ws), form)
     before = api.sddl(str(ws))
     assert before == form  # the raw write kept the form (no `AI`)
@@ -301,11 +711,29 @@ def test_real_reset_writes_the_sddl_verbatim_and_touches_no_child(tmp_path: Path
     folder = tmp_path / "f"
     folder.mkdir()
     api = ab.WinDacl()
-    api.reset(str(folder), LEGACY_INTERLEAVED)
+    form_a = _with_parent_aces(api, folder, LEGACY_INTERLEAVED)
+    form_b = _with_parent_aces(api, folder, LEGACY_BEFORE)
+    api.reset(str(folder), form_a)
     (folder / "sub").mkdir()
     child = api.sddl(str(folder / "sub"))
-    api.reset(str(folder), LEGACY_BEFORE)
-    assert api.sddl(str(folder)) == LEGACY_BEFORE and api.sddl(str(folder / "sub")) == child
+    api.reset(str(folder), form_b)
+    assert api.sddl(str(folder)) == form_b and api.sddl(str(folder / "sub")) == child
     with pytest.raises(OSError, match="ConvertStringSecurityDescriptorToSecurityDescriptorW"):
         api.reset(str(folder), "not an sddl")
-    assert api.sddl(str(folder)) == LEGACY_BEFORE
+    assert api.sddl(str(folder)) == form_b
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows DACL calls (the step is a no-op elsewhere)")
+def test_real_stale_inherited_allow_is_refused_and_the_record_kept(tmp_path: Path) -> None:
+    """N222 claim 4 meets the guard: an inherited allow ACE the parent does not produce is dropped by the OS write,
+    so writing it back would add an allow ACE the folder lacks. Fail closed with both SDDLs; the record stays."""
+    main, ws = DENY.managed(tmp_path)
+    api = ab.WinDacl()
+    if not _parent_inherits(api, ws):
+        pytest.skip("the scratch parent holds no inheritable ACE; nothing is re-inherited")
+    api.reset(str(ws), _with_parent_aces(api, ws, LEGACY_BEFORE) + STALE_INHERIT_ONLY)
+    prepared = DENY.turn(tmp_path, ws)
+    ab.grant_turn_acl(prepared, DENY.worker(ws), main, DENY.CFG)
+    problems = ab.restore_turn_acl(prepared)
+    assert any("differs" in p for p in problems) and DENY.wal(main, ws).exists()
+    assert DENY.record(prepared)["reset"] is False and STALE_INHERIT_ONLY not in api.sddl(str(ws))
