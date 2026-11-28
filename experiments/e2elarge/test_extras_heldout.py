@@ -122,6 +122,14 @@ def test_the_content_id_input_changes_the_plan(world: dict[str, Any]) -> None:
     assert listed <= set(with_ids) and not listed & set(without)
 
 
+def test_earlier_label_table_item_ids_are_excluded(world: dict[str, Any]) -> None:
+    from experiments.e2elarge.extras import all_used_ids
+
+    earlier = {r["source_item_id"] for r in world["cal_rows"] if not r["is_gold_copy"]}
+    assert earlier
+    assert earlier <= set(all_used_ids(world["xs"]))
+
+
 def test_a_calibration_spec_keeps_the_digest_its_builds_carry(world: dict[str, Any]) -> None:
     values = extras_values()
     xs = spec_from_mapping(values, world["root"], world["base"])

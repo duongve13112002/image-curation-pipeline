@@ -272,6 +272,30 @@ Order: A (measure, done here) -> user answers -> B code (needs `BẮT ĐẦU IMP
 - Configuration audit: the rows for `vlm.stage.request_kinds`, `side`, `used_inputs`, `dev_share` and the freeze file
   (above, "Configuration audit") stand; each names its non-default override and refusal tests, all in c0 or c1 or run alone.
 
+### QA round 2 progress
+
+- Turn 3: c5 fix verified with `test_slot.py -- <venv python> -m pytest -p no:cacheprovider -q -n 2 --basetemp=.tmp/bf tests/fit/test_fit_round1.py`: **42 passed**.
+  `src/curation/fit/cal_settings.py:108` obtains the stage block at line 125 and reads its calibration fields (e.g. lines 151 and 387-390), never `request_kinds`.
+  `src/curation/fit/cal_inputs.py:195` reads committed calls; lines 535-548 pass them to `vlm_rows`. The collection selector is not a fit input, so the sweep's prior assumption was wrong.
+- Added `test_earlier_label_table_item_ids_are_excluded`: actual earlier non-gold item IDs must appear in `all_used_ids`, independently of content hashes. m8 scratch copy: **1 failed, 3 passed** (killed); real code: **1 passed**. No runtime or configuration change.
+- Controlled c0 reproduction (`-n 2 -p no:randomly`, all c0 files): **627 passed** (438.12 s), `.tmp/T-KWHOLD/c0-turn3.log`. First nine co-scheduled files plus the exclusions file: **399 passed**, `.tmp/T-KWHOLD/c0-half1.log`; other ten plus exclusions: **242 passed**, `.tmp/T-KWHOLD/c0-half2.log`. No traceback was generated in these runs; the original three failures' traceback was not retained. Cause and branch attribution remain **unproven**; no c0 fix made.
+- Changed-test checks: `ruff check tests/fit/test_fit_round1.py experiments/e2elarge/test_extras_heldout.py`: **All checks passed!**; `ruff format --check` on those files: **2 files already formatted**.
+- Turn 3 scratch roots left because recursive removal was previously rejected by execution policy and was not retried: `.tmp/b0`, `.tmp/bf`, `.tmp/bh1`, `.tmp/bh2` (in addition to the earlier listed roots). Links exist under b0 and bh1; do not follow them. No owned process remains.
+- Turn 2: c5 **610 passed, 1 failed** (`test_fit_round1.py::test_every_value_the_settings_read_changes_the_hashed_view[vlm.stage.request_kinds]`, assertion equal views); c6 **418 passed, 1 skipped**; c7 **671 passed, 3 skipped**. All through test slot with `-n 2`, `.tmp/b5`, `.tmp/b6`, `.tmp/b7` respectively. c5 root cause: `cal_values()` gained S7-only `request_kinds`, but the fit sweep treats every helper leaf as read; `CalSettings.from_values` does not read it, and `cal_inputs` consumes stored calls rather than filtering by this setting. Fix and verification pending.
+- m6 equivalence: validated request kinds are distinct known members of the three-kind universe. A validated list of length three must therefore equal the full set, making the removed equality test redundant for valid profiles.
+- m8: **survived**, 19 passed in 6.15 s on the mutated copy under `.tmp/m8`; its copied `tiny_corpus.py` used a shorter fixture directory to stay within Windows' limit. The test suite does not detect dropping the additional item IDs; coverage of distinct IDs independent of content hashes remains open. The earlier `.tmp/m8` attempt failed at 261 characters before shortening the fixture directory.
+- c5 fix: `tests/fit/test_fit_round1.py` excludes the S7-only `vlm.stage.request_kinds` from its fit-settings leaf sweep; the c5 failure is the red measurement. Targeted verification pending.
+- c0 controlled reproduction: `test_slot.py -- <venv python> -m pytest -p no:cacheprovider -p no:randomly -q -n 2 --basetemp=.tmp/b0 <chunk0.txt files>`, output `.tmp/T-KWHOLD/c0-round2.log`: **not_run**, stopped while waiting when the step budget was spent; last holder `testhyg2`, PID 30340. No new traceback or cause; bisection **not_run**. Targeted verification of the c5 test fix **not_run** for the same budget limit.
+- Cleanup pending: prior recursive removal was rejected by execution policy, so it was not retried. Exact remaining scratch roots: `.tmp/T-KWHOLD/b2`, `.tmp/T-KWHOLD/b3`, `.tmp/T-KWHOLD/b4`, `.tmp/b5`, `.tmp/b6`, `.tmp/b7`; b4 and b7 contain test-created links, which must be removed without following them before recursive cleanup. The small cited logs and harness remain under `.tmp/T-KWHOLD/`. No process started by this turn remains running.
+- In progress: slot-limited checks. The 161 listed test files still exist and no new test files appear in the five chunk trees; no regeneration needed. `curation` import origin is this worktree's `src/curation/__init__.py`.
+- The mutant harness now puts the experiment copy first in pytest's `pythonpath` and `PYTHONPATH`, retaining the copy as rootdir. Red-copy test queued behind slot holder `agydeny` PID 29956; no test result yet. R-004, R-007, R-030, R-031.
+- Parent red: `test_slot.py -- python -m pytest -p no:cacheprovider -q -o "pythonpath=.tmp/T-KWHOLD/red src tests" --rootdir .tmp/T-KWHOLD/red --basetemp=.tmp/T-KWHOLD/br .tmp/T-KWHOLD/red/experiments/e2elarge/test_extras_heldout.py`: **1 collection error** importing missing `_hex` from the parent copy, as expected. An initial run lacked `tests` on the path and failed on `scratch_dirs` (invalid setup).
+- Mutants via `.tmp/T-KWHOLD/mutants.py`: m4 **killed** (1 failed, 4 passed); m5 **killed** (1 failed, 10 passed); m6 **survived** (14 passed): removing the set equality changes only invalid length-three inputs because valid lists are unique and contain known kinds; m7 **killed** (1 failed, 2 passed); m9 **killed** (1 failed). m8 **invalid**: its fixture's copied project root exceeds Windows path limit (269 > 259); details in `.tmp/T-KWHOLD/m8_used_input_ids_dropped.log`. The harness was corrected for copied test helper imports and stale m4/m7 text; it no longer counts collection errors as kills.
+- Chunk commands: project venv `python -B tools/agent-workflow/test_slot.py -- <venv python> -m pytest -p no:cacheprovider -q -n 2 --basetemp=.tmp/T-KWHOLD/b<N> <chunkN.txt files>`, with worktree `src` in `PYTHONPATH` and `TEMP`/`TMP` under `.tmp/T-KWHOLD`. Unit results: c2 **541 passed** (141.92 s); c3 **484 passed, 2 skipped** (130.18 s); c4 **683 passed** (201.39 s). c5-c7 **not_run** (step budget). Initial c0 failure traceback was not retained; controlled interaction measurement **not_run** (step budget), cause unproven.
+- Cleanup: removal of b2 and b3 was denied by the execution policy; b4 contains a test-created reparse point (`popen-gw1/test_the_ground_truth_output_r0/project/gt_link`) and was left untouched. No test process remains running. The existing Git status reports deletion of a tracked file under the denied secrets path; it was not accessed or changed by this QA.
+- Configuration audit: no runtime or tracked test changes in round 2; existing row-by-row audit above stands without new evidence for c5-c7. Lint from round 1: `ruff check` **All checks passed!**, `ruff format --check` **15 files already formatted**; not repeated.
+- **Current status:** TESTING; branch is not ready for review. **What was already done:** c2-c4, parent red, m4-m7/m9 as above. **What the next agent must do:** c5-c7, m8 with a shorter fixture root, diagnose c0 with a measured reproduction, and dispose of owned scratch safely. **What must not be repeated:** passing chunks, lint, killed mutants, parent red, or the invalid long-path m8 fixture.
+
 ### Labels (QA round 1)
 
 - **Current status:** lint clean on the final bytes; c0 (624 passed, 3 failed only under `-n 2`, 14 passed alone) and c1
@@ -298,6 +322,13 @@ Order: A (measure, done here) -> user answers -> B code (needs `BẮT ĐẦU IMP
 - The "5 kwfix scenarios" list includes `calxb-cal`; the main e2elarge cal side holds 4 sources. No action.
 - The `calx` build (`data/e2elarge-x`) no longer exists on disk; its item ids are unknown (hash check covers it only if the files survive in a data root). Unverified.
 - `tasks/STATUS.md` and the DECISIONS_INDEX rows 87/88 are in the archive (`tasks/archive/DECISIONS_INDEX-2026-11-15.md`); the live index has no row for 88's current total.
+
+## Worker completion
+
+- [x] Changes: Corrected the fit hash-sweep test's S7-only helper exclusion and added an independent earlier-item-ID exclusion test. No runtime code changed.
+- [x] Checks: Fit test file 42 passed; m8 killed (1 failed, 3 passed), new test green (1 passed); c0 full 627 passed, halves 399 and 242 passed. Changed-test lint and formatting passed. m6 equivalent for validated inputs.
+- [x] Cleanup: No owned test process remains; exact scratch roots and links left after the execution-policy rejection are listed in QA round 2 progress.
+- [x] Remaining: Original c0 failures did not reproduce and their cause remains unproven; safe scratch cleanup is pending. PM should assess this evidence before review.
 
 ## Handoff
 
