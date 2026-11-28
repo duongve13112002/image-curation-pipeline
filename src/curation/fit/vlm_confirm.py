@@ -26,7 +26,7 @@ import math
 import re
 import sys
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -62,6 +62,9 @@ FREEZE_KEYS = (
     "heldout_build_sha256",
     "heldout_label_table",
     "heldout_key_sha256",
+    "exclusion_tables",
+    "exclusion_ccal",
+    "exclusions_unavailable",
 )
 
 
@@ -86,6 +89,10 @@ class Freeze:
     heldout_build_sha256: str
     heldout_label_table: Path
     heldout_key_sha256: str
+    project_root: Path
+    exclusion_tables: tuple[tuple[Path, str], ...]
+    exclusion_ccal: tuple[Path, tuple[str, ...], str]
+    exclusions_unavailable: tuple[tuple[str, str], ...]
 
 
 def _inside(root: Path, raw: Any, key: str) -> Path:
@@ -164,6 +171,42 @@ def freeze_of(raw: Any, project_root: Path) -> Freeze:
     key_sha = raw["heldout_key_sha256"]
     if not isinstance(key_sha, str) or (key_sha != "fit_from_build" and DIGEST.fullmatch(key_sha) is None):
         raise ConfirmRefused("freeze heldout_key_sha256: expected fit_from_build or a sha256 digest")
+
+    def frozen_digest(value: Any) -> str:
+        if not isinstance(value, str) or (value != "fit_from_build" and DIGEST.fullmatch(value) is None):
+            raise ConfirmRefused("exclusion digest must be fit_from_build or a sha256 digest")
+        return value
+
+    tables = raw["exclusion_tables"]
+    if not isinstance(tables, Mapping) or set(tables) != {"main", "x2", "h2"}:
+        raise ConfirmRefused("exclusion_tables must name main, x2 and h2")
+    sources = []
+    for name in ("main", "x2", "h2"):
+        item = tables[name]
+        if not isinstance(item, Mapping) or set(item) != {"path", "sha256"}:
+            raise ConfirmRefused(f"exclusion_tables {name}: expected path and sha256")
+        sources.append((_inside(root, item["path"], name), frozen_digest(item["sha256"])))
+    ccal = raw["exclusion_ccal"]
+    if not isinstance(ccal, Mapping) or set(ccal) != {"profile", "scenarios", "sha256"}:
+        raise ConfirmRefused("exclusion_ccal: expected profile, scenarios and sha256")
+    scenarios = ccal["scenarios"]
+    if (
+        not isinstance(scenarios, list)
+        or not scenarios
+        or any(not isinstance(s, str) or not s for s in scenarios)
+        or len(set(scenarios)) != len(scenarios)
+    ):
+        raise ConfirmRefused("exclusion_ccal scenarios must be nonempty unique strings")
+    unavailable = raw["exclusions_unavailable"]
+    if (
+        not isinstance(unavailable, Mapping)
+        or "calx" not in unavailable
+        or any(
+            not isinstance(k, str) or not k or not isinstance(v, str) or not v.strip()
+            for k, v in unavailable.items()
+        )
+    ):
+        raise ConfirmRefused("exclusions_unavailable must include calx and nonempty reasons")
     return Freeze(
         _inside(root, raw["artifact"], "artifact"),
         sha,
@@ -179,6 +222,14 @@ def freeze_of(raw: Any, project_root: Path) -> Freeze:
         build_sha,
         _inside(root, raw["heldout_label_table"], "heldout_label_table"),
         key_sha,
+        root,
+        tuple(sources),
+        (
+            _inside(root, ccal["profile"], "exclusion_ccal.profile"),
+            tuple(scenarios),
+            frozen_digest(ccal["sha256"]),
+        ),
+        tuple(sorted(unavailable.items())),
     )
 
 
@@ -232,6 +283,76 @@ def verify_installed_key(
     expected = sorted((r["source_item_id"], r["sha256"]) for r in build)
     if actual != expected:
         raise ConfirmRefused("installed held-out key items do not match the build")
+
+
+def verify_provenance(f: Freeze, store: Any, scenarios: Sequence[str]) -> set[tuple[str, str]]:
+    """Bind the key and all frozen exclusions before any answer loader is called."""
+    import pyarrow.parquet as pq
+
+    from curation.profile.load import load_profile
+    from curation.storage import Storage, StorageSettings
+
+    from .inputs import _read_files
+
+    if store is None:
+        raise ConfirmRefused("confirmation requires a store for build provenance")
+    digests = [
+        f.heldout_build_sha256,
+        f.heldout_key_sha256,
+        *(sha for _, sha in f.exclusion_tables),
+        f.exclusion_ccal[2],
+    ]
+    if "fit_from_build" in digests:
+        raise ConfirmRefused("build provenance or exclusion digest is still fit_from_build")
+    build = verified_build(f.heldout_label_table, f.heldout_build_sha256, scenarios)
+    verify_installed_key(store, scenarios[0], f.heldout_key_sha256, build)
+    excluded: set[str] = set()
+    for path, expected in f.exclusion_tables:
+        try:
+            data = path.read_bytes()
+            if "sha256:" + hashlib.sha256(data).hexdigest() != expected:
+                raise ConfirmRefused(f"exclusion table digest changed: {path}")
+            from io import BytesIO
+
+            values = pq.read_table(BytesIO(data), columns=["sha256"]).column("sha256").to_pylist()
+        except (OSError, ValueError, KeyError) as exc:
+            raise ConfirmRefused(f"cannot read exclusion table {path}: {exc}") from exc
+        for value in values:
+            content = (
+                "sha256:" + value if isinstance(value, str) and not value.startswith("sha256:") else value
+            )
+            if not isinstance(content, str) or DIGEST.fullmatch(content) is None:
+                raise ConfirmRefused(f"invalid historical hash in {path}")
+            excluded.add(content)
+    profile, old_scenarios, expected = f.exclusion_ccal
+    config = load_profile(profile, project_root=f.project_root)
+    old_store = Storage.open_read_only(StorageSettings.from_config(config), f.project_root)
+    try:
+        contents = sorted(
+            {
+                r["content_id"]
+                for sid in old_scenarios
+                for r in _read_files(old_store, sid)
+                if r.get("content_id") is not None
+            }
+        )
+    finally:
+        old_store.close()
+    if not contents or any(not isinstance(v, str) or DIGEST.fullmatch(v) is None for v in contents):
+        raise ConfirmRefused("c-cal contains no valid content IDs")
+    actual = (
+        "sha256:"
+        + hashlib.sha256(
+            json.dumps(contents, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+    )
+    if actual != expected:
+        raise ConfirmRefused("c-cal content digest changed")
+    excluded.update(contents)
+    allowed = {(r["source_id"], "sha256:" + r["sha256"]) for r in build}
+    if any(content in excluded for _, content in allowed):
+        raise ConfirmRefused("a held-out build or key item is historically excluded")
+    return allowed
 
 
 def frozen_entries(f: Freeze) -> dict[tuple[Any, ...], Entry]:
@@ -304,7 +425,7 @@ def prepare(rows: Sequence[VlmRow], f: Freeze) -> Prepared:
     return Prepared(mine, m, keys[0], split_digest(mine))
 
 
-def score(p: Prepared, f: Freeze, method: str, confidence: float) -> dict[str, Any]:
+def _score(p: Prepared, f: Freeze, method: str, confidence: float) -> dict[str, Any]:
     cal = [p.map.apply(r.raw) for r in p.rows]
     at = [r.label for r, v in zip(p.rows, cal, strict=True) if at_or_above(v, f.cut)]
     k, n = sum(1 for y in at if y), len(at)
@@ -328,15 +449,33 @@ def score(p: Prepared, f: Freeze, method: str, confidence: float) -> dict[str, A
 
 
 def confirm_once(
-    rows: Sequence[VlmRow], f: Freeze, method: str, confidence: float, run_id: str
+    rows: Sequence[VlmRow] | Callable[[], Sequence[VlmRow]],
+    f: Freeze,
+    method: str,
+    confidence: float,
+    run_id: str,
+    *,
+    store: Any = None,
+    scenarios: Sequence[str] = (),
 ) -> dict[str, Any]:
-    """Reserve the freeze-wide cohort before scoring the already supplied in-memory rows."""
-    if "fit_from_build" in (f.heldout_build_sha256, f.heldout_key_sha256):
-        raise ConfirmRefused("held-out build or key digest is still fit_from_build")
+    """Verify provenance and reserve the cohort before loading or inspecting answers."""
     check_interval(f, method, confidence)
-    p = prepare(rows, f)
+    allowed = verify_provenance(f, store, scenarios)
+    entries = frozen_entries(f)
+    entry = entries.get(f.calibration_key)
+    if entry is None or (entry.method == "isotonic" and f.cut not in set(entry.y)):
+        raise ConfirmRefused("frozen calibration key is absent or cut is not a level")
     marker = reserve_cohort(f, run_id)
-    return {**score(p, f, method, confidence), "marker": str(marker), "run_id": run_id}
+    loaded = rows() if callable(rows) else rows
+    if any((r.source_id, r.content_id) not in allowed for r in loaded):
+        raise ConfirmRefused("a scored row is not in the frozen held-out build")
+    p = prepare(loaded, f)
+    return {
+        **_score(p, f, method, confidence),
+        "marker": str(marker),
+        "run_id": run_id,
+        "exclusions_unavailable": dict(f.exclusions_unavailable),
+    }
 
 
 def check_interval(f: Freeze, method: str, confidence: float) -> None:
@@ -401,7 +540,11 @@ def main(argv: list[str] | None = None) -> int:
 
     root = resolve(args.project_root)
     try:
-        f = load_freeze(args.freeze, root)
+        if not args.run_id.strip() or len(args.scenario) != 1 or not args.scenario[0].strip():
+            raise ConfirmRefused("--run-id and exactly one --scenario must be nonempty")
+        freeze_path = _inside(root, str(args.freeze), "--freeze")
+        profile_path = _inside(root, str(args.profile), "--profile")
+        f = load_freeze(freeze_path, root)
         if "fit_from_build" in (f.heldout_build_sha256, f.heldout_key_sha256):
             raise ConfirmRefused("held-out build or key digest is still fit_from_build")
         out = _inside(root, str(args.out), "--out")
@@ -409,32 +552,31 @@ def main(argv: list[str] | None = None) -> int:
             raise ConfirmRefused("--out must end in .parquet")
         if out.exists() or reliability_path(out).exists():
             raise ConfirmRefused("a report output exists; reports are never overwritten")
-        config = load_profile(args.profile, project_root=root)
+        config = load_profile(profile_path, project_root=root)
         cal = CalSettings.from_config(config, router=False, vlm=True)
         check_interval(f, cal.interval_method, cal.confidence)
         if cal.user_verdicts_file is not None or cal.vlm_label_exclusions_file is not None:
             raise ConfirmRefused(
                 "confirmation requires uncorrected labels: remove verdict and exclusion tables"
             )
-        build = verified_build(f.heldout_label_table, f.heldout_build_sha256, args.scenario)
-        marker = reserve_cohort(f, args.run_id, [r["source_item_id"] for r in build])
         store = Storage.open_read_only(StorageSettings.from_config(config), root)
         try:
-            verify_installed_key(store, args.scenario[0], f.heldout_key_sha256, build)
-            data = load_cal_inputs(
-                store, config, root, args.scenario, cal, router=False, vlm=True, run_id=args.run_id
+            report = confirm_once(
+                lambda: (
+                    load_cal_inputs(
+                        store, config, root, args.scenario, cal, router=False, vlm=True, run_id=args.run_id
+                    ).vlm
+                    or []
+                ),
+                f,
+                cal.interval_method,
+                cal.confidence,
+                args.run_id,
+                store=store,
+                scenarios=args.scenario,
             )
         finally:
             store.close()
-        allowed = {(r["source_id"], "sha256:" + r["sha256"]) for r in build}
-        if any((r.source_id, r.content_id) not in allowed for r in data.vlm or []):
-            raise ConfirmRefused("a scored row is not in the frozen held-out build")
-        prepared = prepare(data.vlm or [], f)
-        report = {
-            **score(prepared, f, cal.interval_method, cal.confidence),
-            "marker": str(marker),
-            "run_id": args.run_id,
-        }
     except ConfirmRefused as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

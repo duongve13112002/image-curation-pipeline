@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from hypothesis import given, settings
@@ -17,10 +18,12 @@ from curation.fit.vlm_confirm import (
     INSUFFICIENT,
     REJECTED,
     ConfirmRefused,
-    confirm_once,
     freeze_of,
     prepare,
     split_digest,
+)
+from curation.fit.vlm_confirm import (
+    confirm_once as confirm_verified,
 )
 from curation.router.artifact import body_sha256
 from curation.vlm.stage_calibration import KEY_FIELDS
@@ -56,8 +59,19 @@ def freeze(root: Path, **over: Any) -> Any:
         "heldout_build_sha256": "sha256:" + "0" * 64,
         "heldout_label_table": "built.parquet",
         "heldout_key_sha256": "sha256:" + "1" * 64,
+        "exclusion_tables": {name: {"path": name + ".parquet", "sha256": "sha256:" + "2" * 64}
+                             for name in ("main", "x2", "h2")},
+        "exclusion_ccal": {"profile": "old.yaml", "scenarios": ["old"], "sha256": "sha256:" + "3" * 64},
+        "exclusions_unavailable": {"calx": "No surviving item list"},
     }  # fmt: skip
     return freeze_of({**raw, **over}, root)
+
+
+def confirm_once(rows: Any, f: Any, method: str, confidence: float, run_id: str) -> dict[str, Any]:
+    """Scoring unit double: provenance integration is exercised separately."""
+    allowed = {(r.source_id, r.content_id) for r in rows}
+    with patch("curation.fit.vlm_confirm.verify_provenance", return_value=allowed):
+        return confirm_verified(rows, f, method, confidence, run_id, store=object(), scenarios=["fresh-hold"])
 
 
 def row(i: int, raw: float, label: bool, **over: Any) -> VlmRow:
@@ -90,6 +104,271 @@ def test_confirmation_uses_s7_cut_tolerance(tmp_path: Path) -> None:
     # Interpolation just below the frozen level is still accepted by S7.
     r = row(1, 0.51 - 1e-12, True)
     assert confirm_once([r], f, "wilson", 0.95, "r")["rows_at_cut"] == 1
+
+
+def test_direct_confirmation_refuses_unverified_build(tmp_path: Path) -> None:
+    f = freeze(tmp_path, min_rows_at_cut=1)
+    with pytest.raises(ConfirmRefused, match="build|provenance"):
+        confirm_verified([row(1, 0.95, True)], f, "wilson", 0.95, "r")
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"exclusion_tables": {}},
+        {
+            "exclusion_tables": {
+                n: {"path": "../outside", "sha256": "fit_from_build"} for n in ("main", "x2", "h2")
+            }
+        },
+        {"exclusion_tables": {n: {"path": n, "sha256": "bad"} for n in ("main", "x2", "h2")}},
+        {"exclusion_ccal": {"profile": "old", "scenarios": [], "sha256": "fit_from_build"}},
+        {"exclusion_ccal": {"profile": "old", "scenarios": ["a", "a"], "sha256": "fit_from_build"}},
+        {"exclusion_ccal": {"profile": "../outside", "scenarios": ["a"], "sha256": "fit_from_build"}},
+        {"exclusion_ccal": {"profile": "old", "scenarios": ["a"], "sha256": "bad"}},
+        {"exclusions_unavailable": {}},
+        {"exclusions_unavailable": {"calx": " "}},
+    ],
+)
+def test_exclusion_configuration_refuses_bad_values(tmp_path: Path, override: dict[str, Any]) -> None:
+    with pytest.raises(ConfirmRefused):
+        freeze(tmp_path, **override)
+
+
+@pytest.mark.parametrize("source", ["main", "x2", "h2", "ccal"])
+def test_each_exclusion_sentinel_refuses_before_build_read(tmp_path: Path, source: str) -> None:
+    tables = {
+        n: {"path": n, "sha256": "fit_from_build" if source == n else "sha256:" + "a" * 64}
+        for n in ("main", "x2", "h2")
+    }
+    ccal = {
+        "profile": "old",
+        "scenarios": ["old"],
+        "sha256": "fit_from_build" if source == "ccal" else "sha256:" + "b" * 64,
+    }
+    f = freeze(tmp_path, exclusion_tables=tables, exclusion_ccal=ccal)
+    with pytest.raises(ConfirmRefused, match="fit_from_build"):
+        confirm_verified(
+            lambda: pytest.fail("answers read"),
+            f,
+            "wilson",
+            0.95,
+            "r",
+            store=object(),
+            scenarios=["fresh-hold"],
+        )
+
+
+@pytest.mark.parametrize(
+    "index,value",
+    [
+        (0, "logprobs"),
+        (1, "other-provider"),
+        (2, "other-model"),
+        (3, "revision"),
+        (4, "other-prompt"),
+        (5, 512),
+        (6, "thumbnail"),
+        (7, "own"),
+    ],
+)
+def test_calibration_key_fields_override_and_refuse_mismatch(tmp_path: Path, index: int, value: Any) -> None:
+    new = list(KEY)
+    new[index] = value
+    key = tuple(new)
+    path, _ = artifact(tmp_path)
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    doc["entries"][0]["key"] = dict(zip(KEY_FIELDS, key, strict=True))
+    doc["sha256"] = body_sha256(doc)
+    f = freeze(
+        tmp_path,
+        artifact_sha256=doc["sha256"],
+        request_kind=key[-1],
+        calibration_key=dict(zip(KEY_FIELDS, key, strict=True)),
+    )
+    path.write_text(json.dumps(doc), encoding="utf-8")
+    assert prepare([row(1, 0.95, True, key=key, kind=key[-1])], f).key == key
+    with pytest.raises(ConfirmRefused):
+        prepare([row(1, 0.95, True, key=KEY, kind=key[-1])], f)
+
+
+def test_artifact_path_digest_cut_and_marker_overrides(tmp_path: Path) -> None:
+    path, sha = artifact(tmp_path, level=0.97)
+    content = path.read_text(encoding="utf-8")
+    f = freeze(
+        tmp_path,
+        artifact="alternate.json",
+        artifact_sha256=sha,
+        cut=0.97,
+        marker_dir="different",
+        min_rows_at_cut=1,
+    )
+    (tmp_path / "alternate.json").write_text(content, encoding="utf-8")
+    assert confirm_once([row(1, 0.7, True)], f, "wilson", 0.95, "r")["cut"] == 0.97
+    assert (tmp_path / "different/cohort-reservation.json").is_file()
+    (tmp_path / "alternate.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(ConfirmRefused):
+        prepare([row(1, 0.7, True)], f)
+
+
+@pytest.mark.parametrize("out", ["wrong.json", "../outside.parquet", "existing.parquet"])
+def test_cli_refuses_invalid_or_existing_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, out: str
+) -> None:
+    from curation.fit import vlm_confirm
+
+    f = freeze(tmp_path)
+    monkeypatch.setattr(vlm_confirm, "load_freeze", lambda *_: f)
+    monkeypatch.setattr("curation.profile.load.load_profile", lambda *a, **k: pytest.fail("profile opened"))
+    (tmp_path / "existing.parquet").touch()
+    args = [
+        "--profile",
+        "p",
+        "--project-root",
+        str(tmp_path),
+        "--freeze",
+        "f",
+        "--scenario",
+        "s",
+        "--run-id",
+        "r",
+        "--out",
+        out,
+    ]
+    assert vlm_confirm.main(args) == 2
+
+
+@pytest.mark.parametrize(
+    "option,value",
+    [("--run-id", ""), ("--scenario", ""), ("--freeze", "../outside"), ("--profile", "../outside")],
+)
+def test_cli_refuses_invalid_identity_or_input_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, option: str, value: str
+) -> None:
+    from curation.fit import vlm_confirm
+
+    monkeypatch.setattr(vlm_confirm, "load_freeze", lambda *_: pytest.fail("freeze opened"))
+    args = [
+        "--profile",
+        "p",
+        "--project-root",
+        str(tmp_path),
+        "--freeze",
+        "f",
+        "--scenario",
+        "s",
+        "--run-id",
+        "r",
+        "--out",
+        "out.parquet",
+    ]
+    args[args.index(option) + 1] = value
+    assert vlm_confirm.main(args) == 2
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        None,
+        "build",
+        "key",
+        "excluded",
+        "excluded_main",
+        "excluded_h2",
+        "excluded_ccal",
+        "ccal",
+        "scored",
+        "table_digest",
+    ],
+)
+def test_direct_confirmation_verifies_sources_before_answers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str | None
+) -> None:
+    import hashlib
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from curation.fit import inputs
+    from curation.storage import Storage, StorageSettings
+
+    h = f"{1:064x}"
+    table = tmp_path / "built.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "source_item_id": ["item"],
+                "sha256": [h],
+                "source_id": ["fresh-hold"],
+                "split": ["held_out"],
+                "config_hash": ["build"],
+            }
+        ),
+        table,
+    )
+    (tmp_path / "build_state.json").write_text(json.dumps({"spec_digest": "build"}), encoding="utf-8")
+    (tmp_path / "build_report.json").write_text(
+        json.dumps({"spec_digest": "build", "side": "held_out", "label_rows": 1}), encoding="utf-8"
+    )
+    build_sha = "sha256:" + hashlib.sha256(table.read_bytes()).hexdigest()
+    sources = {}
+    for name in ("main", "x2", "h2"):
+        path = tmp_path / f"{name}.parquet"
+        overlaps = {"excluded": "x2", "excluded_main": "main", "excluded_h2": "h2"}
+        pq.write_table(pa.table({"sha256": [h if overlaps.get(failure or "") == name else "a" * 64]}), path)
+        sources[name] = {
+            "path": path.name,
+            "sha256": "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest(),
+        }
+    old_ids = ["sha256:" + (h if failure == "excluded_ccal" else "b" * 64)]
+    old_sha = "sha256:" + hashlib.sha256(json.dumps(old_ids, separators=(",", ":")).encode()).hexdigest()
+    f = freeze(
+        tmp_path,
+        min_rows_at_cut=1,
+        heldout_build_sha256=build_sha,
+        heldout_key_sha256="sha256:" + "c" * 64,
+        exclusion_tables=sources,
+        exclusion_ccal={"profile": "old.yaml", "scenarios": ["old"], "sha256": old_sha},
+    )
+    key = SimpleNamespace(
+        files=[
+            {"role": "image", "source_relative_path": "other" if failure == "key" else "item", "sha256": h}
+        ]
+    )
+    monkeypatch.setattr("curation.ground_truth.load_scenario", lambda *a: key)
+    monkeypatch.setattr("experiments.e2elarge.install.digest", lambda *a: "c" * 64)
+    monkeypatch.setattr("curation.profile.load.load_profile", lambda *a, **k: object())
+    monkeypatch.setattr(StorageSettings, "from_config", lambda *a, **k: object())
+    monkeypatch.setattr(Storage, "open_read_only", lambda *a, **k: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(
+        inputs,
+        "_read_files",
+        lambda *a: (
+            [{"content_id": "sha256:" + "d" * 64}] if failure == "ccal" else [{"content_id": old_ids[0]}]
+        ),
+    )
+    if failure == "build":
+        changed = pq.read_table(table)
+        pq.write_table(changed, table, compression="gzip")
+    if failure == "table_digest":
+        (tmp_path / "main.parquet").write_bytes(b"changed")
+    reads: list[bool] = []
+
+    def load() -> list[VlmRow]:
+        reads.append(True)
+        return [row(2 if failure == "scored" else 1, 0.95, True)]
+
+    if failure:
+        with pytest.raises(ConfirmRefused):
+            confirm_verified(load, f, "wilson", 0.95, "r", store=object(), scenarios=["fresh-hold"])
+        assert reads == ([True] if failure == "scored" else [])
+    else:
+        result = confirm_verified(load, f, "wilson", 0.95, "r", store=object(), scenarios=["fresh-hold"])
+        assert reads == [True] and result["exclusions_unavailable"]["calx"] == "No surviving item list"
+        from curation.fit.vlm_confirm import write_report
+
+        write_report(tmp_path / "report.parquet", result)
+        assert pq.read_table(tmp_path / "report.parquet").to_pylist()[0]["exclusions_unavailable"]["calx"]
 
 
 def test_confirmation_refuses_unknown_calibration_method(tmp_path: Path) -> None:
@@ -147,6 +426,7 @@ def test_second_cli_read_is_refused_before_loading_changed_rows(
     monkeypatch.setattr(vlm_confirm, "load_freeze", lambda *_: f)
     monkeypatch.setattr(vlm_confirm, "verified_build", lambda *a: [{"source_item_id": "i", "source_id": "fresh-hold", "sha256": f"{1:064x}"}])  # fmt: skip
     monkeypatch.setattr(vlm_confirm, "verify_installed_key", lambda *a: None)
+    monkeypatch.setattr(vlm_confirm, "verify_provenance", lambda *a: {("fresh-hold", f"sha256:{1:064x}")})
     monkeypatch.setattr("curation.profile.load.load_profile", lambda *a, **k: object())
     settings = SimpleNamespace(user_verdicts_file=None, vlm_label_exclusions_file=None,
                                interval_method="wilson", confidence=0.95)  # fmt: skip
@@ -300,6 +580,9 @@ def test_a_bad_freeze_value_is_refused(tmp_path: Path, over: dict[str, Any]) -> 
         "heldout_build_sha256",
         "heldout_label_table",
         "heldout_key_sha256",
+        "exclusion_tables",
+        "exclusion_ccal",
+        "exclusions_unavailable",
     ],
 )
 def test_a_missing_freeze_key_is_refused(tmp_path: Path, key: str) -> None:
@@ -308,7 +591,10 @@ def test_a_missing_freeze_key_is_refused(tmp_path: Path, key: str) -> None:
            "confirm": "point_estimate", "min_rows_at_cut": 10, "marker_dir": "m",
            "calibration_key": dict(zip(KEY_FIELDS, KEY, strict=True)), "interval_method": "wilson",
            "interval_confidence": 0.95, "heldout_build_sha256": "sha256:" + "0" * 64,
-           "heldout_label_table": "built.parquet", "heldout_key_sha256": "sha256:" + "1" * 64}  # fmt: skip
+           "heldout_label_table": "built.parquet", "heldout_key_sha256": "sha256:" + "1" * 64,
+           "exclusion_tables": {n: {"path": n, "sha256": "fit_from_build"} for n in ("main", "x2", "h2")},
+           "exclusion_ccal": {"profile": "old", "scenarios": ["old"], "sha256": "fit_from_build"},
+           "exclusions_unavailable": {"calx": "unavailable"}}  # fmt: skip
     del raw[key]
     with pytest.raises(ConfirmRefused, match=key):
         freeze_of(raw, tmp_path)
