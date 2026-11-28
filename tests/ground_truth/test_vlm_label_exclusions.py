@@ -7,7 +7,7 @@ import csv
 import io
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 from hypothesis import given
@@ -162,7 +162,8 @@ def test_the_import_command_refuses_a_profile_without_a_table_name(
 
 
 # (11) the CSV reader: whatever the cells, a file written by the csv module reads back to the same cells, by header
-_CELL = st.text(st.characters(blacklist_categories=("Cs",), blacklist_characters="\x00"), max_size=12)
+_SURROGATES: tuple[Literal["Cs"]] = ("Cs",)  # typed so the stub accepts it as a general-category name
+_CELL = st.text(st.characters(exclude_categories=_SURROGATES, exclude_characters="\x00"), max_size=12)
 
 
 @given(st.lists(st.tuples(*[_CELL] * len(CSV_HEADER)), min_size=1, max_size=5), st.permutations(CSV_HEADER))

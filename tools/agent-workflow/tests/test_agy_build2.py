@@ -625,6 +625,15 @@ def send_gate() -> tuple[str, str]:
     return "ok", ""
 
 
+def verified_ledgers(w: Any, jobs: Path, turn: str = "001") -> None:
+    """TEST FIXTURE (fix round 5, reviews 9-10): whole, bound, verified ledgers of w1's newest turn and admission."""
+    jobs.mkdir(parents=True, exist_ok=True)
+    session, ws = w.registry["w1"]["session_id"], str(w.registry["w1"]["agy"]["workspace"])
+    for name, scope in ((f"{turn}.drain.json", f"turn {turn}"), (ab.ADMISSION_LEDGER, "admission")):
+        data = {"scope": scope, "session": session, "workspace": ws, "launches": []}
+        (jobs / name).write_text(json.dumps(data), encoding="utf-8")
+
+
 def noted_oserror() -> OSError:
     exc = OSError("teardown failed")
     exc.add_note(DRAIN_NOTE)
@@ -637,6 +646,7 @@ def test_send_refused_after_a_recorded_agy_drain_failure(
 ) -> None:
     w = AW.World(tmp_path, monkeypatch)
     w.registry["w1"].update(status="error rc=0", last_agy_containment=states)
+    verified_ledgers(w, cw.JOBS / "w1")  # so the registry state is what refuses
     kind, text = send_gate()
     assert kind == "exit" and "drain_unverified" in text, (kind, text)
 
@@ -647,16 +657,17 @@ def test_agy_turn_error_with_a_failed_drain_is_recorded_and_blocks_send(
     """The launch raised and the Job drain failed (the note): the registry keeps the state, and `send` refuses."""
     w = AW.World(tmp_path, monkeypatch)
 
-    def failing(*a: Any, **k: Any) -> Any:
-        """TEST DOUBLE: `run_contained` whose body and Job teardown both failed."""
+    def failing(argv: list[str], *a: Any, **k: Any) -> Any:
+        """TEST DOUBLE: `run_contained` whose body and Job teardown both failed (fix round 5: its ledger entry
+        stays `started`, as the real one leaves it)."""
+        ab.ledger_start(argv)
         raise noted_oserror()
 
     monkeypatch.setattr(ab, "run_contained", failing)
     with pytest.raises(OSError):
         w.turn({"calls": [], "response": "x"})
-    assert w.registry["w1"].get("last_agy_containment") == "drain_unverified", w.registry["w1"]
     kind, text = send_gate()
-    assert kind == "exit" and "drain_unverified" in text, (kind, text)
+    assert kind == "exit" and "started without a verified drain" in text, (kind, text)
 
 
 def test_test_step_drain_failure_is_recorded_and_blocks_send(
@@ -666,8 +677,9 @@ def test_test_step_drain_failure_is_recorded_and_blocks_send(
     `send` refuses on that record even when the registry says nothing."""
     b = TB.Build(tmp_path, monkeypatch, base=BASE)
 
-    def failing(*a: Any, **k: Any) -> Any:
-        """TEST DOUBLE: a sandboxed test step whose Job teardown failed."""
+    def failing(argv: list[str], *a: Any, **k: Any) -> Any:
+        """TEST DOUBLE: a sandboxed test step whose Job teardown failed (its ledger entry stays `started`)."""
+        ab.ledger_start(argv)
         raise noted_oserror()
 
     monkeypatch.setattr(ab, "run_test_step", failing)
@@ -676,13 +688,13 @@ def test_test_step_drain_failure_is_recorded_and_blocks_send(
     assert record["containment"] == "drain_unverified", record
     b.w.registry["w1"].pop("last_agy_containment", None)
     kind, text = send_gate()
-    assert kind == "exit" and "drain_unverified" in text, (kind, text)
+    assert kind == "exit" and "started without a verified drain" in text, (kind, text)
 
 
 def test_unreadable_newest_tests_record_blocks_send(tmp_path: Path, monkeypatch: Any) -> None:
-    AW.World(tmp_path, monkeypatch)  # installs the registry, JOBS and the profile for w1
+    w = AW.World(tmp_path, monkeypatch)  # installs the registry, JOBS and the profile for w1
     jobs = cw.JOBS / "w1"
-    jobs.mkdir(parents=True)
+    verified_ledgers(w, jobs, "002")  # so the extra tests-record refusal is reached
     (jobs / "001.tests.json").write_text(json.dumps({"containment": "job_empty"}), encoding="utf-8")
     (jobs / "002.tests.json").write_text("{cut", encoding="utf-8")
     kind, text = send_gate()

@@ -1274,6 +1274,15 @@ def startup_check(
                 creationflags=no_window.creationflags(),
             )
         except (OSError, subprocess.SubprocessError) as exc:
+            state = getattr(exc, "containment", None)
+            if isinstance(state, str):
+                # T-AGYMATRIX Matrix B fix: a contained runner's measured verdict (for `survivors_killed`, Job
+                # members were still present after the probe's child exited), not a read-grant problem
+                refuse(
+                    f"codex startup check refused: the contained `codex sandbox` probe ended with containment "
+                    f"{state} (survivors_killed: Job members were still present after the probe's child exited "
+                    "and its grace); the job is not started"
+                )
             refuse(
                 f"codex startup check could not run `codex sandbox`: {type(exc).__name__}: {exc}. "
                 + VENV_READ_GRANT_HELP

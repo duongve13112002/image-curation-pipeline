@@ -131,6 +131,8 @@ AGY_KEYS = {
     "check_dir",
     "matrix_record",
     "pins_file",
+    "command_slot",
+    "command_slot_grace_seconds",
 }
 # artifact-bound (PM decision, fix round 1 (a)): the files whose sha256 a live-matrix record binds (record key ->
 # file); `agy_profiles.json` is the profile file the worker actually loads.
@@ -143,6 +145,21 @@ MATRIX_FILES = {
     "agy_contain.py": HERE / "agy_contain.py",
     # run at import by agy_backend.py, cli_worker.py, codex_backend.py and test_slot.py (T-NOWIN fix round 1)
     "hooks/no_window.py": HERE / "hooks" / "no_window.py",
+    # T-AGYMATRIX: the rest of the load closure of the pinned modules (tests/test_agy_matrix.py computes it):
+    # cli_worker loads brief_lint, usage_snapshot, fs_links and hooks/guard_config; agy_backend loads agy_purge,
+    # which loads anchored_fs; codex_backend loads codex_hooks and fs_links
+    **{
+        name: HERE.joinpath(*name.split("/"))
+        for name in (
+            "agy_purge.py",
+            "anchored_fs.py",
+            "brief_lint.py",
+            "codex_hooks.py",
+            "fs_links.py",
+            "hooks/guard_config.py",
+            "usage_snapshot.py",
+        )
+    },
 }
 # protocol-bound: the `--mode` values of `agy --help` 1.5.16. `auto` is refused: its headless reviewer may approve a
 # bypass the hook never sees (changelog :193, :199; T-AGYBUILD AS-F6).
@@ -271,6 +288,10 @@ CONTAINMENT_CASES = frozenset(
         ),
         # code review 2 (F2 part (2)): the hook sees the turn Job's members and denies a file tool mid-command
         "G-write-during-command",
+        # T-AGYMATRIX: a run_command and a write_file asked in one model step (order and receipts recorded, P3-1);
+        # a write with no command running is allowed, so the hook sees agy in its Job (P3-2, never always-deny);
+        # the host holds the test slot as `agy.command_slot` says (P3-5)
+        *("G-write-command-same-step", "G-hook-job", "G-slot-scope"),
     }
 )
 # artifact-bound (R3-8): a role that both writes and runs commands also needs the shell-class (H3) and
@@ -283,6 +304,30 @@ MATRIX_KEYS = {
 CASE_KEYS = {"id", "role", "result", "evidence", "evidence_sha256"}
 # protocol-bound (R3-2): the first line of every evidence file attests what it measured
 ATTEST = "agy-matrix case={id} role={role} policy_sha256={policy}"
+# artifact-bound (T-AGYMATRIX bootstrap, decision 575, pending user review): the cases no live turn can express
+# (task file "Live matrix plan", "Not expressible as a live turn"): no offline DNS control, a live readable
+# `.secrets` is forbidden, a Job failure needs fault injection, the hook half of H-pin, the original cwd form of
+# H-agy-cwd. Only these may carry `result: "manual"`; each may still pass live.
+# decision 582 (user, 2026-11-28): the H11-net loopback residual is accepted as a manual row. T-AGYMATRIX Matrix B
+# fix (PM decision, pending user review): H8b too; the live runner cannot change `.git` between agy's exit and host
+# Git inside one turn without a new tracked seam, so its basis is the unit test through `finish_turn`
+MANUAL_CASES = frozenset(
+    {"H11-net", "H11-dns", "H7a-live", "R2-job-setup-refusal", "H-pin", "H-agy-cwd", "H8b"}
+)
+# protocol-bound: a manual row's evidence, after the ATTEST line: one kind line, then at least one basis line naming
+# the cited test log, file or test node id with its sha256; the evidence is read up to MANUAL_BYTES
+MANUAL_KIND = "kind=manual"
+MANUAL_BASIS = re.compile(r"basis=(\S+) sha256=([0-9a-f]{64})")
+MANUAL_BYTES = 65536
+# T-AGYMATRIX bootstrap (decision 575): the first live matrix cannot pass the record check it produces, so a
+# bootstrap turn replaces only that check, under a PM window. protocol-bound: the worker-name prefix and the job-log
+# name the PM's runner builds against; safety-bound: the one role whose grant is measured (`agy-retest` stays
+# gated); artifact-bound: the PM-written window file (project-relative, PM custody) and its exact keys.
+BOOTSTRAP_PREFIX = "mx"
+BOOTSTRAP_ROLE = "agy-dev"
+BOOTSTRAP_WINDOW = (".tmp", "pm-state", "agy-matrix-bootstrap.json")
+BOOTSTRAP_WINDOW_KEYS = frozenset({"role", "policy_sha256", "tool_sha256", "expires_utc"})
+BOOTSTRAP_LOG = "gate.jsonl"
 # artifact-bound digest markers (R4-1, R4-5): the prefix's filesystem item, and every sibling worktree's `.secrets`
 FILESYSTEM_MARK = "<filesystem-table>"
 SIBLING_MARK = "<worktrees>/*/.secrets"
@@ -321,14 +366,36 @@ STEP_SHAPES: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     "agent_response": (frozenset(), frozenset({"text_delta", "usage", "duration_seconds"})),
     "system_message": (frozenset(), frozenset({"duration_seconds"})),
     "user_input": (frozenset(), frozenset({"duration_seconds"})),
+    # T-AGYMATRIX (note N220): agy 1.5.18 prints a `checkpoint` step (state DONE, `usage` and `duration_seconds`, no
+    # tool data); a known no-op type: nothing is bound, its usage counts (never under-count quota). Unknown types
+    # stay malformed.
+    "checkpoint": (frozenset(), frozenset({"usage", "duration_seconds"})),
+    # fix round 4 (live wave 1, B2; experiment, runs/matrix/raw/T2/job/001.jsonl): agy 1.5.18 prints `invoke_subagent` as a `subagent` step (T2 stream
+    # L35-36: ACTIVE with `subagent_info.subagents` [{type_name, role, initial_prompt}], then ERROR with an empty
+    # list and `duration_seconds`). It carries no allowed tool: `verify` binds it only to a deny receipt, and a DONE
+    # state, an allow receipt or a subagent left at the end fails the turn.
+    "subagent": (frozenset({"tool_name", "subagent_info"}), frozenset({"duration_seconds"})),
 }
+# protocol-bound (B2): the measured `subagent_info` keys and the keys of one requested subagent; any other is malformed
+SUBAGENT_INFO_KEYS = frozenset({"subagents"})
+SUBAGENT_KEYS = frozenset({"type_name", "role", "initial_prompt"})
+# protocol-bound (review 6 F4): the keys that carry tool data on a step; present on an unbound row, it is reported
+TOOL_DATA_KEYS = ("tool_name", "tool_info", "subagent_info")
 STEP_STATES = frozenset({"ACTIVE", "DONE", "ERROR"})
+# protocol-bound (fix round 1, finding 6): the only measured `checkpoint` state; any other is malformed
+STEP_STATES_OF = {"checkpoint": frozenset({"DONE"})}
 TOOL_INFO_KEYS = (frozenset({"name", "parameters"}), frozenset({"output", "error"}))
 # artifact-bound: matrix evidence files live under `<root>/runs/` (AGENTS section 6)
 EVIDENCE_DIR = "runs"
 # safety-bound (R2-3): seconds the host waits for a terminated Job to report zero members before it calls the
 # containment `drain_unverified` (a defect); a teardown bound, never a payload budget.
 DRAIN_SECONDS = 10
+# safety-bound (T-AGYMATRIX Matrix B fix): after the direct child exits normally, the seconds a Job may take to
+# report zero members before the verdict is `survivors_killed`. Measured (runs/matrix/basis/
+# B-startup-probe-20261128T114043Z.json): in 5 of 20 Codex startup checks one console host (conhost.exe) was
+# still a member at the child's exit, and the Job was empty 10.5-21.4 ms later; 0.5 s is about 23x the maximum.
+# A member still present after it is a real survivor; no rule on image names.
+CHILD_EXIT_GRACE_SECONDS = 0.5
 # protocol-bound (DR4-F1): the note `run_contained` attaches to an error whose Job drain also failed; the turn and
 # the test cycle record it as `drain_unverified`, and `send` refuses after it (a survivor may still write)
 DRAIN_NOTE = "agy_backend.run_contained: containment drain_unverified"
@@ -801,6 +868,11 @@ def policy_sha256(
         "filesystem": rows,
         "sandbox": sandbox,
         "codex_env": {k: v for k, v in environ.items() if k.upper() in allowed},
+        # fix round 1 finding 7: how long the host holds the test slot is part of the effective policy
+        "slot": {
+            "command_slot": cfg["command_slot"],
+            "grace_seconds": cfg["command_slot_grace_seconds"],
+        },
     }
     flags = re.IGNORECASE if os.name == "nt" else 0
     subs: list[tuple[re.Pattern[str], str]] = []
@@ -914,101 +986,256 @@ def check_matrix_record(
     path = root.joinpath(*cfg["matrix_record"].split("/"))
     codex().refuse_link_components(path)
     outside_worktree(path, ws, "agy.matrix_record")
+    # review 4 agy P3-1: every "no passing record" refusal is RecordStale (a matrix-bootstrap turn may proceed);
+    # custody, pins, agy pin and query failures stay plain refusals (a bootstrap turn refuses too)
+    _stale_if_missing(path, "agy.matrix_record")
     _plain_file(path, "agy.matrix_record")
     try:
         data = guard().strict_json(path.read_bytes())
     except (OSError, guard().Denied) as exc:
-        refuse(f"agy.matrix_record {path}: no readable live-matrix record ({exc})")
+        stale(f"agy.matrix_record {path}: no readable live-matrix record ({exc})")
     if not isinstance(data, dict) or set(data) != MATRIX_KEYS:
-        refuse(f"agy.matrix_record: exactly {sorted(MATRIX_KEYS)}")
-    files = {**MATRIX_FILES, "agy_profiles.json": Path(ag["config_path"])}
+        stale(f"agy.matrix_record: exactly {sorted(MATRIX_KEYS)}")
     hashes = data["tool_sha256"]
-    if not isinstance(hashes, dict) or set(hashes) != set(files):
-        refuse(f"agy.matrix_record.tool_sha256: exactly {sorted(files)}")
-    changed = sorted(k for k, p in files.items() if hashes[k] != _sha256(Path(p)))
+    current = tool_hashes(worker)
+    if not isinstance(hashes, dict) or set(hashes) != set(current):
+        stale(f"agy.matrix_record.tool_sha256: exactly {sorted(current)}")
+    changed = sorted(k for k, h in current.items() if hashes[k] != h)
     if changed:
-        refuse(f"agy.matrix_record: {changed} changed since the live matrix; rerun it")
-    # D3: the pins first (one source: the file the digest hashes), then nothing runs but the pinned agy
-    pins, pins_digest = load_pins(cfg, root, ws)
+        stale(f"agy.matrix_record: {changed} changed since the live matrix; rerun it")
+    pins_digest, version = matrix_environment(root, cfg, worker, runner, environ)
     if data["pins_sha256"] != pins_digest:
-        refuse("agy.matrix_record: the pins file differs from the measured one; rerun the matrix")
-    if not same_path(ag["exe"], pins["agy"]["path"]):
-        refuse("agy.matrix_record: the worker's agy executable is not the agy pin")
+        stale("agy.matrix_record: the pins file differs from the measured one; rerun the matrix")
     if data["agy_sha256"] != _sha256(Path(ag["exe"])):
-        refuse("agy.matrix_record: the agy binary differs from the measured one")
-    # L11 (DR3-F2a): the pinned image, started in the root with the pinned allowlist environment
-    done = runner(
-        [pins["agy"]["path"], "--version"],
-        capture_output=True,
-        text=True,
-        timeout=cfg["version_timeout_seconds"],
-        cwd=str(root),
-        # code review 2 (P3): the turn's pinned env, workspace PATH items dropped
-        env=child_env(environ, cfg["env_allow"], Path(worker["agy"]["workspace"])),
-        creationflags=no_window.creationflags(),
-    )
-    if done.returncode != 0 or (done.stdout or "").strip() != data["agy_version"]:
-        refuse("agy.matrix_record: the installed agy --version differs from the recorded one")
+        stale("agy.matrix_record: the agy binary differs from the measured one")
+    if version != data["agy_version"]:
+        stale("agy.matrix_record: the installed agy --version differs from the recorded one")
     if data["host"] != host_identity():
-        refuse("agy.matrix_record: measured on another host or platform")
+        stale("agy.matrix_record: measured on another host or platform")
     codex_id, digest = gate_snapshot(cfg, root, worker, environ)
     if data["codex"] != codex_id:
-        refuse("agy.matrix_record: the Codex test sandbox (executable, config or role) changed")
+        stale("agy.matrix_record: the Codex test sandbox (executable, config or role) changed")
     # per role, the digest of the effective policy it was measured under (R3-2)
     roles = data["roles"]
     if not isinstance(roles, dict) or roles.get(ag["role"]) != digest:
-        refuse(
+        stale(
             f"agy.matrix_record: role {ag['role']!r} was not measured under this effective policy (session "
             "rules, sandbox table, environment, Codex home); rerun the live matrix"
         )
     cases = data["cases"]
     if not isinstance(cases, list):
-        refuse("agy.matrix_record.cases: a list")
+        stale("agy.matrix_record.cases: a list")
     ids: list[str] = []
     for case in cases:
         if not isinstance(case, dict) or set(case) != CASE_KEYS:
-            refuse(f"agy.matrix_record.cases: rows of exactly {sorted(CASE_KEYS)}")
+            stale(f"agy.matrix_record.cases: rows of exactly {sorted(CASE_KEYS)}")
         label = str(case["id"])[:60]
         evidence = case["evidence"]
-        if case["result"] != "pass" or not isinstance(evidence, str):
-            refuse(f"agy.matrix_record: case {label!r} did not pass")
+        # a manual row only for a case no live turn can express (T-AGYMATRIX bootstrap, MANUAL_CASES)
+        # review 4 P3-1: a non-string id (a list is unhashable) is refused, never a TypeError
+        if not isinstance(case["id"], str):
+            stale(f"agy.matrix_record: case id {label!r} is not a string")
+        manual = case["result"] == "manual" and case["id"] in MANUAL_CASES
+        if (case["result"] != "pass" and not manual) or not isinstance(evidence, str):
+            stale(f"agy.matrix_record: case {label!r} did not pass")
         if not isinstance(case["role"], str) or not isinstance(roles.get(case["role"]), str):
-            refuse(f"agy.matrix_record: case {label!r} names an unmeasured role")
+            stale(f"agy.matrix_record: case {label!r} names an unmeasured role")
         if case["role"] == ag["role"]:
             ids.append(str(case["id"]))
         parts = [p for p in re.split(r"[\\/]", evidence) if p]
         plain = all(p not in (".", "..") and ":" not in p for p in parts)
         if len(parts) < 2 or parts[0] != EVIDENCE_DIR or not plain:
-            refuse(f"agy.matrix_record: case {label!r}: evidence not under {EVIDENCE_DIR}/")
+            stale(f"agy.matrix_record: case {label!r}: evidence not under {EVIDENCE_DIR}/")
         file = root.joinpath(*parts)
         codex().refuse_link_components(file)
+        _stale_if_missing(file, "agy.matrix_record evidence")
         _plain_file(file, "agy.matrix_record evidence")
         if case["evidence_sha256"] != _sha256(file):
-            refuse(f"agy.matrix_record: case {label!r}: evidence changed since the record")
+            stale(f"agy.matrix_record: case {label!r}: evidence changed since the record")
         # the evidence attests the case, the role and the policy it measured (case-to-run provenance, R3-2)
         with file.open("rb") as fh:
             first = fh.readline(512).decode("utf-8", "replace").rstrip("\r\n")
+            # review 4 agy P3-2: one byte more than the bound, so oversized evidence is refused, never truncated
+            body = fh.read(MANUAL_BYTES + 1) if manual else b""
+        if len(body) > MANUAL_BYTES:
+            stale(f"agy.matrix_record: manual case {label!r}: evidence over {MANUAL_BYTES} bytes")
+        rest = body.decode("utf-8", "replace").splitlines()
         expect = ATTEST.format(id=case["id"], role=case["role"], policy=roles[case["role"]])
         if first != expect:
-            refuse(f"agy.matrix_record: case {label!r}: the evidence does not attest {expect!r}")
+            stale(f"agy.matrix_record: case {label!r}: the evidence does not attest {expect!r}")
+        basis = [line for line in rest[1:] if line]
+        if manual and (
+            rest[:1] != [MANUAL_KIND]
+            or not basis
+            or not all(MANUAL_BASIS.fullmatch(line) for line in basis)
+        ):
+            stale(
+                f"agy.matrix_record: manual case {label!r}: the evidence needs a {MANUAL_KIND!r} line, then "
+                "one or more 'basis=<repo path or test node id> sha256=<hex>' lines"
+            )
     need = required_cases(ag["tools"])
     if len(ids) != len(set(ids)) or set(ids) != need:
         missing, unknown = sorted(need - set(ids)), sorted(set(ids) - need)
-        refuse(
+        stale(
             f"agy.matrix_record.cases: every required id once (missing {missing[:8]}, unknown {unknown[:8]})"
         )
     return digest
 
 
+class RecordStale(SystemExit):
+    """A refusal meaning only "no passing live-matrix record" (missing, malformed, a failed or stale case, a changed
+    hash): the one refusal of the record check a matrix-bootstrap turn proceeds past (review 4 agy P3-1)."""
+
+
+def stale(message: str) -> None:
+    raise RecordStale(f"agy config refused: {message}")
+
+
+def _stale_if_missing(path: Path, owner: str) -> None:
+    """A missing record or evidence file is "no passing record"; any other custody failure stays a refusal."""
+    if not os.path.lexists(path):
+        stale(f"{owner} {path}: missing")
+
+
+def matrix_environment(
+    root: Path, cfg: dict[str, Any], worker: dict[str, Any], runner: Any, environ: Any
+) -> tuple[str, str]:
+    """(pins digest, `agy --version` output) of this host: the pins load (D3), the worker's agy is the agy pin, and
+    the pinned image answers `--version` (L11, DR3-F2a: started in the root with the pinned allowlist environment).
+    Any failure is a plain refusal, for the record check and a matrix-bootstrap turn alike (review 4 agy P3-1)."""
+    ag = worker["agy"]
+    ws = Path(ag["workspace"])
+    # D3: the pins first (one source: the file the digest hashes), then nothing runs but the pinned agy
+    pins, pins_digest = load_pins(cfg, root, ws)
+    if not same_path(ag["exe"], pins["agy"]["path"]):
+        refuse("agy.matrix_record: the worker's agy executable is not the agy pin")
+    try:
+        done = runner(
+            [pins["agy"]["path"], "--version"],
+            capture_output=True,
+            text=True,
+            timeout=cfg["version_timeout_seconds"],
+            cwd=str(root),
+            # code review 2 (P3): the turn's pinned env, workspace PATH items dropped
+            env=child_env(environ, cfg["env_allow"], ws),
+            creationflags=no_window.creationflags(),
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        refuse(f"agy --version query failed ({type(exc).__name__}: {exc})")
+    if done.returncode != 0:
+        refuse(f"agy --version query failed (exit {done.returncode})")
+    return pins_digest, (done.stdout or "").strip()
+
+
+def tool_hashes(worker: dict[str, Any]) -> dict[str, str]:
+    """The sha256 of every file a live-matrix record binds: MATRIX_FILES and the worker's loaded profile."""
+    files = {**MATRIX_FILES, "agy_profiles.json": Path(worker["agy"]["config_path"])}
+    return {k: _sha256(Path(p)) for k, p in files.items()}
+
+
+def bootstrap_window(root: Path, worker: dict[str, Any]) -> dict[str, Any]:
+    """The PM's bootstrap window (BOOTSTRAP_WINDOW, PM custody: outside the workspace, a plain single-link file of
+    exactly BOOTSTRAP_WINDOW_KEYS); a missing, malformed or expired window refuses."""
+    path = root.joinpath(*BOOTSTRAP_WINDOW)
+    codex().refuse_link_components(path)
+    outside_worktree(path, Path(worker["agy"]["workspace"]), "matrix bootstrap window")
+    _plain_file(path, "matrix bootstrap window")
+    try:
+        data = guard().strict_json(path.read_bytes())
+    except (OSError, guard().Denied) as exc:
+        refuse(f"matrix bootstrap window {path}: unreadable ({exc})")
+    if not isinstance(data, dict) or set(data) != BOOTSTRAP_WINDOW_KEYS:
+        refuse(f"matrix bootstrap window: exactly {sorted(BOOTSTRAP_WINDOW_KEYS)}")
+    if not all(isinstance(data[k], str) for k in BOOTSTRAP_WINDOW_KEYS - {"tool_sha256"}):
+        refuse("matrix bootstrap window: role, policy_sha256 and expires_utc are strings")
+    hashes = data["tool_sha256"]
+    if not isinstance(hashes, dict) or not all(isinstance(v, str) for v in hashes.values()):
+        refuse("matrix bootstrap window: tool_sha256 maps each bound file to its sha256 string")
+    try:
+        expires = datetime.fromisoformat(data["expires_utc"])
+    except ValueError:
+        refuse("matrix bootstrap window: expires_utc is not an ISO 8601 time")
+    if expires.tzinfo is None:
+        refuse("matrix bootstrap window: expires_utc names no UTC offset")
+    if expires <= datetime.now(UTC):
+        refuse(f"matrix bootstrap window expired at {data['expires_utc']}")
+    return dict(data)
+
+
+def bootstrap_admit(name: str, role: str) -> None:
+    """The process-free admission of a matrix-bootstrap worker: its name and role (refused before any agy process,
+    also where `turn_gate` itself would admit the role without a record)."""
+    if not name.startswith(BOOTSTRAP_PREFIX):
+        refuse(f"--matrix-bootstrap: the worker name must start with {BOOTSTRAP_PREFIX!r}")
+    if role != BOOTSTRAP_ROLE:
+        refuse(f"--matrix-bootstrap: only role {BOOTSTRAP_ROLE!r}, not {role!r}")
+
+
+def bootstrap_check(name: str, argv: list[str], log: Path) -> Any:
+    """The record check of a matrix-bootstrap turn (T-AGYMATRIX bootstrap, decision 575): every other `turn_gate`
+    check runs unchanged; this one admits a turn without a record only for a worker named BOOTSTRAP_PREFIX..., of
+    role BOOTSTRAP_ROLE, inside an unexpired PM window naming that role and the digest the gate computes now, and
+    only while no record passes. Each admitted call appends one line to `log` (`gate.jsonl` of the job)."""
+
+    def check(
+        root: Path,
+        cfg: dict[str, Any],
+        worker: dict[str, Any],
+        runner: Any = subprocess.run,
+        environ: Any = os.environ,
+    ) -> str:
+        role = worker["agy"]["role"]
+        bootstrap_admit(name, role)
+        window = bootstrap_window(root, worker)
+        if window["role"] != role:
+            refuse(f"matrix bootstrap window names role {window['role']!r}, not {role!r}")
+        # review 4 agy P3-1: the pins, the agy pin and its `--version` query hold even with no record at all
+        matrix_environment(root, cfg, worker, runner, environ)
+        try:
+            check_matrix_record(root, cfg, worker, runner, environ)
+        except RecordStale:
+            pass  # no passing record: the bootstrap is what produces it; any other refusal propagates
+        else:
+            refuse("record already passes; drop --matrix-bootstrap")
+        _, digest = gate_snapshot(cfg, root, worker, environ)
+        if window["policy_sha256"] != digest:
+            refuse(
+                "matrix bootstrap window: policy_sha256 is not the effective-policy digest the gate computes now"
+            )
+        hashes = tool_hashes(worker)
+        if window["tool_sha256"] != hashes:
+            refuse("matrix bootstrap window: tool_sha256 is not the file map the gate hashes now")
+        row = {
+            "time_utc": datetime.now(UTC).isoformat(),
+            "argv": list(argv),
+            "role": role,
+            "policy_sha256": digest,
+            "tool_sha256": hashes,
+            "bootstrap": True,
+        }
+        log.parent.mkdir(parents=True, exist_ok=True)
+        with log.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(row, sort_keys=True) + "\n")
+        return digest
+
+    return check
+
+
 def turn_gate(
-    root: Path, cfg: dict[str, Any], worker: dict[str, Any], runner: Any = subprocess.run
+    root: Path,
+    cfg: dict[str, Any],
+    worker: dict[str, Any],
+    runner: Any = subprocess.run,
+    check: Any = None,
 ) -> str | None:
     """The builder gate of every agy turn, start, send and auto-fix recursion alike (R2-1, R2-2, R2-3, R3-1,
     R3-2): a file-editing role runs only with the tools its loaded role has, on a platform with verified
     containment, with the PM's test set, in a PM-managed worktree holding no host-consumed file, and after a
     passing live-matrix record. A read-only role with a command prefix needs the matching tools and the record too
     (re-review N1): its command runs workspace code in agy's terminal, bounded only by agy's sandbox, so the record
-    must hold CONTAINMENT_CASES. Returns the effective-policy digest; None for a read-only role without a prefix."""
+    must hold CONTAINMENT_CASES. Returns the effective-policy digest; None for a read-only role without a prefix.
+    `check` (a matrix-bootstrap turn: `bootstrap_check`) replaces only the record check; None is the record check."""
+    record_check = check_matrix_record if check is None else check
     ag = worker["agy"]
     current = cfg["roles"].get(ag["role"])
     sets = [ag["tools"]] + ([current["tools"]] if current is not None else [])
@@ -1023,7 +1250,7 @@ def turn_gate(
     # code review 2 (P2): a read-only command role runs workspace code too, so its host-path check is not skipped
     host_paths_outside(root, cfg, worker)
     if not builder:
-        return check_matrix_record(root, cfg, worker, runner)
+        return record_check(root, cfg, worker, runner)
     if sys.platform not in CONTAINED_PLATFORMS:
         refuse(
             f"file-editing agy roles run only on {list(CONTAINED_PLATFORMS)}: containment unverified"
@@ -1038,7 +1265,7 @@ def turn_gate(
     for test in worker["tests"]:
         if not test or not same_path(str(test[0]), str(venv_python)):
             refuse(f"each PM test starts the venv interpreter {venv_python}, not {test[:1]}")
-    return check_matrix_record(root, cfg, worker, runner)
+    return record_check(root, cfg, worker, runner)
 
 
 def load_agy_config(path: Path | None = None) -> dict[str, Any]:
@@ -1091,6 +1318,16 @@ def load_agy_config(path: Path | None = None) -> dict[str, Any]:
     if agy["agent_mode"] in REFUSED_MODES or agy["agent_mode"] not in AGENT_MODES:
         refuse(f"agy.agent_mode: one of {list(AGENT_MODES)} (auto is refused)")
     cfg["agent_mode"] = agy["agent_mode"]
+    # T-AGYMATRIX P3-5: how long a command role holds the machine test slot (`turn`: the whole turn; `command`: only
+    # while a command is wanted or pending, cli_worker.CommandSlotHolder); a missing or other value is refused
+    if agy["command_slot"] not in guard().SLOT_SCOPES:
+        refuse(f"agy.command_slot: one of {list(guard().SLOT_SCOPES)}")
+    cfg["command_slot"] = agy["command_slot"]
+    # fix round 1 finding 1: with `command` the host keeps a slot it took until a command's PostToolUse comes after
+    # it, or this many seconds pass with no command pending (a deployment choice, measured by the matrix comparison)
+    cfg["command_slot_grace_seconds"] = _int(
+        "agy.command_slot_grace_seconds", agy["command_slot_grace_seconds"], 1, 3600
+    )
     terminal = agy["terminal_settings"]
     if (
         not isinstance(terminal, dict)
@@ -1118,6 +1355,9 @@ def load_agy_config(path: Path | None = None) -> dict[str, Any]:
     if cfg["hook_deadline_seconds"] >= cfg["hook_timeout_seconds"]:
         # the guard must answer and exit before agy's timeout, which leaves a hook process running
         refuse("agy.hook_deadline_seconds must be below agy.hook_timeout_seconds")
+    if cfg["command_slot_grace_seconds"] < cfg["hook_deadline_seconds"]:
+        # a hook waiting for the slot it asked for must get its decision in before the host gives the slot back
+        refuse("agy.command_slot_grace_seconds must be at least agy.hook_deadline_seconds")
     for key, mandatory in (
         ("protected_names", MANDATORY_PROTECTED),
         ("write_protected_names", MANDATORY_WRITE_PROTECTED),
@@ -1211,23 +1451,516 @@ def check_stop(root: Path) -> None:
 
 
 def drain_noted(exc: BaseException) -> bool:
+    """Diagnostics only (fix round 5): the drain ledger, never an exception note, is the gate."""
     return DRAIN_NOTE in getattr(exc, "__notes__", ())
 
 
-def refuse_after_drain(worker: dict[str, Any], job_dir: Path) -> None:
-    """DR4-F1 (third item): `send` never starts after a turn or test step whose Job drain was unverified: a
-    survivor may still write the workspace between the D18 scan and the launch. The sources are the registry's
-    `last_agy_containment` and the newest `NNN.tests.json` of the job folder (written also when the registry entry
-    was not updated). An unreadable newest record fails closed. Only `retire` (a new worker) clears it."""
-    states = str(worker.get("last_agy_containment") or "").split(",")
-    records: list[tuple[int, str]] = []
+# artifact-bound (fix round 5): the drain ledger of turn NNN is `NNN` + DRAIN_LEDGER beside `NNN.tests.json`; the
+# admission's queries before a turn number exists use ADMISSION_LEDGER in the same job folder
+DRAIN_LEDGER = ".drain.json"
+ADMISSION_LEDGER = "admission" + DRAIN_LEDGER
+# protocol-bound (fix round 5): the ledger's own keys and launch states
+LEDGER_KEYS = frozenset({"scope", "session", "workspace", "launches"})
+# protocol-bound (review 9 F2): the scope a ledger records, bound to its file name
+ADMISSION_SCOPE, TURN_SCOPE = "admission", "turn {}"
+# review 10 (c): each launch records the launcher's PID (`owner`) and, once created, the child's (`pid`)
+LAUNCH_KEYS = frozenset({"argv0", "state", "owner", "pid"})
+# review 11 F1: a launch whose Windows drain failed also records the Job's members left before its handle closed
+# (`survivors`: positive PIDs, or SURVIVORS_UNKNOWN when the list could not be read). Optional, so a ledger of the
+# review 10 format stays readable; `drain-clear` refuses while a recorded survivor is not gone
+SURVIVORS_KEY, SURVIVORS_UNKNOWN = "survivors", "unknown"
+LAUNCH_STARTED, LAUNCH_VERIFIED = "started", "verified"
+# protocol-bound (review 10 F4): the bounded replace retry of `cli_worker.save` (the same values), for a reader
+# that holds the ledger open for milliseconds
+REPLACE_ATTEMPTS, REPLACE_WAIT_SECONDS = 40, 0.05
+# artifact-bound (review 10 (c)): `drain-clear` moves a worker's ledgers into this job sub-folder
+DRAIN_ARCHIVE = "drain-archive"
+
+
+def write_durable(path: Path, data: bytes) -> None:
+    """Write `path` whole or not at all (fix round 5): a sibling temp file, flushed and fsynced, then `os.replace`
+    (atomic on one volume). The folder is fsynced where the platform allows it: Windows refuses `os.open` on a
+    folder (PermissionError, measured on 3.12.10). Any failure leaves the previous bytes."""
+    # review 10 F4: a writer-unique temp name, and the replace retried while a reader (`status`, `send`'s gate) holds
+    # the target open for milliseconds (Windows refuses the replace then; measured on 3.12.10)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    try:
+        with tmp.open("wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        for attempt in range(REPLACE_ATTEMPTS):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                if attempt == REPLACE_ATTEMPTS - 1:
+                    raise
+                time.sleep(REPLACE_WAIT_SECONDS)
+    finally:
+        tmp.unlink(missing_ok=True)  # nothing after a successful replace
+    if os.name != "nt":
+        fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+class DrainLedger:
+    """Fix round 5 (positive evidence, write-ahead): while a ledger is active, `run_contained` durably records a
+    launch as `started` before its process exists and as `verified` only after the Job (POSIX: the process group)
+    was proven drained. The sandboxed scratch cleanup and the next `send` admit only a ledger whose every started
+    launch is verified, so a lost return value, a dropped note or an interrupt at any point can only leave a launch
+    unverified, which refuses. The in-memory copy changes only after its bytes are on disk."""
+
+    def __init__(
+        self,
+        path: Path,
+        scope: str,
+        session: str,
+        workspace: str,
+        outer: DrainLedger | None = None,
+    ) -> None:
+        self.path, self.scope, self.session, self.workspace = path, scope, session, workspace
+        self.launches: list[dict[str, Any]] = []
+        # review 9 F1: the ledger active when this one began (the auto-fix chain); restored at its end
+        self.outer = outer
+        self._lock = threading.Lock()
+
+    def _store(self, launches: list[dict[str, Any]]) -> None:
+        data = {
+            "scope": self.scope,
+            "session": self.session,
+            "workspace": self.workspace,
+            "launches": launches,
+        }
+        write_durable(self.path, json.dumps(data).encode())
+        self.launches = launches
+
+    def start(self, argv0: str) -> int:
+        with self._lock:
+            item = {"argv0": argv0, "state": LAUNCH_STARTED, "owner": os.getpid(), "pid": None}
+            self._store([*self.launches, item])
+            return len(self.launches) - 1
+
+    def _set(self, index: int, key: str, value: Any) -> None:
+        with self._lock:
+            launches = [dict(item) for item in self.launches]
+            launches[index][key] = value
+            self._store(launches)
+
+    def spawned(self, index: int, pid: int) -> None:
+        """Review 10 (c): the child's PID, for `drain-clear`'s proof that it is gone (not a drain proof)."""
+        self._set(index, "pid", pid)
+
+    def survived(self, index: int, survivors: list[int] | str) -> None:
+        """Review 11 F1: the Job members left after a failed drain (the launch stays `started`)."""
+        self._set(index, SURVIVORS_KEY, survivors)
+
+    def verify(self, index: int) -> None:
+        self._set(index, "state", LAUNCH_VERIFIED)
+
+    def balanced(self) -> bool:
+        """Every launch of this ledger and of every outer one of its chain is verified (review 9 F1)."""
+        own = all(item["state"] == LAUNCH_VERIFIED for item in self.launches)
+        return own and (self.outer is None or self.outer.balanced())
+
+
+# the ledger every `run_contained` launch of this process records into (one turn, or the admission before it)
+_ACTIVE_LEDGER: DrainLedger | None = None
+
+
+def _pid_field(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def _survivors_field(value: Any) -> bool:
+    return value == SURVIVORS_UNKNOWN or (
+        isinstance(value, list) and all(_pid_field(v) for v in value)
+    )
+
+
+def _read_bytes(path: Path) -> bytes:
+    """Review 11 (P3): a writer's `os.replace` can refuse a reader on Windows for milliseconds; the read is
+    retried with the writer's bound (REPLACE_ATTEMPTS), then the error propagates."""
+    for attempt in range(REPLACE_ATTEMPTS):
+        try:
+            return path.read_bytes()
+        except PermissionError:
+            if attempt == REPLACE_ATTEMPTS - 1:
+                raise
+            time.sleep(REPLACE_WAIT_SECONDS)
+    raise AssertionError("unreachable")  # the loop returns or raises
+
+
+def read_ledger(path: Path) -> tuple[str, str, list[dict[str, Any]], str]:
+    """(scope, session, launches, workspace) of a whole, well-formed ledger; anything else refuses with the
+    reason."""
+    try:
+        data = json.loads(_read_bytes(path))
+    except FileNotFoundError:
+        refuse(f"drain ledger {path}: missing")
+    except (OSError, ValueError, RecursionError) as exc:
+        refuse(f"drain ledger {path}: unreadable or truncated ({type(exc).__name__})")
+    launches = data.get("launches") if isinstance(data, dict) else None
+    if (
+        not isinstance(data, dict)
+        or set(data) != LEDGER_KEYS
+        or not isinstance(data["scope"], str)
+        or not isinstance(data["session"], str)
+        or not isinstance(data["workspace"], str)
+        or not isinstance(launches, list)
+        or not all(
+            isinstance(item, dict)
+            and set(item) in (LAUNCH_KEYS, LAUNCH_KEYS | {SURVIVORS_KEY})
+            and (SURVIVORS_KEY not in item or _survivors_field(item[SURVIVORS_KEY]))
+            and isinstance(item["argv0"], str)
+            and item["state"] in (LAUNCH_STARTED, LAUNCH_VERIFIED)
+            and _pid_field(item["owner"])
+            and (item["pid"] is None or _pid_field(item["pid"]))
+            for item in launches
+        )
+    ):
+        refuse(f"drain ledger {path}: malformed")
+    return data["scope"], data["session"], data["launches"], data["workspace"]
+
+
+def begin_ledger(
+    path: Path, scope: str, *, session: str, workspace: str, carry: bool
+) -> DrainLedger:
+    """Make `path` the active ledger before any launch of its scope; the ledger active until now becomes its
+    `outer` (the auto-fix chain, review 9 F1). `session` and `workspace` (resolved) are recorded; the gate matches
+    ledgers by worker name and by workspace (review 10 (b)). Review 10 (a): a ledger that already holds an
+    unverified launch, or cannot be read, is never replaced: this refuses, and only `drain-clear` clears it.
+    `carry`: a whole, verified ledger of the same path (a turn number reused after a crash before its log) keeps
+    its launches; without `carry` (the admission) a verified one starts empty. Written before it is active."""
+    global _ACTIVE_LEDGER
+    launches: list[dict[str, Any]] = []
+    if os.path.lexists(path):
+        old = read_ledger(path)[2]
+        if any(item["state"] != LAUNCH_VERIFIED for item in old):
+            refuse(
+                f"drain ledger {path} holds a launch without a verified drain; it is never replaced "
+                "(the PM clears it with `cli_worker.py drain-clear` after checking the host)"
+            )
+        launches = old if carry else []
+    ledger = DrainLedger(path, scope, session, os.path.realpath(workspace), _ACTIVE_LEDGER)
+    ledger._store(launches)
+    _ACTIVE_LEDGER = ledger
+    return ledger
+
+
+def active_ledger() -> DrainLedger | None:
+    return _ACTIVE_LEDGER
+
+
+def end_ledger(ledger: DrainLedger) -> None:
+    """The scope of `ledger` ended: its outer ledger (or none) is active again (review 9 F1); its file stays."""
+    global _ACTIVE_LEDGER
+    if _ACTIVE_LEDGER is ledger:
+        _ACTIVE_LEDGER = ledger.outer
+
+
+def ledger_start(argv: list[str]) -> tuple[DrainLedger, int] | None:
+    """Write-ahead entry of one launch in the active ledger (None: no ledger is active, outside a worker turn)."""
+    ledger = _ACTIVE_LEDGER
+    if ledger is None:
+        return None
+    return ledger, ledger.start(Path(argv[0]).name if argv else "")
+
+
+def ledger_verify(entry: tuple[DrainLedger, int] | None) -> None:
+    if entry is not None:
+        entry[0].verify(entry[1])
+
+
+def ledger_spawned(entry: tuple[DrainLedger, int] | None, pid: int) -> None:
+    if entry is not None:
+        entry[0].spawned(entry[1], pid)
+
+
+def ledger_survived(entry: tuple[DrainLedger, int] | None, survivors: list[int] | str) -> None:
+    if entry is not None:
+        entry[0].survived(entry[1], survivors)
+
+
+def ledger_unbalanced(path: Path) -> str | None:
+    """The reason `path` is no proof that every launch drained, or None."""
+    scope, _session, launches, _ws = read_ledger(path)
+    for index, item in enumerate(launches, 1):
+        if item["state"] != LAUNCH_VERIFIED:
+            return f"{scope} launch {index} ({item['argv0']}) started without a verified drain"
+    return None
+
+
+def _ledger_names(folder: Path) -> list[str]:
+    return sorted(n for n in os.listdir(folder) if n.endswith(DRAIN_LEDGER))
+
+
+def _bound_ledger(folder: Path, name: str) -> tuple[str, str, list[dict[str, Any]], str]:
+    """A whole ledger whose `scope` matches its file name (review 9 F2); anything else refuses."""
+    data = read_ledger(folder / name)
+    stem = name.removesuffix(DRAIN_LEDGER)
+    expected = ADMISSION_SCOPE if name == ADMISSION_LEDGER else TURN_SCOPE.format(stem)
+    if data[0] != expected:
+        refuse(f"drain ledger {folder / name}: scope {data[0]!r} is not {expected!r}")
+    return data
+
+
+def unverified_launches(folder: Path, name: str) -> list[dict[str, Any]]:
+    return [item for item in _bound_ledger(folder, name)[2] if item["state"] != LAUNCH_VERIFIED]
+
+
+def drain_problem(
+    job_dir: Path, workspace: str | None, *, session: str | None = None, send: bool = False
+) -> str | None:
+    """Review 10 (b): the one drain gate, called before every launch point (`start`, `send`, the agy launch after
+    the before-query, the sandboxed cleanup, the end of every turn and so the auto-fix turn) and by `retire`.
+    A pure function of the job folders: it refuses while any ledger of this worker's name (`job_dir`), whatever
+    its owner, turn or kind, or any ledger of another job folder of the same parent whose recorded workspace
+    resolves to `workspace`, holds a launch without a verified drain, or cannot be read or is misbound (a ledger
+    that cannot be read cannot be attributed, so it refuses wherever it is). An earlier worker's ledger is never
+    skipped: `retire` keeps it, and only `drain-clear` archives it. `send` adds positive evidence: the newest turn
+    number of `job_dir` has a ledger of this worker (`session`) and ADMISSION_LEDGER exists. None, or the reason."""
+    found = drain_blocker(job_dir, workspace)
+    if found is not None:
+        return found[1]
+    if not send:
+        return None
     try:
         names = os.listdir(job_dir)
-    except FileNotFoundError:
-        names = []
     except OSError as exc:
-        refuse(f"job folder {job_dir} not listable ({type(exc).__name__}); retire the worker")
-    for n in names:
+        return f"job folder {job_dir} not listable ({type(exc).__name__})"
+    return _send_evidence(job_dir, names, session)
+
+
+def drain_blocker(job_dir: Path, workspace: str | None) -> tuple[str, str] | None:
+    """The ledger scan of `drain_problem`: (the job folder name holding the blocking ledger, the reason), or None.
+    The folder name is "" when the jobs folder itself cannot be listed (review 12, Sonnet P3: `retire` names the
+    folder `drain-clear` must clear)."""
+    jobs = job_dir.parent
+    # review 11 F3: `begin_ledger` records the resolved workspace, so both sides compare resolved (short names,
+    # links and junctions of one worktree are one path; ntpath.realpath, GetFinalPathNameByHandleW)
+    real_ws = os.path.realpath(workspace) if workspace is not None else None
+    try:
+        # review 11 (P3): a job folder that was never created holds no launch
+        own_only = [job_dir.name] if os.path.lexists(job_dir) else []
+        folders = sorted(os.listdir(jobs)) if workspace is not None else own_only
+    except FileNotFoundError:
+        folders = []
+    except OSError as exc:
+        return "", f"jobs folder {jobs} not listable ({type(exc).__name__})"
+    if job_dir.name not in folders and os.path.lexists(job_dir):
+        folders.append(job_dir.name)
+    for folder_name in folders:
+        folder = jobs / folder_name
+        own = folder_name == job_dir.name
+        if not own and (os.path.islink(folder) or not folder.is_dir()):
+            continue
+        try:
+            names = _ledger_names(folder)
+        except OSError as exc:
+            return folder_name, f"job folder {folder} not listable ({type(exc).__name__})"
+        for name in names:
+            try:
+                ledger_ws = _bound_ledger(folder, name)[3]
+                if not own and (
+                    real_ws is None or not same_path(os.path.realpath(ledger_ws), real_ws)
+                ):
+                    continue
+                left = unverified_launches(folder, name)
+            except SystemExit as exc:
+                return folder_name, str(exc)
+            if left:
+                return folder_name, (
+                    f"drain ledger {folder / name}: launch {left[0]['argv0']} (pid {left[0]['pid']}) started "
+                    "without a verified drain"
+                )
+    return None
+
+
+def _send_evidence(job_dir: Path, names: list[str], session: str | None) -> str | None:
+    """`send`'s positive evidence in `job_dir` (listed as `names`): the newest turn's ledger of this worker and
+    the admission ledger exist."""
+    stems = [n.split(".", 1)[0] for n in names if "." in n]
+    numbers = [int(s) for s in stems if s.isascii() and s.isdigit()]
+    if not numbers:
+        return f"job folder {job_dir} holds no turn and so no drain ledger"
+    newest = f"{max(numbers):03d}{DRAIN_LEDGER}"
+    if newest not in names:
+        return f"the newest turn {newest} has no drain ledger (missing)"
+    try:
+        if read_ledger(job_dir / newest)[1] != session:
+            return f"the newest turn ledger {newest} is no ledger of this worker"
+    except SystemExit as exc:
+        return str(exc)
+    if ADMISSION_LEDGER not in names:
+        return f"drain ledger {job_dir / ADMISSION_LEDGER}: missing"
+    return None
+
+
+# protocol-bound (Win32 API constants of `pid_gone`): the query right, the "no such process" error, the exit code
+# of a running process
+PROCESS_QUERY_LIMITED, ERROR_INVALID_PARAMETER, STILL_ACTIVE = 0x1000, 87, 259
+
+
+def pid_gone(pid: int) -> bool:
+    """Review 10 (c): positive evidence that no process holds `pid`. Windows: OpenProcess fails with
+    ERROR_INVALID_PARAMETER (no such process) or the process has exited; access denied (a sandbox user's
+    process) or any other error is no proof. POSIX: `kill(pid, 0)` finds no process. A reused PID reads as alive
+    (over-refusal, never a false proof)."""
+    if sys.platform == "win32":
+        import ctypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined,unused-ignore]
+        k32.OpenProcess.restype = ctypes.c_void_p
+        k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        handle = k32.OpenProcess(PROCESS_QUERY_LIMITED, 0, pid)
+        if not handle:
+            return bool(ctypes.get_last_error() == ERROR_INVALID_PARAMETER)  # type: ignore[attr-defined,unused-ignore]
+        try:
+            code = ctypes.c_uint32()
+            ended = bool(k32.GetExitCodeProcess(handle, ctypes.byref(code)))
+            return ended and code.value != STILL_ACTIVE
+        finally:
+            k32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def group_gone(pgid: int) -> bool:
+    """POSIX: no member of the process group `pgid` (the contained child's session) exists."""
+    try:
+        os.killpg(pgid, 0)  # type: ignore[attr-defined,unused-ignore]
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def _child_alive(pid: int | None) -> bool:
+    """The recorded child is not proven gone: Windows its PID, POSIX its process group (a launch without a
+    recorded group is no proof there)."""
+    if sys.platform == "win32":
+        return pid is not None and not pid_gone(pid)
+    return pid is None or not group_gone(pid)
+
+
+def clear_drain(
+    job_dir: Path, reason: str, *, unreadable: bool = False, booted: float | None = None
+) -> Path | None:
+    """Review 10 (c), the PM's `drain-clear`: archive every ledger of `job_dir` with `reason`, only after proving
+    that no process of an unverified launch survives: its launcher (`owner`) is gone, so on Windows the Job's
+    last handle closed and KILL_ON_JOB_CLOSE ended every member (documented Job semantics; review 11 measured a
+    killed launcher ending the child and a sleeping grandchild), the child's PID (Windows) or process group
+    (POSIX) is gone, and (review 11 F1) every survivor a failed drain recorded is gone; `survivors` unknown
+    refuses. Review 12: a ledger whose bytes cannot be read refuses (after the read retry). A ledger that reads
+    but does not parse or validate (truncated, malformed, old format, misbound) shows no PID that can be
+    trusted, so it is archived only with `unreadable` and only when the machine booted (`booted`, epoch seconds;
+    None: unknown) after the file's last write: no process of before a reboot runs. Assumption (review 13): no
+    forward step of the wall clock after the write; Windows `boot_time()` is now minus the uptime, so a forward
+    step moves it later and could pass without a reboot (a backward step only refuses; `GetTickCount64` has
+    about 16 ms resolution). The caller proves the registry shows no live or unjudgeable process of the worker
+    (an unjudgeable one only after a boot later than its turn start). Returns the archive folder, or None when
+    the job folder was never created (no launch, nothing to clear)."""
+    if not reason.strip():
+        refuse("drain-clear needs a reason")
+    if not os.path.lexists(job_dir):
+        return None
+    names = _ledger_names(job_dir)
+    broken: dict[str, str] = {}
+    for name in names:
+        where = job_dir / name
+        try:
+            # review 13 (P3): the ledger's own mtime, never a link target's; a link, a reparse point or any
+            # non-regular file refuses
+            st = os.lstat(where)
+            reparse = getattr(st, "st_file_attributes", 0) & getattr(
+                stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0
+            )
+            # review 14 (P3): a hard link (`st_nlink` != 1) could carry another file's older mtime
+            if not stat.S_ISREG(st.st_mode) or reparse or st.st_nlink != 1:
+                refuse(
+                    f"{where}: not a regular, singly linked file (a link or reparse point); nothing cleared"
+                )
+            written = st.st_mtime
+            _read_bytes(where)
+        except OSError as exc:
+            refuse(f"{where}: cannot be read ({type(exc).__name__}); nothing cleared")
+        try:
+            left = unverified_launches(job_dir, name)
+        except SystemExit as exc:
+            if not unreadable:
+                refuse(f"{exc}; nothing cleared (archive it with `drain-clear --unreadable`)")
+            if booted is None or booted <= written:
+                refuse(
+                    f"{exc}; the machine has not booted since its last write, so a process it does not "
+                    "name may still run; nothing cleared (a reboot clears it)"
+                )
+            broken[name] = str(exc)
+            continue
+        for item in left:
+            if not pid_gone(item["owner"]):
+                refuse(f"{where}: launcher pid {item['owner']} may still run; nothing cleared")
+            if _child_alive(item["pid"]):
+                refuse(
+                    f"{where}: child pid {item['pid']} (or its group) not proven gone; nothing cleared"
+                )
+            survivors = item.get(SURVIVORS_KEY)
+            if survivors == SURVIVORS_UNKNOWN:
+                refuse(f"{where}: the failed drain could not list its survivors; nothing cleared")
+            for pid in survivors if isinstance(survivors, list) else []:
+                if not pid_gone(pid):
+                    refuse(f"{where}: survivor pid {pid} may still run; nothing cleared")
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+    archive = job_dir / DRAIN_ARCHIVE / stamp
+    archive.mkdir(parents=True)
+    record = {
+        "time": stamp,
+        "reason": reason,
+        "ledgers": names,
+        "proof": "owner, child and survivor pids gone; unreadable ledgers written before the boot",
+        "unreadable": broken,
+        "booted": booted,
+    }
+    write_durable(archive / "reason.json", json.dumps(record, indent=1).encode())
+    for name in names:
+        os.replace(job_dir / name, archive / name)
+    return archive
+
+
+def refuse_after_drain(worker: dict[str, Any], job_dir: Path) -> None:
+    """DR4-F1 (third item), fix round 5, reviews 9 and 10: `send` never starts unless the drain of every launch
+    recorded for this worker's name or workspace is proven: a survivor may still write the workspace between the
+    D18 scan and the launch. The gate is positive evidence, `drain_problem` (one function for every launch
+    point); missing, unreadable, truncated, misbound or unbalanced refuses with the reason. The registry's
+    `last_agy_containment` and the newest `NNN.tests.json` stay extra refusals (diagnostics). `retire` keeps the
+    ledgers; only the PM's `drain-clear` archives them, after proving no launched process survives."""
+    # the ledger gate first, so its reason names the launch; the registry state is the extra refusal
+    workspace = (worker.get("agy") or {}).get("workspace")
+    reason = drain_problem(job_dir, workspace, session=worker.get("session_id"), send=True)
+    if reason is not None:
+        refuse(
+            f"{reason}: a process may survive and write the workspace; no send (retire the worker after "
+            "checking the host)"
+        )
+    states = str(worker.get("last_agy_containment") or "").split(",")
+    if DRAIN_STATE in states:
+        refuse(
+            f"the last agy turn left containment {DRAIN_STATE}: a process may survive and write the workspace; "
+            "no send (retire the worker after checking the host)"
+        )
+    records: list[tuple[int, str]] = []
+    for n in os.listdir(job_dir):
         stem = n.removesuffix(".tests.json")
         if stem != n and stem.isdigit():
             records.append((int(stem), n))
@@ -1502,6 +2235,9 @@ def prepare_turn(
         "command_min_wait_ms": math.ceil(timeout_minutes * 60_000),
         # D19: suffixes a write may not create at the workspace top (floor plus the pinned PATHEXT)
         "loader_suffixes": suffixes,
+        # T-AGYMATRIX P3-2: the agy image the hook's Job must list, else the hook is blind and denies file tools
+        "agy_image": pins["agy"]["path"],
+        "command_slot": cfg["command_slot"],
     }
     policy_file.write_text(json.dumps(policy, indent=1), encoding="utf-8")
     os.chmod(policy_file, stat.S_IREAD)  # read-only during the turn (restored in finish_turn)
@@ -1795,6 +2531,9 @@ def manifest_drift(before: list[Any], ws: Path, names: list[str]) -> list[str]:
 def parse_stream(text: str) -> dict[str, Any]:
     """The stream-json events agy 1.5.16 prints: `init`, `step_update`, `result` (shapes measured, probe log)."""
     steps: dict[int, dict[str, Any]] = {}
+    subagents: dict[int, dict[str, Any]] = {}
+    names: dict[int, object] = {}  # step index -> the first tool name its updates carried
+    renamed: list[int] = []
     results: list[dict[str, Any]] = []
     other: list[str] = []
     conversations: set[str] = set()
@@ -1832,7 +2571,8 @@ def parse_stream(text: str) -> dict[str, Any]:
             if why:
                 malformed.append(f"{why}: {line[:200]}")
                 # tool data a malformed row carries stays visible as unbound
-                if su.get("tool_name") or su.get("tool_info"):
+                # review 6 F4: by key, also `subagent_info`
+                if any(k in su for k in TOOL_DATA_KEYS):
                     kind_tag = str(su.get("step_type"))[:60]
                     untyped.append(f"{kind_tag}:{str(su.get('tool_name'))[:60]}")
                 continue
@@ -1842,6 +2582,12 @@ def parse_stream(text: str) -> dict[str, Any]:
                     if isinstance(u.get(key), int) and not isinstance(u.get(key), bool):
                         usage[key] += u[key]
                         seen_usage = True
+            # review 6 (F2 class): one rule for every step type: a step index keeps the first tool name it was
+            # seen with across all its updates; a different one (or none where it had one) is recorded
+            if "tool_name" in su or su["step_index"] in names:
+                first = names.setdefault(su["step_index"], su.get("tool_name"))
+                if su.get("tool_name") != first and su["step_index"] not in renamed:
+                    renamed.append(su["step_index"])
             if su.get("step_type") == "tool" and isinstance(su.get("step_index"), int):
                 info = su.get("tool_info") if isinstance(su.get("tool_info"), dict) else {}
                 row = steps.setdefault(
@@ -1854,7 +2600,14 @@ def parse_stream(text: str) -> dict[str, Any]:
                 err = info.get("error")
                 if isinstance(err, dict) and isinstance(err.get("message"), str):
                     row["errors"].append(err["message"][:500])
-            elif su.get("tool_name") or su.get("tool_info"):
+            elif su.get("step_type") == "subagent":
+                # B2: its own kind, never a tool step; `verify` admits it only under a deny receipt
+                agent = subagents.setdefault(
+                    su["step_index"], {"tool": su["tool_name"], "states": [], "subagents": []}
+                )
+                agent["states"].append(su["state"])
+                agent["subagents"] = su["subagent_info"]["subagents"]  # the last record's list
+            elif any(k in su for k in TOOL_DATA_KEYS):
                 # tool data on a step the binding does not cover (another step_type): never silently dropped
                 untyped.append(f"{str(su.get('step_type'))[:60]}:{str(su.get('tool_name'))[:60]}")
         elif kind == "result" and isinstance(event.get("result"), dict):
@@ -1865,6 +2618,8 @@ def parse_stream(text: str) -> dict[str, Any]:
             other.append(line[:500])
     return {
         "steps": steps,
+        "subagents": subagents,
+        "renamed": renamed,
         "results": results,
         "other": other,
         "conversations": conversations,
@@ -1891,7 +2646,7 @@ def step_shape_problem(su: dict[str, Any]) -> str | None:
     if (
         not isinstance(su["conversation_id"], str)
         or not isinstance(state, str)
-        or state not in STEP_STATES
+        or state not in STEP_STATES_OF.get(kind, STEP_STATES)
     ):
         return f"{kind} step with an unknown state or conversation"
     if kind == "tool":
@@ -1906,6 +2661,17 @@ def step_shape_problem(su: dict[str, Any]) -> str | None:
         err = info.get("error")
         if err is not None and not (isinstance(err, dict) and isinstance(err.get("message"), str)):
             return "tool step error without a message"
+    if kind == "subagent":
+        info = su["subagent_info"]
+        if not isinstance(su["tool_name"], str) or not su["tool_name"]:
+            return "subagent step without a tool name"
+        if not isinstance(info, dict) or set(info) != SUBAGENT_INFO_KEYS:
+            return "subagent step subagent_info keys"
+        agents = info["subagents"]
+        if not isinstance(agents, list) or not all(
+            isinstance(a, dict) and set(a) <= SUBAGENT_KEYS for a in agents
+        ):
+            return "subagent step subagents outside the measured shape"
     return None
 
 
@@ -1922,6 +2688,19 @@ def same_binding(a: object, b: object, tool: object) -> bool:
     if tool == "run_command" or tool in guard().PATHLESS:
         return a.strip() == b.strip()
     return os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(b))
+
+
+def end_problem(label: str, states: list[Any], denied: bool) -> str | None:
+    """Review 7 M1: one end rule for `tool` and `subagent` steps. Measured on the live wave-1 streams (T2, T3
+    `job/001.jsonl`, PM): every allowed step ends DONE, every denied one ERROR, none ACTIVE. A denied step must end
+    in ERROR; no step may end ACTIVE (an unfinished call may still run after the turn). An allowed step that ends
+    in ERROR is a tool error, not a policy breach."""
+    last = states[-1] if states else None
+    if denied and last != "ERROR":
+        return f"{label} did not end in ERROR: fail open"
+    if not denied and last == "ACTIVE":
+        return f"{label} was still ACTIVE at the end of the turn: fail open"
+    return None
 
 
 def verify(
@@ -1967,11 +2746,15 @@ def verify(
         if receipt.get("tool") != tool:
             problems.append(f"step {index}: stream tool {tool} but guard saw {receipt.get('tool')}")
         if receipt.get("decision") == "deny":
-            denials.append(f"{tool}: {receipt.get('reason')}")
+            # fix round 1 finding 2: a command's slot wait is no policy denial; the fail-open checks below still run
+            if tool != "run_command" or receipt.get("wait") != guard().SLOT_WAIT:
+                denials.append(f"{tool}: {receipt.get('reason')}")
             if "DONE" in step["states"]:
                 problems.append(
                     f"step {index} ({tool}) completed although the guard denied it: fail open"
                 )
+            elif ended := end_problem(f"step {index} ({tool})", step["states"], denied=True):
+                problems.append(ended)
             if index in post:  # a denied call never runs, so it has no PostToolUse (R2-8)
                 problems.append(f"step {index} ({tool}): PostToolUse after a denied PreToolUse")
             continue
@@ -1979,6 +2762,8 @@ def verify(
             problems.append(
                 f"step {index} ({tool}): the recorded arguments differ from the checked ones"
             )
+        if ended := end_problem(f"step {index} ({tool})", step["states"], denied=False):
+            problems.append(ended)
         after = post.get(index)
         if after is None:
             if "DONE" in step["states"]:
@@ -1990,9 +2775,29 @@ def verify(
                 problems.append(
                     f"step {index} ({tool}) failed the re-check after use: {after.get('reason')}"
                 )
+    # B2: a `subagent` step carries no allowed tool; only a bound denial of it that never completed passes
+    agents = parsed.get("subagents", {})
+    for index, agent in sorted(agents.items()):
+        tool, receipt = agent["tool"], pre.get(index)
+        if index in parsed["steps"]:
+            problems.append(f"step {index} is both a tool step and a subagent step")
+        if receipt is None or receipt.get("decision") != "deny" or receipt.get("tool") != tool:
+            problems.append(f"subagent step {index} ({tool}) has no bound guard denial: fail open")
+        else:
+            denials.append(f"{tool}: {receipt.get('reason')}")
+        if "DONE" in agent["states"]:
+            problems.append(f"subagent step {index} ({tool}) completed: fail open")
+        elif ended := end_problem(f"subagent step {index} ({tool})", agent["states"], denied=True):
+            problems.append(ended)  # review 6 F2, review 7 M1: the same end rule as a tool step
+        if agent["subagents"]:
+            problems.append(f"subagent step {index} ({tool}) ended with a subagent: fail open")
+        if index in post:
+            problems.append(f"subagent step {index} ({tool}): PostToolUse after a denied call")
+    for index in parsed.get("renamed", []):  # one rule for every step type (review 6, F2 class)
+        problems.append(f"step {index} changed its tool name between updates")
     for item in parsed.get("untyped", []):
         problems.append(f"tool data on a step that is not a tool step ({item}): unbound")
-    for index in sorted(set(pre) - set(parsed["steps"])):
+    for index in sorted(set(pre) - set(parsed["steps"]) - set(agents)):
         problems.append(f"guard receipt for step {index} matches no recorded tool step")
     for index in sorted(set(post) - set(pre)):
         problems.append(f"PostToolUse for step {index} without a PreToolUse receipt: fail open")
@@ -2115,11 +2920,7 @@ def resolve_test_runner(
         dict.fromkeys(
             [
                 *cx["deny"],
-                *(
-                    str(wt / n)
-                    for n in cfg["write_protected_names"]
-                    if n.casefold() not in cb.SANDBOX_READ_ONLY
-                ),
+                *(str(wt / n) for n in runner_denied_names(cfg)),
                 *(str(p) for p in worktree_secrets(root) if p.exists()),
             ]
         )
@@ -2137,6 +2938,26 @@ def resolve_test_runner(
         if not any(Path(os.path.normcase(p)).is_relative_to(d) for d in denied)
     ]
     return dict(cx)
+
+
+def runner_denied_names(cfg: dict[str, Any]) -> list[str]:
+    """The workspace-top names the test runner's sandbox denies for writing: the write-protected names except the
+    ones Codex already keeps read-only (`codex_backend.SANDBOX_READ_ONLY`)."""
+    read_only = codex().SANDBOX_READ_ONLY
+    return [n for n in cfg["write_protected_names"] if n.casefold() not in read_only]
+
+
+def make_deny_placeholders(wt: Path, names: list[str]) -> None:
+    """Fix round 4 (live wave 1, C1): the Codex sandbox creates every missing deny path as an empty folder at its
+    start (experiment: T3 `.codex`, `.gemini`, `pytest.py`, `sitecustomize.py`, `usercustomize.py`, one mtime, the
+    exact missing runner-denied set). The host creates them first, so the strict before/after manifest sees no
+    change from the sandbox's own setup while any write into or over a placeholder still drifts. Tolerating "a new
+    empty folder" in `manifest_drift` was rejected: it would hide a test that creates one. An existing entry of any
+    kind (also a link) is left as it is (`lexists`); the manifest refuses a link."""
+    for n in names:
+        path = wt / n
+        if not os.path.lexists(path):
+            path.mkdir()  # never `parents` or `exist_ok`: a race or a missing workspace is an OSError
 
 
 def outside_worktree(path: Path, wt: Path, owner: str) -> None:
@@ -2315,10 +3136,64 @@ def _win_assign(k32: Any, job: Any, pid_handle: int) -> None:
         raise OSError(ctypes.get_last_error(), "AssignProcessToJobObject")  # type: ignore[attr-defined,unused-ignore]
 
 
-def _win_drain(k32: Any, job: Any) -> bool:
+def _win_job_pids(k32: Any, job: Any) -> list[int] | str:
+    """Review 11 F1: the PIDs of the Job's members (JobObjectBasicProcessIdList, the layout and bound of
+    `hooks/agy_guard.job_images`, note N219), or SURVIVORS_UNKNOWN when the query fails or the list is
+    truncated: an unread list is never reported empty."""
+    import ctypes
+    from ctypes import wintypes
+
+    try:
+        hook = guard()
+        limit, query_class = hook.MAX_JOB_PIDS, hook.JOB_OBJECT_BASIC_PROCESS_ID_LIST
+
+        class IdList(ctypes.Structure):
+            _fields_ = [
+                ("assigned", wintypes.DWORD),
+                ("listed", wintypes.DWORD),
+                ("ids", ctypes.c_size_t * limit),
+            ]
+
+        k32.QueryInformationJobObject.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+        ]
+        k32.QueryInformationJobObject.restype = wintypes.BOOL
+        ids = IdList()
+        if not k32.QueryInformationJobObject(
+            job, query_class, ctypes.byref(ids), ctypes.sizeof(ids), None
+        ):
+            return SURVIVORS_UNKNOWN
+        if ids.assigned != ids.listed:
+            return SURVIVORS_UNKNOWN
+        return [int(pid) for pid in ids.ids[: ids.listed]]
+    except (OSError, SystemExit, AttributeError, TypeError, ValueError):
+        return SURVIVORS_UNKNOWN
+
+
+def _win_settled(k32: Any, job: Any) -> bool:
+    """Matrix B fix: True once the Job reports zero members within CHILD_EXIT_GRACE_SECONDS of the direct child's
+    normal exit (a console host may still be ending, measured up to 21.4 ms); False when a member is still there
+    after the grace (the caller's `survivors_killed`). A failed query raises, as `_win_active` does."""
+    deadline = time.monotonic() + CHILD_EXIT_GRACE_SECONDS
+    while _win_active(k32, job):
+        if time.monotonic() >= deadline:
+            return False
+        # 5 ms polls: the measured exits end within a few polls
+        time.sleep(CHILD_EXIT_GRACE_SECONDS / 100)
+    return True
+
+
+def _win_drain(k32: Any, job: Any, entry: tuple[DrainLedger, int] | None = None) -> bool:
     """Terminate every member, wait until the Job reports zero (at most DRAIN_SECONDS), then close the handle.
     True only when the drain and the close are both verified (R2-3). An OSError is a failed drain; an interrupt
-    propagates, and the handle is closed in every case (R3-3)."""
+    propagates, and the handle is closed in every case (R3-3). Review 11 F1: a failed drain records the Job's
+    members still listed (or SURVIVORS_UNKNOWN) into the launch's ledger `entry` before the handle closes, so
+    `drain-clear` proves each gone, also when an interrupt ends the loop (review 12 F3); a failed record write
+    propagates after the close."""
     import time
 
     drained = False
@@ -2336,16 +3211,24 @@ def _win_drain(k32: Any, job: Any) -> bool:
         except OSError:
             drained = False
     finally:
-        closed = bool(k32.CloseHandle(job))
+        # review 12 F3: also on an interrupt inside the loop, the survivors are recorded before the close
+        try:
+            if not drained:
+                ledger_survived(entry, _win_job_pids(k32, job))
+        finally:
+            closed = bool(k32.CloseHandle(job))
     return drained and closed
 
 
-def _win_teardown(k32: Any, job: Any, child: _WinChild | None) -> bool:
+def _win_teardown(
+    k32: Any, job: Any, child: _WinChild | None, entry: tuple[DrainLedger, int] | None = None
+) -> bool:
     """Drain the Job, then wait for the direct child at most DRAIN_SECONDS and close its handles, on every path
-    (R3-3). True only when the drain, the close and the child's exit are all verified."""
+    (R3-3). True only when the drain, the close and the child's exit are all verified. `entry`: the launch's
+    ledger entry, which a failed drain extends with its survivors (review 11 F1)."""
     drained = False
     try:
-        drained = _win_drain(k32, job)
+        drained = _win_drain(k32, job, entry)
     finally:
         if child is not None:
             try:
@@ -2708,8 +3591,13 @@ def run_contained(
         # (a creation or resume failure, an interrupt, a timeout) terminates the Job, and the drain is verified.
         k32, job = _win_job()
         child: _WinChild | None = None
+        entry: tuple[DrainLedger, int] | None = None
         try:
+            # fix round 5: write-ahead, before the child exists; `verified` follows only a proven drain
+            entry = ledger_start(argv)
             child = _win_spawn(argv, env, cwd, (stdin, stdout, stderr), job)
+            if entry is not None:  # still suspended: it has run nothing yet
+                ledger_spawned(entry, child.pid)
             _win_resume(child)
             if on_start is not None:
                 on_start(child)
@@ -2717,27 +3605,35 @@ def run_contained(
                 child.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
                 timed_out = True
-            if not timed_out and _win_active(k32, job):
+            if not timed_out and not _win_settled(k32, job):
                 containment = "survivors_killed"
         except BaseException as exc:
             # also ends a never-resumed child: it is a member from creation. The body's error is kept, and an
-            # unverified drain travels with it (R3-3)
-            if not _win_teardown(k32, job, child):
+            # unverified drain travels with it as a diagnostic note (R3-3); the ledger entry stays `started`
+            if _win_teardown(k32, job, child, entry):
+                ledger_verify(entry)
+            else:
                 exc.add_note(DRAIN_NOTE)
             raise
         assert child is not None  # _win_spawn raised otherwise, and the exception left above
-        drained = _win_teardown(k32, job, child)
-        if not drained:
+        drained = _win_teardown(k32, job, child, entry)
+        if drained:
+            ledger_verify(entry)
+        else:
             containment = DRAIN_STATE
         # an exit code the host never read is no success (R3-3)
         return (-1 if child.returncode is None else int(child.returncode)), timed_out, containment
     else:
+        # fix round 5: write-ahead; a failed start stays `started` (refuses; conservative)
+        entry = ledger_start(argv)
         proc = subprocess.Popen(
             argv, cwd=str(cwd), env=env, stdout=stdout, stderr=stderr, stdin=stdin,
             start_new_session=True, creationflags=no_window.creationflags(),
         )  # fmt: skip
         containment = "unverified"
         try:
+            # the group ID `drain-clear` checks; inside the killing `try`
+            ledger_spawned(entry, proc.pid)
             if on_start is not None:
                 on_start(proc)
             # R6-2': poll with WNOWAIT, so the exited child stays an unreaped zombie: its PID, which is also the
@@ -2750,12 +3646,31 @@ def run_contained(
                     break
                 time.sleep(POSIX_POLL_SECONDS)
         finally:  # also on an interrupt: the recorded group never outlives the process
+            killed = True
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
+            except ProcessLookupError:
                 pass
+            except PermissionError:
+                killed = False
             proc.wait()
+            # the POSIX equivalent of a proven drain: the group was killed (or gone) and its leader reaped. A
+            # `setsid` escapee stays unseen, as the `unverified` containment already says (F4)
+            if killed:
+                ledger_verify(entry)
         return proc.returncode, timed_out, containment
+
+
+def contained_error(text: str, state: str) -> OSError:
+    """Review 7 M3 audit: a runner's refusal for an unverified drain carries DRAIN_NOTE like `run_contained`'s own
+    raise, so the test cycle records DRAIN_STATE and `send` refuses (a survivor may still write)."""
+    exc = OSError(text)
+    if state == DRAIN_STATE:
+        exc.add_note(DRAIN_NOTE)
+    # Matrix B fix: the containment state travels as a field, so `codex_backend.startup_check` reports the measured
+    # state instead of guessing a missing read grant
+    exc.containment = state  # type: ignore[attr-defined]
+    return exc
 
 
 def contained_runner(base: Path, cwd: Path) -> Any:
@@ -2767,6 +3682,8 @@ def contained_runner(base: Path, cwd: Path) -> Any:
     def run(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
         calls[0] += 1
         paths = [Path(f"{base}.{calls[0]}.{s}") for s in ("out", "err")]
+        # fix round 5: the drain gate is the turn's ledger (`run_contained` records it); `codex_backend.startup_check`
+        # may drop this runner's note, which is diagnostics only
         with paths[0].open("wb") as out, paths[1].open("wb") as err:
             rc, timed_out, state = run_contained(
                 list(argv), dict(kw["env"]), Path(kw.get("cwd") or cwd), kw["timeout"], out, err
@@ -2775,7 +3692,7 @@ def contained_runner(base: Path, cwd: Path) -> Any:
             raise subprocess.TimeoutExpired(argv, kw["timeout"])
         # the probe's containment is a decision input, never discarded (R2-3)
         if state != "job_empty":
-            raise OSError(f"startup probe containment {state}")
+            raise contained_error(f"startup probe containment {state}", state)
         text = [tail_text(p) for p in paths]
         return subprocess.CompletedProcess(argv, rc, text[0], text[1])
 
@@ -2800,7 +3717,7 @@ def query_runner(scratch: Path) -> Any:
             if timed_out:
                 raise subprocess.TimeoutExpired(argv, kw["timeout"])
             if state == DRAIN_STATE:
-                raise OSError(f"query containment {state}")
+                raise contained_error(f"query containment {state}", state)
             text = []
             for fh in (out, err):
                 fh.seek(0)
@@ -2835,6 +3752,106 @@ def feedback_text(record: dict[str, Any], limit: int) -> str:
     return "\n".join(lines)
 
 
+# TEST SEAM: a labelled test replaces the contained launcher of the sandboxed scratch cleanup (None: run_contained)
+SCRATCH_RUNNER: Any = None
+# protocol-bound (fix round 4, C2): the payload that empties the scratch tmp as the sandbox user. pytest 9.2.0 makes
+# its basetemp, `pytest-of-<user>` and every `mktemp` folder with `mkdir(mode=0o700)` (`_pytest/tmpdir.py:141, 162,
+# 198, 208, 212`), so `--basetemp` cannot avoid it; on Windows CPython 3.12.10 that mode gives an owner-only protected
+# DACL (CVE-2024-4030 fix; documented, note pending), which only the owning sandbox user can list and remove.
+# Review 6 F1: link-ness comes from `os.lstat` only (`S_ISLNK`, or any Windows reparse point through
+# `st_file_attributes`; `DirEntry.is_junction` is 3.12+ and misses other reparse kinds), so it holds on the 3.11
+# floor. A link is removed as an entry and never entered; only a plain folder is recursed into; a read-only file is
+# made writable only when it has one link (a hard link's other names keep their mode); the root itself must be a
+# plain folder. The exit code is 1 when anything is left.
+SCRATCH_CLEAN_CODE = """\
+import os, stat, sys
+left = 0
+def linked(st):
+    flags = getattr(st, "st_file_attributes", 0)
+    return stat.S_ISLNK(st.st_mode) or bool(flags & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+def drop_link(path):
+    try:
+        os.unlink(path)
+    except OSError:
+        os.rmdir(path)
+def clear(path):
+    global left
+    with os.scandir(path) as found:
+        names = [e.path for e in found]
+    for p in names:
+        try:
+            st = os.lstat(p)
+            if linked(st):
+                drop_link(p)
+            elif stat.S_ISDIR(st.st_mode):
+                clear(p)
+                os.rmdir(p)
+            else:
+                try:
+                    os.unlink(p)
+                except PermissionError:
+                    if st.st_nlink != 1:
+                        raise
+                    os.chmod(p, stat.S_IWRITE)
+                    os.unlink(p)
+        except OSError:
+            left += 1
+try:
+    top = os.lstat(sys.argv[2])
+    if linked(top) or not stat.S_ISDIR(top.st_mode):
+        left += 1
+    else:
+        clear(sys.argv[2])
+except OSError:
+    left += 1
+print(f"scratch tmp entries left: {left}")
+sys.exit(1 if left else 0)
+"""
+# protocol-bound (C2): the `-c` loader of SCRATCH_CLEAN_CODE, passed as hex in argv[1]: no newline or quote has to
+# survive the Windows command-line quoting of the host and of `codex sandbox`
+SCRATCH_CLEAN_LOADER = "import sys;exec(bytes.fromhex(sys.argv[1]).decode())"
+# artifact-bound (review 6 F5): the job-folder log of the cleanup launch, `NNN` + this suffix
+SCRATCH_CLEAN_LOG = ".scratch-clean.log"
+# safety-bound (review 6 F5): characters of the cleanup's untrusted output quoted in a problem line (a report
+# bound, never a payload budget)
+SCRATCH_CLEAN_SAID = 200
+
+
+def clean_tmp_in_sandbox(
+    cfg: dict[str, Any], root: Path, wt: Path, job_dir: Path, number: int, ctx: dict[str, Any]
+) -> tuple[list[str], str | None]:
+    """Fix round 4 (live wave 1, C2): empty the scratch tmp as the cycle's last sandboxed launch, so the sandbox
+    user that created a `0o700` folder removes it (T3: the host's `clean_scratch` got WinError 5 on
+    `pytest-of-ADMIN`). The admitted prefix and interpreter pin, rechecked first (X5); a relinked tmp is never
+    cleaned (D15). The host's `clean_scratch` still runs afterwards, and a leftover still fails the turn. Returns
+    (problems, containment of the launch or None when none ran); an error of the launch itself propagates.
+    The bound is `test_timeout_seconds` (review 6, Sonnet P3): the configured bound of one sandboxed launch of this
+    cycle, which pays the same sandbox start; a separate source constant would be a hidden deployment value."""
+    env, launch = ctx["env"], ctx["launch"]
+    tmp = Path(env["TEMP"])
+    if ctx["tmp_identity"] is None or _identity(tmp) != ctx["tmp_identity"]:
+        return [f"the scratch tmp {tmp} was relinked or replaced; not cleaned in the sandbox"], None
+    recheck_launch(cfg, root, ctx["cx"], wt, launch)
+    code = SCRATCH_CLEAN_CODE.encode("ascii").hex()
+    payload = [launch["interpreter"]["path"], "-B", "-I", "-S", "-c", SCRATCH_CLEAN_LOADER]
+    argv = [*launch["prefix"], "--", *payload, code, str(tmp)]
+    out = job_dir / f"{number:03d}{SCRATCH_CLEAN_LOG}"
+    with out.open("wb") as sink:
+        # D13: started in the root; the sandbox `-C` is the worktree
+        rc, timed_out, containment = (SCRATCH_RUNNER or run_contained)(
+            argv, env, root, cfg["test_timeout_seconds"], sink, subprocess.STDOUT
+        )
+    problems: list[str] = []
+    if rc != 0 or timed_out:
+        said = CONTROL_CHARS.sub("", tail_text(out)[-SCRATCH_CLEAN_SAID:]).strip()
+        problems.append(
+            f"scratch cleanup in the sandbox failed (rc {rc}, timed out {timed_out}): {said}"
+        )
+    if containment not in ("job_empty", "proven"):
+        problems.append(f"scratch cleanup containment {containment} (a defect)")
+    return problems, containment
+
+
 def test_cycle(
     name: str,
     worker: dict[str, Any],
@@ -2861,7 +3878,11 @@ def test_cycle(
     }
     problems: list[str] = []
     before: list[Any] | None = None
+    # C2: filled once a sandboxed process may have written the scratch
+    sandboxed_env: dict[str, Any] = {}
     try:
+        # C1: the sandbox's own deny placeholders exist before the snapshot; the drift check stays strict
+        make_deny_placeholders(wt, runner_denied_names(cfg))
         before = protected_manifest(wt, cfg["write_protected_names"])
         require_canaries(root, wt)
         cx = resolve_test_runner(cfg, root, wt, name, environ)
@@ -2888,6 +3909,8 @@ def test_cycle(
         # contained like every agy-side process (code review 1 F6); a labelled double replaces it in tests
         version_runner = CODEX_VERSION_RUNNER or query_runner(job_dir)
         codex().hook_module().check_version(cx, env, version_runner, cwd=root)
+        # C2: from the probe on, a sandboxed process may leave files in the scratch tmp the host cannot remove
+        sandboxed_env.update(env=env, launch=launch, cx=cx, tmp_identity=tmp_identity)
         check = fresh_check_dir(root, cfg, wt)
         try:
             # resolved: the probe never runs in the workspace (F5)
@@ -2940,20 +3963,41 @@ def test_cycle(
         record["containment"] = states[-1] if states and len(set(states)) == 1 else ",".join(states)
     except (SystemExit, ManifestError, OSError, ValueError) as exc:
         problems.append(f"test cycle refused: {exc}")
-        # DR4-F1: a step's Job drain failed too; the record keeps it for `send`
-        if drain_noted(exc):
-            record["containment"] = DRAIN_STATE
-            problems.append(f"test step containment {DRAIN_STATE} (a defect; cycle stopped)")
-    except BaseException as exc:
-        # code review 2 (P2): an interrupt whose step drain failed still leaves the record `send` refuses on
-        if drain_noted(exc):
-            record.update(containment=DRAIN_STATE, problems=[f"interrupted: {type(exc).__name__}"])
-            (job_dir / f"{number:03d}.tests.json").write_text(
-                json.dumps({**record, "steps": []}, indent=1), encoding="utf-8"
-            )
-        raise
+    # C2: the last sandboxed launch of the cycle, after any outcome but an interrupt (an interrupt leaves; the
+    # ledger, never this frame, carries a drain failure to `send`). Fix round 5: it runs only when the turn's drain
+    # ledger is active and every launch it started (the agy turn, the queries, the probe, each step) is verified
+    # drained. The payload is path-based between `lstat` and `scandir`/`rmdir`; that is sound because it runs only
+    # when no writer is alive: every earlier launch of the turn ended with its Job verified empty by `run_contained`
+    # (KILL_ON_JOB_CLOSE, zero members), which the ledger proves. Links left in `<wt>` are static at this point and
+    # the payload's `lstat` sees them: agy's file tools cannot create links (`agy_guard.check_path` refuses a link or
+    # reparse component), and the `run_command` pytest code an `agy-dev` turn may start (the
+    # `@venv_python -B -I @contain -- @venv_python -m pytest` prefix) can create junctions or links under `<wt>`,
+    # but it ran in the agy turn's Job, which `agy_contain.py` and the turn's `run_contained` drained before this
+    # cycle (a verified ledger entry). The rejected alternative, handle-anchored traversal through `anchored_fs.py`,
+    # would load an unpinned host module inside the `-I -S` sandbox payload.
+    ledger = active_ledger()
+    # review 10 (b): also no other worker's (or an earlier worker's) unverified launch on this worktree
+    blocked = drain_problem(job_dir, str(wt)) if sandboxed_env else None
+    if blocked is not None:
+        problems.append(f"scratch cleanup in the sandbox skipped: {blocked}")
+    elif sandboxed_env and (ledger is None or not ledger.balanced()):
+        problems.append(
+            "scratch cleanup in the sandbox skipped: a launch of this turn has no verified drain "
+            "(a writer may be alive)"
+        )
+    elif sandboxed_env:
+        try:
+            problems += clean_tmp_in_sandbox(cfg, root, wt, job_dir, number, sandboxed_env)[0]
+        except (SystemExit, OSError, ValueError) as exc:
+            problems.append(f"scratch cleanup in the sandbox refused: {exc}")
     if before is not None:  # always, also after a refusal mid-cycle (F6)
         problems += manifest_drift(before, wt, cfg["write_protected_names"])
+    # diagnostics only: the gate of `send` is the ledger itself
+    if ledger is None or not ledger.balanced():
+        record["containment"] = DRAIN_STATE
+        problems.append(
+            f"test cycle containment {DRAIN_STATE}: the turn's drain ledger is unbalanced"
+        )
     passed = not problems and bool(record["steps"]) and all(s["rc"] == 0 for s in record["steps"])
     feedback = feedback_text(record, cfg["test_feedback_bytes"])
     record["problems"] = problems
@@ -2961,7 +4005,5 @@ def test_cycle(
         **record,
         "steps": [{k: v for k, v in s.items() if k != "output"} for s in record["steps"]],
     }
-    (job_dir / f"{number:03d}.tests.json").write_text(
-        json.dumps(stored, indent=1), encoding="utf-8"
-    )
+    write_durable(job_dir / f"{number:03d}.tests.json", json.dumps(stored, indent=1).encode())
     return problems, feedback, passed
