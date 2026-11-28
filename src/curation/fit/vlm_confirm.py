@@ -27,7 +27,8 @@ import re
 import sys
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from contextvars import ContextVar
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -65,6 +66,9 @@ FREEZE_KEYS = (
     "exclusion_tables",
     "exclusion_ccal",
     "exclusions_unavailable",
+    "calx_path",
+    "question_count",
+    "question_sha256",
 )
 
 
@@ -93,6 +97,10 @@ class Freeze:
     exclusion_tables: tuple[tuple[Path, str], ...]
     exclusion_ccal: tuple[Path, tuple[str, ...], str]
     exclusions_unavailable: tuple[tuple[str, str], ...]
+    calx_path: Path
+    question_count: int | str
+    question_sha256: str
+    freeze_sha256: str
 
 
 def _inside(root: Path, raw: Any, key: str) -> Path:
@@ -207,6 +215,16 @@ def freeze_of(raw: Any, project_root: Path) -> Freeze:
         )
     ):
         raise ConfirmRefused("exclusions_unavailable must include calx and nonempty reasons")
+    count = raw["question_count"]
+    if count != "fit_from_collection" and (
+        isinstance(count, bool) or not isinstance(count, int) or count < 1
+    ):
+        raise ConfirmRefused("question_count must be fit_from_collection or a positive integer")
+    question_sha = raw["question_sha256"]
+    if not isinstance(question_sha, str) or (
+        question_sha != "fit_from_collection" and DIGEST.fullmatch(question_sha) is None
+    ):
+        raise ConfirmRefused("question_sha256 must be fit_from_collection or a sha256 digest")
     return Freeze(
         _inside(root, raw["artifact"], "artifact"),
         sha,
@@ -230,11 +248,19 @@ def freeze_of(raw: Any, project_root: Path) -> Freeze:
             frozen_digest(ccal["sha256"]),
         ),
         tuple(sorted(unavailable.items())),
+        _inside(root, raw["calx_path"], "calx_path"),
+        count,
+        question_sha,
+        "sha256:" + hashlib.sha256(json.dumps(raw, sort_keys=True, ensure_ascii=False).encode()).hexdigest(),
     )
 
 
 def load_freeze(path: Path, project_root: Path) -> Freeze:
-    return freeze_of(yaml.safe_load(Path(path).read_text(encoding="utf-8")), project_root)
+    data = Path(path).read_bytes()
+    return replace(
+        freeze_of(yaml.safe_load(data), project_root),
+        freeze_sha256="sha256:" + hashlib.sha256(data).hexdigest(),
+    )
 
 
 def verified_build(path: Path, expected_sha: str, scenarios: Sequence[str]) -> list[dict[str, Any]]:
@@ -285,17 +311,23 @@ def verify_installed_key(
         raise ConfirmRefused("installed held-out key items do not match the build")
 
 
-def verify_provenance(f: Freeze, store: Any, scenarios: Sequence[str]) -> set[tuple[str, str]]:
+def _verify_provenance(
+    f: Freeze, store: Any, scenarios: Sequence[str]
+) -> tuple[set[tuple[str, str]], list[str]]:
     """Bind the key and all frozen exclusions before any answer loader is called."""
     import pyarrow.parquet as pq
 
     from curation.profile.load import load_profile
+    from curation.profile.problems import ProfileError
     from curation.storage import Storage, StorageSettings
 
+    from .errors import FitInputError
     from .inputs import _read_files
 
     if store is None:
         raise ConfirmRefused("confirmation requires a store for build provenance")
+    if f.calx_path.exists():
+        raise ConfirmRefused("calx is listed as unavailable but its path exists")
     digests = [
         f.heldout_build_sha256,
         f.heldout_key_sha256,
@@ -325,19 +357,22 @@ def verify_provenance(f: Freeze, store: Any, scenarios: Sequence[str]) -> set[tu
                 raise ConfirmRefused(f"invalid historical hash in {path}")
             excluded.add(content)
     profile, old_scenarios, expected = f.exclusion_ccal
-    config = load_profile(profile, project_root=f.project_root)
-    old_store = Storage.open_read_only(StorageSettings.from_config(config), f.project_root)
     try:
-        contents = sorted(
-            {
-                r["content_id"]
-                for sid in old_scenarios
-                for r in _read_files(old_store, sid)
-                if r.get("content_id") is not None
-            }
-        )
-    finally:
-        old_store.close()
+        config = load_profile(profile, project_root=f.project_root)
+        old_store = Storage.open_read_only(StorageSettings.from_config(config), f.project_root)
+        try:
+            contents = sorted(
+                {
+                    r["content_id"]
+                    for sid in old_scenarios
+                    for r in _read_files(old_store, sid)
+                    if r.get("content_id") is not None
+                }
+            )
+        finally:
+            old_store.close()
+    except (ProfileError, FitInputError) as exc:
+        raise ConfirmRefused(f"cannot verify c-cal provenance: {exc}") from exc
     if not contents or any(not isinstance(v, str) or DIGEST.fullmatch(v) is None for v in contents):
         raise ConfirmRefused("c-cal contains no valid content IDs")
     actual = (
@@ -352,7 +387,20 @@ def verify_provenance(f: Freeze, store: Any, scenarios: Sequence[str]) -> set[tu
     allowed = {(r["source_id"], "sha256:" + r["sha256"]) for r in build}
     if any(content in excluded for _, content in allowed):
         raise ConfirmRefused("a held-out build or key item is historically excluded")
-    return allowed
+    return allowed, [r["source_item_id"] for r in build]
+
+
+def verify_provenance(
+    f: Freeze, store: Any, scenarios: Sequence[str]
+) -> tuple[set[tuple[str, str]], list[str]]:
+    from curation.profile.problems import ProfileError
+
+    from .errors import FitInputError
+
+    try:
+        return _verify_provenance(f, store, scenarios)
+    except (ProfileError, FitInputError) as exc:
+        raise ConfirmRefused(f"cannot verify provenance: {exc}") from exc
 
 
 def frozen_entries(f: Freeze) -> dict[tuple[Any, ...], Entry]:
@@ -386,6 +434,14 @@ def split_digest(rows: Sequence[VlmRow]) -> str:
     return "sha256:" + hashlib.sha256(json.dumps(body, ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
+def question_coverage(ask_keys: Sequence[str]) -> tuple[int, str]:
+    """Freeze this value from collected questions before any answer is read."""
+    if not ask_keys or any(not isinstance(key, str) or not key for key in ask_keys):
+        raise ConfirmRefused("question coverage requires nonempty ask keys")
+    body = json.dumps(sorted(ask_keys), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return len(ask_keys), "sha256:" + hashlib.sha256(body).hexdigest()
+
+
 @dataclass(frozen=True)
 class Prepared:
     rows: tuple[VlmRow, ...]
@@ -394,9 +450,14 @@ class Prepared:
     digest: str
 
 
-def prepare(rows: Sequence[VlmRow], f: Freeze) -> Prepared:
+_ACTIVE_VERIFIED: ContextVar[object | None] = ContextVar("confirm_verified", default=None)
+
+
+def prepare(rows: Sequence[VlmRow], f: Freeze, *, _token: object = None) -> Prepared:
     """Every refusal before the read: one fresh `test` split, no user-set label, the frozen kind with exactly one key, an
     artifact entry for it, and (isotonic) a cut that is one of the map's levels (a rounded cut would move rows)."""
+    if _token is None or _token is not _ACTIVE_VERIFIED.get():
+        raise ConfirmRefused("preparation requires verified confirmation")
     if not rows:
         raise ConfirmRefused("no answered rows: nothing to confirm")
     splits = sorted({r.split for r in rows})
@@ -425,7 +486,11 @@ def prepare(rows: Sequence[VlmRow], f: Freeze) -> Prepared:
     return Prepared(mine, m, keys[0], split_digest(mine))
 
 
-def _score(p: Prepared, f: Freeze, method: str, confidence: float) -> dict[str, Any]:
+def _score(
+    p: Prepared, f: Freeze, method: str, confidence: float, *, _token: object = None
+) -> dict[str, Any]:
+    if _token is None or _token is not _ACTIVE_VERIFIED.get():
+        raise ConfirmRefused("scoring requires verified confirmation")
     cal = [p.map.apply(r.raw) for r in p.rows]
     at = [r.label for r, v in zip(p.rows, cal, strict=True) if at_or_above(v, f.cut)]
     k, n = sum(1 for y in at if y), len(at)
@@ -457,25 +522,38 @@ def confirm_once(
     *,
     store: Any = None,
     scenarios: Sequence[str] = (),
+    cal: Any = None,
 ) -> dict[str, Any]:
     """Verify provenance and reserve the cohort before loading or inspecting answers."""
     check_interval(f, method, confidence)
-    allowed = verify_provenance(f, store, scenarios)
+    if cal is None or cal.user_verdicts_file is not None or cal.vlm_label_exclusions_file is not None:
+        raise ConfirmRefused("confirmation requires uncorrected labels: remove verdict and exclusion tables")
+    if f.question_count == "fit_from_collection" or f.question_sha256 == "fit_from_collection":
+        raise ConfirmRefused("question coverage is still fit_from_collection")
+    allowed, item_ids = verify_provenance(f, store, scenarios)
     entries = frozen_entries(f)
     entry = entries.get(f.calibration_key)
     if entry is None or (entry.method == "isotonic" and f.cut not in set(entry.y)):
         raise ConfirmRefused("frozen calibration key is absent or cut is not a level")
-    marker = reserve_cohort(f, run_id)
+    marker = reserve_cohort(f, run_id, item_ids)
     loaded = rows() if callable(rows) else rows
     if any((r.source_id, r.content_id) not in allowed for r in loaded):
         raise ConfirmRefused("a scored row is not in the frozen held-out build")
-    p = prepare(loaded, f)
-    return {
-        **_score(p, f, method, confidence),
-        "marker": str(marker),
-        "run_id": run_id,
-        "exclusions_unavailable": dict(f.exclusions_unavailable),
-    }
+    keys = [r.ask_key for r in loaded if r.kind == f.request_kind]
+    if question_coverage(keys) != (f.question_count, f.question_sha256):
+        raise ConfirmRefused("loaded question coverage does not match the freeze")
+    token = object()
+    context = _ACTIVE_VERIFIED.set(token)
+    try:
+        p = prepare(loaded, f, _token=token)
+        return {
+            **_score(p, f, method, confidence, _token=token),
+            "marker": str(marker),
+            "run_id": run_id,
+            "exclusions_unavailable": dict(f.exclusions_unavailable),
+        }
+    finally:
+        _ACTIVE_VERIFIED.reset(context)
 
 
 def check_interval(f: Freeze, method: str, confidence: float) -> None:
@@ -483,14 +561,33 @@ def check_interval(f: Freeze, method: str, confidence: float) -> None:
         raise ConfirmRefused("interval method and confidence do not match the freeze")
 
 
-def reserve_cohort(f: Freeze, run_id: str, item_ids: Sequence[str] = ()) -> Path:
+def reserve_cohort(f: Freeze, run_id: str, item_ids: Sequence[str]) -> Path:
     """Reserve the freeze's sole cohort before opening any answers or labels."""
+    registry = _inside(
+        f.project_root, str(f.project_root / ".kwhold-confirm-reservations"), "reservation registry"
+    )
+    registry.mkdir(parents=True, exist_ok=True)
+    global_marker = registry / (f.heldout_build_sha256.removeprefix("sha256:") + ".json")
+    try:
+        with global_marker.open("x", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "freeze_sha256": f.freeze_sha256,
+                    "heldout_build_sha256": f.heldout_build_sha256,
+                    "item_ids": sorted(item_ids),
+                    "run_id": run_id,
+                },
+                fh,
+                sort_keys=True,
+            )
+    except FileExistsError:
+        raise ConfirmRefused(f"the frozen cohort was read already ({global_marker})") from None
     f.marker_dir.mkdir(parents=True, exist_ok=True)
     marker = f.marker_dir / "cohort-reservation.json"
     try:
         with marker.open("x", encoding="utf-8") as fh:
             json.dump(
-                {"artifact_sha256": f.artifact_sha256, "run_id": run_id,
+                {"artifact_sha256": f.artifact_sha256, "freeze_sha256": f.freeze_sha256, "run_id": run_id,
                  "heldout_build_sha256": f.heldout_build_sha256, "item_ids": sorted(item_ids)},
                 fh, sort_keys=True,
             )  # fmt: skip
@@ -574,6 +671,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.run_id,
                 store=store,
                 scenarios=args.scenario,
+                cal=cal,
             )
         finally:
             store.close()

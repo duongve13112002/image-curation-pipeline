@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -19,17 +21,41 @@ from curation.fit.vlm_confirm import (
     REJECTED,
     ConfirmRefused,
     freeze_of,
-    prepare,
     split_digest,
 )
 from curation.fit.vlm_confirm import (
-    confirm_once as confirm_verified,
+    confirm_once as confirm_impl,
+)
+from curation.fit.vlm_confirm import (
+    prepare as prepare_verified,
 )
 from curation.router.artifact import body_sha256
 from curation.vlm.stage_calibration import KEY_FIELDS
 
 KEY = ("structured_answer", "anthropic", "m", None, "keyword_visibility_abcd_v0", 1024, "original", "keyword")
 LEVEL = 91 / 93
+UNCORRECTED = SimpleNamespace(user_verdicts_file=None, vlm_label_exclusions_file=None)
+
+
+def coverage(rows: list[VlmRow]) -> tuple[int, str]:
+    keys = sorted(r.ask_key for r in rows if r.kind == "keyword")
+    return len(keys), "sha256:" + hashlib.sha256(json.dumps(keys, separators=(",", ":")).encode()).hexdigest()
+
+
+def prepare(rows: Any, f: Any) -> Any:
+    from curation.fit.vlm_confirm import _ACTIVE_VERIFIED
+
+    token = object()
+    context = _ACTIVE_VERIFIED.set(token)
+    try:
+        return prepare_verified(rows, f, _token=token)
+    finally:
+        _ACTIVE_VERIFIED.reset(context)
+
+
+def confirm_verified(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    kwargs.setdefault("cal", UNCORRECTED)
+    return confirm_impl(*args, **kwargs)
 
 
 def artifact(root: Path, level: float = LEVEL) -> tuple[Path, str]:
@@ -63,6 +89,8 @@ def freeze(root: Path, **over: Any) -> Any:
                              for name in ("main", "x2", "h2")},
         "exclusion_ccal": {"profile": "old.yaml", "scenarios": ["old"], "sha256": "sha256:" + "3" * 64},
         "exclusions_unavailable": {"calx": "No surviving item list"},
+        "calx_path": "missing-calx", "question_count": 1,
+        "question_sha256": coverage([row(1, 0.95, True)])[1],
     }  # fmt: skip
     return freeze_of({**raw, **over}, root)
 
@@ -70,7 +98,9 @@ def freeze(root: Path, **over: Any) -> Any:
 def confirm_once(rows: Any, f: Any, method: str, confidence: float, run_id: str) -> dict[str, Any]:
     """Scoring unit double: provenance integration is exercised separately."""
     allowed = {(r.source_id, r.content_id) for r in rows}
-    with patch("curation.fit.vlm_confirm.verify_provenance", return_value=allowed):
+    count, digest = coverage([r for r in rows if r.kind == f.request_kind])
+    f = replace(f, question_count=count, question_sha256=digest)
+    with patch("curation.fit.vlm_confirm.verify_provenance", return_value=(allowed, ["synthetic-item"])):
         return confirm_verified(rows, f, method, confidence, run_id, store=object(), scenarios=["fresh-hold"])
 
 
@@ -97,6 +127,136 @@ def fresh(present_top: int, absent_top: int, mid: int = 5, low: int = 5) -> list
             out.append(row(i, raw, label))
             i += 1
     return out
+
+
+def test_incomplete_five_question_cohort_is_refused(tmp_path: Path) -> None:
+    from curation.fit import vlm_confirm
+
+    rows = [row(i, 0.95, True) for i in range(5)]
+    count, digest = coverage(rows)
+    f = freeze(tmp_path, min_rows_at_cut=1, question_count=count, question_sha256=digest)
+    with patch.object(
+        vlm_confirm,
+        "verify_provenance",
+        return_value=({(r.source_id, r.content_id) for r in rows}, [str(i) for i in range(5)]),
+    ):
+        with pytest.raises(ConfirmRefused, match="coverage"):
+            confirm_verified(rows[:1], f, "wilson", 0.95, "r", store=object(), scenarios=["fresh-hold"])
+
+
+def test_coverage_and_reservation_bind_build_and_freeze(tmp_path: Path) -> None:
+    from curation.fit import vlm_confirm
+
+    rows = [row(i, 0.95, True) for i in range(5)]
+    count, digest = coverage(rows)
+    f = freeze(tmp_path, min_rows_at_cut=1, question_count=count, question_sha256=digest)
+    allowed = {(r.source_id, r.content_id) for r in rows}
+    with patch.object(vlm_confirm, "verify_provenance", return_value=(allowed, ["z", "a"])):
+        result = confirm_verified(rows, f, "wilson", 0.95, "r", store=object(), scenarios=["fresh-hold"])
+        marker = json.loads(Path(result["marker"]).read_text(encoding="utf-8"))
+        assert marker["item_ids"] == ["a", "z"] and marker["freeze_sha256"] == f.freeze_sha256
+        moved = replace(f, marker_dir=tmp_path / "other", freeze_sha256="sha256:" + "f" * 64)
+        with pytest.raises(ConfirmRefused, match="read already"):
+            confirm_verified(
+                lambda: pytest.fail("answers loaded twice"),
+                moved,
+                "wilson",
+                0.95,
+                "r2",
+                store=object(),
+                scenarios=["fresh-hold"],
+            )
+
+
+def test_freeze_file_digest_binds_exact_bytes(tmp_path: Path) -> None:
+    from curation.fit.vlm_confirm import load_freeze
+
+    path = Path(__file__).resolve().parents[2] / "experiments/e2elarge/kwhold.freeze.yaml"
+    raw = path.read_bytes()
+    copy = tmp_path / "freeze.yaml"
+    copy.write_bytes(raw)
+    first = load_freeze(copy, tmp_path)
+    assert first.freeze_sha256 == "sha256:" + hashlib.sha256(raw).hexdigest()
+    copy.write_bytes(raw + b"\n# changed\n")
+    assert load_freeze(copy, tmp_path).freeze_sha256 != first.freeze_sha256
+
+
+def test_same_count_with_changed_question_is_refused(tmp_path: Path) -> None:
+    from curation.fit import vlm_confirm
+
+    expected = [row(1, 0.95, True), row(2, 0.95, False)]
+    count, digest = coverage(expected)
+    f = freeze(tmp_path, question_count=count, question_sha256=digest)
+    altered = [expected[0], row(2, 0.95, False, ask_key="different")]
+    allowed = {(r.source_id, r.content_id) for r in altered}
+    with patch.object(vlm_confirm, "verify_provenance", return_value=(allowed, ["a", "b"])):
+        with pytest.raises(ConfirmRefused, match="coverage"):
+            confirm_verified(altered, f, "wilson", 0.95, "r", store=object(), scenarios=["fresh-hold"])
+
+
+@settings(max_examples=40, derandomize=True, deadline=None)
+@given(st.lists(st.text(min_size=1), min_size=1, max_size=20))
+def test_question_coverage_is_order_independent(keys: list[str]) -> None:
+    from curation.fit.vlm_confirm import question_coverage
+
+    assert question_coverage(keys) == question_coverage(list(reversed(keys)))
+    assert question_coverage(keys)[0] == len(keys)
+
+
+@pytest.mark.parametrize("key", ["question_count", "question_sha256"])
+def test_unfrozen_question_coverage_refuses_before_answers(tmp_path: Path, key: str) -> None:
+    f = freeze(tmp_path, **{key: "fit_from_collection"})
+    with pytest.raises(ConfirmRefused, match="fit_from_collection"):
+        confirm_verified(lambda: pytest.fail("answers loaded"), f, "wilson", 0.95, "r")
+
+
+def test_direct_scoring_requires_verified_path(tmp_path: Path) -> None:
+    from curation.fit import vlm_confirm
+
+    f = freeze(tmp_path)
+    with pytest.raises(ConfirmRefused, match="verified"):
+        prepare_verified([row(1, 0.95, True)], f)
+    with pytest.raises(ConfirmRefused, match="verified"):
+        vlm_confirm._score(None, f, "wilson", 0.95)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("field", ["user_verdicts_file", "vlm_label_exclusions_file"])
+def test_direct_confirmation_refuses_verdict_input_before_loader(tmp_path: Path, field: str) -> None:
+    settings = {"user_verdicts_file": None, "vlm_label_exclusions_file": None, field: "verdicts.parquet"}
+    with pytest.raises(ConfirmRefused, match="uncorrected"):
+        confirm_impl(
+            lambda: pytest.fail("answers loaded"),
+            freeze(tmp_path),
+            "wilson",
+            0.95,
+            "r",
+            cal=SimpleNamespace(**settings),
+        )
+
+
+def test_calx_unavailable_path_must_not_exist(tmp_path: Path) -> None:
+    from curation.fit.vlm_confirm import verify_provenance
+
+    f = freeze(tmp_path, calx_path="elsewhere")
+    with pytest.raises(ConfirmRefused, match="build"):
+        verify_provenance(replace(f, heldout_build_sha256="fit_from_build"), object(), ["fresh-hold"])
+    (tmp_path / "elsewhere").mkdir()
+    with pytest.raises(ConfirmRefused, match="calx"):
+        verify_provenance(f, object(), ["fresh-hold"])
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"question_count": 0},
+        {"question_count": True},
+        {"question_sha256": "bad"},
+        {"calx_path": "../outside"},
+    ],
+)
+def test_coverage_and_calx_configuration_refuses_invalid(tmp_path: Path, override: dict[str, Any]) -> None:
+    with pytest.raises(ConfirmRefused):
+        freeze(tmp_path, **override)
 
 
 def test_confirmation_uses_s7_cut_tolerance(tmp_path: Path) -> None:
@@ -279,6 +439,8 @@ def test_cli_refuses_invalid_identity_or_input_path(
         "ccal",
         "scored",
         "table_digest",
+        "profile_error",
+        "fit_error",
     ],
 )
 def test_direct_confirmation_verifies_sources_before_answers(
@@ -347,6 +509,20 @@ def test_direct_confirmation_verifies_sources_before_answers(
             [{"content_id": "sha256:" + "d" * 64}] if failure == "ccal" else [{"content_id": old_ids[0]}]
         ),
     )
+    if failure == "profile_error":
+        from curation.profile.problems import ProfileError
+
+        def fail_profile(*args: Any, **kwargs: Any) -> Any:
+            raise ProfileError([])
+
+        monkeypatch.setattr("curation.profile.load.load_profile", fail_profile)
+    if failure == "fit_error":
+        from curation.fit.errors import FitInputError
+
+        def fail_files(*args: Any, **kwargs: Any) -> Any:
+            raise FitInputError("synthetic fit input error")
+
+        monkeypatch.setattr(inputs, "_read_files", fail_files)
     if failure == "build":
         changed = pq.read_table(table)
         pq.write_table(changed, table, compression="gzip")
@@ -359,8 +535,10 @@ def test_direct_confirmation_verifies_sources_before_answers(
         return [row(2 if failure == "scored" else 1, 0.95, True)]
 
     if failure:
-        with pytest.raises(ConfirmRefused):
+        with pytest.raises(ConfirmRefused) as exc:
             confirm_verified(load, f, "wilson", 0.95, "r", store=object(), scenarios=["fresh-hold"])
+        if failure in {"profile_error", "fit_error"}:
+            assert exc.value.__cause__ is not None
         assert reads == ([True] if failure == "scored" else [])
     else:
         result = confirm_verified(load, f, "wilson", 0.95, "r", store=object(), scenarios=["fresh-hold"])
@@ -426,7 +604,9 @@ def test_second_cli_read_is_refused_before_loading_changed_rows(
     monkeypatch.setattr(vlm_confirm, "load_freeze", lambda *_: f)
     monkeypatch.setattr(vlm_confirm, "verified_build", lambda *a: [{"source_item_id": "i", "source_id": "fresh-hold", "sha256": f"{1:064x}"}])  # fmt: skip
     monkeypatch.setattr(vlm_confirm, "verify_installed_key", lambda *a: None)
-    monkeypatch.setattr(vlm_confirm, "verify_provenance", lambda *a: {("fresh-hold", f"sha256:{1:064x}")})
+    monkeypatch.setattr(
+        vlm_confirm, "verify_provenance", lambda *a: ({("fresh-hold", f"sha256:{1:064x}")}, ["i"])
+    )
     monkeypatch.setattr("curation.profile.load.load_profile", lambda *a, **k: object())
     settings = SimpleNamespace(user_verdicts_file=None, vlm_label_exclusions_file=None,
                                interval_method="wilson", confidence=0.95)  # fmt: skip
@@ -496,11 +676,21 @@ def test_the_point_estimate_rule_decides_at_the_boundary(tmp_path: Path) -> None
         == CONFIRMED
     )  # 990/1000
     assert (
-        confirm_once(fresh(984, 11), freeze(tmp_path, marker_dir="b"), "wilson", 0.95, "b")["status"]
+        confirm_once(
+            fresh(984, 11),
+            freeze(tmp_path, marker_dir="b", heldout_build_sha256="sha256:" + "b" * 64),
+            "wilson",
+            0.95,
+            "b",
+        )["status"]
         == REJECTED
     )  # 989/1000
     lower = confirm_once(
-        fresh(985, 10, mid=6), freeze(tmp_path, confirm="ci_lower", marker_dir="c"), "wilson", 0.95, "c"
+        fresh(985, 10, mid=6),
+        freeze(tmp_path, confirm="ci_lower", marker_dir="c", heldout_build_sha256="sha256:" + "c" * 64),
+        "wilson",
+        0.95,
+        "c",
     )
     assert lower["status"] == REJECTED and lower["rule_met"] is False  # Wilson lower bound < 0.99
 
@@ -583,6 +773,9 @@ def test_a_bad_freeze_value_is_refused(tmp_path: Path, over: dict[str, Any]) -> 
         "exclusion_tables",
         "exclusion_ccal",
         "exclusions_unavailable",
+        "question_count",
+        "question_sha256",
+        "calx_path",
     ],
 )
 def test_a_missing_freeze_key_is_refused(tmp_path: Path, key: str) -> None:
@@ -594,7 +787,8 @@ def test_a_missing_freeze_key_is_refused(tmp_path: Path, key: str) -> None:
            "heldout_label_table": "built.parquet", "heldout_key_sha256": "sha256:" + "1" * 64,
            "exclusion_tables": {n: {"path": n, "sha256": "fit_from_build"} for n in ("main", "x2", "h2")},
            "exclusion_ccal": {"profile": "old", "scenarios": ["old"], "sha256": "fit_from_build"},
-           "exclusions_unavailable": {"calx": "unavailable"}}  # fmt: skip
+           "exclusions_unavailable": {"calx": "unavailable"}, "calx_path": "missing-calx",
+           "question_count": 1, "question_sha256": "sha256:" + "4" * 64}  # fmt: skip
     del raw[key]
     with pytest.raises(ConfirmRefused, match=key):
         freeze_of(raw, tmp_path)

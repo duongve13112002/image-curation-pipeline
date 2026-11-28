@@ -423,10 +423,14 @@ All freeze examples are in `experiments/e2elarge/kwhold.freeze.yaml`; synthetic 
 
 ## Worker completion
 
-- [x] **Changes:** Implemented shared provenance verification, frozen historical digests, calx unavailability and the per-value audit; see completion above.
-- [x] **Checks:** Combined suite 270 passed; later confirmation suite 96 passed, per-source delta 10 passed, and three provenance mutants killed. Static results are recorded above and below.
-- [x] **Cleanup:** No owned test process remains. Test basetemps and scratch mutation files remain under `.tmp/codex-run/kwhfix2-1c3b1878a1/tmp`; an earlier cleanup was rejected by policy and not retried.
-- [x] **Remaining:** Independent review; step C must bind sentinel digests only after approval and a fresh build. Complete calx coverage is unproven and disclosed in output.
+- [x] **Changes:** Bound question coverage, reservation identity and build item IDs; guarded scoring and correction inputs; checked calx absence and wrapped provenance errors.
+- [x] **Checks:** Final confirmation suite 119 passed; the broader sweep's two Windows path-length failures passed in the shorter-path rerun; four mutants killed. Static results and full evidence are in the fix-round report below.
+- [x] **Cleanup:** This turn's completed test and mutation scratch was removed; prior-turn scratch remains as recorded. No owned test process remains and no Git write was made.
+- [x] **Remaining:** Independent review and future authorized question collection and sentinel binding; no held-out build or answers were read. Complete calx coverage remains unproven and disclosed.
+
+#### Superseded turn records
+
+The historical turn records below, through the next Handoff, are superseded by the [fix round 2 report](#fix-round-2-r-001-r-004-r-006-r-007-r-030-r-031); their open and not-run labels describe earlier bytes only.
 
 - **Work completed:** documented S31 root cause, every scoring entry point, configuration impact and source evidence above. No runtime, freeze or test file changed. The proposed calx coverage is not established by the surviving cited records; the explicit unavailable-source/reason case applies unless later evidence proves coverage.
 - **Result and evidence (unit):** with `PYTHONNOUSERSITE=1`, `PYTHONDONTWRITEBYTECODE=1`, `PYTHONPATH=<worktree>/src`, and `TEMP`/`TMP=<worktree>/.tmp/codex-run/kwhfix2-1c3b1878a1/tmp`, the project venv ran `python -B tools/agent-workflow/test_slot.py -- <venv python> -m pytest -p no:cacheprovider -q -n 2 --basetemp <TEMP>/confirm-probe tests/fit/test_kwhold_confirm.py::test_confirmation_uses_s7_cut_tolerance`: **1 passed**. This synthetic test confirms `confirm_once` currently scores without a real build; it is not a fix. Package origin was verified as `<worktree>/src/curation/__init__.py`. `git diff --check -- tasks/active/T-KWHOLD.md` passed. An earlier command with a malformed basetemp was interrupted while waiting for a slot and did not run pytest.
@@ -537,3 +541,59 @@ All freeze examples are in `experiments/e2elarge/kwhold.freeze.yaml`; synthetic 
 - **What was already done:** shared provenance gate, historical source binding, unavailable calx disclosure, audit and tests described in fix-round completion above.
 - **What the next agent must do:** review the diff and audit; after approval, step C can compute the frozen digests.
 - **What must not be repeated:** reading held-out answers or reusing earlier test scores to choose a cut.
+
+## Fix round 2 (R-001, R-004, R-006, R-007, R-030, R-031)
+
+**RCA (S31):** The shared cause is that membership was checked but coverage and identity were not bound: `confirm_once` (`src/curation/fit/vlm_confirm.py:451-478`) accepts a subset after `verify_provenance` (`:288-355`), while `reserve_cohort` (`:486-499`) uses only the configurable marker directory and receives no build item IDs. Entry points are CLI `main` (`:520-579`), direct `confirm_once`, direct `prepare` (`:397-425`) and direct `_score` (`:428-448`). Identity inputs are the freeze path and bytes (`:118-237`), marker path (`:218`), build table and build digest (`:240-270`), installed key and digest (`:273-285`), exclusion tables and c-cal profile/scenarios/digests (`:288-355`), scenario and run ID (`:451-468`), calibration artifact/key/cut (`:358-377`, `:397-425`), and question `ask_key`s (`:380-386`); the latter are not frozen before answers are read. `pairs.py:618,704` shows an unsure verdict is dropped before `VlmRow` creation, so direct confirmation cannot identify its cause from rows alone.
+
+### Configuration impact
+
+The coverage digest/count and calx path require validated freeze keys with shipped sentinel/path examples and override/refusal tests. Freeze bytes and build identity must bind reservation independent of `marker_dir`; contained path checks remain mandatory. No model, provider, device, concurrency, timeout, resource or lifecycle setting changes. Existing freeze settings remain audited above.
+
+### Research evidence
+
+| Question | Source | Read | Finding | Class |
+|---|---|---|---|---|
+| Confirmation entry points and identities | `src/curation/fit/vlm_confirm.py:118-237,240-355,358-499,520-579` at `626be7b3` | raw | Source paths and gap are enumerated in RCA. | source-verified |
+| Question and verdict representation | `src/curation/fit/pairs.py:558-573,605-618,704` | raw | `VlmRow` contains an ask key but an unsure verdict is omitted before the row exists. | source-verified |
+| Freeze and tests | `experiments/e2elarge/kwhold.freeze.yaml:1-35`, `tests/fit/test_kwhold_confirm.py:52-86,284-373,418-445` | raw | Digests are sentinels; tests use synthetic provenance. | source-verified |
+
+- Plan: (1) red-first coverage regression, (2) bind coverage and identity and fix remaining findings, (3) run specified tests, mutants and static checks. In progress: research and red regression.
+
+- Turn 2 progress: coverage count and digest, build item reservation, freeze byte digest, build-keyed root reservation, shared verdict-input refusal, guarded scoring helpers, and calx absence were implemented with synthetic tests. The confirmation suite passed 102 cases before the additional guard tests; the expanded sweep is running. The guard rejected a shell command that attempted to create a scratch directory; that directory creation was not retried, and the existing task scratch directory is being used.
+
+#### Previous turn (superseded by the turn 2 report below)
+
+- Progress: the synthetic five-item/one-row regression is red (`1 failed`: no refusal). The c-cal provenance gate wraps `ProfileError` and `FitInputError` in `ConfirmRefused` with their causes; its 12 synthetic provenance cases passed through `test_slot.py`, `-n 2`, basetemp `.tmp/codex-run/kwhfix3-6efd423eb2/tmp/errors-fixed`.
+- Configuration audit: no freeze keys or operational values changed in this partial patch; error wrapping changes failure reporting only (protocol-bound). The planned coverage, unavailable path and reservation identity rows remain **not implemented**, and the preceding completion audit does not cover them.
+- Checks: `ruff check src/curation/fit/vlm_confirm.py tests/fit/test_kwhold_confirm.py`: `All checks passed!` before the final test-only constructor correction; `ruff format --check` before that correction: `2 files already formatted`; mypy after correction: `Success: no issues found in 2 source files`. Initial mypy rejected the synthetic exception constructor; corrected. Required full test sets, config sweep, digest pins and mutants: **not_run**. No held-out build or answers, GPU, VLM, network, paid call or Git write.
+- **Current status:** IMPLEMENTING, incomplete; the P2 remains reproducible and confirmation must not be used.
+- **What was already done:** RCA and research above, red coverage test, and provenance exception wrapping with 12 passing synthetic cases.
+- **What the next agent must do:** finish coverage freeze and reservation identity, direct entry and unsure safeguards, calx absence, historical table cleanup, all audit rows, required suites, mutations and static checks. The red test needs the new frozen five-question coverage value to prove exact coverage.
+- **What must not be repeated:** do not fill real sentinel digests, build the held-out set, inspect held-out answers or treat synthetic provenance as live evidence. Scratch basetemps and mypy cache remain under `.tmp/codex-run/kwhfix3-6efd423eb2/tmp`.
+
+#### Turn 2 completion report
+
+- **Changes:** `vlm_confirm.py` freezes the keyword question count and compact UTF-8 JSON SHA-256 over sorted ask keys, checks loaded coverage, binds the exact freeze bytes and sorted build item IDs in the reservation, and uses a project-root build-digest reservation to prevent a changed marker directory from minting another read. The shared `confirm_once` input boundary refuses verdict and exclusion files before invoking its loader, including dropped `unsure` verdicts (`pairs.py:704`); preparation/scoring require an active verified-path token. `verify_provenance` checks the configured unavailable calx path and wraps `ProfileError`/`FitInputError` with causes. The freeze adds three required keys; sentinels remain unfilled. Historical turn records above are explicitly superseded.
+- **Question freeze procedure:** construct the full held-out keyword question identities before reading answers using the S7 queue and `ask_key_of` (`src/curation/vlm/precount.py:27-38`), and pass the sorted question identities to `question_coverage`; bind the returned count and digest in the freeze before reading any answers. Do not use `count_requests` for this step: it reads the answer store at `precount.py:39-40`. `merge_runs` deduplicates by `(ask_key, kind)` (`pairs.py:773-783,822-830`), so freeze the distinct keyword identities. This procedure is not executed here.
+- **Checks (unit):** all pytest commands used project `.venv/Scripts/python.exe -B tools/agent-workflow/test_slot.py -- <venv python> -m pytest -p no:cacheprovider -q -n 2`, project `src` in `PYTHONPATH`, and one worktree basetemp each. The first expanded sweep collected no tests because two fit test paths were incorrectly under `tests/profile`; corrected. The corrected named sweep plus `tests/cli/test_fix3_structure.py` returned **314 passed, 2 failed**; both failures were Windows path-length refusals at `src/curation/storage/keys.py:193` from the deep basetemp. `tests/fit/test_kwhold_confirm.py tests/fit/test_fit_header.py` with `.tmp/kwh2` returned **121 passed**, including both failed cases. Two added question identity/property tests with `.tmp/kwh3`: **2 passed**. Final `tests/fit/test_kwhold_confirm.py` after the verified-token refinement, basetemp `.tmp/kwh4`: **119 passed**. Direct importer search: `tests/fit/test_kwhold_confirm.py`; the two named absent test files were absent by filename search, and no pin of `vlm_confirm.py` was found in test-source search.
+- **Mutations (unit):** four scratch-only source copies, verified by the printed module origin in each xdist process, were killed: bypass coverage (five-to-one test), erase item IDs (reservation test), key the global reservation by freeze rather than build digest (second-marker test), and bypass the verdict-file refusal (direct input-boundary test). These ran before the later token-lifetime refinement; their mutated lines were unchanged by it. The initial harness printed to stdout and broke xdist bootstrap (`AssertionError: b'm'`); it was corrected to print to stderr before the four runs. No mutation changed the worktree source.
+- **Static checks:** `ruff check src/curation/fit/vlm_confirm.py tests/fit/test_kwhold_confirm.py`: `All checks passed!`; `ruff format --check` on those files: `2 files already formatted`; project Python `-m mypy` on both: `Success: no issues found in 2 source files`. `git diff --check` passed before this report.
+
+##### Configuration audit delta
+
+| Operational value | Validated configuration path | Validation and example | Override / refusal tests | Class |
+|---|---|---|---|---|
+| Question count | freeze `question_count` | positive integer or refused `fit_from_collection`; shipped sentinel | `test_coverage_and_reservation_bind_build_and_freeze` / `test_coverage_and_calx_configuration_refuses_invalid`, `test_unfrozen_question_coverage_refuses_before_answers`, `test_a_missing_freeze_key_is_refused` | configurable |
+| Question digest | freeze `question_sha256` | SHA-256 of sorted JSON ask-key list or refused sentinel; shipped sentinel | `test_coverage_and_reservation_bind_build_and_freeze` / `test_same_count_with_changed_question_is_refused`, `test_incomplete_five_question_cohort_is_refused`, invalid, sentinel and missing tests above | configurable |
+| Unavailable calx path | freeze `calx_path` | project-contained resolved path; must not exist; shipped `data/e2elarge-x` | `test_calx_unavailable_path_must_not_exist` / invalid-path and missing-key tests above | configurable |
+| Marker directory | freeze `marker_dir` | contained path plus project-root build-digest reservation | `test_artifact_path_digest_cut_and_marker_overrides` / `test_coverage_and_reservation_bind_build_and_freeze`, invalid-path test | configurable / safety-bound |
+| Freeze bytes and build IDs | `--freeze`, `heldout_build_sha256`, verified build rows | exact freeze-file SHA-256, verified build digest and sorted IDs recorded before loading; build digest determines global reservation | `test_freeze_file_digest_binds_exact_bytes`, `test_coverage_and_reservation_bind_build_and_freeze` / second reservation and build digest refusal tests | artifact-bound / safety-bound |
+| Correction inputs | `CalSettings.user_verdicts_file`, `vlm_label_exclusions_file` | both absent in the shared path before loader | synthetic no-correction confirmation / `test_direct_confirmation_refuses_verdict_input_before_loader` | safety-bound |
+| Literal classification | digest prefix, JSON encoding, status and sentinel strings; registry folder; ephemeral token | digest/JSON and statuses are protocol-bound; sentinel is configuration-bound; registry folder and token enforce read-once safety | coverage, reservation, sentinel and direct-entry tests | protocol-bound / configurable / safety-bound |
+
+- **Not run:** held-out build and answers, production confirmation, GPU, VLM, paid calls, network, full suite and independent review. No known-content hash list exists; this task does not implement hash screening. Unit evidence uses synthetic data and labelled doubles only.
+- **Current status:** REVIEWING; independent review remains.
+- **What was already done:** see changes, verification and audit above; no real sentinel was filled.
+- **What the next agent must do:** review the delta and audit; after separate authorization, collect and freeze the questions before reading answers and bind the build-related sentinels.
+- **What must not be repeated:** do not read held-out answers before coverage is frozen; do not treat synthetic tests as live evidence, or reuse the earlier test scores to choose a cut.

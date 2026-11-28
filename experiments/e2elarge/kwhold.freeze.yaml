@@ -21,6 +21,9 @@ interval_confidence: 0.95
 heldout_build_sha256: fit_from_build  # replace only after the held-out label table is built and frozen
 heldout_label_table: data/e2elarge-kh/label_table.parquet
 heldout_key_sha256: fit_from_build  # canonical digest of the installed held-out key
+question_count: fit_from_collection  # freeze after collecting keyword questions, before reading answers
+question_sha256: fit_from_collection  # SHA-256 of compact UTF-8 JSON sorted ask_key list, including duplicates
+calx_path: data/e2elarge-x
 exclusion_tables:
   main: {path: data/e2elarge/label_table.parquet, sha256: fit_from_build}
   x2: {path: data/e2elarge-x2/label_table.parquet, sha256: fit_from_build}
