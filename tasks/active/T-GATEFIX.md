@@ -60,7 +60,7 @@ New CLI option `--worktree` (optional; absent = today's behaviour). No runtime p
 - **Work completed:** `run_approval_gate.py --worktree <dir> record|check` loads the profile with `<dir>/<python.src_dir>` in a fresh `-I -B` interpreter. The manifest, its location, the project root and the refusal rules are unchanged.
 - **Result and evidence:** red and green as in Steps 1 and 3. `ruff check`: `All checks passed!`. `ruff format --check`: `2 files already formatted`. `mypy --platform win32` and `--platform linux`: 0 errors in `run_approval_gate.py`; 14 errors in the test file, all on unchanged pre-existing lines (62, 77-193, 290, 582; the base file had the same set).
 - **Important changes and reasons:** a subprocess is used for the worktree path only. An in-process import cannot drop a root package already in `sys.modules`, and purging the caller's modules would mutate its process. The origin check in `load_flat` (both paths) refuses a module whose file is outside the asked tree, which also covers meta-path finders such as editable installs. Import failures other than `ImportError` (for example `SyntaxError`) were tracebacks before; they are now exit 2.
-- **Problems, risks and remaining work:** mutants are `not_run` (slot). The symlink-out case of the outside test runs only where symlinks can be created; on Windows without the privilege only the path spellings run. A hanging loader hangs the child, as it hangs in process today: no timeout was added (Question 5).
+- **Problems, risks and remaining work:** mutants: 7 of 7 killed (Step 6). The symlink-out case of the outside test runs only where symlinks can be created; on Windows without the privilege only the path spellings run. A hanging loader hangs the child, as it hangs in process today: no timeout was added (Question 5).
 
 ### Research evidence
 
@@ -87,12 +87,44 @@ Turn 2 delta audit: no new operational value. The new test strengthens the refus
 - `.tmp/T-GATEFIX/mut` was not removed: `purge_tmp.py` protects the mirrors' own `.tmp/pm-state` ledgers (PM cleanup).
 
 - `test_setup_project` fails on the base: foreign tokens `D:/Project_github` in `tasks/active/T-032.md`.
-- `tools/agent-workflow/README.md` row for the gate does not mention `--worktree` (PM docs at acceptance).
 - `.claude/skills/gpu-live-run/SKILL.md` needs the PM sync (`setup_project.py apply`).
+
+## Fix round 1 (review 2, agy: 3 P1, 1 P3)
+
+### Root cause classes and audit (written before the first edit, S31)
+
+| Class | Instances found | Audit of every site in the changed files |
+|---|---|---|
+| A. Containment check against the wrong base | `source_tree` line 174 checked `src` against the project root, but the question is "is the source inside the asked checkout" (a `src` link back to `<root>/src` passed); `--worktree ""` and `.` resolve to the root, so the "checkout" was the root itself | `approvals_dir` (resolved dir vs root: right base, the dir must be in the root); `normalize_profile` (lexical profile path vs root: right base; it names a profile, loaded by the project loader, unchanged); `source_tree` tree vs root (right base); `source_tree` src vs root (**defect**, now vs `tree`); `load_flat` origin vs `tree` (right base); empty or root-equal worktree (**defect**, now refused: the root's source is the default without the option) |
+| B. A lint pattern that tracks a CLI form by hand | `brief_lint._GATE_CHECK` matched only `run_approval_gate.py check`, not the documented `run_approval_gate.py --worktree <dir> check` (global options come before the sub-command) | Gate-command patterns in code: only `_GATE_CHECK` (grep `run_approval_gate` in `*.py`: brief_lint, the gate, its two test files, `tests/profile/test_approval_adapter.py` which imports the gate by path). Fix: the pattern accepts any run of `--option value` pairs before `check`, so a new global option needs no lint edit; an option without a value, or a different sub-command, stays refused |
+| C. A spawn site added without the shared helper | `load_in_child` `subprocess.run` lacked `creationflags=no_window.creationflags()` | Spawn sites in the changed files: `run_approval_gate.py` 1 (`load_in_child`, **defect**); `brief_lint.py` 0; the tests' spawns are tests, outside the production sweep. Fix: load `hooks/no_window.py` by path like the 8 sibling tools; the child imports the gate, which loads it again at no cost |
+
+Links: the repository refuses a linked path only where a path authorizes writes (`codex_backend.refuse_link_components`). The gate follows the rule of AGENTS.md section 6 (resolve links, then contain), now with the right base; a link that stays inside the checkout is not an escape.
+
+### Steps
+
+1. Red tests (current bytes, `red2.log`): `test_a_src_that_links_back_to_the_root_source_is_refused` (junction), `test_an_empty_or_root_worktree_is_refused` (6 spellings: empty, blank, `.`, `./`, `src/..`, the root's absolute path), `test_run_brief_accepts_the_gate_check_with_global_options` (7 forms, later 9), and the existing `test_every_production_spawn_site_uses_the_helper`: `11 failed, 228 passed, 3 skipped`.
+2. Fixes: `source_tree` checks `src` against `tree` and refuses `tree == base` (message names the root and says to omit the option); `_load_no_window` by path plus `creationflags=no_window.creationflags()` in `load_in_child`; `_GATE_CHECK` accepts `--name value` pairs (bare or quoted value) before `check`, then `check` not followed by a word character.
+3. Green on the final bytes (`green3.log`, before two extra lint cases): gate, brief_lint, no_window, guard_settings, audit_extract, cli_worker (3 files), `tests/profile/test_approval_adapter.py` (every test file importing or naming a changed module): `455 passed, 3 skipped`. The last in-place run of gate + brief_lint + no_window + adapter: `242 passed, 3 skipped`; after a blank-line format fix, gate + no_window + adapter: `84 passed`. The 3 skips are pre-existing (platform/privilege skips; the junction tests ran: they failed red, so were not skipped).
+4. Ruff: `All checks passed!`; `ruff format --check`: `4 files already formatted` (both gate and lint modules and both test files).
+5. Mutants (`mutants2.log`, scratch copy `mut2.sh` with the slot; control `240`/`241 passed, 3 skipped`): m1 `src` vs `base` -> killed (1 failed); m2 `tree == base` -> `False` -> killed (6 failed); m3 `creationflags` dropped -> killed (1 failed, the spawn sweep); m4 option value optional in the lint pattern -> first survived (a one-space gap makes it equivalent), killed after the `--worktree  check` case was added; m5 word-boundary removed -> killed (`checks` case); m6 `\s+` -> `\s*` after the option name -> killed. A first m4 that I wrote with an unbalanced group only failed at import and is not counted.
+6. Cleanup: `purge_tmp.py purge-children` removed `r1` and `mut2` (junctions inside were not followed; root `src` verified intact). Kept: logs, `mut2.sh`.
+
+Not run: `mypy` (unchanged typing surface: one `Any` loader like the 8 sibling tools; the PM's CI runs it); `test_setup_project` (pre-existing base failures, unrelated).
+
+### Fix round 1 audit
+
+| Value or behavior | Config path | Validation / tests | Class |
+|---|---|---|---|
+| Worktree must be a checkout strictly inside the root, with `src` inside it | `--worktree` | `source_tree`; refusal `test_a_src_that_links_back_to_the_root_source_is_refused`, `test_an_empty_or_root_worktree_is_refused`; override (a real branch tree) is the existing `test_the_worktree_option_records_and_checks_with_the_branch_source` | configurable |
+| Lint pattern for the gate check | none (tooling regex) | `test_run_brief_accepts_the_gate_check_with_global_options` (accept and refuse forms) | protocol-bound (CLI shape of the gate) |
+| Hidden-console flag | `hooks/no_window.py` | spawn sweep | safety-bound (decision 562) |
+
+No new deployment value. Noticed, not done: `normalize_profile` checks the profile path lexically, so a link under `configs/` that points outside the root is the loader's concern (unchanged, not asked).
 
 ## Handoff
 
-- **Current status:** built and ready for review. Gate tests: 38 passed. Mutants: 7 of 7 killed, control clean. README row and SKILL updated. Ruff on the changed test file: `All checks passed!` and `1 file already formatted`.
-- **What was already done:** Step 0, red evidence, build, green runs (turn 1 related tool tests; turn 2 gate file), SKILL and README updates, mutants, Configuration audit.
-- **What the next agent must do:** a fresh reviewer reviews the delta; the PM syncs `.claude/skills/`, removes `.tmp/T-GATEFIX/mut`, then commits.
-- **What must not be repeated:** the red, green and mutant runs (logs in `.tmp/T-GATEFIX/`); the design choice between a subprocess and an in-process import.
+- **Current status:** fix round 1 done: the 3 P1 and the P3 of review 2 are closed; the three affected test files plus every importer pass (`455 passed, 3 skipped`, then `242 passed, 3 skipped` on the final gate/lint/no_window/adapter set); mutants 7 of 7 killed after one added case; ruff clean. Nothing committed (the PM commits).
+- **What was already done:** Step 0, build, README and SKILL, turn-2 mutants, Fix round 1 (class audit, red, fixes, green, mutants, cleanup).
+- **What the next agent must do:** the delta-only re-review of `source_tree`, `load_in_child`/`_load_no_window` and `_GATE_CHECK` plus their tests; the PM syncs `.claude/skills/`, removes `.tmp/T-GATEFIX/mut`, then commits.
+- **What must not be repeated:** the red, green and mutant runs (logs in `.tmp/T-GATEFIX/`); the subprocess-versus-in-process design choice; the class audit above.

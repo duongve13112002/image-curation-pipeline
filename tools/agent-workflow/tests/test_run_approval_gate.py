@@ -544,6 +544,30 @@ def test_a_worktree_outside_the_root_is_refused_even_when_its_src_links_back_ins
     assert not (branch / "approvals" / "b.json").exists()
 
 
+def test_a_src_that_links_back_to_the_root_source_is_refused(
+    branch: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A worktree inside the root whose `src` is a link to `<root>/src` would load the root code (review 2, P1)."""
+    tree = branch / ".tmp" / "worktrees" / "linked"
+    (tree / "configs").mkdir(parents=True)
+    if not make_link(tree / "src", branch / "src"):
+        pytest.skip("the platform refused a junction or symlink")
+    assert wt_record(branch, ".tmp/worktrees/linked", profile="configs/p.yaml") == 2
+    assert "source tree" in capsys.readouterr().err
+    assert not (branch / "approvals" / "b.json").exists()
+
+
+@pytest.mark.parametrize("spelling", ["", "  ", ".", "./", "src/..", "BRANCH_ROOT"])
+def test_an_empty_or_root_worktree_is_refused(
+    branch: Path, capsys: pytest.CaptureFixture[str], spelling: str
+) -> None:
+    """These all resolve to the project root: the root source is the default without the option."""
+    text = str(branch) if spelling == "BRANCH_ROOT" else spelling
+    assert wt_record(branch, text, profile="configs/p.yaml") == 2
+    assert "not a checkout inside the project root" in capsys.readouterr().err
+    assert not (branch / "approvals" / "b.json").exists()
+
+
 @pytest.mark.parametrize(
     ("name", "source", "words"),
     [

@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import importlib
+import importlib.util
 import json
 import os
 import posixpath
@@ -39,6 +40,19 @@ from typing import Any, NamedTuple
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import project_config  # noqa: E402  (sibling module; the gate runs as a script)
 
+
+def _load_no_window() -> Any:
+    """hooks/no_window.py, the shared hidden-console `creationflags` (decision 562); loaded by path."""
+    path = Path(__file__).resolve().parent / "hooks" / "no_window.py"
+    spec = importlib.util.spec_from_file_location("no_window", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+no_window = _load_no_window()
 ROOT = Path(__file__).resolve().parents[2]
 SCHEMA = "run-approval/1"
 RUN_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,80}")
@@ -168,11 +182,17 @@ def source_tree(root: Path, worktree: str) -> Path:
         raise GateError(f"worktree {worktree!r} does not exist") from None
     if not tree.is_relative_to(base):
         raise GateError(f"worktree {tree} is outside the project root {base}")
+    if tree == base:
+        raise GateError(
+            f"worktree {worktree!r} is not a checkout inside the project root: it is the root itself "
+            "(omit --worktree to check the root's source)"
+        )
     if not tree.is_dir():
         raise GateError(f"worktree {tree} is not a directory")
     src = (tree / binding.src_dir).resolve()
-    if not src.is_relative_to(base):
-        raise GateError(f"source tree {src} of worktree {tree} is outside the project root {base}")
+    # Contained in the checkout, not merely in the root: a `src` link back to `<root>/src` loads the root's code.
+    if not src.is_relative_to(tree):
+        raise GateError(f"source tree {src} is outside its worktree {tree}")
     if not src.is_dir():
         raise GateError(f"worktree {tree} has no {binding.src_dir} directory")
     return src
@@ -234,6 +254,7 @@ def load_in_child(root: Path, profile: str, src: Path) -> dict[str, Any]:
         text=True,
         encoding="utf-8",
         check=False,
+        creationflags=no_window.creationflags(),
     )
     try:
         answer = json.loads(done.stdout)
