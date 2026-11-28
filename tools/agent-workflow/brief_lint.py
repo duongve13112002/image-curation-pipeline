@@ -239,9 +239,13 @@ _SMOKE = re.compile(
     re.IGNORECASE,
 )
 # `check` may follow global options (`--worktree DIR`, `--project-root DIR`, ...): any `--name value` pairs, the
-# value bare or quoted. An option without a value, or another sub-command, does not match.
+# value bare or quoted. An option without a value, or another sub-command, does not match. A bare value holds no
+# quote character, so a quoted value (`--worktree "a check"`) can never be split to fake the sub-command; the
+# script name has a leading boundary, so `other_run_approval_gate.py` is another script.
 _GATE_CHECK = re.compile(
-    r"run_approval_gate\.py(?:\s+--[\w-]+\s+(?:\"[^\"\n]*\"|'[^'\n]*'|[^\s\-]\S*))*\s+check(?![\w-])"
+    r"(?<![\w-])run_approval_gate\.py"
+    r"(?:\s+--[\w-]+\s+(?:\"[^\"\n]*\"|'[^'\n]*'|[^\s\-\"'][^\s\"']*))*"
+    r"\s+check(?![\w-])"
 )
 _PREFLIGHT = re.compile(r"gpu_preflight")
 _GEMINI_ABS = re.compile(

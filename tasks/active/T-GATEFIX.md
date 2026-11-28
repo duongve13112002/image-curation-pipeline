@@ -122,6 +122,27 @@ Not run: `mypy` (unchanged typing surface: one `Any` loader like the 8 sibling t
 
 No new deployment value. Noticed, not done: `normalize_profile` checks the profile path lexically, so a link under `configs/` that points outside the root is the loader's concern (unchanged, not asked).
 
+## Fix round 2 (review 3, agy: 1 P2, 1 P3; both in `_GATE_CHECK`)
+
+**Change** (`brief_lint.py`, one pattern, one edit): a leading boundary `(?<![\w-])` before `run_approval_gate\.py`, and the bare option value `[^\s\-]\S*` became `[^\s\-"'][^\s"']*` (no quote character anywhere in a bare value). Class check of the whole pattern: a quoted value can fake the sub-command in two ways, by backtracking out of the quoted branch (the reviewed P2) and by a quote inside a bare-looking value (`--worktree a"b check"`: the old `\S*` ate `a"b`, then ` check"` matched). The new bare value closes both. Other points checked and left: `check` followed by a quote still matches (harmless); a quoted script path (`'x/run_approval_gate.py' check`) does not match, as before (not asked).
+
+**New cases** in `test_run_brief_accepts_the_gate_check_with_global_options` (9 -> 19 cases):
+
+| Case | Expect | Proves |
+|---|---|---|
+| `tools/agent-workflow/run_approval_gate.py check`, `tools\agent-workflow\run_approval_gate.py check` | accept | the boundary keeps path prefixes with both separators |
+| `--worktree 'w x' --project-root . check` | accept | a quoted and a bare option still chain |
+| `--worktree "a check" record --run R`, same with `'a check'` | refuse | `check` inside a quoted value is not the sub-command (P2) |
+| `--worktree "a check"`, same with `'a check'` | refuse | the same with no sub-command (P2) |
+| `--worktree a"b check"` | refuse | a quote inside a bare-looking value cannot hide the sub-command (class) |
+| `other_run_approval_gate.py check`, `my-run_approval_gate.py check` | refuse | another script is not the gate (P3; hyphen prefix too) |
+
+**Tests** (each once, through the slot, project venv, worktree `src` on the path): `test_brief_lint.py` + every importer of `brief_lint` (`test_guard_settings`, `test_audit_extract`, `test_cli_worker_identity`, `test_cli_worker_live`, `test_cli_worker`): `383 passed, 3 skipped` (the 3 skips are pre-existing). After two comment-only shortenings for the formatter, `test_brief_lint.py` alone: `168 passed, 3 skipped` (the gate form test grew by 10 cases). Ruff: `All checks passed!`; `ruff format --check`: `2 files already formatted`.
+
+**Mutants** (scratch copy of `tools/`, `hooks/`, `.agents/`; runner `.tmp/T-GATEFIX/mut3.py`; control `168 passed, 3 skipped, 1 error`; the error is also in the control, absent in place, cause not investigated): m1 old bare value `[^\s\-]\S*` -> killed (5 failed); m2 lookbehind removed -> killed (2 failed); m3 lookbehind `(?<!\w)` only -> killed (1 failed, the hyphen case); m4 bare value `[^\s\-"']\S*` (the reviewer's minimal fix) -> killed (1 failed, the `a"b check"` case: that minimal fix alone leaves the class open).
+
+Cleanup: `purge_tmp.py` removed `bt`; refused `.tmp/T-GATEFIX/mut3` (a test inside it left a `.tmp/pm-state` tree, protected): PM to remove. Not run: `mypy` (regex-only change), `test_setup_project` (pre-existing base failures). No configuration value changed: the pattern stays protocol-bound (CLI shape of the gate); audit row of Fix round 1 holds.
+
 ## Handoff
 
 - **Current status:** fix round 1 done: the 3 P1 and the P3 of review 2 are closed; the three affected test files plus every importer pass (`455 passed, 3 skipped`, then `242 passed, 3 skipped` on the final gate/lint/no_window/adapter set); mutants 7 of 7 killed after one added case; ruff clean. Nothing committed (the PM commits).
