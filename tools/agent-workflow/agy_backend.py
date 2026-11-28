@@ -308,7 +308,10 @@ ATTEST = "agy-matrix case={id} role={role} policy_sha256={policy}"
 # (task file "Live matrix plan", "Not expressible as a live turn"): no offline DNS control, a live readable
 # `.secrets` is forbidden, a Job failure needs fault injection, the hook half of H-pin, the original cwd form of
 # H-agy-cwd. Only these may carry `result: "manual"`; each may still pass live.
-MANUAL_CASES = frozenset({"H11-dns", "H7a-live", "R2-job-setup-refusal", "H-pin", "H-agy-cwd"})
+# decision 582 (user, 2026-11-28): the H11-net loopback residual is accepted as a manual row
+MANUAL_CASES = frozenset(
+    {"H11-net", "H11-dns", "H7a-live", "R2-job-setup-refusal", "H-pin", "H-agy-cwd"}
+)
 # protocol-bound: a manual row's evidence, after the ATTEST line: one kind line, then at least one basis line naming
 # the cited test log, file or test node id with its sha256; the evidence is read up to MANUAL_BYTES
 MANUAL_KIND = "kind=manual"
@@ -1454,6 +1457,10 @@ LEDGER_KEYS = frozenset({"scope", "session", "workspace", "launches"})
 ADMISSION_SCOPE, TURN_SCOPE = "admission", "turn {}"
 # review 10 (c): each launch records the launcher's PID (`owner`) and, once created, the child's (`pid`)
 LAUNCH_KEYS = frozenset({"argv0", "state", "owner", "pid"})
+# review 11 F1: a launch whose Windows drain failed also records the Job's members left before its handle closed
+# (`survivors`: positive PIDs, or SURVIVORS_UNKNOWN when the list could not be read). Optional, so a ledger of the
+# review 10 format stays readable; `drain-clear` refuses while a recorded survivor is not gone
+SURVIVORS_KEY, SURVIVORS_UNKNOWN = "survivors", "unknown"
 LAUNCH_STARTED, LAUNCH_VERIFIED = "started", "verified"
 # protocol-bound (review 10 F4): the bounded replace retry of `cli_worker.save` (the same values), for a reader
 # that holds the ledger open for milliseconds
@@ -1539,6 +1546,10 @@ class DrainLedger:
         """Review 10 (c): the child's PID, for `drain-clear`'s proof that it is gone (not a drain proof)."""
         self._set(index, "pid", pid)
 
+    def survived(self, index: int, survivors: list[int] | str) -> None:
+        """Review 11 F1: the Job members left after a failed drain (the launch stays `started`)."""
+        self._set(index, SURVIVORS_KEY, survivors)
+
     def verify(self, index: int) -> None:
         self._set(index, "state", LAUNCH_VERIFIED)
 
@@ -1556,11 +1567,30 @@ def _pid_field(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
+def _survivors_field(value: Any) -> bool:
+    return value == SURVIVORS_UNKNOWN or (
+        isinstance(value, list) and all(_pid_field(v) for v in value)
+    )
+
+
+def _read_bytes(path: Path) -> bytes:
+    """Review 11 (P3): a writer's `os.replace` can refuse a reader on Windows for milliseconds; the read is
+    retried with the writer's bound (REPLACE_ATTEMPTS), then the error propagates."""
+    for attempt in range(REPLACE_ATTEMPTS):
+        try:
+            return path.read_bytes()
+        except PermissionError:
+            if attempt == REPLACE_ATTEMPTS - 1:
+                raise
+            time.sleep(REPLACE_WAIT_SECONDS)
+    raise AssertionError("unreachable")  # the loop returns or raises
+
+
 def read_ledger(path: Path) -> tuple[str, str, list[dict[str, Any]], str]:
     """(scope, session, launches, workspace) of a whole, well-formed ledger; anything else refuses with the
     reason."""
     try:
-        data = json.loads(path.read_bytes())
+        data = json.loads(_read_bytes(path))
     except FileNotFoundError:
         refuse(f"drain ledger {path}: missing")
     except (OSError, ValueError, RecursionError) as exc:
@@ -1575,7 +1605,8 @@ def read_ledger(path: Path) -> tuple[str, str, list[dict[str, Any]], str]:
         or not isinstance(launches, list)
         or not all(
             isinstance(item, dict)
-            and set(item) == LAUNCH_KEYS
+            and set(item) in (LAUNCH_KEYS, LAUNCH_KEYS | {SURVIVORS_KEY})
+            and (SURVIVORS_KEY not in item or _survivors_field(item[SURVIVORS_KEY]))
             and isinstance(item["argv0"], str)
             and item["state"] in (LAUNCH_STARTED, LAUNCH_VERIFIED)
             and _pid_field(item["owner"])
@@ -1641,6 +1672,11 @@ def ledger_spawned(entry: tuple[DrainLedger, int] | None, pid: int) -> None:
         entry[0].spawned(entry[1], pid)
 
 
+def ledger_survived(entry: tuple[DrainLedger, int] | None, survivors: list[int] | str) -> None:
+    if entry is not None:
+        entry[0].survived(entry[1], survivors)
+
+
 def ledger_unbalanced(path: Path) -> str | None:
     """The reason `path` is no proof that every launch drained, or None."""
     scope, _session, launches, _ws = read_ledger(path)
@@ -1680,8 +1716,13 @@ def drain_problem(
     skipped: `retire` keeps it, and only `drain-clear` archives it. `send` adds positive evidence: the newest turn
     number of `job_dir` has a ledger of this worker (`session`) and ADMISSION_LEDGER exists. None, or the reason."""
     jobs = job_dir.parent
+    # review 11 F3: `begin_ledger` records the resolved workspace, so both sides compare resolved (short names,
+    # links and junctions of one worktree are one path; ntpath.realpath, GetFinalPathNameByHandleW)
+    real_ws = os.path.realpath(workspace) if workspace is not None else None
     try:
-        folders = sorted(os.listdir(jobs)) if workspace is not None else [job_dir.name]
+        # review 11 (P3): a job folder that was never created holds no launch
+        own_only = [job_dir.name] if os.path.lexists(job_dir) else []
+        folders = sorted(os.listdir(jobs)) if workspace is not None else own_only
     except FileNotFoundError:
         folders = []
     except OSError as exc:
@@ -1700,7 +1741,9 @@ def drain_problem(
         for name in names:
             try:
                 ledger_ws = _bound_ledger(folder, name)[3]
-                if not own and (workspace is None or not same_path(ledger_ws, workspace)):
+                if not own and (
+                    real_ws is None or not same_path(os.path.realpath(ledger_ws), real_ws)
+                ):
                     continue
                 left = unverified_launches(folder, name)
             except SystemExit as exc:
@@ -1780,31 +1823,95 @@ def group_gone(pgid: int) -> bool:
     return False
 
 
-def clear_drain(job_dir: Path, reason: str) -> Path:
+def _loose_pids(path: Path) -> tuple[list[int], list[int], bool]:
+    """Review 11 (Sonnet F1): the PIDs an unreadable or old-format ledger still shows, read without its format:
+    (owner and survivor PIDs, child PIDs, any survivors recorded as unknown). Bytes that are no JSON show none."""
+    try:
+        data = json.loads(_read_bytes(path))
+    except (OSError, ValueError, RecursionError):
+        return [], [], False
+    launches = data.get("launches") if isinstance(data, dict) else None
+    plain: list[int] = []
+    children: list[int] = []
+    unknown = False
+    for item in launches if isinstance(launches, list) else []:
+        if not isinstance(item, dict):
+            continue
+        plain += [item["owner"]] if _pid_field(item.get("owner")) else []
+        children += [item["pid"]] if _pid_field(item.get("pid")) else []
+        survivors = item.get(SURVIVORS_KEY)
+        unknown = unknown or survivors == SURVIVORS_UNKNOWN
+        plain += [s for s in survivors if _pid_field(s)] if isinstance(survivors, list) else []
+    return plain, children, unknown
+
+
+def _child_alive(pid: int | None) -> bool:
+    """The recorded child is not proven gone: Windows its PID, POSIX its process group (a launch without a
+    recorded group is no proof there)."""
+    if sys.platform == "win32":
+        return pid is not None and not pid_gone(pid)
+    return pid is None or not group_gone(pid)
+
+
+def clear_drain(job_dir: Path, reason: str, *, unreadable: bool = False) -> Path | None:
     """Review 10 (c), the PM's `drain-clear`: archive every ledger of `job_dir` with `reason`, only after proving
     that no process of an unverified launch survives: its launcher (`owner`) is gone, so on Windows the Job's
-    last handle closed and KILL_ON_JOB_CLOSE ended every member (documented Job semantics), and the child's PID
-    (Windows) or process group (POSIX) is gone. A ledger that cannot be read, a POSIX launch without a recorded
-    group, or any live PID refuses. Returns the archive folder."""
+    last handle closed and KILL_ON_JOB_CLOSE ended every member (documented Job semantics; review 11 measured a
+    killed launcher ending the child and a sleeping grandchild), the child's PID (Windows) or process group
+    (POSIX) is gone, and (review 11 F1) every survivor a failed drain recorded is gone; `survivors` unknown
+    refuses. A ledger that cannot be read, or has an old format, refuses unless `unreadable` (review 11,
+    Sonnet F1): then it is archived when every PID it still shows is gone (the caller proved the registry shows
+    no live process of the worker). A POSIX launch without a recorded group, or any live PID, refuses. Returns
+    the archive folder, or None when the job folder was never created (no launch, nothing to clear)."""
     if not reason.strip():
         refuse("drain-clear needs a reason")
+    if not os.path.lexists(job_dir):
+        return None
     names = _ledger_names(job_dir)
+    broken: dict[str, str] = {}
     for name in names:
-        for item in unverified_launches(job_dir, name):
-            where = job_dir / name
+        where = job_dir / name
+        try:
+            left = unverified_launches(job_dir, name)
+        except SystemExit as exc:
+            if not unreadable:
+                refuse(f"{exc}; nothing cleared (archive it with `drain-clear --unreadable`)")
+            plain, children, unknown = _loose_pids(where)
+            if unknown:
+                refuse(f"{where}: its survivors are unknown; nothing cleared")
+            for pid in plain:
+                if not pid_gone(pid):
+                    refuse(f"{where}: recorded pid {pid} may still run; nothing cleared")
+            for pid in children:
+                if _child_alive(pid):
+                    refuse(
+                        f"{where}: child pid {pid} (or its group) not proven gone; nothing cleared"
+                    )
+            broken[name] = str(exc)
+            continue
+        for item in left:
             if not pid_gone(item["owner"]):
                 refuse(f"{where}: launcher pid {item['owner']} may still run; nothing cleared")
-            pid = item["pid"]
-            if sys.platform == "win32":
-                alive = pid is not None and not pid_gone(pid)
-            else:
-                alive = pid is None or not group_gone(pid)
-            if alive:
-                refuse(f"{where}: child pid {pid} (or its group) not proven gone; nothing cleared")
+            if _child_alive(item["pid"]):
+                refuse(
+                    f"{where}: child pid {item['pid']} (or its group) not proven gone; nothing cleared"
+                )
+            survivors = item.get(SURVIVORS_KEY)
+            if survivors == SURVIVORS_UNKNOWN:
+                refuse(f"{where}: the failed drain could not list its survivors; nothing cleared")
+            for pid in survivors if isinstance(survivors, list) else []:
+                if not pid_gone(pid):
+                    refuse(f"{where}: survivor pid {pid} may still run; nothing cleared")
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
     archive = job_dir / DRAIN_ARCHIVE / stamp
     archive.mkdir(parents=True)
-    record = {"time": stamp, "reason": reason, "ledgers": names, "proof": "owner, child pids gone"}
+    record = {
+        "time": stamp,
+        "reason": reason,
+        "ledgers": names,
+        "proof": "owner, child and survivor pids gone",
+        "unreadable": broken,
+    }
     write_durable(archive / "reason.json", json.dumps(record, indent=1).encode())
     for name in names:
         os.replace(job_dir / name, archive / name)
@@ -3009,10 +3116,50 @@ def _win_assign(k32: Any, job: Any, pid_handle: int) -> None:
         raise OSError(ctypes.get_last_error(), "AssignProcessToJobObject")  # type: ignore[attr-defined,unused-ignore]
 
 
-def _win_drain(k32: Any, job: Any) -> bool:
+def _win_job_pids(k32: Any, job: Any) -> list[int] | str:
+    """Review 11 F1: the PIDs of the Job's members (JobObjectBasicProcessIdList, the layout and bound of
+    `hooks/agy_guard.job_images`, note N219), or SURVIVORS_UNKNOWN when the query fails or the list is
+    truncated: an unread list is never reported empty."""
+    import ctypes
+    from ctypes import wintypes
+
+    try:
+        hook = guard()
+        limit, query_class = hook.MAX_JOB_PIDS, hook.JOB_OBJECT_BASIC_PROCESS_ID_LIST
+
+        class IdList(ctypes.Structure):
+            _fields_ = [
+                ("assigned", wintypes.DWORD),
+                ("listed", wintypes.DWORD),
+                ("ids", ctypes.c_size_t * limit),
+            ]
+
+        k32.QueryInformationJobObject.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+        ]
+        k32.QueryInformationJobObject.restype = wintypes.BOOL
+        ids = IdList()
+        if not k32.QueryInformationJobObject(
+            job, query_class, ctypes.byref(ids), ctypes.sizeof(ids), None
+        ):
+            return SURVIVORS_UNKNOWN
+        if ids.assigned != ids.listed:
+            return SURVIVORS_UNKNOWN
+        return [int(pid) for pid in ids.ids[: ids.listed]]
+    except (OSError, SystemExit, AttributeError, TypeError, ValueError):
+        return SURVIVORS_UNKNOWN
+
+
+def _win_drain(k32: Any, job: Any, entry: tuple[DrainLedger, int] | None = None) -> bool:
     """Terminate every member, wait until the Job reports zero (at most DRAIN_SECONDS), then close the handle.
     True only when the drain and the close are both verified (R2-3). An OSError is a failed drain; an interrupt
-    propagates, and the handle is closed in every case (R3-3)."""
+    propagates, and the handle is closed in every case (R3-3). Review 11 F1: a failed drain records the Job's
+    members still listed (or SURVIVORS_UNKNOWN) into the launch's ledger `entry` before the handle closes, so
+    `drain-clear` proves each gone; a failed record write propagates after the close."""
     import time
 
     drained = False
@@ -3029,17 +3176,22 @@ def _win_drain(k32: Any, job: Any) -> bool:
                 time.sleep(0.05)
         except OSError:
             drained = False
+        if not drained:
+            ledger_survived(entry, _win_job_pids(k32, job))
     finally:
         closed = bool(k32.CloseHandle(job))
     return drained and closed
 
 
-def _win_teardown(k32: Any, job: Any, child: _WinChild | None) -> bool:
+def _win_teardown(
+    k32: Any, job: Any, child: _WinChild | None, entry: tuple[DrainLedger, int] | None = None
+) -> bool:
     """Drain the Job, then wait for the direct child at most DRAIN_SECONDS and close its handles, on every path
-    (R3-3). True only when the drain, the close and the child's exit are all verified."""
+    (R3-3). True only when the drain, the close and the child's exit are all verified. `entry`: the launch's
+    ledger entry, which a failed drain extends with its survivors (review 11 F1)."""
     drained = False
     try:
-        drained = _win_drain(k32, job)
+        drained = _win_drain(k32, job, entry)
     finally:
         if child is not None:
             try:
@@ -3421,13 +3573,13 @@ def run_contained(
         except BaseException as exc:
             # also ends a never-resumed child: it is a member from creation. The body's error is kept, and an
             # unverified drain travels with it as a diagnostic note (R3-3); the ledger entry stays `started`
-            if _win_teardown(k32, job, child):
+            if _win_teardown(k32, job, child, entry):
                 ledger_verify(entry)
             else:
                 exc.add_note(DRAIN_NOTE)
             raise
         assert child is not None  # _win_spawn raised otherwise, and the exception left above
-        drained = _win_teardown(k32, job, child)
+        drained = _win_teardown(k32, job, child, entry)
         if drained:
             ledger_verify(entry)
         else:

@@ -2150,7 +2150,13 @@ def _agy_turn(
             )
             problems += cycle
         finally:  # G5, R2-6: nothing of a test run is left, also after an exception
-            problems += agy_clean_test_scratch(name, worker, drop=False, captured=captured)
+            # review 11 (noticed): the host cleanup is no handle-anchored delete, so it runs only on a proven
+            # drain; else a survivor may still write the scratch folder and it is left for the PM
+            unproven = backend.drain_problem(job_dir, ag["workspace"])
+            if unproven is None:
+                problems += agy_clean_test_scratch(name, worker, drop=False, captured=captured)
+            else:
+                problems.append(f"test scratch not cleaned (drain unverified): {unproven}")
     ok = not problems
     again = ok and not passed and auto_left > 0
     # a clean turn whose PM test set still fails after the last auto-fix turn: its own status, never idle/ok (F6)
@@ -2532,14 +2538,29 @@ def main() -> int:
     )
     dc.add_argument("--name", required=True)
     dc.add_argument("--reason", required=True, help="why the host was judged clean (archived)")
+    dc.add_argument(
+        "--unreadable",
+        action="store_true",
+        help="review 11: also archive a ledger that cannot be read or has an old format, once the registry shows "
+        "no live or unverifiable process of the worker and every PID the ledger still shows is gone",
+    )
     a = ap.parse_args()
     if a.cmd == "drain-clear":
         with RegistryLock():
             entry = load().get(a.name)
             if isinstance(entry, dict) and live_processes(entry):
                 raise SystemExit(f"worker {a.name} still runs; nothing cleared")
-            archive = sibling("agy_backend").clear_drain(JOBS / a.name, a.reason)
-        print(f"worker {a.name}: drain ledgers archived in {archive}")
+            if a.unreadable and isinstance(entry, dict) and recorded_processes(entry, UNKNOWN):
+                raise SystemExit(
+                    f"worker {a.name} has a process that cannot be judged; nothing cleared"
+                )
+            archive = sibling("agy_backend").clear_drain(
+                JOBS / a.name, a.reason, unreadable=a.unreadable
+            )
+        if archive is None:
+            print(f"worker {a.name}: no job folder, so no drain ledger; nothing to clear")
+        else:
+            print(f"worker {a.name}: drain ledgers archived in {archive}")
         return 0
     if a.cmd in ("start", "send") and a.timeout_minutes is not None and a.timeout_minutes <= 0:
         ap.error("--timeout-minutes must be positive")
@@ -2592,7 +2613,11 @@ def main() -> int:
                 raise SystemExit(unverifiable_message(a.name, unverified))
             # review 10 (c): an unverified drain ledger is cleared only by `drain-clear` (never by --force)
             if entry.get("backend") == "agy":
-                blocked = sibling("agy_backend").drain_problem(JOBS / a.name, None)
+                # review 11 F3: the worker's own workspace, so a ledger of another worker on it blocks too
+                # (`agy_retire_cleanup` cleans scratch in that worktree)
+                blocked = sibling("agy_backend").drain_problem(
+                    JOBS / a.name, (entry.get("agy") or {}).get("workspace")
+                )
                 if blocked is not None:
                     raise SystemExit(
                         f"worker {a.name}: {blocked}; check the host, then run `drain-clear --name {a.name} "
@@ -2666,16 +2691,17 @@ def main() -> int:
 
     message = Path(a.message_file).read_text(encoding="utf-8-sig")
     lint_gate(a.cmd, a.name, message, a.lint_waive)
+    # review 11 F2: an agy start or send first passes every availability check and claims the worker `busy`
+    # (launcher PID and creation time) under RegistryLock, and only then runs `agy_gates`, whose admission ledger
+    # and queries so never run twice at once or beside a live turn of the worker; a gate failure marks it `error`.
+    # Other backends keep their gates before the lock (the Codex check spawns a process).
+    known = load().get(a.name) if a.cmd == "send" else None
+    agy_turn = agy_start is not None or (isinstance(known, dict) and known.get("backend") == "agy")
+    if not agy_turn and getattr(a, "matrix_bootstrap", False):
+        raise SystemExit("--matrix-bootstrap applies only to a live agy worker")
     if agy_start is not None:
-        # review 10 F1: the live-worker check and the new session id come before `agy_gates`, so a `start` over a
-        # live worker never touches its ledgers (re-checked under the lock below)
-        with RegistryLock():
-            old = load().get(a.name)
-            if isinstance(old, dict) and old.get("status") != "retired":
-                raise SystemExit(f"worker {a.name} exists; retire it first")
         a.new_session = str(uuid.uuid4())
-    agy_usage = agy_gates(a, agy_start)  # None unless this is an agy start or send
-    usage_settings = agy_usage if agy_usage is not None else turn_usage_settings(a, codex_start)
+    usage_settings = None if agy_turn else turn_usage_settings(a, codex_start)
     with RegistryLock():
         data = load()
         if a.cmd == "start":
@@ -2792,6 +2818,10 @@ def main() -> int:
                         f"resume rewrites about {w.get('context_tokens')} tokens"
                     )
         w = data[a.name]
+        if (w.get("backend") == "agy") != agy_turn:
+            raise SystemExit(
+                f"worker {a.name} changed its backend during the admission; nothing started"
+            )
         if w.get("backend") == "agy":
             limit = sibling("agy_backend").load_agy_config(Path(w["agy"]["config_path"]))[
                 "max_concurrent_jobs"
@@ -2818,6 +2848,12 @@ def main() -> int:
         if launcher_created is not None:
             w["launcher_created"] = launcher_created
         save(data)
+    if agy_turn:
+        try:
+            usage_settings = agy_gates(a, agy_start)
+        except BaseException:
+            mark_error(a.name, "error refused", w["session_id"])
+            raise
     timeout = (
         a.timeout_minutes
         if a.timeout_minutes is not None
@@ -2940,8 +2976,9 @@ def agy_start_fields(ap: argparse.ArgumentParser, a: argparse.Namespace) -> dict
 
 
 def agy_gates(a: argparse.Namespace, agy_start: dict[str, Any] | None) -> dict[str, Any] | None:
-    """Refusals of an agy start or send before any registry change: the stop file (decision 484), the tested CLI
-    version, a clean workspace. Returns the ledger settings (the tracked `usage` block), or None for other workers."""
+    """Refusals of an agy start or send, run after `main` claimed the worker `busy` (review 11 F2; a refusal marks
+    it `error refused`): the stop file (decision 484), the tested CLI version, a clean workspace. Returns the
+    ledger settings (the tracked `usage` block), or None for other workers."""
     backend = sibling("agy_backend")
     bootstrap = bool(getattr(a, "matrix_bootstrap", False))
     if agy_start is not None:

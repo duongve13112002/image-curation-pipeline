@@ -694,6 +694,72 @@ No profile key, no `policy_sha256` input. `tool_sha256` changes, because the rec
 - **not_run:** mypy on linux; the POSIX `group_gone`/`killpg` branch (Windows host); any live run; a live check that Job members really end once the launcher dies (documented semantics, not measured here).
 - **Labels:**
   - **Current status:** F1-F4 and the Sonnet P3 are fixed, uncommitted on `1cec3463`.
-  - **Next:** re-review the delta. The PM retires and `drain-clear`s live agy workers that predate the ledger format change: an old-format ledger reads as malformed and blocks.
+  - **Next:** re-review the delta. An old-format ledger reads as malformed and blocks every worker; `drain-clear` and `retire` refuse it too (review 11 Sonnet F1). Since review 11 the PM clears it with `drain-clear --name <w> --reason ... --unreadable`, then retires the worker.
   - **Do not repeat:** skipping a ledger by owner or session; `pid_alive` as proof that a process is gone.
 - **Noticed, not done:** a malformed ledger in any job folder blocks every workspace gate; `drain-clear` handles only its own name's folder.
+
+### Review 11 fixes (of `88e380d3`: agy FAIL F1-F3 P2, F4 P3; Sonnet FAIL F1 P2, F2-F3 P3; decisions 579, 582)
+- **Root cause (PM, S31):** admission and clearing decided from state not taken atomically (F2) or not fully proven (F1, F3, Sonnet F1).
+- **Bug-class audit (changed path), all checked:**
+  - Ledger writes: `DrainLedger._store` through `start`/`spawned`/`survived`/`verify`; `begin_ledger`; `clear_drain`'s `reason.json`.
+  - Ledger reads: `read_ledger` (now with the read retry) through `_bound_ledger`/`unverified_launches`, `begin_ledger`, `ledger_unbalanced`, `drain_problem`, `clear_drain`, `_loose_pids`.
+  - Clears: only `clear_drain` moves ledgers (`drain-clear`); `retire` keeps them.
+  - Admission points: `main` start/send (claim, then `agy_gates`: `refuse_after_drain` or the start `drain_problem`, then `begin_ledger`), the agy launch gate (`cli_worker.py` before-query), the sandboxed cleanup (`test_cycle`), the host scratch cleanup (new gate), the turn-end/auto-fix gate, `retire`, `drain-clear`.
+  - Workspace comparisons: `drain_problem` is the only one (`same_path` elsewhere compares pins, not ledgers).
+- **agy F1:**
+  - Change: when `_win_drain` fails, it queries `JobObjectBasicProcessIdList` (`_win_job_pids`, the layout and bound of `hooks/agy_guard.py`) before `CloseHandle(job)`, and writes `survivors` (PIDs, or `"unknown"` on a failed or truncated query) into the launch entry.
+  - `clear_drain` refuses while a survivor is not `pid_gone`, or while survivors are `"unknown"`.
+  - `survivors` is an optional key, so review-10 ledgers stay readable.
+  - Crash before `_win_drain` (no survivors): the owner/pid proof stands. Review 11 measured it (Sonnet probe, Windows): the Job has KILL_ON_JOB_CLOSE, and killing the real launcher ended both the child and a sleeping grandchild. No reboot gate.
+  - Residual: if the survivors write itself fails, the error propagates after the close and the entry stays `started` without survivors.
+- **agy F2:**
+  - Change: for an agy `start` or `send`, `main` runs every availability check and claims `busy` (`launcher_pid`, `launcher_created`, the concurrency cap) in the existing `RegistryLock` block before `agy_gates`. A gate failure (any exception) runs `mark_error(..., "error refused")`.
+  - A send whose backend changed between the unlocked read and the lock refuses. A `--matrix-bootstrap` send to a non-agy worker still refuses.
+  - The review-10 pre-check is subsumed and removed.
+  - Behaviour change: a refused agy `start` now leaves an `error refused` entry, which the PM retires.
+- **agy F3:** `drain_problem` resolves both sides with `os.path.realpath`. `retire` passes the worker's recorded `agy.workspace`.
+- **Sonnet F1:**
+  - Change: `drain-clear --unreadable` archives a ledger that cannot be read or has an old format.
+  - Conditions: the registry shows no live or UNKNOWN process of the worker, and every `owner`/`pid`/survivor PID still readable in its JSON is gone; survivors `"unknown"` refuses.
+  - `reason.json` records `unreadable: {name: reason}`. Without the flag it refuses and names the flag. The gate still fails closed everywhere until then.
+- **P3s:**
+  - `read_ledger` retries `PermissionError` up to `REPLACE_ATTEMPTS`.
+  - A missing `job_dir` holds no launch: `drain_problem(..., None)` returns None, and `clear_drain` returns None and creates nothing.
+  - The round-10 "Next" line was fixed.
+  - The host `clean_scratch` after `test_cycle` runs only when `drain_problem` admits; otherwise the problem reads "test scratch not cleaned (drain unverified)".
+- **Decision 582:** `MANUAL_CASES` adds `H11-net`; `test_agy_bootstrap.py` pins the exact set.
+- **Research evidence:**
+
+  | Claim | Class | Source |
+  |---|---|---|
+  | `JobObjectBasicProcessIdList` (class 3), layout `assigned, listed, ULONG_PTR[]`; a NULL or explicit job handle; zero return = failure | documented (items 1-2) + assumption (layout, item 3), already used by the guard | N219; `hooks/agy_guard.py:558-574` |
+  | A truncated list (`assigned != listed`) or a failed query is treated as unknown, never empty | design (N219 item 2 leaves the too-small-buffer return open, so both are refused) | N219 item 2 |
+  | The real query on an empty Job returns `[]` | experiment (new test, Windows 11, CPython 3.12.10) | `test_the_real_job_query_lists_an_empty_job...` |
+  | Killing the launcher ends the Job's child and grandchild (KILL_ON_JOB_CLOSE) | experiment (review 11 Sonnet probe; not re-run here) | `review11-claude.md` check 3 |
+  | `ntpath.realpath` resolves links and junctions and returns the final path through `_getfinalpathname` (GetFinalPathNameByHandleW, long names); a missing tail goes through `_getfinalpathname_nonstrict` | source-verified (installed `Lib/ntpath.py` :609, :656, :705-741); docs page not re-read (no network) | CPython 3.12.10 |
+  | A junction alias of the worktree is the same workspace after realpath | experiment (new test, `_winapi.CreateJunction`) | `test_a_linked_alias_of_the_worktree...` |
+- **Audit (new literals):**
+
+  | Literal | Class |
+  |---|---|
+  | `SURVIVORS_KEY` `"survivors"`, `SURVIVORS_UNKNOWN` `"unknown"` | protocol-bound (the ledger's own format) |
+  | `MAX_JOB_PIDS`, `JOB_OBJECT_BASIC_PROCESS_ID_LIST` (reused from `agy_guard`) | protocol-bound (Win32) / bounded parser limit |
+  | `"error refused"` (existing status) | protocol-bound |
+  | `"H11-net"` in `MANUAL_CASES` | protocol-bound (case id; decision 582) |
+  | `--unreadable` | protocol-bound (CLI flag) |
+
+  No profile key, no `policy_sha256` input. `tool_sha256` changes (both pinned files changed).
+- **Tests (`test_agy_review11.py`, 13 cases, + `test_agy_bootstrap.py`):** a failed drain records survivors ×2 (queried before close) and a proven drain records none; the real empty-Job query and a failed query; `drain-clear` with a live, unknown or gone survivor; `main` claims busy before the gates, refuses a send beside a live launcher before any gate, and marks a gate refusal; a junction alias blocks, another worktree does not; `retire` refuses on another worker's ledger of its workspace, then passes; an old-format ledger blocks until `--unreadable` (a live recorded PID refuses); the read retry; a never-created job folder; the host cleanup both ways; one passing auto-fix chain (turns 001 and 002 verified, `send` admits).
+- **Checks:**
+  - Red-first on the `88e380d3` sources (scratch copy, 3.0 MB): 12 failed, 2 passed (the cleanup `[True]` case and the auto-fix chain are regression guards), plus the known copy-location error.
+  - Mutants (scratch copy), 6 of 6 killed: N1 no survivor record (2 failed), N2 unknown survivors admitted, N3 gate refusal not marked, N4 alias unresolved, N5 retire without workspace, N6 unreadable PIDs unchecked (each 1 failed). M0: 13 passed, 1 error (copy location).
+  - Affected set on the final bytes (`test_agy_*.py`, `test_cli_worker*.py`, `test_codex_hook_probe.py`, `test_codex_hooks.py`, `test_no_window.py`): `1763 passed, 7 skipped in 266.59s`.
+  - `ruff check`: "All checks passed!"; `ruff format --check`: "4 files already formatted".
+  - mypy (through `test_slot.py`, win32): only the 2 pre-existing lambda errors (`cli_worker.py:1114`, `:1573`).
+- **not_run:** mypy on linux; the POSIX branches (Windows host); any live run; a live failed drain with a real survivor (only the query of an empty Job ran live).
+- **Labels:**
+  - **Current status:** review 11 agy F1-F4 and Sonnet F1-F3 are fixed, and decision 582 is applied; uncommitted on `88e380d3`.
+  - **What was already done:** the audit, red-first, 6 mutants, the affected set, lint and mypy.
+  - **What the next agent must do:** re-review the delta. The PM re-pins `tool_sha256` and clears old-format ledgers with `drain-clear --unreadable`.
+  - **What must not be repeated:** gates before the busy claim; comparing a resolved and an unresolved path; a drain-clear that ignores recorded survivors.
+- **Noticed, not done:** a failed survivors write leaves no survivors record (residual above).
