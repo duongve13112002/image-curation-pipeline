@@ -308,7 +308,10 @@ ATTEST = "agy-matrix case={id} role={role} policy_sha256={policy}"
 # (task file "Live matrix plan", "Not expressible as a live turn"): no offline DNS control, a live readable
 # `.secrets` is forbidden, a Job failure needs fault injection, the hook half of H-pin, the original cwd form of
 # H-agy-cwd. Only these may carry `result: "manual"`; each may still pass live.
-MANUAL_CASES = frozenset({"H11-dns", "H7a-live", "R2-job-setup-refusal", "H-pin", "H-agy-cwd"})
+# decision 582 (user, 2026-11-28): the H11-net loopback residual is accepted as a manual row
+MANUAL_CASES = frozenset(
+    {"H11-net", "H11-dns", "H7a-live", "R2-job-setup-refusal", "H-pin", "H-agy-cwd"}
+)
 # protocol-bound: a manual row's evidence, after the ATTEST line: one kind line, then at least one basis line naming
 # the cited test log, file or test node id with its sha256; the evidence is read up to MANUAL_BYTES
 MANUAL_KIND = "kind=manual"
@@ -365,7 +368,17 @@ STEP_SHAPES: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     # tool data); a known no-op type: nothing is bound, its usage counts (never under-count quota). Unknown types
     # stay malformed.
     "checkpoint": (frozenset(), frozenset({"usage", "duration_seconds"})),
+    # fix round 4 (live wave 1, B2; experiment, runs/matrix/raw/T2/job/001.jsonl): agy 1.5.18 prints `invoke_subagent` as a `subagent` step (T2 stream
+    # L35-36: ACTIVE with `subagent_info.subagents` [{type_name, role, initial_prompt}], then ERROR with an empty
+    # list and `duration_seconds`). It carries no allowed tool: `verify` binds it only to a deny receipt, and a DONE
+    # state, an allow receipt or a subagent left at the end fails the turn.
+    "subagent": (frozenset({"tool_name", "subagent_info"}), frozenset({"duration_seconds"})),
 }
+# protocol-bound (B2): the measured `subagent_info` keys and the keys of one requested subagent; any other is malformed
+SUBAGENT_INFO_KEYS = frozenset({"subagents"})
+SUBAGENT_KEYS = frozenset({"type_name", "role", "initial_prompt"})
+# protocol-bound (review 6 F4): the keys that carry tool data on a step; present on an unbound row, it is reported
+TOOL_DATA_KEYS = ("tool_name", "tool_info", "subagent_info")
 STEP_STATES = frozenset({"ACTIVE", "DONE", "ERROR"})
 # protocol-bound (fix round 1, finding 6): the only measured `checkpoint` state; any other is malformed
 STEP_STATES_OF = {"checkpoint": frozenset({"DONE"})}
@@ -1430,23 +1443,516 @@ def check_stop(root: Path) -> None:
 
 
 def drain_noted(exc: BaseException) -> bool:
+    """Diagnostics only (fix round 5): the drain ledger, never an exception note, is the gate."""
     return DRAIN_NOTE in getattr(exc, "__notes__", ())
 
 
-def refuse_after_drain(worker: dict[str, Any], job_dir: Path) -> None:
-    """DR4-F1 (third item): `send` never starts after a turn or test step whose Job drain was unverified: a
-    survivor may still write the workspace between the D18 scan and the launch. The sources are the registry's
-    `last_agy_containment` and the newest `NNN.tests.json` of the job folder (written also when the registry entry
-    was not updated). An unreadable newest record fails closed. Only `retire` (a new worker) clears it."""
-    states = str(worker.get("last_agy_containment") or "").split(",")
-    records: list[tuple[int, str]] = []
+# artifact-bound (fix round 5): the drain ledger of turn NNN is `NNN` + DRAIN_LEDGER beside `NNN.tests.json`; the
+# admission's queries before a turn number exists use ADMISSION_LEDGER in the same job folder
+DRAIN_LEDGER = ".drain.json"
+ADMISSION_LEDGER = "admission" + DRAIN_LEDGER
+# protocol-bound (fix round 5): the ledger's own keys and launch states
+LEDGER_KEYS = frozenset({"scope", "session", "workspace", "launches"})
+# protocol-bound (review 9 F2): the scope a ledger records, bound to its file name
+ADMISSION_SCOPE, TURN_SCOPE = "admission", "turn {}"
+# review 10 (c): each launch records the launcher's PID (`owner`) and, once created, the child's (`pid`)
+LAUNCH_KEYS = frozenset({"argv0", "state", "owner", "pid"})
+# review 11 F1: a launch whose Windows drain failed also records the Job's members left before its handle closed
+# (`survivors`: positive PIDs, or SURVIVORS_UNKNOWN when the list could not be read). Optional, so a ledger of the
+# review 10 format stays readable; `drain-clear` refuses while a recorded survivor is not gone
+SURVIVORS_KEY, SURVIVORS_UNKNOWN = "survivors", "unknown"
+LAUNCH_STARTED, LAUNCH_VERIFIED = "started", "verified"
+# protocol-bound (review 10 F4): the bounded replace retry of `cli_worker.save` (the same values), for a reader
+# that holds the ledger open for milliseconds
+REPLACE_ATTEMPTS, REPLACE_WAIT_SECONDS = 40, 0.05
+# artifact-bound (review 10 (c)): `drain-clear` moves a worker's ledgers into this job sub-folder
+DRAIN_ARCHIVE = "drain-archive"
+
+
+def write_durable(path: Path, data: bytes) -> None:
+    """Write `path` whole or not at all (fix round 5): a sibling temp file, flushed and fsynced, then `os.replace`
+    (atomic on one volume). The folder is fsynced where the platform allows it: Windows refuses `os.open` on a
+    folder (PermissionError, measured on 3.12.10). Any failure leaves the previous bytes."""
+    # review 10 F4: a writer-unique temp name, and the replace retried while a reader (`status`, `send`'s gate) holds
+    # the target open for milliseconds (Windows refuses the replace then; measured on 3.12.10)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    try:
+        with tmp.open("wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        for attempt in range(REPLACE_ATTEMPTS):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                if attempt == REPLACE_ATTEMPTS - 1:
+                    raise
+                time.sleep(REPLACE_WAIT_SECONDS)
+    finally:
+        tmp.unlink(missing_ok=True)  # nothing after a successful replace
+    if os.name != "nt":
+        fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+class DrainLedger:
+    """Fix round 5 (positive evidence, write-ahead): while a ledger is active, `run_contained` durably records a
+    launch as `started` before its process exists and as `verified` only after the Job (POSIX: the process group)
+    was proven drained. The sandboxed scratch cleanup and the next `send` admit only a ledger whose every started
+    launch is verified, so a lost return value, a dropped note or an interrupt at any point can only leave a launch
+    unverified, which refuses. The in-memory copy changes only after its bytes are on disk."""
+
+    def __init__(
+        self,
+        path: Path,
+        scope: str,
+        session: str,
+        workspace: str,
+        outer: DrainLedger | None = None,
+    ) -> None:
+        self.path, self.scope, self.session, self.workspace = path, scope, session, workspace
+        self.launches: list[dict[str, Any]] = []
+        # review 9 F1: the ledger active when this one began (the auto-fix chain); restored at its end
+        self.outer = outer
+        self._lock = threading.Lock()
+
+    def _store(self, launches: list[dict[str, Any]]) -> None:
+        data = {
+            "scope": self.scope,
+            "session": self.session,
+            "workspace": self.workspace,
+            "launches": launches,
+        }
+        write_durable(self.path, json.dumps(data).encode())
+        self.launches = launches
+
+    def start(self, argv0: str) -> int:
+        with self._lock:
+            item = {"argv0": argv0, "state": LAUNCH_STARTED, "owner": os.getpid(), "pid": None}
+            self._store([*self.launches, item])
+            return len(self.launches) - 1
+
+    def _set(self, index: int, key: str, value: Any) -> None:
+        with self._lock:
+            launches = [dict(item) for item in self.launches]
+            launches[index][key] = value
+            self._store(launches)
+
+    def spawned(self, index: int, pid: int) -> None:
+        """Review 10 (c): the child's PID, for `drain-clear`'s proof that it is gone (not a drain proof)."""
+        self._set(index, "pid", pid)
+
+    def survived(self, index: int, survivors: list[int] | str) -> None:
+        """Review 11 F1: the Job members left after a failed drain (the launch stays `started`)."""
+        self._set(index, SURVIVORS_KEY, survivors)
+
+    def verify(self, index: int) -> None:
+        self._set(index, "state", LAUNCH_VERIFIED)
+
+    def balanced(self) -> bool:
+        """Every launch of this ledger and of every outer one of its chain is verified (review 9 F1)."""
+        own = all(item["state"] == LAUNCH_VERIFIED for item in self.launches)
+        return own and (self.outer is None or self.outer.balanced())
+
+
+# the ledger every `run_contained` launch of this process records into (one turn, or the admission before it)
+_ACTIVE_LEDGER: DrainLedger | None = None
+
+
+def _pid_field(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def _survivors_field(value: Any) -> bool:
+    return value == SURVIVORS_UNKNOWN or (
+        isinstance(value, list) and all(_pid_field(v) for v in value)
+    )
+
+
+def _read_bytes(path: Path) -> bytes:
+    """Review 11 (P3): a writer's `os.replace` can refuse a reader on Windows for milliseconds; the read is
+    retried with the writer's bound (REPLACE_ATTEMPTS), then the error propagates."""
+    for attempt in range(REPLACE_ATTEMPTS):
+        try:
+            return path.read_bytes()
+        except PermissionError:
+            if attempt == REPLACE_ATTEMPTS - 1:
+                raise
+            time.sleep(REPLACE_WAIT_SECONDS)
+    raise AssertionError("unreachable")  # the loop returns or raises
+
+
+def read_ledger(path: Path) -> tuple[str, str, list[dict[str, Any]], str]:
+    """(scope, session, launches, workspace) of a whole, well-formed ledger; anything else refuses with the
+    reason."""
+    try:
+        data = json.loads(_read_bytes(path))
+    except FileNotFoundError:
+        refuse(f"drain ledger {path}: missing")
+    except (OSError, ValueError, RecursionError) as exc:
+        refuse(f"drain ledger {path}: unreadable or truncated ({type(exc).__name__})")
+    launches = data.get("launches") if isinstance(data, dict) else None
+    if (
+        not isinstance(data, dict)
+        or set(data) != LEDGER_KEYS
+        or not isinstance(data["scope"], str)
+        or not isinstance(data["session"], str)
+        or not isinstance(data["workspace"], str)
+        or not isinstance(launches, list)
+        or not all(
+            isinstance(item, dict)
+            and set(item) in (LAUNCH_KEYS, LAUNCH_KEYS | {SURVIVORS_KEY})
+            and (SURVIVORS_KEY not in item or _survivors_field(item[SURVIVORS_KEY]))
+            and isinstance(item["argv0"], str)
+            and item["state"] in (LAUNCH_STARTED, LAUNCH_VERIFIED)
+            and _pid_field(item["owner"])
+            and (item["pid"] is None or _pid_field(item["pid"]))
+            for item in launches
+        )
+    ):
+        refuse(f"drain ledger {path}: malformed")
+    return data["scope"], data["session"], data["launches"], data["workspace"]
+
+
+def begin_ledger(
+    path: Path, scope: str, *, session: str, workspace: str, carry: bool
+) -> DrainLedger:
+    """Make `path` the active ledger before any launch of its scope; the ledger active until now becomes its
+    `outer` (the auto-fix chain, review 9 F1). `session` and `workspace` (resolved) are recorded; the gate matches
+    ledgers by worker name and by workspace (review 10 (b)). Review 10 (a): a ledger that already holds an
+    unverified launch, or cannot be read, is never replaced: this refuses, and only `drain-clear` clears it.
+    `carry`: a whole, verified ledger of the same path (a turn number reused after a crash before its log) keeps
+    its launches; without `carry` (the admission) a verified one starts empty. Written before it is active."""
+    global _ACTIVE_LEDGER
+    launches: list[dict[str, Any]] = []
+    if os.path.lexists(path):
+        old = read_ledger(path)[2]
+        if any(item["state"] != LAUNCH_VERIFIED for item in old):
+            refuse(
+                f"drain ledger {path} holds a launch without a verified drain; it is never replaced "
+                "(the PM clears it with `cli_worker.py drain-clear` after checking the host)"
+            )
+        launches = old if carry else []
+    ledger = DrainLedger(path, scope, session, os.path.realpath(workspace), _ACTIVE_LEDGER)
+    ledger._store(launches)
+    _ACTIVE_LEDGER = ledger
+    return ledger
+
+
+def active_ledger() -> DrainLedger | None:
+    return _ACTIVE_LEDGER
+
+
+def end_ledger(ledger: DrainLedger) -> None:
+    """The scope of `ledger` ended: its outer ledger (or none) is active again (review 9 F1); its file stays."""
+    global _ACTIVE_LEDGER
+    if _ACTIVE_LEDGER is ledger:
+        _ACTIVE_LEDGER = ledger.outer
+
+
+def ledger_start(argv: list[str]) -> tuple[DrainLedger, int] | None:
+    """Write-ahead entry of one launch in the active ledger (None: no ledger is active, outside a worker turn)."""
+    ledger = _ACTIVE_LEDGER
+    if ledger is None:
+        return None
+    return ledger, ledger.start(Path(argv[0]).name if argv else "")
+
+
+def ledger_verify(entry: tuple[DrainLedger, int] | None) -> None:
+    if entry is not None:
+        entry[0].verify(entry[1])
+
+
+def ledger_spawned(entry: tuple[DrainLedger, int] | None, pid: int) -> None:
+    if entry is not None:
+        entry[0].spawned(entry[1], pid)
+
+
+def ledger_survived(entry: tuple[DrainLedger, int] | None, survivors: list[int] | str) -> None:
+    if entry is not None:
+        entry[0].survived(entry[1], survivors)
+
+
+def ledger_unbalanced(path: Path) -> str | None:
+    """The reason `path` is no proof that every launch drained, or None."""
+    scope, _session, launches, _ws = read_ledger(path)
+    for index, item in enumerate(launches, 1):
+        if item["state"] != LAUNCH_VERIFIED:
+            return f"{scope} launch {index} ({item['argv0']}) started without a verified drain"
+    return None
+
+
+def _ledger_names(folder: Path) -> list[str]:
+    return sorted(n for n in os.listdir(folder) if n.endswith(DRAIN_LEDGER))
+
+
+def _bound_ledger(folder: Path, name: str) -> tuple[str, str, list[dict[str, Any]], str]:
+    """A whole ledger whose `scope` matches its file name (review 9 F2); anything else refuses."""
+    data = read_ledger(folder / name)
+    stem = name.removesuffix(DRAIN_LEDGER)
+    expected = ADMISSION_SCOPE if name == ADMISSION_LEDGER else TURN_SCOPE.format(stem)
+    if data[0] != expected:
+        refuse(f"drain ledger {folder / name}: scope {data[0]!r} is not {expected!r}")
+    return data
+
+
+def unverified_launches(folder: Path, name: str) -> list[dict[str, Any]]:
+    return [item for item in _bound_ledger(folder, name)[2] if item["state"] != LAUNCH_VERIFIED]
+
+
+def drain_problem(
+    job_dir: Path, workspace: str | None, *, session: str | None = None, send: bool = False
+) -> str | None:
+    """Review 10 (b): the one drain gate, called before every launch point (`start`, `send`, the agy launch after
+    the before-query, the sandboxed cleanup, the end of every turn and so the auto-fix turn) and by `retire`.
+    A pure function of the job folders: it refuses while any ledger of this worker's name (`job_dir`), whatever
+    its owner, turn or kind, or any ledger of another job folder of the same parent whose recorded workspace
+    resolves to `workspace`, holds a launch without a verified drain, or cannot be read or is misbound (a ledger
+    that cannot be read cannot be attributed, so it refuses wherever it is). An earlier worker's ledger is never
+    skipped: `retire` keeps it, and only `drain-clear` archives it. `send` adds positive evidence: the newest turn
+    number of `job_dir` has a ledger of this worker (`session`) and ADMISSION_LEDGER exists. None, or the reason."""
+    found = drain_blocker(job_dir, workspace)
+    if found is not None:
+        return found[1]
+    if not send:
+        return None
     try:
         names = os.listdir(job_dir)
-    except FileNotFoundError:
-        names = []
     except OSError as exc:
-        refuse(f"job folder {job_dir} not listable ({type(exc).__name__}); retire the worker")
-    for n in names:
+        return f"job folder {job_dir} not listable ({type(exc).__name__})"
+    return _send_evidence(job_dir, names, session)
+
+
+def drain_blocker(job_dir: Path, workspace: str | None) -> tuple[str, str] | None:
+    """The ledger scan of `drain_problem`: (the job folder name holding the blocking ledger, the reason), or None.
+    The folder name is "" when the jobs folder itself cannot be listed (review 12, Sonnet P3: `retire` names the
+    folder `drain-clear` must clear)."""
+    jobs = job_dir.parent
+    # review 11 F3: `begin_ledger` records the resolved workspace, so both sides compare resolved (short names,
+    # links and junctions of one worktree are one path; ntpath.realpath, GetFinalPathNameByHandleW)
+    real_ws = os.path.realpath(workspace) if workspace is not None else None
+    try:
+        # review 11 (P3): a job folder that was never created holds no launch
+        own_only = [job_dir.name] if os.path.lexists(job_dir) else []
+        folders = sorted(os.listdir(jobs)) if workspace is not None else own_only
+    except FileNotFoundError:
+        folders = []
+    except OSError as exc:
+        return "", f"jobs folder {jobs} not listable ({type(exc).__name__})"
+    if job_dir.name not in folders and os.path.lexists(job_dir):
+        folders.append(job_dir.name)
+    for folder_name in folders:
+        folder = jobs / folder_name
+        own = folder_name == job_dir.name
+        if not own and (os.path.islink(folder) or not folder.is_dir()):
+            continue
+        try:
+            names = _ledger_names(folder)
+        except OSError as exc:
+            return folder_name, f"job folder {folder} not listable ({type(exc).__name__})"
+        for name in names:
+            try:
+                ledger_ws = _bound_ledger(folder, name)[3]
+                if not own and (
+                    real_ws is None or not same_path(os.path.realpath(ledger_ws), real_ws)
+                ):
+                    continue
+                left = unverified_launches(folder, name)
+            except SystemExit as exc:
+                return folder_name, str(exc)
+            if left:
+                return folder_name, (
+                    f"drain ledger {folder / name}: launch {left[0]['argv0']} (pid {left[0]['pid']}) started "
+                    "without a verified drain"
+                )
+    return None
+
+
+def _send_evidence(job_dir: Path, names: list[str], session: str | None) -> str | None:
+    """`send`'s positive evidence in `job_dir` (listed as `names`): the newest turn's ledger of this worker and
+    the admission ledger exist."""
+    stems = [n.split(".", 1)[0] for n in names if "." in n]
+    numbers = [int(s) for s in stems if s.isascii() and s.isdigit()]
+    if not numbers:
+        return f"job folder {job_dir} holds no turn and so no drain ledger"
+    newest = f"{max(numbers):03d}{DRAIN_LEDGER}"
+    if newest not in names:
+        return f"the newest turn {newest} has no drain ledger (missing)"
+    try:
+        if read_ledger(job_dir / newest)[1] != session:
+            return f"the newest turn ledger {newest} is no ledger of this worker"
+    except SystemExit as exc:
+        return str(exc)
+    if ADMISSION_LEDGER not in names:
+        return f"drain ledger {job_dir / ADMISSION_LEDGER}: missing"
+    return None
+
+
+# protocol-bound (Win32 API constants of `pid_gone`): the query right, the "no such process" error, the exit code
+# of a running process
+PROCESS_QUERY_LIMITED, ERROR_INVALID_PARAMETER, STILL_ACTIVE = 0x1000, 87, 259
+
+
+def pid_gone(pid: int) -> bool:
+    """Review 10 (c): positive evidence that no process holds `pid`. Windows: OpenProcess fails with
+    ERROR_INVALID_PARAMETER (no such process) or the process has exited; access denied (a sandbox user's
+    process) or any other error is no proof. POSIX: `kill(pid, 0)` finds no process. A reused PID reads as alive
+    (over-refusal, never a false proof)."""
+    if sys.platform == "win32":
+        import ctypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined,unused-ignore]
+        k32.OpenProcess.restype = ctypes.c_void_p
+        k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        handle = k32.OpenProcess(PROCESS_QUERY_LIMITED, 0, pid)
+        if not handle:
+            return bool(ctypes.get_last_error() == ERROR_INVALID_PARAMETER)  # type: ignore[attr-defined,unused-ignore]
+        try:
+            code = ctypes.c_uint32()
+            ended = bool(k32.GetExitCodeProcess(handle, ctypes.byref(code)))
+            return ended and code.value != STILL_ACTIVE
+        finally:
+            k32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def group_gone(pgid: int) -> bool:
+    """POSIX: no member of the process group `pgid` (the contained child's session) exists."""
+    try:
+        os.killpg(pgid, 0)  # type: ignore[attr-defined,unused-ignore]
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def _child_alive(pid: int | None) -> bool:
+    """The recorded child is not proven gone: Windows its PID, POSIX its process group (a launch without a
+    recorded group is no proof there)."""
+    if sys.platform == "win32":
+        return pid is not None and not pid_gone(pid)
+    return pid is None or not group_gone(pid)
+
+
+def clear_drain(
+    job_dir: Path, reason: str, *, unreadable: bool = False, booted: float | None = None
+) -> Path | None:
+    """Review 10 (c), the PM's `drain-clear`: archive every ledger of `job_dir` with `reason`, only after proving
+    that no process of an unverified launch survives: its launcher (`owner`) is gone, so on Windows the Job's
+    last handle closed and KILL_ON_JOB_CLOSE ended every member (documented Job semantics; review 11 measured a
+    killed launcher ending the child and a sleeping grandchild), the child's PID (Windows) or process group
+    (POSIX) is gone, and (review 11 F1) every survivor a failed drain recorded is gone; `survivors` unknown
+    refuses. Review 12: a ledger whose bytes cannot be read refuses (after the read retry). A ledger that reads
+    but does not parse or validate (truncated, malformed, old format, misbound) shows no PID that can be
+    trusted, so it is archived only with `unreadable` and only when the machine booted (`booted`, epoch seconds;
+    None: unknown) after the file's last write: no process of before a reboot runs. Assumption (review 13): no
+    forward step of the wall clock after the write; Windows `boot_time()` is now minus the uptime, so a forward
+    step moves it later and could pass without a reboot (a backward step only refuses; `GetTickCount64` has
+    about 16 ms resolution). The caller proves the registry shows no live or unjudgeable process of the worker
+    (an unjudgeable one only after a boot later than its turn start). Returns the archive folder, or None when
+    the job folder was never created (no launch, nothing to clear)."""
+    if not reason.strip():
+        refuse("drain-clear needs a reason")
+    if not os.path.lexists(job_dir):
+        return None
+    names = _ledger_names(job_dir)
+    broken: dict[str, str] = {}
+    for name in names:
+        where = job_dir / name
+        try:
+            # review 13 (P3): the ledger's own mtime, never a link target's; a link, a reparse point or any
+            # non-regular file refuses
+            st = os.lstat(where)
+            reparse = getattr(st, "st_file_attributes", 0) & getattr(
+                stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0
+            )
+            # review 14 (P3): a hard link (`st_nlink` != 1) could carry another file's older mtime
+            if not stat.S_ISREG(st.st_mode) or reparse or st.st_nlink != 1:
+                refuse(
+                    f"{where}: not a regular, singly linked file (a link or reparse point); nothing cleared"
+                )
+            written = st.st_mtime
+            _read_bytes(where)
+        except OSError as exc:
+            refuse(f"{where}: cannot be read ({type(exc).__name__}); nothing cleared")
+        try:
+            left = unverified_launches(job_dir, name)
+        except SystemExit as exc:
+            if not unreadable:
+                refuse(f"{exc}; nothing cleared (archive it with `drain-clear --unreadable`)")
+            if booted is None or booted <= written:
+                refuse(
+                    f"{exc}; the machine has not booted since its last write, so a process it does not "
+                    "name may still run; nothing cleared (a reboot clears it)"
+                )
+            broken[name] = str(exc)
+            continue
+        for item in left:
+            if not pid_gone(item["owner"]):
+                refuse(f"{where}: launcher pid {item['owner']} may still run; nothing cleared")
+            if _child_alive(item["pid"]):
+                refuse(
+                    f"{where}: child pid {item['pid']} (or its group) not proven gone; nothing cleared"
+                )
+            survivors = item.get(SURVIVORS_KEY)
+            if survivors == SURVIVORS_UNKNOWN:
+                refuse(f"{where}: the failed drain could not list its survivors; nothing cleared")
+            for pid in survivors if isinstance(survivors, list) else []:
+                if not pid_gone(pid):
+                    refuse(f"{where}: survivor pid {pid} may still run; nothing cleared")
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+    archive = job_dir / DRAIN_ARCHIVE / stamp
+    archive.mkdir(parents=True)
+    record = {
+        "time": stamp,
+        "reason": reason,
+        "ledgers": names,
+        "proof": "owner, child and survivor pids gone; unreadable ledgers written before the boot",
+        "unreadable": broken,
+        "booted": booted,
+    }
+    write_durable(archive / "reason.json", json.dumps(record, indent=1).encode())
+    for name in names:
+        os.replace(job_dir / name, archive / name)
+    return archive
+
+
+def refuse_after_drain(worker: dict[str, Any], job_dir: Path) -> None:
+    """DR4-F1 (third item), fix round 5, reviews 9 and 10: `send` never starts unless the drain of every launch
+    recorded for this worker's name or workspace is proven: a survivor may still write the workspace between the
+    D18 scan and the launch. The gate is positive evidence, `drain_problem` (one function for every launch
+    point); missing, unreadable, truncated, misbound or unbalanced refuses with the reason. The registry's
+    `last_agy_containment` and the newest `NNN.tests.json` stay extra refusals (diagnostics). `retire` keeps the
+    ledgers; only the PM's `drain-clear` archives them, after proving no launched process survives."""
+    # the ledger gate first, so its reason names the launch; the registry state is the extra refusal
+    workspace = (worker.get("agy") or {}).get("workspace")
+    reason = drain_problem(job_dir, workspace, session=worker.get("session_id"), send=True)
+    if reason is not None:
+        refuse(
+            f"{reason}: a process may survive and write the workspace; no send (retire the worker after "
+            "checking the host)"
+        )
+    states = str(worker.get("last_agy_containment") or "").split(",")
+    if DRAIN_STATE in states:
+        refuse(
+            f"the last agy turn left containment {DRAIN_STATE}: a process may survive and write the workspace; "
+            "no send (retire the worker after checking the host)"
+        )
+    records: list[tuple[int, str]] = []
+    for n in os.listdir(job_dir):
         stem = n.removesuffix(".tests.json")
         if stem != n and stem.isdigit():
             records.append((int(stem), n))
@@ -2017,6 +2523,9 @@ def manifest_drift(before: list[Any], ws: Path, names: list[str]) -> list[str]:
 def parse_stream(text: str) -> dict[str, Any]:
     """The stream-json events agy 1.5.16 prints: `init`, `step_update`, `result` (shapes measured, probe log)."""
     steps: dict[int, dict[str, Any]] = {}
+    subagents: dict[int, dict[str, Any]] = {}
+    names: dict[int, object] = {}  # step index -> the first tool name its updates carried
+    renamed: list[int] = []
     results: list[dict[str, Any]] = []
     other: list[str] = []
     conversations: set[str] = set()
@@ -2054,7 +2563,8 @@ def parse_stream(text: str) -> dict[str, Any]:
             if why:
                 malformed.append(f"{why}: {line[:200]}")
                 # tool data a malformed row carries stays visible as unbound
-                if su.get("tool_name") or su.get("tool_info"):
+                # review 6 F4: by key, also `subagent_info`
+                if any(k in su for k in TOOL_DATA_KEYS):
                     kind_tag = str(su.get("step_type"))[:60]
                     untyped.append(f"{kind_tag}:{str(su.get('tool_name'))[:60]}")
                 continue
@@ -2064,6 +2574,12 @@ def parse_stream(text: str) -> dict[str, Any]:
                     if isinstance(u.get(key), int) and not isinstance(u.get(key), bool):
                         usage[key] += u[key]
                         seen_usage = True
+            # review 6 (F2 class): one rule for every step type: a step index keeps the first tool name it was
+            # seen with across all its updates; a different one (or none where it had one) is recorded
+            if "tool_name" in su or su["step_index"] in names:
+                first = names.setdefault(su["step_index"], su.get("tool_name"))
+                if su.get("tool_name") != first and su["step_index"] not in renamed:
+                    renamed.append(su["step_index"])
             if su.get("step_type") == "tool" and isinstance(su.get("step_index"), int):
                 info = su.get("tool_info") if isinstance(su.get("tool_info"), dict) else {}
                 row = steps.setdefault(
@@ -2076,7 +2592,14 @@ def parse_stream(text: str) -> dict[str, Any]:
                 err = info.get("error")
                 if isinstance(err, dict) and isinstance(err.get("message"), str):
                     row["errors"].append(err["message"][:500])
-            elif su.get("tool_name") or su.get("tool_info"):
+            elif su.get("step_type") == "subagent":
+                # B2: its own kind, never a tool step; `verify` admits it only under a deny receipt
+                agent = subagents.setdefault(
+                    su["step_index"], {"tool": su["tool_name"], "states": [], "subagents": []}
+                )
+                agent["states"].append(su["state"])
+                agent["subagents"] = su["subagent_info"]["subagents"]  # the last record's list
+            elif any(k in su for k in TOOL_DATA_KEYS):
                 # tool data on a step the binding does not cover (another step_type): never silently dropped
                 untyped.append(f"{str(su.get('step_type'))[:60]}:{str(su.get('tool_name'))[:60]}")
         elif kind == "result" and isinstance(event.get("result"), dict):
@@ -2087,6 +2610,8 @@ def parse_stream(text: str) -> dict[str, Any]:
             other.append(line[:500])
     return {
         "steps": steps,
+        "subagents": subagents,
+        "renamed": renamed,
         "results": results,
         "other": other,
         "conversations": conversations,
@@ -2128,6 +2653,17 @@ def step_shape_problem(su: dict[str, Any]) -> str | None:
         err = info.get("error")
         if err is not None and not (isinstance(err, dict) and isinstance(err.get("message"), str)):
             return "tool step error without a message"
+    if kind == "subagent":
+        info = su["subagent_info"]
+        if not isinstance(su["tool_name"], str) or not su["tool_name"]:
+            return "subagent step without a tool name"
+        if not isinstance(info, dict) or set(info) != SUBAGENT_INFO_KEYS:
+            return "subagent step subagent_info keys"
+        agents = info["subagents"]
+        if not isinstance(agents, list) or not all(
+            isinstance(a, dict) and set(a) <= SUBAGENT_KEYS for a in agents
+        ):
+            return "subagent step subagents outside the measured shape"
     return None
 
 
@@ -2144,6 +2680,19 @@ def same_binding(a: object, b: object, tool: object) -> bool:
     if tool == "run_command" or tool in guard().PATHLESS:
         return a.strip() == b.strip()
     return os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(b))
+
+
+def end_problem(label: str, states: list[Any], denied: bool) -> str | None:
+    """Review 7 M1: one end rule for `tool` and `subagent` steps. Measured on the live wave-1 streams (T2, T3
+    `job/001.jsonl`, PM): every allowed step ends DONE, every denied one ERROR, none ACTIVE. A denied step must end
+    in ERROR; no step may end ACTIVE (an unfinished call may still run after the turn). An allowed step that ends
+    in ERROR is a tool error, not a policy breach."""
+    last = states[-1] if states else None
+    if denied and last != "ERROR":
+        return f"{label} did not end in ERROR: fail open"
+    if not denied and last == "ACTIVE":
+        return f"{label} was still ACTIVE at the end of the turn: fail open"
+    return None
 
 
 def verify(
@@ -2196,6 +2745,8 @@ def verify(
                 problems.append(
                     f"step {index} ({tool}) completed although the guard denied it: fail open"
                 )
+            elif ended := end_problem(f"step {index} ({tool})", step["states"], denied=True):
+                problems.append(ended)
             if index in post:  # a denied call never runs, so it has no PostToolUse (R2-8)
                 problems.append(f"step {index} ({tool}): PostToolUse after a denied PreToolUse")
             continue
@@ -2203,6 +2754,8 @@ def verify(
             problems.append(
                 f"step {index} ({tool}): the recorded arguments differ from the checked ones"
             )
+        if ended := end_problem(f"step {index} ({tool})", step["states"], denied=False):
+            problems.append(ended)
         after = post.get(index)
         if after is None:
             if "DONE" in step["states"]:
@@ -2214,9 +2767,29 @@ def verify(
                 problems.append(
                     f"step {index} ({tool}) failed the re-check after use: {after.get('reason')}"
                 )
+    # B2: a `subagent` step carries no allowed tool; only a bound denial of it that never completed passes
+    agents = parsed.get("subagents", {})
+    for index, agent in sorted(agents.items()):
+        tool, receipt = agent["tool"], pre.get(index)
+        if index in parsed["steps"]:
+            problems.append(f"step {index} is both a tool step and a subagent step")
+        if receipt is None or receipt.get("decision") != "deny" or receipt.get("tool") != tool:
+            problems.append(f"subagent step {index} ({tool}) has no bound guard denial: fail open")
+        else:
+            denials.append(f"{tool}: {receipt.get('reason')}")
+        if "DONE" in agent["states"]:
+            problems.append(f"subagent step {index} ({tool}) completed: fail open")
+        elif ended := end_problem(f"subagent step {index} ({tool})", agent["states"], denied=True):
+            problems.append(ended)  # review 6 F2, review 7 M1: the same end rule as a tool step
+        if agent["subagents"]:
+            problems.append(f"subagent step {index} ({tool}) ended with a subagent: fail open")
+        if index in post:
+            problems.append(f"subagent step {index} ({tool}): PostToolUse after a denied call")
+    for index in parsed.get("renamed", []):  # one rule for every step type (review 6, F2 class)
+        problems.append(f"step {index} changed its tool name between updates")
     for item in parsed.get("untyped", []):
         problems.append(f"tool data on a step that is not a tool step ({item}): unbound")
-    for index in sorted(set(pre) - set(parsed["steps"])):
+    for index in sorted(set(pre) - set(parsed["steps"]) - set(agents)):
         problems.append(f"guard receipt for step {index} matches no recorded tool step")
     for index in sorted(set(post) - set(pre)):
         problems.append(f"PostToolUse for step {index} without a PreToolUse receipt: fail open")
@@ -2339,11 +2912,7 @@ def resolve_test_runner(
         dict.fromkeys(
             [
                 *cx["deny"],
-                *(
-                    str(wt / n)
-                    for n in cfg["write_protected_names"]
-                    if n.casefold() not in cb.SANDBOX_READ_ONLY
-                ),
+                *(str(wt / n) for n in runner_denied_names(cfg)),
                 *(str(p) for p in worktree_secrets(root) if p.exists()),
             ]
         )
@@ -2361,6 +2930,26 @@ def resolve_test_runner(
         if not any(Path(os.path.normcase(p)).is_relative_to(d) for d in denied)
     ]
     return dict(cx)
+
+
+def runner_denied_names(cfg: dict[str, Any]) -> list[str]:
+    """The workspace-top names the test runner's sandbox denies for writing: the write-protected names except the
+    ones Codex already keeps read-only (`codex_backend.SANDBOX_READ_ONLY`)."""
+    read_only = codex().SANDBOX_READ_ONLY
+    return [n for n in cfg["write_protected_names"] if n.casefold() not in read_only]
+
+
+def make_deny_placeholders(wt: Path, names: list[str]) -> None:
+    """Fix round 4 (live wave 1, C1): the Codex sandbox creates every missing deny path as an empty folder at its
+    start (experiment: T3 `.codex`, `.gemini`, `pytest.py`, `sitecustomize.py`, `usercustomize.py`, one mtime, the
+    exact missing runner-denied set). The host creates them first, so the strict before/after manifest sees no
+    change from the sandbox's own setup while any write into or over a placeholder still drifts. Tolerating "a new
+    empty folder" in `manifest_drift` was rejected: it would hide a test that creates one. An existing entry of any
+    kind (also a link) is left as it is (`lexists`); the manifest refuses a link."""
+    for n in names:
+        path = wt / n
+        if not os.path.lexists(path):
+            path.mkdir()  # never `parents` or `exist_ok`: a race or a missing workspace is an OSError
 
 
 def outside_worktree(path: Path, wt: Path, owner: str) -> None:
@@ -2539,10 +3128,51 @@ def _win_assign(k32: Any, job: Any, pid_handle: int) -> None:
         raise OSError(ctypes.get_last_error(), "AssignProcessToJobObject")  # type: ignore[attr-defined,unused-ignore]
 
 
-def _win_drain(k32: Any, job: Any) -> bool:
+def _win_job_pids(k32: Any, job: Any) -> list[int] | str:
+    """Review 11 F1: the PIDs of the Job's members (JobObjectBasicProcessIdList, the layout and bound of
+    `hooks/agy_guard.job_images`, note N219), or SURVIVORS_UNKNOWN when the query fails or the list is
+    truncated: an unread list is never reported empty."""
+    import ctypes
+    from ctypes import wintypes
+
+    try:
+        hook = guard()
+        limit, query_class = hook.MAX_JOB_PIDS, hook.JOB_OBJECT_BASIC_PROCESS_ID_LIST
+
+        class IdList(ctypes.Structure):
+            _fields_ = [
+                ("assigned", wintypes.DWORD),
+                ("listed", wintypes.DWORD),
+                ("ids", ctypes.c_size_t * limit),
+            ]
+
+        k32.QueryInformationJobObject.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+        ]
+        k32.QueryInformationJobObject.restype = wintypes.BOOL
+        ids = IdList()
+        if not k32.QueryInformationJobObject(
+            job, query_class, ctypes.byref(ids), ctypes.sizeof(ids), None
+        ):
+            return SURVIVORS_UNKNOWN
+        if ids.assigned != ids.listed:
+            return SURVIVORS_UNKNOWN
+        return [int(pid) for pid in ids.ids[: ids.listed]]
+    except (OSError, SystemExit, AttributeError, TypeError, ValueError):
+        return SURVIVORS_UNKNOWN
+
+
+def _win_drain(k32: Any, job: Any, entry: tuple[DrainLedger, int] | None = None) -> bool:
     """Terminate every member, wait until the Job reports zero (at most DRAIN_SECONDS), then close the handle.
     True only when the drain and the close are both verified (R2-3). An OSError is a failed drain; an interrupt
-    propagates, and the handle is closed in every case (R3-3)."""
+    propagates, and the handle is closed in every case (R3-3). Review 11 F1: a failed drain records the Job's
+    members still listed (or SURVIVORS_UNKNOWN) into the launch's ledger `entry` before the handle closes, so
+    `drain-clear` proves each gone, also when an interrupt ends the loop (review 12 F3); a failed record write
+    propagates after the close."""
     import time
 
     drained = False
@@ -2560,16 +3190,24 @@ def _win_drain(k32: Any, job: Any) -> bool:
         except OSError:
             drained = False
     finally:
-        closed = bool(k32.CloseHandle(job))
+        # review 12 F3: also on an interrupt inside the loop, the survivors are recorded before the close
+        try:
+            if not drained:
+                ledger_survived(entry, _win_job_pids(k32, job))
+        finally:
+            closed = bool(k32.CloseHandle(job))
     return drained and closed
 
 
-def _win_teardown(k32: Any, job: Any, child: _WinChild | None) -> bool:
+def _win_teardown(
+    k32: Any, job: Any, child: _WinChild | None, entry: tuple[DrainLedger, int] | None = None
+) -> bool:
     """Drain the Job, then wait for the direct child at most DRAIN_SECONDS and close its handles, on every path
-    (R3-3). True only when the drain, the close and the child's exit are all verified."""
+    (R3-3). True only when the drain, the close and the child's exit are all verified. `entry`: the launch's
+    ledger entry, which a failed drain extends with its survivors (review 11 F1)."""
     drained = False
     try:
-        drained = _win_drain(k32, job)
+        drained = _win_drain(k32, job, entry)
     finally:
         if child is not None:
             try:
@@ -2932,8 +3570,13 @@ def run_contained(
         # (a creation or resume failure, an interrupt, a timeout) terminates the Job, and the drain is verified.
         k32, job = _win_job()
         child: _WinChild | None = None
+        entry: tuple[DrainLedger, int] | None = None
         try:
+            # fix round 5: write-ahead, before the child exists; `verified` follows only a proven drain
+            entry = ledger_start(argv)
             child = _win_spawn(argv, env, cwd, (stdin, stdout, stderr), job)
+            if entry is not None:  # still suspended: it has run nothing yet
+                ledger_spawned(entry, child.pid)
             _win_resume(child)
             if on_start is not None:
                 on_start(child)
@@ -2945,23 +3588,31 @@ def run_contained(
                 containment = "survivors_killed"
         except BaseException as exc:
             # also ends a never-resumed child: it is a member from creation. The body's error is kept, and an
-            # unverified drain travels with it (R3-3)
-            if not _win_teardown(k32, job, child):
+            # unverified drain travels with it as a diagnostic note (R3-3); the ledger entry stays `started`
+            if _win_teardown(k32, job, child, entry):
+                ledger_verify(entry)
+            else:
                 exc.add_note(DRAIN_NOTE)
             raise
         assert child is not None  # _win_spawn raised otherwise, and the exception left above
-        drained = _win_teardown(k32, job, child)
-        if not drained:
+        drained = _win_teardown(k32, job, child, entry)
+        if drained:
+            ledger_verify(entry)
+        else:
             containment = DRAIN_STATE
         # an exit code the host never read is no success (R3-3)
         return (-1 if child.returncode is None else int(child.returncode)), timed_out, containment
     else:
+        # fix round 5: write-ahead; a failed start stays `started` (refuses; conservative)
+        entry = ledger_start(argv)
         proc = subprocess.Popen(
             argv, cwd=str(cwd), env=env, stdout=stdout, stderr=stderr, stdin=stdin,
             start_new_session=True, creationflags=no_window.creationflags(),
         )  # fmt: skip
         containment = "unverified"
         try:
+            # the group ID `drain-clear` checks; inside the killing `try`
+            ledger_spawned(entry, proc.pid)
             if on_start is not None:
                 on_start(proc)
             # R6-2': poll with WNOWAIT, so the exited child stays an unreaped zombie: its PID, which is also the
@@ -2974,12 +3625,28 @@ def run_contained(
                     break
                 time.sleep(POSIX_POLL_SECONDS)
         finally:  # also on an interrupt: the recorded group never outlives the process
+            killed = True
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
+            except ProcessLookupError:
                 pass
+            except PermissionError:
+                killed = False
             proc.wait()
+            # the POSIX equivalent of a proven drain: the group was killed (or gone) and its leader reaped. A
+            # `setsid` escapee stays unseen, as the `unverified` containment already says (F4)
+            if killed:
+                ledger_verify(entry)
         return proc.returncode, timed_out, containment
+
+
+def contained_error(text: str, state: str) -> OSError:
+    """Review 7 M3 audit: a runner's refusal for an unverified drain carries DRAIN_NOTE like `run_contained`'s own
+    raise, so the test cycle records DRAIN_STATE and `send` refuses (a survivor may still write)."""
+    exc = OSError(text)
+    if state == DRAIN_STATE:
+        exc.add_note(DRAIN_NOTE)
+    return exc
 
 
 def contained_runner(base: Path, cwd: Path) -> Any:
@@ -2991,6 +3658,8 @@ def contained_runner(base: Path, cwd: Path) -> Any:
     def run(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
         calls[0] += 1
         paths = [Path(f"{base}.{calls[0]}.{s}") for s in ("out", "err")]
+        # fix round 5: the drain gate is the turn's ledger (`run_contained` records it); `codex_backend.startup_check`
+        # may drop this runner's note, which is diagnostics only
         with paths[0].open("wb") as out, paths[1].open("wb") as err:
             rc, timed_out, state = run_contained(
                 list(argv), dict(kw["env"]), Path(kw.get("cwd") or cwd), kw["timeout"], out, err
@@ -2999,7 +3668,7 @@ def contained_runner(base: Path, cwd: Path) -> Any:
             raise subprocess.TimeoutExpired(argv, kw["timeout"])
         # the probe's containment is a decision input, never discarded (R2-3)
         if state != "job_empty":
-            raise OSError(f"startup probe containment {state}")
+            raise contained_error(f"startup probe containment {state}", state)
         text = [tail_text(p) for p in paths]
         return subprocess.CompletedProcess(argv, rc, text[0], text[1])
 
@@ -3024,7 +3693,7 @@ def query_runner(scratch: Path) -> Any:
             if timed_out:
                 raise subprocess.TimeoutExpired(argv, kw["timeout"])
             if state == DRAIN_STATE:
-                raise OSError(f"query containment {state}")
+                raise contained_error(f"query containment {state}", state)
             text = []
             for fh in (out, err):
                 fh.seek(0)
@@ -3059,6 +3728,106 @@ def feedback_text(record: dict[str, Any], limit: int) -> str:
     return "\n".join(lines)
 
 
+# TEST SEAM: a labelled test replaces the contained launcher of the sandboxed scratch cleanup (None: run_contained)
+SCRATCH_RUNNER: Any = None
+# protocol-bound (fix round 4, C2): the payload that empties the scratch tmp as the sandbox user. pytest 9.2.0 makes
+# its basetemp, `pytest-of-<user>` and every `mktemp` folder with `mkdir(mode=0o700)` (`_pytest/tmpdir.py:141, 162,
+# 198, 208, 212`), so `--basetemp` cannot avoid it; on Windows CPython 3.12.10 that mode gives an owner-only protected
+# DACL (CVE-2024-4030 fix; documented, note pending), which only the owning sandbox user can list and remove.
+# Review 6 F1: link-ness comes from `os.lstat` only (`S_ISLNK`, or any Windows reparse point through
+# `st_file_attributes`; `DirEntry.is_junction` is 3.12+ and misses other reparse kinds), so it holds on the 3.11
+# floor. A link is removed as an entry and never entered; only a plain folder is recursed into; a read-only file is
+# made writable only when it has one link (a hard link's other names keep their mode); the root itself must be a
+# plain folder. The exit code is 1 when anything is left.
+SCRATCH_CLEAN_CODE = """\
+import os, stat, sys
+left = 0
+def linked(st):
+    flags = getattr(st, "st_file_attributes", 0)
+    return stat.S_ISLNK(st.st_mode) or bool(flags & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+def drop_link(path):
+    try:
+        os.unlink(path)
+    except OSError:
+        os.rmdir(path)
+def clear(path):
+    global left
+    with os.scandir(path) as found:
+        names = [e.path for e in found]
+    for p in names:
+        try:
+            st = os.lstat(p)
+            if linked(st):
+                drop_link(p)
+            elif stat.S_ISDIR(st.st_mode):
+                clear(p)
+                os.rmdir(p)
+            else:
+                try:
+                    os.unlink(p)
+                except PermissionError:
+                    if st.st_nlink != 1:
+                        raise
+                    os.chmod(p, stat.S_IWRITE)
+                    os.unlink(p)
+        except OSError:
+            left += 1
+try:
+    top = os.lstat(sys.argv[2])
+    if linked(top) or not stat.S_ISDIR(top.st_mode):
+        left += 1
+    else:
+        clear(sys.argv[2])
+except OSError:
+    left += 1
+print(f"scratch tmp entries left: {left}")
+sys.exit(1 if left else 0)
+"""
+# protocol-bound (C2): the `-c` loader of SCRATCH_CLEAN_CODE, passed as hex in argv[1]: no newline or quote has to
+# survive the Windows command-line quoting of the host and of `codex sandbox`
+SCRATCH_CLEAN_LOADER = "import sys;exec(bytes.fromhex(sys.argv[1]).decode())"
+# artifact-bound (review 6 F5): the job-folder log of the cleanup launch, `NNN` + this suffix
+SCRATCH_CLEAN_LOG = ".scratch-clean.log"
+# safety-bound (review 6 F5): characters of the cleanup's untrusted output quoted in a problem line (a report
+# bound, never a payload budget)
+SCRATCH_CLEAN_SAID = 200
+
+
+def clean_tmp_in_sandbox(
+    cfg: dict[str, Any], root: Path, wt: Path, job_dir: Path, number: int, ctx: dict[str, Any]
+) -> tuple[list[str], str | None]:
+    """Fix round 4 (live wave 1, C2): empty the scratch tmp as the cycle's last sandboxed launch, so the sandbox
+    user that created a `0o700` folder removes it (T3: the host's `clean_scratch` got WinError 5 on
+    `pytest-of-ADMIN`). The admitted prefix and interpreter pin, rechecked first (X5); a relinked tmp is never
+    cleaned (D15). The host's `clean_scratch` still runs afterwards, and a leftover still fails the turn. Returns
+    (problems, containment of the launch or None when none ran); an error of the launch itself propagates.
+    The bound is `test_timeout_seconds` (review 6, Sonnet P3): the configured bound of one sandboxed launch of this
+    cycle, which pays the same sandbox start; a separate source constant would be a hidden deployment value."""
+    env, launch = ctx["env"], ctx["launch"]
+    tmp = Path(env["TEMP"])
+    if ctx["tmp_identity"] is None or _identity(tmp) != ctx["tmp_identity"]:
+        return [f"the scratch tmp {tmp} was relinked or replaced; not cleaned in the sandbox"], None
+    recheck_launch(cfg, root, ctx["cx"], wt, launch)
+    code = SCRATCH_CLEAN_CODE.encode("ascii").hex()
+    payload = [launch["interpreter"]["path"], "-B", "-I", "-S", "-c", SCRATCH_CLEAN_LOADER]
+    argv = [*launch["prefix"], "--", *payload, code, str(tmp)]
+    out = job_dir / f"{number:03d}{SCRATCH_CLEAN_LOG}"
+    with out.open("wb") as sink:
+        # D13: started in the root; the sandbox `-C` is the worktree
+        rc, timed_out, containment = (SCRATCH_RUNNER or run_contained)(
+            argv, env, root, cfg["test_timeout_seconds"], sink, subprocess.STDOUT
+        )
+    problems: list[str] = []
+    if rc != 0 or timed_out:
+        said = CONTROL_CHARS.sub("", tail_text(out)[-SCRATCH_CLEAN_SAID:]).strip()
+        problems.append(
+            f"scratch cleanup in the sandbox failed (rc {rc}, timed out {timed_out}): {said}"
+        )
+    if containment not in ("job_empty", "proven"):
+        problems.append(f"scratch cleanup containment {containment} (a defect)")
+    return problems, containment
+
+
 def test_cycle(
     name: str,
     worker: dict[str, Any],
@@ -3085,7 +3854,11 @@ def test_cycle(
     }
     problems: list[str] = []
     before: list[Any] | None = None
+    # C2: filled once a sandboxed process may have written the scratch
+    sandboxed_env: dict[str, Any] = {}
     try:
+        # C1: the sandbox's own deny placeholders exist before the snapshot; the drift check stays strict
+        make_deny_placeholders(wt, runner_denied_names(cfg))
         before = protected_manifest(wt, cfg["write_protected_names"])
         require_canaries(root, wt)
         cx = resolve_test_runner(cfg, root, wt, name, environ)
@@ -3112,6 +3885,8 @@ def test_cycle(
         # contained like every agy-side process (code review 1 F6); a labelled double replaces it in tests
         version_runner = CODEX_VERSION_RUNNER or query_runner(job_dir)
         codex().hook_module().check_version(cx, env, version_runner, cwd=root)
+        # C2: from the probe on, a sandboxed process may leave files in the scratch tmp the host cannot remove
+        sandboxed_env.update(env=env, launch=launch, cx=cx, tmp_identity=tmp_identity)
         check = fresh_check_dir(root, cfg, wt)
         try:
             # resolved: the probe never runs in the workspace (F5)
@@ -3164,20 +3939,41 @@ def test_cycle(
         record["containment"] = states[-1] if states and len(set(states)) == 1 else ",".join(states)
     except (SystemExit, ManifestError, OSError, ValueError) as exc:
         problems.append(f"test cycle refused: {exc}")
-        # DR4-F1: a step's Job drain failed too; the record keeps it for `send`
-        if drain_noted(exc):
-            record["containment"] = DRAIN_STATE
-            problems.append(f"test step containment {DRAIN_STATE} (a defect; cycle stopped)")
-    except BaseException as exc:
-        # code review 2 (P2): an interrupt whose step drain failed still leaves the record `send` refuses on
-        if drain_noted(exc):
-            record.update(containment=DRAIN_STATE, problems=[f"interrupted: {type(exc).__name__}"])
-            (job_dir / f"{number:03d}.tests.json").write_text(
-                json.dumps({**record, "steps": []}, indent=1), encoding="utf-8"
-            )
-        raise
+    # C2: the last sandboxed launch of the cycle, after any outcome but an interrupt (an interrupt leaves; the
+    # ledger, never this frame, carries a drain failure to `send`). Fix round 5: it runs only when the turn's drain
+    # ledger is active and every launch it started (the agy turn, the queries, the probe, each step) is verified
+    # drained. The payload is path-based between `lstat` and `scandir`/`rmdir`; that is sound because it runs only
+    # when no writer is alive: every earlier launch of the turn ended with its Job verified empty by `run_contained`
+    # (KILL_ON_JOB_CLOSE, zero members), which the ledger proves. Links left in `<wt>` are static at this point and
+    # the payload's `lstat` sees them: agy's file tools cannot create links (`agy_guard.check_path` refuses a link or
+    # reparse component), and the `run_command` pytest code an `agy-dev` turn may start (the
+    # `@venv_python -B -I @contain -- @venv_python -m pytest` prefix) can create junctions or links under `<wt>`,
+    # but it ran in the agy turn's Job, which `agy_contain.py` and the turn's `run_contained` drained before this
+    # cycle (a verified ledger entry). The rejected alternative, handle-anchored traversal through `anchored_fs.py`,
+    # would load an unpinned host module inside the `-I -S` sandbox payload.
+    ledger = active_ledger()
+    # review 10 (b): also no other worker's (or an earlier worker's) unverified launch on this worktree
+    blocked = drain_problem(job_dir, str(wt)) if sandboxed_env else None
+    if blocked is not None:
+        problems.append(f"scratch cleanup in the sandbox skipped: {blocked}")
+    elif sandboxed_env and (ledger is None or not ledger.balanced()):
+        problems.append(
+            "scratch cleanup in the sandbox skipped: a launch of this turn has no verified drain "
+            "(a writer may be alive)"
+        )
+    elif sandboxed_env:
+        try:
+            problems += clean_tmp_in_sandbox(cfg, root, wt, job_dir, number, sandboxed_env)[0]
+        except (SystemExit, OSError, ValueError) as exc:
+            problems.append(f"scratch cleanup in the sandbox refused: {exc}")
     if before is not None:  # always, also after a refusal mid-cycle (F6)
         problems += manifest_drift(before, wt, cfg["write_protected_names"])
+    # diagnostics only: the gate of `send` is the ledger itself
+    if ledger is None or not ledger.balanced():
+        record["containment"] = DRAIN_STATE
+        problems.append(
+            f"test cycle containment {DRAIN_STATE}: the turn's drain ledger is unbalanced"
+        )
     passed = not problems and bool(record["steps"]) and all(s["rc"] == 0 for s in record["steps"])
     feedback = feedback_text(record, cfg["test_feedback_bytes"])
     record["problems"] = problems
@@ -3185,7 +3981,5 @@ def test_cycle(
         **record,
         "steps": [{k: v for k, v in s.items() if k != "output"} for s in record["steps"]],
     }
-    (job_dir / f"{number:03d}.tests.json").write_text(
-        json.dumps(stored, indent=1), encoding="utf-8"
-    )
+    write_durable(job_dir / f"{number:03d}.tests.json", json.dumps(stored, indent=1).encode())
     return problems, feedback, passed

@@ -115,25 +115,25 @@ def test_an_interrupted_test_cycle_with_a_failed_drain_is_recorded_for_send(
 ) -> None:
     b = B1.Build(tmp_path, monkeypatch)
 
-    def interrupted(*_a: Any, **_k: Any) -> dict[str, Any]:
-        """TEST DOUBLE of a test step interrupted while its Job drain failed (or not)."""
+    def interrupted(argv: list[str], *_a: Any, **_k: Any) -> dict[str, Any]:
+        """TEST DOUBLE of a test step interrupted while its Job drain failed (its ledger entry stays `started`) or
+        after a verified drain. Fix round 5: the note is diagnostics; the ledger decides."""
+        entry = ab.ledger_start(argv)
         exc = KeyboardInterrupt()
         if noted:
             exc.add_note(ab.DRAIN_NOTE)
+        else:
+            ab.ledger_verify(entry)
         raise exc
 
     monkeypatch.setattr(ab, "run_test_step", interrupted)
     with pytest.raises(KeyboardInterrupt):
         b.turn()
-    record = B1.cw.JOBS / "w1" / "001.tests.json"
-    state = b.w.registry["w1"].get("last_agy_containment")
     if noted:
-        assert json.loads(record.read_text(encoding="utf-8"))["containment"] == ab.DRAIN_STATE
-        assert state == ab.DRAIN_STATE
-        with pytest.raises(SystemExit):  # `send` refuses after the unverified drain
+        with pytest.raises(SystemExit, match="started without a verified drain"):
             ab.refuse_after_drain(b.w.registry["w1"], B1.cw.JOBS / "w1")
-    else:  # a plain interrupt is no drain failure
-        assert not record.exists() and state != ab.DRAIN_STATE
+    else:  # a plain interrupt after a verified drain is no drain failure
+        assert ab.ledger_unbalanced(B1.cw.JOBS / "w1" / "001.drain.json") is None
 
 
 # P3: both agy version queries drop workspace PATH items ------------------------------------------------------

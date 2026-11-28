@@ -443,3 +443,436 @@ Noticed, not done: `agy_purge.py` and other `unlink` users outside the three fil
 - **Behaviour change:** a `--version` exit other than 0 now reads "agy --version query failed (exit N)" (it was "differs from the recorded one"). A raised query error is now a refusal, not an exception.
 - **Open issue (pre-existing, out of scope):** review 4 agy P3-3, Claude workers can write `.tmp/pm-state/` (the window and the record live there).
 - **The runner (amrun) must** write `tool_sha256` into the window (`matrix_run.py:846` writes only `role`, `policy_sha256` and `expires_utc` today).
+
+## Fix round 4 (live wave 1; R-034, R-040; decisions 557, 559, 575)
+
+### Step 0
+- **Unknowns (ranked):** (1) whether the Codex sandbox user can delete a pytest `mkdir(0o700)` folder it owns (assumption until the PM's live rerun); (2) whether the pinned base interpreter starts inside the sandbox (assumption: the venv redirector of every PM test starts it there); (3) whether Codex creates missing deny names on Linux too (unmeasured; pre-creation is harmless either way); (4) whether agy 1.5.18 prints other `subagent` keys (DONE, output) than the measured ACTIVE/ERROR pair (unmeasured: any other key is malformed); (5) none for the user (PM note: B1 must be one bind-first path for allow and deny; `UNGUARDED_TOOLS`/`TOOL_ARGS` unchanged).
+- **Plan:** B1 `check_input` binds conversation, step, call id and tool name into the receipt right after the envelope and identity checks, before the call shape, tool name and argument checks. B2 `subagent` shape (measured keys), recorded as its own step kind and bound only to a deny receipt; DONE, an allow receipt, a non-empty `subagents` at the end, or a missing receipt fail the turn. C1 create the missing runner-denied names as empty folders before the `before` snapshot (strict drift check kept). C2 one sandboxed cleanup of the scratch `TEMP` as the cycle's last sandboxed launch (pytest 9.2.0 makes every basetemp `0o700`, so `--basetemp` cannot help); host `clean_scratch` still runs and still fails the turn on a leftover.
+- **Finish line:** red-first tests for B1, B2, C1, C2 fail on `f2773b70` and pass after; the affected agy test set passes; 4-8 mutants killed; ruff clean.
+
+### Research evidence
+| Claim | Class | Source |
+|---|---|---|
+| Every deny receipt of T2 has `step -1`, `conversation_id None` (deny raised at `check_input` before the bind) | source-verified + experiment | `hooks/agy_guard.py` (old :459-480, :958-965); T2 receipts per `wave1-diag.md` B |
+| `subagent` step keys: common + `tool_name`, `subagent_info` {`subagents`: [{`type_name`,`role`,`initial_prompt`}]}; ERROR adds `duration_seconds`; states ACTIVE, ERROR | experiment | `runs/matrix/raw/T2/job/001.jsonl` L35-36 (read verbatim) |
+| Codex creates the missing runner-denied names as empty folders | experiment (Codex source not verified) | `wave1-diag.md` C3 (T3 mtimes, exact set) |
+| pytest 9.2.0 makes basetemp, `pytest-of-<user>` and every `mktemp` dir with `mkdir(mode=0o700)` | source-verified | `.venv/Lib/site-packages/_pytest/tmpdir.py:141, 162, 198, 208, 212` (pytest-9.2.0.dist-info) |
+| CPython 3.12.10 on Windows: `mkdir(0o700)` gives an owner/SYSTEM/Administrators protected DACL | documented (CVE-2024-4030), primary page not re-read | `wave1-diag.md` C3; `docs/note` entry pending |
+
+### Changes
+- **B1** `hooks/agy_guard.py` `check_input(..., row=None)`: after the envelope (object, contract keys, event, cwd, workspace paths) and identity (conversation canonical and matching, step, call id) checks it binds `step`, `call_id`, `conversation_id`, `tool` into the receipt, then checks the call shape, tool name and arguments. `_decide_and_receipt` passes the row; allow and deny use this one path (PM note: a later allowed tool binds the same way). Audited early refusals: size, unparsable JSON, envelope and identity stay unbound (no trusted identity, or an agy protocol change that must fail the turn); every tool-content refusal is now bound; everything after `check_input` (pin, hook file, locks, `decide`) was already bound.
+- **B2** `agy_backend.py`: `STEP_SHAPES["subagent"]`, `SUBAGENT_INFO_KEYS`, `SUBAGENT_KEYS`; `step_shape_problem` checks the inner shape; `parse_stream` records `subagents[index]` (never a tool step); `verify` admits it only with a bound pre deny receipt of the same tool, and fails on DONE, an allow or missing receipt, a non-empty last `subagents`, a PostToolUse, or an index shared with a tool step.
+- **C1** `runner_denied_names(cfg)` (shared with `resolve_test_runner`) and `make_deny_placeholders(wt, names)` before the `before` snapshot in `test_cycle`. Pre-creating was chosen over tolerating new empty folders in `manifest_drift`: the tolerant variant would hide a test that creates an empty `.git`/`.codex`/`sitecustomize.py` folder, while pre-creation keeps every write into or over a placeholder visible (test `test_a_write_into_a_placeholder_still_drifts`).
+- **C2** `clean_tmp_in_sandbox`: the cycle's last sandboxed launch (admitted prefix, interpreter pin `-B -I -S -c SCRATCH_CLEAN_LOADER <hex code> <TEMP>`, rechecked first; skipped with a problem when TEMP was relinked), after any outcome except an interrupt. It runs once a sandboxed process may have run (from the probe on). A non-zero exit, a timeout, an unproven containment or a launch error is a problem, and a drain failure sets `DRAIN_STATE`. The host `clean_scratch` (`cli_worker.py:2957`, unchanged) still runs afterwards and still fails the turn on a leftover. `--basetemp` was rejected: pytest uses `0o700` for it too (`tmpdir.py:198`). The fix is in `agy_backend.py`, not `cli_worker.py`, because only `test_cycle` holds the launch form and environment.
+- Tests: new `tests/test_agy_live1.py` (23); `test_agy_build.Build` gains the labelled `SCRATCH_RUNNER` double (runs the real payload unsandboxed).
+
+### Configuration impact and audit
+| Value | Class | Config / test |
+|---|---|---|
+| `subagent` shape, `SUBAGENT_INFO_KEYS`, `SUBAGENT_KEYS` | protocol-bound (measured agy 1.5.18) | malformed-variant tests |
+| `SCRATCH_CLEAN_CODE`, `SCRATCH_CLEAN_LOADER` | protocol-bound | payload tests (real run) |
+| `SCRATCH_RUNNER` | test-only seam | `Build.scratch_double` |
+| Cleanup timeout | configurable: reuses `agy.test_timeout_seconds` (existing row, no new key) | existing sweep |
+| Placeholder names | derived from `write_protected_names` (existing row) | C1 tests |
+No new profile key, no `src/` change, so no example-profile, override or refusal row is added. `policy_sha256` inputs are unchanged. `tool_sha256` changes: the record pins `agy_backend.py` and `hooks/agy_guard.py`.
+
+### Checks
+- Red-first on `f2773b70` bytes (scratch copy): `15 failed, 8 passed, 1 error`. The 8 passes are regression guards that hold on both versions (unbound identity ×4, malformed variants ×3, placeholder write drifts). The error is a teardown artifact of the copy location (conftest expects `<root>/tests/protected_names.py`).
+- Final bytes: `test_agy_*.py`, `test_cli_worker_agy.py`, `test_no_window.py`: `868 passed, 6 skipped in 149.00s`.
+- Mutants (scratch copy), all 8 killed: M1 no bind-first, M2 bind without tool, M3 subagent DONE ignored, M4 subagent left ignored, M5 allow receipt admitted, M6 no placeholders, M7 no sandboxed cleanup, M8 cleanup rc ignored. M0 on the copy: `23 passed` (plus the same copy-only teardown error).
+- `ruff check`: "All checks passed!"; `ruff format --check`: "4 files already formatted". Two comment-only edits came after the test run, and lint was re-run on them.
+- **not_run:** mypy (the guard blocked the computed command, and it was not retried); any live agy, Codex or sandbox run (out of scope). The cross-user `0o700` delete by the real sandbox user is an assumption until the PM's rerun. Hypothesis: none added (no new parser grammar; the shape check is a fixed key set).
+- **PM note (exit codes):** no fix relies on an agy-relayed exit code. The test steps and the cleanup run host-side through `run_contained` (`agy_backend.py` `run_test_step`, `clean_tmp_in_sandbox`), and only 0 versus non-zero is read. B1 and B2 read receipts and stream states, never an exit code.
+
+### Noticed, not done
+- `docs/note` entries for the `subagent` shape and the CVE-2024-4030 DACL (docs at acceptance).
+- `agy_probe.py:590` checks denied-tool DONE only on `parsed["steps"]`, not on `subagents` (`verify` covers it).
+- If the pinned `PATHEXT` held `.PY`, `refuse_loader_files` would refuse the Codex-made `pytest.py` folders (pre-existing; unchanged by C1).
+- The leftover `mxt3/.../pytest-of-ADMIN` still needs an elevated shell or the sandbox user.
+
+### Labels
+- **Current status:** B1, B2, C1, C2 fixed, uncommitted in `agyfix4`; the affected set is green.
+- **What was already done:** root causes from `wave1-diag.md`, red-first tests, fixes, 8 mutants, lint.
+- **What the next agent must do:** review the delta; the PM re-measures the `tool_sha256` pins, re-bootstraps the record and reruns the whole matrix. That rerun measures whether the sandbox user deletes `pytest-of-*`.
+- **What must not be repeated:** `--basetemp` as a C2 fix (also `0o700`); tolerating empty new folders in `manifest_drift`.
+
+### Review 6 fixes (of `bd346e3f`: agy security FAIL F1-F5, Sonnet PASS with two P3)
+- **F1 (P1):** `SCRATCH_CLEAN_CODE` now decides link-ness from `os.lstat` only: `S_ISLNK`, or `FILE_ATTRIBUTE_REPARSE_POINT` in `st_file_attributes`, which catches every Windows reparse kind and does not need `DirEntry.is_junction`, so it holds on the 3.11 floor. A link is dropped as an entry (`unlink`, else `rmdir`) and never entered; only a plain folder is recursed into. `chmod` runs only when `st_nlink == 1`, otherwise the file is reported as left. The root must itself be a plain folder. Audit of the class in the changed files: the other `chmod`/`rmdir` calls in `agy_backend.py` (:1737, :1757, :1893, :1915, :1925, :1954, :1961, `remove_check_dir`) are unchanged code that acts on host-created files under existing identity checks, and none is recursive. `agy_guard.py` and the tests have none.
+- **F2 (P2):** a `subagent` step whose last state is not `ERROR` fails ("did not end in ERROR: fail open"), and a `tool_name` change within one step index fails. An empty `tool_name` is now malformed.
+- **F3 (P2):** `clean_tmp_in_sandbox` returns `(problems, containment)`, and `test_cycle` records `DRAIN_STATE` when the launch returns it. An interrupt during cleanup is caught as `BaseException`: when the drain failed, `NNN.tests.json` is written with `DRAIN_STATE`, as the test steps do, and the interrupt is re-raised.
+- **F4 (P3):** an unbound row counts as `untyped` by key (`TOOL_DATA_KEYS`, which includes `subagent_info`).
+- **F5 (P3):** named constants `MAX_CALL_FIELD` (guard, protocol-bound parser limit), `SCRATCH_CLEAN_LOG` (artifact-bound) and `SCRATCH_CLEAN_SAID` (safety-bound report bound). `scratch_double` asserts `timeout == test_timeout_seconds`.
+- **Sonnet P3:** the cleanup timeout stays `agy.test_timeout_seconds`. It is the configured bound of one sandboxed launch of this cycle and pays the same sandbox start; a separate source constant would be a hidden deployment value (AGENTS section 5), and a new profile key would change the profile and the digest. The test now uses the measured `invoke_subagent` keys `Prompt`, `Role`, `TypeName`.
+- **Audit rows added:** `TOOL_DATA_KEYS` (protocol-bound), `MAX_CALL_FIELD` (protocol-bound), `SCRATCH_CLEAN_LOG` (artifact-bound), `SCRATCH_CLEAN_SAID` (safety-bound), test shims `PY311_SCANDIR`/`REPARSE_TWIN` (test-only). No profile key changes.
+- **Checks:**
+  - Red-first on `bd346e3f` bytes (scratch copy): the 10 new tests give `10 failed`. They are: junction without `is_junction` (Windows), portable reparse twin, linked root, hard-linked read-only file, ACTIVE end ×2, rename, missing tool name, returned drain, interrupted drain.
+  - Mutants, 6 of 6 killed: R1 reparse flag ignored, R2 hard-link chmod, R3 root unchecked, R4 ACTIVE end admitted, R5 rename admitted, R6 returned drain dropped. M0 on the copy: `33 passed` plus the known copy-location teardown error.
+  - Final bytes: affected set `878 passed, 6 skipped in 148.81s`.
+  - `ruff check`: "All checks passed!"; `ruff format --check`: "4 files already formatted".
+  - mypy, through `test_slot.py`, on `agy_backend.py` and `hooks/agy_guard.py` (win32): "Success: no issues found in 2 source files".
+- **not_run:** mypy on linux and whole-repo mypy (one platform as the brief allows); any live sandbox run, including the cross-user `0o700` delete, which the PM's rerun measures.
+- **F2 class closed (PM follow-up):**
+  - The rule: `parse_stream` keeps, per step index and for every step type, the first `tool_name` its updates carried. A different name, or a missing name where there was one, goes into `renamed`, and `verify` fails the turn with "step N changed its tool name between updates". The subagent-only flag was removed.
+  - Red-first twin (the rule's report removed): `test_a_tool_step_that_changes_its_tool_name_fails_the_turn` (read_file then write_file at step 7) fails. The review-6 bytes were not saved separately, so the twin stands in for them.
+  - Mutant R7 (the rule only for `subagent` steps): killed.
+  - Affected set: `879 passed, 6 skipped in 154.54s`.
+  - `ruff check`: "All checks passed!"; `ruff format --check`: "4 files already formatted".
+  - mypy (through `test_slot.py`, win32): "Success: no issues found in 2 source files".
+
+### Review 7 fixes (of `ac2cfb65`: agy security FAIL M1-M3, Sonnet PASS)
+- **M1:** one end rule, `end_problem`, for `tool` and `subagent` steps, based on the PM's measurement of the live T2 and T3 streams (allowed steps end DONE, denied steps end ERROR, none ends ACTIVE). A denied step must end in ERROR ("did not end in ERROR: fail open"). An allowed step must not end ACTIVE ("still ACTIVE at the end of the turn: fail open"). An allowed step that ends ERROR is a tool error and is admitted.
+- **M2 (the smaller sound fix):** the sandboxed cleanup is skipped whenever `DRAIN_STATE` is recorded; the turn fails, and the host `clean_scratch` reports any leftovers. The invariant comment in `test_cycle` cites the path that proves no writer is alive when the cleanup runs:
+  - every earlier sandboxed launch ended with its Job verified empty by `run_contained`; the probe goes through `contained_runner` and each step through `run_test_step`, otherwise DRAIN is recorded;
+  - the agy turn before the cycle is drained the same way;
+  - links the test code left are static and are caught by the payload's `lstat`;
+  - agy's file tools cannot create links (`agy_guard.check_path` refuses a link or reparse component).
+
+  Handle-anchoring through `anchored_fs.py` was rejected: it would load an unpinned host module inside the `-I -S` sandbox payload.
+- **M3:** `persist_drain`, the one unwind path, is used by the main cycle and by one wrapper around the cleanup and the drift check. On any `BaseException`, a recorded drain failure (`drained(record)`) or a noted one writes `NNN.tests.json` with `DRAIN_STATE` and adds `DRAIN_NOTE` to the exception.
+- **M3 class audit:**
+  - `contained_runner` and `query_runner` now raise through `contained_error`, which carries `DRAIN_NOTE` on a drain failure.
+  - `codex_backend.startup_check` turns the runner's OSError into a refusal that drops the note, so `contained_runner` exposes `states` and `test_cycle` records DRAIN from them (`codex_backend.py` unchanged).
+- **Also:** `REPARSE_TWIN` now uses `or 0`.
+- **Audit:** no new literal outside messages; `end_problem`, `drained`, `persist_drain` and `contained_error` are logic only. No profile key changes.
+- **Checks:**
+  - Red-first on `ac2cfb65` bytes (scratch copy): the 8 new tests give `8 failed`. They are: end rule ×3, cleanup refused after a drain, unnoted interrupt after a drain, probe drain behind the refusal, runner note ×2.
+  - One test double first interrupted the agy turn's own `manifest_drift`. It was fixed to interrupt only the cycle's call, then re-checked: green on the fix, failing on `ac2cfb65`.
+  - Mutants, 5 of 5 killed (re-run after the test fix): N1 deny end rule removed, N2 allow-ACTIVE rule removed, N3 cleanup after a drain, N4 persist only when noted, N5 probe states ignored.
+  - Final bytes: affected set `887 passed, 6 skipped in 159.34s`.
+  - `ruff check`: "All checks passed!"; `ruff format --check`: "4 files already formatted" (and "1 file already formatted" after the last test edit).
+  - mypy (through `test_slot.py`, win32) on `agy_backend.py` and `hooks/agy_guard.py`: "Success: no issues found in 2 source files". The source did not change after this run; only the test did.
+- **not_run:** mypy on linux; any live run.
+- **Noticed, not done:** `codex_backend.startup_check` could keep the cause's notes in its `refuse` (it is outside this delta, and the host-side `states` read covers it).
+- **Current status:** F1-F5 and both Sonnet P3 fixed, uncommitted on top of `bd346e3f`. **Next:** re-review of the delta, then the PM re-pins and reruns the matrix. **Do not repeat:** `DirEntry` methods for link tests in the payload.
+
+## Fix round 5 (drain ledger; review 8 agy F1-F4, Sonnet P2 + P3; R-034, R-040; decisions 557, 559, 575)
+
+### Pre-mortem (3 ways the ledger could fail open) and the guard against each
+1. A launch outside any active ledger. Guard: `run_contained` records every launch into the process's active ledger itself, so no caller or runner can skip it. `run_agy_turn` begins `NNN.drain.json` before the turn's first file, and the admission begins `admission.drain.json` before its queries. `send` requires both ledgers to exist. The residual: a launch that does not go through `run_contained` (none in the turn path; audit below).
+2. An unbalanced ledger erased or overwritten. Guard: a turn ledger carries an existing file's launches (`carry=True`), and the admission ledger carries them on `send` (already checked as balanced) and is cleared only on `start` (a new worker, as `retire` documents).
+3. `verified` written without a proven drain. Guard: `ledger_verify` runs only after `_win_teardown` returns True, on both the normal and the unwind path. POSIX: only after `killpg` succeeded (or found no group) and the leader was reaped. The in-memory copy changes only after `os.replace`.
+
+### Research evidence
+| Claim | Class | Source |
+|---|---|---|
+| The installed interpreter is CPython 3.12.10 (win32, MSC v.1943, 64-bit) | experiment | `.tmp/T-AGYMATRIX-r5/probe_os.py` output |
+| `os.replace` overwrites an existing file in one rename; it is atomic on one volume (POSIX requirement); on Windows the docs promise the overwrite, not atomicity | documented (docs.python.org `os.replace`, primary page not re-read: no network allowed) + experiment (overwrite seen) | probe; docstring "Rename a file or directory, overwriting the destination." |
+| `os.replace` onto a file another handle holds open fails with `PermissionError` on Windows | experiment | probe (matches `cli_worker.py:56`) |
+| `os.fsync` on a file fd works on Windows (documented: calls `_commit`) | documented (not re-read) + experiment | probe |
+| `os.open` on a folder fails on Windows (`PermissionError` 13), so there is no folder fsync there | experiment | probe |
+
+### Changes
+- **Ledger** in `agy_backend.py`: `write_durable` writes a temp file, fsyncs it, `os.replace`s it, and fsyncs the folder on POSIX. Also `DrainLedger` (`start`/`verify`/`balanced`), `begin_ledger`/`end_ledger`/`active_ledger`, `ledger_start`/`ledger_verify`, the strict `read_ledger` (missing, unreadable, truncated or malformed refuses) and `ledger_unbalanced`.
+- **`run_contained`:** on Windows, the `started` entry is written inside the `try` before `_win_spawn`, and `verified` only after `_win_teardown` returns True (both paths). On POSIX, `started` is written before `Popen`, and `verified` follows `killpg` (no `PermissionError`) and `proc.wait()`. `DRAIN_NOTE` stays as a diagnostic.
+- **`refuse_after_drain`:** the gate is the newest turn's ledger (the highest ASCII `NNN` prefix in the job folder) plus `admission.drain.json`. Each must exist, parse with exact keys and hold only `verified` launches, or `send` refuses with the reason. The registry `last_agy_containment` (checked first) and the newest `NNN.tests.json` are kept as extra refusals.
+- **`test_cycle`:** the sandboxed cleanup runs only when the active ledger is balanced. An unbalanced ledger at the end adds a problem and the diagnostic `containment` `drain_unverified`. `NNN.tests.json` is written through `write_durable`.
+- **F4 (P3):** the M2 comment now cites the `run_command` pytest prefix, explains that its links are static because the agy turn's Job was drained (a verified ledger entry), and keeps the `check_path` point.
+- **`cli_worker.py`:** `run_agy_turn` is a wrapper that begins the turn ledger and ends it in a `finally`; the body moved to `_agy_turn`, and the auto-fix recursion begins its own ledger. The admission begins its ledger before `turn_gate`/`check_version` and ends it in a `finally`.
+- **Deleted as redundant:** `persist_drain`, `drained`, `contained_runner.states` and the probe `states` read; the `drain_noted` branches in `test_cycle`; the `last_agy_containment` writes on exceptions in `launch_turn` and around `test_cycle`; the BaseException unwinds in `test_cycle`.
+- **Caller audit:** every launch goes through `run_contained`, so it is recorded automatically:
+  - `codex_backend.startup_check` and `codex_hooks.check_version` get runners; their dropped notes are harmless now.
+  - `usage_snapshot.antigravity_snapshot` swallows the error, but the turn ledger keeps it; the after-turn query blocks the next `send`.
+  - `matrix_environment` runs through `turn_gate` (turn or admission ledger).
+  - `launch_turn` uses the turn ledger.
+  - `agy_contain.py` runs inside the sandbox, inside the turn Job; it has no ledger and its exit status is the gate.
+  - `agy_probe.py` is a PM tool, not a worker turn; no ledger is active there.
+  - None of these files changed apart from `agy_backend.py` and `cli_worker.py`.
+- **Sonnet P3 (recorded, unchanged):** the `run_command` end rule of `end_problem` has not been measured live; no `run_command` stream exists under `runs/`. The PM's live matrix measures it.
+- **Behaviour change (fail closed):** a worker whose newest turn predates this change has no ledger, so `send` refuses and the worker must be retired. On POSIX, a `Popen` that fails leaves `started` behind, so `send` refuses.
+- **Tests:**
+  - `test_agy_live1.py`: the interrupt at each ledger boundary × 4 launch kinds, a verified launch plus an interrupted teardown × 4, the second interrupt during unwind, an interrupt with a failed teardown, `TimeoutExpired` with a failed drain, a missing/truncated/malformed ledger × 4, a normal allowed turn, the cleanup launch left unverified, and the probe refusal/timeout/interrupt in `remove_check_dir` × 3.
+  - Old record-based tests moved to ledger evidence: their doubles now leave the entry `started`. They are in `test_agy_live1.py`, `test_agy_build2.py` (×3) and `test_agy_review2.py`.
+
+### Configuration audit (new literals)
+| Literal | Class | Test |
+|---|---|---|
+| `DRAIN_LEDGER` `.drain.json`, `ADMISSION_LEDGER` | artifact-bound | missing/truncated ledger tests |
+| `LEDGER_KEYS`, `LAUNCH_KEYS`, `LAUNCH_STARTED`/`LAUNCH_VERIFIED` | protocol-bound (the ledger's own format) | malformed-ledger cases |
+| `.tmp` suffix of `write_durable` | artifact-bound | boundary tests |
+| `BOUNDARIES`, `KINDS` (tests) | test-only | n/a |
+No profile key, no `policy_sha256` input. `tool_sha256` changes, because the record pins `agy_backend.py` and `cli_worker.py`.
+
+### Checks
+- Red-first on the `43dce8b9` sources (scratch copy, new tests): `11 failed, 20 errors`.
+- Mutants (scratch copy, 2.6 MB), 8 of 8 killed: M1 no write-ahead, M2 verify before teardown, M3 unwind verifies unproven (killed only after adding `test_an_interrupt_with_a_failed_teardown...`; it survived the first run), M4 admission ledger ignored, M5 missing admitted, M6 cleanup gate without balance, M7 turn ledger never ended, M8 oldest turn checked. M0: `30 passed, 2 errors` (the known copy-location teardown errors).
+- Affected set (`test_agy_*.py`, `test_cli_worker*.py`, `test_codex_hook_probe.py`, `test_codex_hooks.py`, `test_no_window.py`): `1733 passed, 7 skipped in 257.19s`. One test was added afterwards and a `read_ledger` typing fix followed, then `test_agy_live1/build2/review2`: `202 passed in 36.74s`.
+- `ruff check`: "All checks passed!"; `ruff format --check`: "already formatted" for all 5 changed files.
+- mypy (through `test_slot.py`, win32) on `agy_backend.py` and `cli_worker.py`: 2 errors, both in `cli_worker.py`:
+  - `:1114` "Cannot infer type of lambda" is the same line on `43dce8b9`;
+  - `:1573` is the same lambda kind, 2 lines up from the old position after the `launch_turn` edit (not re-checked on old bytes).
+  - `agy_backend.py` is clean.
+- **not_run:** mypy on linux; POSIX ledger tests (skipped branch); any live run; usage_snapshot tests (they import no changed module).
+
+### Labels
+- **Current status:** review 8 F1-F4 and the Sonnet P2 are fixed by the ledger; the Sonnet P3 is recorded. Uncommitted on `43dce8b9`.
+- **What was already done:** the design, red-first, 8 mutants, the affected set, lint and mypy.
+- **What the next agent must do:** review the delta. The PM re-pins `tool_sha256`, retires the existing live agy workers (they have no ledger) and reruns the matrix.
+- **What must not be repeated:** exception notes or `NNN.tests.json` as the drain gate.
+- **Noticed, not done:** the agy launch and the test cycle still start while the turn ledger is already unbalanced (only cleanup and `send` are gated). A concurrent `start` could clear an admission ledger another admission is writing (race).
+
+### Review 9 fixes (of `2465736d`: Sonnet FAIL F1 P2, F2 P3, F3 P3)
+- **Root cause and class (S31):** the gate read one ledger (the newest) and one active pointer, so any chain of ledgers could hide an earlier unbalanced one. The fix makes the gate a pure function of every ledger of the worker:
+  - `DrainLedger.outer`: `begin_ledger` links the ledger active at that moment, `end_ledger` restores it, and `balanced()` covers the whole chain.
+  - One shared check, `drain_problem(session, job_dir)`, is used by `refuse_after_drain` (`send`) and by the auto-fix turn in `cli_worker._agy_turn`. The auto-fix check runs after the after-turn usage query and before the registry save. On a reason, the turn is `error` with "auto-fix turn refused: ...", and no N+1 turn starts.
+  - `drain_problem` admits only when:
+    - every `NNN.drain.json` of this worker is whole, bound and balanced;
+    - the newest turn number in the folder has a ledger of this worker;
+    - `admission.drain.json` exists and is bound and balanced.
+  - Any ledger that cannot be read refuses, whoever wrote it.
+- **Audit of one-ledger readers:**
+  - `test_cycle` uses `active_ledger().balanced()`, which now covers the chain.
+  - `ledger_unbalanced` (used only by tests) reads one file.
+  - No other reader exists.
+- **F2:** each ledger records `scope` (`turn NNN` from its own file stem, or `admission`) and `session`. A scope that differs from the file name refuses. A turn ledger of another session is skipped as an earlier worker's (cleared by `retire`), but it refuses when it is the newest turn.
+  - The admission ledger's session is `""` on `start`, because a new worker gets its session id only after the admission; it is bound by name only.
+- **F3:** the normal-turn test wraps `SANDBOX_RUNNER`, `SCRATCH_RUNNER` and `run_test_step` in a labelled process double. It runs one real child that exits 0 through `run_contained`, then gives the inner double's answer. The test asserts that the ledger holds at least those 3 real launches, all `verified`, and that `send` admits.
+- **Harness:** `test_cli_worker_agy.World.turn` writes the admission ledger `agy_gates` leaves, because the harness starts the turn directly. Without it, the new auto-fix check refused the auto-fix tests.
+- **Audit (new literals):**
+
+  | Literal | Class |
+  |---|---|
+  | `LEDGER_KEYS` (+`session`) | protocol-bound |
+  | `ADMISSION_SCOPE`, `TURN_SCOPE` | protocol-bound (scope bound to the file name) |
+
+  No profile key changed.
+- **Checks:**
+  - Red-first on the `2465736d` sources (scratch copy, the ledger tests): `10 failed, 6 passed, 21 errors`.
+  - Mutants, 5 of 5 killed: R1 `end_ledger` drops the outer, R2 `balanced` ignores the chain, R3 no auto-fix gate, R4 scope unchecked, R5 only the newest counted. M0: `35 passed, 2 errors` (the known copy-location teardown errors).
+  - Affected set (`test_agy_*.py`, `test_cli_worker*.py`, `test_codex_hook_probe.py`, `test_codex_hooks.py`, `test_no_window.py`): `1739 passed, 7 skipped in 253.87s`. A comment line in the harness moved after this run.
+  - `ruff check`: "All checks passed!"; `ruff format --check`: "5 files already formatted" (plus `test_agy_build2.py` "already formatted" earlier).
+  - mypy (through `test_slot.py`, win32): the same 2 pre-existing lambda errors in `cli_worker.py` at `:1114` and `:1573`; `agy_backend.py` is clean.
+- **not_run:** mypy on linux; the POSIX ledger branch; any live run.
+- **Labels:**
+  - **Current status:** F1-F3 fixed, uncommitted on `2465736d`.
+  - **Next:** re-review the delta.
+  - **Do not repeat:** a gate that reads only the newest ledger, or an `end_ledger` that clears the outer ledger.
+
+### Review 10 fixes (of `1cec3463`: agy Carbon FAIL F1-F3 P2, F4 P3; Sonnet PASS, P3 docstring)
+- **Root cause (PM, S31):** the gate decided from a subset of ledgers chosen by owner and turn, and some launch points were not behind it. The fix makes one rule hold everywhere:
+  - (a) An unverified entry is never skipped or overwritten. `begin_ledger` refuses to replace a ledger that holds one or cannot be read, for every scope and `carry` value. `drain_problem` no longer skips a ledger by `session`.
+  - (b) One gate, `drain_problem(job_dir, workspace, *, session, send)`, refuses while any ledger of the name's folder, or of any job folder whose recorded `workspace` resolves to the same worktree (`same_path`), holds an unverified launch, cannot be read, or is misbound. `send=True` adds positive evidence: the newest turn's ledger exists and belongs to this worker, and the admission ledger exists.
+  - The gate runs at `start` (`agy_gates`), `send` (`refuse_after_drain`, ledger first), the agy launch right after the before-query, the sandboxed cleanup (`test_cycle`), and the end of every turn whatever `again` is (so also before the auto-fix turn).
+  - A turn that hits the gate ends as `error`, and the registry records `last_agy_containment` `drain_unverified`. Before the launch, the turn finishes the hook file, saves the status `error drain_unverified` and raises.
+  - (c) `cli_worker.py drain-clear --name W --reason TEXT` (PM only) calls `agy_backend.clear_drain`. For every unverified launch it proves the launcher (`owner` PID, now recorded per launch) is gone. On Windows the Job's last handle then closed, and KILL_ON_JOB_CLOSE ended every member (Job semantics: documented, primary page not re-read). It also proves the child PID (recorded right after spawn; Windows) or its process group (POSIX, `killpg(pid, 0)`) is gone.
+  - `pid_gone` treats only ERROR_INVALID_PARAMETER or an exit code as gone. Access denied, such as a process of the sandbox user, is no proof. `cli_worker.pid_alive` was not reused because it reads access denied as "gone".
+  - Once proven, the ledgers move to `JOBS/W/drain-archive/<UTC>/` with `reason.json`; otherwise it refuses and clears nothing. `retire` refuses on an unverified ledger, even with `--force`, until `drain-clear` has run. After a clear, `send` still refuses (no newest-turn ledger), so the worker is retired.
+- **F1:** `main` checks the live worker under `RegistryLock` and creates the new session id before `agy_gates`; the entry later uses that id. A `start` can no longer wipe a ledger (rule a).
+- **F4:**
+  - `begin_ledger` failing in `run_agy_turn` now calls `mark_error`.
+  - `write_durable` uses a `<name>.<pid>.<uuid>.tmp` temp file, which is removed on failure.
+  - It retries `os.replace` on `PermissionError` with `cli_worker.save`'s bound (`REPLACE_ATTEMPTS` 40 × 0.05 s, mirrored).
+- **Sonnet P3:** the docstrings now say that `retire` keeps the ledgers and only `drain-clear` archives them.
+- **Ledger format:** `LEDGER_KEYS` adds `workspace`. `LAUNCH_KEYS` adds `owner` and `pid`, each a positive int; `pid` may be null.
+- **Audit (new literals):**
+
+  | Literal | Class |
+  |---|---|
+  | `REPLACE_ATTEMPTS`, `REPLACE_WAIT_SECONDS` | protocol-bound (mirrors `cli_worker.save`) |
+  | `DRAIN_ARCHIVE` | artifact-bound |
+  | `PROCESS_QUERY_LIMITED`, `ERROR_INVALID_PARAMETER`, `STILL_ACTIVE` | protocol-bound (Win32) |
+  | `DEAD` (tests) | test-only |
+
+  No profile key changed.
+- **README:** the Antigravity section gains "Drain ledger": what blocks, and how the PM clears it (`drain-clear`, then `retire`).
+- **Tests (`test_agy_live1.py`):**
+  - every ledger of the name counts whatever its owner;
+  - another worker on the same worktree blocks the gate, and another worktree does not;
+  - `begin_ledger` never replaces an unverified ledger ×2;
+  - `drain-clear` both ways: a live launcher refuses, a blank reason refuses, and a proven one is archived;
+  - `retire --force` refuses until `drain-clear`, then passes;
+  - the before-query failure stops the agy launch, and the after-query failure fails a passing turn (×2).
+  - Existing tests were adapted to the PID write: the boundaries now cover write 2 (PID, drain still verified) and write 3, and the second-interrupt test uses write 3. They were also adapted to the 4-item `read_ledger` and the new messages.
+  - `test_agy_build2.py` gains the `verified_ledgers` fixture.
+  - **Not covered:** the `main` ordering of F1 (the live-worker pre-check) has no own test.
+- **Checks:**
+  - Red-first on the `1cec3463` sources (scratch copy, the 9 new test cases): `9 failed, 2 errors`.
+  - Mutants, 6 of 6 killed: S1 `begin_ledger` replaces an unverified ledger, S2 other worktrees ignored, S3 no gate before the agy launch, S4 turn-end gate only when `again`, S5 `drain-clear` skips the owner, S6 `retire` ungated. M0: `9 passed, 2 errors` (copy-location teardown).
+  - Affected set (`test_agy_*.py`, `test_cli_worker*.py`, `test_codex_hook_probe.py`, `test_codex_hooks.py`, `test_no_window.py`): `1750 passed, 7 skipped in 268.17s`. After that run, one `# type: ignore` was added on `os.killpg` for mypy on win32; `test_agy_live1.py` then gave `83 passed`.
+  - `ruff check`: "All checks passed!"; `ruff format --check`: "5 files already formatted".
+  - mypy (through `test_slot.py`, win32): only the 2 pre-existing lambda errors (`cli_worker.py:1114`, `:1573`); `agy_backend.py` is clean.
+- **not_run:** mypy on linux; the POSIX `group_gone`/`killpg` branch (Windows host); any live run; a live check that Job members really end once the launcher dies (documented semantics, not measured here).
+- **Labels:**
+  - **Current status:** F1-F4 and the Sonnet P3 are fixed, uncommitted on `1cec3463`.
+  - **Next:** re-review the delta. An old-format ledger reads as malformed and blocks every worker; `drain-clear` and `retire` refuse it too (review 11 Sonnet F1). Since review 11 the PM clears it with `drain-clear --name <w> --reason ... --unreadable`, then retires the worker.
+  - **Do not repeat:** skipping a ledger by owner or session; `pid_alive` as proof that a process is gone.
+- **Noticed, not done:** a malformed ledger in any job folder blocks every workspace gate; `drain-clear` handles only its own name's folder.
+
+### Review 11 fixes (of `88e380d3`: agy FAIL F1-F3 P2, F4 P3; Sonnet FAIL F1 P2, F2-F3 P3; decisions 579, 582)
+- **Root cause (PM, S31):** admission and clearing decided from state not taken atomically (F2) or not fully proven (F1, F3, Sonnet F1).
+- **Bug-class audit (changed path), all checked:**
+  - Ledger writes: `DrainLedger._store` through `start`/`spawned`/`survived`/`verify`; `begin_ledger`; `clear_drain`'s `reason.json`.
+  - Ledger reads: `read_ledger` (now with the read retry) through `_bound_ledger`/`unverified_launches`, `begin_ledger`, `ledger_unbalanced`, `drain_problem`, `clear_drain`, `_loose_pids`.
+  - Clears: only `clear_drain` moves ledgers (`drain-clear`); `retire` keeps them.
+  - Admission points: `main` start/send (claim, then `agy_gates`: `refuse_after_drain` or the start `drain_problem`, then `begin_ledger`), the agy launch gate (`cli_worker.py` before-query), the sandboxed cleanup (`test_cycle`), the host scratch cleanup (new gate), the turn-end/auto-fix gate, `retire`, `drain-clear`.
+  - Workspace comparisons: `drain_problem` is the only one (`same_path` elsewhere compares pins, not ledgers).
+- **agy F1:**
+  - Change: when `_win_drain` fails, it queries `JobObjectBasicProcessIdList` (`_win_job_pids`, the layout and bound of `hooks/agy_guard.py`) before `CloseHandle(job)`, and writes `survivors` (PIDs, or `"unknown"` on a failed or truncated query) into the launch entry.
+  - `clear_drain` refuses while a survivor is not `pid_gone`, or while survivors are `"unknown"`.
+  - `survivors` is an optional key, so review-10 ledgers stay readable.
+  - Crash before `_win_drain` (no survivors): the owner/pid proof stands. Review 11 measured it (Sonnet probe, Windows): the Job has KILL_ON_JOB_CLOSE, and killing the real launcher ended both the child and a sleeping grandchild. No reboot gate.
+  - Residual: if the survivors write itself fails, the error propagates after the close and the entry stays `started` without survivors.
+- **agy F2:**
+  - Change: for an agy `start` or `send`, `main` runs every availability check and claims `busy` (`launcher_pid`, `launcher_created`, the concurrency cap) in the existing `RegistryLock` block before `agy_gates`. A gate failure (any exception) runs `mark_error(..., "error refused")`.
+  - A send whose backend changed between the unlocked read and the lock refuses. A `--matrix-bootstrap` send to a non-agy worker still refuses.
+  - The review-10 pre-check is subsumed and removed.
+  - Behaviour change: a refused agy `start` now leaves an `error refused` entry, which the PM retires.
+- **agy F3:** `drain_problem` resolves both sides with `os.path.realpath`. `retire` passes the worker's recorded `agy.workspace`.
+- **Sonnet F1:**
+  - Change: `drain-clear --unreadable` archives a ledger that cannot be read or has an old format.
+  - Conditions: the registry shows no live or UNKNOWN process of the worker, and every `owner`/`pid`/survivor PID still readable in its JSON is gone; survivors `"unknown"` refuses.
+  - `reason.json` records `unreadable: {name: reason}`. Without the flag it refuses and names the flag. The gate still fails closed everywhere until then.
+- **P3s:**
+  - `read_ledger` retries `PermissionError` up to `REPLACE_ATTEMPTS`.
+  - A missing `job_dir` holds no launch: `drain_problem(..., None)` returns None, and `clear_drain` returns None and creates nothing.
+  - The round-10 "Next" line was fixed.
+  - The host `clean_scratch` after `test_cycle` runs only when `drain_problem` admits; otherwise the problem reads "test scratch not cleaned (drain unverified)".
+- **Decision 582:** `MANUAL_CASES` adds `H11-net`; `test_agy_bootstrap.py` pins the exact set.
+- **Research evidence:**
+
+  | Claim | Class | Source |
+  |---|---|---|
+  | `JobObjectBasicProcessIdList` (class 3), layout `assigned, listed, ULONG_PTR[]`; a NULL or explicit job handle; zero return = failure | documented (items 1-2) + assumption (layout, item 3), already used by the guard | N219; `hooks/agy_guard.py:558-574` |
+  | A truncated list (`assigned != listed`) or a failed query is treated as unknown, never empty | design (N219 item 2 leaves the too-small-buffer return open, so both are refused) | N219 item 2 |
+  | The real query on an empty Job returns `[]` | experiment (new test, Windows 11, CPython 3.12.10) | `test_the_real_job_query_lists_an_empty_job...` |
+  | Killing the launcher ends the Job's child and grandchild (KILL_ON_JOB_CLOSE) | experiment (review 11 Sonnet probe; not re-run here) | `review11-claude.md` check 3 |
+  | `ntpath.realpath` resolves links and junctions and returns the final path through `_getfinalpathname` (GetFinalPathNameByHandleW, long names); a missing tail goes through `_getfinalpathname_nonstrict` | source-verified (installed `Lib/ntpath.py` :609, :656, :705-741); docs page not re-read (no network) | CPython 3.12.10 |
+  | A junction alias of the worktree is the same workspace after realpath | experiment (new test, `_winapi.CreateJunction`) | `test_a_linked_alias_of_the_worktree...` |
+- **Audit (new literals):**
+
+  | Literal | Class |
+  |---|---|
+  | `SURVIVORS_KEY` `"survivors"`, `SURVIVORS_UNKNOWN` `"unknown"` | protocol-bound (the ledger's own format) |
+  | `MAX_JOB_PIDS`, `JOB_OBJECT_BASIC_PROCESS_ID_LIST` (reused from `agy_guard`) | protocol-bound (Win32) / bounded parser limit |
+  | `"error refused"` (existing status) | protocol-bound |
+  | `"H11-net"` in `MANUAL_CASES` | protocol-bound (case id; decision 582) |
+  | `--unreadable` | protocol-bound (CLI flag) |
+
+  No profile key, no `policy_sha256` input. `tool_sha256` changes (both pinned files changed).
+- **Tests (`test_agy_review11.py`, 13 cases, + `test_agy_bootstrap.py`):** a failed drain records survivors ×2 (queried before close) and a proven drain records none; the real empty-Job query and a failed query; `drain-clear` with a live, unknown or gone survivor; `main` claims busy before the gates, refuses a send beside a live launcher before any gate, and marks a gate refusal; a junction alias blocks, another worktree does not; `retire` refuses on another worker's ledger of its workspace, then passes; an old-format ledger blocks until `--unreadable` (a live recorded PID refuses); the read retry; a never-created job folder; the host cleanup both ways; one passing auto-fix chain (turns 001 and 002 verified, `send` admits).
+- **Checks:**
+  - Red-first on the `88e380d3` sources (scratch copy, 3.0 MB): 11 of the 13 new cases failed; the 2 that passed (the cleanup `[True]` case and the auto-fix chain) are regression guards. The manual-case test in `test_agy_bootstrap.py` also failed, and there was 1 copy-location error (corrected in review 12; the round-6 text said "12 failed").
+  - Mutants (scratch copy), 6 of 6 killed: N1 no survivor record (2 failed), N2 unknown survivors admitted, N3 gate refusal not marked, N4 alias unresolved, N5 retire without workspace, N6 unreadable PIDs unchecked (each 1 failed). M0: 13 passed, 1 error (copy location).
+  - Affected set on the final bytes (`test_agy_*.py`, `test_cli_worker*.py`, `test_codex_hook_probe.py`, `test_codex_hooks.py`, `test_no_window.py`): `1763 passed, 7 skipped in 266.59s`.
+  - `ruff check`: "All checks passed!"; `ruff format --check`: "4 files already formatted".
+  - mypy (through `test_slot.py`, win32): only the 2 pre-existing lambda errors (`cli_worker.py:1114`, `:1573`).
+- **not_run:** mypy on linux; the POSIX branches (Windows host); any live run; a live failed drain with a real survivor (only the query of an empty Job ran live).
+- **Labels:**
+  - **Current status:** review 11 agy F1-F4 and Sonnet F1-F3 are fixed, and decision 582 is applied; uncommitted on `88e380d3`.
+  - **What was already done:** the audit, red-first, 6 mutants, the affected set, lint and mypy.
+  - **What the next agent must do:** re-review the delta. The PM re-pins `tool_sha256` and clears old-format ledgers with `drain-clear --unreadable`.
+  - **What must not be repeated:** gates before the busy claim; comparing a resolved and an unresolved path; a drain-clear that ignores recorded survivors.
+- **Noticed, not done:** a failed survivors write leaves no survivors record (residual above).
+
+### Review 12 fixes (of `04102b3b`: agy FAIL F1-F2 P2, F3 P3; Sonnet PASS, 3 P3; decision 579, last round)
+- **Root cause (PM, S31):** `--unreadable` tried to prove liveness from bytes it could not parse. No parser of damaged bytes is sound, and a regex scan would be a hand-written rule (S36).
+- **Bug-class audit, all checked:**
+  - `_loose_pids`: removed; it had no other caller.
+  - `clear_drain`: one caller (`main` `drain-clear`), plus the tests.
+  - `recorded_processes` in `drain-clear`: now inside `drain_clear_registry_gate`.
+  - `recorded_processes` in `retire`: unchanged (UNKNOWN refuses without `--force`; the ledger gate refuses even with it).
+  - `drain_problem` callers: unchanged. `retire` now calls the split-out `drain_blocker`.
+- **agy F1:**
+  - Every ledger's bytes are first read with the retry. An `OSError` refuses, even with `--unreadable`.
+  - A ledger that reads but does not parse or validate (truncated, malformed, old format, misbound, malformed `survivors`, POSIX null `pid` in a bad file) is archived only with `--unreadable`, and only when `cli_worker.boot_time()` is later than the file's `st_mtime`. Otherwise it refuses with "a reboot clears it".
+  - `boot_time()` is the existing helper: Windows `GetTickCount64`; POSIX `/proc/stat` `btime`, with None (refuses) where neither exists. No profile key.
+  - `reason.json` records `booted`.
+  - Assumption: the wall clock was not set back across the reboot (a backward step only over-refuses).
+  - Review 13: the wall clock did not step forward after the write either. Windows `boot_time()` is now minus the uptime, so a forward step moves it later and could pass without a reboot. `GetTickCount64` resolution is about 16 ms. This is also documented in the `clear_drain` docstring.
+- **agy F2:**
+  - `drain_clear_registry_gate` runs on every `drain-clear` path. It refuses ALIVE, UNKNOWN, a damaged present `*_pid`, and a missing launcher PID while `busy`.
+  - New `--pid-checked` (CLI flag, the reviewer's fix) lifts all of these except ALIVE, after the PM checks the host. It never lifts the ledger's own proof. Without it, an UNKNOWN entry would deadlock against `retire --force`.
+- **agy F3:** in `_win_drain` the survivors record runs in the outer `finally` whenever the drain failed, and `CloseHandle(job)` runs in an inner `finally`.
+- **Sonnet P3s:**
+  - `retire` names the job folder that holds the blocking ledger (`drain_blocker` returns the folder name and the reason).
+  - New test: a successful `send` through `main` (the claim, then the real gates; `turns == 2`, idle after).
+  - The round-6 red-first count is corrected above.
+- **Audit (new literals):** `--pid-checked` (drain-clear) is protocol-bound (CLI flag); `"booted"` (`reason.json` key) is artifact-bound. No profile key, no `policy_sha256` input; `tool_sha256` changes.
+- **Tests (`test_agy_review11.py`, now 23 cases):**
+  - An unparsed ledger is cleared only after a reboot, for 4 byte kinds (old format, truncated after a live owner, bad survivors, null pid). Each kind refuses without `--unreadable`, refuses with an unknown or earlier boot, and is archived after a later one.
+  - A ledger whose bytes cannot be read is never cleared.
+  - The registry states alive, unknown, busy without PID and damaged PID all refuse; `--pid-checked` passes all but alive.
+  - An interrupt in the drain loop still records the survivors before the close.
+  - `retire` names `w2`.
+  - The successful `send` above.
+  - The round-6 old-format test was replaced by the reboot test.
+- **Checks:**
+  - Red-first on the `04102b3b` sources (scratch copy): 11 failed, 12 passed, 1 error (copy location).
+  - Mutants, 5 of 5 killed:
+    - P1 no reboot check (4 failed);
+    - P2 read error ignored;
+    - P3 UNKNOWN admitted;
+    - P4 busy without PID admitted;
+    - P5 survivors recorded only without an exception (the round-6 behaviour).
+    - P2-P5 each gave 1 failed. M0: 23 passed, 1 error.
+  - Affected set on the final bytes (`test_agy_*.py`, `test_cli_worker*.py`, `test_codex_hook_probe.py`, `test_codex_hooks.py`, `test_no_window.py`): `1773 passed, 7 skipped in 271.00s`.
+  - `ruff check`: "All checks passed!"; `ruff format --check`: "3 files already formatted".
+  - mypy (win32, through `test_slot.py`): only the 2 pre-existing lambda errors (`cli_worker.py:1114`, and `:1595`, the old `:1573` moved by the new function).
+- **not_run:** mypy on linux; the POSIX `btime` branch (Windows host); a live reboot; any live run.
+- **Labels:**
+  - **Current status:** review 12 agy F1-F3 and Sonnet P3 ×3 are fixed; uncommitted on `04102b3b`.
+  - **What was already done:** the audit, red-first, 5 mutants, the affected set, lint and mypy.
+  - **What the next agent must do:** re-review the delta. The PM re-pins `tool_sha256`. Old-format ledgers written before the last boot clear with `drain-clear --unreadable`; newer ones need a reboot.
+  - **What must not be repeated:** reading PIDs out of bytes that do not parse.
+
+### Review 13 fixes (of `0896cee7`: Sonnet PASS; agy FAIL P2 `--pid-checked` unrecorded, 3 P3; PM decision: remove the flag, approved reboot rule)
+- **Premise check (before coding):** what a reboot changes in the registry judgement (`cli_worker.py`):
+
+  | Registry state | After a reboot | Line |
+  |---|---|---|
+  | ALIVE with a recorded creation time | GONE (no process, or a reused PID with another start time) | `:704-707` |
+  | UNKNOWN because identity could not be read | GONE once the PID is free | `:702-703` |
+  | UNKNOWN because the recorded creation time is damaged | unchanged (returned before any process lookup) | `:734-735` |
+  | UNKNOWN legacy worker PID (no recorded time) | unchanged when a post-boot process reuses the PID (newer than `last_used`) | `:743` |
+  | NO_PID while `busy`, or a damaged PID | unchanged (registry bytes only) | `:730-732` |
+
+- **Change (PM-approved rule):**
+  - `--pid-checked` is deleted from `drain-clear`, with its parameter and branch, and its tests. `send`'s own pre-existing `--pid-checked` is untouched.
+  - `drain_clear_registry_gate(name, entry, booted)` still refuses ALIVE always. Every unjudgeable state (UNKNOWN, a damaged present `*_pid`, a missing launcher PID while `busy`) is admitted only when `boot_time()` is later than `turn_start_epoch(entry)` (`last_used`, written in the same update as `launcher_pid`). An unknown boot time, or a missing or unreadable turn start, refuses with "a reboot clears it".
+  - `main` reads `boot_time()` once and passes it to both the registry gate and `clear_drain`.
+- **P3s:**
+  - `clear_drain` takes the mtime from `os.lstat`. A link, a Windows reparse point (`FILE_ATTRIBUTE_REPARSE_POINT`) or any non-regular ledger refuses.
+  - `drain-clear` refuses a registry entry that is present but not an object.
+  - The no-forward-clock-step note sits beside the round-12 clock note above and in the `clear_drain` docstring.
+- **Audit (new literals):** none. `--pid-checked` (drain-clear) is removed; `stat.FILE_ATTRIBUTE_REPARSE_POINT` is protocol-bound (Win32, from the `stat` module). No profile key; `tool_sha256` changes.
+- **Tests (`test_agy_review11.py`, now 27 cases):**
+  - For damaged creation time, legacy worker, busy without PID and damaged PID: each refuses with an unknown or earlier boot and is admitted after a boot later than the turn start.
+  - An alive process refuses in every case.
+  - An unreadable or a missing turn start refuses even after a boot.
+  - A damaged registry entry refuses.
+  - A linked (junction) ledger refuses as not a regular file, and its target is untouched.
+  - The review-12 registry test was replaced.
+- **Checks:**
+  - Red-first on the `0896cee7` sources (scratch copy): 7 failed, 20 passed, 1 error (copy location). The alive case passes on the old bytes: it is a regression guard.
+  - Mutants, 3 of 3 killed:
+    - Q1 no boot-after-turn check (5 failed);
+    - Q2 no regular-file check (1 failed; the junction to a folder then fails as "cannot be read", so the message differs);
+    - Q3 non-dict entry admitted (1 failed).
+    - M0: 27 passed, 1 error.
+  - Affected set on the final bytes (`test_agy_*.py`, `test_cli_worker*.py`, `test_codex_hook_probe.py`, `test_codex_hooks.py`, `test_no_window.py`): `1777 passed, 7 skipped in 265.58s`.
+  - `ruff check`: "All checks passed!"; `ruff format --check`: "3 files already formatted".
+  - mypy (win32): only the 2 pre-existing lambda errors (`cli_worker.py:1114`, and `:1599`, the old `:1573` moved).
+- **not_run:** mypy on linux; POSIX `btime` and the symlink branch (Windows host); a live reboot; any live run.
+- **Labels:**
+  - **Current status:** review 13 P2 and the 3 P3s are fixed by removal and tightening; uncommitted on `0896cee7`.
+  - **What was already done:** the premise check, red-first, 3 mutants, the affected set, lint and mypy.
+  - **What the next agent must do:** re-review the delta. The PM re-pins `tool_sha256`. A worker blocked on an unjudgeable registry entry or an unparsed ledger is cleared after a reboot with `drain-clear` (`--unreadable` for the ledger).
+  - **What must not be repeated:** an operator override flag on the drain gate.
+
+### Review 14 fixes (of `f2af9072`: Sonnet PASS, 2 P3 unchanged; agy FAIL P2 boot-after-turn precision, 2 P3)
+- **P2 (PM decision: keep the registry time format):** `drain_clear_registry_gate` admits the unjudgeable states only when `booted > turn + DST_FOLD_SECONDS + PROCESS_TIME_TOLERANCE_SECONDS + 1`. A reboot clears such a block only when it came more than about an hour (3603 s) after the turn started.
+  - `DST_FOLD_SECONDS = 3600` in `cli_worker.py`: safety-bound. It covers a DST fall-back fold, and the one-second truncation of `now()`'s naive local `last_used`.
+- **P3:** `clear_drain` also refuses a ledger with `st_nlink != 1` (as `_plain_file` `:960` does).
+- **P3 (test):** the turn start is written with `isoformat(timespec="seconds")`, as `now()` stores it. New cases: a boot inside the margin (+5 s) and at its edge (+margin) refuse; +margin+1 admits. A hard-linked ledger refuses.
+- **Audit (new literal):** `DST_FOLD_SECONDS` 3600 is safety-bound (reason above). No profile key; `tool_sha256` changes.
+- **Checks:**
+  - Red-first on the `f2af9072` sources (scratch copy): 5 failed (the 4 unjudgeable states, the hard link), 23 passed, 1 error (copy location).
+  - Mutants, 2 of 2 killed: R1 no margin (4 failed); R2 hard links admitted (1 failed). M0 new bytes: 28 passed.
+  - Affected set on the final bytes (`test_agy_*.py`, `test_cli_worker*.py`, `test_codex_hook_probe.py`, `test_codex_hooks.py`, `test_no_window.py`): `1778 passed, 7 skipped in 278.32s`.
+  - `ruff check`: "All checks passed!"; `ruff format --check`: "3 files already formatted".
+  - mypy (win32): only the 2 pre-existing lambda errors (now `cli_worker.py:1118`, `:1604`; checked before the last comment-only reformat).
+- **not_run:** mypy on linux; the POSIX branches; a live reboot; any live run.
+- **Labels:**
+  - **Current status:** the review 14 P2 and 2 P3 are fixed; uncommitted on `f2af9072`.
+  - **Next:** re-review the delta; the PM re-pins `tool_sha256`.
+  - **Do not repeat:** a zero-tolerance comparison of a second-truncated local time with an epoch boot time.
