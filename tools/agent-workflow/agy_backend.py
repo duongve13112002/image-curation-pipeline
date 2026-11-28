@@ -624,7 +624,11 @@ def validate_read_protected_paths(value: object) -> list[str]:
         if head != USER_PROFILE_MARK or not parts:
             refuse(f"{owner}: {entry!r} must be {USER_PROFILE_MARK}/<name>[/<name>...]")
         for part in parts:
-            if not guard().PLAIN_PART.fullmatch(part) or part in (".", "..") or part.rstrip(" .") != part:
+            if (
+                not guard().PLAIN_PART.fullmatch(part)
+                or part in (".", "..")
+                or part.rstrip(" .") != part
+            ):
                 refuse(f"{owner}: {entry!r}: {part!r} is not a plain file or folder name")
         folded = entry.casefold()
         if folded in seen:
@@ -645,7 +649,9 @@ def validate_command_acl_grant(value: object) -> dict[str, str] | None:
     assert isinstance(value, dict)
     sid = value["capability_sid"]
     if not isinstance(sid, str) or not CAPABILITY_SID.fullmatch(sid):
-        refuse(f"{owner}.capability_sid: {sid!r} is not an AppContainer capability SID (S-1-15-3-...)")
+        refuse(
+            f"{owner}.capability_sid: {sid!r} is not an AppContainer capability SID (S-1-15-3-...)"
+        )
     return {"capability_sid": sid}
 
 
@@ -1441,7 +1447,9 @@ def load_agy_config(path: Path | None = None) -> dict[str, Any]:
     )
     cfg["read_protected_paths"] = validate_read_protected_paths(agy["read_protected_paths"])
     if cfg["read_protected_paths"]:
-        user_profile_root(os.environ)  # an unresolvable user profile refuses the profile, not a later turn
+        user_profile_root(
+            os.environ
+        )  # an unresolvable user profile refuses the profile, not a later turn
     cfg["command_acl_grant"] = validate_command_acl_grant(agy["command_acl_grant"])
     # review 1 P2: where the write-ahead record of a turn's grant lives (PM-owned, outside every worktree)
     cfg["acl_record_dir"] = validate_check_dir(agy["acl_record_dir"], "agy.acl_record_dir")
@@ -2525,8 +2533,14 @@ class WinDacl:
         self.k32 = ctypes.WinDLL("kernel32", use_last_error=True)
         vp, pvp = ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
         sigs: dict[str, tuple[Any, list[Any]]] = {
-            "GetNamedSecurityInfoW": (wt.DWORD, [wt.LPCWSTR, ctypes.c_int, wt.DWORD, pvp, pvp, pvp, pvp, pvp]),
-            "SetNamedSecurityInfoW": (wt.DWORD, [wt.LPCWSTR, ctypes.c_int, wt.DWORD, vp, vp, vp, vp]),
+            "GetNamedSecurityInfoW": (
+                wt.DWORD,
+                [wt.LPCWSTR, ctypes.c_int, wt.DWORD, pvp, pvp, pvp, pvp, pvp],
+            ),
+            "SetNamedSecurityInfoW": (
+                wt.DWORD,
+                [wt.LPCWSTR, ctypes.c_int, wt.DWORD, vp, vp, vp, vp],
+            ),
             "ConvertSecurityDescriptorToStringSecurityDescriptorW": (
                 wt.BOOL,
                 [vp, wt.DWORD, wt.DWORD, pvp, ctypes.POINTER(wt.ULONG)],
@@ -2556,12 +2570,21 @@ class WinDacl:
         """(security descriptor to LocalFree, DACL address, SE control); a NULL DACL is refused."""
         sd, dacl = self.c.c_void_p(), self.c.c_void_p()
         rc = self.adv.GetNamedSecurityInfoW(
-            path, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, None, None, self.c.byref(dacl), None, self.c.byref(sd)
+            path,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            self.c.byref(dacl),
+            None,
+            self.c.byref(sd),
         )
         if rc:
             self._fail("GetNamedSecurityInfoW", rc)
         control, revision = self.c.c_ushort(), self.c.c_ulong()
-        if not self.adv.GetSecurityDescriptorControl(sd, self.c.byref(control), self.c.byref(revision)):
+        if not self.adv.GetSecurityDescriptorControl(
+            sd, self.c.byref(control), self.c.byref(revision)
+        ):
             self.k32.LocalFree(sd)
             self._fail("GetSecurityDescriptorControl")
         if not dacl.value:
@@ -2616,7 +2639,9 @@ class WinDacl:
     def count(self, path: str, sid: str) -> int:
         """Explicit ACEs equal to the grant ACE for `sid`."""
         return int(
-            self._held(path, sid, lambda d, _c, p: sum(1 for a in self._aces(d) if self._ours(a, p)))
+            self._held(
+                path, sid, lambda d, _c, p: sum(1 for a in self._aces(d) if self._ours(a, p))
+            )
         )
 
     def _held(self, path: str, sid: str, use: Any) -> Any:
@@ -2632,11 +2657,17 @@ class WinDacl:
         finally:
             self.k32.LocalFree(sd)
 
-    def _write(self, path: str, dacl: int, aces: list[bytes], control: int, extra: Any = None) -> None:
+    def _write(
+        self, path: str, dacl: int, aces: list[bytes], control: int, extra: Any = None
+    ) -> None:
         """Set the DACL `aces` (raw, in order), plus the grant ACE for SID `extra` after the explicit ACEs; the
         protection flag stays as it was (`control`)."""
         revision = self.c.c_ubyte.from_address(dacl).value
-        size = 8 + sum(len(a) for a in aces) + (8 + self.adv.GetLengthSid(extra) if extra is not None else 0)
+        size = (
+            8
+            + sum(len(a) for a in aces)
+            + (8 + self.adv.GetLengthSid(extra) if extra is not None else 0)
+        )
         size = (size + 3) & ~3
         acl = self.c.create_string_buffer(size)
         if not self.adv.InitializeAcl(acl, size, revision):
@@ -2662,12 +2693,16 @@ class WinDacl:
             self._fail("SetNamedSecurityInfoW", rc)
 
     def _add_grant(self, acl: Any, revision: int, psid: Any) -> None:
-        if not self.adv.AddAccessAllowedAceEx(acl, revision, GRANT_ACE_FLAGS, GRANT_ACCESS_MASK, psid):
+        if not self.adv.AddAccessAllowedAceEx(
+            acl, revision, GRANT_ACE_FLAGS, GRANT_ACCESS_MASK, psid
+        ):
             self._fail("AddAccessAllowedAceEx")
 
     def grant(self, path: str, sid: str) -> None:
         """Add one explicit `(OI)(CI)(M)` ACE for `sid`; every other ACE stays as it is, in order."""
-        self._held(path, sid, lambda d, c, p: self._write(path, d, [a[3] for a in self._aces(d)], c, p))
+        self._held(
+            path, sid, lambda d, c, p: self._write(path, d, [a[3] for a in self._aces(d)], c, p)
+        )
 
     def remove(self, path: str, sid: str) -> bool:
         """Remove exactly one explicit ACE equal to the grant ACE for `sid` (never another ACE of that SID, such as
@@ -2720,7 +2755,9 @@ def grant_turn_acl(
     sid = grant["capability_sid"]
     if not windows_host():
         note = f"agy.command_acl_grant: Windows only; nothing changed on {sys.platform}"
-        _write_acl_record(prepared["state"], {"workspace": str(ws), "outcome": "not_applicable", "note": note})
+        _write_acl_record(
+            prepared["state"], {"workspace": str(ws), "outcome": "not_applicable", "note": note}
+        )
         return note
     # never the main root, never a folder outside `<main>/.tmp/worktrees` (decision 593; the shared validator)
     acl_scope(root, ws)
@@ -2800,7 +2837,9 @@ def acl_scope(root: Path, ws: Path) -> bool:
     if not windows_host():
         refuse(f"workspace ACL: Windows only; nothing changed on {sys.platform}")
     if not _worktree_child(root, ws) or same_path(str(ws), str(main_checkout(root))):
-        refuse(f"workspace ACL: {ws} is not a direct child of {main_checkout(root) / '.tmp' / 'worktrees'}")
+        refuse(
+            f"workspace ACL: {ws} is not a direct child of {main_checkout(root) / '.tmp' / 'worktrees'}"
+        )
     codex().refuse_link_components(ws)
     if not os.path.lexists(ws):
         return False
@@ -2831,20 +2870,24 @@ def read_acl_record(path: Path, ws: Path) -> dict[str, Any]:
         and record["before"].startswith("D:")
     )
     if not well_formed:
-        refuse(f"workspace ACL record {path} is malformed or names a non-capability SID; kept for the PM")
+        refuse(
+            f"workspace ACL record {path} is malformed or names a non-capability SID; kept for the PM"
+        )
     if not same_path(record["workspace"], str(ws)) or not same_path(record["record"], str(path)):
-        refuse(f"workspace ACL record {path} names {record['workspace']}, not {ws}; kept for the PM")
+        refuse(
+            f"workspace ACL record {path} names {record['workspace']}, not {ws}; kept for the PM"
+        )
     return dict(record)
 
 
-def recover_turn_acl(
-    root: Path, cfg: dict[str, Any], ws: Path, api: Any = None
-) -> str | None:
+def recover_turn_acl(root: Path, cfg: dict[str, Any], ws: Path, api: Any = None) -> str | None:
     """Undo a grant whose turn never restored it (host killed): with our write-ahead record, remove exactly one ACE
     equal to the recorded grant and require the DACL to equal the recorded before DACL, then drop the record.
     None when there is no record; refuses (record kept for the PM) on a replaced worktree, a malformed record or a
     DACL that differs. A record of a worktree that no longer exists is dropped (the grant went with it)."""
-    exists = acl_scope(root, ws)  # review 2 P1: the grant's checks first (host, scope, links, managed worktree)
+    exists = acl_scope(
+        root, ws
+    )  # review 2 P1: the grant's checks first (host, scope, links, managed worktree)
     path = acl_record_path(root, cfg, ws)
     if not os.path.lexists(path):
         return None
@@ -2853,7 +2896,9 @@ def recover_turn_acl(
         path.unlink()
         return f"workspace ACL record of {ws} dropped: the worktree no longer exists"
     if _identity(ws) != tuple(record["identity"]):
-        refuse(f"workspace ACL record {path}: {ws} was replaced since the grant; nothing touched, record kept")
+        refuse(
+            f"workspace ACL record {path}: {ws} was replaced since the grant; nothing touched, record kept"
+        )
     api = dacl_api() if api is None else api
     removed = api.remove(str(ws), record["sid"])
     after = api.sddl(str(ws))
@@ -2889,7 +2934,9 @@ def restore_turn_acl(prepared: dict[str, Any]) -> list[str]:
             entry["after"] = api.sddl(ws)
             outcome = "restored"
             if not found:
-                problems.append(f"workspace ACL grant for {entry['sid']} was not found at the turn end")
+                problems.append(
+                    f"workspace ACL grant for {entry['sid']} was not found at the turn end"
+                )
                 outcome = "missing"
             if not dacl_equal(entry["before"], entry["after"]):
                 problems.append(
@@ -2898,7 +2945,9 @@ def restore_turn_acl(prepared: dict[str, Any]) -> list[str]:
                 outcome = "differs"
             if outcome == "restored":
                 Path(entry["record"]).unlink()
-    except Exception as exc:  # review 1 P3: any runner error is a problem, never an escape from the cleanup
+    except (
+        Exception
+    ) as exc:  # review 1 P3: any runner error is a problem, never an escape from the cleanup
         problems.append(f"workspace ACL not restored: {type(exc).__name__}: {exc}")
         outcome = "error"
     finally:
