@@ -669,6 +669,35 @@ def test_a_reader_holding_the_lock_open_never_ends_the_holder(
     assert holder.slot is not None and (w["state"] / g.SLOT_HELD).is_file()
 
 
+def test_a_lock_unlink_refused_by_a_reader_keeps_it_for_the_next_round(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review 3 P3-2: the portable twin of the reader test above. `os.unlink` of the decision lock raises
+    PermissionError (the Windows sharing error) in the first round on every platform, so the failure path runs."""
+    w = TG.make_world(tmp_path, write=True, commands=[TG.PREFIX], slot="command")
+    holder = cw.CommandSlotHolder(SlotDouble([]), w["state"], g, 30)  # labelled lock double
+    (w["state"] / g.SLOT_WANTED).write_text("", encoding="ascii")
+    lock = w["state"] / g.DECIDE_LOCK
+    real, refused, failing = os.unlink, [], [True]
+
+    # TEST SPY (labelled): a reader holds the lock open during the first round
+    def unlink(path: Any, *args: Any, **kwargs: Any) -> None:
+        if failing[0] and Path(path) == lock:
+            refused.append(path)
+            raise PermissionError(13, "in use by a reader", str(path))
+        real(path, *args, **kwargs)
+
+    monkeypatch.setattr(g.os, "unlink", unlink)
+    holder.step()
+    assert len(refused) == g.UNLINK_TRIES and lock.exists(), (
+        "the failure path ran and kept the lock"
+    )
+    failing[0] = False
+    holder.step()
+    assert not lock.exists() and holder.own_lock is None
+    assert holder.slot is not None and (w["state"] / g.SLOT_HELD).is_file()
+
+
 def test_a_second_command_after_a_post_gets_a_new_slot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

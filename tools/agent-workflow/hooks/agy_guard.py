@@ -702,9 +702,7 @@ def reclaim_dead_lock(state: Path, path: Path) -> bool:
     if owner is None or pid_alive(owner):
         return False
     mutex = state / RECLAIM_LOCK
-    try:
-        publish(state, mutex, owner_record())
-    except FileExistsError:
+    if not take_mutex(state, mutex):
         return False
     try:
         if path.read_text(encoding="ascii") != text or pid_alive(owner):
@@ -713,7 +711,53 @@ def reclaim_dead_lock(state: Path, path: Path) -> bool:
     except OSError:
         return False
     finally:
-        unlink_bounded(mutex)  # a mutex left behind blocks every later reclaim: fail closed
+        # review 3 P3-4: never ignored; a mutex left behind holds this owner record, reclaimed once it ends
+        if not unlink_bounded(mutex):
+            raise Denied("the reclaim mutex could not be removed: retry the tool call")
+
+
+def take_mutex(state: Path, mutex: Path) -> bool:
+    """Publish `mutex` with this process's owner record; True when taken (bootstrap round, review 3 P3-1). A mutex
+    whose owner is provably gone (a hook killed while reclaiming, or whose unlink failed) is moved aside under a
+    unique name, which one hook wins; the moved file must still hold the record first read (else a live hook's
+    fresh mutex was moved: it is linked back and this call gives up), then it is removed and the publish is tried
+    once more. A foreign record or a live owner keeps it (fail closed)."""
+    try:
+        publish(state, mutex, owner_record())
+        return True
+    except FileExistsError:
+        pass
+    try:
+        text = mutex.read_text(encoding="ascii")
+    except OSError:
+        return False
+    owner = lock_owner(text)
+    if owner is None or pid_alive(owner):
+        return False
+    aside = state / f"{mutex.name}.dead-{uuid.uuid4().hex}"
+    try:
+        os.rename(mutex, aside)
+    except OSError:
+        return False
+    try:
+        moved: str | None = aside.read_text(encoding="ascii")
+    except OSError:
+        moved = None
+    if moved != text:
+        # fails when a newer mutex exists: the moved one stays aside, inert
+        try:
+            os.link(aside, mutex)
+        except OSError:
+            return False
+        unlink_bounded(aside)  # the second name only; the mutex is back in place
+        return False
+    if not unlink_bounded(aside):
+        return False
+    try:
+        publish(state, mutex, owner_record())
+        return True
+    except FileExistsError:
+        return False
 
 
 def take_lock(state: Path, wait_seconds: float) -> Path:

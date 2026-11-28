@@ -1797,6 +1797,8 @@ class CommandSlotHolder:
         self.posts = 0  # command PostToolUse receipts then
         # its decision lock not yet removed (a reader held it open): removed first thing next round
         self.own_lock: Path | None = None
+        # review 3 F1: a released slot lock a reader kept open: removed next round, or in `close`
+        self.own_slot: Any = None
         self.errors: list[str] = []
         self._mu = threading.Lock()
         self._stop = threading.Event()
@@ -1813,6 +1815,11 @@ class CommandSlotHolder:
             if not self.g.unlink_bounded(self.own_lock):
                 return
             self.own_lock = None
+        # review 3 F1: then a slot lock a reader kept open at its release
+        if self.own_slot is not None:
+            if not self.give_back(self.own_slot):
+                return
+            self.own_slot = None
         if self.slot is None:
             if not wanted.is_file():
                 return
@@ -1822,7 +1829,8 @@ class CommandSlotHolder:
                 return
             with self._mu:
                 if self._stop.is_set():  # the turn ended while it waited
-                    self.lock.release(slot)
+                    if not self.give_back(slot):
+                        self.own_slot = slot
                     return
                 self.slot = slot
         try:
@@ -1851,14 +1859,22 @@ class CommandSlotHolder:
                     return
                 if posts == self.posts and self.clock() - self.since < self.grace:
                     return  # no command used it yet: the waiting hook or the model's retry may still come
-                (self.state / self.g.SLOT_HELD).unlink()
+                # review 3 F1: a marker or slot lock a reader holds open stays for the next round (never raises)
+                if not self.g.unlink_bounded(self.state / self.g.SLOT_HELD):
+                    return
                 self.published = False
-                self.lock.release(self.slot)
+                if not self.give_back(self.slot):
+                    self.own_slot = self.slot
                 self.slot = None
         finally:
             # never ends the thread: retried first thing next round
             if not self.g.unlink_bounded(held):
                 self.own_lock = held
+
+    def give_back(self, slot: Any) -> bool:
+        """Release a slot through the lock API; False (only `test_slot.release`'s bounded unlink gives it) keeps it
+        for the next round. A lock API whose release returns nothing released it."""
+        return self.lock.release(slot) is not False
 
     def _run(self) -> None:
         while not self._stop.wait(COMMAND_SLOT_POLL_SECONDS):
@@ -1866,20 +1882,44 @@ class CommandSlotHolder:
                 self.step()
             except Exception as exc:  # the slot, if held, stays held to `close`
                 self.errors.append(f"command slot holder: {exc.__class__.__name__}: {exc}")
+                # review 3 F2: the decision lock is not stranded until `close`
+                if self.own_lock is not None and self.g.unlink_bounded(self.own_lock):
+                    self.own_lock = None
                 return
 
     def close(self) -> None:
-        """After the turn's Job drained: stop the thread and give back a held slot (once)."""
+        """After the turn's Job drained: stop the thread, wait for its round to end (review 3 F2), and give back a
+        held slot (once). Never raises (review 3 F1): what cannot be removed is reported in `errors`."""
         self._stop.set()
-        if self.own_lock is not None:
-            self.g.unlink_bounded(self.own_lock)
-        with self._mu:
-            if self.slot is not None:
-                with contextlib.suppress(OSError):
-                    (self.state / self.g.SLOT_HELD).unlink()
-                self.published = False
-                self.lock.release(self.slot)
-                self.slot = None
+        if self.thread.is_alive() and self.thread is not threading.current_thread():
+            self.thread.join()
+        try:
+            left: list[str] = []
+            if self.own_lock is not None and not self.g.unlink_bounded(self.own_lock):
+                left.append(str(self.own_lock))
+            with self._mu:
+                if self.slot is not None:
+                    if not self.g.unlink_bounded(self.state / self.g.SLOT_HELD):
+                        left.append(self.g.SLOT_HELD)
+                    self.published = False
+                    self.own_slot, self.slot = self.slot, None
+                if self.own_slot is not None:
+                    if not self.give_back(self.own_slot):
+                        left.append(str(self.own_slot))
+                    self.own_slot = None
+            if left:
+                self.errors.append(f"command slot holder: not removed at the turn end: {left}")
+        except Exception as exc:
+            self.errors.append(f"command slot holder close: {exc.__class__.__name__}: {exc}")
+
+
+def release_turn_slot(slot: tuple[Any, Any]) -> bool:
+    """Give back the turn-scope slot (lock API, slot) at the turn end; False when it stays (review 3 F1: a reader
+    held it open past the bounded retries; the lock names this live host, reclaimed once it ends). Never raises."""
+    try:
+        return slot[0].release(slot[1]) is not False
+    except Exception:
+        return False
 
 
 def take_command_slot(name: str, worker: dict[str, Any], backend: Any) -> tuple[Any, Any] | None:
@@ -1897,6 +1937,21 @@ def take_command_slot(name: str, worker: dict[str, Any], backend: Any) -> tuple[
         raise SystemExit(
             f"agy turn refused: no machine test slot for the command grant ({exc})"
         ) from None
+
+
+MATRIX_BOOTSTRAP_HELP = (
+    "agy backend, PM only (T-AGYMATRIX bootstrap): the first live matrix of agy-dev; replaces only the record check "
+    "of the turn gate, for a worker named mx..., inside the PM window .tmp/pm-state/agy-matrix-bootstrap.json, while "
+    "no record passes; every gate call is logged to <job>/gate.jsonl. A bootstrap worker is sent only with it."
+)
+
+
+def matrix_gate_check(name: str, worker: dict[str, Any], backend: Any) -> Any:
+    """The record check of the turn gate: the bootstrap check for a `matrix_bootstrap` worker, else None (the
+    record check itself)."""
+    if worker.get("matrix_bootstrap") is not True:
+        return None
+    return backend.bootstrap_check(name, sys.argv[1:], JOBS / name / backend.BOOTSTRAP_LOG)
 
 
 def run_agy_turn(
@@ -1927,7 +1982,13 @@ def run_agy_turn(
     try:
         # every turn, the auto-fix recursion included, re-checks the builder gate on the profile it loaded (R2-1)
         # the effective-policy digest (R3-2); the version query of the record check runs contained (review 1 F6)
-        admitted = backend.turn_gate(ROOT, cfg, worker, backend.query_runner(job_dir))
+        admitted = backend.turn_gate(
+            ROOT,
+            cfg,
+            worker,
+            backend.query_runner(job_dir),
+            check=matrix_gate_check(name, worker, backend),
+        )
         prepared = backend.prepare_turn(
             worker, job_dir, log_number, message, ROOT, cfg, timeout_minutes
         )
@@ -1981,11 +2042,13 @@ def run_agy_turn(
             contained=agy_containment,
         )
     finally:
+        cleanup_errors: list[str] = []
         try:
             cleanup = backend.finish_turn(prepared)  # the hook file never outlives the turn
         finally:  # after the drain (launch_turn returns once the Job is empty), on every outcome
-            if slot is not None:
-                slot[0].release(slot[1])
+            # review 3 F1: never raises out of the turn's cleanup (the worker would stay busy)
+            if slot is not None and not release_turn_slot(slot):
+                cleanup_errors.append(f"command slot {slot[1]} not removed at the turn end")
             if holder is not None:
                 holder.close()
     seconds = time.monotonic() - started
@@ -1993,7 +2056,7 @@ def run_agy_turn(
     problems, conversation, reply = backend.judge(
         rc, parsed, ag["conversation_id"], model=ag["model"]
     )
-    problems += cleanup
+    problems += cleanup + cleanup_errors
     # a failed slot holder fails the turn (its commands were denied, never run slotless)
     if holder is not None:
         problems += holder.errors
@@ -2287,6 +2350,7 @@ def main() -> int:
         "--agy-config",
         help="agy backend: a local copy of agy_profiles.json (default: the tracked file; README 'Antigravity workers')",
     )
+    s.add_argument("--matrix-bootstrap", action="store_true", help=MATRIX_BOOTSTRAP_HELP)
     s.add_argument(
         "--tests-file",
         help=(
@@ -2389,6 +2453,7 @@ def main() -> int:
         help=f"turn limit; default {DEFAULT_TIMEOUT_MINUTES} (claude) or the worker's stored timeout (codex)",
     )
     m.add_argument("--lint-waive", help=LINT_WAIVE_HELP)
+    m.add_argument("--matrix-bootstrap", action="store_true", help=MATRIX_BOOTSTRAP_HELP)
     m.add_argument(
         "--pid-checked",
         action="store_true",
@@ -2427,8 +2492,8 @@ def main() -> int:
     codex_start: dict[str, Any] | None = None
     agy_start: dict[str, Any] | None = None
     if a.cmd == "start":
-        if (a.agy_config or a.tests_file) and a.backend != "agy":
-            ap.error("--agy-config and --tests-file need --backend agy")
+        if (a.agy_config or a.tests_file or a.matrix_bootstrap) and a.backend != "agy":
+            ap.error("--agy-config, --tests-file and --matrix-bootstrap need --backend agy")
         agy_tests = load_tests_file(a.tests_file) if a.tests_file else None
         if a.backend == "codex":
             codex_start = codex_start_fields(ap, a)
@@ -2586,6 +2651,8 @@ def main() -> int:
                     "agy": agy_start,
                     "tests": agy_tests,
                 }
+                if a.matrix_bootstrap:
+                    data[a.name]["matrix_bootstrap"] = True
             elif codex_start is not None:
                 # A fresh binding: new registry id, no thread id until the first turn reports one (a retired name
                 # restarted never resumes its predecessor's thread).
@@ -2806,9 +2873,12 @@ def agy_gates(a: argparse.Namespace, agy_start: dict[str, Any] | None) -> dict[s
     """Refusals of an agy start or send before any registry change: the stop file (decision 484), the tested CLI
     version, a clean workspace. Returns the ledger settings (the tracked `usage` block), or None for other workers."""
     backend = sibling("agy_backend")
+    bootstrap = bool(getattr(a, "matrix_bootstrap", False))
     if agy_start is not None:
         tests = load_tests_file(a.tests_file) if getattr(a, "tests_file", None) else None
         worker: dict[str, Any] = {"agy": agy_start, "tests": tests}
+        if bootstrap:
+            worker["matrix_bootstrap"] = True
     else:
         entry = load().get(a.name) if a.cmd == "send" else None
         if (
@@ -2816,11 +2886,26 @@ def agy_gates(a: argparse.Namespace, agy_start: dict[str, Any] | None) -> dict[s
             or entry.get("backend") != "agy"
             or entry.get("status") == "retired"
         ):
+            if bootstrap:
+                raise SystemExit("--matrix-bootstrap applies only to a live agy worker")
             return None
         backend.require_worker(entry)
         worker = entry
+        # T-AGYMATRIX bootstrap: the mode is fixed at start; a send neither drops nor adds it
+        if (entry.get("matrix_bootstrap") is True) != bootstrap:
+            raise SystemExit(
+                f"worker {a.name}: "
+                + (
+                    "a matrix-bootstrap worker is sent only with --matrix-bootstrap"
+                    if not bootstrap
+                    else "--matrix-bootstrap applies only to a worker started with it"
+                )
+            )
         # DR4-F1: no send after an unverified drain of the last turn or test step (a survivor may still write)
         backend.refuse_after_drain(worker, JOBS / a.name)
+    if bootstrap:
+        # process-free admission first: no agy process starts for a wrong name or role
+        backend.bootstrap_admit(a.name, worker["agy"]["role"])
     backend.check_stop(ROOT)
     cfg = backend.load_agy_config(Path(worker["agy"]["config_path"]))
     # PM custody and workspace admission first (the pins included, every role), then the builder gate: platform,
@@ -2828,7 +2913,13 @@ def agy_gates(a: argparse.Namespace, agy_start: dict[str, Any] | None) -> dict[s
     # then does anything start: the version query runs the agy pin in the root with the pinned env (D16, L6).
     backend.preflight(worker, ROOT, JOBS, cfg)
     # every version query runs contained (code review 1 F6); its capture files live under the jobs folder
-    backend.turn_gate(ROOT, cfg, worker, backend.query_runner(JOBS))
+    backend.turn_gate(
+        ROOT,
+        cfg,
+        worker,
+        backend.query_runner(JOBS),
+        check=matrix_gate_check(a.name, worker, backend),
+    )
     backend.check_version(
         worker["agy"]["exe"],
         cfg["tested_version"],
