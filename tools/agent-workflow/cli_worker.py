@@ -1228,25 +1228,29 @@ def recorded_processes(entry: dict[str, Any], state: str) -> list[str]:
     return found
 
 
-def drain_clear_registry_gate(name: str, entry: dict[str, Any], pid_checked: bool) -> None:
+def drain_clear_registry_gate(name: str, entry: dict[str, Any], booted: float | None) -> None:
     """Review 12 F2: `drain-clear` (every path) refuses while the registry shows a process of the worker that is
     alive, cannot be judged (UNKNOWN), or is missing or damaged while the worker is `busy` (NO_PID: a turn may
-    run unrecorded) or present but damaged. `pid_checked` (the PM checked the host) lifts only the last two;
-    a process proven alive always refuses."""
+    run unrecorded) or present but damaged. A process proven alive always refuses. Review 13 (PM decision): a
+    reboot does not change the registry bytes (a damaged creation time, a legacy worker PID, a `busy` entry
+    without a launcher PID, a damaged PID), so those are admitted only when the machine booted (`booted`) after
+    the entry's turn start (`last_used`, written in the same update as `launcher_pid`; every process of the
+    turn started after it, so a later boot ended them all). An unreadable or missing turn start refuses."""
     if live_processes(entry):
         raise SystemExit(f"worker {name} still runs; nothing cleared")
-    if pid_checked:
-        return
     found = recorded_processes(entry, UNKNOWN)
     for role in ("launcher", "worker"):
         pid, state = entry_process_state(entry, role)
         damaged = entry.get(f"{role}_pid") is not None and pid is None
         if damaged or (role == "launcher" and state == NO_PID and entry.get("status") == "busy"):
             found.append(f"{role}_pid {entry.get(f'{role}_pid')!r}")
-    if found:
+    if not found:
+        return
+    turn = turn_start_epoch(entry)
+    if booted is None or turn is None or booted <= turn:
         raise SystemExit(
-            f"worker {name}: {', '.join(found)} cannot be judged (missing, damaged or unmatched); nothing "
-            "cleared; check the host, then rerun `drain-clear` with --pid-checked"
+            f"worker {name}: {', '.join(found)} cannot be judged (missing, damaged or unmatched) and the "
+            "machine has not provably booted since the turn started; nothing cleared (a reboot clears it)"
         )
 
 
@@ -2566,20 +2570,18 @@ def main() -> int:
         help="reviews 11-12: also archive a ledger that does not parse or has an old format; only after a reboot "
         "since its last write (no process of before a reboot runs)",
     )
-    dc.add_argument(
-        "--pid-checked",
-        action="store_true",
-        help="review 12: the PM checked on the host that the worker's unjudgeable or missing recorded PIDs are not "
-        "the worker's; never overrides a process proven alive, nor the ledger's own proof",
-    )
     a = ap.parse_args()
     if a.cmd == "drain-clear":
         with RegistryLock():
             entry = load().get(a.name)
+            booted = boot_time()
+            # review 13 (P3): a registry entry that is no object cannot be judged
+            if entry is not None and not isinstance(entry, dict):
+                raise SystemExit(f"worker {a.name}: the registry entry is damaged; nothing cleared")
             if isinstance(entry, dict):
-                drain_clear_registry_gate(a.name, entry, a.pid_checked)
+                drain_clear_registry_gate(a.name, entry, booted)
             archive = sibling("agy_backend").clear_drain(
-                JOBS / a.name, a.reason, unreadable=a.unreadable, booted=boot_time()
+                JOBS / a.name, a.reason, unreadable=a.unreadable, booted=booted
             )
         if archive is None:
             print(f"worker {a.name}: no job folder, so no drain ledger; nothing to clear")

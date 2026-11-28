@@ -777,7 +777,8 @@ No profile key, no `policy_sha256` input. `tool_sha256` changes, because the rec
   - A ledger that reads but does not parse or validate (truncated, malformed, old format, misbound, malformed `survivors`, POSIX null `pid` in a bad file) is archived only with `--unreadable`, and only when `cli_worker.boot_time()` is later than the file's `st_mtime`. Otherwise it refuses with "a reboot clears it".
   - `boot_time()` is the existing helper: Windows `GetTickCount64`; POSIX `/proc/stat` `btime`, with None (refuses) where neither exists. No profile key.
   - `reason.json` records `booted`.
-  - Assumption: the wall clock was not set back across the reboot.
+  - Assumption: the wall clock was not set back across the reboot (a backward step only over-refuses).
+  - Review 13: the wall clock did not step forward after the write either. Windows `boot_time()` is now minus the uptime, so a forward step moves it later and could pass without a reboot. `GetTickCount64` resolution is about 16 ms. This is also documented in the `clear_drain` docstring.
 - **agy F2:**
   - `drain_clear_registry_gate` runs on every `drain-clear` path. It refuses ALIVE, UNKNOWN, a damaged present `*_pid`, and a missing launcher PID while `busy`.
   - New `--pid-checked` (CLI flag, the reviewer's fix) lifts all of these except ALIVE, after the PM checks the host. It never lifts the ledger's own proof. Without it, an UNKNOWN entry would deadlock against `retire --force`.
@@ -813,3 +814,47 @@ No profile key, no `policy_sha256` input. `tool_sha256` changes, because the rec
   - **What was already done:** the audit, red-first, 5 mutants, the affected set, lint and mypy.
   - **What the next agent must do:** re-review the delta. The PM re-pins `tool_sha256`. Old-format ledgers written before the last boot clear with `drain-clear --unreadable`; newer ones need a reboot.
   - **What must not be repeated:** reading PIDs out of bytes that do not parse.
+
+### Review 13 fixes (of `0896cee7`: Sonnet PASS; agy FAIL P2 `--pid-checked` unrecorded, 3 P3; PM decision: remove the flag, approved reboot rule)
+- **Premise check (before coding):** what a reboot changes in the registry judgement (`cli_worker.py`):
+
+  | Registry state | After a reboot | Line |
+  |---|---|---|
+  | ALIVE with a recorded creation time | GONE (no process, or a reused PID with another start time) | `:704-707` |
+  | UNKNOWN because identity could not be read | GONE once the PID is free | `:702-703` |
+  | UNKNOWN because the recorded creation time is damaged | unchanged (returned before any process lookup) | `:734-735` |
+  | UNKNOWN legacy worker PID (no recorded time) | unchanged when a post-boot process reuses the PID (newer than `last_used`) | `:743` |
+  | NO_PID while `busy`, or a damaged PID | unchanged (registry bytes only) | `:730-732` |
+
+- **Change (PM-approved rule):**
+  - `--pid-checked` is deleted from `drain-clear`, with its parameter and branch, and its tests. `send`'s own pre-existing `--pid-checked` is untouched.
+  - `drain_clear_registry_gate(name, entry, booted)` still refuses ALIVE always. Every unjudgeable state (UNKNOWN, a damaged present `*_pid`, a missing launcher PID while `busy`) is admitted only when `boot_time()` is later than `turn_start_epoch(entry)` (`last_used`, written in the same update as `launcher_pid`). An unknown boot time, or a missing or unreadable turn start, refuses with "a reboot clears it".
+  - `main` reads `boot_time()` once and passes it to both the registry gate and `clear_drain`.
+- **P3s:**
+  - `clear_drain` takes the mtime from `os.lstat`. A link, a Windows reparse point (`FILE_ATTRIBUTE_REPARSE_POINT`) or any non-regular ledger refuses.
+  - `drain-clear` refuses a registry entry that is present but not an object.
+  - The no-forward-clock-step note sits beside the round-12 clock note above and in the `clear_drain` docstring.
+- **Audit (new literals):** none. `--pid-checked` (drain-clear) is removed; `stat.FILE_ATTRIBUTE_REPARSE_POINT` is protocol-bound (Win32, from the `stat` module). No profile key; `tool_sha256` changes.
+- **Tests (`test_agy_review11.py`, now 27 cases):**
+  - For damaged creation time, legacy worker, busy without PID and damaged PID: each refuses with an unknown or earlier boot and is admitted after a boot later than the turn start.
+  - An alive process refuses in every case.
+  - An unreadable or a missing turn start refuses even after a boot.
+  - A damaged registry entry refuses.
+  - A linked (junction) ledger refuses as not a regular file, and its target is untouched.
+  - The review-12 registry test was replaced.
+- **Checks:**
+  - Red-first on the `0896cee7` sources (scratch copy): 7 failed, 20 passed, 1 error (copy location). The alive case passes on the old bytes: it is a regression guard.
+  - Mutants, 3 of 3 killed:
+    - Q1 no boot-after-turn check (5 failed);
+    - Q2 no regular-file check (1 failed; the junction to a folder then fails as "cannot be read", so the message differs);
+    - Q3 non-dict entry admitted (1 failed).
+    - M0: 27 passed, 1 error.
+  - Affected set on the final bytes (`test_agy_*.py`, `test_cli_worker*.py`, `test_codex_hook_probe.py`, `test_codex_hooks.py`, `test_no_window.py`): `1777 passed, 7 skipped in 265.58s`.
+  - `ruff check`: "All checks passed!"; `ruff format --check`: "3 files already formatted".
+  - mypy (win32): only the 2 pre-existing lambda errors (`cli_worker.py:1114`, and `:1599`, the old `:1573` moved).
+- **not_run:** mypy on linux; POSIX `btime` and the symlink branch (Windows host); a live reboot; any live run.
+- **Labels:**
+  - **Current status:** review 13 P2 and the 3 P3s are fixed by removal and tightening; uncommitted on `0896cee7`.
+  - **What was already done:** the premise check, red-first, 3 mutants, the affected set, lint and mypy.
+  - **What the next agent must do:** re-review the delta. The PM re-pins `tool_sha256`. A worker blocked on an unjudgeable registry entry or an unparsed ledger is cleared after a reboot with `drain-clear` (`--unreadable` for the ledger).
+  - **What must not be repeated:** an operator override flag on the drain gate.

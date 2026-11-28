@@ -1858,9 +1858,12 @@ def clear_drain(
     refuses. Review 12: a ledger whose bytes cannot be read refuses (after the read retry). A ledger that reads
     but does not parse or validate (truncated, malformed, old format, misbound) shows no PID that can be
     trusted, so it is archived only with `unreadable` and only when the machine booted (`booted`, epoch seconds;
-    None: unknown) after the file's last write: no process of before a reboot runs. The caller proves the
-    registry shows no live or unjudgeable process of the worker. Returns the archive folder, or None when the
-    job folder was never created (no launch, nothing to clear)."""
+    None: unknown) after the file's last write: no process of before a reboot runs. Assumption (review 13): no
+    forward step of the wall clock after the write; Windows `boot_time()` is now minus the uptime, so a forward
+    step moves it later and could pass without a reboot (a backward step only refuses; `GetTickCount64` has
+    about 16 ms resolution). The caller proves the registry shows no live or unjudgeable process of the worker
+    (an unjudgeable one only after a boot later than its turn start). Returns the archive folder, or None when
+    the job folder was never created (no launch, nothing to clear)."""
     if not reason.strip():
         refuse("drain-clear needs a reason")
     if not os.path.lexists(job_dir):
@@ -1870,8 +1873,16 @@ def clear_drain(
     for name in names:
         where = job_dir / name
         try:
+            # review 13 (P3): the ledger's own mtime, never a link target's; a link, a reparse point or any
+            # non-regular file refuses
+            st = os.lstat(where)
+            reparse = getattr(st, "st_file_attributes", 0) & getattr(
+                stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0
+            )
+            if not stat.S_ISREG(st.st_mode) or reparse:
+                refuse(f"{where}: not a regular file (a link or reparse point); nothing cleared")
+            written = st.st_mtime
             _read_bytes(where)
-            written = os.stat(where).st_mtime
         except OSError as exc:
             refuse(f"{where}: cannot be read ({type(exc).__name__}); nothing cleared")
         try:

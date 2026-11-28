@@ -8,6 +8,7 @@ runners are the labelled doubles of `test_agy_build.Build`; the empty-Job query 
 
 from __future__ import annotations
 
+import datetime as dt
 import importlib.util
 import json
 import os
@@ -337,35 +338,92 @@ def test_a_ledger_whose_bytes_cannot_be_read_is_never_cleared(
     assert (job / "001.drain.json").exists()
 
 
+def _me() -> float:
+    started = cw.own_start(os.getpid())
+    assert started is not None
+    return started
+
+
+# review 13: the four registry states a reboot does not change, and a process proven alive
 REGISTRY_STATES = {
-    "alive": lambda: {"launcher_pid": os.getpid(), "launcher_created": cw.own_start(os.getpid())},
-    "unknown": lambda: {"launcher_pid": os.getpid(), "launcher_created": "damaged"},
+    "alive": lambda: {"launcher_pid": os.getpid(), "launcher_created": _me()},
+    "damaged-created": lambda: {"launcher_pid": os.getpid(), "launcher_created": "damaged"},
+    # no `worker_created`; the process started at the turn start, so it reads as UNKNOWN
+    "legacy-worker": lambda: {"worker_pid": os.getpid()},
     "busy-no-pid": lambda: {"status": "busy"},
     "damaged-pid": lambda: {"worker_pid": "damaged"},
 }
 
 
-@pytest.mark.parametrize("state", sorted(REGISTRY_STATES))
-def test_drain_clear_refuses_an_unjudgeable_registry_entry(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str
-) -> None:
-    """Review 12 F2, the normal (parsed) path: a launch whose launcher and child are gone."""
-    b = TB.Build(tmp_path, monkeypatch)
+def unjudged(b: Any, state: str, turn: str) -> list[str]:
+    """Registry entry w1 in `state` with turn start `turn`, a parsed ledger whose launcher and child are gone."""
     for key in cw.PROCESS_KEYS:
         b.w.registry["w1"].pop(key, None)
-    b.w.registry["w1"].update({"status": "idle", **REGISTRY_STATES[state]()})
+    b.w.registry["w1"].update({"status": "idle", "last_used": turn, **REGISTRY_STATES[state]()})
+    write(cw.JOBS / "w1" / "001.drain.json", ledger_json("turn 001", ("started",)))
+    return ["drain-clear", "--name", "w1", "--reason", "checked"]
+
+
+@pytest.mark.parametrize("state", sorted(REGISTRY_STATES))
+def test_an_unjudgeable_registry_entry_is_admitted_only_after_a_boot_after_its_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str
+) -> None:
+    b = TB.Build(tmp_path, monkeypatch)
+    turn = _me()
+    clear = unjudged(b, state, dt.datetime.fromtimestamp(turn).isoformat())
     ledger = cw.JOBS / "w1" / "001.drain.json"
-    write(ledger, ledger_json("turn 001", ("started",)))
-    clear = ["drain-clear", "--name", "w1", "--reason", "checked"]
-    with pytest.raises(SystemExit, match="still runs" if state == "alive" else "cannot be judged"):
-        run_main(monkeypatch, *clear)
-    assert ledger.exists()
-    if state == "alive":  # --pid-checked never overrides a process proven alive
+    for booted in (None, turn - 5):  # unknown boot, or no boot since the turn began
+        monkeypatch.setattr(cw, "boot_time", lambda value=booted: value)
+        expected = "still runs" if state == "alive" else "a reboot clears it"
+        with pytest.raises(SystemExit, match=expected):
+            run_main(monkeypatch, *clear)
+        assert ledger.exists()
+    # TEST DOUBLE: booted after the turn start
+    monkeypatch.setattr(cw, "boot_time", lambda: turn + 5)
+    if state == "alive":  # a process proven alive always refuses
         with pytest.raises(SystemExit, match="still runs"):
-            run_main(monkeypatch, *clear, "--pid-checked")
+            run_main(monkeypatch, *clear)
         return
-    assert run_main(monkeypatch, *clear, "--pid-checked") == 0  # the PM checked the host
+    assert run_main(monkeypatch, *clear) == 0
     assert not ledger.exists()
+
+
+def test_an_unreadable_turn_start_refuses_even_after_a_boot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    b = TB.Build(tmp_path, monkeypatch)
+    clear = unjudged(b, "busy-no-pid", "damaged")
+    monkeypatch.setattr(cw, "boot_time", lambda: 2.0**40)
+    with pytest.raises(SystemExit, match="a reboot clears it"):
+        run_main(monkeypatch, *clear)
+    del b.w.registry["w1"]["last_used"]  # a missing turn start too
+    with pytest.raises(SystemExit, match="a reboot clears it"):
+        run_main(monkeypatch, *clear)
+
+
+def test_drain_clear_refuses_a_damaged_registry_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    b = TB.Build(tmp_path, monkeypatch)
+    b.w.registry["w9"] = "damaged"
+    write(cw.JOBS / "w9" / "001.drain.json", ledger_json("turn 001"))
+    with pytest.raises(SystemExit, match="registry entry is damaged"):
+        run_main(monkeypatch, "drain-clear", "--name", "w9", "--reason", "checked")
+    assert (cw.JOBS / "w9" / "001.drain.json").exists()
+
+
+def test_a_linked_ledger_is_never_cleared(tmp_path: Path) -> None:
+    """Review 13 (P3): `lstat`, so a link's target mtime (a file written before the boot) is never the proof."""
+    job, target = tmp_path / "w1", tmp_path / "target"
+    write(target / "x", "x")
+    job.mkdir()
+    link_dir(target, job / "001.drain.json")
+    try:
+        with pytest.raises(SystemExit, match="not a regular file"):
+            ab.clear_drain(job, "checked", unreadable=True, booted=2.0**40)
+    finally:  # the link only, never its target
+        (os.rmdir if sys.platform == "win32" else os.unlink)(job / "001.drain.json")
+    assert (target / "x").exists()
 
 
 def test_retire_names_the_job_folder_that_holds_the_blocking_ledger(
