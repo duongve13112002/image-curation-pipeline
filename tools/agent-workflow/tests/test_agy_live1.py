@@ -501,7 +501,9 @@ def launch(kind: str, tmp_path: Path) -> None:
 
 @pytest.fixture
 def ledger(tmp_path: Path) -> Any:
-    led = ab.begin_ledger(tmp_path / "001.drain.json", "turn 001", session=SESSION, carry=True)
+    led = ab.begin_ledger(
+        tmp_path / "001.drain.json", "turn 001", session=SESSION, workspace="W", carry=True
+    )
     yield led
     ab.end_ledger(led)
 
@@ -511,7 +513,8 @@ SESSION = "s-1"
 
 KINDS = ["step", "probe", "query", "contained"]
 # (write call to interrupt, before or after its bytes land); the 2nd write is `verified`
-BOUNDARIES = [(1, "before"), (1, "after"), (2, "before")]
+# review 10: the 2nd write records the child PID (the teardown still runs: a proven drain), the 3rd `verified`
+BOUNDARIES = [(1, "before"), (1, "after"), (2, "before"), (3, "before")]
 
 
 @pytest.mark.parametrize("kind", KINDS)
@@ -536,6 +539,8 @@ def test_an_interrupt_at_every_ledger_boundary_leaves_the_launch_unverified(
     reason = ab.ledger_unbalanced(ledger.path)
     if (call, when) == (1, "before"):  # nothing launched: the entry never landed
         assert reason is None and ab.read_ledger(ledger.path)[2] == []
+    elif call == 2:  # the PID write was interrupted, the child was still drained and verified
+        assert reason is None and ab.read_ledger(ledger.path)[2][0]["pid"] is None
     else:
         assert reason is not None and "started without a verified drain" in reason
 
@@ -568,7 +573,7 @@ def test_a_second_interrupt_during_unwind_leaves_the_launch_unverified(
 
     def second(path: Path, data: bytes) -> None:
         calls.append(1)
-        if len(calls) == 2:  # the `verified` write of the unwind
+        if len(calls) == 3:  # the `verified` write of the unwind (after `started` and the PID)
             raise KeyboardInterrupt("second")
         real(path, data)
 
@@ -625,9 +630,21 @@ def test_a_drain_failure_with_timeout_expired_is_kept(
     assert "started without a verified drain" in (ab.ledger_unbalanced(ledger.path) or "")
 
 
-def ledger_json(scope: str, states: tuple[str, ...] = ("verified",), session: str = SESSION) -> str:
-    launches = [{"argv0": "x", "state": s} for s in states]
-    return json.dumps({"scope": scope, "session": session, "launches": launches})
+# a PID no process holds on either platform (above every pid_max, inside a signed 32-bit pid_t)
+DEAD = 2**31 - 2
+
+
+def ledger_json(
+    scope: str,
+    states: tuple[str, ...] = ("verified",),
+    session: str = SESSION,
+    workspace: str = "W",
+    owner: int = DEAD,
+    pid: int | None = DEAD,
+) -> str:
+    launches = [{"argv0": "x", "state": s, "owner": owner, "pid": pid} for s in states]
+    data = {"scope": scope, "session": session, "workspace": workspace, "launches": launches}
+    return json.dumps(data)
 
 
 @pytest.mark.parametrize(
@@ -639,7 +656,7 @@ def ledger_json(scope: str, states: tuple[str, ...] = ("verified",), session: st
         ('{"scope": "turn 002", "launches": []}', "malformed"),
         # review 9 F2: an older turn's balanced ledger copied over the newest one
         (ledger_json("turn 001"), "scope 'turn 001' is not 'turn 002'"),
-        (ledger_json("turn 002", session="other"), "no drain ledger of this worker"),
+        (ledger_json("turn 002", session="other"), "is no ledger of this worker"),
     ],
 )
 def test_a_missing_truncated_malformed_or_misbound_ledger_refuses_send(
@@ -662,29 +679,108 @@ def test_a_missing_truncated_malformed_or_misbound_ledger_refuses_send(
         ab.refuse_after_drain(worker, jobs)
 
 
-def test_every_turn_ledger_of_the_worker_counts_not_only_the_newest(tmp_path: Path) -> None:
-    """Review 9 F1: an unverified launch of turn 001 is not hidden by a balanced turn 002; a ledger of an earlier
-    worker of the same name (another session, cleared by `retire`) does not count."""
-    (tmp_path / ab.ADMISSION_LEDGER).write_text(ledger_json("admission"), encoding="utf-8")
-    (tmp_path / "002.drain.json").write_text(ledger_json("turn 002"), encoding="utf-8")
-    (tmp_path / "001.drain.json").write_text(
+def test_every_turn_ledger_of_the_name_counts_whatever_its_owner(tmp_path: Path) -> None:
+    """Review 9 F1, review 10 F2 (a): an unverified launch of turn 001 is not hidden by a balanced turn 002, and
+    an earlier worker's (another session) unverified ledger is never skipped."""
+    job = tmp_path / "w1"
+    job.mkdir()
+    (job / ab.ADMISSION_LEDGER).write_text(ledger_json("admission"), encoding="utf-8")
+    (job / "002.drain.json").write_text(ledger_json("turn 002"), encoding="utf-8")
+    (job / "001.drain.json").write_text(
         ledger_json("turn 001", ("verified", "started")), encoding="utf-8"
     )
-    assert "turn 001 launch 2 (x) started without" in (ab.drain_problem(SESSION, tmp_path) or "")
-    (tmp_path / "001.drain.json").write_text(
+    assert "started without" in (ab.drain_problem(job, "W", session=SESSION) or "")
+    (job / "001.drain.json").write_text(
         ledger_json("turn 001", ("started",), session="old"), encoding="utf-8"
     )
-    assert ab.drain_problem(SESSION, tmp_path) is None
+    assert "001.drain.json" in (ab.drain_problem(job, "W", session=SESSION) or "")
+    (job / "001.drain.json").write_text(ledger_json("turn 001", session="old"), encoding="utf-8")
+    assert ab.drain_problem(job, "W", session=SESSION, send=True) is None
+
+
+def test_another_worker_on_the_same_worktree_blocks_every_gate(tmp_path: Path) -> None:
+    """Review 10 F2 (b): an unverified ledger of another job folder whose recorded workspace is this worktree."""
+    ws = tmp_path / "wt"
+    ws.mkdir()
+    mine, other = tmp_path / "w1", tmp_path / "w2"
+    mine.mkdir()
+    other.mkdir()
+    mine_json = ledger_json("turn 001", workspace=str(ws))
+    (mine / "001.drain.json").write_text(mine_json, encoding="utf-8")
+    (other / "004.drain.json").write_text(
+        ledger_json("turn 004", ("started",), session="x", workspace=str(ws)), encoding="utf-8"
+    )
+    assert "w2" in (ab.drain_problem(mine, str(ws)) or "")
+    (other / "004.drain.json").write_text(
+        ledger_json("turn 004", ("started",), session="x", workspace=str(tmp_path / "elsewhere")),
+        encoding="utf-8",
+    )
+    # another worktree's survivor is not this worktree's
+    assert ab.drain_problem(mine, str(ws)) is None
+
+
+@pytest.mark.parametrize("carry", [True, False])
+def test_begin_ledger_never_replaces_an_unverified_ledger(tmp_path: Path, carry: bool) -> None:
+    """Review 10 F1 (a): a `start` (carry False) or a reused turn number never wipes an unverified entry."""
+    path = tmp_path / ab.ADMISSION_LEDGER
+    path.write_text(ledger_json("admission", ("started",)), encoding="utf-8")
+    with pytest.raises(SystemExit, match="never replaced"):
+        ab.begin_ledger(path, "admission", session="", workspace="W", carry=carry)
+    assert ab.read_ledger(path)[2][0]["state"] == "started" and ab.active_ledger() is None
+
+
+def test_drain_clear_refuses_a_live_launcher_and_archives_a_proven_one(tmp_path: Path) -> None:
+    """Review 10 (c) both ways: a launcher that still runs (this test's own PID) refuses; once the launcher and
+    the child PID are gone, the ledgers move to the archive with the reason and the gate admits a start."""
+    job = tmp_path / "w1"
+    job.mkdir()
+    (job / "001.drain.json").write_text(
+        ledger_json("turn 001", ("started",), owner=os.getpid()), encoding="utf-8"
+    )
+    with pytest.raises(SystemExit, match="may still run; nothing cleared"):
+        ab.clear_drain(job, "host checked")
+    assert (job / "001.drain.json").exists()
+    (job / "001.drain.json").write_text(ledger_json("turn 001", ("started",)), encoding="utf-8")
+    with pytest.raises(SystemExit, match="needs a reason"):
+        ab.clear_drain(job, " ")
+    archive = ab.clear_drain(job, "host checked")
+    assert not (job / "001.drain.json").exists() and (archive / "001.drain.json").exists()
+    kept = json.loads((archive / "reason.json").read_text(encoding="utf-8"))
+    assert kept["reason"] == "host checked"
+    assert ab.drain_problem(job, "W") is None
+
+
+def test_retire_refuses_an_unverified_ledger_until_drain_clear(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review 10 (c): `retire` (even --force) refuses; `drain-clear` proves and archives; `retire` then passes."""
+    b = TB.Build(tmp_path, monkeypatch)
+    job = TB.cw.JOBS / "w1"
+    job.mkdir(parents=True, exist_ok=True)
+    (job / "001.drain.json").write_text(ledger_json("turn 001", ("started",)), encoding="utf-8")
+    b.w.registry["w1"]["status"] = "idle"
+
+    def main(*argv: str) -> Any:
+        monkeypatch.setattr(sys, "argv", ["cli_worker.py", *argv])
+        return TB.cw.main()
+
+    with pytest.raises(SystemExit, match="drain-clear"):
+        main("retire", "--name", "w1", "--force")
+    assert main("drain-clear", "--name", "w1", "--reason", "host checked") == 0
+    assert ab.drain_problem(job, None) is None
+    main("retire", "--name", "w1")  # the drain gate passes now (other cleanup may report paths)
 
 
 def test_a_nested_ledger_restores_the_outer_one_and_send_still_refuses(tmp_path: Path) -> None:
     """Review 9 F1, the reviewer's probe as a test: the auto-fix shape run_agy_turn(N) -> run_agy_turn(N+1)."""
     admit(tmp_path)
-    outer = ab.begin_ledger(tmp_path / "001.drain.json", "turn 001", session=SESSION, carry=True)
+    outer = ab.begin_ledger(
+        tmp_path / "001.drain.json", "turn 001", session=SESSION, workspace="W", carry=True
+    )
     try:
         outer.start("agy")  # an after-turn query of turn 001 whose drain stayed unverified
         inner = ab.begin_ledger(
-            tmp_path / "002.drain.json", "turn 002", session=SESSION, carry=True
+            tmp_path / "002.drain.json", "turn 002", session=SESSION, workspace="W", carry=True
         )
         assert inner.outer is outer and not inner.balanced()  # the chain, not only the inner ledger
         ab.end_ledger(inner)
@@ -692,14 +788,16 @@ def test_a_nested_ledger_restores_the_outer_one_and_send_still_refuses(tmp_path:
     finally:
         ab.end_ledger(outer)
     assert ab.active_ledger() is None
-    with pytest.raises(SystemExit, match="turn 001 launch 1 .agy. started without a verified"):
+    with pytest.raises(SystemExit, match="001.drain.json: launch agy .pid None. started without"):
         ab.refuse_after_drain({"session_id": SESSION}, tmp_path)
 
 
 def admit(job_dir: Path) -> None:
     """An empty, balanced admission ledger, as `agy_gates` leaves it (the Build harness starts the turn itself)."""
     ab.end_ledger(
-        ab.begin_ledger(job_dir / ab.ADMISSION_LEDGER, "admission", session="", carry=False)
+        ab.begin_ledger(
+            job_dir / ab.ADMISSION_LEDGER, "admission", session="", workspace="W", carry=False
+        )
     )
 
 
@@ -721,8 +819,36 @@ def test_the_auto_fix_turn_is_refused_after_an_unverified_after_turn_query(
     monkeypatch.setattr(snap, "antigravity_snapshot", swallowed)
     assert b.turn() != 0
     assert not (TB.cw.JOBS / "w1" / "002.prompt.md").exists()
-    assert "auto-fix turn refused" in b.problems()
+    assert "turn end drain gate" in b.problems()
     assert "started without a verified drain" in (send_refusal(b) or "")
+
+
+@pytest.mark.parametrize("query", ["before", "after"])
+def test_a_usage_query_drain_failure_fails_a_passing_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, query: str
+) -> None:
+    """Review 10 F3: the before-query's failed drain stops the agy launch; the after-query's fails even a passing
+    turn with no auto-fix left (`again` False); both record the drain state."""
+    b = TB.Build(tmp_path, monkeypatch)
+    snap, calls = TB.cw.sibling("usage_snapshot"), []
+
+    def swallowed(**_: Any) -> dict[str, Any]:
+        """TEST DOUBLE of `usage_snapshot.antigravity_snapshot`: one query left `started`, its error swallowed."""
+        calls.append(1)
+        if len(calls) == (1 if query == "before" else 2):
+            unverified(["agy"])
+        return {"status": "unknown", "reason": "test double"}
+
+    monkeypatch.setattr(snap, "antigravity_snapshot", swallowed)
+    if query == "before":
+        with pytest.raises(SystemExit, match="refused before the launch"):
+            b.turn()
+        assert b.runs == [] and not (TB.cw.JOBS / "w1" / "001.jsonl").exists()
+    else:
+        assert b.turn() != 0
+        assert "turn end drain gate" in b.problems()
+    assert b.w.registry["w1"].get("last_agy_containment", "").endswith(ab.DRAIN_STATE)
+    assert b.w.registry["w1"]["status"] != "busy"
 
 
 def test_a_normal_allowed_turn_still_passes_and_admits_send(
@@ -750,7 +876,7 @@ def test_a_normal_allowed_turn_still_passes_and_admits_send(
         monkeypatch.setattr(ab, seam, through_run_contained(getattr(ab, seam)))
     assert b.turn() == 0, b.problems()
     assert b.scratch_runs, "the sandboxed cleanup ran"
-    _scope, _session, launches = ab.read_ledger(TB.cw.JOBS / "w1" / "001.drain.json")
+    launches = ab.read_ledger(TB.cw.JOBS / "w1" / "001.drain.json")[2]
     ours = [x for x in launches if x["argv0"] == Path(sys.executable).name]
     assert len(real) >= 3 and len(ours) >= len(real), (real, launches)
     assert all(x["state"] == "verified" for x in launches)
@@ -800,7 +926,7 @@ def test_the_cleanup_is_refused_after_a_failed_drain(
     monkeypatch.setattr(ab, "run_test_step", drained_step(b))
     assert b.turn() != 0
     assert b.scratch_runs == []
-    assert "a launch of this turn has no verified drain" in b.problems()
+    assert "scratch cleanup in the sandbox skipped" in b.problems()
 
 
 def test_an_unnoted_interrupt_after_a_failed_drain_keeps_the_drain(

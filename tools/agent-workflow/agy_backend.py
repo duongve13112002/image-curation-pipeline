@@ -1449,23 +1449,41 @@ def drain_noted(exc: BaseException) -> bool:
 DRAIN_LEDGER = ".drain.json"
 ADMISSION_LEDGER = "admission" + DRAIN_LEDGER
 # protocol-bound (fix round 5): the ledger's own keys and launch states
-LEDGER_KEYS = frozenset({"scope", "session", "launches"})
+LEDGER_KEYS = frozenset({"scope", "session", "workspace", "launches"})
 # protocol-bound (review 9 F2): the scope a ledger records, bound to its file name
 ADMISSION_SCOPE, TURN_SCOPE = "admission", "turn {}"
-LAUNCH_KEYS = frozenset({"argv0", "state"})
+# review 10 (c): each launch records the launcher's PID (`owner`) and, once created, the child's (`pid`)
+LAUNCH_KEYS = frozenset({"argv0", "state", "owner", "pid"})
 LAUNCH_STARTED, LAUNCH_VERIFIED = "started", "verified"
+# protocol-bound (review 10 F4): the bounded replace retry of `cli_worker.save` (the same values), for a reader
+# that holds the ledger open for milliseconds
+REPLACE_ATTEMPTS, REPLACE_WAIT_SECONDS = 40, 0.05
+# artifact-bound (review 10 (c)): `drain-clear` moves a worker's ledgers into this job sub-folder
+DRAIN_ARCHIVE = "drain-archive"
 
 
 def write_durable(path: Path, data: bytes) -> None:
     """Write `path` whole or not at all (fix round 5): a sibling temp file, flushed and fsynced, then `os.replace`
     (atomic on one volume). The folder is fsynced where the platform allows it: Windows refuses `os.open` on a
     folder (PermissionError, measured on 3.12.10). Any failure leaves the previous bytes."""
-    tmp = path.with_name(path.name + ".tmp")
-    with tmp.open("wb") as fh:
-        fh.write(data)
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, path)
+    # review 10 F4: a writer-unique temp name, and the replace retried while a reader (`status`, `send`'s gate) holds
+    # the target open for milliseconds (Windows refuses the replace then; measured on 3.12.10)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    try:
+        with tmp.open("wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        for attempt in range(REPLACE_ATTEMPTS):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                if attempt == REPLACE_ATTEMPTS - 1:
+                    raise
+                time.sleep(REPLACE_WAIT_SECONDS)
+    finally:
+        tmp.unlink(missing_ok=True)  # nothing after a successful replace
     if os.name != "nt":
         fd = os.open(path.parent, os.O_RDONLY)
         try:
@@ -1482,29 +1500,47 @@ class DrainLedger:
     unverified, which refuses. The in-memory copy changes only after its bytes are on disk."""
 
     def __init__(
-        self, path: Path, scope: str, session: str, outer: DrainLedger | None = None
+        self,
+        path: Path,
+        scope: str,
+        session: str,
+        workspace: str,
+        outer: DrainLedger | None = None,
     ) -> None:
-        self.path, self.scope, self.session = path, scope, session
-        self.launches: list[dict[str, str]] = []
+        self.path, self.scope, self.session, self.workspace = path, scope, session, workspace
+        self.launches: list[dict[str, Any]] = []
         # review 9 F1: the ledger active when this one began (the auto-fix chain); restored at its end
         self.outer = outer
         self._lock = threading.Lock()
 
-    def _store(self, launches: list[dict[str, str]]) -> None:
-        data = {"scope": self.scope, "session": self.session, "launches": launches}
+    def _store(self, launches: list[dict[str, Any]]) -> None:
+        data = {
+            "scope": self.scope,
+            "session": self.session,
+            "workspace": self.workspace,
+            "launches": launches,
+        }
         write_durable(self.path, json.dumps(data).encode())
         self.launches = launches
 
     def start(self, argv0: str) -> int:
         with self._lock:
-            self._store([*self.launches, {"argv0": argv0, "state": LAUNCH_STARTED}])
+            item = {"argv0": argv0, "state": LAUNCH_STARTED, "owner": os.getpid(), "pid": None}
+            self._store([*self.launches, item])
             return len(self.launches) - 1
 
-    def verify(self, index: int) -> None:
+    def _set(self, index: int, key: str, value: Any) -> None:
         with self._lock:
             launches = [dict(item) for item in self.launches]
-            launches[index]["state"] = LAUNCH_VERIFIED
+            launches[index][key] = value
             self._store(launches)
+
+    def spawned(self, index: int, pid: int) -> None:
+        """Review 10 (c): the child's PID, for `drain-clear`'s proof that it is gone (not a drain proof)."""
+        self._set(index, "pid", pid)
+
+    def verify(self, index: int) -> None:
+        self._set(index, "state", LAUNCH_VERIFIED)
 
     def balanced(self) -> bool:
         """Every launch of this ledger and of every outer one of its chain is verified (review 9 F1)."""
@@ -1516,8 +1552,13 @@ class DrainLedger:
 _ACTIVE_LEDGER: DrainLedger | None = None
 
 
-def read_ledger(path: Path) -> tuple[str, str, list[dict[str, str]]]:
-    """(scope, session, launches) of a whole, well-formed ledger; anything else refuses with the reason."""
+def _pid_field(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def read_ledger(path: Path) -> tuple[str, str, list[dict[str, Any]], str]:
+    """(scope, session, launches, workspace) of a whole, well-formed ledger; anything else refuses with the
+    reason."""
     try:
         data = json.loads(path.read_bytes())
     except FileNotFoundError:
@@ -1530,28 +1571,42 @@ def read_ledger(path: Path) -> tuple[str, str, list[dict[str, str]]]:
         or set(data) != LEDGER_KEYS
         or not isinstance(data["scope"], str)
         or not isinstance(data["session"], str)
+        or not isinstance(data["workspace"], str)
         or not isinstance(launches, list)
         or not all(
             isinstance(item, dict)
             and set(item) == LAUNCH_KEYS
             and isinstance(item["argv0"], str)
             and item["state"] in (LAUNCH_STARTED, LAUNCH_VERIFIED)
+            and _pid_field(item["owner"])
+            and (item["pid"] is None or _pid_field(item["pid"]))
             for item in launches
         )
     ):
         refuse(f"drain ledger {path}: malformed")
-    return data["scope"], data["session"], data["launches"]
+    return data["scope"], data["session"], data["launches"], data["workspace"]
 
 
-def begin_ledger(path: Path, scope: str, *, session: str, carry: bool) -> DrainLedger:
+def begin_ledger(
+    path: Path, scope: str, *, session: str, workspace: str, carry: bool
+) -> DrainLedger:
     """Make `path` the active ledger before any launch of its scope; the ledger active until now becomes its
-    `outer` (the auto-fix chain, review 9 F1). `session` binds a turn ledger to its worker (a new worker of the
-    same name, after `retire`, has another). `carry`: an existing ledger of the same path (a turn number reused
-    after a crash before its log) keeps its launches, so an unverified one stays; without `carry` (the admission
-    of a new worker, which `retire` cleared) it starts empty. Written before it is active."""
+    `outer` (the auto-fix chain, review 9 F1). `session` and `workspace` (resolved) are recorded; the gate matches
+    ledgers by worker name and by workspace (review 10 (b)). Review 10 (a): a ledger that already holds an
+    unverified launch, or cannot be read, is never replaced: this refuses, and only `drain-clear` clears it.
+    `carry`: a whole, verified ledger of the same path (a turn number reused after a crash before its log) keeps
+    its launches; without `carry` (the admission) a verified one starts empty. Written before it is active."""
     global _ACTIVE_LEDGER
-    launches = read_ledger(path)[2] if carry and os.path.lexists(path) else []
-    ledger = DrainLedger(path, scope, session, _ACTIVE_LEDGER)
+    launches: list[dict[str, Any]] = []
+    if os.path.lexists(path):
+        old = read_ledger(path)[2]
+        if any(item["state"] != LAUNCH_VERIFIED for item in old):
+            refuse(
+                f"drain ledger {path} holds a launch without a verified drain; it is never replaced "
+                "(the PM clears it with `cli_worker.py drain-clear` after checking the host)"
+            )
+        launches = old if carry else []
+    ledger = DrainLedger(path, scope, session, os.path.realpath(workspace), _ACTIVE_LEDGER)
     ledger._store(launches)
     _ACTIVE_LEDGER = ledger
     return ledger
@@ -1581,22 +1636,82 @@ def ledger_verify(entry: tuple[DrainLedger, int] | None) -> None:
         entry[0].verify(entry[1])
 
 
+def ledger_spawned(entry: tuple[DrainLedger, int] | None, pid: int) -> None:
+    if entry is not None:
+        entry[0].spawned(entry[1], pid)
+
+
 def ledger_unbalanced(path: Path) -> str | None:
     """The reason `path` is no proof that every launch drained, or None."""
-    scope, _session, launches = read_ledger(path)
+    scope, _session, launches, _ws = read_ledger(path)
     for index, item in enumerate(launches, 1):
         if item["state"] != LAUNCH_VERIFIED:
             return f"{scope} launch {index} ({item['argv0']}) started without a verified drain"
     return None
 
 
-def drain_problem(session: str | None, job_dir: Path) -> str | None:
-    """Review 9 F1: the one drain gate of `send` and of the auto-fix turn, a pure function of the job folder and
-    the worker's session: None only when every `NNN.drain.json` of this worker (its `session`) and ADMISSION_LEDGER
-    are whole, bound to their name (F2: `scope` is `turn NNN` of the file, or `admission`) and hold only verified
-    launches, and the newest turn number of the folder has a ledger of this worker. Any ledger that cannot be read
-    refuses, whoever wrote it. Ledgers of an earlier worker of the same name (another session) are not counted,
-    since `retire` cleared them. Otherwise the reason."""
+def _ledger_names(folder: Path) -> list[str]:
+    return sorted(n for n in os.listdir(folder) if n.endswith(DRAIN_LEDGER))
+
+
+def _bound_ledger(folder: Path, name: str) -> tuple[str, str, list[dict[str, Any]], str]:
+    """A whole ledger whose `scope` matches its file name (review 9 F2); anything else refuses."""
+    data = read_ledger(folder / name)
+    stem = name.removesuffix(DRAIN_LEDGER)
+    expected = ADMISSION_SCOPE if name == ADMISSION_LEDGER else TURN_SCOPE.format(stem)
+    if data[0] != expected:
+        refuse(f"drain ledger {folder / name}: scope {data[0]!r} is not {expected!r}")
+    return data
+
+
+def unverified_launches(folder: Path, name: str) -> list[dict[str, Any]]:
+    return [item for item in _bound_ledger(folder, name)[2] if item["state"] != LAUNCH_VERIFIED]
+
+
+def drain_problem(
+    job_dir: Path, workspace: str | None, *, session: str | None = None, send: bool = False
+) -> str | None:
+    """Review 10 (b): the one drain gate, called before every launch point (`start`, `send`, the agy launch after
+    the before-query, the sandboxed cleanup, the end of every turn and so the auto-fix turn) and by `retire`.
+    A pure function of the job folders: it refuses while any ledger of this worker's name (`job_dir`), whatever
+    its owner, turn or kind, or any ledger of another job folder of the same parent whose recorded workspace
+    resolves to `workspace`, holds a launch without a verified drain, or cannot be read or is misbound (a ledger
+    that cannot be read cannot be attributed, so it refuses wherever it is). An earlier worker's ledger is never
+    skipped: `retire` keeps it, and only `drain-clear` archives it. `send` adds positive evidence: the newest turn
+    number of `job_dir` has a ledger of this worker (`session`) and ADMISSION_LEDGER exists. None, or the reason."""
+    jobs = job_dir.parent
+    try:
+        folders = sorted(os.listdir(jobs)) if workspace is not None else [job_dir.name]
+    except FileNotFoundError:
+        folders = []
+    except OSError as exc:
+        return f"jobs folder {jobs} not listable ({type(exc).__name__})"
+    if job_dir.name not in folders and os.path.lexists(job_dir):
+        folders.append(job_dir.name)
+    for folder_name in folders:
+        folder = jobs / folder_name
+        own = folder_name == job_dir.name
+        if not own and (os.path.islink(folder) or not folder.is_dir()):
+            continue
+        try:
+            names = _ledger_names(folder)
+        except OSError as exc:
+            return f"job folder {folder} not listable ({type(exc).__name__})"
+        for name in names:
+            try:
+                ledger_ws = _bound_ledger(folder, name)[3]
+                if not own and (workspace is None or not same_path(ledger_ws, workspace)):
+                    continue
+                left = unverified_launches(folder, name)
+            except SystemExit as exc:
+                return str(exc)
+            if left:
+                return (
+                    f"drain ledger {folder / name}: launch {left[0]['argv0']} (pid {left[0]['pid']}) started "
+                    "without a verified drain"
+                )
+    if not send:
+        return None
     try:
         names = os.listdir(job_dir)
     except OSError as exc:
@@ -1605,52 +1720,117 @@ def drain_problem(session: str | None, job_dir: Path) -> str | None:
     numbers = [int(s) for s in stems if s.isascii() and s.isdigit()]
     if not numbers:
         return f"job folder {job_dir} holds no turn and so no drain ledger"
-    newest = f"{max(numbers):03d}"
-    ledgers = sorted(n for n in names if n.endswith(DRAIN_LEDGER))
-    for name in ledgers:
-        stem = name.removesuffix(DRAIN_LEDGER)
-        expected = ADMISSION_SCOPE if name == ADMISSION_LEDGER else TURN_SCOPE.format(stem)
-        try:
-            scope, owner, launches = read_ledger(job_dir / name)
-        except SystemExit as exc:
-            return str(exc)
-        if scope != expected:
-            return f"drain ledger {job_dir / name}: scope {scope!r} is not {expected!r}"
-        if name != ADMISSION_LEDGER and owner != session:
-            if stem == newest:
-                return f"the newest turn {newest} has no drain ledger of this worker"
-            continue
-        for index, item in enumerate(launches, 1):
-            if item["state"] != LAUNCH_VERIFIED:
-                return (
-                    f"drain ledger {job_dir / name}: {scope} launch {index} ({item['argv0']}) started "
-                    "without a verified drain"
-                )
-    # after the contents, so an unverified launch is named before a missing file
-    if f"{newest}{DRAIN_LEDGER}" not in ledgers:
+    newest = f"{max(numbers):03d}{DRAIN_LEDGER}"
+    if newest not in names:
         return f"the newest turn {newest} has no drain ledger (missing)"
-    if ADMISSION_LEDGER not in ledgers:
+    try:
+        if read_ledger(job_dir / newest)[1] != session:
+            return f"the newest turn ledger {newest} is no ledger of this worker"
+    except SystemExit as exc:
+        return str(exc)
+    if ADMISSION_LEDGER not in names:
         return f"drain ledger {job_dir / ADMISSION_LEDGER}: missing"
     return None
 
 
+# protocol-bound (Win32 API constants of `pid_gone`): the query right, the "no such process" error, the exit code
+# of a running process
+PROCESS_QUERY_LIMITED, ERROR_INVALID_PARAMETER, STILL_ACTIVE = 0x1000, 87, 259
+
+
+def pid_gone(pid: int) -> bool:
+    """Review 10 (c): positive evidence that no process holds `pid`. Windows: OpenProcess fails with
+    ERROR_INVALID_PARAMETER (no such process) or the process has exited; access denied (a sandbox user's
+    process) or any other error is no proof. POSIX: `kill(pid, 0)` finds no process. A reused PID reads as alive
+    (over-refusal, never a false proof)."""
+    if sys.platform == "win32":
+        import ctypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined,unused-ignore]
+        k32.OpenProcess.restype = ctypes.c_void_p
+        k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        handle = k32.OpenProcess(PROCESS_QUERY_LIMITED, 0, pid)
+        if not handle:
+            return bool(ctypes.get_last_error() == ERROR_INVALID_PARAMETER)  # type: ignore[attr-defined,unused-ignore]
+        try:
+            code = ctypes.c_uint32()
+            ended = bool(k32.GetExitCodeProcess(handle, ctypes.byref(code)))
+            return ended and code.value != STILL_ACTIVE
+        finally:
+            k32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def group_gone(pgid: int) -> bool:
+    """POSIX: no member of the process group `pgid` (the contained child's session) exists."""
+    try:
+        os.killpg(pgid, 0)  # type: ignore[attr-defined,unused-ignore]
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def clear_drain(job_dir: Path, reason: str) -> Path:
+    """Review 10 (c), the PM's `drain-clear`: archive every ledger of `job_dir` with `reason`, only after proving
+    that no process of an unverified launch survives: its launcher (`owner`) is gone, so on Windows the Job's
+    last handle closed and KILL_ON_JOB_CLOSE ended every member (documented Job semantics), and the child's PID
+    (Windows) or process group (POSIX) is gone. A ledger that cannot be read, a POSIX launch without a recorded
+    group, or any live PID refuses. Returns the archive folder."""
+    if not reason.strip():
+        refuse("drain-clear needs a reason")
+    names = _ledger_names(job_dir)
+    for name in names:
+        for item in unverified_launches(job_dir, name):
+            where = job_dir / name
+            if not pid_gone(item["owner"]):
+                refuse(f"{where}: launcher pid {item['owner']} may still run; nothing cleared")
+            pid = item["pid"]
+            if sys.platform == "win32":
+                alive = pid is not None and not pid_gone(pid)
+            else:
+                alive = pid is None or not group_gone(pid)
+            if alive:
+                refuse(f"{where}: child pid {pid} (or its group) not proven gone; nothing cleared")
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+    archive = job_dir / DRAIN_ARCHIVE / stamp
+    archive.mkdir(parents=True)
+    record = {"time": stamp, "reason": reason, "ledgers": names, "proof": "owner, child pids gone"}
+    write_durable(archive / "reason.json", json.dumps(record, indent=1).encode())
+    for name in names:
+        os.replace(job_dir / name, archive / name)
+    return archive
+
+
 def refuse_after_drain(worker: dict[str, Any], job_dir: Path) -> None:
-    """DR4-F1 (third item), fix rounds 5 and review 9: `send` never starts unless the drain of every launch of every
-    turn of this worker and of the admission is proven: a survivor may still write the workspace between the D18
-    scan and the launch. The gate is positive evidence, `drain_problem` (shared with the auto-fix turn); missing,
-    unreadable, truncated, misbound or unbalanced refuses with the reason. The registry's `last_agy_containment`
-    and the newest `NNN.tests.json` stay extra refusals (diagnostics). Only `retire` (a new worker) clears it."""
+    """DR4-F1 (third item), fix round 5, reviews 9 and 10: `send` never starts unless the drain of every launch
+    recorded for this worker's name or workspace is proven: a survivor may still write the workspace between the
+    D18 scan and the launch. The gate is positive evidence, `drain_problem` (one function for every launch
+    point); missing, unreadable, truncated, misbound or unbalanced refuses with the reason. The registry's
+    `last_agy_containment` and the newest `NNN.tests.json` stay extra refusals (diagnostics). `retire` keeps the
+    ledgers; only the PM's `drain-clear` archives them, after proving no launched process survives."""
+    # the ledger gate first, so its reason names the launch; the registry state is the extra refusal
+    workspace = (worker.get("agy") or {}).get("workspace")
+    reason = drain_problem(job_dir, workspace, session=worker.get("session_id"), send=True)
+    if reason is not None:
+        refuse(
+            f"{reason}: a process may survive and write the workspace; no send (retire the worker after "
+            "checking the host)"
+        )
     states = str(worker.get("last_agy_containment") or "").split(",")
     if DRAIN_STATE in states:
         refuse(
             f"the last agy turn left containment {DRAIN_STATE}: a process may survive and write the workspace; "
             "no send (retire the worker after checking the host)"
-        )
-    reason = drain_problem(worker.get("session_id"), job_dir)
-    if reason is not None:
-        refuse(
-            f"{reason}: a process may survive and write the workspace; no send (retire the worker after "
-            "checking the host)"
         )
     records: list[tuple[int, str]] = []
     for n in os.listdir(job_dir):
@@ -3227,6 +3407,8 @@ def run_contained(
             # fix round 5: write-ahead, before the child exists; `verified` follows only a proven drain
             entry = ledger_start(argv)
             child = _win_spawn(argv, env, cwd, (stdin, stdout, stderr), job)
+            if entry is not None:  # still suspended: it has run nothing yet
+                ledger_spawned(entry, child.pid)
             _win_resume(child)
             if on_start is not None:
                 on_start(child)
@@ -3261,6 +3443,8 @@ def run_contained(
         )  # fmt: skip
         containment = "unverified"
         try:
+            # the group ID `drain-clear` checks; inside the killing `try`
+            ledger_spawned(entry, proc.pid)
             if on_start is not None:
                 on_start(proc)
             # R6-2': poll with WNOWAIT, so the exited child stays an unreaped zombie: its PID, which is also the
@@ -3600,7 +3784,11 @@ def test_cycle(
     # cycle (a verified ledger entry). The rejected alternative, handle-anchored traversal through `anchored_fs.py`,
     # would load an unpinned host module inside the `-I -S` sandbox payload.
     ledger = active_ledger()
-    if sandboxed_env and (ledger is None or not ledger.balanced()):
+    # review 10 (b): also no other worker's (or an earlier worker's) unverified launch on this worktree
+    blocked = drain_problem(job_dir, str(wt)) if sandboxed_env else None
+    if blocked is not None:
+        problems.append(f"scratch cleanup in the sandbox skipped: {blocked}")
+    elif sandboxed_env and (ledger is None or not ledger.balanced()):
         problems.append(
             "scratch cleanup in the sandbox skipped: a launch of this turn has no verified drain "
             "(a writer may be alive)"

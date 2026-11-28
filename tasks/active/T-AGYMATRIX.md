@@ -647,3 +647,53 @@ No profile key, no `policy_sha256` input. `tool_sha256` changes, because the rec
   - **Current status:** F1-F3 fixed, uncommitted on `2465736d`.
   - **Next:** re-review the delta.
   - **Do not repeat:** a gate that reads only the newest ledger, or an `end_ledger` that clears the outer ledger.
+
+### Review 10 fixes (of `1cec3463`: agy Carbon FAIL F1-F3 P2, F4 P3; Sonnet PASS, P3 docstring)
+- **Root cause (PM, S31):** the gate decided from a subset of ledgers chosen by owner and turn, and some launch points were not behind it. The fix makes one rule hold everywhere:
+  - (a) An unverified entry is never skipped or overwritten. `begin_ledger` refuses to replace a ledger that holds one or cannot be read, for every scope and `carry` value. `drain_problem` no longer skips a ledger by `session`.
+  - (b) One gate, `drain_problem(job_dir, workspace, *, session, send)`, refuses while any ledger of the name's folder, or of any job folder whose recorded `workspace` resolves to the same worktree (`same_path`), holds an unverified launch, cannot be read, or is misbound. `send=True` adds positive evidence: the newest turn's ledger exists and belongs to this worker, and the admission ledger exists.
+  - The gate runs at `start` (`agy_gates`), `send` (`refuse_after_drain`, ledger first), the agy launch right after the before-query, the sandboxed cleanup (`test_cycle`), and the end of every turn whatever `again` is (so also before the auto-fix turn).
+  - A turn that hits the gate ends as `error`, and the registry records `last_agy_containment` `drain_unverified`. Before the launch, the turn finishes the hook file, saves the status `error drain_unverified` and raises.
+  - (c) `cli_worker.py drain-clear --name W --reason TEXT` (PM only) calls `agy_backend.clear_drain`. For every unverified launch it proves the launcher (`owner` PID, now recorded per launch) is gone. On Windows the Job's last handle then closed, and KILL_ON_JOB_CLOSE ended every member (Job semantics: documented, primary page not re-read). It also proves the child PID (recorded right after spawn; Windows) or its process group (POSIX, `killpg(pid, 0)`) is gone.
+  - `pid_gone` treats only ERROR_INVALID_PARAMETER or an exit code as gone. Access denied, such as a process of the sandbox user, is no proof. `cli_worker.pid_alive` was not reused because it reads access denied as "gone".
+  - Once proven, the ledgers move to `JOBS/W/drain-archive/<UTC>/` with `reason.json`; otherwise it refuses and clears nothing. `retire` refuses on an unverified ledger, even with `--force`, until `drain-clear` has run. After a clear, `send` still refuses (no newest-turn ledger), so the worker is retired.
+- **F1:** `main` checks the live worker under `RegistryLock` and creates the new session id before `agy_gates`; the entry later uses that id. A `start` can no longer wipe a ledger (rule a).
+- **F4:**
+  - `begin_ledger` failing in `run_agy_turn` now calls `mark_error`.
+  - `write_durable` uses a `<name>.<pid>.<uuid>.tmp` temp file, which is removed on failure.
+  - It retries `os.replace` on `PermissionError` with `cli_worker.save`'s bound (`REPLACE_ATTEMPTS` 40 × 0.05 s, mirrored).
+- **Sonnet P3:** the docstrings now say that `retire` keeps the ledgers and only `drain-clear` archives them.
+- **Ledger format:** `LEDGER_KEYS` adds `workspace`. `LAUNCH_KEYS` adds `owner` and `pid`, each a positive int; `pid` may be null.
+- **Audit (new literals):**
+
+  | Literal | Class |
+  |---|---|
+  | `REPLACE_ATTEMPTS`, `REPLACE_WAIT_SECONDS` | protocol-bound (mirrors `cli_worker.save`) |
+  | `DRAIN_ARCHIVE` | artifact-bound |
+  | `PROCESS_QUERY_LIMITED`, `ERROR_INVALID_PARAMETER`, `STILL_ACTIVE` | protocol-bound (Win32) |
+  | `DEAD` (tests) | test-only |
+
+  No profile key changed.
+- **README:** the Antigravity section gains "Drain ledger": what blocks, and how the PM clears it (`drain-clear`, then `retire`).
+- **Tests (`test_agy_live1.py`):**
+  - every ledger of the name counts whatever its owner;
+  - another worker on the same worktree blocks the gate, and another worktree does not;
+  - `begin_ledger` never replaces an unverified ledger ×2;
+  - `drain-clear` both ways: a live launcher refuses, a blank reason refuses, and a proven one is archived;
+  - `retire --force` refuses until `drain-clear`, then passes;
+  - the before-query failure stops the agy launch, and the after-query failure fails a passing turn (×2).
+  - Existing tests were adapted to the PID write: the boundaries now cover write 2 (PID, drain still verified) and write 3, and the second-interrupt test uses write 3. They were also adapted to the 4-item `read_ledger` and the new messages.
+  - `test_agy_build2.py` gains the `verified_ledgers` fixture.
+  - **Not covered:** the `main` ordering of F1 (the live-worker pre-check) has no own test.
+- **Checks:**
+  - Red-first on the `1cec3463` sources (scratch copy, the 9 new test cases): `9 failed, 2 errors`.
+  - Mutants, 6 of 6 killed: S1 `begin_ledger` replaces an unverified ledger, S2 other worktrees ignored, S3 no gate before the agy launch, S4 turn-end gate only when `again`, S5 `drain-clear` skips the owner, S6 `retire` ungated. M0: `9 passed, 2 errors` (copy-location teardown).
+  - Affected set (`test_agy_*.py`, `test_cli_worker*.py`, `test_codex_hook_probe.py`, `test_codex_hooks.py`, `test_no_window.py`): `1750 passed, 7 skipped in 268.17s`. After that run, one `# type: ignore` was added on `os.killpg` for mypy on win32; `test_agy_live1.py` then gave `83 passed`.
+  - `ruff check`: "All checks passed!"; `ruff format --check`: "5 files already formatted".
+  - mypy (through `test_slot.py`, win32): only the 2 pre-existing lambda errors (`cli_worker.py:1114`, `:1573`); `agy_backend.py` is clean.
+- **not_run:** mypy on linux; the POSIX `group_gone`/`killpg` branch (Windows host); any live run; a live check that Job members really end once the launcher dies (documented semantics, not measured here).
+- **Labels:**
+  - **Current status:** F1-F4 and the Sonnet P3 are fixed, uncommitted on `1cec3463`.
+  - **Next:** re-review the delta. The PM retires and `drain-clear`s live agy workers that predate the ledger format change: an old-format ledger reads as malformed and blocks.
+  - **Do not repeat:** skipping a ledger by owner or session; `pid_alive` as proof that a process is gone.
+- **Noticed, not done:** a malformed ledger in any job folder blocks every workspace gate; `drain-clear` handles only its own name's folder.

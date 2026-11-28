@@ -1967,12 +1967,18 @@ def run_agy_turn(
     job_dir = JOBS / name
     job_dir.mkdir(parents=True, exist_ok=True)
     number = f"{log_number:03d}"
-    ledger = backend.begin_ledger(
-        job_dir / f"{number}{backend.DRAIN_LEDGER}",
-        backend.TURN_SCOPE.format(number),
-        session=worker["session_id"],
-        carry=True,
-    )
+    try:
+        ledger = backend.begin_ledger(
+            job_dir / f"{number}{backend.DRAIN_LEDGER}",
+            backend.TURN_SCOPE.format(number),
+            session=worker["session_id"],
+            workspace=worker["agy"]["workspace"],
+            carry=True,
+        )
+    except (SystemExit, OSError, ValueError):
+        # review 10 F4: the worker was saved `busy`; a refused ledger never leaves it so
+        mark_error(name, "error refused", worker["session_id"])
+        raise
     try:
         return _agy_turn(name, worker, message, timeout_minutes, log_number, auto_left)
     finally:
@@ -2034,6 +2040,18 @@ def _agy_turn(
         "runner": backend.query_runner(job_dir),
     }
     before = snap.ledger_usage(snap.antigravity_snapshot(**usage_query))
+    # review 10 F3: `antigravity_snapshot` swallows a query error, so the gate, not its result, decides whether agy
+    # may launch now (a survivor of the before-query, or of any launch on this worktree, blocks it)
+    blocked = backend.drain_problem(job_dir, ag["workspace"])
+    if blocked is not None:
+        backend.finish_turn(prepared)  # the hook file never outlives the turn
+        update_entry(
+            name,
+            worker["session_id"],
+            {"status": f"error {backend.DRAIN_STATE}", "last_agy_containment": backend.DRAIN_STATE},
+            drop=PROCESS_KEYS,
+        )
+        raise SystemExit(f"agy turn refused before the launch: {blocked}")
     started = time.monotonic()
     # agy itself runs in the Job / process group of `run_contained` (G5); survivors it leaves are killed with the
     # job and recorded (`last_agy_containment`), never left running
@@ -2143,14 +2161,14 @@ def _agy_turn(
         encoding="utf-8",
     )
     after = snap.ledger_usage(snap.antigravity_snapshot(**usage_query))
-    # review 9 F1: the auto-fix turn is the next turn of a chain that skips `send`'s admission, so it starts only on
-    # the same positive evidence (one shared check, after this turn's last launch, the usage query above)
-    if again:
-        blocked = backend.drain_problem(worker["session_id"], job_dir)
-        if blocked is not None:
-            problems.append(f"auto-fix turn refused: {blocked}")
-            ok = again = failed_tests = False
-            outcome = "error"
+    # reviews 9 F1 and 10 F3: at the end of every turn, after its last launch (the usage query above), whatever
+    # `again` is: the one gate; it also stops the auto-fix turn, which skips `send`'s admission
+    blocked = backend.drain_problem(job_dir, ag["workspace"])
+    if blocked is not None:
+        problems.append(f"turn end drain gate: {blocked}")
+        ok = again = failed_tests = False
+        outcome = "error"
+        agy_containment.append(backend.DRAIN_STATE)  # recorded as `last_agy_containment`
     with RegistryLock():
         data = load()
         w = data.get(name)
@@ -2507,7 +2525,22 @@ def main() -> int:
         help="also delete the worker's own Claude transcript <session_id>.jsonl, its <session_id>/ directory and "
         "the emptied project folder (decision 501); turn logs stay",
     )
+    dc = sub.add_parser(
+        "drain-clear",
+        help="PM only (review 10): archive an agy worker's drain ledgers after proving that no process of an "
+        "unverified launch survives (its launcher and its child PID or POSIX group are gone); refuses otherwise",
+    )
+    dc.add_argument("--name", required=True)
+    dc.add_argument("--reason", required=True, help="why the host was judged clean (archived)")
     a = ap.parse_args()
+    if a.cmd == "drain-clear":
+        with RegistryLock():
+            entry = load().get(a.name)
+            if isinstance(entry, dict) and live_processes(entry):
+                raise SystemExit(f"worker {a.name} still runs; nothing cleared")
+            archive = sibling("agy_backend").clear_drain(JOBS / a.name, a.reason)
+        print(f"worker {a.name}: drain ledgers archived in {archive}")
+        return 0
     if a.cmd in ("start", "send") and a.timeout_minutes is not None and a.timeout_minutes <= 0:
         ap.error("--timeout-minutes must be positive")
     codex_start: dict[str, Any] | None = None
@@ -2557,6 +2590,14 @@ def main() -> int:
             unverified = recorded_processes(entry, UNKNOWN)
             if unverified and not a.force:
                 raise SystemExit(unverifiable_message(a.name, unverified))
+            # review 10 (c): an unverified drain ledger is cleared only by `drain-clear` (never by --force)
+            if entry.get("backend") == "agy":
+                blocked = sibling("agy_backend").drain_problem(JOBS / a.name, None)
+                if blocked is not None:
+                    raise SystemExit(
+                        f"worker {a.name}: {blocked}; check the host, then run `drain-clear --name {a.name} "
+                        "--reason ...` first"
+                    )
             entry["status"] = "retired"
             for key in (*PROCESS_KEYS, "current_log"):
                 entry.pop(key, None)
@@ -2625,6 +2666,14 @@ def main() -> int:
 
     message = Path(a.message_file).read_text(encoding="utf-8-sig")
     lint_gate(a.cmd, a.name, message, a.lint_waive)
+    if agy_start is not None:
+        # review 10 F1: the live-worker check and the new session id come before `agy_gates`, so a `start` over a
+        # live worker never touches its ledgers (re-checked under the lock below)
+        with RegistryLock():
+            old = load().get(a.name)
+            if isinstance(old, dict) and old.get("status") != "retired":
+                raise SystemExit(f"worker {a.name} exists; retire it first")
+        a.new_session = str(uuid.uuid4())
     agy_usage = agy_gates(a, agy_start)  # None unless this is an agy start or send
     usage_settings = agy_usage if agy_usage is not None else turn_usage_settings(a, codex_start)
     with RegistryLock():
@@ -2659,7 +2708,7 @@ def main() -> int:
                 # A fresh binding: no conversation id until the first turn reports one.
                 data[a.name] = {
                     "backend": "agy",
-                    "session_id": str(uuid.uuid4()),
+                    "session_id": a.new_session,
                     "model": agy_start["model"],
                     "effort": sibling("agy_backend").effort_of(agy_start["model"]),
                     "cwd": str(cwd),
@@ -2933,14 +2982,21 @@ def agy_gates(a: argparse.Namespace, agy_start: dict[str, Any] | None) -> dict[s
     # test set on every turn (an entry from before F1 included) and a passing live matrix (F1, R2-1, R2-2). Only
     # then does anything start: the version query runs the agy pin in the root with the pinned env (D16, L6).
     backend.preflight(worker, ROOT, JOBS, cfg)
+    # review 10 (b): a `start` passes the same gate as `send` (any unverified launch of this name, an earlier
+    # worker's included, or of another worker on this worktree refuses); `send` ran `refuse_after_drain` above
+    if a.cmd == "start":
+        blocked = backend.drain_problem(JOBS / a.name, worker["agy"]["workspace"])
+        if blocked is not None:
+            raise SystemExit(f"agy start refused: {blocked} (the PM clears it with drain-clear)")
     # fix round 5: the admission's queries run before a turn number exists, so they record into the job folder's
-    # admission ledger; a `send` checked the previous one above and carries it, a new worker (`start`) clears it
+    # admission ledger. Review 10 (a): `begin_ledger` never replaces one that holds an unverified launch
     (JOBS / a.name).mkdir(parents=True, exist_ok=True)
     ledger = backend.begin_ledger(
         JOBS / a.name / backend.ADMISSION_LEDGER,
         backend.ADMISSION_SCOPE,
-        # a new worker gets its session id only after the admission; the admission ledger is bound by name
-        session=str(worker.get("session_id") or ""),
+        # review 10 F1: a new worker's session id is made before the admission (`main`)
+        session=str(worker.get("session_id") or getattr(a, "new_session", "")),
+        workspace=worker["agy"]["workspace"],
         carry=a.cmd == "send",
     )
     try:

@@ -158,7 +158,11 @@ class World:
             job.mkdir(parents=True, exist_ok=True)
             path = job / ab.ADMISSION_LEDGER
             if not path.exists():
-                ab.end_ledger(ab.begin_ledger(path, ab.ADMISSION_SCOPE, session="", carry=False))
+                ws = str(self.entry["agy"]["workspace"])
+                admission = ab.begin_ledger(
+                    path, ab.ADMISSION_SCOPE, session="", workspace=ws, carry=False
+                )
+                ab.end_ledger(admission)
         return int(
             cw.run_agy_turn(
                 "w1", {**self.entry, "_usage": {}}, "Reply in English. brief", 5, number

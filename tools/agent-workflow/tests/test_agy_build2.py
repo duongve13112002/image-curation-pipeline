@@ -625,6 +625,15 @@ def send_gate() -> tuple[str, str]:
     return "ok", ""
 
 
+def verified_ledgers(w: Any, jobs: Path, turn: str = "001") -> None:
+    """TEST FIXTURE (fix round 5, reviews 9-10): whole, bound, verified ledgers of w1's newest turn and admission."""
+    jobs.mkdir(parents=True, exist_ok=True)
+    session, ws = w.registry["w1"]["session_id"], str(w.registry["w1"]["agy"]["workspace"])
+    for name, scope in ((f"{turn}.drain.json", f"turn {turn}"), (ab.ADMISSION_LEDGER, "admission")):
+        data = {"scope": scope, "session": session, "workspace": ws, "launches": []}
+        (jobs / name).write_text(json.dumps(data), encoding="utf-8")
+
+
 def noted_oserror() -> OSError:
     exc = OSError("teardown failed")
     exc.add_note(DRAIN_NOTE)
@@ -637,6 +646,7 @@ def test_send_refused_after_a_recorded_agy_drain_failure(
 ) -> None:
     w = AW.World(tmp_path, monkeypatch)
     w.registry["w1"].update(status="error rc=0", last_agy_containment=states)
+    verified_ledgers(w, cw.JOBS / "w1")  # so the registry state is what refuses
     kind, text = send_gate()
     assert kind == "exit" and "drain_unverified" in text, (kind, text)
 
@@ -684,12 +694,7 @@ def test_test_step_drain_failure_is_recorded_and_blocks_send(
 def test_unreadable_newest_tests_record_blocks_send(tmp_path: Path, monkeypatch: Any) -> None:
     w = AW.World(tmp_path, monkeypatch)  # installs the registry, JOBS and the profile for w1
     jobs = cw.JOBS / "w1"
-    jobs.mkdir(parents=True)
-    # fix round 5, review 9: whole, bound, verified ledgers, so the extra tests-record refusal is reached
-    session = w.registry["w1"]["session_id"]
-    for name, scope in (("002.drain.json", "turn 002"), (ab.ADMISSION_LEDGER, "admission")):
-        data = {"scope": scope, "session": session, "launches": []}
-        (jobs / name).write_text(json.dumps(data), encoding="utf-8")
+    verified_ledgers(w, jobs, "002")  # so the extra tests-record refusal is reached
     (jobs / "001.tests.json").write_text(json.dumps({"containment": "job_empty"}), encoding="utf-8")
     (jobs / "002.tests.json").write_text("{cut", encoding="utf-8")
     kind, text = send_gate()
