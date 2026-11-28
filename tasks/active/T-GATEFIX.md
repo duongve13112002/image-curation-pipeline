@@ -36,7 +36,7 @@ New CLI option `--worktree` (optional; absent = today's behaviour). No runtime p
 
 1. Red tests: 9 new tests (10 with the characterization test) in `tools/agent-workflow/tests/test_run_approval_gate.py`, using strict loader doubles for the root and the branch. Run against a scratch mirror of the base gate (`.tmp/T-GATEFIX/mirror.py --base`): `9 failed, 28 passed, 1 error` (`red.log`). As expected, the 9 worktree, leak and refusal tests failed and the characterization test passed. The error was a mirror defect (no `purge_tmp.py` in the mirror at session teardown), not the gate.
 2. Build: `runtime_binding`, `source_tree`, `load_flat` (adds an origin check, and import errors of every kind become exit 2), `CHILD` plus `load_in_child` (`sys.executable -I -B -c`, JSON on stdout), `resolve_values(root, profile, worktree=None)`, and the global `--worktree` option. Updated the docstring and `.agents/skills/gpu-live-run/SKILL.md` step 5. `docs/execution.md` does not name the gate, so it is unchanged.
-3. Green: through `test_slot.py`, `-n 2`, on the gate tests, `test_project_config`, `test_setup_project`, `test_brief_lint` and `tests/profile/test_approval_adapter.py`: `2 failed, 231 passed, 3 skipped` (`green.log`). Both failures are in `test_setup_project` and pre-exist: base `tasks/active/T-032.md` lines 88/218/314/623 hold `D:/Project_github` foreign tokens. All gate tests passed.
+3. Green: through `test_slot.py`, `-n 2`, on the gate tests, `test_project_config`, `test_setup_project`, `test_brief_lint` and `tests/profile/test_approval_adapter.py`: `2 failed, 231 passed, 3 skipped` (`green.log`). Both failures are in `test_setup_project` and pre-exist: base `tasks/active/T-032.md` lines 88/218/314/623 hold foreign tokens (absolute paths of the dev machine's project parent folder). All gate tests passed.
 4. Mutants: `not_run`. Six were prepared in `.tmp/T-GATEFIX/mutants.py`. The single machine slot (`max` = 1) stayed held by other builders: PID 101864 (11:02), PID 8596 (11:57), PID 32672 (13:03). I waited about 90 minutes in total over calls of 10 minutes or less (11:36-13:06), then stopped as the brief says.
 
 5. Turn 2, README: added a `--worktree` sentence to the gate's row in `tools/agent-workflow/README.md` (what it loads, what it refuses, no fallback).
@@ -86,7 +86,7 @@ Turn 2 delta audit: no new operational value. The new test strengthens the refus
 
 - `.tmp/T-GATEFIX/mut` was not removed: `purge_tmp.py` protects the mirrors' own `.tmp/pm-state` ledgers (PM cleanup).
 
-- `test_setup_project` fails on the base: foreign tokens `D:/Project_github` in `tasks/active/T-032.md`.
+- `test_setup_project` fails on the base: foreign tokens (absolute dev-machine paths) in `tasks/active/T-032.md`.
 - `.claude/skills/gpu-live-run/SKILL.md` needs the PM sync (`setup_project.py apply`).
 
 ## Fix round 1 (review 2, agy: 3 P1, 1 P3)
