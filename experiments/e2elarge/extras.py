@@ -11,7 +11,11 @@ Design (every number is a validated value of the extras spec, a missing or unkno
   spec (`base_spec`) for the public sets, names file, storage and layout, and its built label table for what is used;
 - images are unused public-set items of the classes the folders stand for; an item the corpus uses, or whose bytes equal a
   used item's bytes on EITHER side, is never taken (`verify_unique` re-checks the finished table);
-- the whole source sits on the calibration side only: the held-out split is never touched and no held-out key is written;
+- the whole source sits on ONE side, the spec's `side`: `calibration` (the T-E2EX builds) or `held_out` (T-KWHOLD,
+  decisions 549, 565, 570: a fresh test set of never-seen public items; every row is `test` in its key, none is `dev`);
+- `used_inputs` (T-KWHOLD) lists more earlier builds whose items are used too: a label table (item ids and file hashes,
+  gold rows by hash) or a content-id column (file hashes only, e.g. the S1 export of a run root); an item of any of them,
+  by item id or by file sha256, is never taken, and the build reports both overlap counts (they must be 0);
 - dev/test is an explicit balanced split (`split.assign_split`, systematic per stratum, so a stratum of n units gives
   floor or ceil of `dev_share * n` dev units): test is the binding side of the floor, so the share is a spec value;
 - `plan_extras_report` counts the expected pairs per kind, class and split from the key alone (no model, no call, no image
@@ -77,9 +81,19 @@ from .spec import (
     v_suffix,
     v_weights,
 )
-from .split import CALIBRATION, DEV, FIT_LABEL, TEST, assign_split
+from .split import CALIBRATION, DEV, FIT_LABEL, HELD_OUT, TEST, assign_split
 
 LABEL_FILE, REPORT = "label_table.parquet", "build_report.json"
+SIDES = (CALIBRATION, HELD_OUT)  # protocol-bound: the two sides of the corpus (`split.py`)
+USED_LABEL_TABLE, USED_CONTENT_IDS = (
+    "label_table",
+    "content_ids",
+)  # protocol-bound: the kinds of `used_inputs` entries
+LABEL_TABLE_COLUMNS = ("source_item_id", "sha256", "is_gold_copy")  # artifact-bound: the label table's schema
+_HEX64 = frozenset("0123456789abcdef")
+# artifact-bound: the spec keys a calibration build of T-E2EX did not have; left out of the digest while they hold the
+# value those builds mean (calibration, no more used inputs), so `data/e2elarge-x2/build_state.json` still matches
+_DIGEST_STABLE = {"side": CALIBRATION, "used_inputs": []}
 KINDS = (
     "own",
     "keyword",
@@ -96,7 +110,39 @@ def v_name(value: Any, path: str) -> str:
     return text
 
 
+_DEV_SHARE = v_float(0.01, 0.99)
+
+
+def v_dev_share(value: Any, path: str) -> float | None:
+    """null (the held-out side has no dev rows) or a share in [0.01, 0.99]; which one the side needs is checked after."""
+    return None if value is None else _DEV_SHARE(value, path)
+
+
+def v_used_inputs(value: Any, path: str) -> list[dict[str, Any]]:
+    """A list of `{kind, path, column}`: `label_table` (column null: the label table's own columns) or `content_ids`
+    (column: the name of a column of file sha256 values, bare or `sha256:`-prefixed). No entry twice."""
+    if not isinstance(value, list):
+        raise SpecError(f"{path}: must be a list (empty for none)")
+    check = v_obj(
+        {"kind": v_enum(USED_LABEL_TABLE, USED_CONTENT_IDS), "path": v_str, "column": lambda v, p: v}
+    )
+    out: list[dict[str, Any]] = []
+    for i, item in enumerate(value):
+        got = check(item, f"{path}[{i}]")
+        if got["kind"] == USED_LABEL_TABLE and got["column"] is not None:
+            raise SpecError(f"{path}[{i}].column: must be null for a label_table (its columns are fixed)")
+        if got["kind"] == USED_CONTENT_IDS:
+            got["column"] = v_str(got["column"], f"{path}[{i}].column")
+        out.append(got)
+    keys = [(u["kind"], u["path"]) for u in out]
+    if len(set(keys)) != len(keys):
+        raise SpecError(f"{path}: an entry is listed twice")
+    return out
+
+
 _SCHEMA: dict[str, Any] = {
+    "side": v_enum(*SIDES),  # the side the whole source sits on (and the key the build writes)
+    "used_inputs": v_used_inputs,  # earlier builds whose items are used besides the main corpus
     "base_spec": v_str,  # the main corpus spec; a relative value is taken from this file's folder
     "output_root": v_str,
     "seed": v_int(0, 2**62),
@@ -106,7 +152,7 @@ _SCHEMA: dict[str, Any] = {
     "keyword_origin_shares": v_weights(("text_file", "csv", "folder_name")),
     "own_per_folder": v_int(1),  # unused images of a folder's own class that sit in that folder
     "misplaced_per_folder": v_int(1),  # images of OTHER folders' classes that sit in each folder
-    "dev_share": v_float(0.01, 0.99),  # share of each stratum that is `dev`; the rest is `test`
+    "dev_share": v_dev_share,  # calibration: share of each stratum that is `dev` (the rest `test`); held_out: null
 }
 
 
@@ -125,14 +171,35 @@ class ExtrasSpec:
         return self.view.output_root
 
     @property
+    def side(self) -> str:
+        return str(self["side"])
+
+    @property
     def scenario_id(self) -> str:
-        return self.view.source_id(self["source"]["name"], CALIBRATION)
+        return self.view.source_id(self["source"]["name"], self.side)
+
+    @property
+    def prefix(self) -> str:
+        return self.view.prefix(self["source"]["name"], self.side)
+
+
+def digest_values(values: Mapping[str, Any]) -> dict[str, Any]:
+    """The spec values the digest covers: the T-KWHOLD keys are left out while they hold `_DIGEST_STABLE`."""
+    return {k: v for k, v in values.items() if not (k in _DIGEST_STABLE and v == _DIGEST_STABLE[k])}
 
 
 def spec_from_mapping(raw: Mapping[str, Any], base_dir: Path, base: CorpusSpec | None = None) -> ExtrasSpec:
     values: dict[str, Any] = v_obj(_SCHEMA)(dict(raw), "")
     if sum(values["folders"].values()) < 2:
         raise SpecError("folders: a misplaced image needs at least two folders in the source")
+    if values["side"] == CALIBRATION and values["dev_share"] is None:
+        raise SpecError("dev_share: the calibration side needs a share in [0.01, 0.99]")
+    if values["side"] == HELD_OUT and values["dev_share"] is not None:
+        raise SpecError("dev_share: must be null on the held_out side (every held-out row is `test`)")
+    if values["side"] == HELD_OUT and not values["used_inputs"]:
+        raise SpecError(
+            "used_inputs: a held_out build must list every earlier build it must not repeat (decision 549)"
+        )
     if base is None:
         bp = Path(values["base_spec"])
         base = load_spec(bp if bp.is_absolute() else base_dir / bp)
@@ -151,13 +218,19 @@ def spec_from_mapping(raw: Mapping[str, Any], base_dir: Path, base: CorpusSpec |
         or base.output_root.is_relative_to(out)
     ):
         raise SpecError("output_root overlaps the main corpus's output_root: the extras are a separate build")
+    for i, u in enumerate(values["used_inputs"]):
+        got = inside(base.project_root, u["path"], f"used_inputs[{i}].path", must_exist=True)
+        if not got.is_file():
+            raise SpecError(f"used_inputs[{i}].path: {u['path']!r} is not a file")
     fs = {**lay["folder_source"], "name": values["source"]["name"]}
     view = replace(
         base,
         values={**base.values, "layout": {**lay, "folder_source": fs}},
         output_root=out,
         digest=hashlib.sha256(
-            (json.dumps(values, sort_keys=True, ensure_ascii=False) + base.digest).encode("utf-8")
+            (json.dumps(digest_values(values), sort_keys=True, ensure_ascii=False) + base.digest).encode(
+                "utf-8"
+            )
         ).hexdigest(),
     )
     return ExtrasSpec(values, base, view, view.digest)
@@ -185,6 +258,56 @@ def used_items(base: CorpusSpec) -> dict[str, set[str]]:
         if not r["is_gold_copy"]:
             out.setdefault(r["source_item_id"], set()).add(r["split"])
     return out
+
+
+def _hex(value: Any, origin: str) -> str:
+    text = value[len("sha256:") :] if isinstance(value, str) and value.startswith("sha256:") else value
+    if not isinstance(text, str) or len(text) != 64 or not set(text) <= _HEX64:
+        raise SpecError(
+            f"{origin}: {value!r} is not a file sha256 (64 lowercase hex digits, optionally `sha256:`)"
+        )
+    return text
+
+
+def read_used_inputs(xs: ExtrasSpec) -> tuple[dict[str, set[str]], dict[str, str]]:
+    """(source item id -> the inputs that hold it, file sha256 -> the first input that holds it) of `used_inputs`. A label
+    table gives the item ids of its non-gold rows and the hashes of all its rows (a gold copy's bytes count); a content-id
+    column gives hashes only. A missing column or a value that is not a sha256 is refused, never skipped."""
+    ids: dict[str, set[str]] = {}
+    hashes: dict[str, str] = {}
+    for i, u in enumerate(xs["used_inputs"]):
+        origin = f"used_inputs[{i}] {u['path']}"
+        path = inside(xs.base.project_root, u["path"], f"used_inputs[{i}].path", must_exist=True)
+        columns = list(LABEL_TABLE_COLUMNS) if u["kind"] == USED_LABEL_TABLE else [u["column"]]
+        missing = [c for c in columns if c not in pq.read_schema(path).names]
+        if missing:
+            raise SpecError(f"{origin}: lacks the column(s) {missing}")
+        for r in pq.read_table(path, columns=columns).to_pylist():
+            if u["kind"] == USED_LABEL_TABLE and not r["is_gold_copy"]:
+                ids.setdefault(str(r["source_item_id"]), set()).add(origin)
+            hashes.setdefault(
+                _hex(r[columns[1] if u["kind"] == USED_LABEL_TABLE else columns[0]], origin), origin
+            )
+    return ids, hashes
+
+
+def all_used_ids(xs: ExtrasSpec) -> dict[str, set[str]]:
+    """Item id -> where it is used: the main corpus's sides and every `used_inputs` table."""
+    out = {k: set(v) for k, v in used_items(xs.base).items()}
+    for item, origins in read_used_inputs(xs)[0].items():
+        out.setdefault(item, set()).update(origins)
+    return out
+
+
+def overlap_counts(
+    rows: Sequence[Mapping[str, Any]], used_ids: Collection[str], used_hashes: Collection[str]
+) -> dict[str, int]:
+    """Rows of the finished build whose item id, or whose file sha256, an earlier build holds (both must be 0)."""
+    ids, hashes = set(used_ids), set(used_hashes)
+    return {
+        "by_item_id": sum(1 for r in rows if r["source_item_id"] in ids),
+        "by_sha256": sum(1 for r in rows if r["sha256"] in hashes),
+    }
 
 
 def source_path(base: CorpusSpec, item_id: str) -> Path:
@@ -270,7 +393,7 @@ def plan_extras(
     def make(item: SrcItem, f: Folder, true_tags: tuple[str, ...], kind: str) -> Out:
         return Out(
             "", name, MODE_FOLDER, f.name, "", item, kind, f"{item.dataset}/{item.cls}", true_tags,
-            f.kind, f.keywords, f.origin, off_topic=kind == OFF, folder_correct=kind == BASE, side=CALIBRATION,
+            f.kind, f.keywords, f.origin, off_topic=kind == OFF, folder_correct=kind == BASE, side=xs.side,
             unit=item.item_id,
         )  # fmt: skip
 
@@ -311,9 +434,10 @@ def plan_extras(
     ids = [o.src.item_id for o in outs]
     if len(set(ids)) != len(ids):
         raise SpecError("an item was planned twice")
-    side = _fit_split(xs, outs)
-    for o in outs:
-        o.fit = side[o.unit]
+    if xs.side == CALIBRATION:  # the held-out side has no dev/test split of its own: every key row is `test`
+        side = _fit_split(xs, outs)
+        for o in outs:
+            o.fit = side[o.unit]
     return Plan(folders, outs, {"unused_classes": len(free)})
 
 
@@ -335,7 +459,7 @@ def extra_rows(
     without it (the dry plan) the hash is a stand-in of the item id, so no image is read."""
     seen = {s["name"]: s["seen_by_earlier_fits"] for s in xs.base["public_sets"]}
     mixed = {o.folder for o in plan.outs if o.kind == OFF}
-    prefix = xs.view.prefix(xs["source"]["name"], CALIBRATION)
+    prefix = xs.prefix
     rows: list[dict[str, Any]] = []
     for o in plan.outs:
         r = realized[o.out_id] if realized is not None else {
@@ -358,7 +482,7 @@ def extra_rows(
                 "expected_outcome": e["expected_outcome"], "forbidden_outcomes": list(e["forbidden"]),
                 "expected_tags": list(e["expected"]), "known_present_tags": list(e["known"]),
                 "unknown_tags": list(e["unknown"]), "certainty": e["certainty"], "annotator": "benchmark",
-                "mixed_folder": o.folder in mixed, "gold_folder": "", "split": CALIBRATION, "fit_split": o.fit,
+                "mixed_folder": o.folder in mixed, "gold_folder": "", "split": xs.side, "fit_split": o.fit,
                 "split_group": o.unit, "seed": xs["seed"], "config_hash": xs.digest,
                 "size_bytes": r["size_bytes"], "sha256": r["sha256"], "width": r["width"], "height": r["height"],
             }
@@ -446,7 +570,7 @@ def plan_extras_report(
     xs: ExtrasSpec, *, existing: Iterable[Mapping[str, Any]] | None = None, floor: int | None = None
 ) -> dict[str, Any]:
     """The dry build: counts of files, folders, splits and expected pairs from the key alone (no image read, no model, no call)."""
-    plan = plan_extras(xs, load_names(xs.base.names_file), used_items(xs.base))
+    plan = plan_extras(xs, load_names(xs.base.names_file), all_used_ids(xs))
     rows = extra_rows(xs, plan, None)
     pairs = expected_pairs(xs, rows)
     report: dict[str, Any] = {
@@ -460,7 +584,8 @@ def plan_extras_report(
         "misplaced_by_fit_split": dict(Counter(o.fit for o in plan.outs if o.kind == OFF)),
         "expected_pairs": pairs,
         "content_check": "not run in the dry plan (no image is read); `build-extras` hashes every source file and refuses an overlap",
-        "held_out_files": 0,
+        "side": xs.side,
+        "held_out_files": len(plan.outs) if xs.side == HELD_OUT else 0,
     }
     if existing is not None and floor is not None:
         report["floor"] = floor
@@ -512,8 +637,17 @@ def build_extras(xs: ExtrasSpec, log: Any = print) -> dict[str, Any]:
     out.mkdir(parents=True, exist_ok=True)
     atomic_write(state, json.dumps({"spec_digest": xs.digest}).encode("utf-8"))
     base, workers = xs.base, xs["workers"]
-    names, used = load_names(base.names_file), used_items(base)
-    used_hash = hash_files({i: source_path(base, i) for i in used}, workers)
+    names = load_names(base.names_file)
+    main_rows = pq.read_table(base.output_root / LABEL_FILE, columns=["sha256", "split"]).to_pylist()
+    used_hash = {f"main#{i}": _hex(row["sha256"], f"main label row {i}") for i, row in enumerate(main_rows)}
+    more_ids, more_hashes = read_used_inputs(xs)
+    used = all_used_ids(xs)
+    # the hashes of `used_inputs` join the main corpus's under keys of their own (an input row may have no public item)
+    sides: dict[str, Collection[str]] = dict(used)
+    sides.update({f"main#{i}": {str(row["split"])} for i, row in enumerate(main_rows)})
+    for h, origin in more_hashes.items():
+        used_hash[f"{origin}#{h}"] = h
+        sides[f"{origin}#{h}"] = {origin}
     banned: frozenset[str] = frozenset()
     while (
         True
@@ -527,12 +661,14 @@ def build_extras(xs: ExtrasSpec, log: Any = print) -> dict[str, Any]:
     log(
         f"plan: {len(plan.outs)} files, {len(plan.folders)} folders, {len(banned)} items skipped for equal bytes"
     )
-    prefix = xs.view.prefix(xs["source"]["name"], CALIBRATION)
+    prefix = xs.prefix
     crawl = xs.view.crawl_root
 
     def write(o: Out) -> tuple[str, dict[str, Any]]:
         src = Path(o.src.path)
         data = src.read_bytes()
+        if hashlib.sha256(data).hexdigest() != hashes[o.src.item_id]:
+            raise SpecError(f"source changed after planning: {o.src.item_id}")
         suffix = src.suffix.lower()
         dest = crawl / f"{prefix}{o.folder}/{o.stem}{suffix}"
         if not (dest.is_file() and dest.read_bytes() == data):
@@ -552,7 +688,11 @@ def build_extras(xs: ExtrasSpec, log: Any = print) -> dict[str, Any]:
     with ThreadPoolExecutor(max_workers=workers) as pool:
         realized = dict(pool.map(write, plan.outs))
     rows = extra_rows(xs, plan, realized)
-    checked = verify_unique(rows, used_hash, used)
+    overlap = overlap_counts(rows, set(used) | set(more_ids), set(used_hash.values()))
+    log(f"overlap with earlier builds: by item id {overlap['by_item_id']}, by sha256 {overlap['by_sha256']}")
+    if overlap["by_item_id"]:
+        raise SpecError(f"{overlap['by_item_id']} extras rows repeat an item id an earlier build holds")
+    checked = verify_unique(rows, used_hash, sides)
     write_label_table(rows, out / LABEL_FILE)
     on_disk = {p.relative_to(crawl).as_posix() for p in crawl.rglob("*") if p.is_file()}
     listed = {r["relative_path"] for r in rows} | set(meta)
@@ -565,6 +705,7 @@ def build_extras(xs: ExtrasSpec, log: Any = print) -> dict[str, Any]:
         "by_fit_split": dict(Counter(r["fit_split"] for r in rows)),
         "expected_pairs": expected_pairs(xs, rows), "content_checked_against": checked,
         "items_skipped_for_equal_bytes": len(banned), "seconds": round(time.time() - t0, 1),
+        "side": xs.side, "overlap": overlap, "used_inputs": len(xs["used_inputs"]),
     }  # fmt: skip
     atomic_write(
         out / REPORT, json.dumps(report, ensure_ascii=False, indent=1, sort_keys=True).encode("utf-8")
@@ -609,7 +750,8 @@ def rekey_extras(xs: ExtrasSpec, log: Any = print) -> dict[str, Any]:
 
 
 def _write_key(xs: ExtrasSpec, rows: Sequence[Mapping[str, Any]]) -> None:
-    """The calibration key only (one scenario); no held-out key exists, so `install-key --side held_out` is refused.
+    """The key of the spec's side only (one scenario): `calibration` rows carry their dev/test split, `held_out` rows are
+    all `test` (`label_table.key_split`), so `install-key --side held_out` installs a fresh test set (T-KWHOLD).
 
     `gold_fingerprint` is the BASE corpus's spec digest, as in the main key (`label_table.write_key_tables`) and the soft
     labels: the extras extend that one build, and `fit.inputs.one_build` refuses scenarios whose fingerprints differ, so
@@ -620,11 +762,11 @@ def _write_key(xs: ExtrasSpec, rows: Sequence[Mapping[str, Any]]) -> None:
     scenario = {
         "scenario_id": sid, "kind": xs["source"]["key_kind"], "instance_index": 0, "seed": xs["seed"],
         "config_hash": xs.digest, "gold_fingerprint": fingerprint,
-        "steps": json.dumps([{"op": "e2elarge_extras", "split": CALIBRATION}]), "materialise": "copies",
-        "root": f"{view.crawl_root}/{view.prefix(xs['source']['name'], CALIBRATION)}".rstrip("/"),
+        "steps": json.dumps([{"op": "e2elarge_extras", "split": xs.side}]), "materialise": "copies",
+        "root": f"{view.crawl_root}/{xs.prefix}".rstrip("/"),
         "n_rows": len(labels), "skipped_reason": None,
     }  # fmt: skip
-    store = open_key_store(view, CALIBRATION, "extras-key")
+    store = open_key_store(view, xs.side, "extras-key")
     try:
         with store.shard_writer(STAGE, shard_id_for(sid), f"{xs.digest}:{sid}", fingerprint) as w:
             w.write_parquet(LABELS_FILE, make_table(labels, LABELS_SCHEMA))
@@ -632,14 +774,14 @@ def _write_key(xs: ExtrasSpec, rows: Sequence[Mapping[str, Any]]) -> None:
             w.write_parquet(SCENARIOS_FILE, make_table([scenario], SCENARIOS_SCHEMA))
             report = {
                 "kind": scenario["kind"],
-                "split": CALIBRATION,
+                "split": xs.side,
                 "images": len(labels),
                 "source": "e2elarge.extras",
             }
             w.write_bytes(REPORT_FILE, json.dumps(report, sort_keys=True).encode("utf-8"))
     finally:
         store.close("extras-key")
-    index = {CALIBRATION: {"root": f"key/{CALIBRATION}", "scenarios": {sid: scenario["kind"]}}}
+    index = {xs.side: {"root": f"key/{xs.side}", "scenarios": {sid: scenario["kind"]}}}
     atomic_write(view.output_root / KEY_INDEX, json.dumps(index, sort_keys=True, indent=1).encode("utf-8"))
 
 

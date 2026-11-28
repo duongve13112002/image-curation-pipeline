@@ -1765,7 +1765,8 @@
             "calibration_use",
             "calibration_sha256",
             "calibration_kinds",
-            "calibration_probes"
+            "calibration_probes",
+            "request_kinds"
           ],
           "properties": {
             "chunk_requests": {"type": "integer", "minimum": 1},
@@ -1805,6 +1806,12 @@
                 "own_keyword_fraction": {"type": "number", "minimum": 0, "maximum": 1},
                 "other_keyword_source": {"enum": ["top_candidate", "seeded_concept"]}
               }
+            },
+            "request_kinds": {
+              "type": "array",
+              "items": {"enum": ["own", "candidate", "keyword"]},
+              "minItems": 1,
+              "uniqueItems": true
             }
           }
         },

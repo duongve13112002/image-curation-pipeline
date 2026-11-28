@@ -45,6 +45,8 @@ def extras_values(**over: Any) -> dict[str, Any]:
         "own_per_folder": 1,
         "misplaced_per_folder": 2,
         "dev_share": 0.5,
+        "side": "calibration",
+        "used_inputs": [],
     }
     values.update(over)
     return values

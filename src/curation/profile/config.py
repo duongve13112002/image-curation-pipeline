@@ -83,6 +83,8 @@ def canonical_bytes(value: Any) -> bytes:
 
 
 SCHEDULE_PATH = "gpu_pass.schedule.mode"  # protocol-bound: the profile key path
+REQUEST_KINDS_PATH = ("vlm", "stage", "request_kinds")  # protocol-bound: T-KWHOLD's S7 kind filter
+ALL_REQUEST_KINDS = frozenset(("own", "candidate", "keyword"))  # protocol-bound: `vlm_calls.request_kind`
 FIT_MODE = "fit"  # protocol-bound: the run mode name in `reads.MODES`
 
 
@@ -100,6 +102,14 @@ def hashed_values(values: Mapping[str, Any]) -> Mapping[str, Any]:
     is left out and an eager profile keeps its `config_hash`, stage views and stage hash inputs byte for byte (no stage
     of an existing root reruns, no paid call is repeated). Any other mode is hashed like every key."""
     values = _probe_hashed(values)
+    kinds = _at(values, REQUEST_KINDS_PATH)
+    if (
+        isinstance(kinds, list | tuple)
+        and len(kinds) == len(ALL_REQUEST_KINDS)
+        and set(kinds) == ALL_REQUEST_KINDS
+    ):
+        # artifact-bound (T-KWHOLD): every kind is what S7 asked before the key existed, so it leaves every hash
+        values = _without(values, REQUEST_KINDS_PATH)
     if schedule_mode(values) != SCHEDULE_EAGER:
         return values
     gp = values["gpu_pass"]

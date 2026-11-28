@@ -32,3 +32,5 @@ dataset/*
 
 # Working data (decision 56): thumbnails, embeddings, tables, manifests
 data/
+# T-KWHOLD read-once confirmation registry (runtime state, never committed)
+.kwhold-confirm-reservations/

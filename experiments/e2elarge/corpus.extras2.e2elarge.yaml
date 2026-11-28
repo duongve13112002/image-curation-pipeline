@@ -16,4 +16,6 @@ folders: {numbered: 20, plain: 22, translated: 20, ambiguous: 15}   # ambiguous:
 keyword_origin_shares: {text_file: 0.5, csv: 0.25, folder_name: 0.25}
 own_per_folder: 18                   # keeps the folder healthy (misplaced share 0.10); 27 + 3 found only 6 translated classes with 30 unused images
 misplaced_per_folder: 2              # the yield-bearing items
-dev_share: 0.25                     # test is the binding side of the floor
+side: calibration                    # T-KWHOLD: required; calibration with no used_inputs keeps this spec's digest
+used_inputs: []                      # T-KWHOLD: earlier builds besides the main corpus (none for this build)
+dev_share: 0.25                    # test is the binding side of the floor

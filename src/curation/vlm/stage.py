@@ -400,6 +400,10 @@ def build_queue(
                 "build_queue: calibration probes are on, so keywords_of(source, ordinal) is required"
             )
         out += _probe_items(settings, rows, keywords_of, {i.call_id for i in out})
+    if settings.kinds_filtered:
+        # T-KWHOLD (decision 563): a collection that sends only the listed kinds keeps the requests the full queue holds
+        # of them (after the per-cluster cut), so a keyword-only run asks exactly the keyword questions a full run asks
+        out = [i for i in out if i.kind in settings.request_kinds]
     return out
 
 
@@ -497,6 +501,10 @@ def _stage_hash(settings: StageSettings, calibration_sha256: str) -> str:
             "other_keyword_source": p.other_keyword_source,
             "domain": PROBE_DOMAIN,
         }
+    if (
+        settings.kinds_filtered
+    ):  # only for a subset: a run of every kind keeps the stage hash it had before (T-KWHOLD)
+        body["request_kinds"] = list(settings.request_kinds)
     return "sha256:" + hashlib.sha256(canonical(body)).hexdigest()
 
 

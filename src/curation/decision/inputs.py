@@ -163,6 +163,8 @@ class _QueueSettings:
         self.keyword_auto_accept = keyword_auto_accept
         # S8 rebuilds only the routed queue: a calibration collection's probe requests (T-VLMKINDS) are never a decision input
         self.probes = CalibrationProbes(0, 0.0, 0.0, TOP_CANDIDATE)
+        # T-KWHOLD: and every kind (a kind filter is collection-only, `stage_settings.request_kinds_of`)
+        self.kinds_filtered = False
         self.vlm = type("_Vlm", (), {"roles": {"scorer": _Role(scorer), "keyword_scorer": _Role(keyword)}})()
 
 

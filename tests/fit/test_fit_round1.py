@@ -22,7 +22,8 @@ from curation.fit.vlm import fit_vlm
 from curation.profile import ProfileError, load_profile
 from fit_helpers import fit_open_store, fit_settings
 
-NOT_READ = {"decision.review_budget_fraction"}  # supplied by `cal_values`, never read by the calibration fits
+# These helper values are not inputs to calibration fits: request kinds select S7 collection, whose stored calls are read.
+NOT_READ = {"decision.review_budget_fraction", "vlm.stage.request_kinds"}
 
 
 def _leaves(tree: dict[str, Any], prefix: str = "") -> list[str]:

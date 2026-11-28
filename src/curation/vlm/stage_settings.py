@@ -100,6 +100,13 @@ class StageSettings:
     sources: tuple[SourceRoot, ...]
     calibration_kinds: Mapping[str, str]  # request kind -> the calibration group (the key's `request_kind`)
     probes: CalibrationProbes
+    request_kinds: tuple[
+        str, ...
+    ]  # T-KWHOLD: the kinds this run sends (`REQUEST_KINDS` order); all three in production
+
+    @property
+    def kinds_filtered(self) -> bool:
+        return set(self.request_kinds) != set(REQUEST_KINDS)
 
     def group_of(self, kind: str) -> str:
         """The calibration group of a request kind (two kinds with one group share one map on purpose)."""
@@ -121,14 +128,16 @@ class StageSettings:
                 "vlm.keyword_verification.form: subset_call has no prompt or schema contract yet (experiment A16 "
                 "decides it); only per_keyword_calls is implemented"
             )
+        binding = vlm_binding_of(config)
         return cls(
+            request_kinds=request_kinds_of(config, binding.use),
             vlm=vlm,
             chunk_requests=_int(config, "vlm.stage.chunk_requests", 1),
             chunk_set=chunk_set_of(config),
             prefetch_requests=_int(config, PREFETCH_REQUESTS_KEY, 1),
             commit_answers=_int(config, COMMIT_ANSWERS_KEY, 1),
             calibration_artifact=_plain_name(config, "vlm.stage.calibration_artifact"),
-            binding=vlm_binding_of(config),
+            binding=binding,
             max_calls_per_cluster=_int(config, "vlm.max_calls_per_cluster", 1),
             keyword_form=form,
             keyword_p_min=_fraction(config, "vlm.keyword_verification.p_min"),
@@ -172,6 +181,28 @@ def vlm_binding_of(config: Any) -> VlmBinding:
     if not isinstance(raw, str) or re.fullmatch(DIGEST_PATTERN, raw) is None:
         raise VlmConfigError(f"{VLM_DIGEST_KEY}: expected `sha256:` and 64 lowercase hex digits, got {raw!r}")
     return VlmBinding(use, raw)
+
+
+def request_kinds_of(config: Any, use: str) -> tuple[str, ...]:
+    """`vlm.stage.request_kinds` (T-KWHOLD, decision 563): a non-empty list of distinct request kinds, returned in
+    `REQUEST_KINDS` order. A subset is a collection-only setting: S8 rebuilds the full routed queue, so an adjudicating run
+    that left a kind out would leave S8 without its answers (refused)."""
+    raw = _get(config, "vlm.stage.request_kinds")
+    if not isinstance(raw, list | tuple) or not raw:
+        raise VlmConfigError(
+            f"vlm.stage.request_kinds: expected a non-empty list of {list(REQUEST_KINDS)}, got {raw!r}"
+        )
+    bad = [k for k in raw if k not in REQUEST_KINDS]
+    if bad or len(set(raw)) != len(raw):
+        raise VlmConfigError(
+            f"vlm.stage.request_kinds: each of {list(REQUEST_KINDS)} at most once, got {list(raw)!r}"
+        )
+    if set(raw) != set(REQUEST_KINDS) and use != USE_COLLECT:
+        raise VlmConfigError(
+            f"vlm.stage.request_kinds: the subset {list(raw)!r} is accepted only under {VLM_USE_KEY} {USE_COLLECT!r} "
+            f"(got {use!r}); a deciding run asks every kind"
+        )
+    return tuple(k for k in REQUEST_KINDS if k in raw)
 
 
 def chunk_set_of(config: Any) -> str | None:
