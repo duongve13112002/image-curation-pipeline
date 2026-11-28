@@ -610,3 +610,40 @@ No profile key, no `policy_sha256` input. `tool_sha256` changes, because the rec
 - **What the next agent must do:** review the delta. The PM re-pins `tool_sha256`, retires the existing live agy workers (they have no ledger) and reruns the matrix.
 - **What must not be repeated:** exception notes or `NNN.tests.json` as the drain gate.
 - **Noticed, not done:** the agy launch and the test cycle still start while the turn ledger is already unbalanced (only cleanup and `send` are gated). A concurrent `start` could clear an admission ledger another admission is writing (race).
+
+### Review 9 fixes (of `2465736d`: Sonnet FAIL F1 P2, F2 P3, F3 P3)
+- **Root cause and class (S31):** the gate read one ledger (the newest) and one active pointer, so any chain of ledgers could hide an earlier unbalanced one. The fix makes the gate a pure function of every ledger of the worker:
+  - `DrainLedger.outer`: `begin_ledger` links the ledger active at that moment, `end_ledger` restores it, and `balanced()` covers the whole chain.
+  - One shared check, `drain_problem(session, job_dir)`, is used by `refuse_after_drain` (`send`) and by the auto-fix turn in `cli_worker._agy_turn`. The auto-fix check runs after the after-turn usage query and before the registry save. On a reason, the turn is `error` with "auto-fix turn refused: ...", and no N+1 turn starts.
+  - `drain_problem` admits only when:
+    - every `NNN.drain.json` of this worker is whole, bound and balanced;
+    - the newest turn number in the folder has a ledger of this worker;
+    - `admission.drain.json` exists and is bound and balanced.
+  - Any ledger that cannot be read refuses, whoever wrote it.
+- **Audit of one-ledger readers:**
+  - `test_cycle` uses `active_ledger().balanced()`, which now covers the chain.
+  - `ledger_unbalanced` (used only by tests) reads one file.
+  - No other reader exists.
+- **F2:** each ledger records `scope` (`turn NNN` from its own file stem, or `admission`) and `session`. A scope that differs from the file name refuses. A turn ledger of another session is skipped as an earlier worker's (cleared by `retire`), but it refuses when it is the newest turn.
+  - The admission ledger's session is `""` on `start`, because a new worker gets its session id only after the admission; it is bound by name only.
+- **F3:** the normal-turn test wraps `SANDBOX_RUNNER`, `SCRATCH_RUNNER` and `run_test_step` in a labelled process double. It runs one real child that exits 0 through `run_contained`, then gives the inner double's answer. The test asserts that the ledger holds at least those 3 real launches, all `verified`, and that `send` admits.
+- **Harness:** `test_cli_worker_agy.World.turn` writes the admission ledger `agy_gates` leaves, because the harness starts the turn directly. Without it, the new auto-fix check refused the auto-fix tests.
+- **Audit (new literals):**
+
+  | Literal | Class |
+  |---|---|
+  | `LEDGER_KEYS` (+`session`) | protocol-bound |
+  | `ADMISSION_SCOPE`, `TURN_SCOPE` | protocol-bound (scope bound to the file name) |
+
+  No profile key changed.
+- **Checks:**
+  - Red-first on the `2465736d` sources (scratch copy, the ledger tests): `10 failed, 6 passed, 21 errors`.
+  - Mutants, 5 of 5 killed: R1 `end_ledger` drops the outer, R2 `balanced` ignores the chain, R3 no auto-fix gate, R4 scope unchecked, R5 only the newest counted. M0: `35 passed, 2 errors` (the known copy-location teardown errors).
+  - Affected set (`test_agy_*.py`, `test_cli_worker*.py`, `test_codex_hook_probe.py`, `test_codex_hooks.py`, `test_no_window.py`): `1739 passed, 7 skipped in 253.87s`. A comment line in the harness moved after this run.
+  - `ruff check`: "All checks passed!"; `ruff format --check`: "5 files already formatted" (plus `test_agy_build2.py` "already formatted" earlier).
+  - mypy (through `test_slot.py`, win32): the same 2 pre-existing lambda errors in `cli_worker.py` at `:1114` and `:1573`; `agy_backend.py` is clean.
+- **not_run:** mypy on linux; the POSIX ledger branch; any live run.
+- **Labels:**
+  - **Current status:** F1-F3 fixed, uncommitted on `2465736d`.
+  - **Next:** re-review the delta.
+  - **Do not repeat:** a gate that reads only the newest ledger, or an `end_ledger` that clears the outer ledger.

@@ -501,9 +501,12 @@ def launch(kind: str, tmp_path: Path) -> None:
 
 @pytest.fixture
 def ledger(tmp_path: Path) -> Any:
-    led = ab.begin_ledger(tmp_path / "001.drain.json", "turn 001", carry=True)
+    led = ab.begin_ledger(tmp_path / "001.drain.json", "turn 001", session=SESSION, carry=True)
     yield led
     ab.end_ledger(led)
+
+
+SESSION = "s-1"
 
 
 KINDS = ["step", "probe", "query", "contained"]
@@ -532,7 +535,7 @@ def test_an_interrupt_at_every_ledger_boundary_leaves_the_launch_unverified(
         launch(kind, tmp_path)
     reason = ab.ledger_unbalanced(ledger.path)
     if (call, when) == (1, "before"):  # nothing launched: the entry never landed
-        assert reason is None and ab.read_ledger(ledger.path)[1] == []
+        assert reason is None and ab.read_ledger(ledger.path)[2] == []
     else:
         assert reason is not None and "started without a verified drain" in reason
 
@@ -622,43 +625,138 @@ def test_a_drain_failure_with_timeout_expired_is_kept(
     assert "started without a verified drain" in (ab.ledger_unbalanced(ledger.path) or "")
 
 
+def ledger_json(scope: str, states: tuple[str, ...] = ("verified",), session: str = SESSION) -> str:
+    launches = [{"argv0": "x", "state": s} for s in states]
+    return json.dumps({"scope": scope, "session": session, "launches": launches})
+
+
 @pytest.mark.parametrize(
     ("content", "expected"),
     [
         (None, "missing"),
         ('{"scope": "turn 002", "launc', "unreadable or truncated"),
-        ('{"scope": "turn 002", "launches": [{"argv0": "x"}]}', "malformed"),
-        ('{"scope": "turn 002", "launches": [], "x": 1}', "malformed"),
+        ('{"scope": "turn 002", "session": "s-1", "launches": [{"argv0": "x"}]}', "malformed"),
+        ('{"scope": "turn 002", "launches": []}', "malformed"),
+        # review 9 F2: an older turn's balanced ledger copied over the newest one
+        (ledger_json("turn 001"), "scope 'turn 001' is not 'turn 002'"),
+        (ledger_json("turn 002", session="other"), "no drain ledger of this worker"),
     ],
 )
-def test_a_missing_truncated_or_malformed_ledger_refuses_send(
+def test_a_missing_truncated_malformed_or_misbound_ledger_refuses_send(
     tmp_path: Path, content: str | None, expected: str
 ) -> None:
     jobs = tmp_path / "w1"
     jobs.mkdir()
     (jobs / "002.prompt.md").write_text("x", encoding="utf-8")  # the newest turn is 002
-    ok = json.dumps({"scope": "turn 001", "launches": [{"argv0": "x", "state": "verified"}]})
-    for name in ("001.drain.json", ab.ADMISSION_LEDGER):
-        (jobs / name).write_text(ok, encoding="utf-8")
+    worker = {"session_id": SESSION}
+    (jobs / "001.drain.json").write_text(ledger_json("turn 001"), encoding="utf-8")
+    (jobs / ab.ADMISSION_LEDGER).write_text(ledger_json("admission"), encoding="utf-8")
     if content is not None:
         (jobs / "002.drain.json").write_text(content, encoding="utf-8")
     with pytest.raises(SystemExit, match=expected):
-        ab.refuse_after_drain({}, jobs)
-    (jobs / "002.drain.json").write_text(ok, encoding="utf-8")
-    ab.refuse_after_drain({}, jobs)  # whole and verified: admitted
+        ab.refuse_after_drain(worker, jobs)
+    (jobs / "002.drain.json").write_text(ledger_json("turn 002"), encoding="utf-8")
+    ab.refuse_after_drain(worker, jobs)  # whole, bound and verified: admitted
     (jobs / ab.ADMISSION_LEDGER).unlink()
     with pytest.raises(SystemExit, match="missing"):
-        ab.refuse_after_drain({}, jobs)
+        ab.refuse_after_drain(worker, jobs)
+
+
+def test_every_turn_ledger_of_the_worker_counts_not_only_the_newest(tmp_path: Path) -> None:
+    """Review 9 F1: an unverified launch of turn 001 is not hidden by a balanced turn 002; a ledger of an earlier
+    worker of the same name (another session, cleared by `retire`) does not count."""
+    (tmp_path / ab.ADMISSION_LEDGER).write_text(ledger_json("admission"), encoding="utf-8")
+    (tmp_path / "002.drain.json").write_text(ledger_json("turn 002"), encoding="utf-8")
+    (tmp_path / "001.drain.json").write_text(
+        ledger_json("turn 001", ("verified", "started")), encoding="utf-8"
+    )
+    assert "turn 001 launch 2 (x) started without" in (ab.drain_problem(SESSION, tmp_path) or "")
+    (tmp_path / "001.drain.json").write_text(
+        ledger_json("turn 001", ("started",), session="old"), encoding="utf-8"
+    )
+    assert ab.drain_problem(SESSION, tmp_path) is None
+
+
+def test_a_nested_ledger_restores_the_outer_one_and_send_still_refuses(tmp_path: Path) -> None:
+    """Review 9 F1, the reviewer's probe as a test: the auto-fix shape run_agy_turn(N) -> run_agy_turn(N+1)."""
+    admit(tmp_path)
+    outer = ab.begin_ledger(tmp_path / "001.drain.json", "turn 001", session=SESSION, carry=True)
+    try:
+        outer.start("agy")  # an after-turn query of turn 001 whose drain stayed unverified
+        inner = ab.begin_ledger(
+            tmp_path / "002.drain.json", "turn 002", session=SESSION, carry=True
+        )
+        assert inner.outer is outer and not inner.balanced()  # the chain, not only the inner ledger
+        ab.end_ledger(inner)
+        assert ab.active_ledger() is outer, "the outer ledger is restored"
+    finally:
+        ab.end_ledger(outer)
+    assert ab.active_ledger() is None
+    with pytest.raises(SystemExit, match="turn 001 launch 1 .agy. started without a verified"):
+        ab.refuse_after_drain({"session_id": SESSION}, tmp_path)
+
+
+def admit(job_dir: Path) -> None:
+    """An empty, balanced admission ledger, as `agy_gates` leaves it (the Build harness starts the turn itself)."""
+    ab.end_ledger(
+        ab.begin_ledger(job_dir / ab.ADMISSION_LEDGER, "admission", session="", carry=False)
+    )
+
+
+def test_the_auto_fix_turn_is_refused_after_an_unverified_after_turn_query(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review 9 F1 (reachability): the after-turn usage query's drain failed and `antigravity_snapshot` swallowed
+    it; failing tests with an auto-fix turn left must not start turn 002."""
+    b = TB.Build(tmp_path, monkeypatch, agy={"auto_fix_turns": 1}, rc=1, output="1 failed in 0.10s")
+    snap, calls = TB.cw.sibling("usage_snapshot"), []
+
+    def swallowed(**_: Any) -> dict[str, Any]:
+        """TEST DOUBLE of `usage_snapshot.antigravity_snapshot`: the second (after-turn) query left `started`."""
+        calls.append(1)
+        if len(calls) == 2:
+            unverified(["agy"])
+        return {"status": "unknown", "reason": "test double"}
+
+    monkeypatch.setattr(snap, "antigravity_snapshot", swallowed)
+    assert b.turn() != 0
+    assert not (TB.cw.JOBS / "w1" / "002.prompt.md").exists()
+    assert "auto-fix turn refused" in b.problems()
+    assert "started without a verified drain" in (send_refusal(b) or "")
 
 
 def test_a_normal_allowed_turn_still_passes_and_admits_send(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Review 9 F3: the probe, each step and the cleanup run a labelled process double (a child that exits 0)
+    through the real `run_contained`, so their ledger entries are real `started`/`verified` writes."""
     b = TB.Build(tmp_path, monkeypatch)
+    real: list[str] = []
+
+    def through_run_contained(inner: Any) -> Any:
+        def run(*a: Any, **k: Any) -> Any:
+            """TEST DOUBLE (labelled process double): one real contained child, then the inner double's answer."""
+            rc, timed_out, _state = ab.run_contained(
+                [sys.executable, "-B", "-I", "-c", ""], child_env(), tmp_path, 60,
+                subprocess.DEVNULL, subprocess.DEVNULL,
+            )  # fmt: skip
+            assert rc == 0 and not timed_out
+            real.append(Path(sys.executable).name)
+            return inner(*a, **k)
+
+        return run
+
+    for seam in ("SANDBOX_RUNNER", "SCRATCH_RUNNER", "run_test_step"):
+        monkeypatch.setattr(ab, seam, through_run_contained(getattr(ab, seam)))
     assert b.turn() == 0, b.problems()
     assert b.scratch_runs, "the sandboxed cleanup ran"
-    assert ab.ledger_unbalanced(TB.cw.JOBS / "w1" / "001.drain.json") is None
+    _scope, _session, launches = ab.read_ledger(TB.cw.JOBS / "w1" / "001.drain.json")
+    ours = [x for x in launches if x["argv0"] == Path(sys.executable).name]
+    assert len(real) >= 3 and len(ours) >= len(real), (real, launches)
+    assert all(x["state"] == "verified" for x in launches)
     assert ab.active_ledger() is None  # the turn's scope ended
+    admit(TB.cw.JOBS / "w1")
+    assert send_refusal(b) is None
 
 
 # ---- review 7 (M1-M3) ---------------------------------------------------------------------------------------

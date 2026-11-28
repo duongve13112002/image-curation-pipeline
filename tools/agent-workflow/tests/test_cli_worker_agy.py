@@ -151,6 +151,14 @@ class World:
 
     def turn(self, script: dict[str, Any], number: int = 1) -> int:
         self.script.write_text(json.dumps(script), encoding="utf-8")
+        ab = cw.sibling("agy_backend")
+        # review 9: the admission ledger `agy_gates` leaves before a turn
+        if hasattr(ab, "begin_ledger"):
+            job = cw.JOBS / "w1"
+            job.mkdir(parents=True, exist_ok=True)
+            path = job / ab.ADMISSION_LEDGER
+            if not path.exists():
+                ab.end_ledger(ab.begin_ledger(path, ab.ADMISSION_SCOPE, session="", carry=False))
         return int(
             cw.run_agy_turn(
                 "w1", {**self.entry, "_usage": {}}, "Reply in English. brief", 5, number

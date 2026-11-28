@@ -1966,8 +1966,12 @@ def run_agy_turn(
     backend = sibling("agy_backend")
     job_dir = JOBS / name
     job_dir.mkdir(parents=True, exist_ok=True)
+    number = f"{log_number:03d}"
     ledger = backend.begin_ledger(
-        job_dir / f"{log_number:03d}{backend.DRAIN_LEDGER}", f"turn {log_number:03d}", carry=True
+        job_dir / f"{number}{backend.DRAIN_LEDGER}",
+        backend.TURN_SCOPE.format(number),
+        session=worker["session_id"],
+        carry=True,
     )
     try:
         return _agy_turn(name, worker, message, timeout_minutes, log_number, auto_left)
@@ -2139,6 +2143,14 @@ def _agy_turn(
         encoding="utf-8",
     )
     after = snap.ledger_usage(snap.antigravity_snapshot(**usage_query))
+    # review 9 F1: the auto-fix turn is the next turn of a chain that skips `send`'s admission, so it starts only on
+    # the same positive evidence (one shared check, after this turn's last launch, the usage query above)
+    if again:
+        blocked = backend.drain_problem(worker["session_id"], job_dir)
+        if blocked is not None:
+            problems.append(f"auto-fix turn refused: {blocked}")
+            ok = again = failed_tests = False
+            outcome = "error"
     with RegistryLock():
         data = load()
         w = data.get(name)
@@ -2925,7 +2937,11 @@ def agy_gates(a: argparse.Namespace, agy_start: dict[str, Any] | None) -> dict[s
     # admission ledger; a `send` checked the previous one above and carries it, a new worker (`start`) clears it
     (JOBS / a.name).mkdir(parents=True, exist_ok=True)
     ledger = backend.begin_ledger(
-        JOBS / a.name / backend.ADMISSION_LEDGER, "admission", carry=a.cmd == "send"
+        JOBS / a.name / backend.ADMISSION_LEDGER,
+        backend.ADMISSION_SCOPE,
+        # a new worker gets its session id only after the admission; the admission ledger is bound by name
+        session=str(worker.get("session_id") or ""),
+        carry=a.cmd == "send",
     )
     try:
         # every version query runs contained (code review 1 F6); its capture files live under the jobs folder

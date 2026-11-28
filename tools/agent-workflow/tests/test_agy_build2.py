@@ -682,12 +682,14 @@ def test_test_step_drain_failure_is_recorded_and_blocks_send(
 
 
 def test_unreadable_newest_tests_record_blocks_send(tmp_path: Path, monkeypatch: Any) -> None:
-    AW.World(tmp_path, monkeypatch)  # installs the registry, JOBS and the profile for w1
+    w = AW.World(tmp_path, monkeypatch)  # installs the registry, JOBS and the profile for w1
     jobs = cw.JOBS / "w1"
     jobs.mkdir(parents=True)
-    # fix round 5: whole, verified ledgers, so the extra tests-record refusal is what this test reaches
-    for name in ("002.drain.json", ab.ADMISSION_LEDGER):
-        (jobs / name).write_text(json.dumps({"scope": "t", "launches": []}), encoding="utf-8")
+    # fix round 5, review 9: whole, bound, verified ledgers, so the extra tests-record refusal is reached
+    session = w.registry["w1"]["session_id"]
+    for name, scope in (("002.drain.json", "turn 002"), (ab.ADMISSION_LEDGER, "admission")):
+        data = {"scope": scope, "session": session, "launches": []}
+        (jobs / name).write_text(json.dumps(data), encoding="utf-8")
     (jobs / "001.tests.json").write_text(json.dumps({"containment": "job_empty"}), encoding="utf-8")
     (jobs / "002.tests.json").write_text("{cut", encoding="utf-8")
     kind, text = send_gate()
