@@ -3,7 +3,9 @@ a leak, and ignores the pools that existed before the test. Real stores and pool
 
 from __future__ import annotations
 
+import _thread
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -67,6 +69,44 @@ def test_a_bounded_pool_of_another_owner_is_named_too() -> None:
     finally:
         pool.close()
     assert pool_threads.leaked_since(before, SHORT_GRACE_S) is None
+
+
+class _SlowStart(threading.Thread):
+    """Labelled double of a worker `BoundedPool` just started: it stays in the interpreter's limbo list (listed by
+    `threading.enumerate()`, `is_alive()` False, no `ident`) until `gate` opens, then runs `target`."""
+
+    def __init__(self, name: str, gate: threading.Event, target: Any) -> None:
+        super().__init__(target=target, name=name, daemon=True)
+        self._gate = gate
+
+    def _bootstrap_inner(self) -> None:
+        self._gate.wait(10)
+        super()._bootstrap_inner()  # type: ignore[misc]  # CPython-internal hook, absent from the typeshed stub
+
+
+def test_a_worker_that_has_not_begun_to_run_is_seen_named_and_waited_for() -> None:
+    """T-SUITEFIX-1129: a pool starts workers asynchronously, so one can be listed but not yet alive when the test
+    ends. It must be named in a leak message and, once it runs and ends, count as a race, never be missed."""
+    before = pool_threads.snapshot()
+    gate, release = threading.Event(), threading.Event()
+    stray = _SlowStart("storage-starting_1", gate, release.wait)
+    # as `BoundedPool` does: `start` itself waits for the thread to begin
+    _thread.start_new_thread(stray.start, ())
+    deadline = time.monotonic() + 5
+    while stray not in threading.enumerate() and time.monotonic() < deadline:
+        time.sleep(0.001)  # `start` registers the thread in limbo before it blocks
+    try:
+        assert not stray.is_alive() and stray in pool_threads.pool_threads()
+        message = pool_threads.leaked_since(before, 0.3)
+        assert message is not None and "storage-starting_1" in message
+        threading.Timer(0.2, gate.set).start()  # it begins to run, then ends 0.2 s later: a race, not a leak
+        threading.Timer(0.4, release.set).start()
+        assert pool_threads.leaked_since(before, 5.0) is None
+        assert not stray.is_alive()
+    finally:
+        gate.set()
+        release.set()
+        stray.join(timeout=5)
 
 
 def test_a_worker_that_is_still_winding_down_is_a_race_not_a_leak() -> None:

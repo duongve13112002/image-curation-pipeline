@@ -19,8 +19,20 @@ POOL_THREAD_PREFIXES = ("storage-", "flags-input")
 GRACE_S = 5.0
 
 
+def _pending(thread: threading.Thread) -> bool:
+    """True while a worker `BoundedPool` started (`_thread.start_new_thread(thread.start, ())`) has not yet begun to run:
+    `threading.enumerate()` lists it (limbo) but `is_alive()` is False and it has no `ident`."""
+    return thread.ident is None
+
+
 def pool_threads() -> set[threading.Thread]:
-    return {t for t in threading.enumerate() if t.name.startswith(POOL_THREAD_PREFIXES) and t.is_alive()}
+    """The pool worker threads that run or are about to run: a worker still starting counts, or a leak or a name
+    would be missed for the scheduler slice a new worker needs to begin (T-SUITEFIX-1129)."""
+    return {
+        t
+        for t in threading.enumerate()
+        if t.name.startswith(POOL_THREAD_PREFIXES) and (t.is_alive() or _pending(t))
+    }
 
 
 def _owner(thread: threading.Thread) -> object | None:
@@ -54,8 +66,11 @@ def _join_all(threads: set[threading.Thread], grace_s: float) -> set[threading.T
     """The threads still alive after at most `grace_s` in total."""
     end = time.monotonic() + grace_s
     for thread in sorted(threads, key=lambda t: t.name):
-        thread.join(timeout=max(0.0, end - time.monotonic()))
-    return {t for t in threads if t.is_alive()}
+        while _pending(thread) and time.monotonic() < end:  # `join` refuses a thread that has not started
+            time.sleep(0.001)
+        if not _pending(thread):
+            thread.join(timeout=max(0.0, end - time.monotonic()))
+    return {t for t in threads if t.is_alive() or _pending(t)}
 
 
 def leaked_since(before: Snapshot, grace_s: float = GRACE_S) -> str | None:

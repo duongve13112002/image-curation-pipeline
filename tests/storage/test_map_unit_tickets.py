@@ -12,7 +12,8 @@ import gc
 import threading
 import time
 import tracemalloc
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -149,9 +150,87 @@ def _atomic(state: Any, park: _SubmitPark) -> bool:
     return True
 
 
+@contextmanager
+def _quiet_collection() -> Iterator[None]:
+    """T-SUITEFIX-1129: no cyclic collection while a submitter is parked holding the pool condition. A pool that an
+    earlier test dropped unclosed is stopped by its weakref finalizer, which takes the same process-wide condition
+    (`cancel.publications`) on whichever thread triggers the collection: the test thread then blocked behind the parked
+    submitter until the submitter's own bound ran out (`park.timeouts == ['submit park']`, seen in 3 of 5 runs of
+    `tests/storage -n 2`). Dropped pools are finalized first, outside any park, then collection stays off."""
+    gc.collect()
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if enabled:
+            gc.enable()
+
+
+@pytest.fixture
+def no_collection() -> Iterator[None]:
+    with _quiet_collection():
+        yield
+
+
+def _drop_a_used_store_in_a_cycle(root: Path, posix_values: dict[str, Any], name: str) -> Any:
+    """An unclosed `Storage` that only a reference cycle keeps alive (an exception traceback does this); returns its
+    read pool's state so a test can see the weakref finalizer's effect (`stopped`)."""
+    store = Storage.open(settings_of(posix_values), root, name, sleep=lambda s: None)
+    assert store.read_pool.map(lambda n: n, [0, 1]) == [0, 1]
+    state = store.read_pool._state
+    cycle: list[object] = [store]
+    cycle.append(cycle)
+    return state
+
+
+def test_a_collection_that_finalizes_a_dropped_pool_waits_for_the_shared_condition(
+    root: Path, posix_values: dict[str, Any]
+) -> None:
+    """T-SUITEFIX-1129, the mechanism: the finalizer of a dropped pool takes `cancel.publications`, so a collection on
+    any thread blocks while another thread holds it (here a labelled double: a holder that waits on an event)."""
+    state = _drop_a_used_store_in_a_cycle(root, posix_values, "dropped-blocked")
+    held, release = threading.Event(), threading.Event()
+
+    def holder() -> None:
+        with cancel.publications:
+            held.set()
+            release.wait(PARK)
+
+    blocked = threading.Thread(target=holder, daemon=True)
+    blocked.start()
+    assert held.wait(PARK)
+    collector = threading.Thread(target=gc.collect, daemon=True)
+    try:
+        collector.start()
+        collector.join(0.3)
+        assert collector.is_alive() and not state.stopped  # still waiting for the condition
+    finally:
+        release.set()
+        blocked.join(PARK)
+        collector.join(PARK)
+    assert not collector.is_alive() and state.stopped
+
+
+def test_quiet_collection_finalizes_dropped_pools_first_and_then_pauses_collection(
+    root: Path, posix_values: dict[str, Any]
+) -> None:
+    """T-SUITEFIX-1129, the remedy: on entry the dropped pool is already stopped (the finalizer ran outside any park)
+    and automatic collection is off; on exit it is restored."""
+    state = _drop_a_used_store_in_a_cycle(root, posix_values, "dropped-first")
+    assert not state.stopped and gc.isenabled()
+    with _quiet_collection():
+        assert state.stopped and not gc.isenabled()
+    assert gc.isenabled()
+
+
 @pytest.mark.parametrize("path", ["map", "read-ahead", "prefetch"])
 def test_an_admitted_unit_never_runs_after_its_window_expired_across_a_drain(
-    monkeypatch: pytest.MonkeyPatch, root: Path, posix_values: dict[str, Any], path: str
+    monkeypatch: pytest.MonkeyPatch,
+    root: Path,
+    posix_values: dict[str, Any],
+    path: str,
+    no_collection: None,
 ) -> None:
     """Review4 F12: the unit is admitted at 100 s behind two holders on one worker; the first holder ends at 102 s
     (the unit's window ended at 101 s), the second ends at once, so the pool drains; the submitter resumes. The expired
@@ -235,7 +314,7 @@ def test_an_admitted_unit_never_runs_after_its_window_expired_across_a_drain(
 
 
 def test_a_prefetch_producer_never_commits_a_load_after_its_consumer_gave_up(
-    monkeypatch: pytest.MonkeyPatch, root: Path, posix_values: dict[str, Any]
+    monkeypatch: pytest.MonkeyPatch, root: Path, posix_values: dict[str, Any], no_collection: None
 ) -> None:
     """Review4 F12, real consumer wait: the producer chose to submit load 0 at 100 s; the consumer gives up at its
     101 s cutoff and returns; the producer resumes afterwards. No load commits after the give-up and none runs."""
