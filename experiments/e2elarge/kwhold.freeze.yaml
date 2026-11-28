@@ -18,20 +18,20 @@ precision_min: 0.99             # fit.vlm_precision_min.keyword of the kwrefit f
 confirm: point_estimate         # decision 566; the Wilson 95% interval is reported beside it
 interval_method: wilson
 interval_confidence: 0.95
-heldout_build_sha256: fit_from_build  # replace only after the held-out label table is built and frozen
-heldout_label_table: data/e2elarge-kh/label_table.parquet
-heldout_key_sha256: fit_from_build  # canonical digest of the installed held-out key
+heldout_build_sha256: "sha256:9cee1094df3abbef7904d818c5f42a2c2ded7e4d2158c73530e871cc904b4679"  # sha256 of the raw label table bytes (.tmp/kwhc1/bind.py)
+heldout_label_table: data/e2elarge-kh2/label_table.parquet   # kh2, not kh: a first build attempt left a partial data/e2elarge-kh that could not be removed
+heldout_key_sha256: "sha256:fd45d886832d1a67221f3bc337938718bbc39c96023bd55c8a77e3079e3b8aa1"  # install.digest of scenario calk read from runs/kwhold/kh (.tmp/kwhc1/bind.py)
 question_count: fit_from_collection  # freeze after collecting keyword questions, before reading answers
 question_sha256: fit_from_collection  # SHA-256 of compact UTF-8 JSON sorted ask_key list, including duplicates
 calx_path: data/e2elarge-x
 exclusion_tables:
-  main: {path: data/e2elarge/label_table.parquet, sha256: fit_from_build}
-  x2: {path: data/e2elarge-x2/label_table.parquet, sha256: fit_from_build}
-  h2: {path: data/e2elarge-h2/label_table.parquet, sha256: fit_from_build}
+  main: {path: data/e2elarge/label_table.parquet, sha256: "sha256:1a8eb3c779b78d3a00989ef05b287e0874e3809f30b0a2caf7000f1c67bfe480"}  # sha256sum of the raw file
+  x2: {path: data/e2elarge-x2/label_table.parquet, sha256: "sha256:5a3c5c60526c1a19858b7c8751c93867efeaa5c04a0b2485b9587ea2ff6f05dc"}  # sha256sum of the raw file
+  h2: {path: data/e2elarge-h2/label_table.parquet, sha256: "sha256:75bc13b70378c67cc01fdf85da700d42cca051140245fb9ab8a7fac68529b522"}  # sha256sum of the raw file
 exclusion_ccal:
-  profile: runs/kwrefit/kr-cal.yaml
+  profile: runs/kwhold/kr-cal-load.yaml   # kr-cal.yaml plus vlm.stage.request_kinds (load_profile refuses kr-cal.yaml without it); same c-cal data root
   scenarios: [web-folders-cal, gold-copy-cal, mixed-crawl-cal, root-files-cal, calxb-cal]
-  sha256: fit_from_build  # SHA-256 of UTF-8 JSON sorted unique content IDs, compact separators
+  sha256: "sha256:f22f8b6256441c5b04eba5b78f4de78e97b06b0a5f4572642b2014096733df09"  # 6,936 sorted unique S1 content IDs of the 5 scenarios, json.dumps(ensure_ascii=False, separators=(',', ':')); .tmp/kwhc1/ccal.py
 exclusions_unavailable:
   calx: "The removed data/e2elarge-x build has no surviving item list; full hash coverage is unproven."
 min_rows_at_cut: 1000           # n target (Step 0 section 4): fewer rows at or above the cut = insufficient, no decision

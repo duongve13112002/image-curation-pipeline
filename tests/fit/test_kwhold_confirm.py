@@ -75,9 +75,10 @@ def artifact(root: Path, level: float = LEVEL) -> tuple[Path, str]:
     return path, doc["sha256"]
 
 
-def freeze(root: Path, **over: Any) -> Any:
+def freeze_raw(root: Path) -> dict[str, Any]:
+    """Synthetic freeze mapping (every key filled) with its artifact written under `root`; never the tracked freeze."""
     _, sha = artifact(root)
-    raw = {
+    return {
         "artifact": "cal.json", "artifact_sha256": sha, "request_kind": "keyword", "cut": LEVEL,
         "precision_min": 0.99, "confirm": "point_estimate", "min_rows_at_cut": 10, "marker_dir": "markers",
         "calibration_key": dict(zip(KEY_FIELDS, KEY, strict=True)),
@@ -92,7 +93,17 @@ def freeze(root: Path, **over: Any) -> Any:
         "calx_path": "missing-calx", "question_count": 1,
         "question_sha256": coverage([row(1, 0.95, True)])[1],
     }  # fmt: skip
-    return freeze_of({**raw, **over}, root)
+
+
+def freeze(root: Path, **over: Any) -> Any:
+    return freeze_of({**freeze_raw(root), **over}, root)
+
+
+def freeze_file(root: Path, **over: Any) -> Path:
+    """A synthetic freeze written as `root/freeze.yaml` (JSON is YAML), for tests that go through the file or the CLI."""
+    path = root / "freeze.yaml"
+    path.write_text(json.dumps({**freeze_raw(root), **over}), encoding="utf-8")
+    return path
 
 
 def confirm_once(rows: Any, f: Any, method: str, confidence: float, run_id: str) -> dict[str, Any]:
@@ -171,10 +182,8 @@ def test_coverage_and_reservation_bind_build_and_freeze(tmp_path: Path) -> None:
 def test_freeze_file_digest_binds_exact_bytes(tmp_path: Path) -> None:
     from curation.fit.vlm_confirm import load_freeze
 
-    path = Path(__file__).resolve().parents[2] / "experiments/e2elarge/kwhold.freeze.yaml"
-    raw = path.read_bytes()
-    copy = tmp_path / "freeze.yaml"
-    copy.write_bytes(raw)
+    copy = freeze_file(tmp_path)
+    raw = copy.read_bytes()
     first = load_freeze(copy, tmp_path)
     assert first.freeze_sha256 == "sha256:" + hashlib.sha256(raw).hexdigest()
     copy.write_bytes(raw + b"\n# changed\n")
@@ -825,10 +834,37 @@ def test_unbuilt_frozen_cohort_is_refused_before_any_input_is_opened(
 ) -> None:
     from curation.fit import vlm_confirm
 
-    repo = Path(__file__).resolve().parents[2]
+    # A synthetic freeze copy that still holds the build sentinels; the tracked freeze is a run output and never an input here.
+    copy = freeze_file(tmp_path, heldout_build_sha256="fit_from_build", heldout_key_sha256="fit_from_build")
     monkeypatch.setattr("curation.profile.load.load_profile", lambda *a, **k: pytest.fail("profile opened"))
-    args = ["--profile", "p", "--project-root", str(repo), "--freeze", str(repo / "experiments/e2elarge/kwhold.freeze.yaml"), "--scenario", "s", "--run-id", "r", "--out", str(tmp_path / "report.parquet")]  # fmt: skip
+    args = ["--profile", "p", "--project-root", str(tmp_path), "--freeze", str(copy), "--scenario", "s", "--run-id", "r", "--out", str(tmp_path / "report.parquet")]  # fmt: skip
     assert vlm_confirm.main(args) == 2
+
+
+def test_the_tracked_freeze_with_unfrozen_questions_is_refused_before_any_answer(tmp_path: Path) -> None:
+    """A copy of the tracked freeze with `question_count` and `question_sha256` forced back to `fit_from_collection` stops
+    `confirm_once` before the provenance check, the cohort reservation and the answer loader. The copy keeps the test valid
+    after the real freeze has its questions filled."""
+    import yaml
+
+    from curation.fit import vlm_confirm
+
+    repo = Path(__file__).resolve().parents[2]
+    raw = yaml.safe_load(
+        (repo / "experiments" / "e2elarge" / "kwhold.freeze.yaml").read_text(encoding="utf-8")
+    )
+    raw["question_count"] = raw["question_sha256"] = "fit_from_collection"
+    copy = tmp_path / "freeze.yaml"
+    copy.write_text(json.dumps(raw), encoding="utf-8")
+    f = vlm_confirm.load_freeze(copy, repo)
+    assert (f.question_count, f.question_sha256) == ("fit_from_collection", "fit_from_collection")
+
+    def never() -> list[VlmRow]:
+        pytest.fail("answers loaded")
+
+    with patch.object(vlm_confirm, "verify_provenance", side_effect=AssertionError("provenance opened")):
+        with pytest.raises(ConfirmRefused, match="question coverage is still fit_from_collection"):
+            confirm_impl(never, f, "wilson", 0.95, "r", store=object(), scenarios=["calk"], cal=UNCORRECTED)
 
 
 def test_build_identity_refuses_changed_bytes_and_non_held_out_rows(tmp_path: Path) -> None:
