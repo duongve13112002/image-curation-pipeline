@@ -53,6 +53,9 @@ def freeze(root: Path, **over: Any) -> Any:
         "precision_min": 0.99, "confirm": "point_estimate", "min_rows_at_cut": 10, "marker_dir": "markers",
         "calibration_key": dict(zip(KEY_FIELDS, KEY, strict=True)),
         "interval_method": "wilson", "interval_confidence": 0.95,
+        "heldout_build_sha256": "sha256:" + "0" * 64,
+        "heldout_label_table": "built.parquet",
+        "heldout_key_sha256": "sha256:" + "1" * 64,
     }  # fmt: skip
     return freeze_of({**raw, **over}, root)
 
@@ -142,6 +145,8 @@ def test_second_cli_read_is_refused_before_loading_changed_rows(
 
     f = freeze(tmp_path, min_rows_at_cut=1)
     monkeypatch.setattr(vlm_confirm, "load_freeze", lambda *_: f)
+    monkeypatch.setattr(vlm_confirm, "verified_build", lambda *a: [{"source_item_id": "i", "source_id": "fresh-hold", "sha256": f"{1:064x}"}])  # fmt: skip
+    monkeypatch.setattr(vlm_confirm, "verify_installed_key", lambda *a: None)
     monkeypatch.setattr("curation.profile.load.load_profile", lambda *a, **k: object())
     settings = SimpleNamespace(user_verdicts_file=None, vlm_label_exclusions_file=None,
                                interval_method="wilson", confidence=0.95)  # fmt: skip
@@ -273,6 +278,7 @@ def test_an_artifact_of_another_digest_is_refused(tmp_path: Path) -> None:
         {"cut": 0}, {"cut": 1.5}, {"cut": True}, {"precision_min": "0.99"}, {"confirm": "majority"},
         {"min_rows_at_cut": 0}, {"min_rows_at_cut": 1.5}, {"request_kind": "router"},
         {"artifact_sha256": "d38d2a56"}, {"artifact": "../out.json"}, {"marker_dir": ""}, {"extra": 1},
+        {"heldout_build_sha256": "bad"}, {"heldout_key_sha256": "bad"}, {"heldout_label_table": "../outside"},
     ],
 )  # fmt: skip
 def test_a_bad_freeze_value_is_refused(tmp_path: Path, over: dict[str, Any]) -> None:
@@ -291,6 +297,9 @@ def test_a_bad_freeze_value_is_refused(tmp_path: Path, over: dict[str, Any]) -> 
         "calibration_key",
         "interval_method",
         "interval_confidence",
+        "heldout_build_sha256",
+        "heldout_label_table",
+        "heldout_key_sha256",
     ],
 )
 def test_a_missing_freeze_key_is_refused(tmp_path: Path, key: str) -> None:
@@ -298,7 +307,8 @@ def test_a_missing_freeze_key_is_refused(tmp_path: Path, key: str) -> None:
     raw = {"artifact": "cal.json", "artifact_sha256": sha, "request_kind": "keyword", "cut": LEVEL, "precision_min": 0.99,
            "confirm": "point_estimate", "min_rows_at_cut": 10, "marker_dir": "m",
            "calibration_key": dict(zip(KEY_FIELDS, KEY, strict=True)), "interval_method": "wilson",
-           "interval_confidence": 0.95}  # fmt: skip
+           "interval_confidence": 0.95, "heldout_build_sha256": "sha256:" + "0" * 64,
+           "heldout_label_table": "built.parquet", "heldout_key_sha256": "sha256:" + "1" * 64}  # fmt: skip
     del raw[key]
     with pytest.raises(ConfirmRefused, match=key):
         freeze_of(raw, tmp_path)
@@ -328,3 +338,89 @@ def test_the_shipped_freeze_file_holds_the_frozen_values() -> None:
     assert f.cut == 91 / 93 and f.precision_min == 0.99 and f.confirm == "point_estimate"
     assert f.min_rows_at_cut == 1000 and f.request_kind == "keyword"
     assert f.artifact_sha256 == "sha256:d38d2a563ef1f2bc6f303859ffd5b680f99cbb7c459615423d4d34fc982630bc"
+
+
+def test_unbuilt_frozen_cohort_is_refused_before_any_input_is_opened(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from curation.fit import vlm_confirm
+
+    repo = Path(__file__).resolve().parents[2]
+    monkeypatch.setattr("curation.profile.load.load_profile", lambda *a, **k: pytest.fail("profile opened"))
+    args = ["--profile", "p", "--project-root", str(repo), "--freeze", str(repo / "experiments/e2elarge/kwhold.freeze.yaml"), "--scenario", "s", "--run-id", "r", "--out", str(tmp_path / "report.parquet")]  # fmt: skip
+    assert vlm_confirm.main(args) == 2
+
+
+def test_build_identity_refuses_changed_bytes_and_non_held_out_rows(tmp_path: Path) -> None:
+    import hashlib
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from curation.fit import vlm_confirm
+
+    table = tmp_path / "built.parquet"
+    pq.write_table(pa.table({"source_item_id": ["old/a"], "sha256": ["a" * 64], "source_id": ["fresh-hold"], "split": ["calibration"], "config_hash": ["build"]}), table)  # fmt: skip
+    sha = "sha256:" + hashlib.sha256(table.read_bytes()).hexdigest()
+    with pytest.raises(ConfirmRefused, match="held.out"):
+        vlm_confirm.verified_build(table, sha, ["fresh-hold"])
+    with pytest.raises(ConfirmRefused, match="digest"):
+        vlm_confirm.verified_build(table, "sha256:" + "0" * 64, ["fresh-hold"])
+
+    pq.write_table(pa.table({"source_item_id": ["old/a"], "sha256": ["a" * 64], "source_id": ["fresh-hold"], "split": ["held_out"], "config_hash": ["build"]}), table)  # fmt: skip
+    (tmp_path / "build_state.json").write_text(json.dumps({"spec_digest": "build"}), encoding="utf-8")
+    (tmp_path / "build_report.json").write_text(json.dumps({"spec_digest": "build", "side": "held_out", "label_rows": 1}), encoding="utf-8")  # fmt: skip
+    new_sha = "sha256:" + hashlib.sha256(table.read_bytes()).hexdigest()
+    assert vlm_confirm.verified_build(table, new_sha, ["fresh-hold"])[0]["source_item_id"] == "old/a"
+    with pytest.raises(ConfirmRefused, match="scenario"):
+        vlm_confirm.verified_build(table, new_sha, ["old-cal"])
+
+
+def test_installed_key_must_match_frozen_digest_and_build_items(monkeypatch: pytest.MonkeyPatch) -> None:
+    from curation.fit import vlm_confirm
+
+    key = SimpleNamespace(files=[{"role": "image", "source_relative_path": "old/a", "sha256": "a" * 64}])
+    monkeypatch.setattr("curation.ground_truth.load_scenario", lambda *a: key)
+    monkeypatch.setattr("experiments.e2elarge.install.digest", lambda *a: "b" * 64)
+    build = [{"source_item_id": "old/a", "sha256": "a" * 64}]
+    vlm_confirm.verify_installed_key(object(), "fresh-hold", "sha256:" + "b" * 64, build)
+    with pytest.raises(ConfirmRefused):
+        vlm_confirm.verify_installed_key(object(), "fresh-hold", "sha256:" + "c" * 64, build)
+    with pytest.raises(ConfirmRefused):
+        vlm_confirm.verify_installed_key(object(), "fresh-hold", "sha256:" + "b" * 64, [{"source_item_id": "old/b", "sha256": "a" * 64}])  # fmt: skip
+
+
+def test_foreign_installed_key_is_refused_before_answers_are_loaded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from curation.fit import cal_inputs, vlm_confirm
+    from curation.fit.cal_settings import CalSettings
+    from curation.storage import Storage, StorageSettings
+
+    f = freeze(tmp_path)
+    monkeypatch.setattr(vlm_confirm, "load_freeze", lambda *_: f)
+    monkeypatch.setattr("curation.profile.load.load_profile", lambda *a, **k: object())
+    settings = SimpleNamespace(user_verdicts_file=None, vlm_label_exclusions_file=None, interval_method="wilson", confidence=0.95)  # fmt: skip
+    monkeypatch.setattr(CalSettings, "from_config", lambda *a, **k: settings)
+    monkeypatch.setattr(StorageSettings, "from_config", lambda *a, **k: object())
+    monkeypatch.setattr(Storage, "open_read_only", lambda *a, **k: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(vlm_confirm, "verified_build", lambda *a: [{"source_item_id": "old/a", "sha256": "a" * 64}])  # fmt: skip
+    monkeypatch.setattr("curation.ground_truth.load_scenario", lambda *a: None)
+    monkeypatch.setattr(cal_inputs, "load_cal_inputs", lambda *a, **k: pytest.fail("answers were loaded"))
+    args = ["--profile", "p", "--project-root", str(tmp_path), "--freeze", "f", "--scenario", "s", "--run-id", "r", "--out", "out.parquet"]  # fmt: skip
+    assert vlm_confirm.main(args) == 2
+
+
+def test_heldout_table_without_build_record_is_refused(tmp_path: Path) -> None:
+    import hashlib
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from curation.fit import vlm_confirm
+
+    table = tmp_path / "label_table.parquet"
+    pq.write_table(pa.table({"source_item_id": ["old/a"], "sha256": ["a" * 64], "source_id": ["fresh-hold"], "split": ["held_out"], "config_hash": ["build"]}), table)  # fmt: skip
+    sha = "sha256:" + hashlib.sha256(table.read_bytes()).hexdigest()
+    with pytest.raises(ConfirmRefused, match="build record"):
+        vlm_confirm.verified_build(table, sha, ["fresh-hold"])

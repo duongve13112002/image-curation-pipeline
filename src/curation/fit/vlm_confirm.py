@@ -59,6 +59,9 @@ FREEZE_KEYS = (
     "calibration_key",
     "interval_method",
     "interval_confidence",
+    "heldout_build_sha256",
+    "heldout_label_table",
+    "heldout_key_sha256",
 )
 
 
@@ -80,6 +83,9 @@ class Freeze:
     calibration_key: tuple[Any, ...]
     interval_method: str
     interval_confidence: float
+    heldout_build_sha256: str
+    heldout_label_table: Path
+    heldout_key_sha256: str
 
 
 def _inside(root: Path, raw: Any, key: str) -> Path:
@@ -150,6 +156,14 @@ def freeze_of(raw: Any, project_root: Path) -> Freeze:
     confidence = _share(raw["interval_confidence"], "interval_confidence")
     if confidence == 1:
         raise ConfirmRefused("freeze interval_confidence: expected a number in (0, 1)")
+    build_sha = raw["heldout_build_sha256"]
+    if not isinstance(build_sha, str) or (
+        build_sha != "fit_from_build" and DIGEST.fullmatch(build_sha) is None
+    ):
+        raise ConfirmRefused("freeze heldout_build_sha256: expected fit_from_build or a sha256 digest")
+    key_sha = raw["heldout_key_sha256"]
+    if not isinstance(key_sha, str) or (key_sha != "fit_from_build" and DIGEST.fullmatch(key_sha) is None):
+        raise ConfirmRefused("freeze heldout_key_sha256: expected fit_from_build or a sha256 digest")
     return Freeze(
         _inside(root, raw["artifact"], "artifact"),
         sha,
@@ -162,11 +176,62 @@ def freeze_of(raw: Any, project_root: Path) -> Freeze:
         tuple(key[k] for k in KEY_FIELDS),
         method,
         confidence,
+        build_sha,
+        _inside(root, raw["heldout_label_table"], "heldout_label_table"),
+        key_sha,
     )
 
 
 def load_freeze(path: Path, project_root: Path) -> Freeze:
     return freeze_of(yaml.safe_load(Path(path).read_text(encoding="utf-8")), project_root)
+
+
+def verified_build(path: Path, expected_sha: str, scenarios: Sequence[str]) -> list[dict[str, Any]]:
+    """Read only cohort identity columns after binding the label-table bytes to the freeze."""
+    import pyarrow.parquet as pq
+
+    if not path.is_file():
+        raise ConfirmRefused(f"held-out label table {str(path)!r} is missing")
+    data = path.read_bytes()
+    if "sha256:" + hashlib.sha256(data).hexdigest() != expected_sha:
+        raise ConfirmRefused("held-out build label-table digest does not match the freeze")
+    from io import BytesIO
+
+    rows: list[dict[str, Any]] = pq.read_table(
+        BytesIO(data), columns=["source_item_id", "sha256", "source_id", "split", "config_hash"]
+    ).to_pylist()
+    if not rows or any(r["split"] != "held_out" for r in rows):
+        raise ConfirmRefused("held-out build must contain only held-out rows")
+    if len(scenarios) != 1 or {r["source_id"] for r in rows} != set(scenarios):
+        raise ConfirmRefused("held-out scenario does not match the build")
+    try:
+        state = json.loads((path.parent / "build_state.json").read_text(encoding="utf-8"))
+        report = json.loads((path.parent / "build_report.json").read_text(encoding="utf-8"))
+        if (
+            report["side"] != "held_out"
+            or report["label_rows"] != len(rows)
+            or {r["config_hash"] for r in rows} != {state["spec_digest"]}
+            or report["spec_digest"] != state["spec_digest"]
+        ):
+            raise ValueError("inconsistent build record")
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise ConfirmRefused(f"held-out build record is missing or inconsistent: {exc}") from exc
+    return rows
+
+
+def verify_installed_key(
+    store: Any, scenario: str, expected_sha: str, build: Sequence[Mapping[str, Any]]
+) -> None:
+    from curation.ground_truth import load_scenario
+    from experiments.e2elarge.install import digest
+
+    key = load_scenario(store, scenario)
+    if key is None or "sha256:" + digest(key) != expected_sha:
+        raise ConfirmRefused("installed held-out key digest does not match the freeze")
+    actual = sorted((r["source_relative_path"], r["sha256"]) for r in key.files if r["role"] == "image")
+    expected = sorted((r["source_item_id"], r["sha256"]) for r in build)
+    if actual != expected:
+        raise ConfirmRefused("installed held-out key items do not match the build")
 
 
 def frozen_entries(f: Freeze) -> dict[tuple[Any, ...], Entry]:
@@ -266,6 +331,8 @@ def confirm_once(
     rows: Sequence[VlmRow], f: Freeze, method: str, confidence: float, run_id: str
 ) -> dict[str, Any]:
     """Reserve the freeze-wide cohort before scoring the already supplied in-memory rows."""
+    if "fit_from_build" in (f.heldout_build_sha256, f.heldout_key_sha256):
+        raise ConfirmRefused("held-out build or key digest is still fit_from_build")
     check_interval(f, method, confidence)
     p = prepare(rows, f)
     marker = reserve_cohort(f, run_id)
@@ -277,13 +344,17 @@ def check_interval(f: Freeze, method: str, confidence: float) -> None:
         raise ConfirmRefused("interval method and confidence do not match the freeze")
 
 
-def reserve_cohort(f: Freeze, run_id: str) -> Path:
+def reserve_cohort(f: Freeze, run_id: str, item_ids: Sequence[str] = ()) -> Path:
     """Reserve the freeze's sole cohort before opening any answers or labels."""
     f.marker_dir.mkdir(parents=True, exist_ok=True)
     marker = f.marker_dir / "cohort-reservation.json"
     try:
         with marker.open("x", encoding="utf-8") as fh:
-            json.dump({"artifact_sha256": f.artifact_sha256, "run_id": run_id}, fh, sort_keys=True)
+            json.dump(
+                {"artifact_sha256": f.artifact_sha256, "run_id": run_id,
+                 "heldout_build_sha256": f.heldout_build_sha256, "item_ids": sorted(item_ids)},
+                fh, sort_keys=True,
+            )  # fmt: skip
     except FileExistsError:
         raise ConfirmRefused(f"the frozen cohort was read already ({marker})") from None
     return marker
@@ -331,6 +402,8 @@ def main(argv: list[str] | None = None) -> int:
     root = resolve(args.project_root)
     try:
         f = load_freeze(args.freeze, root)
+        if "fit_from_build" in (f.heldout_build_sha256, f.heldout_key_sha256):
+            raise ConfirmRefused("held-out build or key digest is still fit_from_build")
         out = _inside(root, str(args.out), "--out")
         if out.suffix != ".parquet":
             raise ConfirmRefused("--out must end in .parquet")
@@ -343,14 +416,19 @@ def main(argv: list[str] | None = None) -> int:
             raise ConfirmRefused(
                 "confirmation requires uncorrected labels: remove verdict and exclusion tables"
             )
-        marker = reserve_cohort(f, args.run_id)
+        build = verified_build(f.heldout_label_table, f.heldout_build_sha256, args.scenario)
+        marker = reserve_cohort(f, args.run_id, [r["source_item_id"] for r in build])
         store = Storage.open_read_only(StorageSettings.from_config(config), root)
         try:
+            verify_installed_key(store, args.scenario[0], f.heldout_key_sha256, build)
             data = load_cal_inputs(
                 store, config, root, args.scenario, cal, router=False, vlm=True, run_id=args.run_id
             )
         finally:
             store.close()
+        allowed = {(r["source_id"], "sha256:" + r["sha256"]) for r in build}
+        if any((r.source_id, r.content_id) not in allowed for r in data.vlm or []):
+            raise ConfirmRefused("a scored row is not in the frozen held-out build")
         prepared = prepare(data.vlm or [], f)
         report = {
             **score(prepared, f, cal.interval_method, cal.confidence),
