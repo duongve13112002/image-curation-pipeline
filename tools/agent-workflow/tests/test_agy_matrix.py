@@ -10,7 +10,10 @@ from __future__ import annotations
 import ast
 import importlib.util
 import json
+import os
+import subprocess
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -35,7 +38,7 @@ SlotDouble = B1.AW.SlotDouble
 
 # --- the import closure of pinned files ---------------------------------------------------------------------------
 
-LOADER_CALLS = frozenset({"spec_from_file_location"})
+LOADER_CALLS = frozenset({"spec_from_file_location", "import_module", "__import__"})
 
 
 def _call_name(node: ast.Call) -> str | None:
@@ -86,8 +89,10 @@ def loads(path: Path, index: dict[str, str]) -> set[str]:
                     found |= names.get(arg.id, set())
         elif isinstance(item, ast.Import):
             found |= {a.name for a in item.names}
-        elif isinstance(item, ast.ImportFrom) and item.module:
-            found.add(item.module)
+        elif isinstance(item, ast.ImportFrom):
+            # `from hooks import guard_config` loads the imported names too
+            found |= {item.module} if item.module else set()
+            found |= {a.name for a in item.names}
     hits = set()
     for text in found:
         base = text.replace("\\", "/").rsplit("/", 1)[-1]
@@ -139,10 +144,20 @@ def test_the_closure_scan_sees_every_loader_form(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     assert closure({"a.py"}, tmp_path) == {"a.py", "b.py", "c.py", "d.py", "e.py", "hooks/f.py"}
+    # fix round 1 finding 8: `import_module`, `__import__` and the names of `from pkg import mod`
+    for name in ("g.py", "h.py", "hooks/i.py"):
+        (tmp_path / name).write_text("", encoding="utf-8")
+    (tmp_path / "z.py").write_text(
+        "import importlib\nimportlib.import_module('g')\n__import__('h')\nfrom hooks import i\n",
+        encoding="utf-8",
+    )
+    assert closure({"z.py"}, tmp_path) == {"z.py", "g.py", "h.py", "hooks/i.py"}
 
 
 # --- P3-2: the blind hook ------------------------------------------------------------------------------------------
 
+# a live process id that is not this one (the pytest or limiter parent): a lock naming it is never reclaimed
+LIVE = str(os.getppid())
 AGY = "C:/agy/agy.exe" if sys.platform == "win32" else "/opt/agy/agy"
 
 
@@ -201,21 +216,32 @@ def test_the_policy_carries_the_agy_pin_and_refuses_a_relative_one(
 # --- P3-1: one model step asks for a command and a write -----------------------------------------------------------
 
 
-def _world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, slot: str = "turn") -> dict[str, Any]:
-    w: dict[str, Any] = TG.make_world(tmp_path, write=True, commands=[TG.PREFIX], slot=slot)
+def _world(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, slot: str = "turn", deadline: int = 10
+) -> dict[str, Any]:
+    w: dict[str, Any] = TG.make_world(
+        tmp_path, write=True, commands=[TG.PREFIX], slot=slot, deadline=deadline
+    )
     # TEST DOUBLE (labelled): the hook's Job lists agy and no command image
     monkeypatch.setattr(g, "job_images", lambda: [TG.AGY_IMAGE])
     return w
 
 
-def _call(w: dict[str, Any], tool: str, step: int, mode: str = "pre") -> dict[str, Any]:
+def _call(
+    w: dict[str, Any], tool: str, step: int, mode: str = "pre", call_id: str | None = None
+) -> dict[str, Any]:
     ws = w["ws"]
     args = {
         "run_command": {"CommandLine": f"{TG.PREFIX} tests/test_x.py", "WaitMsBeforeAsync": 0},
+        "bad_command": {"CommandLine": f"{TG.PREFIX} --rootdir=x", "WaitMsBeforeAsync": 0},
         "write_file": {"Path": str(ws / "out.py"), "Content": "x", "Overwrite": True},
         "edit_file": {"Path": str(ws / "code.py"), "Target": "1", "Replacement": "2"},
     }[tool]
-    raw = TG.event(ws, tool, args, step=step, mode=mode)
+    raw = TG.event(ws, "run_command" if tool == "bad_command" else tool, args, step=step, mode=mode)
+    if call_id is not None:  # two calls of one model step: one stepIdx, distinct call ids
+        data = json.loads(raw)
+        data["toolCall"]["id"] = call_id
+        raw = json.dumps(data).encode("utf-8")
     out: dict[str, Any] = g.run(mode, w["policy_path"], raw)
     return out
 
@@ -250,7 +276,7 @@ def test_a_decision_in_progress_denies_the_other_hook(
 ) -> None:
     w = _world(tmp_path, monkeypatch)
     # another hook of the step decides
-    (w["state"] / g.DECIDE_LOCK).write_text("1", encoding="ascii")
+    (w["state"] / g.DECIDE_LOCK).write_text(LIVE, encoding="ascii")
     for tool in ("write_file", "run_command"):
         out = _call(w, tool, 3 if tool == "write_file" else 4)
         assert out["decision"] == "deny" and "being decided" in out["reason"]
@@ -260,7 +286,7 @@ def test_a_decision_in_progress_denies_the_other_hook(
     # a role without a command grant takes no lock: parallel writes never deny each other
     (tmp_path / "plain").mkdir()
     plain = TG.make_world(tmp_path / "plain", write=True)
-    (plain["state"] / g.DECIDE_LOCK).write_text("1", encoding="ascii")
+    (plain["state"] / g.DECIDE_LOCK).write_text(LIVE, encoding="ascii")
     assert _call(plain, "write_file", 3)["decision"] == "allow"
 
 
@@ -270,10 +296,13 @@ def test_a_decision_in_progress_denies_the_other_hook(
 def test_with_command_scope_a_command_waits_for_the_host_slot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    w = _world(tmp_path, monkeypatch, slot="command")
+    # the hook waits a quarter of its deadline: 0.25 s
+    w = _world(tmp_path, monkeypatch, slot="command", deadline=1)
     out = _call(w, "run_command", 3)
     assert out["decision"] == "deny" and "test slot" in out["reason"]
     assert (w["state"] / g.SLOT_WANTED).is_file()
+    assert [r.get("wait") for r in g.load_receipts(w["state"])] == [g.SLOT_WAIT]
+    assert not (w["state"] / g.DECIDE_LOCK).exists()
     (w["state"] / g.SLOT_HELD).write_text("1", encoding="ascii")  # the host took it
     assert _call(w, "run_command", 4)["decision"] == "allow"
     # scope `turn`: the host holds the slot around the whole turn, the guard asks nothing
@@ -286,7 +315,7 @@ def test_with_command_scope_a_command_waits_for_the_host_slot(
 def test_the_holder_takes_the_slot_per_command_and_gives_it_back(tmp_path: Path) -> None:
     w = TG.make_world(tmp_path, write=True, commands=[TG.PREFIX], slot="command")
     events: list[str] = []
-    holder = cw.CommandSlotHolder(SlotDouble(events), w["state"], g)  # labelled lock double
+    holder = cw.CommandSlotHolder(SlotDouble(events), w["state"], g, 60)  # labelled lock double
     holder.step()
     assert events == []  # nothing wanted: no slot
     (w["state"] / g.SLOT_WANTED).write_text("", encoding="ascii")
@@ -297,7 +326,7 @@ def test_the_holder_takes_the_slot_per_command_and_gives_it_back(tmp_path: Path)
     g.write_receipt(w["state"], pre)
     holder.step()
     assert events == [f"acquire:{cw.ROOT}"]  # the command is pending: kept
-    (w["state"] / g.DECIDE_LOCK).write_text("1", encoding="ascii")
+    (w["state"] / g.DECIDE_LOCK).write_text(LIVE, encoding="ascii")
     g.write_receipt(w["state"], {**pre, "event": "post"})
     holder.step()
     assert len(events) == 1  # a hook decides: never released under it
@@ -382,8 +411,232 @@ def test_a_checkpoint_step_is_a_known_no_op_whose_usage_counts() -> None:
         {**CHECKPOINT, "tool_name": "write_file"},  # tool data on it: never bound
         {**CHECKPOINT, "step_type": "checkpoint2"},  # unknown types stay malformed
         {k: v for k, v in CHECKPOINT.items() if k != "state"},
+        {**CHECKPOINT, "state": "ACTIVE"},  # fix round 1 finding 6: only the measured DONE
+        {**CHECKPOINT, "state": "ERROR"},
     ],
 )
 def test_other_checkpoint_shapes_and_unknown_types_stay_malformed(body: dict[str, Any]) -> None:
     parsed = ab.parse_stream(_stream(body))
     assert len(parsed["malformed"]) == 1 and parsed["usage"] is None
+
+
+# --- fix round 1 (review 1) -------------------------------------------------------------------------------------------
+
+
+class Clock:
+    """TEST DOUBLE (labelled): a monotonic clock the test advances."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def test_the_holder_keeps_a_new_slot_across_polls_until_a_command_used_it(tmp_path: Path) -> None:
+    """Finding 1: two rounds with no receipt between keep the slot (the old holder gave it back on the next poll)."""
+    w = TG.make_world(tmp_path, write=True, commands=[TG.PREFIX], slot="command")
+    events: list[str] = []
+    clock = Clock()
+    holder = cw.CommandSlotHolder(SlotDouble(events), w["state"], g, 30, clock)  # labelled
+    (w["state"] / g.SLOT_WANTED).write_text("", encoding="ascii")
+    holder.step()
+    holder.step()
+    clock.now += 29
+    holder.step()
+    assert events == [f"acquire:{cw.ROOT}"] and (w["state"] / g.SLOT_HELD).is_file()
+    # a request seen while held (a hook asked just before the marker) restarts the window: bounded, never stale
+    (w["state"] / g.SLOT_WANTED).write_text("", encoding="ascii")
+    holder.step()
+    clock.now += 29
+    holder.step()
+    assert len(events) == 1 and not (w["state"] / g.SLOT_WANTED).exists()
+    clock.now += 1  # the grace window passed with no command: given back
+    holder.step()
+    assert events[-1] == "release:slot-0" and not (w["state"] / g.SLOT_HELD).exists()
+    # a command's PostToolUse after the marker gives it back before the window ends
+    (w["state"] / g.SLOT_WANTED).write_text("", encoding="ascii")
+    holder.step()
+    pre = {"event": "pre", "step": 4, "call_id": "c4", "decision": "allow", "tool": "run_command"}
+    g.write_receipt(w["state"], pre)
+    holder.step()
+    assert events[-1] == f"acquire:{cw.ROOT}"
+    g.write_receipt(w["state"], {**pre, "event": "post"})
+    holder.step()
+    assert events[-1] == "release:slot-0"
+
+
+def test_close_ends_the_holders_wait_for_a_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Finding 5: the holder's wait is bounded by the turn (`stop`); test_slot's wait ends when the event is set."""
+    w = TG.make_world(tmp_path, write=True, commands=[TG.PREFIX], slot="command")
+    events: list[str] = []
+    holder = cw.CommandSlotHolder(SlotDouble(events), w["state"], g, 30)
+    holder.close()
+    (w["state"] / g.SLOT_WANTED).write_text("", encoding="ascii")
+    holder.step()  # the double raises SlotWaitStopped for a set stop event
+    assert holder.slot is None and "release:slot-0" not in events
+    ts = _load("t_test_slot_m", AW_DIR / "test_slot.py")
+    # TEST SEAMS (labelled): an empty pool in a scratch folder, so the wait starts at once
+    monkeypatch.setattr(ts, "locks_dir", lambda: tmp_path / "locks")
+    monkeypatch.setattr(ts, "_limit", lambda: 0)
+    monkeypatch.setattr(ts, "_legacy_live", lambda: 0)
+    stop = threading.Event()
+    threading.Timer(0.2, stop.set).start()
+    with pytest.raises(ts.SlotWaitStopped):
+        ts._acquire(stop)
+
+
+def test_a_command_waits_in_the_hook_for_the_slot_and_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Findings 1-2 and the PM lead (a denied call is not retried reliably): the hook gives the lock back, the host
+    publishes the slot, the same call is allowed."""
+    w = _world(tmp_path, monkeypatch, slot="command", deadline=8)  # waits at most 2 s
+    holder = cw.CommandSlotHolder(SlotDouble([]), w["state"], g, 30)  # labelled lock double
+    done = threading.Event()
+
+    def host() -> None:
+        while not done.is_set():
+            holder.step()
+            done.wait(0.02)
+
+    thread = threading.Thread(target=host, daemon=True)
+    thread.start()
+    try:
+        out = _call(w, "run_command", 3)
+    finally:
+        done.set()
+        thread.join(5)
+    assert out == {"decision": "allow"}
+    rows = g.load_receipts(w["state"])
+    assert [(r["decision"], r.get("wait")) for r in rows] == [("allow", None)]
+    assert not (w["state"] / g.DECIDE_LOCK).exists()
+
+
+def test_a_forbidden_command_asks_no_slot_and_only_policy_denials_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Finding 2: `decide` runs before the slot request; a slot wait is marked and left out of the denials."""
+    w = _world(tmp_path, monkeypatch, slot="command", deadline=1)
+    out = _call(w, "bad_command", 3)
+    assert out["decision"] == "deny" and "slot" not in out["reason"]
+    assert not (w["state"] / g.SLOT_WANTED).exists()
+    assert _call(w, "run_command", 4)["decision"] == "deny"  # no host: the bounded wait ends
+    rows = g.load_receipts(w["state"])
+    assert sorted((r["step"], r.get("wait")) for r in rows) == [(3, None), (4, g.SLOT_WAIT)]
+    line = f"{TG.PREFIX} tests/test_x.py"
+    parsed: dict[str, Any] = {
+        "steps": {
+            i: {"tool": "run_command", "states": ["ERROR"], "params": {"CommandLine": line}}
+            for i in (3, 4)
+        },
+        "untyped": [],
+    }
+    problems, denials = ab.verify(parsed, rows, TG.CONV)
+    assert problems == [] and len(denials) == 1 and "slot" not in denials[0]
+    # a slot-wait mark never hides a fail open: a completed step stays a problem
+    parsed["steps"][4]["states"] = ["DONE"]
+    assert any("fail open" in p for p in ab.verify(parsed, rows, TG.CONV)[0])
+
+
+def test_any_pending_call_of_the_other_class_denies_even_in_the_same_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Finding 4: one stepIdx, two call ids."""
+    w = _world(tmp_path, monkeypatch)
+    assert _call(w, "run_command", 3, call_id="cmd")["decision"] == "allow"
+    out = _call(w, "write_file", 3, call_id="write")
+    assert out["decision"] == "deny" and "step 3" in out["reason"]
+
+
+def test_receipts_and_the_pin_are_published_whole(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Finding 3: a lockless reader sees no file or the whole file; no staged file is left."""
+    w = _world(tmp_path, monkeypatch)
+    seen: list[tuple[str, bool, str]] = []
+    real_link = os.link
+
+    def link(src: Any, dst: Any) -> None:
+        # TEST SPY (labelled): the state at the moment of publishing
+        seen.append((Path(dst).name, Path(dst).exists(), Path(src).read_text(encoding="ascii")))
+        real_link(src, dst)
+
+    monkeypatch.setattr(g.os, "link", link)
+    assert _call(w, "write_file", 3)["decision"] == "allow"
+    names = [n for n, _, _ in seen]
+    assert g.PIN in names and g.DECIDE_LOCK in names and any(n.endswith(".json") for n in names)
+    assert not any(existed for _, existed, _ in seen)
+    receipt = next(body for n, _, body in seen if n.endswith(".json"))
+    assert json.loads(receipt)["decision"] == "allow"
+    assert not list(w["state"].glob(f"{g.STAGE_PREFIX}*"))
+
+
+def _dead_pid() -> int:
+    proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    proc.wait(30)
+    return proc.pid
+
+
+def test_a_dead_hooks_decision_lock_is_reclaimed_and_a_live_one_is_kept(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Finding 5: the lock PID is checked; only a provably gone owner's lock is removed, under the reclaim mutex."""
+    w = _world(tmp_path, monkeypatch, deadline=1)
+    lock = w["state"] / g.DECIDE_LOCK
+    lock.write_text(str(_dead_pid()), encoding="ascii")
+    assert _call(w, "write_file", 3)["decision"] == "allow" and not lock.exists()
+    # a live owner or an unreadable one: kept, denied
+    for step, text in ((4, LIVE), (5, "not-a-pid")):
+        lock.write_text(text, encoding="ascii")
+        out = _call(w, "write_file", step)
+        assert out["decision"] == "deny" and "being decided" in out["reason"]
+        assert lock.read_text(encoding="ascii") == text
+    lock.write_text(str(_dead_pid()), encoding="ascii")
+    # a reclaim mutex left behind: fail closed
+    (w["state"] / g.RECLAIM_LOCK).write_text(LIVE, encoding="ascii")
+    assert _call(w, "write_file", 6)["decision"] == "deny" and lock.exists()
+
+
+def test_command_slot_grace_seconds_is_validated_and_overridden(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 5: below agy.hook_deadline_seconds (10)
+    for i, bad in enumerate((0, 3601, "30", True, None, 5)):
+
+        def mutate(data: dict[str, Any], bad: Any = bad) -> None:
+            data["agy"]["command_slot_grace_seconds"] = bad
+
+        with pytest.raises(SystemExit, match="agy.command_slot_grace_seconds"):
+            ab.load_agy_config(B1.AW.write_config(tmp_path / f"p{i}.json", mutate))
+    tracked = json.loads((AW_DIR / "agy_profiles.json").read_text(encoding="utf-8"))
+    del tracked["agy"]["command_slot_grace_seconds"]
+    path = tmp_path / "missing.json"
+    path.write_text(json.dumps(tracked), encoding="utf-8")
+    with pytest.raises(SystemExit, match="agy: exactly"):
+        ab.load_agy_config(path)
+    assert ab.load_agy_config()["command_slot_grace_seconds"] == 30
+    (tmp_path / "b").mkdir()
+    b = B1.Build(
+        tmp_path / "b",
+        monkeypatch,
+        agy={"command_slot": "command", "command_slot_grace_seconds": 45},
+        dev_command=B1.GRANT,
+    )
+    graces: list[float] = []
+    monkeypatch.setattr(cw.CommandSlotHolder, "start", lambda self: graces.append(self.grace))
+    assert b.turn() == 0, b.problems()
+    assert graces == [45]
+
+
+def test_the_policy_digest_binds_the_slot_scope_and_grace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Finding 7: `policy_sha256` itself, not only `tool_sha256["agy_profiles.json"]`."""
+    b = B1.Build(tmp_path, monkeypatch, dev_command=B1.GRANT)
+    ag = {"agy": b.w.entry["agy"]}
+    base = ab.gate_snapshot(b.w.cfg, b.root, ag, os.environ)[1]
+    for change in ({"command_slot": "command"}, {"command_slot_grace_seconds": 31}):
+        assert ab.gate_snapshot({**b.w.cfg, **change}, b.root, ag, os.environ)[1] != base

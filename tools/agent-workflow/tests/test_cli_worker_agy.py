@@ -42,19 +42,24 @@ TIMEOUT = (5,) if "timeout_minutes" in ab.prepare_turn.__code__.co_varnames else
 
 
 class SlotDouble:
-    """TEST DOUBLE of `test_slot`'s lock API (`acquire(root)`, `release(slot)`): records calls; `refuse` makes
-    `acquire` raise its SlotRootError."""
+    """TEST DOUBLE of `test_slot`'s lock API (`acquire(root, stop)`, `release(slot)`): records calls; `refuse`
+    makes `acquire` raise its SlotRootError; a set `stop` event raises its SlotWaitStopped (a pool kept busy)."""
 
     class SlotRootError(Exception):
+        pass
+
+    class SlotWaitStopped(Exception):
         pass
 
     def __init__(self, events: list[str]) -> None:
         self.events, self.refuse = events, False
 
-    def acquire(self, root: Path) -> str:
+    def acquire(self, root: Path, stop: Any = None) -> str:
         self.events.append(f"acquire:{root}")
         if self.refuse:
             raise self.SlotRootError("double refuses")
+        if stop is not None and stop.is_set():
+            raise self.SlotWaitStopped("double stopped")
         return "slot-0"
 
     def release(self, slot: str) -> None:

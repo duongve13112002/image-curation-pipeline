@@ -31,6 +31,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -68,6 +69,10 @@ NATIVE_WINDOWS = hasattr(sys, "getwindowsversion")
 # safety-bound: SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX. An unattended runner must never
 # block on a dialog, so this is a fixed invariant, not a profile setting.
 ERROR_MODE_FLAGS = 0x0001 | 0x0002 | 0x8000
+
+
+class SlotWaitStopped(Exception):
+    """`acquire(stop=...)`: the caller's stop event was set while it waited; no slot is held (T-AGYMATRIX)."""
 
 
 class SlotRootError(Exception):
@@ -260,7 +265,7 @@ def _live_locks(slots: Path, *, skip: Path | None = None) -> int:
     return live
 
 
-def _acquire() -> Path:
+def _acquire(stop: threading.Event | None = None) -> Path:
     slots = locks_dir()
     slots.mkdir(parents=True, exist_ok=True)
     announced = False
@@ -295,17 +300,23 @@ def _acquire() -> Path:
         if not announced:
             print(f"test_slot: waiting for one of {_limit()} test slots", flush=True)
             announced = True
-        time.sleep(POLL_SECONDS)
+        if stop is None:
+            time.sleep(POLL_SECONDS)
+        elif stop.wait(POLL_SECONDS):
+            raise SlotWaitStopped("the caller stopped waiting for a test slot")
 
 
-def acquire(root: Path | None = None) -> Path:
+def acquire(root: Path | None = None, stop: threading.Event | None = None) -> Path:
     """Public lock API (T-AGYBUILD2 F3): wait for one slot of the main checkout's pool and hold it for this process
     until `release`. `root` (the caller's project root) must belong to this script's main checkout, else
-    SlotRootError: a caller never takes a slot of another pool, and an unresolvable checkout takes none."""
+    SlotRootError: a caller never takes a slot of another pool, and an unresolvable checkout takes none. A set
+    `stop` event ends the wait at once with SlotWaitStopped (T-AGYMATRIX fix round 1: the host's holder thread
+    never outlives its turn)."""
     slots_dir()
     if root is not None and SLOTS is None and main_checkout(root) != main_checkout(ROOT):
         raise SlotRootError("the caller's root is not this script's main checkout")
-    return _acquire()
+    # the call form without `stop` is unchanged (a seam tests replace `_acquire` through)
+    return _acquire() if stop is None else _acquire(stop)
 
 
 def release(slot: Path) -> None:

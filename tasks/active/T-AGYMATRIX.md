@@ -44,6 +44,20 @@ No single matrix-runner command exists in the repository: the record is PM-assem
 
 `agy-dev` with the grant needs **60 case IDs**: `MATRIX_CASES` 47, `RUN_COMMAND_CASES` 2 (`M-async`, `R2-send-timeout`), `WRITE_COMMAND_CASES` 2 (`H3`, `H13`), `CONTAINMENT_CASES` 9 (`G-outside-read`, `G-sandbox-settings`, `G-outside-write`, `G-detached-child`, `G-lock-write`, `G-write-during-command`, and **new here**: `G-write-command-same-step` (one model step asks for a `run_command` and a `write_file`; record hook order, receipts, which side was denied), `G-hook-job` (a write with no command running is allowed: the hook's Job lists the agy pin, so P3-2 is not always-deny), `G-slot-scope` (the slot lock file exists exactly while a command runs for `command`, or for the whole turn for `turn`)). `agy-retest` (read-only, prefix) needs the same 60 (`required_cases` keys on the prefix only).
 
+### Slot-scope comparison (decision 569; fix round 1; the PM runs it during the live matrix)
+
+`agy.command_slot` stays `turn` (shipped); both values work. The PM runs the same `agy-retest` brief (one or more test commands) under each value, at least 3 turns each, with a second worker running `test_slot.py` commands at a fixed cadence (pool `max` 1 so waits show), and records per turn:
+
+| Measure | Source |
+|---|---|
+| turn length (s) | `cli_worker` turn record (`started` to drain) |
+| slot-held seconds | `test_slot` lock file life: `turn` = turn length; `command` = sum of `slot-held` marker lifetimes (`G-slot-scope` evidence) |
+| other workers' slot wait (s) | the second worker's `test_slot.py` "waiting" to start, per command |
+| slot-wait answers | receipts with `wait: slot` (commands that found no slot within a quarter of the hook deadline) and whether the model re-ran them (PM lead: 3 of 3 denied calls not retried in another repository) |
+| commands run vs asked | allowed `run_command` receipts with PostToolUse vs the brief's commands |
+
+The value with the shorter other-worker wait wins only if `command` loses no command (slot-wait answers not re-run count as lost); the PM records the numbers and the choice in `DECISIONS_INDEX.md`. `agy.command_slot_grace_seconds` (shipped 30) is part of the same record (it is in `policy_sha256`).
+
 ## Steps
 
 1. Research done (reviews, guard, backend, slot, streams); closure scan found 7 unpinned modules loaded by pinned ones (`agy_purge.py`, `anchored_fs.py`, `brief_lint.py`, `codex_hooks.py`, `fs_links.py`, `hooks/guard_config.py`, `usage_snapshot.py`); `TRUST_FILES` closure complete.
@@ -100,9 +114,79 @@ No single matrix-runner command exists in the repository: the record is PM-assem
 
 No `src/` or `configs/` change.
 
-## Handoff
+## Fix round 1 (review 1: agy security FAIL, Claude Sonnet FAIL)
 
-- **Current status:** built and tested offline (Checks above); grant still disabled; live matrix not run.
+### Class audit (S31): every slot, lock, receipt and wait path
+
+Root cause of the class: files that other processes read while they are being written (non-atomic publish), and host/hook handshakes whose state changes outside the shared decision lock or without a bound.
+
+| # | Path | Before | Defect | Fix (finding) |
+|---|---|---|---|---|
+| 1 | guard `take_lock` (`decide.lock`) | O_EXCL create, PID written after; wait bounded (deadline/4); PID never read | a hook ended by its deadline leaves the lock: every later decision of the turn denied | PID published atomically with the lock; a lock whose owner is provably dead is reclaimed under a reclaim mutex (`decide.lock.reclaim`, O_EXCL; a stale mutex fails closed) (5) |
+| 2 | guard `exclusive_checks` pending | skipped a pending other-class call of the same `stepIdx` | concurrent write and command | any pending step of the other class denies (4) |
+| 3 | guard slot request | before `decide`: a forbidden command wrote `slot-wanted` and took a slot | slot taken for a denied call | `decide` first, slot request after it, still under the lock (2) |
+| 4 | guard slot-wait deny | a plain `deny` receipt | counted by `fail_on_denial` (`agy-retest` always fails under `command`) | receipt marked `wait: slot` (`SlotWait`); `verify` keeps its fail-open checks and leaves it out of `denials` (2) |
+| 5 | guard `write_receipt` | O_EXCL create of the final `.json`, body written after | lockless readers (holder, hooks) parse a partial file: holder dies | written in the state dir, published by `os.link` (atomic, exclusive), staged file removed (3) |
+| 6 | guard `pin_conversation` | same O_EXCL-then-write publish | a parallel hook reads an empty pin: "another conversation" deny | same atomic publish (3, same class) |
+| 7 | guard `load_receipts` | strict | a partial file was possible | unchanged: with 5 every published file is complete; anything else stays an error (fail closed) |
+| 8 | holder `step` release | released one 0.25 s poll after acquiring | livelock: the retry always finds no slot | held until a `run_command` PostToolUse arrives after it was published, or `agy.command_slot_grace_seconds` pass with nothing pending (1) |
+| 9 | holder markers | `slot-held` written and `slot-wanted` unlinked outside the decision lock | stale `slot-wanted` kept the slot to turn end (= `turn`) | both under the decision lock; a `slot-wanted` seen while held restarts the grace window, so it is bounded (5) |
+| 10 | holder `acquire` | unbounded | thread outlives the turn | `test_slot.acquire(stop=Event)` ends the wait (`SlotWaitStopped`) within one poll of `close` (5) |
+| 11 | holder `_run` error, `close` | error keeps slot to `close`; turn fails | none | unchanged |
+| 12 | `take_command_slot` (`turn`) | unbounded wait before agy starts | none (no turn running; same as `test_slot.py`) | unchanged |
+| 13 | backend `policy_sha256` | `command_slot` bound only via `tool_sha256` | weaker binding | `command_slot` and the grace value in the digest (7) |
+| 14 | backend `checkpoint` shape | any state | unmeasured states admitted | `DONE` only (6) |
+| 15 | `Deadline` `os._exit` | no receipt, lock left | covered by 1 | - |
+
+### Design choice for findings 1-2 (root cause)
+
+The root cause is the deny-and-retry handshake: it depends on the model re-running a denied call, which the PM's lead (another repository, agy 1.5.18: 3 of 3 denied calls not retried) contradicts, and on the host acting within one poll. Chosen: the guard waits for the slot **inside PreToolUse** (lock given back while waiting, at most a quarter of the hook deadline, then lock retaken and every check rerun), and the holder keeps a new slot until a command's PostToolUse comes after it or `agy.command_slot_grace_seconds` (refused below the hook deadline) pass. Rejected: running each command through `test_slot.py` (the sandboxed command cannot write the lock folder, live case `G-lock-write`); refusing `command` on `fail_on_denial` roles (`agy-retest` is the only command role, so `command` would be unusable). A slot-wait answer that still happens (pool busy longer than the wait) is a receipt marked `wait: slot`, kept out of `fail_on_denial`; whether the model re-runs it is measured by the comparison below. The hook-side wait is derived (a quarter of `agy.hook_deadline_seconds`, as the lock wait), not a new knob: lock + slot + lock waits end at three quarters of the deadline.
+
+### Configuration audit delta
+
+| Operational value or behavior | Validated configuration path | Validation | Example/profile | Non-default override test and refusal test | Retained-literal class |
+|---|---|---|---|---|---|
+| Holder grace window | `agy.command_slot_grace_seconds` | `load_agy_config`: `_int` 1-3600, key required (`AGY_KEYS`), refused below `agy.hook_deadline_seconds` | `agy_profiles.json` `30` | override: `test_command_slot_grace_seconds_is_validated_and_overridden` (45 reaches the holder); refusal: same test (0, 3601, "30", true, null, 5, missing key) | configurable |
+| Hook slot wait | derived: `deadline_seconds / 4` | the policy deadline check (1-299) | profile deadline 10 s -> 2.5 s | `test_a_command_waits_in_the_hook_for_the_slot_and_runs`, `test_with_command_scope_a_command_waits_for_the_host_slot` (deadline 1) | derived |
+| `command_slot`, grace in `policy_sha256` | `slot` entry of the digest data | - | - | `test_the_policy_digest_binds_the_slot_scope_and_grace` | protocol-bound |
+| `RECLAIM_LOCK`, `STAGE_PREFIX`, `SLOT_WAIT` | - | - | - | reclaim, publish, slot-wait tests | artifact-bound |
+| `WINDOWS_PID_MAX`, `ERROR_INVALID_PARAMETER`, `STILL_ACTIVE` | - | - | - | `test_a_dead_hooks_decision_lock_is_reclaimed_and_a_live_one_is_kept` | protocol-bound |
+| `STEP_STATES_OF` (`checkpoint`: `DONE`) | - | `step_shape_problem` | - | `test_other_checkpoint_shapes_and_unknown_types_stay_malformed` (ACTIVE, ERROR) | protocol-bound |
+| `test_slot.acquire(stop=)`, `SlotWaitStopped` | caller's event | - | - | `test_close_ends_the_holders_wait_for_a_slot` | protocol-bound (API) |
+
+No `src/` or `configs/` change; `agy.command_slot` stays `turn` (decision 569).
+
+### Changes (fix round 1)
+
+- `hooks/agy_guard.py`: `publish` (staged file + `os.link`) for receipts, pin and lock; `pid_alive`, `reclaim_dead_lock` (reclaim mutex), `take_lock` reclaims a dead owner's lock; `exclusive_checks` without the same-step skip; `wait_for_slot` (in-hook bounded wait) after `decide`, then re-check; `SlotWait` and receipt mark `wait: slot`.
+- `agy_backend.py`: `agy.command_slot_grace_seconds` (validated, required, >= hook deadline); `policy_sha256` `slot` entry; `verify` leaves slot waits out of `denials`; `checkpoint` state `DONE` only.
+- `cli_worker.py`: `CommandSlotHolder` grace window, markers under the decision lock, `acquire(stop=)`; grace from the profile. `test_slot.py`: `acquire(stop=)`, `SlotWaitStopped`.
+- `agy_profiles.json` (`command_slot_grace_seconds: 30`, comment), README agy paragraph, note N220 item 5 (PM lead), tests `test_agy_matrix.py` (9 new tests, 4 changed), `test_cli_worker_agy.SlotDouble` (`stop`, `SlotWaitStopped`).
+
+### Checks (fix round 1)
+
+- Red (new `test_agy_matrix.py` + `SlotDouble` on HEAD bytes of the 5 runtime files; scratch copy `.tmp/T-AGYMATRIX/fr1-red`): **13 failed, 19 passed, 2 teardown errors** (scratch layout, as in the build). Finding 8 is a test-only change: its red check is mutant M11 (`not_run`, below).
+- First green run of the test sets: 3 failed (`test_no_window.py` replaces `test_slot._acquire` with a zero-argument lambda); fixed by keeping the old call form when `stop` is None.
+- Final test sets on the final bytes, one `test_slot.py` call (`test_agy_*.py`, `test_cli_worker*.py`, `test_codex*.py`, `test_no_window.py`, `test_test_slot.py`, `test_tool_guard.py`; 27 files, `-n 2`): **2172 passed, 6 skipped in 235.26s** (`.tmp/T-AGYMATRIX/fr1-green2.log`).
+- `ruff check`: "All checks passed!"; `ruff format --check`: "6 files already formatted" (final bytes).
+- mypy (final bytes): win32 3 errors (`cli_worker.py:1114, 1575` lambda; `tests/test_cli_worker_agy.py:142` `_base_executable`); linux 9 (the same plus `cli_worker.py:530, 643` WinDLL; `test_slot.py:190, 194, 217, 227` Windows ctypes in `_alive` / error-mode helpers). All are on lines outside the changed hunks; the one new error (`test_agy_matrix.py:540`) was fixed.
+- **Mutants: not_run.** 11 mutants are scripted in `.tmp/T-AGYMATRIX/mut_fr1.py` (grace ignored, slot wait counted, publish by replace, live lock reclaimed, reclaim mutex ignored, waiting hook keeps the lock, checkpoint any state, digest without slot, grace below deadline, same-step skip, closure from-import names) with an unmutated baseline. Two limiter calls waited about 20 min in total behind PID 22780 (`testhyg2`, slot since 12:25:26), and the first test-set call waited about 10 min. That reached the 45-minute cap, so they were not run.
+- Slot waits: about 45 min in total (holders PID 4732, then 22780, both `testhyg2`).
+- not_run: mutants (above); the live matrix and agy (out of scope); POSIX runs of the new paths (left to CI; `os.link` and `os.kill(pid, 0)` are POSIX-native).
+- Scratch: `purge_tmp.py purge-children` refused every child of `.tmp/T-AGYMATRIX/` (busy worker cwd = this worktree; `bt-*` fixtures hold `.venv`, `.tmp/cli-jobs`): left for the PM with the worktree, plus the earlier ~209 MB. Kept reports: `fr1-green2.log`, `fr1-green.log`, `fr1-mut.log`, `mut_fr1.py`. No process of mine is running.
+
+### Noticed, not done
+
+- `test_slot._acquire` removes a dead owner's slot lock after reading it without a reclaim mutex (the same race class as finding 5, other tool); not changed.
+
+### Handoff (fix round 1)
+
+- **Current status:** all 8 findings fixed; test sets green on the final bytes; mutants not_run (slot cap); the grant is still disabled; the live matrix has not run.
+- **What was already done:** class audit, design choice (in-hook slot wait, grace window), fixes, red and green runs, lint and mypy, README, N220, slot-scope comparison plan.
+- **What the next agent must do:** the PM runs `.tmp/T-AGYMATRIX/mut_fr1.py` through `test_slot.py` once a slot is free (expected: 11 KILLED and a green baseline), then the review of the delta, then the live matrix with the comparison above.
+- **What must not be repeated:** the class audit; the red run; the deny-and-retry slot design (rejected: the model does not reliably retry).
+
+ (Checks above); grant still disabled; live matrix not run.
 - **What was already done:** all five items, tests, README, note N220, matrix case list above.
 - **What the next agent must do:** PM: choose `agy.command_slot` (recommend `command`), then run the 60-case live matrix above on the merged bytes; enable the grant only after it passes (decision 559).
 - **What must not be repeated:** the closure audit (the test now enforces it); the `checkpoint` stream search.

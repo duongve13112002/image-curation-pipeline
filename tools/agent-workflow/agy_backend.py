@@ -132,6 +132,7 @@ AGY_KEYS = {
     "matrix_record",
     "pins_file",
     "command_slot",
+    "command_slot_grace_seconds",
 }
 # artifact-bound (PM decision, fix round 1 (a)): the files whose sha256 a live-matrix record binds (record key ->
 # file); `agy_profiles.json` is the profile file the worker actually loads.
@@ -347,6 +348,8 @@ STEP_SHAPES: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     "checkpoint": (frozenset(), frozenset({"usage", "duration_seconds"})),
 }
 STEP_STATES = frozenset({"ACTIVE", "DONE", "ERROR"})
+# protocol-bound (fix round 1, finding 6): the only measured `checkpoint` state; any other is malformed
+STEP_STATES_OF = {"checkpoint": frozenset({"DONE"})}
 TOOL_INFO_KEYS = (frozenset({"name", "parameters"}), frozenset({"output", "error"}))
 # artifact-bound: matrix evidence files live under `<root>/runs/` (AGENTS section 6)
 EVIDENCE_DIR = "runs"
@@ -825,6 +828,11 @@ def policy_sha256(
         "filesystem": rows,
         "sandbox": sandbox,
         "codex_env": {k: v for k, v in environ.items() if k.upper() in allowed},
+        # fix round 1 finding 7: how long the host holds the test slot is part of the effective policy
+        "slot": {
+            "command_slot": cfg["command_slot"],
+            "grace_seconds": cfg["command_slot_grace_seconds"],
+        },
     }
     flags = re.IGNORECASE if os.name == "nt" else 0
     subs: list[tuple[re.Pattern[str], str]] = []
@@ -1120,6 +1128,11 @@ def load_agy_config(path: Path | None = None) -> dict[str, Any]:
     if agy["command_slot"] not in guard().SLOT_SCOPES:
         refuse(f"agy.command_slot: one of {list(guard().SLOT_SCOPES)}")
     cfg["command_slot"] = agy["command_slot"]
+    # fix round 1 finding 1: with `command` the host keeps a slot it took until a command's PostToolUse comes after
+    # it, or this many seconds pass with no command pending (a deployment choice, measured by the matrix comparison)
+    cfg["command_slot_grace_seconds"] = _int(
+        "agy.command_slot_grace_seconds", agy["command_slot_grace_seconds"], 1, 3600
+    )
     terminal = agy["terminal_settings"]
     if (
         not isinstance(terminal, dict)
@@ -1147,6 +1160,9 @@ def load_agy_config(path: Path | None = None) -> dict[str, Any]:
     if cfg["hook_deadline_seconds"] >= cfg["hook_timeout_seconds"]:
         # the guard must answer and exit before agy's timeout, which leaves a hook process running
         refuse("agy.hook_deadline_seconds must be below agy.hook_timeout_seconds")
+    if cfg["command_slot_grace_seconds"] < cfg["hook_deadline_seconds"]:
+        # a hook waiting for the slot it asked for must get its decision in before the host gives the slot back
+        refuse("agy.command_slot_grace_seconds must be at least agy.hook_deadline_seconds")
     for key, mandatory in (
         ("protected_names", MANDATORY_PROTECTED),
         ("write_protected_names", MANDATORY_WRITE_PROTECTED),
@@ -1923,7 +1939,7 @@ def step_shape_problem(su: dict[str, Any]) -> str | None:
     if (
         not isinstance(su["conversation_id"], str)
         or not isinstance(state, str)
-        or state not in STEP_STATES
+        or state not in STEP_STATES_OF.get(kind, STEP_STATES)
     ):
         return f"{kind} step with an unknown state or conversation"
     if kind == "tool":
@@ -1999,7 +2015,9 @@ def verify(
         if receipt.get("tool") != tool:
             problems.append(f"step {index}: stream tool {tool} but guard saw {receipt.get('tool')}")
         if receipt.get("decision") == "deny":
-            denials.append(f"{tool}: {receipt.get('reason')}")
+            # fix round 1 finding 2: a command's slot wait is no policy denial; the fail-open checks below still run
+            if tool != "run_command" or receipt.get("wait") != guard().SLOT_WAIT:
+                denials.append(f"{tool}: {receipt.get('reason')}")
             if "DONE" in step["states"]:
                 problems.append(
                     f"step {index} ({tool}) completed although the guard denied it: fail open"

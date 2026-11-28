@@ -1772,15 +1772,29 @@ COMMAND_SLOT_POLL_SECONDS = 0.25
 
 class CommandSlotHolder:
     """`agy.command_slot` = `command` (T-AGYMATRIX P3-5): the host holds one machine test slot only while a command of
-    the turn is wanted or pending, never the whole turn. The guard denies a command until the slot-held marker
-    exists and then writes `slot-wanted`; this thread takes the slot, writes the marker, and gives the slot back
-    once no command is wanted or pending (an allowed PreToolUse without its PostToolUse), under the guard's decision
-    lock so no command is allowed between the check and the release. `close` (after the Job drained) releases it.
-    A stale lock or a command without PostToolUse keeps the slot to the turn end (= scope `turn`)."""
+    the turn is wanted or pending, never the whole turn. The guard, for a command it allows, writes `slot-wanted` and
+    waits inside PreToolUse for the `slot-held` marker; this thread takes the slot, publishes the marker, and gives
+    the slot back once no command is wanted or pending (an allowed PreToolUse without its PostToolUse) and either a
+    command's PostToolUse came after the marker or `grace_seconds` passed (fix round 1, finding 1: never before the
+    waiting hook or the model's retry can use it). Every marker change and the release run under the guard's
+    decision lock, so no hook decides between the check and the change. `close` (after the Job drained) releases it
+    and ends a wait for a slot. A dead hook's lock is reclaimed by `take_lock`; a command without PostToolUse keeps
+    the slot to the turn end (= scope `turn`)."""
 
-    def __init__(self, lock: Any, state: Path, guard: Any) -> None:
+    def __init__(
+        self,
+        lock: Any,
+        state: Path,
+        guard: Any,
+        grace_seconds: float,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
         self.lock, self.state, self.g = lock, state, guard
+        self.grace, self.clock = grace_seconds, clock
         self.slot: Any = None
+        self.published = False  # `slot-held` written for the held slot
+        self.since = 0.0  # when the marker was published or a request was seen while held
+        self.posts = 0  # command PostToolUse receipts then
         self.errors: list[str] = []
         self._mu = threading.Lock()
         self._stop = threading.Event()
@@ -1790,32 +1804,48 @@ class CommandSlotHolder:
         self.thread.start()
 
     def step(self) -> None:
-        """One round: take the slot when a command wants one, or give it back when nothing needs it."""
+        """One round: take the slot when a command wants one, publish it, or give it back when nothing needs it."""
         wanted = self.state / self.g.SLOT_WANTED
         if self.slot is None:
             if not wanted.is_file():
                 return
-            slot = self.lock.acquire(ROOT)  # waits like test_slot.py
+            try:  # waits like test_slot.py; `close` ends the wait
+                slot = self.lock.acquire(ROOT, stop=self._stop)
+            except self.lock.SlotWaitStopped:
+                return
             with self._mu:
                 if self._stop.is_set():  # the turn ended while it waited
                     self.lock.release(slot)
                     return
                 self.slot = slot
-                (self.state / self.g.SLOT_HELD).write_text(str(os.getpid()), encoding="ascii")
-            wanted.unlink(missing_ok=True)
-            return
         try:
             held = self.g.take_lock(self.state, 0)
         except self.g.Denied:
             return  # a hook decides now: next round
         try:
             rows = self.g.load_receipts(self.state)
-            if wanted.is_file() or self.g.pending_steps(rows, {"run_command"}):
-                return
+            posts = sum(
+                1 for r in rows if r.get("event") == "post" and r.get("tool") == "run_command"
+            )
             with self._mu:
                 if self.slot is None:  # `close` released it meanwhile
                     return
+                if not self.published or wanted.is_file():
+                    # publish, or a request seen while held (a hook that asked just before): the window restarts
+                    if not self.published:
+                        (self.state / self.g.SLOT_HELD).write_text(
+                            str(os.getpid()), encoding="ascii"
+                        )
+                        self.published = True
+                    wanted.unlink(missing_ok=True)
+                    self.since, self.posts = self.clock(), posts
+                    return
+                if self.g.pending_steps(rows, {"run_command"}):
+                    return
+                if posts == self.posts and self.clock() - self.since < self.grace:
+                    return  # no command used it yet: the waiting hook or the model's retry may still come
                 (self.state / self.g.SLOT_HELD).unlink()
+                self.published = False
                 self.lock.release(self.slot)
                 self.slot = None
         finally:
@@ -1836,6 +1866,7 @@ class CommandSlotHolder:
             if self.slot is not None:
                 with contextlib.suppress(OSError):
                     (self.state / self.g.SLOT_HELD).unlink()
+                self.published = False
                 self.lock.release(self.slot)
                 self.slot = None
 
@@ -1919,7 +1950,12 @@ def run_agy_turn(
         if cfg["command_slot"] == "turn":
             slot = take_command_slot(name, worker, backend)
         elif ag["tools"]["run_command"]["prefixes"]:
-            holder = CommandSlotHolder(slot_lock(), Path(prepared["state"]), backend.guard())
+            holder = CommandSlotHolder(
+                slot_lock(),
+                Path(prepared["state"]),
+                backend.guard(),
+                cfg["command_slot_grace_seconds"],
+            )
             holder.start()
         cmd = backend.build_command(worker, prepared, timeout_minutes)
         rc = launch_turn(
