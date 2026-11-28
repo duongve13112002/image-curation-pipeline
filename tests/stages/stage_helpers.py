@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import owned_stores
 from PIL import Image
 
 from curation.decode import STAGE, DecodeSettings, InlinePool, PassReport, run_decode_pass
@@ -122,8 +123,12 @@ def settings_of(values: dict[str, Any]) -> DecodeSettings:
 
 def open_store(root: Path, *, resume: bool = True, run_id: str = "run-1") -> Storage:
     # the layer's real sleep: a no-op sleep made the backoff above void (every retry ran at once)
-    return Storage.open(
-        StorageSettings.from_values(storage_block(root), teardown_timeout_s=5, resume=resume), root, run_id
+    return owned_stores.own(
+        Storage.open(
+            StorageSettings.from_values(storage_block(root), teardown_timeout_s=5, resume=resume),
+            root,
+            run_id,
+        )
     )
 
 

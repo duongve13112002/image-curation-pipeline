@@ -311,12 +311,22 @@ class ThreadLauncher:
     def __init__(self) -> None:
         self.started: list[WorkerArgs] = []
         self.handles: list[_ThreadHandle] = []
+        self.job_queues: list[Any] = []
 
     def new_queue(self) -> Any:
         return queue.Queue()
 
+    def release_workers(self, timeout_s: float = 10.0) -> None:
+        """Tell every worker thread to stop and wait for it, so its store closes: a thread cannot be killed, and a worker
+        whose parent stopped never receives its stop message (T-TESTHYG2: its open `Storage` kept eight pool threads)."""
+        for jobs in self.job_queues:
+            jobs.put(("stop",))
+        for handle in self.handles:
+            handle.join(timeout_s)
+
     def start(self, args: WorkerArgs, jobs: Any, results: Any) -> WorkerHandle:
         self.started.append(args)
+        self.job_queues.append(jobs)
         thread = threading.Thread(target=worker_main, args=(args, jobs, results), daemon=True)
         thread.start()
         handle = _ThreadHandle(thread)

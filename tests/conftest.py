@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 
+import owned_stores
+import pool_threads
 import protected_names
 import pytest
 from PIL import Image, ImageFile
@@ -52,6 +54,26 @@ def _each_test_starts_with_empty_process_registries() -> Iterator[None]:
     empty()
     yield
     empty()
+
+
+@pytest.fixture(autouse=True)
+def _a_test_leaves_no_pool_thread_alive() -> Iterator[None]:
+    """Fail the test that leaves a `Storage` (or any `BoundedPool`) open: a pool worker thread that did not exist when
+    the test began and is still alive when its function-scoped fixtures are gone. Module and session fixtures are set up
+    before this one, so the pools they own are part of the baseline. Until T-TESTHYG2 only the session fixture of
+    `tests/storage` looked, once, at the end of the session, so a leak failed the last test of a worker, not its cause.
+    The check costs two `threading.enumerate()` calls per test (logic and its tests: `pool_threads.py`)."""
+    before = pool_threads.snapshot()
+    position = owned_stores.mark()
+    yield
+    try:
+        owned_stores.close_since(
+            position
+        )  # the stores a helper opened for this test, closed on every outcome
+    finally:
+        message = pool_threads.leaked_since(before)
+        if message is not None:
+            pytest.fail(message, pytrace=False)
 
 
 # artifact-bound: the format name pillow_heif registers in Pillow's tables (`HeifImageFile.format`)
