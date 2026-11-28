@@ -1445,10 +1445,8 @@ def launch_turn(
                 raise
     except BaseException as exc:
         # A launcher that dies here (missing executable, Ctrl-C) must not leave the worker `busy` forever. A failed
-        # Job drain travels as a note (agy turns): it is recorded so `send` refuses afterwards (DR4-F1).
+        # Job drain of an agy turn stays unverified in the turn's drain ledger, so `send` refuses (fix round 5).
         changes: dict[str, Any] = {"status": f"error {type(exc).__name__}"}
-        if contained is not None and sibling("agy_backend").drain_noted(exc):
-            changes["last_agy_containment"] = sibling("agy_backend").DRAIN_STATE
         update_entry(name, worker["session_id"], changes, drop=PROCESS_KEYS)
         raise
     return rc
@@ -1962,6 +1960,29 @@ def run_agy_turn(
     log_number: int,
     auto_left: int | None = None,
 ) -> int:
+    """Fix round 5: one agy turn inside its drain ledger `NNN.drain.json`, written before the turn's first file and
+    active only for the turn, so every contained launch of it (queries, agy, probe, steps, cleanup) is recorded
+    write-ahead and `send` admits the next turn only on positive drain evidence (`refuse_after_drain`)."""
+    backend = sibling("agy_backend")
+    job_dir = JOBS / name
+    job_dir.mkdir(parents=True, exist_ok=True)
+    ledger = backend.begin_ledger(
+        job_dir / f"{log_number:03d}{backend.DRAIN_LEDGER}", f"turn {log_number:03d}", carry=True
+    )
+    try:
+        return _agy_turn(name, worker, message, timeout_minutes, log_number, auto_left)
+    finally:
+        backend.end_ledger(ledger)
+
+
+def _agy_turn(
+    name: str,
+    worker: dict[str, Any],
+    message: str,
+    timeout_minutes: float,
+    log_number: int,
+    auto_left: int | None = None,
+) -> int:
     """One agy turn under the guard hook (agy_backend): the turn is ok only when the reply, the exit code and the
     binding of every recorded tool step to a guard receipt all hold. A stop marker stops every later agy turn.
     A worker with a PM test set (`tests`, variant B') then gets the backend test cycle; failing tests start the next
@@ -2093,6 +2114,7 @@ def run_agy_turn(
     if not problems and tested:
         captured: list[dict[str, Any]] = []
         try:
+            # an interrupt leaves the turn: the drain ledger, not this frame, makes `send` refuse (fix round 5)
             cycle, feedback, passed = backend.test_cycle(
                 name,
                 worker,
@@ -2105,19 +2127,6 @@ def run_agy_turn(
                 scratch=captured,
             )
             problems += cycle
-        except BaseException as exc:
-            # code review 2 (P2): a failed step drain under an interrupt is recorded, so `send` refuses afterwards
-            if backend.drain_noted(exc):
-                update_entry(
-                    name,
-                    worker["session_id"],
-                    {
-                        "status": f"error {type(exc).__name__}",
-                        "last_agy_containment": backend.DRAIN_STATE,
-                    },
-                    drop=PROCESS_KEYS,
-                )
-            raise
         finally:  # G5, R2-6: nothing of a test run is left, also after an exception
             problems += agy_clean_test_scratch(name, worker, drop=False, captured=captured)
     ok = not problems
@@ -2912,23 +2921,32 @@ def agy_gates(a: argparse.Namespace, agy_start: dict[str, Any] | None) -> dict[s
     # test set on every turn (an entry from before F1 included) and a passing live matrix (F1, R2-1, R2-2). Only
     # then does anything start: the version query runs the agy pin in the root with the pinned env (D16, L6).
     backend.preflight(worker, ROOT, JOBS, cfg)
-    # every version query runs contained (code review 1 F6); its capture files live under the jobs folder
-    backend.turn_gate(
-        ROOT,
-        cfg,
-        worker,
-        backend.query_runner(JOBS),
-        check=matrix_gate_check(a.name, worker, backend),
+    # fix round 5: the admission's queries run before a turn number exists, so they record into the job folder's
+    # admission ledger; a `send` checked the previous one above and carries it, a new worker (`start`) clears it
+    (JOBS / a.name).mkdir(parents=True, exist_ok=True)
+    ledger = backend.begin_ledger(
+        JOBS / a.name / backend.ADMISSION_LEDGER, "admission", carry=a.cmd == "send"
     )
-    backend.check_version(
-        worker["agy"]["exe"],
-        cfg["tested_version"],
-        cfg["version_timeout_seconds"],
-        runner=backend.query_runner(JOBS),
-        cwd=ROOT,
-        # code review 2 (P3): the turn's pinned env, workspace PATH items dropped
-        env=backend.child_env(os.environ, cfg["env_allow"], Path(worker["agy"]["workspace"])),
-    )
+    try:
+        # every version query runs contained (code review 1 F6); its capture files live under the jobs folder
+        backend.turn_gate(
+            ROOT,
+            cfg,
+            worker,
+            backend.query_runner(JOBS),
+            check=matrix_gate_check(a.name, worker, backend),
+        )
+        backend.check_version(
+            worker["agy"]["exe"],
+            cfg["tested_version"],
+            cfg["version_timeout_seconds"],
+            runner=backend.query_runner(JOBS),
+            cwd=ROOT,
+            # code review 2 (P3): the turn's pinned env, workspace PATH items dropped
+            env=backend.child_env(os.environ, cfg["env_allow"], Path(worker["agy"]["workspace"])),
+        )
+    finally:
+        backend.end_ledger(ledger)
     try:
         return dict(sibling("codex_backend").load_usage_settings(None))
     except SystemExit as exc:

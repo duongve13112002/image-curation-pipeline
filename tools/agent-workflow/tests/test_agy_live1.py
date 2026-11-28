@@ -448,30 +448,217 @@ def cycle_record(b: Any) -> dict[str, Any]:
     return dict(json.loads((TB.cw.JOBS / "w1" / "001.tests.json").read_text(encoding="utf-8")))
 
 
-def test_a_returned_cleanup_drain_failure_is_recorded(
+def send_refusal(b: Any) -> str | None:
+    """The refusal text of `send`'s drain gate for w1, or None when it admits."""
+    try:
+        ab.refuse_after_drain(b.w.registry["w1"], TB.cw.JOBS / "w1")
+    except SystemExit as exc:
+        return str(exc)
+    return None
+
+
+def unverified(argv: list[str]) -> None:
+    """TEST DOUBLE helper: a launch whose Job drain failed leaves its write-ahead entry `started` (fix round 5)."""
+    ab.ledger_start(argv)
+
+
+def test_an_unverified_cleanup_launch_blocks_send(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """F3: `run_contained` returns `drain_unverified` without raising; the record keeps it, so `send` refuses."""
+    """Fix round 5 (was F3): the cleanup's drain failed; whatever it returned, its ledger entry blocks `send`."""
     b = TB.Build(tmp_path, monkeypatch)
-    b.scratch_state = ab.DRAIN_STATE
-    assert b.turn() != 0
-    assert cycle_record(b)["containment"] == ab.DRAIN_STATE
+
+    def failed(argv: list[str], *_: Any, **__: Any) -> Any:
+        unverified(argv)
+        return 0, False, "job_empty"  # a lost or wrong return value cannot hide the drain failure
+
+    monkeypatch.setattr(ab, "SCRATCH_RUNNER", failed)
+    b.turn()
+    assert "started without a verified drain" in (send_refusal(b) or "")
 
 
-def test_an_interrupted_cleanup_with_a_failed_drain_leaves_the_record(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+# ---- fix round 5: the write-ahead drain ledger -----------------------------------------------------------------
+
+
+def child_env() -> dict[str, str]:
+    return {k: os.environ[k] for k in ("SYSTEMROOT", "PATH") if k in os.environ}
+
+
+def launch(kind: str, tmp_path: Path) -> None:
+    """One real contained launch of a tiny child through the caller `kind` uses (no sandbox, no network)."""
+    argv, env = [sys.executable, "-B", "-I", "-c", ""], child_env()
+    if kind == "step":
+        ab.run_test_step(argv, env, tmp_path, 60, tmp_path / "step.log")
+    elif kind == "probe":
+        ab.contained_runner(tmp_path / "probe", tmp_path)(
+            argv, env=env, cwd=str(tmp_path), timeout=60
+        )
+    elif kind == "query":
+        ab.query_runner(tmp_path / "q")(argv, env=env, cwd=str(tmp_path), timeout=60)
+    else:  # the cleanup and the agy turn call `run_contained` itself
+        ab.run_contained(argv, env, tmp_path, 60, subprocess.DEVNULL, subprocess.DEVNULL)
+
+
+@pytest.fixture
+def ledger(tmp_path: Path) -> Any:
+    led = ab.begin_ledger(tmp_path / "001.drain.json", "turn 001", carry=True)
+    yield led
+    ab.end_ledger(led)
+
+
+KINDS = ["step", "probe", "query", "contained"]
+# (write call to interrupt, before or after its bytes land); the 2nd write is `verified`
+BOUNDARIES = [(1, "before"), (1, "after"), (2, "before")]
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize(("call", "when"), BOUNDARIES)
+def test_an_interrupt_at_every_ledger_boundary_leaves_the_launch_unverified(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Any, kind: str, call: int, when: str
 ) -> None:
-    b = TB.Build(tmp_path, monkeypatch)
+    real, calls = ab.write_durable, []
 
-    def interrupted(*_: Any, **__: Any) -> Any:
-        exc = KeyboardInterrupt()
-        exc.add_note(ab.DRAIN_NOTE)
-        raise exc
+    def interrupted(path: Path, data: bytes) -> None:
+        """TEST DOUBLE: a KeyboardInterrupt before or right after the `call`-th durable write of the launch."""
+        calls.append(1)
+        if len(calls) == call and when == "before":
+            raise KeyboardInterrupt
+        real(path, data)
+        if len(calls) == call:
+            raise KeyboardInterrupt
 
-    monkeypatch.setattr(ab, "SCRATCH_RUNNER", interrupted)
+    monkeypatch.setattr(ab, "write_durable", interrupted)
     with pytest.raises(KeyboardInterrupt):
-        b.turn()
-    assert cycle_record(b)["containment"] == ab.DRAIN_STATE
+        launch(kind, tmp_path)
+    reason = ab.ledger_unbalanced(ledger.path)
+    if (call, when) == (1, "before"):  # nothing launched: the entry never landed
+        assert reason is None and ab.read_ledger(ledger.path)[1] == []
+    else:
+        assert reason is not None and "started without a verified drain" in reason
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_verified_launch_and_an_interrupted_teardown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Any, kind: str
+) -> None:
+    """The proven drain is the only way to `verified`; an interrupt inside the teardown leaves `started`."""
+    launch(kind, tmp_path)
+    assert ab.ledger_unbalanced(ledger.path) is None and len(ledger.launches) == 1
+    if sys.platform != "win32":
+        pytest.skip(
+            "the Job teardown is Windows-only; the POSIX branch verifies after killpg and the reap"
+        )
+
+    def torn(*_: Any) -> bool:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(ab, "_win_teardown", torn)
+    with pytest.raises(KeyboardInterrupt):
+        launch(kind, tmp_path)
+    assert "launch 2" in (ab.ledger_unbalanced(ledger.path) or "")
+
+
+def test_a_second_interrupt_during_unwind_leaves_the_launch_unverified(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Any
+) -> None:
+    real, calls = ab.write_durable, []
+
+    def second(path: Path, data: bytes) -> None:
+        calls.append(1)
+        if len(calls) == 2:  # the `verified` write of the unwind
+            raise KeyboardInterrupt("second")
+        real(path, data)
+
+    def first(_proc: Any) -> None:
+        raise KeyboardInterrupt("first")
+
+    monkeypatch.setattr(ab, "write_durable", second)
+    with pytest.raises(KeyboardInterrupt):
+        ab.run_contained(
+            [sys.executable, "-B", "-I", "-c", ""], child_env(), tmp_path, 60,
+            subprocess.DEVNULL, subprocess.DEVNULL, on_start=first,
+        )  # fmt: skip
+    assert "started without a verified drain" in (ab.ledger_unbalanced(ledger.path) or "")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="the Job teardown is Windows-only")
+def test_an_interrupt_with_a_failed_teardown_leaves_the_launch_unverified(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Any
+) -> None:
+    """The unwind path verifies only a proven drain (mutant M3): the body is interrupted, the teardown fails."""
+    real = ab._win_teardown
+
+    def failed(*a: Any) -> bool:
+        real(*a)  # the real child still ends; the drain is reported unproven
+        return False
+
+    def first(_proc: Any) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(ab, "_win_teardown", failed)
+    with pytest.raises(KeyboardInterrupt) as caught:
+        ab.run_contained(
+            [sys.executable, "-B", "-I", "-c", ""], child_env(), tmp_path, 60,
+            subprocess.DEVNULL, subprocess.DEVNULL, on_start=first,
+        )  # fmt: skip
+    assert ab.drain_noted(caught.value)
+    assert "started without a verified drain" in (ab.ledger_unbalanced(ledger.path) or "")
+
+
+def test_a_drain_failure_with_timeout_expired_is_kept(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ledger: Any
+) -> None:
+    """Review 8 F2: a timed-out query whose drain failed raises TimeoutExpired without the note; the ledger keeps it."""
+
+    def timed_out(argv: list[str], *_: Any, **__: Any) -> Any:
+        unverified(argv)
+        return -1, True, ab.DRAIN_STATE
+
+    monkeypatch.setattr(ab, "run_contained", timed_out)
+    for make in (ab.query_runner(tmp_path / "q"), ab.contained_runner(tmp_path / "p", tmp_path)):
+        with pytest.raises(subprocess.TimeoutExpired) as caught:
+            make(["x"], env={}, cwd=str(tmp_path), timeout=5)
+        assert not ab.drain_noted(caught.value)
+    assert "started without a verified drain" in (ab.ledger_unbalanced(ledger.path) or "")
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        (None, "missing"),
+        ('{"scope": "turn 002", "launc', "unreadable or truncated"),
+        ('{"scope": "turn 002", "launches": [{"argv0": "x"}]}', "malformed"),
+        ('{"scope": "turn 002", "launches": [], "x": 1}', "malformed"),
+    ],
+)
+def test_a_missing_truncated_or_malformed_ledger_refuses_send(
+    tmp_path: Path, content: str | None, expected: str
+) -> None:
+    jobs = tmp_path / "w1"
+    jobs.mkdir()
+    (jobs / "002.prompt.md").write_text("x", encoding="utf-8")  # the newest turn is 002
+    ok = json.dumps({"scope": "turn 001", "launches": [{"argv0": "x", "state": "verified"}]})
+    for name in ("001.drain.json", ab.ADMISSION_LEDGER):
+        (jobs / name).write_text(ok, encoding="utf-8")
+    if content is not None:
+        (jobs / "002.drain.json").write_text(content, encoding="utf-8")
+    with pytest.raises(SystemExit, match=expected):
+        ab.refuse_after_drain({}, jobs)
+    (jobs / "002.drain.json").write_text(ok, encoding="utf-8")
+    ab.refuse_after_drain({}, jobs)  # whole and verified: admitted
+    (jobs / ab.ADMISSION_LEDGER).unlink()
+    with pytest.raises(SystemExit, match="missing"):
+        ab.refuse_after_drain({}, jobs)
+
+
+def test_a_normal_allowed_turn_still_passes_and_admits_send(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    b = TB.Build(tmp_path, monkeypatch)
+    assert b.turn() == 0, b.problems()
+    assert b.scratch_runs, "the sandboxed cleanup ran"
+    assert ab.ledger_unbalanced(TB.cw.JOBS / "w1" / "001.drain.json") is None
+    assert ab.active_ledger() is None  # the turn's scope ended
 
 
 # ---- review 7 (M1-M3) ---------------------------------------------------------------------------------------
@@ -501,6 +688,7 @@ def drained_step(b: Any) -> Any:
 
     def run(argv: list[str], env: dict[str, str], *_: Any, **__: Any) -> Any:
         b.runs.append({"argv": list(argv)})
+        unverified(argv)
         return {"rc": 0, "timed_out": False, "output": "", "containment": ab.DRAIN_STATE}
 
     return run
@@ -514,13 +702,13 @@ def test_the_cleanup_is_refused_after_a_failed_drain(
     monkeypatch.setattr(ab, "run_test_step", drained_step(b))
     assert b.turn() != 0
     assert b.scratch_runs == []
-    assert f"skipped after {ab.DRAIN_STATE}" in b.problems()
+    assert "a launch of this turn has no verified drain" in b.problems()
 
 
 def test_an_unnoted_interrupt_after_a_failed_drain_keeps_the_drain(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """M3: a KeyboardInterrupt without DRAIN_NOTE in the drift check still persists the earlier drain failure."""
+    """M3, fix round 5: a KeyboardInterrupt without DRAIN_NOTE in the drift check; the ledger keeps the drain."""
     b = TB.Build(tmp_path, monkeypatch)
     monkeypatch.setattr(ab, "run_test_step", drained_step(b))
 
@@ -534,27 +722,40 @@ def test_an_unnoted_interrupt_after_a_failed_drain_keeps_the_drain(
         raise KeyboardInterrupt
 
     monkeypatch.setattr(ab, "manifest_drift", interrupted)
-    with pytest.raises(KeyboardInterrupt) as caught:
+    with pytest.raises(KeyboardInterrupt):
         b.turn()
-    assert cycle_record(b)["containment"] == ab.DRAIN_STATE
-    assert ab.DRAIN_NOTE in getattr(caught.value, "__notes__", [])
+    assert "started without a verified drain" in (send_refusal(b) or "")
 
 
+@pytest.mark.parametrize("error", ["refusal", "timeout", "interrupt_in_remove_check_dir"])
 def test_a_probe_drain_failure_survives_the_startup_check_refusal(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: str
 ) -> None:
-    """M3 audit: `startup_check` turns the runner's OSError into a refusal without the note; the runner's states
-    still record the drain, and no cleanup runs."""
+    """M3 audit, review 8 F1/F2 and the Sonnet P2: `startup_check` turns the runner's error into a refusal
+    without the note, a TimeoutExpired carries none, or `remove_check_dir` is interrupted; no cleanup runs and
+    `send` refuses on the ledger."""
     b = TB.Build(tmp_path, monkeypatch)
 
     def probe(argv: list[str], **_: Any) -> Any:
-        probe.states.append(ab.DRAIN_STATE)  # type: ignore[attr-defined]
+        unverified(argv)
+        if error == "timeout":
+            raise subprocess.TimeoutExpired(argv, 5)
         raise ab.contained_error("startup probe containment drain_unverified", ab.DRAIN_STATE)
 
-    probe.states = []  # type: ignore[attr-defined]
     monkeypatch.setattr(ab, "SANDBOX_RUNNER", probe)
-    assert b.turn() != 0
-    assert cycle_record(b)["containment"] == ab.DRAIN_STATE and b.scratch_runs == []
+    if error == "interrupt_in_remove_check_dir":
+
+        def removed(_path: Path) -> list[str]:
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(ab, "remove_check_dir", removed)
+        with pytest.raises(KeyboardInterrupt):
+            b.turn()
+    else:
+        assert b.turn() != 0
+        assert cycle_record(b)["containment"] == ab.DRAIN_STATE
+    assert b.scratch_runs == []
+    assert "started without a verified drain" in (send_refusal(b) or "")
 
 
 @pytest.mark.parametrize("make", ["contained", "query"])
@@ -569,6 +770,4 @@ def test_runner_drain_refusals_carry_the_note(
     )
     with pytest.raises(OSError) as caught:
         runner(["x"], env={}, cwd=str(tmp_path), timeout=5)
-    assert ab.drain_noted(caught.value)
-    if make == "contained":
-        assert runner.states == [ab.DRAIN_STATE]
+    assert ab.drain_noted(caught.value)  # diagnostics only (fix round 5)

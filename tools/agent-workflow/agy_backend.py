@@ -1440,40 +1440,172 @@ def check_stop(root: Path) -> None:
 
 
 def drain_noted(exc: BaseException) -> bool:
+    """Diagnostics only (fix round 5): the drain ledger, never an exception note, is the gate."""
     return DRAIN_NOTE in getattr(exc, "__notes__", ())
 
 
-def drained(record: dict[str, Any]) -> bool:
-    """Review 7 M2/M3: the test cycle record already holds a drain failure (alone or in a step list)."""
-    return DRAIN_STATE in str(record.get("containment", "")).split(",")
+# artifact-bound (fix round 5): the drain ledger of turn NNN is `NNN` + DRAIN_LEDGER beside `NNN.tests.json`; the
+# admission's queries before a turn number exists use ADMISSION_LEDGER in the same job folder
+DRAIN_LEDGER = ".drain.json"
+ADMISSION_LEDGER = "admission" + DRAIN_LEDGER
+# protocol-bound (fix round 5): the ledger's own keys and launch states
+LEDGER_KEYS = frozenset({"scope", "launches"})
+LAUNCH_KEYS = frozenset({"argv0", "state"})
+LAUNCH_STARTED, LAUNCH_VERIFIED = "started", "verified"
 
 
-def persist_drain(record: dict[str, Any], exc: BaseException, job_dir: Path, number: int) -> None:
-    """Review 7 M3: on every unwind of the test cycle, a drain failure seen so far (recorded, or noted on `exc`)
-    is written to `NNN.tests.json` and noted on `exc`, so `send` refuses whatever interrupted the cycle."""
-    if not (drained(record) or drain_noted(exc)):
-        return
-    record.update(containment=DRAIN_STATE, problems=[f"interrupted: {type(exc).__name__}"])
-    (job_dir / f"{number:03d}.tests.json").write_text(
-        json.dumps({**record, "steps": []}, indent=1), encoding="utf-8"
-    )
-    if not drain_noted(exc):
-        exc.add_note(DRAIN_NOTE)
+def write_durable(path: Path, data: bytes) -> None:
+    """Write `path` whole or not at all (fix round 5): a sibling temp file, flushed and fsynced, then `os.replace`
+    (atomic on one volume). The folder is fsynced where the platform allows it: Windows refuses `os.open` on a
+    folder (PermissionError, measured on 3.12.10). Any failure leaves the previous bytes."""
+    tmp = path.with_name(path.name + ".tmp")
+    with tmp.open("wb") as fh:
+        fh.write(data)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+    if os.name != "nt":
+        fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+class DrainLedger:
+    """Fix round 5 (positive evidence, write-ahead): while a ledger is active, `run_contained` durably records a
+    launch as `started` before its process exists and as `verified` only after the Job (POSIX: the process group)
+    was proven drained. The sandboxed scratch cleanup and the next `send` admit only a ledger whose every started
+    launch is verified, so a lost return value, a dropped note or an interrupt at any point can only leave a launch
+    unverified, which refuses. The in-memory copy changes only after its bytes are on disk."""
+
+    def __init__(self, path: Path, scope: str, launches: list[dict[str, str]]) -> None:
+        self.path, self.scope, self.launches = path, scope, launches
+        self._lock = threading.Lock()
+
+    def _store(self, launches: list[dict[str, str]]) -> None:
+        write_durable(self.path, json.dumps({"scope": self.scope, "launches": launches}).encode())
+        self.launches = launches
+
+    def start(self, argv0: str) -> int:
+        with self._lock:
+            self._store([*self.launches, {"argv0": argv0, "state": LAUNCH_STARTED}])
+            return len(self.launches) - 1
+
+    def verify(self, index: int) -> None:
+        with self._lock:
+            launches = [dict(item) for item in self.launches]
+            launches[index]["state"] = LAUNCH_VERIFIED
+            self._store(launches)
+
+    def balanced(self) -> bool:
+        return all(item["state"] == LAUNCH_VERIFIED for item in self.launches)
+
+
+# the ledger every `run_contained` launch of this process records into (one turn, or the admission before it)
+_ACTIVE_LEDGER: DrainLedger | None = None
+
+
+def read_ledger(path: Path) -> tuple[str, list[dict[str, str]]]:
+    """(scope, launches) of a whole, well-formed ledger; anything else refuses with the reason."""
+    try:
+        data = json.loads(path.read_bytes())
+    except FileNotFoundError:
+        refuse(f"drain ledger {path}: missing")
+    except (OSError, ValueError, RecursionError) as exc:
+        refuse(f"drain ledger {path}: unreadable or truncated ({type(exc).__name__})")
+    launches = data.get("launches") if isinstance(data, dict) else None
+    if (
+        not isinstance(data, dict)
+        or set(data) != LEDGER_KEYS
+        or not isinstance(data["scope"], str)
+        or not isinstance(launches, list)
+        or not all(
+            isinstance(item, dict)
+            and set(item) == LAUNCH_KEYS
+            and isinstance(item["argv0"], str)
+            and item["state"] in (LAUNCH_STARTED, LAUNCH_VERIFIED)
+            for item in launches
+        )
+    ):
+        refuse(f"drain ledger {path}: malformed")
+    return data["scope"], data["launches"]
+
+
+def begin_ledger(path: Path, scope: str, *, carry: bool) -> DrainLedger:
+    """Make `path` the active ledger before any launch of its scope. `carry`: an existing ledger of the same path
+    (a turn number reused after a crash before its log) keeps its launches, so an unverified one stays; without
+    `carry` (the admission of a new worker, which `retire` cleared) it starts empty. Written before it is active."""
+    global _ACTIVE_LEDGER
+    launches = read_ledger(path)[1] if carry and os.path.lexists(path) else []
+    ledger = DrainLedger(path, scope, [])
+    ledger._store(launches)
+    _ACTIVE_LEDGER = ledger
+    return ledger
+
+
+def active_ledger() -> DrainLedger | None:
+    return _ACTIVE_LEDGER
+
+
+def end_ledger(ledger: DrainLedger) -> None:
+    """The scope of `ledger` ended: later launches of this process no longer record into it (its file stays)."""
+    global _ACTIVE_LEDGER
+    if _ACTIVE_LEDGER is ledger:
+        _ACTIVE_LEDGER = None
+
+
+def ledger_start(argv: list[str]) -> tuple[DrainLedger, int] | None:
+    """Write-ahead entry of one launch in the active ledger (None: no ledger is active, outside a worker turn)."""
+    ledger = _ACTIVE_LEDGER
+    if ledger is None:
+        return None
+    return ledger, ledger.start(Path(argv[0]).name if argv else "")
+
+
+def ledger_verify(entry: tuple[DrainLedger, int] | None) -> None:
+    if entry is not None:
+        entry[0].verify(entry[1])
+
+
+def ledger_unbalanced(path: Path) -> str | None:
+    """The reason `path` is no proof that every launch drained, or None."""
+    scope, launches = read_ledger(path)
+    for index, item in enumerate(launches, 1):
+        if item["state"] != LAUNCH_VERIFIED:
+            return f"{scope} launch {index} ({item['argv0']}) started without a verified drain"
+    return None
 
 
 def refuse_after_drain(worker: dict[str, Any], job_dir: Path) -> None:
-    """DR4-F1 (third item): `send` never starts after a turn or test step whose Job drain was unverified: a
-    survivor may still write the workspace between the D18 scan and the launch. The sources are the registry's
-    `last_agy_containment` and the newest `NNN.tests.json` of the job folder (written also when the registry entry
-    was not updated). An unreadable newest record fails closed. Only `retire` (a new worker) clears it."""
+    """DR4-F1 (third item), fix round 5: `send` never starts unless the drain of every launch of the newest turn and
+    of the admission before it is proven: a survivor may still write the workspace between the D18 scan and the
+    launch. The gate is positive evidence: the newest turn's drain ledger (the highest `NNN` of the job folder) and
+    ADMISSION_LEDGER must exist, parse and hold only verified launches; missing, unreadable, truncated or
+    unbalanced refuses with the reason. The registry's `last_agy_containment` and the newest `NNN.tests.json` stay
+    extra refusals (diagnostics). Only `retire` (a new worker) clears it."""
     states = str(worker.get("last_agy_containment") or "").split(",")
+    if DRAIN_STATE in states:
+        refuse(
+            f"the last agy turn left containment {DRAIN_STATE}: a process may survive and write the workspace; "
+            "no send (retire the worker after checking the host)"
+        )
     records: list[tuple[int, str]] = []
     try:
         names = os.listdir(job_dir)
-    except FileNotFoundError:
-        names = []
     except OSError as exc:
         refuse(f"job folder {job_dir} not listable ({type(exc).__name__}); retire the worker")
+    stems = [n.split(".", 1)[0] for n in names if "." in n]
+    numbers = [int(s) for s in stems if s.isascii() and s.isdigit()]
+    if not numbers:
+        refuse(f"job folder {job_dir} holds no turn and so no drain ledger; retire the worker")
+    for path in (job_dir / f"{max(numbers):03d}{DRAIN_LEDGER}", job_dir / ADMISSION_LEDGER):
+        reason = ledger_unbalanced(path)
+        if reason is not None:
+            refuse(
+                f"drain ledger {path}: {reason}: a process may survive and write the workspace; no send "
+                "(retire the worker after checking the host)"
+            )
     for n in names:
         stem = n.removesuffix(".tests.json")
         if stem != n and stem.isdigit():
@@ -3043,7 +3175,10 @@ def run_contained(
         # (a creation or resume failure, an interrupt, a timeout) terminates the Job, and the drain is verified.
         k32, job = _win_job()
         child: _WinChild | None = None
+        entry: tuple[DrainLedger, int] | None = None
         try:
+            # fix round 5: write-ahead, before the child exists; `verified` follows only a proven drain
+            entry = ledger_start(argv)
             child = _win_spawn(argv, env, cwd, (stdin, stdout, stderr), job)
             _win_resume(child)
             if on_start is not None:
@@ -3056,17 +3191,23 @@ def run_contained(
                 containment = "survivors_killed"
         except BaseException as exc:
             # also ends a never-resumed child: it is a member from creation. The body's error is kept, and an
-            # unverified drain travels with it (R3-3)
-            if not _win_teardown(k32, job, child):
+            # unverified drain travels with it as a diagnostic note (R3-3); the ledger entry stays `started`
+            if _win_teardown(k32, job, child):
+                ledger_verify(entry)
+            else:
                 exc.add_note(DRAIN_NOTE)
             raise
         assert child is not None  # _win_spawn raised otherwise, and the exception left above
         drained = _win_teardown(k32, job, child)
-        if not drained:
+        if drained:
+            ledger_verify(entry)
+        else:
             containment = DRAIN_STATE
         # an exit code the host never read is no success (R3-3)
         return (-1 if child.returncode is None else int(child.returncode)), timed_out, containment
     else:
+        # fix round 5: write-ahead; a failed start stays `started` (refuses; conservative)
+        entry = ledger_start(argv)
         proc = subprocess.Popen(
             argv, cwd=str(cwd), env=env, stdout=stdout, stderr=stderr, stdin=stdin,
             start_new_session=True, creationflags=no_window.creationflags(),
@@ -3085,11 +3226,18 @@ def run_contained(
                     break
                 time.sleep(POSIX_POLL_SECONDS)
         finally:  # also on an interrupt: the recorded group never outlives the process
+            killed = True
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
+            except ProcessLookupError:
                 pass
+            except PermissionError:
+                killed = False
             proc.wait()
+            # the POSIX equivalent of a proven drain: the group was killed (or gone) and its leader reaped. A
+            # `setsid` escapee stays unseen, as the `unverified` containment already says (F4)
+            if killed:
+                ledger_verify(entry)
         return proc.returncode, timed_out, containment
 
 
@@ -3111,13 +3259,12 @@ def contained_runner(base: Path, cwd: Path) -> Any:
     def run(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
         calls[0] += 1
         paths = [Path(f"{base}.{calls[0]}.{s}") for s in ("out", "err")]
+        # fix round 5: the drain gate is the turn's ledger (`run_contained` records it); `codex_backend.startup_check`
+        # may drop this runner's note, which is diagnostics only
         with paths[0].open("wb") as out, paths[1].open("wb") as err:
             rc, timed_out, state = run_contained(
                 list(argv), dict(kw["env"]), Path(kw.get("cwd") or cwd), kw["timeout"], out, err
             )
-        # review 7 M3 audit: `codex_backend.startup_check` turns this runner's OSError into a refusal that drops
-        # the note, so the caller also reads the states seen here
-        seen.append(state)
         if timed_out:
             raise subprocess.TimeoutExpired(argv, kw["timeout"])
         # the probe's containment is a decision input, never discarded (R2-3)
@@ -3126,9 +3273,7 @@ def contained_runner(base: Path, cwd: Path) -> Any:
         text = [tail_text(p) for p in paths]
         return subprocess.CompletedProcess(argv, rc, text[0], text[1])
 
-    seen: list[str] = []
     run.contained = True  # type: ignore[attr-defined]
-    run.states = seen  # type: ignore[attr-defined]
     return run
 
 
@@ -3344,7 +3489,6 @@ def test_cycle(
         # C2: from the probe on, a sandboxed process may leave files in the scratch tmp the host cannot remove
         sandboxed_env.update(env=env, launch=launch, cx=cx, tmp_identity=tmp_identity)
         check = fresh_check_dir(root, cfg, wt)
-        runner: Any = None
         try:
             # resolved: the probe never runs in the workspace (F5)
             outside_worktree(check, wt, "agy.check_dir")
@@ -3360,10 +3504,6 @@ def test_cycle(
             )
         finally:
             problems += remove_check_dir(check)
-            # review 7 M3 audit: a probe drain failure survives `startup_check`'s refusal
-            if DRAIN_STATE in getattr(runner, "states", ()):
-                record["containment"] = DRAIN_STATE
-                problems.append(f"startup probe containment {DRAIN_STATE} (a defect)")
         record["startup_check"] = "passed"
         states = []
         for index, test in enumerate(worker["tests"], 1):
@@ -3400,48 +3540,37 @@ def test_cycle(
         record["containment"] = states[-1] if states and len(set(states)) == 1 else ",".join(states)
     except (SystemExit, ManifestError, OSError, ValueError) as exc:
         problems.append(f"test cycle refused: {exc}")
-        # DR4-F1: a step's Job drain failed too; the record keeps it for `send`
-        if drain_noted(exc):
-            record["containment"] = DRAIN_STATE
-            problems.append(f"test step containment {DRAIN_STATE} (a defect; cycle stopped)")
-    except BaseException as exc:
-        # code review 2 (P2), review 7 M3: an interrupt after a failed drain still leaves the record `send` refuses
-        persist_drain(record, exc, job_dir, number)
-        raise
-    try:
-        # C2: the last sandboxed launch of the cycle, after any outcome but an interrupt. Review 7 M2: never after a
-        # drain failure. The payload is path-based between `lstat` and `scandir`/`rmdir`; that is sound because it
-        # runs only when no writer is alive: every earlier sandboxed launch of this cycle (the probe through
-        # `contained_runner`, each step through `run_test_step`) ended with its Job verified empty by
-        # `run_contained` (KILL_ON_JOB_CLOSE, zero members; else DRAIN_STATE is recorded and this branch is
-        # skipped), and the agy turn before the cycle is drained the same way. Links the test code left behind are
-        # static, and the payload's `lstat` sees them. agy's file tools cannot create links (`agy_guard.check_path`
-        # refuses a link or reparse component). The rejected alternative, handle-anchored traversal through
-        # `anchored_fs.py`, would load an unpinned host module inside the `-I -S` sandbox payload.
-        if sandboxed_env and drained(record):
-            problems.append(
-                f"scratch cleanup in the sandbox skipped after {DRAIN_STATE}: a writer may be alive"
-            )
-        elif sandboxed_env:
-            try:
-                found, cleanup_state = clean_tmp_in_sandbox(
-                    cfg, root, wt, job_dir, number, sandboxed_env
-                )
-                problems += found
-                # review 6 F3: a returned drain failure; `send` refuses
-                if cleanup_state == DRAIN_STATE:
-                    record["containment"] = DRAIN_STATE
-            except (SystemExit, OSError, ValueError) as exc:
-                problems.append(f"scratch cleanup in the sandbox refused: {exc}")
-                if drain_noted(exc):  # DR4-F1: `send` refuses after it
-                    record["containment"] = DRAIN_STATE
-                    problems.append(f"scratch cleanup containment {DRAIN_STATE} (a defect)")
-        if before is not None:  # always, also after a refusal mid-cycle (F6)
-            problems += manifest_drift(before, wt, cfg["write_protected_names"])
-    except BaseException as exc:
-        # review 7 M3: one unwind path for the cleanup and the drift check; an earlier drain failure survives it
-        persist_drain(record, exc, job_dir, number)
-        raise
+    # C2: the last sandboxed launch of the cycle, after any outcome but an interrupt (an interrupt leaves; the
+    # ledger, never this frame, carries a drain failure to `send`). Fix round 5: it runs only when the turn's drain
+    # ledger is active and every launch it started (the agy turn, the queries, the probe, each step) is verified
+    # drained. The payload is path-based between `lstat` and `scandir`/`rmdir`; that is sound because it runs only
+    # when no writer is alive: every earlier launch of the turn ended with its Job verified empty by `run_contained`
+    # (KILL_ON_JOB_CLOSE, zero members), which the ledger proves. Links left in `<wt>` are static at this point and
+    # the payload's `lstat` sees them: agy's file tools cannot create links (`agy_guard.check_path` refuses a link or
+    # reparse component), and the `run_command` pytest code an `agy-dev` turn may start (the
+    # `@venv_python -B -I @contain -- @venv_python -m pytest` prefix) can create junctions or links under `<wt>`,
+    # but it ran in the agy turn's Job, which `agy_contain.py` and the turn's `run_contained` drained before this
+    # cycle (a verified ledger entry). The rejected alternative, handle-anchored traversal through `anchored_fs.py`,
+    # would load an unpinned host module inside the `-I -S` sandbox payload.
+    ledger = active_ledger()
+    if sandboxed_env and (ledger is None or not ledger.balanced()):
+        problems.append(
+            "scratch cleanup in the sandbox skipped: a launch of this turn has no verified drain "
+            "(a writer may be alive)"
+        )
+    elif sandboxed_env:
+        try:
+            problems += clean_tmp_in_sandbox(cfg, root, wt, job_dir, number, sandboxed_env)[0]
+        except (SystemExit, OSError, ValueError) as exc:
+            problems.append(f"scratch cleanup in the sandbox refused: {exc}")
+    if before is not None:  # always, also after a refusal mid-cycle (F6)
+        problems += manifest_drift(before, wt, cfg["write_protected_names"])
+    # diagnostics only: the gate of `send` is the ledger itself
+    if ledger is None or not ledger.balanced():
+        record["containment"] = DRAIN_STATE
+        problems.append(
+            f"test cycle containment {DRAIN_STATE}: the turn's drain ledger is unbalanced"
+        )
     passed = not problems and bool(record["steps"]) and all(s["rc"] == 0 for s in record["steps"])
     feedback = feedback_text(record, cfg["test_feedback_bytes"])
     record["problems"] = problems
@@ -3449,7 +3578,5 @@ def test_cycle(
         **record,
         "steps": [{k: v for k, v in s.items() if k != "output"} for s in record["steps"]],
     }
-    (job_dir / f"{number:03d}.tests.json").write_text(
-        json.dumps(stored, indent=1), encoding="utf-8"
-    )
+    write_durable(job_dir / f"{number:03d}.tests.json", json.dumps(stored, indent=1).encode())
     return problems, feedback, passed
