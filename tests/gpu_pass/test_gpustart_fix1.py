@@ -287,6 +287,7 @@ def test_the_pass_timing_after_a_settle_past_stop_plus_c_is_written_through_the_
     log = root / "events-timing-after-settle"
     log.mkdir()
     report: Any = None
+    launcher = SlowLauncher(probe=probe)
     try:
         with cancel.scope():
             try:
@@ -295,7 +296,7 @@ def test_the_pass_timing_after_a_settle_past_stop_plus_c_is_written_through_the_
                     settings,
                     run_id="timing-after-settle",
                     adapter_factory=factory_for(FaultPlan(str(log))),
-                    launcher=SlowLauncher(probe=probe),
+                    launcher=launcher,
                     probe=probe,
                     sleep=lambda s: None,
                 )
@@ -312,6 +313,7 @@ def test_the_pass_timing_after_a_settle_past_stop_plus_c_is_written_through_the_
             except Unsettled as exc:
                 pytest.fail(f"{exc}: the read began {began - origin:.3f} s after the epoch, C {teardown_s} s")
     finally:
+        launcher.release_workers()  # the worker thread of the stopped pass still holds a store of its own
         store.close("timing-after-settle")
     assert report.shards and report.vram_error == ""
     assert rows.shards == len(report.shards) and rows.rows > 0, rows

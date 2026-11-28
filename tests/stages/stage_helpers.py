@@ -7,6 +7,7 @@ from __future__ import annotations
 import copy
 import io
 import struct
+import sys
 import zlib
 from collections.abc import Callable
 from pathlib import Path
@@ -17,6 +18,10 @@ from PIL import Image
 
 from curation.decode import STAGE, DecodeSettings, InlinePool, PassReport, run_decode_pass
 from curation.storage import ShardState, Storage, StorageSettings
+
+# Child processes import this helper without pytest's tests/ path.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import owned_stores  # noqa: E402
 
 # test-only: the default test profile's `integrity.max_image_pixels` (conftest preloads OpenCV with twice this)
 MAX_IMAGE_PIXELS = 200000
@@ -122,8 +127,12 @@ def settings_of(values: dict[str, Any]) -> DecodeSettings:
 
 def open_store(root: Path, *, resume: bool = True, run_id: str = "run-1") -> Storage:
     # the layer's real sleep: a no-op sleep made the backoff above void (every retry ran at once)
-    return Storage.open(
-        StorageSettings.from_values(storage_block(root), teardown_timeout_s=5, resume=resume), root, run_id
+    return owned_stores.own(
+        Storage.open(
+            StorageSettings.from_values(storage_block(root), teardown_timeout_s=5, resume=resume),
+            root,
+            run_id,
+        )
     )
 
 
