@@ -245,6 +245,43 @@ Order: A (measure, done here) -> user answers -> B code (needs `BẮT ĐẦU IMP
   fix files, which `ruff format` reformatted: "2 files reformatted"); mypy win32 and linux "Success: no issues found in 7
   source files" and in `decision/inputs.py`.
 
+### QA round 1 (finish the checks; head `9c7836b6`)
+
+- Lint on the final bytes (15 changed `.py`): `ruff format --check` "15 files already formatted"; `ruff check` "All
+  checks passed!". `tests/profile/test_config_key_effect.py` is absent (only named in `profile/reads.py:5`); the configs
+  sweep (`test_canonical_and_cli`, `test_fit_header`) runs inside the sets. Memory: free RAM 11.6 GiB, commit 18.9 GiB.
+- Sets split into 8 chunks (`.tmp/T-KWHOLD/chunks.py`, 161 files). c0: 3 failed / 624 passed (`test_kwrefit_exclusions`
+  x3, under `-n 2` with 19 other files). Alone, after the wait: `test_kwrefit_exclusions.py` **14 passed** (same bytes):
+  an order or worker interaction, cause unproven (T-KWREFIT saw a similar `-n 2`-only failure in a neighbour file).
+- Slot: held by `testhyg2` (PID 22780) from 12:25 to about 13:24 (waits of 540+540+540+420+480+330 s,
+  `.tmp/T-KWHOLD/wait_slot.py`, read-only); my two queued runs were killed at the background limit before they started.
+- Red on parent bytes (QA item 4): scratch copy `.tmp/T-KWHOLD/red/` (0.5 MiB, `red_setup.py`: `experiments/e2elarge` at
+  the new test files with `extras.py` and both extras specs at `865781aa`; parent `extras.py` holds none of `_hex`,
+  `digest_values`, `overlap_counts`, `HELD_OUT`, grep count 0). **Run: not_run** (slot). By the diff: every test of
+  `test_extras_heldout.py` imports `_hex`, `digest_values`, `overlap_counts` from `extras`, absent in the parent, so the
+  module fails at collection; and in `test_extras.py` the parent schema has no `side`/`used_inputs`, so `extras_values()`
+  (which now holds them) is refused as unknown keys in every spec-building test, and `test_spec_files_load_with_the_new_keys`
+  fails on the parent YAML (no `side` key).
+- Mutants (QA item 3): harness `.tmp/T-KWHOLD/mutants.py`, 9 mutants (queue filter off; S8 rebuild filtering to
+  `keyword`; second read allowed; cut-level check off; subset under adjudicate; hash dropping a subset; S7 hash ignoring a
+  subset; used-input ids dropped; overlap refusal off). Run 4 (13:31, through `test_slot.py`): **m2 S8 rebuild KILLED**
+  (`test_s7s_probes`), **m3 second read KILLED**, **m1 queue filter KILLED**; **m9 overlap refusal SURVIVED, a harness
+  defect, not evidence**: the `exp` copy's tests most likely imported the worktree's `experiments` package, not the
+  mutated copy (`test_verify_unique_refuses_an_overlap` must fail on that mutant). m4-m8: not_run (budget).
+- c1: **1487 passed** (370 s). c2-c7: **not_run** (the 60-minute slot wait was spent; step budget about 40 used).
+- Configuration audit: the rows for `vlm.stage.request_kinds`, `side`, `used_inputs`, `dev_share` and the freeze file
+  (above, "Configuration audit") stand; each names its non-default override and refusal tests, all in c0 or c1 or run alone.
+
+### Labels (QA round 1)
+
+- **Current status:** lint clean on the final bytes; c0 (624 passed, 3 failed only under `-n 2`, 14 passed alone) and c1
+  (1487 passed) run; c2-c7 not_run; 3 of 4 mutants killed, the 4th an invalid harness run.
+- **What was already done:** chunk lists (`.tmp/T-KWHOLD/chunk0..7.txt`), runners, the red copy and the mutant harness.
+- **What the next agent must do:** run `runmany.sh 2 3 4 5 6 7` when a slot is free; fix the `exp` branch of
+  `mutants.py` (run from the copy with `--rootdir` and the copy first on `sys.path`) and run m9, m8, m4-m7; run the red
+  copy's `test_extras_heldout.py`; read the `-n 2` interaction of `test_kwrefit_exclusions`.
+- **What must not be repeated:** lint, c0, c1, the alone run of `test_kwrefit_exclusions`, m1-m3.
+
 ### Labels (steps A-B)
 
 - **Current status:** A done; B built (4 pieces), lint and mypy clean; tests: see Checks below. No build, stage, GPU,
