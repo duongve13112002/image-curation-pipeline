@@ -49,6 +49,9 @@ MAX_INPUT_BYTES = (
 )  # bound: a hook input larger than this is denied unread (write_file carries content)
 MAX_PATH_CHARS = 4096  # bound: longer paths are denied
 MAX_COMMAND_CHARS = 4096  # bound: longer command lines are denied
+# protocol-bound (parser limit; review 6 F5): a longer call id is denied, and the tool name a receipt binds is cut
+# to it (a longer name then differs from the stream's and fails the turn, never passes)
+MAX_CALL_FIELD = 200
 MAX_LINE_NUMBER = (
     2**31 - 1
 )  # bound: a larger read_file StartLine/EndLine is denied (parser limit, no config exists)
@@ -478,7 +481,7 @@ def check_input(
     if not isinstance(call, dict):
         raise Denied("tool call has an unexpected shape")
     call_id = call.get("id")
-    if not isinstance(call_id, str) or not call_id or len(call_id) > 200:
+    if not isinstance(call_id, str) or not call_id or len(call_id) > MAX_CALL_FIELD:
         raise Denied("tool call id missing")
     name = call.get("name")
     if row is not None:  # bind first (B1): every refusal below is a bound deny of this step
@@ -486,7 +489,7 @@ def check_input(
             step=step,
             call_id=call_id,
             conversation_id=conversation,
-            tool=name[:200] if isinstance(name, str) else None,
+            tool=name[:MAX_CALL_FIELD] if isinstance(name, str) else None,
         )
     if set(call) != {"id", "name", "args"}:
         raise Denied("tool call has an unexpected shape")

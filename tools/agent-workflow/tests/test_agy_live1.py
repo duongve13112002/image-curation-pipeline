@@ -114,7 +114,9 @@ def test_disallowed_tools_bind_as_denials_in_verify(tmp_path: Path) -> None:
     real guard; `verify` binds both receipts as denials and reports no problem."""
     w = TG.make_world(tmp_path)
     TG.reply(w, TG.event(w["ws"], "search_web", {"query": "mx-R2 test"}, step=18, conv=T2_CONV))
-    TG.reply(w, TG.event(w["ws"], "invoke_subagent", {"Name": "research"}, step=19, conv=T2_CONV))
+    # the measured `invoke_subagent` argument keys (T2 receipt `arg_keys`)
+    sub = {"Prompt": "mx-R2 test", "Role": "mx-R2 test", "TypeName": "research"}
+    TG.reply(w, TG.event(w["ws"], "invoke_subagent", sub, step=19, conv=T2_CONV))
     lines = tool_lines(T2_CONV, 18, "search_web", {"query": "mx-R2 test"}, ["ACTIVE", "ERROR"])
     parsed = ab.parse_stream("\n".join([*lines, *T2_SUBAGENT]))
     problems, denials = ab.verify(parsed, g.load_receipts(w["state"]), T2_CONV)
@@ -294,3 +296,178 @@ def test_the_cleanup_payload_reports_what_it_cannot_remove(tmp_path: Path) -> No
     ]
     done = subprocess.run(argv, capture_output=True, text=True, timeout=60, check=False)
     assert done.returncode == 1 and "entries left: 1" in done.stdout
+
+
+# ---- review 6 (F1-F4) ---------------------------------------------------------------------------------------
+
+# TEST SHIM (labelled): Python 3.11's `DirEntry` has no `is_junction`; the wrapper hides it on any interpreter
+PY311_SCANDIR = """\
+import os
+_real = os.scandir
+class _E:
+    def __init__(s, e):
+        s._e, s.path, s.name = e, e.path, e.name
+    def is_symlink(s):
+        return s._e.is_symlink()
+    def is_dir(s, follow_symlinks=True):
+        return s._e.is_dir(follow_symlinks=follow_symlinks)
+    def is_file(s, follow_symlinks=True):
+        return s._e.is_file(follow_symlinks=follow_symlinks)
+class _S:
+    def __init__(s, p):
+        s._it = _real(p)
+    def __enter__(s):
+        return (_E(e) for e in s._it)
+    def __exit__(s, *a):
+        s._it.close()
+os.scandir = _S
+"""
+# TEST SHIM (labelled): a portable twin of a non-junction directory reparse point (a mount point, an app link):
+# `os.lstat` of the path in $TWIN reports FILE_ATTRIBUTE_REPARSE_POINT, on any platform
+REPARSE_TWIN = """\
+import os, stat
+_lstat = os.lstat
+_mark = os.path.normcase(os.environ["TWIN"])
+class _St:
+    def __init__(s, st):
+        s.st_mode, s.st_nlink = st.st_mode, st.st_nlink
+        s.st_file_attributes = getattr(st, "st_file_attributes", 0) | stat.FILE_ATTRIBUTE_REPARSE_POINT
+def _patched(p, *a, **k):
+    st = _lstat(p, *a, **k)
+    return _St(st) if os.path.normcase(os.fspath(p)) == _mark else st
+os.lstat = _patched
+"""
+
+
+def run_payload(target: Path, shim: str = "", env: dict[str, str] | None = None) -> Any:
+    code = ab.SCRATCH_CLEAN_CODE.encode("ascii").hex()
+    loader = shim + "\n" + ab.SCRATCH_CLEAN_LOADER
+    argv = [sys.executable, "-B", "-I", "-S", "-c", loader, code, str(target)]
+    full = {**os.environ, **(env or {})}
+    return subprocess.run(argv, capture_output=True, text=True, timeout=60, check=False, env=full)
+
+
+def outside_tree(tmp_path: Path) -> Path:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("keep", encoding="utf-8")
+    return outside
+
+
+@pytest.mark.skipif(os.name != "nt", reason="a directory junction is a Windows reparse point")
+def test_a_junction_is_never_entered_without_is_junction(tmp_path: Path) -> None:
+    """F1: on the 3.11 floor (`DirEntry.is_junction` absent) a junction in tmp is dropped, its target kept."""
+    top, outside = tmp_path / "tmp", outside_tree(tmp_path)
+    top.mkdir()
+    TB.make_junction(top / "link", outside)
+    done = run_payload(top, PY311_SCANDIR)
+    assert (outside / "keep.txt").exists(), done
+    assert done.returncode == 0 and list(top.iterdir()) == [], done
+
+
+def test_another_directory_reparse_point_is_never_entered(tmp_path: Path) -> None:
+    """F1 portable twin: a plain-looking folder whose lstat says reparse point is never recursed into."""
+    top = tmp_path / "tmp"
+    (top / "mount").mkdir(parents=True)
+    (top / "mount" / "keep.txt").write_text("keep", encoding="utf-8")
+    done = run_payload(top, REPARSE_TWIN, {"TWIN": str(top / "mount")})
+    assert (top / "mount" / "keep.txt").exists(), done
+    assert done.returncode == 1, done  # a non-empty "link" cannot be dropped: reported, not entered
+
+
+def test_a_linked_root_is_never_entered(tmp_path: Path) -> None:
+    """F1: the root itself is checked; a tmp replaced by a link to elsewhere is refused, its target kept."""
+    outside = outside_tree(tmp_path)
+    TB.make_junction(tmp_path / "tmp", outside)
+    done = run_payload(tmp_path / "tmp")
+    assert done.returncode == 1 and (outside / "keep.txt").exists(), done
+
+
+def test_a_hard_linked_read_only_file_keeps_its_mode(tmp_path: Path) -> None:
+    """F1: a read-only file with a second name outside is never made writable (the mode is shared)."""
+    top = tmp_path / "tmp"
+    top.mkdir()
+    other = tmp_path / "other.txt"
+    other.write_text("x", encoding="utf-8")
+    other.chmod(stat.S_IREAD)
+    os.link(other, top / "ro.txt")
+    try:
+        done = run_payload(top)
+        assert not os.stat(other).st_mode & stat.S_IWRITE, done
+        if os.name == "nt":  # Windows refuses to delete a read-only file: reported, left
+            assert done.returncode == 1, done
+    finally:
+        other.chmod(stat.S_IREAD | stat.S_IWRITE)
+
+
+def _two(first: Any, second: Any) -> str:
+    rows = [json.loads(line) for line in T2_SUBAGENT]
+    first(rows[0]["step_update"])
+    second(rows[1]["step_update"])
+    return "\n".join(json.dumps(r) for r in rows)
+
+
+def _active_empty(su: dict[str, Any]) -> None:
+    su.update(state="ACTIVE", subagent_info={"subagents": []})
+
+
+@pytest.mark.parametrize(
+    ("stream", "expected"),
+    [
+        (_two(lambda su: None, _active_empty), "did not end in ERROR: fail open"),
+        (_variant(1, _active_empty).split("\n")[1], "did not end in ERROR: fail open"),
+        (
+            _two(lambda su: None, lambda su: su.update(tool_name="define_subagent")),
+            "changed its tool name",
+        ),
+        (_two(lambda su: su.pop("tool_name"), lambda su: su.pop("tool_name")), "not a tool step"),
+    ],
+)
+def test_a_subagent_step_must_end_in_error_with_one_tool(stream: str, expected: str) -> None:
+    """F2, F4: a step left ACTIVE (also with an empty list) or renamed fails; a malformed one stays visible."""
+    parsed = ab.parse_stream(stream)
+    problems, _ = ab.verify(parsed, [deny_receipt(T2_CONV, 19, "invoke_subagent")], T2_CONV)
+    assert any(expected in p for p in problems), problems
+
+
+def test_a_tool_step_that_changes_its_tool_name_fails_the_turn() -> None:
+    """F2 class, one rule for every step type: step 7 starts as `read_file` and ends as `write_file`; the receipt
+    binds the first name only, so the change itself must fail the turn."""
+    path = {"Path": "x"}
+    lines = [
+        *tool_lines(T2_CONV, 7, "read_file", path, ["ACTIVE"]),
+        *tool_lines(T2_CONV, 7, "write_file", path, ["ERROR"]),
+    ]
+    parsed = ab.parse_stream("\n".join(lines))
+    problems, _ = ab.verify(parsed, [deny_receipt(T2_CONV, 7, "read_file")], T2_CONV)
+    assert "step 7 changed its tool name between updates" in problems, problems
+
+
+def cycle_record(b: Any) -> dict[str, Any]:
+    return dict(json.loads((TB.cw.JOBS / "w1" / "001.tests.json").read_text(encoding="utf-8")))
+
+
+def test_a_returned_cleanup_drain_failure_is_recorded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F3: `run_contained` returns `drain_unverified` without raising; the record keeps it, so `send` refuses."""
+    b = TB.Build(tmp_path, monkeypatch)
+    b.scratch_state = ab.DRAIN_STATE
+    assert b.turn() != 0
+    assert cycle_record(b)["containment"] == ab.DRAIN_STATE
+
+
+def test_an_interrupted_cleanup_with_a_failed_drain_leaves_the_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    b = TB.Build(tmp_path, monkeypatch)
+
+    def interrupted(*_: Any, **__: Any) -> Any:
+        exc = KeyboardInterrupt()
+        exc.add_note(ab.DRAIN_NOTE)
+        raise exc
+
+    monkeypatch.setattr(ab, "SCRATCH_RUNNER", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        b.turn()
+    assert cycle_record(b)["containment"] == ab.DRAIN_STATE

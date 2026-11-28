@@ -496,3 +496,27 @@ No new profile key, no `src/` change, so no example-profile, override or refusal
 - **What was already done:** root causes from `wave1-diag.md`, red-first tests, fixes, 8 mutants, lint.
 - **What the next agent must do:** review the delta; the PM re-measures the `tool_sha256` pins, re-bootstraps the record and reruns the whole matrix. That rerun measures whether the sandbox user deletes `pytest-of-*`.
 - **What must not be repeated:** `--basetemp` as a C2 fix (also `0o700`); tolerating empty new folders in `manifest_drift`.
+
+### Review 6 fixes (of `bd346e3f`: agy security FAIL F1-F5, Sonnet PASS with two P3)
+- **F1 (P1):** `SCRATCH_CLEAN_CODE` now decides link-ness from `os.lstat` only: `S_ISLNK`, or `FILE_ATTRIBUTE_REPARSE_POINT` in `st_file_attributes`, which catches every Windows reparse kind and does not need `DirEntry.is_junction`, so it holds on the 3.11 floor. A link is dropped as an entry (`unlink`, else `rmdir`) and never entered; only a plain folder is recursed into. `chmod` runs only when `st_nlink == 1`, otherwise the file is reported as left. The root must itself be a plain folder. Audit of the class in the changed files: the other `chmod`/`rmdir` calls in `agy_backend.py` (:1737, :1757, :1893, :1915, :1925, :1954, :1961, `remove_check_dir`) are unchanged code that acts on host-created files under existing identity checks, and none is recursive. `agy_guard.py` and the tests have none.
+- **F2 (P2):** a `subagent` step whose last state is not `ERROR` fails ("did not end in ERROR: fail open"), and a `tool_name` change within one step index fails. An empty `tool_name` is now malformed.
+- **F3 (P2):** `clean_tmp_in_sandbox` returns `(problems, containment)`, and `test_cycle` records `DRAIN_STATE` when the launch returns it. An interrupt during cleanup is caught as `BaseException`: when the drain failed, `NNN.tests.json` is written with `DRAIN_STATE`, as the test steps do, and the interrupt is re-raised.
+- **F4 (P3):** an unbound row counts as `untyped` by key (`TOOL_DATA_KEYS`, which includes `subagent_info`).
+- **F5 (P3):** named constants `MAX_CALL_FIELD` (guard, protocol-bound parser limit), `SCRATCH_CLEAN_LOG` (artifact-bound) and `SCRATCH_CLEAN_SAID` (safety-bound report bound). `scratch_double` asserts `timeout == test_timeout_seconds`.
+- **Sonnet P3:** the cleanup timeout stays `agy.test_timeout_seconds`. It is the configured bound of one sandboxed launch of this cycle and pays the same sandbox start; a separate source constant would be a hidden deployment value (AGENTS section 5), and a new profile key would change the profile and the digest. The test now uses the measured `invoke_subagent` keys `Prompt`, `Role`, `TypeName`.
+- **Audit rows added:** `TOOL_DATA_KEYS` (protocol-bound), `MAX_CALL_FIELD` (protocol-bound), `SCRATCH_CLEAN_LOG` (artifact-bound), `SCRATCH_CLEAN_SAID` (safety-bound), test shims `PY311_SCANDIR`/`REPARSE_TWIN` (test-only). No profile key changes.
+- **Checks:**
+  - Red-first on `bd346e3f` bytes (scratch copy): the 10 new tests give `10 failed`. They are: junction without `is_junction` (Windows), portable reparse twin, linked root, hard-linked read-only file, ACTIVE end ×2, rename, missing tool name, returned drain, interrupted drain.
+  - Mutants, 6 of 6 killed: R1 reparse flag ignored, R2 hard-link chmod, R3 root unchecked, R4 ACTIVE end admitted, R5 rename admitted, R6 returned drain dropped. M0 on the copy: `33 passed` plus the known copy-location teardown error.
+  - Final bytes: affected set `878 passed, 6 skipped in 148.81s`.
+  - `ruff check`: "All checks passed!"; `ruff format --check`: "4 files already formatted".
+  - mypy, through `test_slot.py`, on `agy_backend.py` and `hooks/agy_guard.py` (win32): "Success: no issues found in 2 source files".
+- **not_run:** mypy on linux and whole-repo mypy (one platform as the brief allows); any live sandbox run, including the cross-user `0o700` delete, which the PM's rerun measures.
+- **F2 class closed (PM follow-up):**
+  - The rule: `parse_stream` keeps, per step index and for every step type, the first `tool_name` its updates carried. A different name, or a missing name where there was one, goes into `renamed`, and `verify` fails the turn with "step N changed its tool name between updates". The subagent-only flag was removed.
+  - Red-first twin (the rule's report removed): `test_a_tool_step_that_changes_its_tool_name_fails_the_turn` (read_file then write_file at step 7) fails. The review-6 bytes were not saved separately, so the twin stands in for them.
+  - Mutant R7 (the rule only for `subagent` steps): killed.
+  - Affected set: `879 passed, 6 skipped in 154.54s`.
+  - `ruff check`: "All checks passed!"; `ruff format --check`: "4 files already formatted".
+  - mypy (through `test_slot.py`, win32): "Success: no issues found in 2 source files".
+- **Current status:** F1-F5 and both Sonnet P3 fixed, uncommitted on top of `bd346e3f`. **Next:** re-review of the delta, then the PM re-pins and reruns the matrix. **Do not repeat:** `DirEntry` methods for link tests in the payload.

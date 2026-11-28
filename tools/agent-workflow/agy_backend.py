@@ -374,6 +374,8 @@ STEP_SHAPES: dict[str, tuple[frozenset[str], frozenset[str]]] = {
 # protocol-bound (B2): the measured `subagent_info` keys and the keys of one requested subagent; any other is malformed
 SUBAGENT_INFO_KEYS = frozenset({"subagents"})
 SUBAGENT_KEYS = frozenset({"type_name", "role", "initial_prompt"})
+# protocol-bound (review 6 F4): the keys that carry tool data on a step; present on an unbound row, it is reported
+TOOL_DATA_KEYS = ("tool_name", "tool_info", "subagent_info")
 STEP_STATES = frozenset({"ACTIVE", "DONE", "ERROR"})
 # protocol-bound (fix round 1, finding 6): the only measured `checkpoint` state; any other is malformed
 STEP_STATES_OF = {"checkpoint": frozenset({"DONE"})}
@@ -2026,6 +2028,8 @@ def parse_stream(text: str) -> dict[str, Any]:
     """The stream-json events agy 1.5.16 prints: `init`, `step_update`, `result` (shapes measured, probe log)."""
     steps: dict[int, dict[str, Any]] = {}
     subagents: dict[int, dict[str, Any]] = {}
+    names: dict[int, object] = {}  # step index -> the first tool name its updates carried
+    renamed: list[int] = []
     results: list[dict[str, Any]] = []
     other: list[str] = []
     conversations: set[str] = set()
@@ -2063,7 +2067,8 @@ def parse_stream(text: str) -> dict[str, Any]:
             if why:
                 malformed.append(f"{why}: {line[:200]}")
                 # tool data a malformed row carries stays visible as unbound
-                if su.get("tool_name") or su.get("tool_info"):
+                # review 6 F4: by key, also `subagent_info`
+                if any(k in su for k in TOOL_DATA_KEYS):
                     kind_tag = str(su.get("step_type"))[:60]
                     untyped.append(f"{kind_tag}:{str(su.get('tool_name'))[:60]}")
                 continue
@@ -2073,6 +2078,12 @@ def parse_stream(text: str) -> dict[str, Any]:
                     if isinstance(u.get(key), int) and not isinstance(u.get(key), bool):
                         usage[key] += u[key]
                         seen_usage = True
+            # review 6 (F2 class): one rule for every step type: a step index keeps the first tool name it was
+            # seen with across all its updates; a different one (or none where it had one) is recorded
+            if "tool_name" in su or su["step_index"] in names:
+                first = names.setdefault(su["step_index"], su.get("tool_name"))
+                if su.get("tool_name") != first and su["step_index"] not in renamed:
+                    renamed.append(su["step_index"])
             if su.get("step_type") == "tool" and isinstance(su.get("step_index"), int):
                 info = su.get("tool_info") if isinstance(su.get("tool_info"), dict) else {}
                 row = steps.setdefault(
@@ -2092,7 +2103,7 @@ def parse_stream(text: str) -> dict[str, Any]:
                 )
                 agent["states"].append(su["state"])
                 agent["subagents"] = su["subagent_info"]["subagents"]  # the last record's list
-            elif su.get("tool_name") or su.get("tool_info"):
+            elif any(k in su for k in TOOL_DATA_KEYS):
                 # tool data on a step the binding does not cover (another step_type): never silently dropped
                 untyped.append(f"{str(su.get('step_type'))[:60]}:{str(su.get('tool_name'))[:60]}")
         elif kind == "result" and isinstance(event.get("result"), dict):
@@ -2104,6 +2115,7 @@ def parse_stream(text: str) -> dict[str, Any]:
     return {
         "steps": steps,
         "subagents": subagents,
+        "renamed": renamed,
         "results": results,
         "other": other,
         "conversations": conversations,
@@ -2147,7 +2159,7 @@ def step_shape_problem(su: dict[str, Any]) -> str | None:
             return "tool step error without a message"
     if kind == "subagent":
         info = su["subagent_info"]
-        if not isinstance(su["tool_name"], str):
+        if not isinstance(su["tool_name"], str) or not su["tool_name"]:
             return "subagent step without a tool name"
         if not isinstance(info, dict) or set(info) != SUBAGENT_INFO_KEYS:
             return "subagent step subagent_info keys"
@@ -2254,10 +2266,14 @@ def verify(
             denials.append(f"{tool}: {receipt.get('reason')}")
         if "DONE" in agent["states"]:
             problems.append(f"subagent step {index} ({tool}) completed: fail open")
+        elif agent["states"][-1] != "ERROR":  # review 6 F2: still ACTIVE at the end may run on
+            problems.append(f"subagent step {index} ({tool}) did not end in ERROR: fail open")
         if agent["subagents"]:
             problems.append(f"subagent step {index} ({tool}) ended with a subagent: fail open")
         if index in post:
             problems.append(f"subagent step {index} ({tool}): PostToolUse after a denied call")
+    for index in parsed.get("renamed", []):  # one rule for every step type (review 6, F2 class)
+        problems.append(f"step {index} changed its tool name between updates")
     for item in parsed.get("untyped", []):
         problems.append(f"tool data on a step that is not a tool step ({item}): unbound")
     for index in sorted(set(pre) - set(parsed["steps"]) - set(agents)):
@@ -3124,35 +3140,51 @@ SCRATCH_RUNNER: Any = None
 # protocol-bound (fix round 4, C2): the payload that empties the scratch tmp as the sandbox user. pytest 9.2.0 makes
 # its basetemp, `pytest-of-<user>` and every `mktemp` folder with `mkdir(mode=0o700)` (`_pytest/tmpdir.py:141, 162,
 # 198, 208, 212`), so `--basetemp` cannot avoid it; on Windows CPython 3.12.10 that mode gives an owner-only protected
-# DACL (CVE-2024-4030 fix; documented, note pending), which only the owning sandbox user can list and remove. A link or junction is
-# removed as an entry, never entered; the exit code is 1 when anything is left.
+# DACL (CVE-2024-4030 fix; documented, note pending), which only the owning sandbox user can list and remove.
+# Review 6 F1: link-ness comes from `os.lstat` only (`S_ISLNK`, or any Windows reparse point through
+# `st_file_attributes`; `DirEntry.is_junction` is 3.12+ and misses other reparse kinds), so it holds on the 3.11
+# floor. A link is removed as an entry and never entered; only a plain folder is recursed into; a read-only file is
+# made writable only when it has one link (a hard link's other names keep their mode); the root itself must be a
+# plain folder. The exit code is 1 when anything is left.
 SCRATCH_CLEAN_CODE = """\
 import os, stat, sys
 left = 0
+def linked(st):
+    flags = getattr(st, "st_file_attributes", 0)
+    return stat.S_ISLNK(st.st_mode) or bool(flags & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+def drop_link(path):
+    try:
+        os.unlink(path)
+    except OSError:
+        os.rmdir(path)
 def clear(path):
     global left
     with os.scandir(path) as found:
-        entries = list(found)
-    for e in entries:
+        names = [e.path for e in found]
+    for p in names:
         try:
-            if e.is_symlink() or getattr(e, "is_junction", lambda: False)():
-                try:
-                    os.unlink(e.path)
-                except OSError:
-                    os.rmdir(e.path)
-            elif e.is_dir(follow_symlinks=False):
-                clear(e.path)
-                os.rmdir(e.path)
+            st = os.lstat(p)
+            if linked(st):
+                drop_link(p)
+            elif stat.S_ISDIR(st.st_mode):
+                clear(p)
+                os.rmdir(p)
             else:
                 try:
-                    os.unlink(e.path)
+                    os.unlink(p)
                 except PermissionError:
-                    os.chmod(e.path, stat.S_IWRITE)
-                    os.unlink(e.path)
+                    if st.st_nlink != 1:
+                        raise
+                    os.chmod(p, stat.S_IWRITE)
+                    os.unlink(p)
         except OSError:
             left += 1
 try:
-    clear(sys.argv[2])
+    top = os.lstat(sys.argv[2])
+    if linked(top) or not stat.S_ISDIR(top.st_mode):
+        left += 1
+    else:
+        clear(sys.argv[2])
 except OSError:
     left += 1
 print(f"scratch tmp entries left: {left}")
@@ -3161,25 +3193,32 @@ sys.exit(1 if left else 0)
 # protocol-bound (C2): the `-c` loader of SCRATCH_CLEAN_CODE, passed as hex in argv[1]: no newline or quote has to
 # survive the Windows command-line quoting of the host and of `codex sandbox`
 SCRATCH_CLEAN_LOADER = "import sys;exec(bytes.fromhex(sys.argv[1]).decode())"
+# artifact-bound (review 6 F5): the job-folder log of the cleanup launch, `NNN` + this suffix
+SCRATCH_CLEAN_LOG = ".scratch-clean.log"
+# safety-bound (review 6 F5): characters of the cleanup's untrusted output quoted in a problem line (a report
+# bound, never a payload budget)
+SCRATCH_CLEAN_SAID = 200
 
 
 def clean_tmp_in_sandbox(
     cfg: dict[str, Any], root: Path, wt: Path, job_dir: Path, number: int, ctx: dict[str, Any]
-) -> list[str]:
+) -> tuple[list[str], str | None]:
     """Fix round 4 (live wave 1, C2): empty the scratch tmp as the cycle's last sandboxed launch, so the sandbox
     user that created a `0o700` folder removes it (T3: the host's `clean_scratch` got WinError 5 on
     `pytest-of-ADMIN`). The admitted prefix and interpreter pin, rechecked first (X5); a relinked tmp is never
     cleaned (D15). The host's `clean_scratch` still runs afterwards, and a leftover still fails the turn. Returns
-    problems; an error of the launch itself propagates to the caller."""
+    (problems, containment of the launch or None when none ran); an error of the launch itself propagates.
+    The bound is `test_timeout_seconds` (review 6, Sonnet P3): the configured bound of one sandboxed launch of this
+    cycle, which pays the same sandbox start; a separate source constant would be a hidden deployment value."""
     env, launch = ctx["env"], ctx["launch"]
     tmp = Path(env["TEMP"])
     if ctx["tmp_identity"] is None or _identity(tmp) != ctx["tmp_identity"]:
-        return [f"the scratch tmp {tmp} was relinked or replaced; not cleaned in the sandbox"]
+        return [f"the scratch tmp {tmp} was relinked or replaced; not cleaned in the sandbox"], None
     recheck_launch(cfg, root, ctx["cx"], wt, launch)
     code = SCRATCH_CLEAN_CODE.encode("ascii").hex()
     payload = [launch["interpreter"]["path"], "-B", "-I", "-S", "-c", SCRATCH_CLEAN_LOADER]
     argv = [*launch["prefix"], "--", *payload, code, str(tmp)]
-    out = job_dir / f"{number:03d}.scratch-clean.log"
+    out = job_dir / f"{number:03d}{SCRATCH_CLEAN_LOG}"
     with out.open("wb") as sink:
         # D13: started in the root; the sandbox `-C` is the worktree
         rc, timed_out, containment = (SCRATCH_RUNNER or run_contained)(
@@ -3187,13 +3226,13 @@ def clean_tmp_in_sandbox(
         )
     problems: list[str] = []
     if rc != 0 or timed_out:
-        said = CONTROL_CHARS.sub("", tail_text(out)[-200:]).strip()
+        said = CONTROL_CHARS.sub("", tail_text(out)[-SCRATCH_CLEAN_SAID:]).strip()
         problems.append(
             f"scratch cleanup in the sandbox failed (rc {rc}, timed out {timed_out}): {said}"
         )
     if containment not in ("job_empty", "proven"):
         problems.append(f"scratch cleanup containment {containment} (a defect)")
-    return problems
+    return problems, containment
 
 
 def test_cycle(
@@ -3322,12 +3361,28 @@ def test_cycle(
     # C2: the last sandboxed launch of the cycle, after any outcome but an interrupt
     if sandboxed_env:
         try:
-            problems += clean_tmp_in_sandbox(cfg, root, wt, job_dir, number, sandboxed_env)
+            found, cleanup_state = clean_tmp_in_sandbox(
+                cfg, root, wt, job_dir, number, sandboxed_env
+            )
+            problems += found
+            # review 6 F3: a returned drain failure; `send` refuses
+            if cleanup_state == DRAIN_STATE:
+                record["containment"] = DRAIN_STATE
         except (SystemExit, OSError, ValueError) as exc:
             problems.append(f"scratch cleanup in the sandbox refused: {exc}")
             if drain_noted(exc):  # DR4-F1: `send` refuses after it
                 record["containment"] = DRAIN_STATE
                 problems.append(f"scratch cleanup containment {DRAIN_STATE} (a defect)")
+        except BaseException as exc:
+            # review 6 F3, as the steps above: an interrupt whose drain failed still leaves the refusing record
+            if drain_noted(exc):
+                record.update(
+                    containment=DRAIN_STATE, problems=[f"interrupted: {type(exc).__name__}"]
+                )
+                (job_dir / f"{number:03d}.tests.json").write_text(
+                    json.dumps({**record, "steps": []}, indent=1), encoding="utf-8"
+                )
+            raise
     if before is not None:  # always, also after a refusal mid-cycle (F6)
         problems += manifest_drift(before, wt, cfg["write_protected_names"])
     passed = not problems and bool(record["steps"]) and all(s["rc"] == 0 for s in record["steps"])

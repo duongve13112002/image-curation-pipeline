@@ -139,6 +139,7 @@ class Build:
         monkeypatch.setattr(ab, "SANDBOX_RUNNER", sandbox_double(self.sandbox), raising=False)
         self.scratch_runs: list[list[str]] = []
         self.scratch_rc: int | None = None  # None: the payload's own exit code
+        self.scratch_state = "proven"  # the containment the double reports
         monkeypatch.setattr(ab, "SCRATCH_RUNNER", self.scratch_double, raising=False)
         tested = cb.load_codex_config(self.cx.config)["runtime"]["tested_codex_version"]
 
@@ -165,6 +166,8 @@ class Build:
         """TEST DOUBLE of the sandboxed scratch cleanup launch (fix round 4, C2): no Codex sandbox; the payload
         after the prefix's `--` runs unsandboxed under this interpreter, so its real removal code runs."""
         self.scratch_runs.append(list(argv))
+        # review 6 F5: the cleanup launch is bounded by the configured test timeout
+        assert timeout == self.w.cfg["test_timeout_seconds"], timeout
         payload = argv[argv.index("--") + 1 :]
         done = subprocess.run(
             [sys.executable, *payload[1:]],
@@ -173,7 +176,8 @@ class Build:
             timeout=timeout,
             check=False,
         )
-        return (done.returncode if self.scratch_rc is None else self.scratch_rc), False, "proven"
+        rc = done.returncode if self.scratch_rc is None else self.scratch_rc
+        return rc, False, self.scratch_state
 
     def turn(self, calls: list[dict[str, Any]] | None = None, number: int = 1) -> int:
         return int(self.w.turn({"calls": calls or [], "response": "done"}, number))
