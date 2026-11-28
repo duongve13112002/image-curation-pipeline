@@ -52,6 +52,7 @@ class CalSettings:
     tolerance: float
     cv_folds: int
     isotonic_min_per_class: int
+    isotonic_min_block_rows: int  # T-KWFIX: no isotonic level rests on fewer rows (a smaller block is pooled)
     reliability_bins: int
     bootstrap_resamples: int
     ece_max: float
@@ -95,6 +96,9 @@ class CalSettings:
     # joined through (`input.folder_mode.keyword_compare`, read only when a file is named)
     user_verdicts_file: str | None = None
     keyword_compare: Compare | None = None
+    # T-KWREFIT (decisions 552, 561): `fit.vlm_label_exclusions.file`, read for the VLM fit (block required, null = none).
+    # In `view()` only when named (with the comparison); the table's report (name, digest, use) also enters the VLM job digest
+    vlm_label_exclusions_file: str | None = None
     # T-REFFALLBACK (decision 292): `router.reference.features` and `.artifact`, read only for the router fit; None: the
     # block is absent (references off), and the view keeps the stage hashes of a profile without it
     reference_features: tuple[str, ...] | None = None
@@ -226,9 +230,13 @@ class CalSettings:
                 if problem is not None:
                     held_vlm_problems.append((key, problem))
         user_file = _user_verdicts_file(fit)
+        exclusions_file = _exclusions_file(fit) if vlm else None
         return cls(
             user_verdicts_file=user_file,
-            keyword_compare=_verdict_compare(values) if user_file is not None else None,
+            vlm_label_exclusions_file=exclusions_file,
+            keyword_compare=_verdict_compare(values)
+            if user_file is not None or exclusions_file is not None
+            else None,
             held_present_p_min=held_present,
             held_present_problem=present_problem,
             held_absent_p_max=held_absent,
@@ -248,6 +256,7 @@ class CalSettings:
             tolerance=_number(cal, where, "tolerance", lambda v: v > 0, "a number above 0"),
             cv_folds=_int(cal, where, "cv_folds", 2),
             isotonic_min_per_class=_int(cal, where, "isotonic_min_per_class", 1),
+            isotonic_min_block_rows=_int(cal, where, "isotonic_min_block_rows", 1),
             reliability_bins=_int(cal, where, "reliability_bins", 2),
             bootstrap_resamples=_int(cal, where, "bootstrap_resamples", 1),
             ece_max=fraction(cal, where, "ece_max"),
@@ -306,6 +315,7 @@ class CalSettings:
             not in (
                 "user_verdicts_file",
                 "keyword_compare",
+                "vlm_label_exclusions_file",
                 "reference_ann",
                 "reference_features",
                 "reference_artifact",
@@ -332,6 +342,12 @@ class CalSettings:
             out["reference"] = {
                 "features": list(self.reference_features),
                 "artifact": self.reference_artifact,
+            }
+        # T-KWREFIT: only when a table is named, so a profile at `file: null` keeps its stage hashes
+        if self.vlm_label_exclusions_file is not None and self.keyword_compare is not None:
+            out["vlm_label_exclusions"] = {
+                "file": self.vlm_label_exclusions_file,
+                "keyword_compare": [self.keyword_compare.normalization, self.keyword_compare.case_fold],
             }
         if self.user_verdicts_file is not None and self.keyword_compare is not None:
             out["user_verdicts"] = {
@@ -440,6 +456,19 @@ def _user_verdicts_file(fit: Mapping[str, Any]) -> str | None:
     if block["file"] is None:
         return None
     return _plain_name(block, "fit.user_verdicts", "file")
+
+
+def _exclusions_file(fit: Mapping[str, Any]) -> str | None:
+    """`fit.vlm_label_exclusions.file`: a plain name of the exclusion table under the data root, or null (none). The block
+    is required (never defaulted): a profile that leaves it out is refused."""
+    from .settings import _bad
+
+    block = _get(fit, "fit", "vlm_label_exclusions")
+    if not isinstance(block, Mapping) or set(block) != {"file"}:
+        raise _bad("fit.vlm_label_exclusions", f"must hold exactly `file`, got {block!r}")
+    if block["file"] is None:
+        return None
+    return _plain_name(block, "fit.vlm_label_exclusions", "file")
 
 
 def _verdict_compare(values: Mapping[str, Any]) -> Compare:

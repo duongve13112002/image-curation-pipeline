@@ -172,11 +172,11 @@ def test_changing_a_key_changes_its_owner_stage_input_and_no_other_stage(variant
     for path, value in leaves:
         changed = _with_leaf(variant, path, _changed(value))
         # Operational clocks are validated by CORE and change only the full profile identity; an inert key that
-        # `hashed_values` leaves out before and after the change (T-032: a probe key while the probe is off) moves none
+        # `hashed_values` leaves out before and after the change (T-032: a probe key while the probe is off) moves none.
+        # T-GPUSTART: the GPU worker lifecycle bounds are operational clocks too (`reads.UNHASHED_CLOCKS`)
         owners = (
             set()
-            if path in ("runtime.teardown_timeout_s", "storage.map_timeout_s")
-            or _left_out_of_hashes(variant, changed, path)
+            if path in reads.UNHASHED_CLOCKS or _left_out_of_hashes(variant, changed, path)
             else reads.readers(path, variant.values)
         )
         after = changed.stage_hash_inputs()

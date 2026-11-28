@@ -1,0 +1,26 @@
+# T-GPUSTART section 5 measurement overlay (decisions 517, 520, 521; PM decision pending user review). MEASUREMENT RUN
+# ONLY, never a dev value: every GPU worker bound is an explicit generous 30 s (decision 502 precedent) so no sample is
+# cut off; the run records `PassReport.durations` (start_s, ready_s, graceful_exit_s, reap_s, vram_return_s) and the
+# evidence report `runs/gpustart/measure.md` derives the dev values from them (decision 445 rule). Not measured here.
+schema_version: 1
+extends: curation.dev.e2elarge.smoke.yaml
+status: ready
+purpose: smoke
+
+storage:
+  data_root: data/gpustart-measure/work   # own root: nothing resumes from another run
+  scratch:
+    path: .tmp/gpustart-measure-scratch
+
+runtime:
+  resume: false                 # every run redoes S2 and S3 with fresh workers (docs/execution.md, `runtime.resume`)
+  teardown_timeout_s: 30        # generous for the measurement only (decision 502 precedent)
+  vram_check: {poll_s: 0.5}     # VRAM return resolution of `vram_return_s` (the dev profile polls every 10 s)
+
+gpu_pass:
+  worker_stop_s: 30
+  worker_start_timeout_s: 30
+  worker_exit_timeout_s: 30
+
+concepts:
+  run: {worker_stop_s: 30, worker_start_timeout_s: 30, worker_exit_timeout_s: 30}

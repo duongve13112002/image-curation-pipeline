@@ -124,6 +124,10 @@ def copy_script(checkout: Path) -> ModuleType:
     (folder / "test_slot.py").write_text(
         (TOOLS / "test_slot.py").read_text(encoding="utf-8"), encoding="utf-8"
     )
+    (folder / "hooks").mkdir(exist_ok=True)  # the shared launch-flag helper test_slot.py loads
+    (folder / "hooks" / "no_window.py").write_text(
+        (TOOLS / "hooks" / "no_window.py").read_text(encoding="utf-8"), encoding="utf-8"
+    )
     return load_copy(folder / "test_slot.py")
 
 

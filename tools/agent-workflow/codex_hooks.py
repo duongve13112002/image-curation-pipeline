@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import errno
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -19,6 +20,20 @@ import uuid
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
+
+
+def _load_no_window() -> Any:
+    """hooks/no_window.py, the shared hidden-console `creationflags` (decision 562); loaded by path."""
+    path = Path(__file__).resolve().parent / "hooks" / "no_window.py"
+    spec = importlib.util.spec_from_file_location("no_window", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+no_window = _load_no_window()
 
 # Protocol names, not deployment defaults. Unknown names never broaden admission.
 DISABLED_FEATURES = frozenset(
@@ -90,6 +105,8 @@ TRUST_FILES = (
     "hooks/shell_targets.py",
     "hooks/guard_config.py",
     "hooks/tool_health.py",
+    # run at import by codex_hooks.py, tool_guard.py, shell_targets.py and tool_health.py (T-NOWIN fix round 1)
+    "hooks/no_window.py",
 )
 
 
@@ -400,10 +417,15 @@ def prepare(worker: Mapping[str, Any]) -> Path:
 
 
 def check_version(
-    cx: Mapping[str, Any], env: Mapping[str, str], runner: Any = subprocess.run
+    cx: Mapping[str, Any],
+    env: Mapping[str, str],
+    runner: Any = subprocess.run,
+    cwd: Path | None = None,
 ) -> None:
+    """`cwd` (the agy test runner passes the root, T-AGYBUILD2 D13') is the query's process cwd; None inherits."""
     expected = cx["tested_codex_version"]
     help_text = "PM must pass tools/agent-workflow/codex_hook_probe.py on the host before updating tested_codex_version"
+    where = {} if cwd is None else {"cwd": str(cwd)}
     try:
         result = runner(
             [*cx["command"], "--version"],
@@ -412,6 +434,8 @@ def check_version(
             text=True,
             timeout=cx["check_timeout_seconds"],
             check=False,
+            creationflags=no_window.creationflags(),
+            **where,
         )
         actual = result.stdout.strip()
         if result.returncode != 0 or actual != "codex-cli " + expected:

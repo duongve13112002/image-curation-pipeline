@@ -44,6 +44,7 @@ def cal_values(**overrides: Any) -> dict[str, Any]:
                 "tolerance": 1e-8,
                 "cv_folds": 3,
                 "isotonic_min_per_class": 20,
+                "isotonic_min_block_rows": 1,
                 "reliability_bins": 5,
                 "bootstrap_resamples": 50,
                 "ece_max": 0.2,
@@ -52,6 +53,7 @@ def cal_values(**overrides: Any) -> dict[str, Any]:
             "vlm_artifact": "vlm_fitted.json",  # T-VLMKINDS: the fit's output, never the collection file below
             "vlm_runs": [{"id": "main", "data_root": None, "chunk_set": None}],
             "keyword_labels": {"cross_concept_rows": "keep"},
+            "vlm_label_exclusions": {"file": None},  # T-KWREFIT: the example profile's value
         },
         "router": {
             "calibrator": {

@@ -40,6 +40,8 @@ def _other(dotted: str, value: Any) -> Any:
         return next(m for m in METHODS if m != value)
     if dotted == "fit.keyword_labels.cross_concept_rows":  # an enum: any other text is refused
         return "drop" if value == "keep" else "keep"
+    if dotted == "fit.vlm_label_exclusions.file":  # T-KWREFIT: null (none) -> a named table
+        return "kw_exclusions"
     if dotted == "fit.vlm_runs":  # a list that may not be empty: add a second run instead of removing one
         return [*value, {"id": "extra", "data_root": "data/other", "chunk_set": None}]
     if isinstance(value, bool):  # T-REFINFO B5: `router.candidates.reference_ann`
@@ -66,6 +68,10 @@ def test_every_value_the_settings_read_changes_the_hashed_view(dotted: str) -> N
     block: dict[str, Any] = {}
     if dotted == "router.candidates.reference_ann":
         block = {"router.reference": {"features": ["z", "ref_max_z"], "artifact": "router_ref.json"}}
+    if dotted == "fit.vlm_label_exclusions.file":  # a named table is joined through the keyword comparison
+        block = {
+            "input": {"folder_mode": {"keyword_compare": {"unicode_normalization": "NFC", "case_fold": True}}}
+        }
     changed = cal_settings(**{dotted: _other(dotted, current)}, **block)
     assert changed.view() != cal_settings(**block).view(), f"{dotted} is read but not hashed"
 
@@ -80,6 +86,7 @@ def test_the_view_holds_every_field_and_nothing_else() -> None:
     optional = {
         "user_verdicts_file",
         "keyword_compare",
+        "vlm_label_exclusions_file",  # T-KWREFIT: as `vlm_label_exclusions`, only when a table is named
         "reference_ann",
         "reference_features",
         "reference_artifact",

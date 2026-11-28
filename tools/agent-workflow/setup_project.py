@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import filecmp
+import importlib.util
 import json
 import os
 import re
@@ -29,7 +30,21 @@ import subprocess
 import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Any
 
+
+def _load_no_window() -> Any:
+    """hooks/no_window.py, the shared hidden-console `creationflags` (decision 562); loaded by path."""
+    path = Path(__file__).resolve().parent / "hooks" / "no_window.py"
+    spec = importlib.util.spec_from_file_location("no_window", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+no_window = _load_no_window()
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import project_config  # noqa: E402
@@ -308,6 +323,7 @@ def _cli_version(cli: str) -> tuple[str, str]:
             timeout=CLI_TIMEOUT_SECONDS,
             check=False,
             stdin=subprocess.DEVNULL,
+            creationflags=no_window.creationflags(),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return "error", type(exc).__name__
@@ -583,6 +599,7 @@ def tracked_text_files(root: Path) -> list[Path]:
             capture_output=True,
             timeout=30,
             check=False,
+            creationflags=no_window.creationflags(),
         )
         if proc.returncode == 0:
             files = [root / p for p in proc.stdout.decode("utf-8").split("\0") if p]

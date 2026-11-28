@@ -88,7 +88,10 @@ RULE_REVISIONS: dict[str, int] = {
     # router 6 = T-P3BATCH2 item 6: the artifact `identity.reference_ann` is recorded when the toggle is on
     "router": 6,
     "external": 1,  # T-CANDEXT: the frozen-head external fit of the candidate-strong cut (external.py)
-    "vlm": 1,
+    # vlm 2 = T-KWFIX: isotonic blocks below `fit.calibration.isotonic_min_block_rows` pooled, a gap holds its neighbours'
+    # pooled level (no ramp), and the `vlm_isotonic_blocks` evidence
+    # vlm 3 = T-KWREFIT: keyword rows named by `fit.vlm_label_exclusions.file` are left out (decisions 552, 561)
+    "vlm": 3,
 }
 RESULTS_FILE = "results.json"
 
@@ -237,6 +240,8 @@ def run_experiments(
             }
             if "user_verdicts" in info:
                 vlm_digest["user_verdicts"] = info["user_verdicts"]
+            if "vlm_label_exclusions" in info:  # T-KWREFIT: which table (name, digest) left which rows out
+                vlm_digest["vlm_label_exclusions"] = info["vlm_label_exclusions"]
             cal_jobs.append(("vlm", vlm_digest, lambda: fit_vlm(cs, vrows, roles, info)))
     if (inputs.soft is None and inputs.defect is None) != (soft_settings is None):
         raise FitError("the silver data and the soft settings are given together or not at all")

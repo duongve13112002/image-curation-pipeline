@@ -335,10 +335,12 @@ def test_run_fit_hands_the_vlm_fit_the_overlay_view_not_the_profile_file(
 
 # ---- the stage hash --------------------------------------------------------------------------------------------------------
 # Digests of `CalSettings.view()` on the base commit d7f93c5 for the default `cal_values()`: an unheld VLM band leaves them.
+# T-KWFIX re-pin (was 4b0d51fa..., e5eb58b9..., cf07f4bb...): the new `fit.calibration.isotonic_min_block_rows` field;
+# every `fit.calibration` solver field is in every view, as `isotonic_min_per_class` already was
 VIEW_DIGEST = {
-    "vlm_only": "4b0d51fa8e60f5ccd1939094206d7809565672e7d39a7ce589d882c5696cfeb6",
-    "router_only": "e5eb58b923b1e5ef372ab33035d6126e42e0cff6b48340008e34f819f39a4132",
-    "both": "cf07f4bb2d6bec6867972718ba6c5a2f86bb375fd9133c7c3394dbf6b5593200",
+    "vlm_only": "f214a38f122592c633e5d6c064accdd07aa4e17e7211469819c7e480ccf2ec9a",
+    "router_only": "0faecd245202aa46154c3ae6db2ae96ddccb23ffb2a914bd13e9704322079209",
+    "both": "7eb3c8a194cb58491a337764ce5cf81cf13ef0eede1c80c711ab6841ccd55640",
 }
 
 
@@ -444,7 +446,13 @@ CALIBRATION_KEYS = [
 
 
 VLM_ARTIFACT = "vlm_fitted.json"  # the artifact the base commit writes (`vlm.stage.calibration_artifact` of the test profile)
-CALIBRATION_TABLES = ["reliability_vlm_test", "vlm_calibration_keys", "vlm_kind_balance"]
+# T-KWFIX: + `vlm_isotonic_blocks`, the dev levels of every offered isotonic map
+CALIBRATION_TABLES = [
+    "reliability_vlm_test",
+    "vlm_calibration_keys",
+    "vlm_isotonic_blocks",
+    "vlm_kind_balance",
+]
 REQUEST_KINDS = ["candidate", "keyword", "own"]  # one calibration entry per request kind of the seeded world
 
 

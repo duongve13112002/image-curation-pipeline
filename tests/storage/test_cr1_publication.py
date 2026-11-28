@@ -15,6 +15,7 @@ import pytest
 
 from curation import cancel
 from curation.concepts.schedule import Execution, Node, run_nodes
+from curation.gpu_pass.bounds import WorkerBounds
 from curation.gpu_pass.channel import ResultChannel
 from curation.gpu_pass.errors import GpuPassError
 from curation.gpu_pass.run import PassReport, _finish_stage
@@ -57,7 +58,15 @@ def test_abandoned_parent_cannot_publish(tmp_path: Path) -> None:
         vram_check=SimpleNamespace(after_must_match_baseline=False),
     )
     run = SimpleNamespace(
-        overlap=True, worker_stop_s=short, parent_threads=1, compute="cpu", shard_timeout_s=10
+        overlap=True,
+        worker_stop_s=short,
+        parent_threads=1,
+        compute="cpu",
+        shard_timeout_s=10,
+        worker_start_timeout_s=short,
+        worker_exit_timeout_s=short,  # T-GPUSTART test-only bounds
+        # `RunSettings.bounds` (R2-5)
+        bounds=lambda teardown_s: WorkerBounds(short, short, short, teardown_s),
     )
     report = SimpleNamespace(executions=[])
     ex = Execution(
@@ -168,12 +177,13 @@ def test_teardown_keeps_done_once() -> None:
 
     raw = Tail()
     raw.put(("done", 0, ShardResult("test-shard", "s", 0, attempt_id="a" * 32)))
-    results = ResultChannel(raw, 0.05, 0.2)
+    results = ResultChannel(raw, WorkerBounds(0.2, 0.05, 0.2, 0.2))  # test-only bounds
     launcher = SimpleNamespace(close_queue=lambda raw: None)
     report = PassReport("test")
     try:
         with pytest.raises(GpuPassError, match="unsettled worker result drain"):
-            _finish_stage([], results, cast(Any, launcher), report, time.monotonic() + 0.2)
+            # the stage entry (T-GPUSTART fix round 1 W2): graceful = entry + stop_s = now, deadline = now + exit_s
+            _finish_stage([], results, cast(Any, launcher), report, time.monotonic() - 0.05)
         assert entered.is_set() and not results.items and not results.reader_done.is_set()
         assert [(r.shard_id, r.attempt_id) for r in report.shards] == [("test-shard", "a" * 32)]
     finally:
@@ -212,7 +222,15 @@ def test_losing_parent_formatter_is_disposable(tmp_path: Path) -> None:
         vram_check=SimpleNamespace(after_must_match_baseline=False),
     )
     run = SimpleNamespace(
-        overlap=True, worker_stop_s=short, parent_threads=2, compute="cpu", shard_timeout_s=10
+        overlap=True,
+        worker_stop_s=short,
+        parent_threads=2,
+        compute="cpu",
+        shard_timeout_s=10,
+        worker_start_timeout_s=short,
+        worker_exit_timeout_s=short,  # T-GPUSTART test-only bounds
+        # `RunSettings.bounds` (R2-5)
+        bounds=lambda teardown_s: WorkerBounds(short, short, short, teardown_s),
     )
     report = SimpleNamespace(executions=[])
     ex = Execution(

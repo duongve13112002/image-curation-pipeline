@@ -130,7 +130,13 @@ Popen = Callable[[list[str]], SamplerProcess]
 
 def _popen(argv: list[str]) -> SamplerProcess:
     return subprocess.Popen(  # noqa: S603 - fixed argv, no shell
-        argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, text=True
+        argv,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        stdin=subprocess.DEVNULL,
+        text=True,
+        creationflags=cancel.spawn_flags(),  # R2-3: no console Ctrl-C reaches the sampler
+        start_new_session=cancel.new_session(),  # the same on POSIX (R2-P3-1)
     )
 
 
@@ -209,6 +215,10 @@ class UtilizationSampler:
     early_exit: int | None = None  # the return code when the child had exited before `stop` (never expected)
 
     teardown_timeout_s: float | None = None
+    # T-GPUSTART (decision 520): the stage start key (`gpu_pass.worker_start_timeout_s`) bounds the spawn from
+    # admission. The pass always sets it from the validated profile (`run._make_sampler`); left None (the direct
+    # component API, tests) the spawn keeps its pre-T-GPUSTART bound, admission + `teardown_timeout_s`
+    start_timeout_s: float | None = None
     _command: ExternalCommand | None = None
     _sealed: ExternalSnapshot | None = None
     _stop_deadline: float | None = None
@@ -271,7 +281,7 @@ class UtilizationSampler:
         self._command = command
         popen = self.popen
         command.start(argv[0], lambda: popen(external_argv(argv)))
-        command.wait_started(self.teardown_timeout_s)
+        command.wait_started(self.teardown_timeout_s, start_s=self.start_timeout_s)
         self.pid = command.snapshot(0.0).pid
 
     @property
@@ -293,6 +303,9 @@ class UtilizationSampler:
         command = self._command
         if command is None or self._sealed is not None:
             return
+        # T-GPUSTART fix round 1 (W7, R2-2): an explicit deadline is the owner's (the stage's CPU tail) and is never
+        # re-clamped to an expired stop + C; without one the stop-relative CPU clock bounds the stop
+        stop_interval = None if deadline is not None else self.teardown_timeout_s
         if deadline is None:
             assert self.teardown_timeout_s is not None
             now = time.monotonic()
@@ -305,7 +318,7 @@ class UtilizationSampler:
                 command.limit_status(deadline)
                 command.kill()
             deadline = self._stop_deadline
-        command.wait(deadline, finish_after_error=True, stop_interval=self.teardown_timeout_s)
+        command.wait(deadline, finish_after_error=True, stop_interval=stop_interval)
         with cancel.publications:
             if self._sealed is not None:
                 return

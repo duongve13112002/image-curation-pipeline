@@ -31,13 +31,20 @@ PINNED = {
 # the user's credential file names and, since T-VLMCAL (decision 513), `vlm.stage.calibration_use` and
 # `calibration_sha256`; measured after T-VLMCAL with `config_hash()` (`.tmp/T-VLMCAL/pins.py`). T-032 (decision 461)
 # adds the probe keys, which every shipped profile holds disabled, so `hashed_values` leaves them out and these values
-# do not move (fix round 1, RV2-2).
+# do not move (fix round 1, RV2-2). T-KWFIX added `fit.calibration.isotonic_min_block_rows` in the example (all four
+# inherit it); T-GPUSTART (decisions 520, 521, 527) added the four GPU worker lifecycle keys (measured dev values in the
+# dev family). The merge of main a804c232 into T-GPUSTART re-measured every row (both key groups present) with
+# `python -B -m curation.profile <file> --project-root .`. The legacy pin below still holds once the later key groups
+# are removed (no other value moved). T-KWREFIT added `fit.vlm_label_exclusions` in the example (all four inherit it; was
+# 39cb0283..., c5f1cac2..., 3813344d..., e18b914c...; with only that key removed the old values come back,
+# `.tmp/T-KWREFIT/pins2.py`).
 WITH_CLOCKS = {
-    "configs/curation.example.yaml": "sha256:132f058a07e65e6ee945751754c57a24f78f3043498b9347a2299d6db51adbc1",
-    "configs/curation.dev.example.yaml": "sha256:d0bb897d09ded5bfe4ad53da1dacf9db9d1d8855396f9fed844ec0b060bfa641",
-    "configs/curation.server.proposal.yaml": "sha256:f893c56e5f13948373c500f632e3b6b376633c04b5b86e13952c34d5cf47ebf8",
-    "configs/curation.dev.e2elarge.yaml": "sha256:e809b17f3e328391bed8562fa5bbc75cfbd659497c8b8cf1eb83738c206e5382",
+    "configs/curation.example.yaml": "sha256:64b34ad6f0e32b4b926910af50af5daf463fa2dadb8edd57865331440ef93203",
+    "configs/curation.dev.example.yaml": "sha256:f7cf4b066c36df426697604ff9a01a70ecf745db642706a29b418ae20c5f75e5",
+    "configs/curation.server.proposal.yaml": "sha256:7146a752dcdccdd0577922942017e7e7427aa32a5f0f1a7aaf75a7c2c794f294",
+    "configs/curation.dev.e2elarge.yaml": "sha256:ec5e6b029af05a1430f207960effe61751e0758e8f02ad28c80a5beb225fd21f",
 }
+GPU_LIFECYCLE = (("gpu_pass",), ("concepts", "run"))  # T-GPUSTART: blocks holding the two new keys each
 # T-032: the keys added after 4abaf2a; with the probe off none of them reaches a hash
 LATER_KEYS = (
     ("concepts", "probe"),
@@ -92,6 +99,11 @@ def test_a_shipped_profile_is_eager_and_keeps_its_hash(name: str) -> None:
     assert config.config_hash() == WITH_CLOCKS[name]
     legacy = thaw(hashed_values(config.values))
     del legacy["runtime"]["teardown_timeout_s"], legacy["storage"]["map_timeout_s"]
+    for block in GPU_LIFECYCLE:
+        node = legacy
+        for part in block:
+            node = node[part]
+        del node["worker_start_timeout_s"], node["worker_exit_timeout_s"]
     for *parents, leaf in LATER_KEYS:
         node = legacy
         for part in parents:
@@ -99,6 +111,8 @@ def test_a_shipped_profile_is_eager_and_keeps_its_hash(name: str) -> None:
         assert leaf not in node
     # T-VLMCAL keys came after the 4abaf2a pins; any other change still moves PINNED
     del legacy["vlm"]["stage"]["calibration_use"], legacy["vlm"]["stage"]["calibration_sha256"]
+    del legacy["fit"]["calibration"]["isotonic_min_block_rows"]  # T-KWFIX (decision 545), after the pins too
+    del legacy["fit"]["vlm_label_exclusions"]  # T-KWREFIT (decision 561), after the pins too
     _restore_pre_480(legacy, name)
     assert "sha256:" + hashlib.sha256(canonical_bytes(legacy)).hexdigest() == PINNED[name]
 

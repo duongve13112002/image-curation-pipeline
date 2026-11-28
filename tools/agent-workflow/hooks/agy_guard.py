@@ -26,6 +26,7 @@ outside the job that swaps a path between the check and the use is not stopped; 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -33,28 +34,58 @@ import re
 import stat
 import sys
 import threading
+import time
 import uuid
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 POLICY_SCHEMA = 1  # artifact-bound: the policy file version written by agy_backend
+# protocol-bound (T-AGYBUILD2 D19, DR4-F1): suffixes the Windows loader or the CreateProcess search pick from agy's
+# start folder; the same floor as `agy_backend.LOADER_SUFFIX_FLOOR`
+LOADER_SUFFIX_FLOOR = (".dll", ".exe", ".com", ".bat", ".cmd", ".local", ".manifest")
 MAX_INPUT_BYTES = (
     4 * 1024 * 1024
 )  # bound: a hook input larger than this is denied unread (write_file carries content)
 MAX_PATH_CHARS = 4096  # bound: longer paths are denied
 MAX_COMMAND_CHARS = 4096  # bound: longer command lines are denied
+# protocol-bound (parser limit; review 6 F5): a longer call id is denied, and the tool name a receipt binds is cut
+# to it (a longer name then differs from the stream's and fails the turn, never passes)
+MAX_CALL_FIELD = 200
 MAX_LINE_NUMBER = (
     2**31 - 1
 )  # bound: a larger read_file StartLine/EndLine is denied (parser limit, no config exists)
 # protocol-bound: tool names and argument keys measured on agy 1.5.16 (required, optional). Anything else is denied.
 # read_file `StartLine` and `{StartLine, EndLine}`: paged reads of files over 800 lines (peer AGY-1 live jobs
 # agy1-carbon-1/2, Gemini 4 Carbon); a page selects lines of a file the path check already allowed.
+# Fix round 1 (G1, note N215): `agy.exe` 1.5.16 struct tags add `Target` (required), `Replacement`, `Append`, and
+# the model-reported `ByteOffset`; `BypassSandbox`, `IsDaemon` and `NotificationTimeoutSeconds` are hidden from the
+# model (`jsonschema:"-"`) and stay denied as unknown keys. Every receipt records the key names (`arg_keys`).
 TOOL_ARGS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
-    "read_file": (frozenset({"Path"}), frozenset({"StartLine", "EndLine"})),
-    "write_file": (frozenset({"Path", "Content"}), frozenset({"Overwrite"})),
+    "read_file": (frozenset({"Path"}), frozenset({"StartLine", "EndLine", "ByteOffset"})),
+    "write_file": (frozenset({"Path", "Content"}), frozenset({"Overwrite", "Append"})),
     "run_command": (frozenset({"CommandLine"}), frozenset({"WaitMsBeforeAsync", "toolSummary"})),
+    "edit_file": (frozenset({"Path"}), frozenset({"Target", "Replacement"})),
+    "update_steps": (frozenset({"steps"}), frozenset()),
 }
+# protocol-bound: `update_steps.steps` `jsonschema:"required,maxItems=12"` (agy.exe 1.5.16)
+MAX_STEPS = 12
+# protocol-bound: Win32 constants (winnt.h JOBOBJECTINFOCLASS, process access right); bound: Job members listed
+JOB_OBJECT_BASIC_PROCESS_ID_LIST = 3
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+MAX_JOB_PIDS = 4096
+# safety-bound: the path separators of this host. POSIX treats `\` as a name character, so a raw `/ws\x` names a
+# sibling of `/ws`; splitting it as a separator would check `/ws/x` instead (F3). On POSIX a `\` is denied.
+PATH_SEPARATORS = "\\/" if os.name == "nt" else "/"
+PATHLESS = frozenset(
+    {"update_steps"}
+)  # protocol-bound: a plan display, no path or command; binds its own name
+POLICY_TOOLS = (
+    "read_file",
+    "write_file",
+    "edit_file",
+    "run_command",
+)  # artifact-bound: policy `tools` keys
 # protocol-bound: the measured PreToolUse stdin keys (agy 1.5.16); PostToolUse may add result keys (recorded, unused).
 INPUT_REQUIRED = frozenset(
     {"conversationId", "hookEventName", "stepIdx", "toolCall", "cwd", "workspacePaths"}
@@ -93,10 +124,44 @@ READ_ONLY_FLAGS = frozenset(
 )
 RECEIPTS = "receipts"  # artifact-bound: receipt folder below the state directory
 PIN = "conversation.txt"  # artifact-bound: the conversation this job is bound to
+# T-AGYMATRIX P3-1: one decision at a time for the tools that exclude each other (a file tool and a command of one
+# turn); the lock spans the check and the receipt, so two hooks of one model step never both pass. artifact-bound.
+DECIDE_LOCK = "decide.lock"
+EXCLUSIVE_TOOLS = ("write_file", "edit_file", "run_command")
+FILE_TOOLS = frozenset({"write_file", "edit_file"})
+# bound (poll granularity of the lock wait; the wait itself is a quarter of the policy deadline)
+LOCK_POLL_SECONDS = 0.05
+# T-AGYMATRIX P3-5 (`agy.command_slot`): protocol-bound values; with `command` the host holds a test slot only while a
+# command is wanted or pending. Marker files in the state directory (artifact-bound): the host holds a slot (written
+# by the host), a command asked for one (written here).
+SLOT_SCOPES = ("turn", "command")
+SLOT_HELD = "slot-held"
+SLOT_WANTED = "slot-wanted"
+# T-AGYMATRIX fix round 1 (artifact-bound): the reclaim mutex of a dead owner's decision lock, the prefix of a
+# staged file (written whole, then linked into place), and the receipt mark of a slot-wait answer (not a policy
+# denial: `agy_backend.verify` leaves it out of `fail_on_denial`)
+RECLAIM_LOCK = "decide.lock.reclaim"
+STAGE_PREFIX = "stage-"
+SLOT_WAIT = "slot"
+WINDOWS_PID_MAX = 2**32 - 1  # protocol-bound: a Windows process id is a DWORD
+ERROR_INVALID_PARAMETER = 87  # protocol-bound: OpenProcess of a process id no process has
+STILL_ACTIVE = 259  # protocol-bound: GetExitCodeProcess of a running process
+# bound (fix round 2): an unlink of a lock another process may hold open for reading (Windows opens files without
+# FILE_SHARE_DELETE: PermissionError while the read lasts) is retried this many times, this far apart
+UNLINK_TRIES = 20
+UNLINK_PAUSE_SECONDS = 0.01
+# safety-bound TEST SEAM (P3-2): the platforms whose hook queries its Job; elsewhere a command role cannot edit files
+# (`agy_backend.CONTAINED_PLATFORMS`). A labelled test widens it to run the check on any host.
+JOB_QUERY_PLATFORMS: tuple[str, ...] = ("win32",)
 
 
 class Denied(Exception):
     """The call is refused; the message is the reason agy shows the model."""
+
+
+class SlotWait(Denied):
+    """`command_slot` `command`: an allowed command found no test slot within its bounded wait. Not a policy denial:
+    its receipt carries `wait: slot`, so `fail_on_denial` counts policy denials only (fix round 1, finding 2)."""
 
 
 class DeadlinePassed(Exception):
@@ -127,10 +192,16 @@ def is_reparse(st: os.stat_result) -> bool:
     return stat.S_ISLNK(st.st_mode) or bool(attrs & stat.FILE_ATTRIBUTE_REPARSE_POINT)
 
 
+def split_parts(text: str) -> list[str]:
+    """The components of `text` on this host's separators; on POSIX a backslash is refused, never split (F3)."""
+    if "\\" not in PATH_SEPARATORS and "\\" in text:
+        raise Denied("backslash in a path on a host where it is not a separator")
+    return [p for p in re.split("[" + re.escape(PATH_SEPARATORS) + "]", text) if p]
+
+
 def components(path: str) -> tuple[str, list[str]]:
     drive, rest = os.path.splitdrive(path)
-    parts = [p for p in re.split(r"[\\/]", rest) if p]
-    return drive, parts
+    return drive, split_parts(rest)
 
 
 def check_workspace(workspace: str) -> None:
@@ -158,9 +229,18 @@ def is_unc_or_device(text: str) -> bool:
     )
 
 
-def check_path(raw: object, policy: dict[str, Any], write: bool, allow_dir: bool = False) -> str:
+def check_path(
+    raw: object,
+    policy: dict[str, Any],
+    write: bool,
+    allow_dir: bool = False,
+    create: bool | None = None,
+) -> str:
     """The checked absolute path, or Denied. Pure function of the path, the policy and the file system state.
-    `allow_dir` (positional test paths only) accepts an existing plain directory as the last component."""
+    `allow_dir` (positional test paths only) accepts an existing plain directory as the last component. `create`
+    (default: `write`) admits missing trailing components: write_file creates parent folders (G1); every missing
+    name was already checked lexically and the deepest existing ancestor must be plain and resolve to itself."""
+    create = write if create is None else create
     if not isinstance(raw, str) or not raw or len(raw) > MAX_PATH_CHARS:
         raise Denied("path missing or too long")
     if any(ord(ch) < 32 for ch in raw):
@@ -190,32 +270,36 @@ def check_path(raw: object, policy: dict[str, Any], write: bool, allow_dir: bool
         raise Denied("path is the workspace itself")
     if write and any(p.casefold() in policy["write_protected_names"] for p in below):
         raise Denied("write to a protected folder")
+    # T-AGYBUILD2 D19: agy starts in the workspace, so the loader and the CreateProcess search read its top level;
+    # no write creates a loader-named entry there (the typed floor always applies, the policy adds PATHEXT)
+    suffixes = (*LOADER_SUFFIX_FLOOR, *policy.get("loader_suffixes", ()))
+    if write and below[0].casefold().endswith(tuple(suffixes)):
+        raise Denied("a loader-named entry at the workspace top")
     check_workspace(workspace)
-    current = workspace
+    current = existing = workspace
     for index, part in enumerate(below):
         current = os.path.join(current, part)
         last = index == len(below) - 1
         try:
             st = os.lstat(current)
         except FileNotFoundError:
-            if write and last:
-                break  # a new file in an existing plain directory
+            if create:
+                break  # new names from here on (already checked lexically above)
             raise Denied("path does not exist") from None
         except OSError as exc:
             raise Denied(f"cannot inspect path: {exc.__class__.__name__}") from exc
         if is_reparse(st):
             raise Denied("link or reparse point in path")
+        existing = current
         if not last and not stat.S_ISDIR(st.st_mode):
             raise Denied("a path component is not a directory")
         if last and allow_dir and stat.S_ISDIR(st.st_mode):
             break
         if last and (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1):
             raise Denied("not a plain single-link file")
-    real = os.path.realpath(current if os.path.lexists(current) else os.path.dirname(current))
-    expected = current if os.path.lexists(current) else os.path.dirname(current)
-    if norm(real) != norm(expected):
+    if norm(os.path.realpath(existing)) != norm(existing):
         raise Denied("path resolves elsewhere")
-    return str(current)
+    return str(os.path.join(workspace, *below))
 
 
 def check_test_arg(arg: str, policy: dict[str, Any]) -> None:
@@ -225,7 +309,7 @@ def check_test_arg(arg: str, policy: dict[str, Any]) -> None:
         raise Denied("UNC or device path in command")
     if arg.startswith("-"):
         raise Denied(f"option {arg[:40]!r} is not a configured read-only flag")
-    parts = [p for p in re.split(r"[\\/]", arg) if p]
+    parts = split_parts(arg)
     if not parts or arg.startswith(("/", "\\")):
         raise Denied("test path is empty or absolute")
     for part in parts:
@@ -246,7 +330,11 @@ def check_test_arg(arg: str, policy: dict[str, Any]) -> None:
 def check_command(raw: object, policy: dict[str, Any]) -> str:
     """A command passes only as one configured prefix, alone or followed by tokens that are each a configured
     read-only flag (exact match, a subset of READ_ONLY_FLAGS) or a positional test path (`check_test_arg`). No shell
-    syntax can pass (every allowed character is outside it) and no option can name a path or load code."""
+    syntax can pass (every allowed character is outside it) and no option can name a path or a plugin. This fixes
+    the command line only: the command still runs workspace code (pytest loads `conftest.py`, `pytest.ini`,
+    `pyproject.toml`, `tox.ini` or `setup.cfg` options, and `python -m pytest` puts the cwd first on `sys.path`, so a
+    `pytest/` folder or a stdlib-named module there is imported). The boundary for that code is agy's terminal
+    sandbox, never this check (code review 1, F4)."""
     commands = policy["tools"]["run_command"]
     if not isinstance(raw, str) or not raw.strip() or len(raw) > MAX_COMMAND_CHARS:
         raise Denied("command missing or too long")
@@ -275,11 +363,14 @@ def check_hook_file(policy: dict[str, Any]) -> None:
     path = policy["hooks_file"]
     try:
         st = os.lstat(path)
-        data = Path(path).read_bytes()
     except OSError as exc:
         raise Denied("hook file missing") from exc
     if is_reparse(st) or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
-        raise Denied("hook file is a link or not a plain file")
+        raise Denied("hook file is a link or not a plain file")  # tested before any open (F5)
+    try:
+        data = Path(path).read_bytes()
+    except OSError as exc:
+        raise Denied("hook file missing") from exc
     if hashlib.sha256(data).hexdigest() != policy["hooks_sha256"]:
         raise Denied("hook file changed during the turn")
 
@@ -297,16 +388,31 @@ def load_policy(path: Path) -> dict[str, Any]:
         "hooks_file",
         "hooks_sha256",
         "deadline_seconds",
+        "command_min_wait_ms",
+        "loader_suffixes",
+        "agy_image",
+        "command_slot",
     }
     if not isinstance(data, dict) or set(data) != keys or data["schema"] != POLICY_SCHEMA:
         raise Denied("policy file has an unexpected shape")
+    if data["command_slot"] not in SLOT_SCOPES:
+        raise Denied(f"policy command_slot is not one of {list(SLOT_SCOPES)}")
+    loaders = data["loader_suffixes"]
+    if not isinstance(loaders, list) or not all(
+        isinstance(s, str) and s.startswith(".") and len(s) > 1 for s in loaders
+    ):
+        raise Denied("policy loader_suffixes is not a list of suffixes")
+    data["loader_suffixes"] = [s.casefold() for s in loaders]
+    wait = data["command_min_wait_ms"]  # effective turn timeout in ms (prepare_turn)
+    if not isinstance(wait, int) or isinstance(wait, bool) or not 0 <= wait <= MAX_LINE_NUMBER:
+        raise Denied("policy command_min_wait_ms is not an integer")
     deadline = data["deadline_seconds"]  # agy.hook_deadline_seconds, validated again by the backend
     if not isinstance(deadline, int) or isinstance(deadline, bool) or not 1 <= deadline <= 299:
         raise Denied("policy deadline_seconds is not an integer 1-299")
     tools = data["tools"]
-    if not isinstance(tools, dict) or set(tools) != set(TOOL_ARGS):
+    if not isinstance(tools, dict) or set(tools) != set(POLICY_TOOLS):
         raise Denied("policy tools have an unexpected shape")
-    if not all(isinstance(tools[k], bool) for k in ("read_file", "write_file")):
+    if not all(isinstance(tools[k], bool) for k in ("read_file", "write_file", "edit_file")):
         raise Denied("policy tool flags are not booleans")
     cmd = tools["run_command"]
     if not isinstance(cmd, dict) or set(cmd) != {"prefixes", "flags", "test_roots"}:
@@ -323,7 +429,7 @@ def load_policy(path: Path) -> dict[str, Any]:
         r"[0-9a-f]{64}", data["hooks_sha256"]
     ):
         raise Denied("policy hooks_sha256 is not a sha256")
-    for key in ("workspace", "state_dir", "hooks_file"):
+    for key in ("workspace", "state_dir", "hooks_file", "agy_image"):
         if not isinstance(data[key], str) or not os.path.isabs(data[key]):
             raise Denied(f"policy {key} is not absolute")
     for key in ("protected_names", "write_protected_names"):
@@ -343,9 +449,13 @@ def canonical(text: object) -> bool:
 
 
 def check_input(
-    data: Any, mode: str, policy: dict[str, Any]
+    data: Any, mode: str, policy: dict[str, Any], row: dict[str, Any] | None = None
 ) -> tuple[str, int, str, str, dict[str, Any]]:
-    """The measured stdin contract: returns (conversation, step, call id, tool name, args)."""
+    """The measured stdin contract: returns (conversation, step, call id, tool name, args).
+    Fix round 4 (live wave 1, B1): once the envelope and the identity (conversation, step, call id) are checked,
+    `row` (the receipt) is bound to them and to the tool name BEFORE the call shape, tool name and argument checks.
+    One bind-first path for allow and deny: a disallowed tool's deny receipt is bound to its step like an allow
+    receipt, so the backend accounts it as a denial. An input whose envelope or identity fails stays unbound."""
     if not isinstance(data, dict):
         raise Denied("hook input is not an object")
     keys = set(data)
@@ -368,11 +478,22 @@ def check_input(
         ws
     ]:
         raise Denied("workspace paths are not exactly the job workspace")
-    if not isinstance(call, dict) or set(call) != {"id", "name", "args"}:
+    if not isinstance(call, dict):
         raise Denied("tool call has an unexpected shape")
-    name, args, call_id = call["name"], call["args"], call["id"]
-    if not isinstance(call_id, str) or not call_id or len(call_id) > 200:
+    call_id = call.get("id")
+    if not isinstance(call_id, str) or not call_id or len(call_id) > MAX_CALL_FIELD:
         raise Denied("tool call id missing")
+    name = call.get("name")
+    if row is not None:  # bind first (B1): every refusal below is a bound deny of this step
+        row.update(
+            step=step,
+            call_id=call_id,
+            conversation_id=conversation,
+            tool=name[:MAX_CALL_FIELD] if isinstance(name, str) else None,
+        )
+    if set(call) != {"id", "name", "args"}:
+        raise Denied("tool call has an unexpected shape")
+    args = call["args"]
     if not isinstance(name, str) or name not in TOOL_ARGS:
         raise Denied(f"tool {str(name)[:60]!r} is not allowed for this run")
     if not isinstance(args, dict):
@@ -384,9 +505,9 @@ def check_input(
 
 
 def check_pages(args: dict[str, Any]) -> None:
-    """The measured paged-read shapes only: `{Path, StartLine}` and `{Path, StartLine, EndLine}`, each line an int
-    (never a bool) in 0..MAX_LINE_NUMBER, EndLine >= StartLine. `EndLine` alone is an unmeasured shape: denied."""
-    for key in ("StartLine", "EndLine"):
+    """Paged reads: `StartLine`, `EndLine` and `ByteOffset` each an int (never a bool) in 0..MAX_LINE_NUMBER (the
+    parser bound), EndLine >= StartLine when both are given. A page selects part of a file the path check allowed."""
+    for key in ("StartLine", "EndLine", "ByteOffset"):
         value = args.get(key, 0)
         if (
             not isinstance(value, int)
@@ -394,13 +515,334 @@ def check_pages(args: dict[str, Any]) -> None:
             or not 0 <= value <= MAX_LINE_NUMBER
         ):
             raise Denied(f"read_file {key} is not an integer 0-{MAX_LINE_NUMBER}")
-    if "EndLine" in args and ("StartLine" not in args or args["EndLine"] < args["StartLine"]):
-        raise Denied("read_file EndLine without StartLine or below it")
+    if "EndLine" in args and args["EndLine"] < args.get("StartLine", 0):
+        raise Denied("read_file EndLine below StartLine")
+
+
+def _step_value(value: object) -> bool:
+    """An `update_steps` item value: a string of at most MAX_COMMAND_CHARS, an int or a bool (G1)."""
+    if isinstance(value, str):
+        return len(value) <= MAX_COMMAND_CHARS
+    return isinstance(value, int)  # bool is an int subclass: both admitted
+
+
+def job_images() -> list[str]:
+    """Image paths of every process in the Job of this hook process (Windows: QueryInformationJobObject with a NULL
+    handle = the caller's immediate Job, JobObjectBasicProcessIdList; QueryFullProcessImageNameW per PID). Any
+    failure (no Job, a truncated list, a process that cannot be queried) is a Denied: the caller cannot prove no
+    command runs. Other platforms return [] unqueried: a file-editing role with a command grant is refused there
+    before any turn (`agy_backend.turn_gate`, CONTAINED_PLATFORMS), so this check is unreachable."""
+    if sys.platform != "win32":
+        return []
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined,unused-ignore]
+    k32.QueryInformationJobObject.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+    ]
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+    class IdList(ctypes.Structure):
+        _fields_ = [
+            ("assigned", wintypes.DWORD),
+            ("listed", wintypes.DWORD),
+            ("ids", ctypes.c_size_t * MAX_JOB_PIDS),
+        ]
+
+    ids = IdList()
+    if not k32.QueryInformationJobObject(
+        None, JOB_OBJECT_BASIC_PROCESS_ID_LIST, ctypes.byref(ids), ctypes.sizeof(ids), None
+    ):
+        raise Denied(
+            f"job query failed (error {ctypes.get_last_error()}): a command may be running"
+        )  # type: ignore[attr-defined,unused-ignore]
+    if ids.assigned != ids.listed:
+        raise Denied("job process list truncated: a command may be running")
+    images = []
+    for pid in ids.ids[: ids.listed]:
+        if pid == os.getpid():
+            continue
+        handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            raise Denied(f"job member {pid} cannot be queried: a command may be running")
+        try:
+            size = wintypes.DWORD(32768)
+            buf = ctypes.create_unicode_buffer(size.value)
+            if not k32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                raise Denied(f"job member {pid} has no readable image: a command may be running")
+            images.append(buf.value)
+        finally:
+            k32.CloseHandle(handle)
+    return images
+
+
+def no_live_command(policy: dict[str, Any]) -> None:
+    """Code review 2 (F2 part (2)): a file tool waits while a command of this turn runs. A role with a prefix runs
+    every command as the rendered interpreter (the first word of each prefix, host-written); any live Job member
+    with that image denies `write_file` / `edit_file`, so no command and no child of it (which ends with the
+    command's own Job, `agy_contain.py`) can swap a checked path before the write."""
+    prefixes = policy["tools"]["run_command"]["prefixes"]
+    if not prefixes or sys.platform not in JOB_QUERY_PLATFORMS:
+        return
+    images = {os.path.normcase(os.path.normpath(i)) for i in job_images()}
+    # T-AGYMATRIX P3-2: a hook whose immediate Job lacks the agy pin (a launcher's or a per-hook Job) sees none of
+    # the turn's commands; an empty list then proves nothing, so the blind check denies (fail closed)
+    if os.path.normcase(os.path.normpath(policy["agy_image"])) not in images:
+        raise Denied("agy is not in this hook's Job: the hook cannot see the turn's commands")
+    wanted = {os.path.normcase(os.path.normpath(p.split(" ")[0])) for p in prefixes}
+    if images & wanted:
+        raise Denied("a command of this turn is still running: file tools wait until it returns")
+
+
+def pending_steps(rows: list[dict[str, Any]], tools: frozenset[str] | set[str]) -> list[int]:
+    """Steps of an allowed PreToolUse of one of `tools` whose PostToolUse receipt is not written yet: the call is
+    pending or running (agy runs PostToolUse after the tool returns; measured by the live matrix, M-async)."""
+    done = {r.get("step") for r in rows if r.get("event") == "post"}
+    return sorted(
+        r["step"]
+        for r in rows
+        if r.get("event") == "pre"
+        and r.get("decision") == "allow"
+        and r.get("tool") in tools
+        and isinstance(r.get("step"), int)
+        and r["step"] not in done
+    )
+
+
+def pid_alive(pid: int) -> bool:
+    """Liveness as `test_slot._alive`: only a provably gone process is dead; a process id no process can own, one
+    that cannot be opened or inspected, or any unknown error counts as alive (its lock is kept: fail closed)."""
+    if pid <= 0:
+        return True
+    if sys.platform == "win32":
+        if pid > WINDOWS_PID_MAX:
+            return True
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined,unused-ignore]
+        k32.OpenProcess.restype = ctypes.c_void_p
+        # fix round 2 (P3): explicit, as `job_images` does
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        handle = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return bool(ctypes.get_last_error() != ERROR_INVALID_PARAMETER)  # type: ignore[attr-defined,unused-ignore]
+        try:
+            code = ctypes.c_ulong()
+            if not k32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return True
+            return bool(code.value == STILL_ACTIVE)
+        finally:
+            k32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    # EPERM (another user or sandbox), a PID beyond pid_t, anything unknown
+    except (OverflowError, OSError):
+        return True
+    return True
+
+
+def publish(state: Path, path: Path, text: str) -> None:
+    """Create `path` holding `text`, whole and exclusively (fix round 1, finding 3): the text is written to a staged
+    file of the state directory and hard-linked into place, so a lockless reader sees no file or the whole file;
+    an existing `path` raises FileExistsError, as `O_EXCL` does. The staged name is unique and always removed."""
+    stage = state / f"{STAGE_PREFIX}{uuid.uuid4().hex}"
+    fd = os.open(stage, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="ascii") as fh:
+            fh.write(text)
+        os.link(stage, path)
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(stage)
+
+
+def unlink_bounded(path: Path) -> bool:
+    """Remove `path`, retrying a bounded number of times while another process holds it open (Windows
+    PermissionError); True when it is gone. False leaves it: the caller keeps it and retries later (fix round 2)."""
+    for attempt in range(UNLINK_TRIES):
+        try:
+            os.unlink(path)
+            return True
+        except FileNotFoundError:
+            return True
+        except PermissionError:
+            if attempt + 1 < UNLINK_TRIES:
+                time.sleep(UNLINK_PAUSE_SECONDS)
+        except OSError:
+            return False
+    return False
+
+
+def owner_record() -> str:
+    """The text of a lock this process takes: its PID and a fresh nonce, so a lock of a reused PID never reads as
+    the dead owner's lock (fix round 2, P1)."""
+    return f"{os.getpid()} {uuid.uuid4().hex}"
+
+
+def lock_owner(text: str) -> int | None:
+    """The PID of an `owner_record` text, None for any other text (never reclaimed: fail closed)."""
+    parts = text.split(" ")
+    if len(parts) != 2 or not parts[0].isdigit() or len(parts[1]) != 32:
+        return None
+    return int(parts[0])
+
+
+def reclaim_dead_lock(state: Path, path: Path) -> bool:
+    """Remove a decision lock whose owner is provably gone (a hook ended by its deadline or killed); True when
+    removed. One hook reclaims at a time (exclusive `RECLAIM_LOCK`); inside it the record is read again and must be
+    the same owner record (PID and nonce) and its PID must still be dead, so a fresh lock, of a live hook or of one
+    with a reused PID, is never removed (fix round 2, P1). An unreadable or foreign record, a live owner, a held
+    reclaim mutex or one left by a hook that died while reclaiming keep the lock (deny: fail closed)."""
+    try:
+        text = path.read_text(encoding="ascii")
+    except OSError:
+        return False
+    owner = lock_owner(text)
+    # this process counts as alive too: another thread of it (the host's holder) may own the lock
+    if owner is None or pid_alive(owner):
+        return False
+    mutex = state / RECLAIM_LOCK
+    if not take_mutex(state, mutex):
+        return False
+    try:
+        if path.read_text(encoding="ascii") != text or pid_alive(owner):
+            return False
+        return unlink_bounded(path)
+    except OSError:
+        return False
+    finally:
+        # review 3 P3-4: never ignored; a mutex left behind holds this owner record, reclaimed once it ends
+        if not unlink_bounded(mutex):
+            raise Denied("the reclaim mutex could not be removed: retry the tool call")
+
+
+def take_mutex(state: Path, mutex: Path) -> bool:
+    """Publish `mutex` with this process's owner record; True when taken (bootstrap round, review 3 P3-1). A mutex
+    whose owner is provably gone (a hook killed while reclaiming, or whose unlink failed) is moved aside under a
+    unique name, which one hook wins; the moved file must still hold the record first read (else a live hook's
+    fresh mutex was moved: it is linked back and this call gives up), then it is removed and the publish is tried
+    once more. A foreign record or a live owner keeps it (fail closed)."""
+    try:
+        publish(state, mutex, owner_record())
+        return True
+    except FileExistsError:
+        pass
+    try:
+        text = mutex.read_text(encoding="ascii")
+    except OSError:
+        return False
+    owner = lock_owner(text)
+    if owner is None or pid_alive(owner):
+        return False
+    aside = state / f"{mutex.name}.dead-{uuid.uuid4().hex}"
+    try:
+        os.rename(mutex, aside)
+    except OSError:
+        return False
+    try:
+        moved: str | None = aside.read_text(encoding="ascii")
+    except OSError:
+        moved = None
+    if moved != text:
+        # fails when a newer mutex exists: the moved one stays aside, inert
+        try:
+            os.link(aside, mutex)
+        except OSError:
+            return False
+        unlink_bounded(aside)  # the second name only; the mutex is back in place
+        return False
+    if not unlink_bounded(aside):
+        return False
+    try:
+        publish(state, mutex, owner_record())
+        return True
+    except FileExistsError:
+        return False
+
+
+def take_lock(state: Path, wait_seconds: float) -> Path:
+    """The turn's decision lock (exclusive create, the owner's PID published with it), waited for at most
+    `wait_seconds`; a dead owner's lock is reclaimed (fix round 1, finding 5); held by a live one: Denied."""
+    path = state / DECIDE_LOCK
+    end = time.monotonic() + wait_seconds
+    while True:
+        try:
+            publish(state, path, owner_record())
+            return path
+        except FileExistsError:
+            pass
+        if reclaim_dead_lock(state, path):
+            continue
+        if time.monotonic() >= end:
+            raise Denied("another tool call of this turn is being decided: retry it")
+        time.sleep(LOCK_POLL_SECONDS)
+
+
+def exclusive_checks(name: str, policy: dict[str, Any]) -> None:
+    """T-AGYMATRIX P3-1 (under the decision lock): a file tool waits while a command of this turn is pending or
+    running and a command waits while a file tool is pending, whatever order agy runs the hooks of one model step
+    in; any pending call of the other class denies, one with the same `stepIdx` included (fix round 1, finding 4)."""
+    try:
+        rows = load_receipts(Path(policy["state_dir"]))
+    except (OSError, ValueError) as exc:
+        raise Denied(f"receipts unreadable: {exc}") from None
+    other = frozenset({"run_command"}) if name in FILE_TOOLS else FILE_TOOLS
+    busy = pending_steps(rows, other)
+    if busy:
+        raise Denied(
+            f"step {busy[0]} of this turn has not returned: {name} waits until it does (one at a time)"
+        )
+
+
+def wait_for_slot(state: Path, policy: dict[str, Any], lock_box: list[Path]) -> bool:
+    """`command_slot` `command` (T-AGYMATRIX P3-5, fix round 1 findings 1-2), for a command `decide` allowed, under
+    the decision lock: True when the host already holds a test slot. Else it asks for one (`SLOT_WANTED`), gives the
+    lock back so the host can publish `SLOT_HELD`, waits at most a quarter of the policy deadline (lock wait, slot
+    wait and lock wait again end before the deadline), takes the lock again and returns False (the caller re-checks
+    everything) or raises SlotWait. The wait is in the hook: a denied call is not retried by the model reliably."""
+    held = state / SLOT_HELD
+    if held.is_file():
+        return True
+    os.close(os.open(state / SLOT_WANTED, os.O_WRONLY | os.O_CREAT, 0o600))
+    # still open by a reader: the host cannot publish; kept, released after the receipt
+    if not unlink_bounded(lock_box[-1]):
+        raise SlotWait("the decision lock could not be given back: run the command again later")
+    lock_box.pop()
+    quarter = policy["deadline_seconds"] / 4
+    end = time.monotonic() + quarter
+    while not held.is_file() and time.monotonic() < end:
+        time.sleep(LOCK_POLL_SECONDS)
+    lock_box.append(take_lock(state, quarter))
+    if not held.is_file():
+        raise SlotWait(
+            "every machine test slot is busy: the host keeps asking for one; run the same command again later"
+        )
+    return False
 
 
 def decide(name: str, args: dict[str, Any], policy: dict[str, Any]) -> str:
     """The binding value (checked path or command) of an allowed call, or Denied."""
     tools = policy["tools"]
+    if name in ("write_file", "edit_file") and tools[name]:
+        no_live_command(policy)
     if name == "read_file":
         if not tools["read_file"]:
             raise Denied("tool 'read_file' is not allowed for this run")
@@ -409,12 +851,32 @@ def decide(name: str, args: dict[str, Any], policy: dict[str, Any]) -> str:
     if name == "write_file":
         if not tools["write_file"]:
             raise Denied("tool 'write_file' is not allowed for this run")
-        if not isinstance(args["Content"], str) or not isinstance(
-            args.get("Overwrite", False), bool
+        if not isinstance(args["Content"], str) or not all(
+            isinstance(args.get(k, False), bool) for k in ("Overwrite", "Append")
         ):
             raise Denied("write_file arguments have unexpected types")
+        # contradictory: never guess which one agy applies (G1)
+        if args.get("Overwrite") and args.get("Append"):
+            raise Denied("write_file Overwrite and Append together")
         return check_path(args["Path"], policy, write=True)
-    if not tools["run_command"]["prefixes"]:
+    if name == "edit_file":  # changes an existing file: the write rules, the file must exist
+        if not tools["edit_file"]:
+            raise Denied("tool 'edit_file' is not allowed for this run")
+        if not all(isinstance(args.get(k, ""), str) for k in ("Target", "Replacement")):
+            raise Denied("edit_file arguments have unexpected types")
+        return check_path(args["Path"], policy, write=True, create=False)
+    if name in PATHLESS:
+        steps = args["steps"]
+        if (
+            not isinstance(steps, list)
+            or len(steps) > MAX_STEPS
+            or not all(isinstance(s, dict) and all(isinstance(k, str) for k in s) for s in steps)
+            # nested values are scalars only (G1): a plan line carries text, a number or a flag, no structure
+            or not all(_step_value(v) for s in steps for v in s.values())
+        ):
+            raise Denied("update_steps arguments have unexpected types")
+        return name
+    if name != "run_command" or not tools["run_command"]["prefixes"]:
         raise Denied("tool 'run_command' is not allowed for this run")
     wait = args.get("WaitMsBeforeAsync", 0)
     if (
@@ -423,7 +885,21 @@ def decide(name: str, args: dict[str, Any], policy: dict[str, Any]) -> str:
         or not isinstance(args.get("toolSummary", ""), str)
     ):
         raise Denied("run_command arguments have unexpected types")
+    # A command that goes async before the turn ends would outlive the turn and its checks (G1): it must wait at
+    # least the role's whole turn timeout (policy `command_min_wait_ms`); a missing minimum denies.
+    minimum = policy.get("command_min_wait_ms")
+    if not isinstance(minimum, int) or wait < minimum:
+        raise Denied(f"run_command WaitMsBeforeAsync below the turn timeout ({minimum} ms)")
     return check_command(args["CommandLine"], policy)
+
+
+def arg_keys(data: Any) -> list[str]:
+    """`name:key:type` of the call's arguments, never a value (schema measurement, T-AGYBUILD); bounded."""
+    call = data.get("toolCall") if isinstance(data, dict) else None
+    if not isinstance(call, dict) or not isinstance(call.get("args"), dict):
+        return []
+    name = str(call.get("name"))[:60]
+    return sorted(f"{name}:{str(k)[:60]}:{type(v).__name__}" for k, v in call["args"].items())[:40]
 
 
 def digest(args: Any) -> str:
@@ -435,23 +911,19 @@ def digest(args: Any) -> str:
 def pin_conversation(state: Path, conversation: str) -> None:
     """Bind the job to the first conversation id its hook sees; later events of another id are denied."""
     pin = state / PIN
-    try:
-        fd = os.open(pin, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:  # published whole: a parallel hook never reads an empty pin (fix round 1, finding 3 class)
+        publish(state, pin, conversation)
     except FileExistsError:
         if pin.read_text(encoding="ascii").strip() != conversation:
             raise Denied("another conversation than the pinned one") from None
-        return
-    with os.fdopen(fd, "w", encoding="ascii") as fh:
-        fh.write(conversation)
 
 
 def write_receipt(state: Path, row: dict[str, Any]) -> None:
+    """One receipt file, published whole and exclusively (`publish`): lockless readers never see a partial one."""
     folder = state / RECEIPTS
     folder.mkdir(exist_ok=True)
     name = f"{row['event']}-{row['step']:06d}-{hashlib.sha256(row['call_id'].encode()).hexdigest()[:16]}"
-    fd = os.open(folder / f"{name}.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w", encoding="ascii") as fh:
-        fh.write(json.dumps(row, sort_keys=True, ensure_ascii=True))
+    publish(state, folder / f"{name}.json", json.dumps(row, sort_keys=True, ensure_ascii=True))
 
 
 def load_receipts(state: Path) -> list[dict[str, Any]]:
@@ -478,23 +950,52 @@ def run(
     policy = load_policy(policy_path)
     state = Path(policy["state_dir"])
     row: dict[str, Any] = {"event": mode, "step": -1, "call_id": "", "conversation_id": None}
+    lock_box: list[Path] = []
+    try:
+        return _decide_and_receipt(mode, policy, state, raw, row, claim, lock_box)
+    finally:
+        for lock in lock_box:  # after the receipt: the next decision sees it
+            # bounded (fix round 2); one left behind names this PID, which ends now: the next hook reclaims it
+            unlink_bounded(lock)
+
+
+def _decide_and_receipt(
+    mode: str,
+    policy: dict[str, Any],
+    state: Path,
+    raw: bytes,
+    row: dict[str, Any],
+    claim: Callable[[], bool],
+    lock_box: list[Path],
+) -> dict[str, Any]:
     try:
         if len(raw) > MAX_INPUT_BYTES:
             raise Denied("hook input too large")
-        conversation, step, call_id, name, args = check_input(strict_json(raw), mode, policy)
-        row.update(
-            step=step,
-            call_id=call_id,
-            conversation_id=conversation,
-            tool=name,
-            args_digest=digest(args),
-        )
+        data = strict_json(raw)
+        row["arg_keys"] = arg_keys(data)
+        # binds step, call id, conversation and tool into `row` before its tool checks (B1)
+        conversation, _, _, name, args = check_input(data, mode, policy, row)
+        row["args_digest"] = digest(args)
         pin_conversation(state, conversation)
         check_hook_file(policy)  # before every decision: a tampered guard never decides
+        exclusive = (
+            mode == "pre" and name in EXCLUSIVE_TOOLS and policy["tools"]["run_command"]["prefixes"]
+        )
+        if exclusive:
+            lock_box.append(take_lock(state, policy["deadline_seconds"] / 4))
+            exclusive_checks(name, policy)
         row["binding"] = decide(name, args, policy)
+        # fix round 1 finding 2: only a command `decide` allowed asks for a slot; after a wait (lock given back)
+        # every check runs again on the state of now
+        if exclusive and name == "run_command" and policy["command_slot"] == "command":
+            if not wait_for_slot(state, policy, lock_box):
+                exclusive_checks(name, policy)
+                row["binding"] = decide(name, args, policy)
         row["decision"] = "allow"
     except Denied as exc:
         row.update(decision="deny", reason=str(exc))
+        if isinstance(exc, SlotWait):
+            row["wait"] = SLOT_WAIT
     if row["step"] < 0:
         row["call_id"] = uuid.uuid4().hex  # unbound input: a unique violation receipt
     if not claim():

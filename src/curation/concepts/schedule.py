@@ -43,6 +43,7 @@ from typing import Any
 from curation import cancel
 from curation.gpu_pass import devices
 from curation.gpu_pass.adapters import AdapterFactory
+from curation.gpu_pass.bounds import WorkerBounds
 from curation.gpu_pass.channel import ResultChannel
 from curation.gpu_pass.custody import WorkerLane
 from curation.gpu_pass.devices import VramReading
@@ -55,6 +56,7 @@ from curation.gpu_pass.run import (
     check_vram_returned,
     name_owned_probes,
     next_worker_wait,
+    note_ready,
     teardown,
     worker_exited,
     workers_alive_text,
@@ -226,9 +228,9 @@ class _Scheduler:
             ex.settings.gpu.teardown_timeout_s,
             lambda: check_cache_dir(ex.store.project_root, ex.settings.gpu.cache_dir),
         )
-        self.results = ResultChannel.open(
-            ex.stage, self.launcher, run.worker_stop_s, ex.settings.gpu.teardown_timeout_s
-        )
+        # T-GPUSTART (decision 520): the S3 worker lifecycle keys
+        self.bounds: WorkerBounds = run.bounds(ex.settings.gpu.teardown_timeout_s)
+        self.results = ResultChannel.open(ex.stage, self.launcher, self.bounds)
         self.workers: dict[int, Worker] = {}
         self.alive: set[int] = set()
         self.idle: set[int] = set()
@@ -293,6 +295,9 @@ class _Scheduler:
                 step.effects_done = True
                 step.ended.set()
             self._wake()
+            # D2-6: the teardown's `wait_parents` waits on `cancel.publications`, closed or not: wake it at this end
+            with cancel.publications:
+                cancel.publications.notify_all()
 
     def _wake(self) -> None:
         """Tell the scheduler a record ended. Only a wake-up: the outcome is on the record, and the loop reads the
@@ -420,7 +425,7 @@ class _Scheduler:
             ex.adapter_factory,
             ex.store.authority.session,
         )
-        lane.start(make_args, self.results.raw, ex.settings.gpu.teardown_timeout_s)
+        lane.start(make_args, self.results.raw, self.bounds)
         self.alive.add(wid)
         if device is not None:
             self.report.devices.append(device)
@@ -475,6 +480,8 @@ class _Scheduler:
         self.report.record_message(message)
         wid = message[1]
         if kind == "ready":
+            if wid in self.workers:
+                note_ready(self.workers[wid].handle)
             if wid in self.alive:
                 self.idle.add(wid)
         elif kind == "done":
@@ -604,11 +611,15 @@ class _Scheduler:
             raise
         finally:
             self.stop = True
-            now = time.monotonic()
-            stop = cancel.first_stop()
-            deadline = (
-                min(now, stop) + gpu.teardown_timeout_s if stop is not None else now + gpu.teardown_timeout_s
-            )
+            # T-GPUSTART: the worker step runs on `self.bounds`; the VRAM return gets `worker_exit_timeout_s` from its
+            # own start; the CPU steps after the worker step share the CPU clock anchored where that step ended
+            anchor: list[float] = []
+
+            def cpu_deadline() -> float:
+                if not anchor:
+                    anchor.append(time.monotonic() + gpu.teardown_timeout_s)
+                return anchor[0]
+
             with self.lock:  # the loop has left: no further submit
                 pending = list(self.steps)  # the records it has not applied: submitted, running or ended late
             check = gpu.vram_check
@@ -637,11 +648,26 @@ class _Scheduler:
                     teardown(self.workers, self.results, self.launcher, run.worker_stop_s, self.report)
                 finally:
                     self.report.idle_devices = [d for d in self.configured if d not in self.report.devices]
+                    cancel.observe()  # fix round 1 (W11): the bounded worker step ended
+
+            def vram_step() -> None:
+                try:
+                    if vram:
+                        check_vram_returned(
+                            self.report,
+                            self.the_probe,
+                            self.baseline,
+                            check.tolerance_mb,
+                            deadline=time.monotonic() + self.bounds.exit_s,
+                            poll_s=check.poll_s,
+                        )
+                finally:
+                    cancel.observe()  # the bounded VRAM step ended (also without a check)
 
             def wait_parents() -> None:
                 # A claimed callback owns both its lease and durable writer claim. At cutoff,
                 # revoke publication before exposing an unfinished callback to the caller.
-                if not wait_ended(pending, poll_s=gpu.teardown_timeout_s, deadline=deadline):
+                if not wait_ended(pending, poll_s=cancel.POLL_S, deadline=cpu_deadline()):
                     with self.lock:
                         outstanding = [(s.order, s.kind) for s in pending if not s.settled]
                         if any(step.claimed and not step.effects_done for step in pending):
@@ -655,7 +681,7 @@ class _Scheduler:
                     self.report.timing_note = "timing not recorded: a parent step was not seen to end"
                     return
                 ex = self.ex
-                write_pass_timing(ex.store, ex.stage, ex.run_id, self.report, deadline=deadline)
+                write_pass_timing(ex.store, ex.stage, ex.run_id, self.report, deadline=cpu_deadline())
 
             # One teardown sequence (`curation.teardown`), as in S2: required steps in order, the optional write last
             seq = Teardown(primary, self.report.secondary)
@@ -664,20 +690,7 @@ class _Scheduler:
                     [
                         ("stop parent steps", stop_parents),
                         ("stop workers", stop_workers),
-                        (
-                            "VRAM check",
-                            lambda: (
-                                check_vram_returned(
-                                    self.report,
-                                    self.the_probe,
-                                    self.baseline,
-                                    check.tolerance_mb,
-                                    deadline=deadline,
-                                )
-                                if vram
-                                else None
-                            ),
-                        ),
+                        ("VRAM check", vram_step),
                         ("wait for parent steps", wait_parents),
                         ("pass timing", write_timing),
                     ]

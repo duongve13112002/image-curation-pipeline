@@ -190,9 +190,12 @@ def test_probe_keeps_hidden_exit_while_diagnostic_is_held(
                 assert entered.wait(2)
                 sampler.stop()
             elif route == "channel":
+                from curation.gpu_pass.bounds import WorkerBounds
                 from curation.gpu_pass.channel import ResultChannel
 
-                channel = ResultChannel(SimpleNamespace(get_nowait=read), 0.1, 0.25)
+                channel = ResultChannel(
+                    SimpleNamespace(get_nowait=read), WorkerBounds(0.25, 0.1, 0.25, 0.25)
+                )  # test-only bounds
                 try:
                     channel.drain(time.monotonic() + 0.25)
                 finally:

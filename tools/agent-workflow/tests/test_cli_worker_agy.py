@@ -37,15 +37,60 @@ def write_config(path: Path, mutate: Any = None) -> Path:
     return path
 
 
+# the effective turn timeout argument of prepare_turn (T-AGYBUILD R2-4); older bytes take none (red runs)
+TIMEOUT = (5,) if "timeout_minutes" in ab.prepare_turn.__code__.co_varnames else ()
+
+
+class SlotDouble:
+    """TEST DOUBLE of `test_slot`'s lock API (`acquire(root, stop)`, `release(slot)`): records calls; `refuse`
+    makes `acquire` raise its SlotRootError; a set `stop` event raises its SlotWaitStopped (a pool kept busy)."""
+
+    class SlotRootError(Exception):
+        pass
+
+    class SlotWaitStopped(Exception):
+        pass
+
+    def __init__(self, events: list[str]) -> None:
+        self.events, self.refuse = events, False
+
+    def acquire(self, root: Path, stop: Any = None) -> str:
+        self.events.append(f"acquire:{root}")
+        if self.refuse:
+            raise self.SlotRootError("double refuses")
+        if stop is not None and stop.is_set():
+            raise self.SlotWaitStopped("double stopped")
+        return "slot-0"
+
+    def release(self, slot: str) -> None:
+        self.events.append(f"release:{slot}")
+
+
 class World:
     def __init__(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, role: str = "agy-review", **over: Any
     ) -> None:
         self.root = (tmp_path / "root").resolve()
-        self.ws = self.root / "ws"
+        self.ws = self.root.joinpath(*over.get("ws_parts", ("ws",)))
         self.ws.mkdir(parents=True)
         (self.ws / "code.py").write_text("x = 1\n", encoding="utf-8")
-        self.config = write_config(tmp_path / "agy_profiles.local.json", over.get("mutate"))
+        if self.ws.parent == self.root / ".tmp" / "worktrees":
+            # TEST FIXTURE: a linked worktree as `git worktree add` registers it (T-AGYBUILD R3-1): `.git` names
+            # `<root>/.git/worktrees/<n>`, whose `gitdir` file names the worktree's `.git` back
+            admin = self.root / ".git" / "worktrees" / self.ws.name
+            admin.mkdir(parents=True)
+            (self.ws / ".git").write_text(f"gitdir: {admin.as_posix()}\n", encoding="utf-8")
+            (admin / "gitdir").write_text((self.ws / ".git").as_posix() + "\n", encoding="utf-8")
+
+        def mutate(data: dict[str, Any]) -> None:
+            if "env_allow" in TRACKED["agy"]:  # absent on base bytes (red-on-base runs)
+                data["agy"]["env_allow"] = [
+                    "FAKE_AGY_SCRIPT"
+                ]  # the labelled double's script (env allowlist)
+            if over.get("mutate"):
+                over["mutate"](data)
+
+        self.config = write_config(tmp_path / "agy_profiles.local.json", mutate)
         self.cfg = ab.load_agy_config(self.config)
         self.registry: dict[str, Any] = {}
         self.ledger: list[tuple[Any, ...]] = []
@@ -54,6 +99,14 @@ class World:
         monkeypatch.setattr(cw, "load", lambda: self.registry)
         monkeypatch.setattr(cw, "save", lambda data: None)
         monkeypatch.setattr(cw, "RegistryLock", contextlib.nullcontext)
+        # TEST DOUBLE (labelled): the host's test-slot lock of a command turn (F3), never the machine's pool
+        self.slot_events: list[str] = []
+        self.slot = SlotDouble(self.slot_events)
+        monkeypatch.setattr(cw, "TEST_SLOT_LOCK", self.slot, raising=False)
+        # TEST DOUBLE (labelled): in-process guard decisions see no live command (this pytest process is in no
+        # turn Job); hook subprocesses of the fake agy run the real Job query inside the turn's Job. The list holds
+        # the fake agy (`shutil.which` double below = the agy pin), as the turn Job does (T-AGYMATRIX P3-2)
+        monkeypatch.setattr(ab.guard(), "job_images", lambda: [sys.executable], raising=False)
         monkeypatch.setattr(cw, "record_ledger", lambda *a, **k: self.ledger.append(a))
         monkeypatch.setattr(ab.shutil, "which", lambda cli: sys.executable)
         real_build = self.real_build = ab.build_command
@@ -77,9 +130,39 @@ class World:
             "agy": ag,
         }
         self.registry["w1"] = self.entry
+        # TEST FIXTURE (T-AGYBUILD2 D1''): the PM's pins file, measured by the production `measure_pins`: the
+        # interpreter is the real base of this venv (hooks run it) unless `pin` names another; agy and Codex are
+        # the fake agy's executable. Absent on older bytes (red runs).
+        self.pins = "pins_file" in getattr(ab, "AGY_KEYS", set())
+        if self.pins:
+            self.write_pins(interpreter=over.get("pin"))
+
+    def write_pins(self, interpreter: Path | None = None, codex: Path | None = None) -> Path:
+        paths = {
+            "interpreter": str(interpreter or Path(os.path.realpath(sys._base_executable))),
+            "codex": str(codex or self.entry["agy"]["exe"]),
+            "agy": self.entry["agy"]["exe"],
+        }
+        path = self.root.joinpath(*self.cfg["pins_file"].split("/"))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        data = ab.measure_pins(paths, self.root, self.ws)
+        path.write_text(json.dumps(data, indent=1), encoding="utf-8")
+        return path
 
     def turn(self, script: dict[str, Any], number: int = 1) -> int:
         self.script.write_text(json.dumps(script), encoding="utf-8")
+        ab = cw.sibling("agy_backend")
+        # review 9: the admission ledger `agy_gates` leaves before a turn
+        if hasattr(ab, "begin_ledger"):
+            job = cw.JOBS / "w1"
+            job.mkdir(parents=True, exist_ok=True)
+            path = job / ab.ADMISSION_LEDGER
+            if not path.exists():
+                ws = str(self.entry["agy"]["workspace"])
+                admission = ab.begin_ledger(
+                    path, ab.ADMISSION_SCOPE, session="", workspace=ws, carry=False
+                )
+                ab.end_ledger(admission)
         return int(
             cw.run_agy_turn(
                 "w1", {**self.entry, "_usage": {}}, "Reply in English. brief", 5, number
@@ -122,7 +205,7 @@ def test_clean_review_turn_is_ok_bound_and_cleaned(
     )
     assert (
         "--disable-slash-commands" in argv
-        and argv[argv.index("--model") + 1] == "gemini-4-neon-medium"
+        and argv[argv.index("--model") + 1] == "gemini-4-hydrogen-high"
     )
     assert "--conversation" not in argv
     settings = json.loads(
@@ -200,7 +283,7 @@ def test_hook_and_policy_are_read_only_during_the_turn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     w = World(tmp_path, monkeypatch)
-    prepared = ab.prepare_turn(w.entry, tmp_path / "jobs", 1, "brief", w.root, w.cfg)
+    prepared = ab.prepare_turn(w.entry, tmp_path / "jobs", 1, "brief", w.root, w.cfg, *TIMEOUT)
     for path in (prepared["hooks_path"], prepared["policy_file"]):
         assert not os.access(path, os.W_OK), path
     assert ab.finish_turn(prepared) == []
@@ -212,17 +295,29 @@ def run_main(monkeypatch: pytest.MonkeyPatch, argv: list[str]) -> int:
     return int(cw.main())
 
 
-def test_concurrency_cap_through_main(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Decision 484: with max_concurrent_jobs (2) agy jobs busy, `start` and `send` refuse; one fewer, start runs."""
-    w = World(tmp_path, monkeypatch)
+@pytest.mark.parametrize("override", [None, 1], ids=["shipped", "override-1"])
+def test_concurrency_cap_through_main(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, override: int | None
+) -> None:
+    """Decisions 484, 573: with `agy.max_concurrent_jobs` agy jobs busy (read from the loaded profile: the shipped
+    value, or a non-default override), `start` and `send` refuse; one fewer, start runs."""
+
+    def cap_to(data: dict[str, Any]) -> None:
+        data["agy"]["max_concurrent_jobs"] = override
+
+    over: dict[str, Any] = {"mutate": cap_to} if override is not None else {}
+    w = World(tmp_path, monkeypatch, **over)
+    cap = ab.load_agy_config(w.config)["max_concurrent_jobs"]
+    assert cap == (override if override is not None else TRACKED["agy"]["max_concurrent_jobs"])
     monkeypatch.setattr(cw, "agy_cli", lambda: "agy")
-    monkeypatch.setattr(ab, "check_version", lambda exe, tested, runner=None: None)
+    monkeypatch.setattr(ab, "check_version", lambda *_a, **_k: None)
     brief = tmp_path / "brief.md"
     brief.write_text("Reply in English. probe", encoding="utf-8")
     w.script.write_text(json.dumps({"calls": []}), encoding="utf-8")
     w.registry.clear()
-    w.registry["other1"] = {**w.entry, "session_id": "o1"}
-    w.registry["other2"] = {**w.entry, "session_id": "o2"}
+    for i in range(1, cap + 1):
+        w.registry[f"other{i}"] = {**w.entry, "session_id": f"o{i}"}
+    last = f"other{cap}"
     argv = [
         "start",
         "--backend",
@@ -240,17 +335,17 @@ def test_concurrency_cap_through_main(tmp_path: Path, monkeypatch: pytest.Monkey
         "--lint-waive",
         "test brief",
     ]
-    with pytest.raises(SystemExit, match="2 agy job\\(s\\) already run"):
+    with pytest.raises(SystemExit, match=f"{cap} agy job\\(s\\) already run"):
         run_main(monkeypatch, argv)
     assert "n1" not in w.registry or w.registry["n1"].get("status") != "busy"
-    w.registry["other2"]["status"] = "idle"
-    w.registry["other2"]["agy"] = {**w.entry["agy"], "conversation_id": CONV}
+    w.registry[last]["status"] = "idle"
+    w.registry[last]["agy"] = {**w.entry["agy"], "conversation_id": CONV}
     w.registry.pop("n1", None)
     assert run_main(monkeypatch, argv) == 0
     assert (
         w.registry["n1"]["status"] == "idle" and w.registry["n1"]["agy"]["conversation_id"] == CONV
     )
-    w.registry["other2"]["status"] = "busy"
+    w.registry[last]["status"] = "busy"
     send = ["send", "--name", "n1", "--message-file", str(brief), "--lint-waive", "test brief"]
     with pytest.raises(SystemExit, match="already run"):
         run_main(monkeypatch, send)
@@ -287,7 +382,7 @@ def test_non_default_config_reaches_hook_and_command(
         overrides={"model": "gemini-4-carbon-high", "timeout_minutes": 7},
     )
     prepared = ab.prepare_turn(
-        w.entry, tmp_path / "jobs", 1, "brief", w.root, ab.load_agy_config(w.config)
+        w.entry, tmp_path / "jobs", 1, "brief", w.root, ab.load_agy_config(w.config), *TIMEOUT
     )
     hooks = json.loads(prepared["hooks_path"].read_text(encoding="utf-8"))
     assert hooks["cli-worker-agy-guard"]["PreToolUse"][0]["hooks"][0]["timeout"] == 33
@@ -371,10 +466,10 @@ def test_version_gate() -> None:
         def __init__(self, out: str, rc: int = 0) -> None:
             self.stdout, self.returncode = out, rc
 
-    ab.check_version("agy", "1.5.16", runner=lambda *a, **k: Done("1.5.16\n"))
+    ab.check_version("agy", "1.5.16", 60, runner=lambda *a, **k: Done("1.5.16\n"))
     for done in (Done("1.5.17\n"), Done("", 1)):
         with pytest.raises(SystemExit, match="tested_version"):
-            ab.check_version("agy", "1.5.16", runner=lambda *a, d=done, **k: d)
+            ab.check_version("agy", "1.5.16", 60, runner=lambda *a, d=done, **k: d)
 
 
 def test_verify_flags_a_completed_denied_step() -> None:
@@ -403,12 +498,16 @@ def test_verify_flags_a_completed_denied_step() -> None:
 
 
 def test_no_tracked_role_has_a_write_grant() -> None:
-    """Lead 5: every tracked role is read-only (QA, docs checks, approach notes; decision 477)."""
+    """Lead 5: every tracked role but the builder `agy-dev` is read-only (decisions 477, 503)."""
     roles = ab.load_agy_config()["roles"]
-    assert roles and all(r["tools"]["write_file"] is False for r in roles.values())
-    assert all(
-        not r["tools"]["run_command"]["prefixes"] for n, r in roles.items() if n != "agy-retest"
-    )
+    writers = {n for n, r in roles.items() if r["tools"]["write_file"] or r["tools"]["edit_file"]}
+    assert roles and writers == {"agy-dev"}
+    # the builder's denials are reported, not fatal
+    assert roles["agy-dev"]["fail_on_denial"] is False
+    # decision 560: the builder's grant ships disabled; only the read-only `agy-retest` carries a command, and it is
+    # admitted only by a live-matrix record with the containment cases
+    commands = {n for n, r in roles.items() if r["tools"]["run_command"]["prefixes"]}
+    assert commands == {"agy-retest"}
 
 
 def test_binding_uses_the_stream_projection_of_the_arguments() -> None:
@@ -445,7 +544,9 @@ def test_hookfail_probe_runs_the_live_gate(tmp_path: Path) -> None:
         probe.live_gate(root, "gemini-4-neon-low")
     registry = root / ".tmp" / "pm-state" / "cli-workers.json"
     registry.parent.mkdir(parents=True)
-    busy = {f"w{i}": {"backend": "agy", "status": "busy"} for i in range(2)}
+    # the shipped cap (decision 573), never a typed number
+    cap = ab.load_agy_config()["max_concurrent_jobs"]
+    busy = {f"w{i}": {"backend": "agy", "status": "busy"} for i in range(cap)}
     registry.write_text(json.dumps(busy), encoding="utf-8")
     with pytest.raises(SystemExit, match="max_concurrent_jobs"):
         probe.live_gate(root, "gemini-4-neon-low")

@@ -8,6 +8,8 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from curation import cancel
+
 STATE_DIR = "registry/state"  # protocol-bound: `registry/state/<stage>/<shard>.json` (contracts/README.md)
 PARQUET_SUFFIX = ".parquet"  # protocol-bound: the table format of every stage output (R-030)
 
@@ -76,5 +78,8 @@ def describe(store: Any, stages: Sequence[str], reference_sources: Sequence[str]
         images = committed_rows(store, stages, lambda shard: shard not in refs)
         apart = committed_rows(store, stages, lambda shard: shard in refs)
         return f"{images.text()}; reference images: {apart.text()}"
-    except Exception as exc:  # noqa: BLE001  a summary line must never fail the run
+    # a summary line must never fail the run, nor turn a stopped run into a command error: the cooperative
+    # `Cancelled` (a `KeyboardInterrupt`) of a storage read cut by the stop is caught too (T-GPUSTART t07); a genuine
+    # interrupt still leaves
+    except (Exception, cancel.Cancelled) as exc:  # noqa: BLE001
         return f"committed rows unavailable ({type(exc).__name__}: {str(exc).splitlines()[0] if str(exc) else ''})"

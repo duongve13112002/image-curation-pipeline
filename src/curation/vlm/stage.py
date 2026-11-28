@@ -65,6 +65,7 @@ from .stage_calibration import (
     Calibration,
     CalibrationError,
     Key,
+    at_or_above,
     check_binding,
     load_calibration,
     use_digest,
@@ -123,7 +124,9 @@ from .types import (
 
 _log = logging.getLogger(__name__)
 
-CODE_VERSION = "vlm_stage.v5"  # bump when a table layout or a rule changes: it enters every stage hash (v5: `vlm_calls.ask_key`)
+# bump when a table layout or a rule changes: it enters every stage hash (v5: `vlm_calls.ask_key`; v6: T-KWFIX, the
+# keyword `verified` rule counts a value one rounding error below `p_min` at the cut, `cuts.at_or_above`)
+CODE_VERSION = "vlm_stage.v6"
 BACKEND_DOWN = (
     "BACKEND_DOWN"  # protocol-bound: stop reason of a chunk in which no request reached the backend
 )
@@ -756,7 +759,8 @@ def row_from_answer(
         return _unusable(row, CALIBRATION_MISSING)
     row.p_present = calibrated
     if item.kind == KIND_KEYWORD:
-        row.verified = calibrated >= settings.keyword_p_min
+        # T-KWFIX: the fit's tie at the cut holds
+        row.verified = at_or_above(calibrated, settings.keyword_p_min)
     return row
 
 

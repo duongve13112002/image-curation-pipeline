@@ -25,6 +25,19 @@ import sys
 from pathlib import Path
 from typing import Any, NamedTuple
 
+
+def _load_no_window() -> Any:
+    """hooks/no_window.py, the shared hidden-console `creationflags` (decision 562); loaded by path."""
+    path = Path(__file__).resolve().parent / "hooks" / "no_window.py"
+    spec = importlib.util.spec_from_file_location("no_window", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+no_window = _load_no_window()
 ROOT = Path(__file__).resolve().parents[2]
 INDEX = ROOT / "tasks" / "DECISIONS_INDEX.md"
 CONFIG_MODULE = Path(__file__).resolve().parent / "memory_hooks_config.py"
@@ -102,6 +115,7 @@ def tracked_files(root: Path) -> frozenset[str] | None:
             capture_output=True,
             timeout=GIT_TIMEOUT_SECONDS,
             check=False,
+            creationflags=no_window.creationflags(),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise GitError(f"git ls-files did not run: {type(exc).__name__}") from exc

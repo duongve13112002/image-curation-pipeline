@@ -23,7 +23,7 @@ class StopClock:
     def stop(self) -> float:
         with cancel.publications:
             now = time.monotonic()
-            cutoff = min(now, cancel.first_stop() or now) + self.interval
+            cutoff = min(now, cancel.observe_origin() or now) + self.interval
             self.cutoff = min(self.cutoff or cutoff, cutoff)
             cancel.publications.notify_all()
             return self.cutoff
@@ -141,8 +141,9 @@ class Completion(Generic[T]):
                     raise Unsettled(f"{self.name} abandoned: its owner stopped after a failure")
                 queued = None if self.started else self.queue_due()
                 limits = [d for d in (self.deadline, queued, self.clock.cutoff) if d is not None]
-                if stop is not None:
-                    limits.append(stop + self.clock.interval)
+                stop_cap = cancel.observe_cutoff(self.clock.interval)  # W11c: an observation wait
+                if stop_cap is not None:
+                    limits.append(stop_cap)
                 due = cancel.earliest(*limits)
                 if not cancel.wait_due(cancel.publications, due, heartbeat=self.clock.interval):
                     self.discard()

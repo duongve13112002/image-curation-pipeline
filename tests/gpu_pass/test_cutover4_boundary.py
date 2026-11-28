@@ -112,6 +112,8 @@ def test_busy_device_wait_ends_at_the_availability_deadline() -> None:
     sleeps = []
 
     class Busy:
+        allowance_s = 0.0  # test-only: the `VramProbe` member (the former `read_allowance` fallback)
+
         def read(self) -> dict[int, devices.VramReading]:
             return {0: devices.VramReading(0, 1024, 1024)}
 
@@ -182,6 +184,8 @@ def test_preflight_cutoff_while_operation_is_held(operation: str) -> None:
     calls = 0
 
     class Probe:
+        allowance_s = 0.0  # test-only: the `VramProbe` member (the former `read_allowance` fallback)
+
         def read(self) -> dict[int, devices.VramReading]:
             nonlocal calls
             calls += 1

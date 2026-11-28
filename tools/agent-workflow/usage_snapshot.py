@@ -27,6 +27,19 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+
+def _load_no_window() -> Any:
+    """hooks/no_window.py, the shared hidden-console `creationflags` (decision 562); loaded by path."""
+    path = Path(__file__).resolve().parent / "hooks" / "no_window.py"
+    spec = importlib.util.spec_from_file_location("no_window", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+no_window = _load_no_window()
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 # Protocol-bound maximum tail bytes decoded from one session file; candidate count lives in usage config.
@@ -224,13 +237,19 @@ ANTIGRAVITY_ARGS = ("-p", "/usage", "--output-format", "json")
 
 
 def antigravity_snapshot(
-    command: str | None, timeout_seconds: int | None, runner: Any = subprocess.run
+    command: str | None,
+    timeout_seconds: int | None,
+    runner: Any = subprocess.run,
+    cwd: str | None = None,
+    env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """`<antigravity_command> -p /usage --output-format json`, run from an argument list (no shell). The JSON object it
     prints is passed through untouched; a missing command, a spawn failure, a timeout, a non-zero exit or output that is
-    not a JSON object is `unknown`, never 0. The live shape of the output is checked by the PM, not assumed here."""
+    not a JSON object is `unknown`, never 0. The live shape of the output is checked by the PM, not assumed here.
+    `cwd` and `env`, when given, reach the runner (an agy turn passes the root and its pinned environment, DR4-F3)."""
     if command is None or timeout_seconds is None:
         return unknown("no usage.antigravity_command configured")
+    placed = {k: v for k, v in (("cwd", cwd), ("env", env)) if v is not None}
     try:
         done = runner(
             [command, *ANTIGRAVITY_ARGS],
@@ -241,6 +260,8 @@ def antigravity_snapshot(
             timeout=timeout_seconds,
             stdin=subprocess.DEVNULL,
             check=False,
+            creationflags=no_window.creationflags(),
+            **placed,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return unknown(f"cannot run the usage command: {type(exc).__name__}")

@@ -54,11 +54,13 @@ def test_effect_settlement_outlives_child_exit(fault: str) -> None:
                 raise OSError("injected job writer close failed")
 
     launcher: Any = LauncherDouble()
-    results = ResultChannel(launcher.result, 0.05, 0.50)
+    from curation.gpu_pass.bounds import WorkerBounds
+
+    results = ResultChannel(launcher.result, WorkerBounds(0.5, 0.05, 0.5, 0.5))  # test-only bounds
     report = PassReport("probe")
     lane = WorkerLane("review", "scores", 0, launcher)
     with cancel.scope():
-        lane.start(SimpleNamespace, results.raw, 0.5)
+        lane.start(SimpleNamespace, results.raw, results.bounds)
         assert lane.child is not None
         child = lane.child
         try:
@@ -93,7 +95,9 @@ def test_result_release_keeps_both_pipe_failures() -> None:
             raise OSError(self.message)
 
     raw = SimpleNamespace(_writer=Pipe("writer refused"), _reader=Pipe("reader refused"))
-    channel = ResultChannel(raw, 0.1, 1)
+    from curation.gpu_pass.bounds import WorkerBounds
+
+    channel = ResultChannel(raw, WorkerBounds(1, 0.1, 1, 1))  # test-only bounds
     launcher = SimpleNamespace(close_queue=lambda q: None)
     with pytest.raises(GpuPassError) as caught:
         channel.release(launcher, time.monotonic() + 1)

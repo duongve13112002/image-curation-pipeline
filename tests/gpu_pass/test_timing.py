@@ -607,7 +607,8 @@ def test_r4_the_score_outcome_shows_the_sampler_pid_key_and_notes(
     assert pq.read_schema(io.BytesIO(store.backend.read(report.sampler_key))).metadata[b"pid"] == b"4242"
     _redo(store)
     missing = _run(store, on, log, sampler_factory=lambda i, g: None)
-    assert oc.from_gpu_pass(missing).lines == (
+    # T-GPUSTART: the evidence-only durations line is asserted in test_gpustart; the sampler lines are the subject here
+    assert tuple(ln for ln in oc.from_gpu_pass(missing).lines if not ln.startswith("worker lifecycle")) == (
         "warning: GPU utilization sampler: gpu_pass.profiling.sample_s is set but nvidia-smi was not found: no samples",
     )
 
@@ -740,6 +741,10 @@ def test_e1_the_timing_write_runs_once_after_every_shard_of_the_pass_settled(
 
 class GrowingProbe:
     """test-only `nvidia-smi` probe: GPU 0 idle until `grown`, then 256 MiB above its baseline."""
+
+    # test-only: how long one read may run once started (`NvidiaSmiProbe.allowance_s`, T-GPUSTART fix round 1 D2-2);
+    # the read at the poll deadline needs it like the real probe's query timeout
+    allowance_s = 1.0
 
     def __init__(self) -> None:
         self.grown = False
@@ -1101,11 +1106,14 @@ def test_d1_an_interrupted_worker_join_never_skips_another_worker_and_a_live_wor
             return handles[args.worker_id]
 
     launcher = Launcher()
-    results = ResultChannel.open("fixture", launcher, 0.01, 0.25)
+    from curation.gpu_pass.bounds import WorkerBounds
+
+    bounds = WorkerBounds(0.25, 0.01, 0.25, 0.25)  # test-only: start, stop, exit, teardown
+    results = ResultChannel.open("fixture", launcher, bounds)
     workers = {}
     for wid in range(len(handles)):
         lane = WorkerLane("fixture", "fixture", wid, launcher)
-        lane.start(partial(SimpleNamespace, worker_id=wid), results.raw, 0.25)
+        lane.start(partial(SimpleNamespace, worker_id=wid), results.raw, bounds)
         workers[wid] = gp_run.Worker(lane, lane)
     report = gp_run.PassReport("h")
     with pytest.raises(KeyboardInterrupt):
@@ -1309,7 +1317,9 @@ def test_d3_secondary_errors_and_an_outranked_primary_reach_score(
     out = _score_step(store, root, log, probe, lambda argv: stuck, FailingLauncher())
     assert [o.status for o in out] == [oc.FAILED] and out[0].detail == "OSError: spawn failed"
     assert ALIVE_LINE in out[0].lines  # the PID on this path too
-    assert any("VRAM" in line and "not verified" in line for line in out[0].lines)
+    # T-GPUSTART: the return check has its own window (`worker_exit_timeout_s`), no longer what the stuck sampler
+    # left of the CPU clock, so it reads and reports the excess instead of "not verified"; either way it has a line
+    assert any("VRAM" in line and "above the baseline" in line for line in out[0].lines)
     stuck._exited.set()
 
     # Ctrl-C during teardown outranks that primary: the run stops and the primary is still shown

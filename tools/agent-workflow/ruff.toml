@@ -17,6 +17,8 @@ extend-ignore = ["E501"]
 # (tests/test_ruff_config.py) keeps this list equal to the top-level `*.py` files.
 known-first-party = [
     "agy_backend",
+    "agy_contain",
+    "agy_pins",
     "agy_probe",
     "agy_purge",
     "agy_sanitize",

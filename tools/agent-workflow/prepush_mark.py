@@ -16,6 +16,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "hooks"))
 import guard_config as gc
+import no_window
 
 COMMIT_ID_LENGTHS = (40, 64)  # protocol-bound: SHA-1 and SHA-256 object ids
 
@@ -27,6 +28,7 @@ def head_id(repo: Path, timeout: int) -> str:
             capture_output=True,
             timeout=timeout,
             check=False,
+            creationflags=no_window.creationflags(),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise SystemExit(f"cannot run git in {repo}: {type(exc).__name__}") from None

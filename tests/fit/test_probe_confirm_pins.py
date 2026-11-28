@@ -33,8 +33,14 @@ PIN_CALIBRATOR_POSIX = "sha256:602fbad4f7b333bb1b8149b15e0e7dc99ddc535ac587a088f
 # re-measured after the merge of main `6e04c563`. The d000ed3a values were `04a9de4c...` and `e84a893b...`. The same
 # probe-on profile with main's identity changes undone (T-VLMCAL keys removed, decision 480 credential name restored)
 # gives exactly those values again (tasks/active/T-032.md, "D1 build, step 2"), so the move is main's alone.
-PIN_CONFIG_HASH = "sha256:27c5ab3067a7e3f5030e9d3d9adab3e8fef575a05972f65372a688547b59f040"
-PIN_STAGE_INPUTS = "sha256:3f5bc7418201e681a0415e44c8b1e57fffd67f173c7be5a46195884f37f62c95"
+# T-KWFIX re-pin (was 27c5ab30... and 3f5bc741...): the new fit-only key `fit.calibration.isotonic_min_block_rows` moves
+# the whole-profile hash and the FIT stage view (`fit.**` is read by FIT alone); no S0-S9 stage view moves.
+# Merge of main a804c232 into T-GPUSTART (was e1bbb953... on main): the four GPU worker lifecycle keys
+# (`reads.UNHASHED_CLOCKS`) move the whole-profile hash only; PIN_STAGE_INPUTS is unchanged
+# T-KWREFIT re-pin (was 4034b272... and c03998f3...): the new fit-only key `fit.vlm_label_exclusions` moves the whole-profile
+# hash and the FIT stage view; the same profile with only that key removed gives the old values (.tmp/T-KWREFIT/pins.py)
+PIN_CONFIG_HASH = "sha256:272a3a6b47438a1f9f61dfdd105323af7478218f277d6deb540b7aac7babea91"
+PIN_STAGE_INPUTS = "sha256:44bc019e558ef2ceb8394e06b9eb6e63c31e3b49874d63756897bd0206219595"
 
 
 def _sha(data: bytes) -> str:

@@ -24,6 +24,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import guard_config as gc
+import no_window
 import process_guard as pg
 
 # Set only for cli_worker workers (as precompact_snapshot).
@@ -86,6 +87,7 @@ def git_status(cwd: Path, cfg: dict[str, Any]) -> list[str]:
             capture_output=True,
             timeout=cfg["git_timeout_seconds"],
             check=False,
+            creationflags=no_window.creationflags(),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return [f"git status unavailable: {type(exc).__name__}"]

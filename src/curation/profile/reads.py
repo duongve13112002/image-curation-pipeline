@@ -199,6 +199,8 @@ READ_RULES: tuple[ReadRule, ...] = (
         "models.**", ("S2", "S3")
     ),  # the artifact registry; S3 reads the text tower of the main embedding
     ReadRule("gpu_pass.**", ("S2",)),
+    # T-GPUSTART fix round 1 (R2-5): S4's VRAM return window is the S2 exit key (`dedup/vram.py`)
+    ReadRule("gpu_pass.worker_exit_timeout_s", ("S2", "S4")),
     ReadRule("concepts.top_k", ("S3", "S6")),
     ReadRule("concepts.text_model", ("S3",)),
     ReadRule("concepts.query_text.**", ("S3",)),
@@ -598,10 +600,21 @@ def _stages_of(rule: ReadRule, path: str, values: Mapping[str, Any]) -> set[str]
 
 
 def _hash_leaves(values: Mapping[str, Any]) -> Iterator[tuple[str, Any]]:
-    # These clocks control execution and readiness. Neither changes any produced artifact.
+    # These clocks control execution and readiness. None changes any produced artifact (the GPU worker start and
+    # exit bounds of T-GPUSTART included, so adding them moved no stage hash).
     for path, leaf in iter_leaves(values):
-        if path not in ("runtime.teardown_timeout_s", "storage.map_timeout_s"):
+        if path not in UNHASHED_CLOCKS:
             yield path, leaf
+
+
+UNHASHED_CLOCKS = (
+    "runtime.teardown_timeout_s",
+    "storage.map_timeout_s",
+    "gpu_pass.worker_start_timeout_s",
+    "gpu_pass.worker_exit_timeout_s",
+    "concepts.run.worker_start_timeout_s",
+    "concepts.run.worker_exit_timeout_s",
+)
 
 
 def stage_view(values: Mapping[str, Any], stage: str) -> dict[str, Any]:

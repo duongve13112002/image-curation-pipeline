@@ -204,6 +204,7 @@ def test_an_exact_tie_of_the_dev_cv_brier_goes_to_platt(monkeypatch: pytest.Monk
         tolerance=s.tolerance,
         folds=s.cv_folds,
         isotonic_min_per_class=s.isotonic_min_per_class,
+        isotonic_min_block_rows=s.isotonic_min_block_rows,
     )
     assert choice.cv_brier == {"platt": 0.125, "isotonic": 0.125} and choice.method == "platt"
 
@@ -223,6 +224,7 @@ def test_the_method_is_chosen_on_dev_by_the_point_cv_brier_and_decision_268_judg
         tolerance=s.tolerance,
         folds=s.cv_folds,
         isotonic_min_per_class=s.isotonic_min_per_class,
+        isotonic_min_block_rows=s.isotonic_min_block_rows,
     )
     assert choice.method == min(choice.cv_brier, key=lambda m: (choice.cv_brier[m], m != "platt"))
     fit, row, _ = _fit_key(KEY, data, s)
@@ -297,7 +299,9 @@ def test_the_fit_result_names_the_rule_and_the_interval_in_the_table_and_the_sum
     ]
     assert entry["method"] == "isotonic" and entry["x"] != [0.0, 1.0]
     dev_map = fit_isotonic(
-        np.array([r.raw for r in rows(NEAR_DEV, [])]), np.array([r.label for r in rows(NEAR_DEV, [])])
+        np.array([r.raw for r in rows(NEAR_DEV, [])]),
+        np.array([r.label for r in rows(NEAR_DEV, [])]),
+        min_block_rows=1,
     )
     assert list(apply_isotonic(dev_map, [0.1, 0.9])) == pytest.approx(
         [8 / 50, 45 / 50]

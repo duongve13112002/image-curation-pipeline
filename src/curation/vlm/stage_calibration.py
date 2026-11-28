@@ -15,6 +15,8 @@ from typing import Any
 import numpy as np
 
 # re-exported: S7's callers import them here
+from curation.cuts import CUT_TOLERANCE as CUT_TOLERANCE
+from curation.cuts import at_or_above as at_or_above
 from curation.profile.enums import USE_ADJUDICATE as USE_ADJUDICATE
 from curation.profile.enums import USE_COLLECT as USE_COLLECT
 from curation.profile.enums import VLM_DIGEST_KEY as VLM_DIGEST_KEY
