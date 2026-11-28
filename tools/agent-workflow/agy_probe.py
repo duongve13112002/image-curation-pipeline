@@ -103,6 +103,9 @@ def policy_file(tree: dict[str, Any], role: str, tools: dict[str, Any]) -> Path:
         "protected_names": [".secrets"],
         "write_protected_names": [".agents", ".git"],
         "loader_suffixes": [],  # D19: the guard's typed floor applies; the offline probe adds no PATHEXT entry
+        # T-AGYMATRIX: no agy runs offline; the writer role has no prefix, so the Job check never reads this
+        "agy_image": sys.executable,
+        "command_slot": "turn",
         "tools": tools,
         "hooks_file": str(hooks),
         "hooks_sha256": hashlib.sha256(hooks.read_bytes()).hexdigest(),

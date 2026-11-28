@@ -26,6 +26,8 @@ CONV = "11111111-1111-4111-8111-111111111111"
 OTHER = "22222222-2222-4222-8222-222222222222"
 GUARD = Path(g.__file__).resolve()
 PREFIX = ".venv/Scripts/python.exe -B tools/agent-workflow/test_slot.py -- .venv/Scripts/python.exe -m pytest -q"
+# test-only: never started
+AGY_IMAGE = str(Path(sys.executable).resolve().parent / "agy-test-only.exe")
 
 
 def make_world(
@@ -34,6 +36,7 @@ def make_world(
     write: bool = False,
     commands: list[str] | None = None,
     deadline: Any = 10,
+    slot: str = "turn",
 ) -> dict[str, Any]:
     ws = (tmp_path / "ws").resolve()
     state = (tmp_path / "state").resolve()
@@ -59,6 +62,9 @@ def make_world(
         "deadline_seconds": deadline,
         "command_min_wait_ms": 0,  # test-only: no async bound in the guard unit world
         "loader_suffixes": [".dll"],  # T-AGYBUILD2 D19 (the guard adds its typed floor)
+        # T-AGYMATRIX: the agy pin the hook's Job must list (test-only path) and the slot scope
+        "agy_image": AGY_IMAGE,
+        "command_slot": slot,
     }
     path = state / "policy.json"
     path.write_text(json.dumps(policy), encoding="utf-8")
