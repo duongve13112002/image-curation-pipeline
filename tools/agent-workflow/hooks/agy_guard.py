@@ -143,6 +143,10 @@ SLOT_WAIT = "slot"
 WINDOWS_PID_MAX = 2**32 - 1  # protocol-bound: a Windows process id is a DWORD
 ERROR_INVALID_PARAMETER = 87  # protocol-bound: OpenProcess of a process id no process has
 STILL_ACTIVE = 259  # protocol-bound: GetExitCodeProcess of a running process
+# bound (fix round 2): an unlink of a lock another process may hold open for reading (Windows opens files without
+# FILE_SHARE_DELETE: PermissionError while the read lasts) is retried this many times, this far apart
+UNLINK_TRIES = 20
+UNLINK_PAUSE_SECONDS = 0.01
 # safety-bound TEST SEAM (P3-2): the platforms whose hook queries its Job; elsewhere a command role cannot edit files
 # (`agy_backend.CONTAINED_PLATFORMS`). A labelled test widens it to run the check on any host.
 JOB_QUERY_PLATFORMS: tuple[str, ...] = ("win32",)
@@ -609,9 +613,12 @@ def pid_alive(pid: int) -> bool:
         if pid > WINDOWS_PID_MAX:
             return True
         import ctypes
+        from ctypes import wintypes
 
         k32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined,unused-ignore]
         k32.OpenProcess.restype = ctypes.c_void_p
+        # fix round 2 (P3): explicit, as `job_images` does
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
         k32.CloseHandle.argtypes = [ctypes.c_void_p]
         k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
         handle = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
@@ -649,33 +656,64 @@ def publish(state: Path, path: Path, text: str) -> None:
             os.unlink(stage)
 
 
+def unlink_bounded(path: Path) -> bool:
+    """Remove `path`, retrying a bounded number of times while another process holds it open (Windows
+    PermissionError); True when it is gone. False leaves it: the caller keeps it and retries later (fix round 2)."""
+    for attempt in range(UNLINK_TRIES):
+        try:
+            os.unlink(path)
+            return True
+        except FileNotFoundError:
+            return True
+        except PermissionError:
+            if attempt + 1 < UNLINK_TRIES:
+                time.sleep(UNLINK_PAUSE_SECONDS)
+        except OSError:
+            return False
+    return False
+
+
+def owner_record() -> str:
+    """The text of a lock this process takes: its PID and a fresh nonce, so a lock of a reused PID never reads as
+    the dead owner's lock (fix round 2, P1)."""
+    return f"{os.getpid()} {uuid.uuid4().hex}"
+
+
+def lock_owner(text: str) -> int | None:
+    """The PID of an `owner_record` text, None for any other text (never reclaimed: fail closed)."""
+    parts = text.split(" ")
+    if len(parts) != 2 or not parts[0].isdigit() or len(parts[1]) != 32:
+        return None
+    return int(parts[0])
+
+
 def reclaim_dead_lock(state: Path, path: Path) -> bool:
     """Remove a decision lock whose owner is provably gone (a hook ended by its deadline or killed); True when
-    removed. One hook reclaims at a time (exclusive `RECLAIM_LOCK`) and removes the lock only while it still holds
-    the dead owner's text, so a fresh lock of a live hook is never removed. An unreadable owner, a live one, a held
+    removed. One hook reclaims at a time (exclusive `RECLAIM_LOCK`); inside it the record is read again and must be
+    the same owner record (PID and nonce) and its PID must still be dead, so a fresh lock, of a live hook or of one
+    with a reused PID, is never removed (fix round 2, P1). An unreadable or foreign record, a live owner, a held
     reclaim mutex or one left by a hook that died while reclaiming keep the lock (deny: fail closed)."""
     try:
         text = path.read_text(encoding="ascii")
-        owner = int(text)
-    except (OSError, ValueError):
+    except OSError:
         return False
+    owner = lock_owner(text)
     # this process counts as alive too: another thread of it (the host's holder) may own the lock
-    if pid_alive(owner):
+    if owner is None or pid_alive(owner):
         return False
     mutex = state / RECLAIM_LOCK
     try:
-        publish(state, mutex, str(os.getpid()))
+        publish(state, mutex, owner_record())
     except FileExistsError:
         return False
     try:
-        if path.read_text(encoding="ascii") != text:
+        if path.read_text(encoding="ascii") != text or pid_alive(owner):
             return False
-        os.unlink(path)
-        return True
+        return unlink_bounded(path)
     except OSError:
         return False
     finally:
-        os.unlink(mutex)
+        unlink_bounded(mutex)  # a mutex left behind blocks every later reclaim: fail closed
 
 
 def take_lock(state: Path, wait_seconds: float) -> Path:
@@ -685,7 +723,7 @@ def take_lock(state: Path, wait_seconds: float) -> Path:
     end = time.monotonic() + wait_seconds
     while True:
         try:
-            publish(state, path, str(os.getpid()))
+            publish(state, path, owner_record())
             return path
         except FileExistsError:
             pass
@@ -722,7 +760,10 @@ def wait_for_slot(state: Path, policy: dict[str, Any], lock_box: list[Path]) -> 
     if held.is_file():
         return True
     os.close(os.open(state / SLOT_WANTED, os.O_WRONLY | os.O_CREAT, 0o600))
-    os.unlink(lock_box.pop())
+    # still open by a reader: the host cannot publish; kept, released after the receipt
+    if not unlink_bounded(lock_box[-1]):
+        raise SlotWait("the decision lock could not be given back: run the command again later")
+    lock_box.pop()
     quarter = policy["deadline_seconds"] / 4
     end = time.monotonic() + quarter
     while not held.is_file() and time.monotonic() < end:
@@ -852,8 +893,8 @@ def run(
         return _decide_and_receipt(mode, policy, state, raw, row, claim, lock_box)
     finally:
         for lock in lock_box:  # after the receipt: the next decision sees it
-            with contextlib.suppress(OSError):
-                os.unlink(lock)
+            # bounded (fix round 2); one left behind names this PID, which ends now: the next hook reclaims it
+            unlink_bounded(lock)
 
 
 def _decide_and_receipt(

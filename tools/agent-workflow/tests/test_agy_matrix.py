@@ -157,7 +157,7 @@ def test_the_closure_scan_sees_every_loader_form(tmp_path: Path) -> None:
 # --- P3-2: the blind hook ------------------------------------------------------------------------------------------
 
 # a live process id that is not this one (the pytest or limiter parent): a lock naming it is never reclaimed
-LIVE = str(os.getppid())
+LIVE = f"{os.getppid()} {'a' * 32}"  # an owner record (PID and nonce, fix round 2)
 AGY = "C:/agy/agy.exe" if sys.platform == "win32" else "/opt/agy/agy"
 
 
@@ -574,10 +574,11 @@ def test_receipts_and_the_pin_are_published_whole(
     assert not list(w["state"].glob(f"{g.STAGE_PREFIX}*"))
 
 
-def _dead_pid() -> int:
+def _dead_pid() -> str:
+    """The owner record of a process that has ended."""
     proc = subprocess.Popen([sys.executable, "-c", "pass"])
     proc.wait(30)
-    return proc.pid
+    return f"{proc.pid} {'b' * 32}"
 
 
 def test_a_dead_hooks_decision_lock_is_reclaimed_and_a_live_one_is_kept(
@@ -586,7 +587,7 @@ def test_a_dead_hooks_decision_lock_is_reclaimed_and_a_live_one_is_kept(
     """Finding 5: the lock PID is checked; only a provably gone owner's lock is removed, under the reclaim mutex."""
     w = _world(tmp_path, monkeypatch, deadline=1)
     lock = w["state"] / g.DECIDE_LOCK
-    lock.write_text(str(_dead_pid()), encoding="ascii")
+    lock.write_text(_dead_pid(), encoding="ascii")
     assert _call(w, "write_file", 3)["decision"] == "allow" and not lock.exists()
     # a live owner or an unreadable one: kept, denied
     for step, text in ((4, LIVE), (5, "not-a-pid")):
@@ -594,10 +595,119 @@ def test_a_dead_hooks_decision_lock_is_reclaimed_and_a_live_one_is_kept(
         out = _call(w, "write_file", step)
         assert out["decision"] == "deny" and "being decided" in out["reason"]
         assert lock.read_text(encoding="ascii") == text
-    lock.write_text(str(_dead_pid()), encoding="ascii")
+    lock.write_text(_dead_pid(), encoding="ascii")
     # a reclaim mutex left behind: fail closed
     (w["state"] / g.RECLAIM_LOCK).write_text(LIVE, encoding="ascii")
     assert _call(w, "write_file", 6)["decision"] == "deny" and lock.exists()
+
+
+def test_a_reclaimer_never_removes_the_fresh_lock_of_a_reused_pid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix round 2 P1: reclaimer A sees owner P dead and pauses; B reclaims; a new hook with the reused PID P takes
+    the lock; A then takes the mutex. The record (PID and nonce) and the re-check keep the live lock."""
+    w = _world(tmp_path, monkeypatch)
+    lock = g.take_lock(w["state"], 0)  # owner P = this process, read as dead below
+    calls: list[int] = []
+
+    # TEST DOUBLE (labelled): P dead at A's first look, alive (reused) after
+    def alive(pid: int) -> bool:
+        calls.append(pid)
+        if len(calls) == 1:
+            lock.unlink()  # B reclaimed the dead lock
+            g.take_lock(w["state"], 0)  # the new hook, same PID P
+            return False
+        return True
+
+    monkeypatch.setattr(g, "pid_alive", alive)
+    before = lock.read_text(encoding="ascii")
+    assert g.reclaim_dead_lock(w["state"], lock) is False
+    # the new hook's lock stays
+    assert lock.is_file() and lock.read_text(encoding="ascii") != before
+    assert not (w["state"] / g.RECLAIM_LOCK).exists()
+
+
+def test_test_slot_never_reclaims_a_newcomers_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix round 2 class audit: the same race on the machine test-slot locks (PID-only reclaim without re-check)."""
+    ts = _load("t_test_slot_r", AW_DIR / "test_slot.py")
+    slot = tmp_path / "slot-0.lock"
+    slot.write_text(f"77 t c {'1' * 32}\n", encoding="ascii")
+    text = slot.read_text(encoding="ascii")
+    monkeypatch.setattr(ts, "_alive", lambda pid: False)  # TEST DOUBLE (labelled): owner 77 gone
+    assert ts._reclaim(slot, text, 77) is True and not slot.exists()
+    slot.write_text(f"77 t c {'2' * 32}\n", encoding="ascii")  # a newcomer with the reused PID 77
+    assert ts._reclaim(slot, text, 77) is False and slot.is_file()
+    assert not (tmp_path / "slot-0.lock.reclaim").exists()
+
+
+def test_a_reader_holding_the_lock_open_never_ends_the_holder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix round 2 P2: Windows refuses to unlink a file a reader holds open; the holder retries next round."""
+    w = TG.make_world(tmp_path, write=True, commands=[TG.PREFIX], slot="command")
+    holder = cw.CommandSlotHolder(SlotDouble([]), w["state"], g, 30)  # labelled lock double
+    (w["state"] / g.SLOT_WANTED).write_text("", encoding="ascii")
+    handles: list[Any] = []
+    real = g.load_receipts
+
+    # TEST SPY (labelled): a hook reads the lock owner meanwhile
+    def reading(state: Path) -> list[dict[str, Any]]:
+        if not handles:
+            handles.append(open(state / g.DECIDE_LOCK, encoding="ascii"))  # noqa: SIM115
+        rows: list[dict[str, Any]] = real(state)
+        return rows
+
+    monkeypatch.setattr(g, "load_receipts", reading)
+    try:
+        holder.step()  # Windows: the unlink fails while the handle is open
+    finally:
+        handles[0].close()
+    holder.step()
+    assert not (w["state"] / g.DECIDE_LOCK).exists() and holder.own_lock is None
+    assert holder.slot is not None and (w["state"] / g.SLOT_HELD).is_file()
+
+
+def test_a_second_command_after_a_post_gets_a_new_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix round 2 P3 (reviewer's probe 1): command, its PostToolUse, a second command; real guard and holder."""
+    w = _world(tmp_path, monkeypatch, slot="command", deadline=8)
+    events: list[str] = []
+    holder = cw.CommandSlotHolder(SlotDouble(events), w["state"], g, 30)  # labelled lock double
+    done = threading.Event()
+
+    def host() -> None:
+        while not done.is_set():
+            holder.step()
+            done.wait(0.02)
+
+    thread = threading.Thread(target=host, daemon=True)
+    thread.start()
+    try:
+        assert _call(w, "run_command", 3) == {"decision": "allow"}
+        _call(w, "run_command", 3, mode="post")
+        deadline = threading.Event()
+        for _ in range(200):  # the holder gives the slot back after the post
+            if "release:slot-0" in events:
+                break
+            deadline.wait(0.01)
+        assert _call(w, "run_command", 4) == {"decision": "allow"}
+    finally:
+        done.set()
+        thread.join(5)
+    assert events.count(f"acquire:{cw.ROOT}") == 2 and holder.errors == []
+    # deterministic, no thread: the second command returns (slot given back); a third request's slot is kept by
+    # rounds with no new PostToolUse, so the baseline was taken anew at each publish
+    _call(w, "run_command", 4, mode="post")
+    holder.step()
+    assert events[-1] == "release:slot-0"
+    (w["state"] / g.SLOT_WANTED).write_text("", encoding="ascii")
+    for _ in range(3):
+        holder.step()
+    assert events[-1] == f"acquire:{cw.ROOT}" and (w["state"] / g.SLOT_HELD).is_file()
+    holder.close()
 
 
 def test_command_slot_grace_seconds_is_validated_and_overridden(

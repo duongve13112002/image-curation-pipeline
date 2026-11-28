@@ -1795,6 +1795,8 @@ class CommandSlotHolder:
         self.published = False  # `slot-held` written for the held slot
         self.since = 0.0  # when the marker was published or a request was seen while held
         self.posts = 0  # command PostToolUse receipts then
+        # its decision lock not yet removed (a reader held it open): removed first thing next round
+        self.own_lock: Path | None = None
         self.errors: list[str] = []
         self._mu = threading.Lock()
         self._stop = threading.Event()
@@ -1806,6 +1808,11 @@ class CommandSlotHolder:
     def step(self) -> None:
         """One round: take the slot when a command wants one, publish it, or give it back when nothing needs it."""
         wanted = self.state / self.g.SLOT_WANTED
+        # fix round 2 (P2): first give back the lock a reader kept open last round
+        if self.own_lock is not None:
+            if not self.g.unlink_bounded(self.own_lock):
+                return
+            self.own_lock = None
         if self.slot is None:
             if not wanted.is_file():
                 return
@@ -1849,7 +1856,9 @@ class CommandSlotHolder:
                 self.lock.release(self.slot)
                 self.slot = None
         finally:
-            os.unlink(held)
+            # never ends the thread: retried first thing next round
+            if not self.g.unlink_bounded(held):
+                self.own_lock = held
 
     def _run(self) -> None:
         while not self._stop.wait(COMMAND_SLOT_POLL_SECONDS):
@@ -1862,6 +1871,8 @@ class CommandSlotHolder:
     def close(self) -> None:
         """After the turn's Job drained: stop the thread and give back a held slot (once)."""
         self._stop.set()
+        if self.own_lock is not None:
+            self.g.unlink_bounded(self.own_lock)
         with self._mu:
             if self.slot is not None:
                 with contextlib.suppress(OSError):

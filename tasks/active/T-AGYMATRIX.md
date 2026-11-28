@@ -186,6 +186,68 @@ No `src/` or `configs/` change; `agy.command_slot` stays `turn` (decision 569).
 - **What the next agent must do:** the PM runs `.tmp/T-AGYMATRIX/mut_fr1.py` through `test_slot.py` once a slot is free (expected: 11 KILLED and a green baseline), then the review of the delta, then the live matrix with the comparison above.
 - **What must not be repeated:** the class audit; the red run; the deny-and-retry slot design (rejected: the model does not reliably retry).
 
+### QA feedback 28/11: mutants, decisions 573 and 576
+
+- **Mutant harness defect found and fixed:** the first run (rc 1 everywhere) was invalid. The scratch basetemp sat outside the scratch project's `.tmp/`, so the session sweep in `tests/conftest.py` raised at teardown and every target was red even unmutated. Fix: the basetemp moved into the scratch project, and each mutant's target must pass unmutated first.
+- Mutants (`.tmp/T-AGYMATRIX/mut_fr1.py`, scratch copy of the final bytes, one `test_slot.py` call, `fr2-mut.log`): **15 of 15 KILLED**; every target green unmutated; baseline 36 passed. M1-M11 are the fix-round-1 mutants (anchors of M4-M6 updated for the round-2 bytes; M11's anchor made unique); M12-M15 are round 2. M12 first SURVIVED (the threaded test is timing-dependent), so a deterministic segment was added to `test_a_second_command_after_a_post_gets_a_new_slot`; it is now KILLED.
+
+| Mutant | Target | Result |
+|---|---|---|
+| M1 holder ignores grace | `test_the_holder_keeps_a_new_slot_across_polls_until_a_command_used_it` | KILLED |
+| M2 slot wait counted as denial | `test_a_forbidden_command_asks_no_slot_and_only_policy_denials_count` | KILLED |
+| M3 publish by replace | `test_receipts_and_the_pin_are_published_whole` | KILLED |
+| M4 `pid_alive` always dead | `test_a_dead_hooks_decision_lock_is_reclaimed_and_a_live_one_is_kept` | KILLED |
+| M5 reclaim mutex ignored | same | KILLED |
+| M6 waiting hook keeps the lock | `test_a_command_waits_in_the_hook_for_the_slot_and_runs` | KILLED |
+| M7 checkpoint any state | `test_other_checkpoint_shapes_and_unknown_types_stay_malformed` | KILLED |
+| M8 digest without slot | `test_the_policy_digest_binds_the_slot_scope_and_grace` | KILLED |
+| M9 grace below deadline | `test_command_slot_grace_seconds_is_validated_and_overridden` | KILLED |
+| M10 same-step skip | `test_any_pending_call_of_the_other_class_denies_even_in_the_same_step` | KILLED |
+| M11 closure ignores from-import names | `test_the_closure_scan_sees_every_loader_form` | KILLED |
+| M12 posts baseline never reset | `test_a_second_command_after_a_post_gets_a_new_slot` | KILLED |
+| M13 no record re-check in the mutex | `test_a_reclaimer_never_removes_the_fresh_lock_of_a_reused_pid` | KILLED |
+| M14 holder unlink unguarded | `test_a_reader_holding_the_lock_open_never_ends_the_holder` (Windows) | KILLED |
+| M15 `test_slot` reclaim without re-check | `test_test_slot_never_reclaims_a_newcomers_lock` | KILLED |
+
+- **Decision 573:** `agy.max_concurrent_jobs` 2 -> 3 (range 1-6 unchanged). `test_concurrency_cap_through_main` now reads the cap from the loaded config, parametrized as shipped (3) and as override 1. The live-gate block of the same file reads the shipped cap. No README line names the number (README says "at most `agy.max_concurrent_jobs`").
+- **Decision 576 (PM note):** `allowed_models` gains `gemini-4-argon-low`, `-medium` and `-high` (listed by the PM's `agy models` on 1.5.18, 28/11); `_comment` date line updated; role defaults unchanged; no test pins the allowlist (grep: none).
+
+| Operational value or behavior | Validated configuration path | Validation | Example/profile | Non-default override test and refusal test | Retained-literal class |
+|---|---|---|---|---|---|
+| agy job cap | `agy.max_concurrent_jobs` | `_int` 1-6 (unchanged) | `agy_profiles.json` `3` (decision 573) | override: `test_concurrency_cap_through_main[override-1]`; refusal: existing `max_concurrent_jobs=7` case | configurable |
+| allowed agy models | `agy.allowed_models` | existing identifier check | `agy_profiles.json` + 3 argon ids (decision 576) | existing allowlist refusal tests (`allowed_models`) | configurable |
+
+## Fix round 2 (review 2 of `f4a98e6d`: agy security P1 + P3, Claude Sonnet P2 + P3)
+
+### Class audit (S31): locks and markers identified by PID alone, and unlinks of files another process may hold open
+
+| Path | Before | Defect | Fix |
+|---|---|---|---|
+| guard `decide.lock` | text = PID; reclaim re-read compared text only | two reclaimers plus PID reuse: A removes the fresh lock of a new hook with the reused PID (agy P1) | `owner_record` = PID + nonce; `lock_owner` parses it (any other text: never reclaimed); inside `RECLAIM_LOCK` the record must be identical and the PID still dead |
+| guard `RECLAIM_LOCK` | PID text; `os.unlink` unguarded | an unlink failure would raise out of `take_lock` | owner record; `unlink_bounded`, left behind = fail closed |
+| `test_slot` `slot-N.lock` | reclaim read PID, then `unlink` with no re-check and no mutex | the same race on the machine pool (two holders) | text ends with a nonce; `_reclaim` under `<lock>.reclaim`, re-read text and re-check `_alive`; a mutex left behind keeps that slot occupied (fail closed) |
+| `test_slot` legacy flat locks | PID reclaim | obsolete layout | unchanged (noticed) |
+| holder `decide.lock` unlink | `os.unlink`, unguarded | WinError 32 while a hook reads the owner: thread dies, lock never reclaimed (live PID), turn denied (Claude P2) | `unlink_bounded` (20 x 10 ms); failure keeps `own_lock`, removed first next round, also at `close` |
+| hook `decide.lock` unlink (`run`, `wait_for_slot`) | `suppress(OSError)` / bare unlink | lock left (reclaimed later) / exception | `unlink_bounded`; `wait_for_slot` keeps the lock and answers SlotWait when it cannot give it back |
+| `slot-held`, `slot-wanted` markers | existence only, no PID identity | none: every write and unlink runs under the decision lock, readers only stat or open-close under it | unchanged |
+| conversation pin | conversation id, published whole | not PID-based | unchanged |
+| `pid_alive` win32 | `OpenProcess.argtypes` unset (agy P3) | argument conversion left to ctypes defaults | `[DWORD, BOOL, DWORD]` as `job_images` |
+
+### Checks (fix round 2)
+
+- Red (new tests on `f4a98e6d` bytes, scratch `fr1-red`, basetemp inside it): **4 failed, 32 passed**. Failing: the P1 interleaving test, the `test_slot` newcomer test, the P2 reader test, and the dead-lock test (record format). `test_a_second_command_after_a_post_gets_a_new_slot` passes on the old code: the reviewer's P3 is a test gap, proven by mutant M12.
+- Final test sets on the final bytes (one `test_slot.py` call, 27 files, `-n 2`): **2177 passed, 6 skipped in 241.65s** (`fr2-green.log`). After it, one annotation-only edit in `test_cli_worker_agy.py` (typed kwargs dict for mypy), then `test_concurrency_cap_through_main` rerun: 2 passed.
+- `ruff check`: "All checks passed!"; `ruff format --check`: "6 files already formatted" plus the last-edited file "1 file already formatted".
+- mypy final: win32 3 errors (`cli_worker.py:1114, 1575`, `test_cli_worker_agy.py:142`), linux 9 (those plus WinDLL `cli_worker.py:643` and one more line above the shown tail, 530 in round 1, `test_slot.py:191, 195, 218, 228` in `_alive` and the error-mode helpers): all on lines outside the changed hunks.
+- not_run: live matrix, agy (out of scope); the P2 reader test exercises the Windows sharing failure only on Windows (on Linux the unlink succeeds, so the test passes trivially there).
+
+### Handoff (fix round 2)
+
+- **Current status:** review-2 findings fixed (agy P1, P3; Claude P2, P3), the class fixed in `test_slot` too; decisions 573 and 576 applied; 15 of 15 mutants killed; test sets green.
+- **What was already done:** everything above; scratch left (purge refused, busy worker cwd).
+- **What the next agent must do:** the PM commits, then sends the delta to one reviewer (`hooks/agy_guard.py` lock/record, `cli_worker.py` holder unlink, `test_slot.py` `_reclaim`). After merge, restart runners of the old `test_slot.py`: they do not take the reclaim mutex.
+- **What must not be repeated:** the mutant run on these bytes; the class audit above.
+
  (Checks above); grant still disabled; live matrix not run.
 - **What was already done:** all five items, tests, README, note N220, matrix case list above.
 - **What the next agent must do:** PM: choose `agy.command_slot` (recommend `command`), then run the 60-case live matrix above on the merged bytes; enable the grant only after it passes (decision 559).

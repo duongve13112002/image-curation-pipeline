@@ -283,17 +283,29 @@ def run_main(monkeypatch: pytest.MonkeyPatch, argv: list[str]) -> int:
     return int(cw.main())
 
 
-def test_concurrency_cap_through_main(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Decision 484: with max_concurrent_jobs (2) agy jobs busy, `start` and `send` refuse; one fewer, start runs."""
-    w = World(tmp_path, monkeypatch)
+@pytest.mark.parametrize("override", [None, 1], ids=["shipped", "override-1"])
+def test_concurrency_cap_through_main(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, override: int | None
+) -> None:
+    """Decisions 484, 573: with `agy.max_concurrent_jobs` agy jobs busy (read from the loaded profile: the shipped
+    value, or a non-default override), `start` and `send` refuse; one fewer, start runs."""
+
+    def cap_to(data: dict[str, Any]) -> None:
+        data["agy"]["max_concurrent_jobs"] = override
+
+    over: dict[str, Any] = {"mutate": cap_to} if override is not None else {}
+    w = World(tmp_path, monkeypatch, **over)
+    cap = ab.load_agy_config(w.config)["max_concurrent_jobs"]
+    assert cap == (override if override is not None else TRACKED["agy"]["max_concurrent_jobs"])
     monkeypatch.setattr(cw, "agy_cli", lambda: "agy")
     monkeypatch.setattr(ab, "check_version", lambda *_a, **_k: None)
     brief = tmp_path / "brief.md"
     brief.write_text("Reply in English. probe", encoding="utf-8")
     w.script.write_text(json.dumps({"calls": []}), encoding="utf-8")
     w.registry.clear()
-    w.registry["other1"] = {**w.entry, "session_id": "o1"}
-    w.registry["other2"] = {**w.entry, "session_id": "o2"}
+    for i in range(1, cap + 1):
+        w.registry[f"other{i}"] = {**w.entry, "session_id": f"o{i}"}
+    last = f"other{cap}"
     argv = [
         "start",
         "--backend",
@@ -311,17 +323,17 @@ def test_concurrency_cap_through_main(tmp_path: Path, monkeypatch: pytest.Monkey
         "--lint-waive",
         "test brief",
     ]
-    with pytest.raises(SystemExit, match="2 agy job\\(s\\) already run"):
+    with pytest.raises(SystemExit, match=f"{cap} agy job\\(s\\) already run"):
         run_main(monkeypatch, argv)
     assert "n1" not in w.registry or w.registry["n1"].get("status") != "busy"
-    w.registry["other2"]["status"] = "idle"
-    w.registry["other2"]["agy"] = {**w.entry["agy"], "conversation_id": CONV}
+    w.registry[last]["status"] = "idle"
+    w.registry[last]["agy"] = {**w.entry["agy"], "conversation_id": CONV}
     w.registry.pop("n1", None)
     assert run_main(monkeypatch, argv) == 0
     assert (
         w.registry["n1"]["status"] == "idle" and w.registry["n1"]["agy"]["conversation_id"] == CONV
     )
-    w.registry["other2"]["status"] = "busy"
+    w.registry[last]["status"] = "busy"
     send = ["send", "--name", "n1", "--message-file", str(brief), "--lint-waive", "test brief"]
     with pytest.raises(SystemExit, match="already run"):
         run_main(monkeypatch, send)
@@ -520,7 +532,9 @@ def test_hookfail_probe_runs_the_live_gate(tmp_path: Path) -> None:
         probe.live_gate(root, "gemini-4-neon-low")
     registry = root / ".tmp" / "pm-state" / "cli-workers.json"
     registry.parent.mkdir(parents=True)
-    busy = {f"w{i}": {"backend": "agy", "status": "busy"} for i in range(2)}
+    # the shipped cap (decision 573), never a typed number
+    cap = ab.load_agy_config()["max_concurrent_jobs"]
+    busy = {f"w{i}": {"backend": "agy", "status": "busy"} for i in range(cap)}
     registry.write_text(json.dumps(busy), encoding="utf-8")
     with pytest.raises(SystemExit, match="max_concurrent_jobs"):
         probe.live_gate(root, "gemini-4-neon-low")

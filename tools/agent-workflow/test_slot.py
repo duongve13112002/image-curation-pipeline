@@ -33,6 +33,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -265,6 +266,30 @@ def _live_locks(slots: Path, *, skip: Path | None = None) -> int:
     return live
 
 
+def _reclaim(slot: Path, text: str, owner: int) -> bool:
+    """Remove a dead owner's lock (T-AGYMATRIX fix round 2): one reclaimer at a time (exclusive `<lock>.reclaim`),
+    and only while the lock still holds the text first read and its owner is still gone, so the fresh lock of a
+    newcomer (a reused PID included: the text ends with a nonce) is never removed. A mutex left by a reclaimer that
+    died keeps that slot occupied (fail closed)."""
+    mutex = slot.with_name(slot.name + ".reclaim")
+    try:
+        os.close(os.open(mutex, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+    except OSError:
+        return False
+    try:
+        if slot.read_text(encoding="ascii") != text or _alive(owner):
+            return False
+        slot.unlink(missing_ok=True)
+        return True
+    except OSError:
+        return False
+    finally:
+        try:
+            mutex.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def _acquire(stop: threading.Event | None = None) -> Path:
     slots = locks_dir()
     slots.mkdir(parents=True, exist_ok=True)
@@ -278,16 +303,20 @@ def _acquire(stop: threading.Event | None = None) -> Path:
                 fd = os.open(slot, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             except FileExistsError:
                 try:
-                    owner = int(slot.read_text(encoding="ascii").split()[0])
+                    text = slot.read_text(encoding="ascii")
+                    owner = int(text.split()[0])
                 except (OSError, ValueError, IndexError):
                     continue
                 # Provably gone (see _alive): the only place a stale lock is removed.
-                if not _alive(owner):
-                    slot.unlink(missing_ok=True)
+                if not _alive(owner) and _reclaim(slot, text, owner):
                     reclaimed = True
                 continue
             with os.fdopen(fd, "w", encoding="ascii") as handle:
-                handle.write(f"{os.getpid()} {time.strftime('%Y-%m-%dT%H:%M:%S')} {os.getcwd()}\n")
+                # T-AGYMATRIX fix round 2: a nonce ends the text, so a lock of a reused PID never reads as the
+                # dead owner's (readers take the first field only)
+                handle.write(
+                    f"{os.getpid()} {time.strftime('%Y-%m-%dT%H:%M:%S')} {os.getcwd()} {uuid.uuid4().hex}\n"
+                )
             # T-P3B: the index range only counts the older flat layout. A live lock of a higher index (left from before `max`
             # was lowered) or a racing newcomer can still fill the pool: count every live lock of both layouts and give this
             # one back when the pool is already full (it waits and tries again).
