@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -22,6 +23,7 @@ from curation.fit.vlm_confirm import (
     split_digest,
 )
 from curation.router.artifact import body_sha256
+from curation.vlm.stage_calibration import KEY_FIELDS
 
 KEY = ("structured_answer", "anthropic", "m", None, "keyword_visibility_abcd_v0", 1024, "original", "keyword")
 LEVEL = 91 / 93
@@ -49,6 +51,8 @@ def freeze(root: Path, **over: Any) -> Any:
     raw = {
         "artifact": "cal.json", "artifact_sha256": sha, "request_kind": "keyword", "cut": LEVEL,
         "precision_min": 0.99, "confirm": "point_estimate", "min_rows_at_cut": 10, "marker_dir": "markers",
+        "calibration_key": dict(zip(KEY_FIELDS, KEY, strict=True)),
+        "interval_method": "wilson", "interval_confidence": 0.95,
     }  # fmt: skip
     return freeze_of({**raw, **over}, root)
 
@@ -78,6 +82,120 @@ def fresh(present_top: int, absent_top: int, mid: int = 5, low: int = 5) -> list
     return out
 
 
+def test_confirmation_uses_s7_cut_tolerance(tmp_path: Path) -> None:
+    f = freeze(tmp_path, min_rows_at_cut=1)
+    # Interpolation just below the frozen level is still accepted by S7.
+    r = row(1, 0.51 - 1e-12, True)
+    assert confirm_once([r], f, "wilson", 0.95, "r")["rows_at_cut"] == 1
+
+
+def test_confirmation_refuses_unknown_calibration_method(tmp_path: Path) -> None:
+    path, _ = artifact(tmp_path)
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    doc["entries"][0] = {"key": doc["entries"][0]["key"], "method": "unknown", "a": 1, "b": 0}
+    doc["sha256"] = body_sha256(doc)
+    path.write_text(json.dumps(doc), encoding="utf-8")
+    # freeze() writes its own valid artifact, so construct the freeze before replacing it.
+    f = freeze(tmp_path, artifact_sha256=doc["sha256"])
+    path.write_text(json.dumps(doc), encoding="utf-8")
+    with pytest.raises(ConfirmRefused):
+        prepare([row(1, 0.5, True)], f)
+
+
+def test_confirmation_requires_the_frozen_calibration_key(tmp_path: Path) -> None:
+    other = (*KEY[:4], "other_prompt", *KEY[5:])
+    path, _ = artifact(tmp_path)
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    entry = {**doc["entries"][0], "key": dict(zip(KEY_FIELDS, other, strict=True))}
+    doc["entries"].append(entry)
+    doc["sha256"] = body_sha256(doc)
+    f = freeze(tmp_path, artifact_sha256=doc["sha256"])
+    path.write_text(json.dumps(doc), encoding="utf-8")
+    with pytest.raises(ConfirmRefused, match="frozen.*key"):
+        prepare([row(1, 0.7, True, key=other)], f)
+
+
+@pytest.mark.parametrize("field", ["user_verdicts_file", "vlm_label_exclusions_file"])
+def test_confirmation_refuses_corrections_before_loading_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str
+) -> None:
+    from curation.fit import vlm_confirm
+    from curation.fit.cal_settings import CalSettings
+    from curation.storage import Storage, StorageSettings
+
+    settings = {"user_verdicts_file": None, "vlm_label_exclusions_file": None, "interval_method": "wilson", "confidence": 0.95, field: "corrections.parquet"}  # fmt: skip
+    monkeypatch.setattr(vlm_confirm, "load_freeze", lambda *_: freeze(tmp_path))
+    monkeypatch.setattr("curation.profile.load.load_profile", lambda *a, **k: object())
+    monkeypatch.setattr(CalSettings, "from_config", lambda *a, **k: SimpleNamespace(**settings))
+    monkeypatch.setattr(StorageSettings, "from_config", lambda *a, **k: object())
+    monkeypatch.setattr(Storage, "open_read_only", lambda *a, **k: pytest.fail("rows could be loaded"))
+    args = ["--profile", "p", "--project-root", str(tmp_path), "--freeze", "f", "--scenario", "s", "--run-id", "r", "--out", "out.parquet"]  # fmt: skip
+    assert vlm_confirm.main(args) == 2
+
+
+def test_second_cli_read_is_refused_before_loading_changed_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from curation.fit import cal_inputs, vlm_confirm
+    from curation.fit.cal_settings import CalSettings
+    from curation.storage import Storage, StorageSettings
+
+    f = freeze(tmp_path, min_rows_at_cut=1)
+    monkeypatch.setattr(vlm_confirm, "load_freeze", lambda *_: f)
+    monkeypatch.setattr("curation.profile.load.load_profile", lambda *a, **k: object())
+    settings = SimpleNamespace(user_verdicts_file=None, vlm_label_exclusions_file=None,
+                               interval_method="wilson", confidence=0.95)  # fmt: skip
+    monkeypatch.setattr(CalSettings, "from_config", lambda *a, **k: settings)
+    monkeypatch.setattr(StorageSettings, "from_config", lambda *a, **k: object())
+    monkeypatch.setattr(Storage, "open_read_only", lambda *a, **k: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(
+        cal_inputs, "load_cal_inputs", lambda *a, **k: SimpleNamespace(vlm=[row(1, 0.95, True)])
+    )
+    args = ["--profile", "p", "--project-root", str(tmp_path), "--freeze", "f", "--scenario", "s", "--run-id", "r", "--out", "one.parquet"]  # fmt: skip
+    assert vlm_confirm.main(args) == 0
+    monkeypatch.setattr(cal_inputs, "load_cal_inputs", lambda *a, **k: pytest.fail("second read"))
+    args[-1] = "two.parquet"
+    assert vlm_confirm.main(args) == 2
+
+
+def test_confirmation_persists_metric_and_reliability_as_parquet(tmp_path: Path) -> None:
+    import pyarrow.parquet as pq
+
+    from curation.fit import vlm_confirm
+
+    f = freeze(tmp_path, min_rows_at_cut=1)
+    result = confirm_once([row(1, 0.95, True)], f, "wilson", 0.95, "r")
+    output = tmp_path / "result.parquet"
+    vlm_confirm.write_report(output, result)
+    assert pq.read_table(output).to_pylist()[0]["rows_at_cut"] == 1
+    levels = pq.read_table(tmp_path / "result.reliability.parquet").to_pylist()
+    assert len(levels) == 1 and levels[0]["n"] == 1
+
+
+@pytest.mark.parametrize(("method", "confidence"), [("normal", 0.95), ("wilson", 0.9)])
+def test_confirmation_refuses_intervals_other_than_the_freeze(
+    tmp_path: Path, method: str, confidence: float
+) -> None:
+    with pytest.raises(ConfirmRefused, match="interval"):
+        confirm_once([row(1, 0.95, True)], freeze(tmp_path), method, confidence, "r")
+
+
+def test_in_memory_confirmation_refuses_changed_answers_of_reserved_cohort(tmp_path: Path) -> None:
+    f = freeze(tmp_path, min_rows_at_cut=1)
+    confirm_once([row(1, 0.95, True)], f, "wilson", 0.95, "first")
+    with pytest.raises(ConfirmRefused, match="read already"):
+        confirm_once([row(1, 0.7, False)], f, "wilson", 0.95, "second")
+
+
+def test_interval_override_and_invalid_freeze_values(tmp_path: Path) -> None:
+    f = freeze(tmp_path, interval_method="normal", interval_confidence=0.9)
+    result = confirm_once([row(1, 0.95, True)], f, "normal", 0.9, "r")
+    assert result["interval"] == {"method": "normal", "confidence": 0.9}
+    for over in ({"interval_method": "unknown"}, {"interval_confidence": 1}, {"interval_confidence": True}):
+        with pytest.raises(ConfirmRefused):
+            freeze(tmp_path, **over)
+
+
 def test_a_cut_that_holds_is_confirmed_and_counts_the_level_at_the_cut(tmp_path: Path) -> None:
     got = confirm_once(fresh(995, 0), freeze(tmp_path), "wilson", 0.95, "r1")
     assert got["status"] == CONFIRMED and got["rows_at_cut"] == 1000 and got["metric"]["k"] == 1000
@@ -89,12 +207,16 @@ def test_a_cut_that_holds_is_confirmed_and_counts_the_level_at_the_cut(tmp_path:
 
 def test_the_point_estimate_rule_decides_at_the_boundary(tmp_path: Path) -> None:
     assert (
-        confirm_once(fresh(985, 10), freeze(tmp_path), "wilson", 0.95, "a")["status"] == CONFIRMED
+        confirm_once(fresh(985, 10), freeze(tmp_path, marker_dir="a"), "wilson", 0.95, "a")["status"]
+        == CONFIRMED
     )  # 990/1000
     assert (
-        confirm_once(fresh(984, 11), freeze(tmp_path), "wilson", 0.95, "b")["status"] == REJECTED
+        confirm_once(fresh(984, 11), freeze(tmp_path, marker_dir="b"), "wilson", 0.95, "b")["status"]
+        == REJECTED
     )  # 989/1000
-    lower = confirm_once(fresh(985, 10, mid=6), freeze(tmp_path, confirm="ci_lower"), "wilson", 0.95, "c")
+    lower = confirm_once(
+        fresh(985, 10, mid=6), freeze(tmp_path, confirm="ci_lower", marker_dir="c"), "wilson", 0.95, "c"
+    )
     assert lower["status"] == REJECTED and lower["rule_met"] is False  # Wilson lower bound < 0.99
 
 
@@ -103,13 +225,14 @@ def test_fewer_rows_than_the_floor_are_insufficient(tmp_path: Path) -> None:
     assert got["status"] == INSUFFICIENT and got["rule_met"] is True and got["rows_at_cut"] == 10
 
 
-def test_a_second_read_of_the_same_split_is_refused_and_another_split_is_not(tmp_path: Path) -> None:
+def test_a_second_read_of_the_frozen_cohort_is_refused_even_after_rows_change(tmp_path: Path) -> None:
     f = freeze(tmp_path)
     confirm_once(fresh(20, 0), f, "wilson", 0.95, "r1")
     with pytest.raises(ConfirmRefused, match="read already"):
         confirm_once(list(reversed(fresh(20, 0))), f, "wilson", 0.95, "r2")  # order-free digest
-    confirm_once(fresh(21, 0), f, "wilson", 0.95, "r3")
-    assert len(list((tmp_path / "markers").iterdir())) == 2
+    with pytest.raises(ConfirmRefused, match="read already"):
+        confirm_once(fresh(21, 0), f, "wilson", 0.95, "r3")
+    assert len(list((tmp_path / "markers").iterdir())) == 1
 
 
 def test_a_refusal_writes_no_marker(tmp_path: Path) -> None:
@@ -125,7 +248,10 @@ def test_a_refusal_writes_no_marker(tmp_path: Path) -> None:
         (lambda rs: [*rs, row(999, 0.95, True, split="dev")], "test"),
         (lambda rs: [*rs, row(999, 0.95, True, population=POP_USER_VERDICT)], "uncorrected"),
         (lambda rs: [*rs, row(999, 0.95, True, key=(*KEY[:-1], "other"))], "keys"),
-        (lambda rs: [row(i, r.raw, r.label, key=(*KEY[:-1], "other")) for i, r in enumerate(rs)], "no entry"),
+        (
+            lambda rs: [row(i, r.raw, r.label, key=(*KEY[:-1], "other")) for i, r in enumerate(rs)],
+            "frozen.*key",
+        ),
         (lambda rs: [], "no answered rows"),
     ],
 )
@@ -154,11 +280,25 @@ def test_a_bad_freeze_value_is_refused(tmp_path: Path, over: dict[str, Any]) -> 
         freeze(tmp_path, **over)
 
 
-@pytest.mark.parametrize("key", ["artifact", "cut", "confirm", "min_rows_at_cut", "marker_dir"])
+@pytest.mark.parametrize(
+    "key",
+    [
+        "artifact",
+        "cut",
+        "confirm",
+        "min_rows_at_cut",
+        "marker_dir",
+        "calibration_key",
+        "interval_method",
+        "interval_confidence",
+    ],
+)
 def test_a_missing_freeze_key_is_refused(tmp_path: Path, key: str) -> None:
     _, sha = artifact(tmp_path)
     raw = {"artifact": "cal.json", "artifact_sha256": sha, "request_kind": "keyword", "cut": LEVEL, "precision_min": 0.99,
-           "confirm": "point_estimate", "min_rows_at_cut": 10, "marker_dir": "m"}  # fmt: skip
+           "confirm": "point_estimate", "min_rows_at_cut": 10, "marker_dir": "m",
+           "calibration_key": dict(zip(KEY_FIELDS, KEY, strict=True)), "interval_method": "wilson",
+           "interval_confidence": 0.95}  # fmt: skip
     del raw[key]
     with pytest.raises(ConfirmRefused, match=key):
         freeze_of(raw, tmp_path)

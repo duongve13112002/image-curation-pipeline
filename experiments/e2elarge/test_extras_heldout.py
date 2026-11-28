@@ -67,7 +67,7 @@ def world() -> dict[str, Any]:
         ),
         ids_file,
     )
-    used = [
+    used: list[dict[str, Any]] = [
         {
             "kind": "label_table",
             "path": str((cal.output_root / "label_table.parquet").relative_to(root)),
@@ -97,6 +97,17 @@ def test_a_held_out_build_writes_a_held_out_key_of_test_rows_only(world: dict[st
     assert len(labels) == len(rows) and {r["split"] for r in labels} == {"test"}
     assert world["dry"]["held_out_files"] == len(rows) and world["dry"]["side"] == "held_out"
     assert xs.scenario_id != spec_from_mapping(extras_values(), world["root"], world["base"]).scenario_id
+
+
+def test_main_overlap_uses_historical_hashes_not_current_sources(
+    world: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def unavailable(*args: Any) -> Path:
+        raise AssertionError("historical sources must not be reopened")
+
+    monkeypatch.setattr("experiments.e2elarge.extras.source_path", unavailable)
+    report = build_extras(world["xs"], log=lambda _: None)
+    assert report["overlap"] == {"by_item_id": 0, "by_sha256": 0}
 
 
 def test_no_item_of_any_earlier_build_is_taken_and_both_overlaps_are_zero(world: dict[str, Any]) -> None:

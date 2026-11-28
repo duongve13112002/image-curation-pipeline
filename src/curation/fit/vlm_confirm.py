@@ -12,8 +12,8 @@ give k / n, its interval (`ground_truth.intervals`) and the decision under `fit.
 
 Per-level reliability (rows, present, rate, interval per calibrated level) is reported beside it.
 
-Read once: the marker `<marker_dir>/<split digest>.json` is created exclusively AFTER every refusal check and BEFORE the
-first number is computed, so a second run on the same rows (or one after a crash) is refused. Scored uncorrected
+Read once: `<marker_dir>/cohort-reservation.json` is created exclusively before the CLI opens its input store,
+so a second run (or one after a crash) is refused even if the answers change. Scored uncorrected
 (decision 564): a row whose label a user verdict set is refused, and exclusions never touch `test` rows (`vlm_rows`).
 """
 
@@ -31,13 +31,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import numpy as np
 import yaml
 
+from curation.cuts import at_or_above
 from curation.fspath import is_under, resolve
 from curation.router.artifact import body_sha256
+from curation.vlm.stage_calibration import KEY_FIELDS, CalibrationError, Entry, parse_calibration
 
-from .calibration import IsotonicMap, PlattMap, apply_isotonic, apply_platt
+from .intervals import METHODS
 from .pairs import POP_USER_VERDICT, VlmRow
 from .result import TEST, meets, metric
 
@@ -55,6 +56,9 @@ FREEZE_KEYS = (
     "confirm",
     "min_rows_at_cut",
     "marker_dir",
+    "calibration_key",
+    "interval_method",
+    "interval_confidence",
 )
 
 
@@ -73,6 +77,9 @@ class Freeze:
     confirm: str
     min_rows_at_cut: int
     marker_dir: Path
+    calibration_key: tuple[Any, ...]
+    interval_method: str
+    interval_confidence: float
 
 
 def _inside(root: Path, raw: Any, key: str) -> Path:
@@ -119,6 +126,30 @@ def freeze_of(raw: Any, project_root: Path) -> Freeze:
         raise ConfirmRefused(f"freeze confirm: one of {list(RULES)}, got {rule!r}")
     if isinstance(floor, bool) or not isinstance(floor, int) or floor < 1:
         raise ConfirmRefused(f"freeze min_rows_at_cut: expected an integer >= 1, got {floor!r}")
+    key = raw["calibration_key"]
+    if not isinstance(key, Mapping) or set(key) != set(KEY_FIELDS):
+        raise ConfirmRefused(f"freeze calibration_key: expected exactly {list(KEY_FIELDS)}")
+    if any(
+        not isinstance(key[k], str) or not key[k]
+        for k in KEY_FIELDS
+        if k not in ("model_revision", "image_max_side")
+    ):
+        raise ConfirmRefused("freeze calibration_key: expected non-empty text fields")
+    if key["model_revision"] is not None and (
+        not isinstance(key["model_revision"], str) or not key["model_revision"]
+    ):
+        raise ConfirmRefused("freeze calibration_key: invalid model revision")
+    side = key["image_max_side"]
+    if side is not None and (isinstance(side, bool) or not isinstance(side, int) or side < 1):
+        raise ConfirmRefused("freeze calibration_key: invalid image size")
+    if key["request_kind"] != kind:
+        raise ConfirmRefused("freeze calibration_key: request kind does not match")
+    method = raw["interval_method"]
+    if method not in METHODS:
+        raise ConfirmRefused("freeze interval_method: unknown method")
+    confidence = _share(raw["interval_confidence"], "interval_confidence")
+    if confidence == 1:
+        raise ConfirmRefused("freeze interval_confidence: expected a number in (0, 1)")
     return Freeze(
         _inside(root, raw["artifact"], "artifact"),
         sha,
@@ -128,6 +159,9 @@ def freeze_of(raw: Any, project_root: Path) -> Freeze:
         rule,
         floor,
         _inside(root, raw["marker_dir"], "marker_dir"),
+        tuple(key[k] for k in KEY_FIELDS),
+        method,
+        confidence,
     )
 
 
@@ -135,7 +169,7 @@ def load_freeze(path: Path, project_root: Path) -> Freeze:
     return freeze_of(yaml.safe_load(Path(path).read_text(encoding="utf-8")), project_root)
 
 
-def frozen_entries(f: Freeze) -> dict[tuple[Any, ...], Mapping[str, Any]]:
+def frozen_entries(f: Freeze) -> dict[tuple[Any, ...], Entry]:
     """Entries of the frozen artifact by key tuple (`KEY_FIELDS` order, as `VlmRow.key`); refused unless the file's own
     digest and its recomputed body digest both equal the freeze's."""
     if not f.artifact.is_file():
@@ -148,15 +182,13 @@ def frozen_entries(f: Freeze) -> dict[tuple[Any, ...], Mapping[str, Any]]:
             f"{str(f.artifact)!r}: body digest {body_sha256(doc)} (member {doc.get('sha256')}) is not the frozen "
             f"{f.artifact_sha256}"
         )
-    from curation.vlm.stage_calibration import KEY_FIELDS
-
-    return {tuple(e["key"][k] for k in KEY_FIELDS): e for e in doc["entries"]}
-
-
-def _map_of(entry: Mapping[str, Any]) -> IsotonicMap | PlattMap:
-    if entry["method"] == "isotonic":
-        return IsotonicMap(tuple(entry["x"]), tuple(entry["y"]))
-    return PlattMap(float(entry["a"]), float(entry["b"]))
+    try:
+        calibration = parse_calibration(doc)
+    except CalibrationError as exc:
+        raise ConfirmRefused(str(exc)) from exc
+    if calibration.collect:
+        raise ConfirmRefused("the collection identity artifact cannot adjudicate")
+    return dict(calibration.entries)
 
 
 def split_digest(rows: Sequence[VlmRow]) -> str:
@@ -171,7 +203,7 @@ def split_digest(rows: Sequence[VlmRow]) -> str:
 @dataclass(frozen=True)
 class Prepared:
     rows: tuple[VlmRow, ...]
-    map: IsotonicMap | PlattMap
+    map: Entry
     key: tuple[Any, ...]
     digest: str
 
@@ -196,19 +228,20 @@ def prepare(rows: Sequence[VlmRow], f: Freeze) -> Prepared:
         raise ConfirmRefused(
             f"{len(keys)} calibration keys among the {f.request_kind!r} rows; exactly one is confirmed"
         )
+    if keys[0] != f.calibration_key:
+        raise ConfirmRefused("rows do not match the frozen calibration key")
     entries = frozen_entries(f)
     if keys[0] not in entries:
         raise ConfirmRefused(f"the frozen artifact has no entry for {keys[0]}")
-    m = _map_of(entries[keys[0]])
-    if isinstance(m, IsotonicMap) and f.cut not in set(m.y):
+    m = entries[keys[0]]
+    if m.method == "isotonic" and f.cut not in set(m.y):
         raise ConfirmRefused(f"cut {f.cut!r} is not a level of the frozen isotonic map {sorted(set(m.y))}")
     return Prepared(mine, m, keys[0], split_digest(mine))
 
 
 def score(p: Prepared, f: Freeze, method: str, confidence: float) -> dict[str, Any]:
-    raw = np.array([r.raw for r in p.rows], dtype=float)
-    cal = apply_isotonic(p.map, raw) if isinstance(p.map, IsotonicMap) else apply_platt(p.map, raw)
-    at = [r.label for r, v in zip(p.rows, cal, strict=True) if float(v) >= f.cut]
+    cal = [p.map.apply(r.raw) for r in p.rows]
+    at = [r.label for r, v in zip(p.rows, cal, strict=True) if at_or_above(v, f.cut)]
     k, n = sum(1 for y in at if y), len(at)
     m = metric(f"vlm_{f.request_kind}_precision", TEST, k, n, method, confidence)
     met = meets(k, n, f.precision_min, f.confirm, method, confidence)
@@ -232,19 +265,46 @@ def score(p: Prepared, f: Freeze, method: str, confidence: float) -> dict[str, A
 def confirm_once(
     rows: Sequence[VlmRow], f: Freeze, method: str, confidence: float, run_id: str
 ) -> dict[str, Any]:
-    """`prepare`, then the exclusive marker, then `score`. A marker that exists refuses the read."""
+    """Reserve the freeze-wide cohort before scoring the already supplied in-memory rows."""
+    check_interval(f, method, confidence)
     p = prepare(rows, f)
-    f.marker_dir.mkdir(parents=True, exist_ok=True)
-    marker = f.marker_dir / f"{p.digest.removeprefix('sha256:')}.json"
-    record = {"split_digest": p.digest, "artifact_sha256": f.artifact_sha256, "cut": f.cut, "run_id": run_id}
-    try:
-        with open(marker, "x", encoding="utf-8") as fh:
-            fh.write(json.dumps(record, sort_keys=True))
-    except FileExistsError:
-        raise ConfirmRefused(
-            f"the fresh split {p.digest} was read already ({str(marker)!r}): a held-out split is scored once"
-        ) from None
+    marker = reserve_cohort(f, run_id)
     return {**score(p, f, method, confidence), "marker": str(marker), "run_id": run_id}
+
+
+def check_interval(f: Freeze, method: str, confidence: float) -> None:
+    if (method, confidence) != (f.interval_method, f.interval_confidence):
+        raise ConfirmRefused("interval method and confidence do not match the freeze")
+
+
+def reserve_cohort(f: Freeze, run_id: str) -> Path:
+    """Reserve the freeze's sole cohort before opening any answers or labels."""
+    f.marker_dir.mkdir(parents=True, exist_ok=True)
+    marker = f.marker_dir / "cohort-reservation.json"
+    try:
+        with marker.open("x", encoding="utf-8") as fh:
+            json.dump({"artifact_sha256": f.artifact_sha256, "run_id": run_id}, fh, sort_keys=True)
+    except FileExistsError:
+        raise ConfirmRefused(f"the frozen cohort was read already ({marker})") from None
+    return marker
+
+
+def reliability_path(out: Path) -> Path:
+    return out.with_name(f"{out.stem}.reliability.parquet")
+
+
+def write_report(out: Path, report: Mapping[str, Any]) -> None:
+    """Write the aggregate and the reliability levels as separate Parquet tables."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    levels = report["reliability"]
+    aggregate = {k: v for k, v in report.items() if k != "reliability"}
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with out.open("xb") as fh:
+        pq.write_table(pa.Table.from_pylist([aggregate]), fh)
+    with reliability_path(out).open("xb") as fh:
+        pq.write_table(pa.Table.from_pylist(levels), fh)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -259,7 +319,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--scenario", action="append", required=True, help="held-out scenario id (repeat)")
     ap.add_argument("--run-id", required=True)
     ap.add_argument(
-        "--out", type=Path, required=True, help="report JSON (inside the project; never overwritten)"
+        "--out", type=Path, required=True, help="report Parquet (inside the project; never overwritten)"
     )
     args = ap.parse_args(argv)
     from curation.profile.load import load_profile
@@ -272,10 +332,18 @@ def main(argv: list[str] | None = None) -> int:
     try:
         f = load_freeze(args.freeze, root)
         out = _inside(root, str(args.out), "--out")
-        if out.exists():
-            raise ConfirmRefused(f"{str(out)!r} exists; a report is never overwritten")
+        if out.suffix != ".parquet":
+            raise ConfirmRefused("--out must end in .parquet")
+        if out.exists() or reliability_path(out).exists():
+            raise ConfirmRefused("a report output exists; reports are never overwritten")
         config = load_profile(args.profile, project_root=root)
         cal = CalSettings.from_config(config, router=False, vlm=True)
+        check_interval(f, cal.interval_method, cal.confidence)
+        if cal.user_verdicts_file is not None or cal.vlm_label_exclusions_file is not None:
+            raise ConfirmRefused(
+                "confirmation requires uncorrected labels: remove verdict and exclusion tables"
+            )
+        marker = reserve_cohort(f, args.run_id)
         store = Storage.open_read_only(StorageSettings.from_config(config), root)
         try:
             data = load_cal_inputs(
@@ -283,12 +351,16 @@ def main(argv: list[str] | None = None) -> int:
             )
         finally:
             store.close()
-        report = confirm_once(data.vlm or [], f, cal.interval_method, cal.confidence, args.run_id)
+        prepared = prepare(data.vlm or [], f)
+        report = {
+            **score(prepared, f, cal.interval_method, cal.confidence),
+            "marker": str(marker),
+            "run_id": args.run_id,
+        }
     except ConfirmRefused as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(report, indent=1, sort_keys=True), encoding="utf-8", newline="\n")
+    write_report(out, report)
     m = report["metric"]
     print(
         f"{report['status']}: {m['k']}/{m['n']} at or above cut {f.cut!r} = {m['rate']}; "

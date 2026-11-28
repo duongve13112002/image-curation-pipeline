@@ -212,7 +212,8 @@ Order: A (measure, done here) -> user answers -> B code (needs `BẮT ĐẦU IMP
   sum before and after.
 - **E confirm once:** `python -m curation.fit.vlm_confirm --profile runs/kwhold/kh-fit.yaml --project-root . --freeze
   experiments/e2elarge/kwhold.freeze.yaml --scenario calk-<held_out suffix> --run-id kwhold-confirm --out
-  runs/kwhold/confirm.json` (`fit.vlm_runs` names the collection; no `fit.user_verdicts` rows on it).
+  runs/kwhold/confirm.parquet` (`fit.vlm_runs` names the collection; no `fit.user_verdicts` rows on it). **Do not run:**
+  held-out provenance validation is not yet implemented (fix round 1 turn 2).
 
 ### Configuration audit
 
@@ -325,14 +326,87 @@ Order: A (measure, done here) -> user answers -> B code (needs `BẮT ĐẦU IMP
 
 ## Worker completion
 
-- [x] Changes: Corrected the fit hash-sweep test's S7-only helper exclusion and added an independent earlier-item-ID exclusion test. No runtime code changed.
-- [x] Checks: Fit test file 42 passed; m8 killed (1 failed, 3 passed), new test green (1 passed); c0 full 627 passed, halves 399 and 242 passed. Changed-test lint and formatting passed. m6 equivalent for validated inputs.
-- [x] Cleanup: No owned test process remains; exact scratch roots and links left after the execution-policy rejection are listed in QA round 2 progress.
-- [x] Remaining: Original c0 failures did not reproduce and their cause remains unproven; safe scratch cleanup is pending. PM should assess this evidence before review.
+- [x] Changes: Partial fixes include reservation, Parquet output, frozen interval and pre-count accounting in addition to turn 1 changes; cut and artifact digest are unchanged.
+- [x] Checks: Turn 2 combined focused and key-effect run 87 passed; Ruff, format, mypy and diff checks passed. Mutations and configs sweep are not_run.
+- [x] Cleanup: No owned process remains; scratch roots remain as listed below because the available cleanup helper scans entries prohibited by the assignment.
+- [x] Remaining: F1 and full F2 provenance binding remain open; finish F7 audit, assess F10 retry-bound semantics and run missing verification. Do not use confirmation.
+
+### Fix round 1 — root causes and configuration impact (R-001, R-004, R-006, R-007, R-030, R-031)
+
+- Turn 2 configuration impact: any cohort identity, held-out build and exclusion inputs must be explicit freeze values, validated against the completed build; marker location remains `marker_dir`. Interval method/confidence are bound by the freeze; output paths are CLI values. Precount uses existing validated backend retry configuration. No device, model selection, endpoint or lifecycle setting changes. Plan: provenance and reservation; columnar output and interval; precount; focused and class verification. In progress: provenance evidence.
+- Turn 2 progress: planned `export-run` does not export S1 content IDs (`experiments/e2elarge/run_score.py:export_run`); `StorageFlagInputs.load().content_ids` reads S1 feature IDs, but export coverage and exclusion binding remain unimplemented. Added an exclusive freeze-wide CLI reservation before the input store: red test failed on the old behavior, then `tests/fit/test_kwhold_confirm.py` passed 38 tests. Reservation is a conservative partial F2 mitigation; provenance and the public in-memory confirmation path remain open.
+- Turn 2 further progress: red tests for Parquet output and interval mismatch failed before their fixes; aggregate and reliability tables now write as Parquet, and freeze interval values are checked before the CLI reserves. Confirmation suite passed 41 tests before the latest interval override test. F1, the callable-path read-once gap, the full F7 audit, and F10 remain open.
+
+- Evidence identity was inferred after answer loading instead of binding a verified held-out cohort before any read (F1–F3); audit the builder's historical hashes, provenance, scenario selection, input roots and reservation together.
+- Confirmation duplicated S7 artifact parsing, key binding and scoring instead of using its validated entry and cut predicate (F5, F8, F9); audit every entry and threshold path together.
+- Correction filtering occurs before the uncorrected guard (F4); audit all verdict and exclusion inputs before row construction.
+- Output and configuration contracts were incompletely carried through (F6, F7); audit each freeze field, interval settings and result table separately. Precount collapses request identity across kinds and omits attempt accounting (F10).
+- Configuration impact: confirmation freeze `artifact`, `artifact_sha256`, `request_kind`, `cut`, `precision_min`, `confirm`, `min_rows_at_cut`, `marker_dir` (`Freeze`/`freeze_of`, `experiments/e2elarge/kwhold.freeze.yaml`); calibration key and cohort identity require explicit validated bindings. Interval method/confidence come from `CalSettings` and profile; output path is CLI validated. Historical exclusions come from extras `used_inputs` and main label table; precount retries come from backend settings. No model, provider, GPU, deployment, timeout or lifecycle setting is newly selected; model and provider are identity fields only. Audit rows and named override/refusal tests remain required before acceptance.
+- Plan: (1) audit data provenance and add red tests; (2) fix shared causes using existing S7 APIs; (3) run scoped slot-limited tests, mutation and static checks, then complete the audit and handoff. In progress: provenance audit.
+- Progress: red tests demonstrated F3, F4, F5, F8 and missing key binding F9; historical hashes, S7 parser/scoring, exact key and pre-load correction refusal patched. F1/F2 cohort provenance and reservation, F6/F7 outputs/audit, F10 precount remain; confirmation is not safe to run. Next: scoped verification and handoff of the incomplete patch.
+
+#### Configuration audit — fix round 1 (incomplete; not acceptance)
+
+| Operational value | Validation and example | Override / refusal evidence | Class |
+|---|---|---|---|
+| artifact path | `freeze_of`, project-contained; shipped freeze | existing missing/path tests; override not verified | configurable, open |
+| artifact digest | `freeze_of` pattern and S7 parser; shipped freeze | changed artifact refusal test; successful override not separately verified | configurable, open |
+| request kind | `freeze_of` known kind and key agreement; shipped freeze | invalid test; successful override not verified | configurable, open |
+| cut | `freeze_of` share, isotonic level; shipped freeze | invalid and level refusal tests; successful override not verified | configurable, open |
+| precision target | `freeze_of` share; shipped freeze | `test_a_non_default_floor_and_target_reach_the_decision` / invalid test | configurable |
+| decision rule | `freeze_of` enum; shipped freeze | boundary test exercises `ci_lower`; invalid test | configurable |
+| row floor | `freeze_of` positive integer; shipped freeze | non-default target test / invalid test | configurable |
+| marker directory | `freeze_of` contained path; shipped freeze | path invalid test; override not verified; identity unsafe (F2) | configurable, defect |
+| calibration key: scoring mode | `freeze_of` nonempty text and exact S7 entry; shipped freeze | alternate key refusal; successful override not verified | configurable, open |
+| calibration key: provider | same | successful override and refusal not separately verified | configurable, open |
+| calibration key: model id | same | successful override and refusal not separately verified | configurable, open |
+| calibration key: model revision | nullable nonempty text and exact entry | successful override and refusal not separately verified | configurable, open |
+| calibration key: prompt id | nonempty text and exact entry | alternate prompt refused; successful override not verified | configurable, open |
+| calibration key: image max side | null or positive integer and exact entry | successful override and refusal not separately verified | configurable, open |
+| calibration key: image source | nonempty text and exact entry | successful override and refusal not separately verified | configurable, open |
+| calibration key: request kind | nonempty text, equality to request kind and exact entry | successful override and refusal not separately verified | configurable, open |
+| interval method and confidence | existing `ground_truth.intervals`, `CalSettings`; shipped profile does not bind promised Wilson 95% | F7 remains open | configurable, defect |
+| correction inputs | existing verdict/exclusion paths; refused for confirmation before input load | new parameterized refusal test; acceptance without tables covered by prior tests | safety-bound |
+| historical hash, map parser and threshold | label-table hashes, S7 `parse_calibration`, `Entry.apply`, `at_or_above` | focused regressions; mutation tests not_run | artifact-bound / protocol-bound |
+
+#### Turn 2 audit delta (incomplete)
+
+| Operational value | Validated path | Validation | Example | Override / refusal | Class |
+|---|---|---|---|---|---|
+| interval method | `Freeze.interval_method` | one of `fit.intervals.METHODS`; must equal profile | `kwhold.freeze.yaml`: wilson | `test_interval_override_and_invalid_freeze_values` / `test_confirmation_refuses_intervals_other_than_the_freeze`, `test_a_missing_freeze_key_is_refused` | configurable |
+| interval confidence | `Freeze.interval_confidence` | finite number in (0, 1); must equal profile | `kwhold.freeze.yaml`: 0.95 | `test_interval_override_and_invalid_freeze_values` / `test_confirmation_refuses_intervals_other_than_the_freeze`, `test_a_missing_freeze_key_is_refused` | configurable |
+| report output | `--out` | project-contained `.parquet`, both paths must not exist | Step E command above | `test_confirmation_persists_metric_and_reliability_as_parquet`; refusal and path override tests not_run | configurable, open |
+| reservation marker | freeze `marker_dir` | exclusive create before CLI input store; one reservation per directory | shipped freeze | `test_second_cli_read_is_refused_before_loading_changed_rows`, `test_in_memory_confirmation_refuses_changed_answers_of_reserved_cohort`; unbound provenance remains F1 | safety-bound, open |
+| attempt ceiling | existing `vlm.budget_calls` and backend retries | sum of validated budgets, zero if no pending asks; retries separately shown | existing profiles | `test_precount_reports_each_kind_when_ask_keys_collide_and_retry_bound`; retry override/refusal not_run | configurable, open |
+
+- Turn 2 class evidence: `tests/fit/test_kwhold_confirm.py` and `tests/vlm/test_kwhold_request_kinds.py` directly import the two changed runtime modules. `experiments/e2elarge/test_extras.py`, `test_extras_fingerprint.py`, `test_extras_heldout.py` import the earlier changed extras module and were run in turn 1. The profile key-effect suite is `tests/profile/test_config_key_effect.py` (contrary to the earlier QA note, it exists). Configs sweep and requested mutations remain not_run.
+
+#### Fix round 1 completion report and handoff
+
+- **Work completed:** `vlm_confirm.py` uses the strict S7 parser, `Entry.apply`, S7 cut comparison and an eight-field freeze key; it rejects configured correction tables before loading. `extras.py` uses historical main-table hashes including gold copies and refuses a source that changes between planning and copying. The shipped freeze now names the previously recorded calibration identity. Regression tests were added in `test_kwhold_confirm.py` and `test_extras_heldout.py`.
+- **Research evidence:** review 1 and 2 at `c23c9701` (raw); `stage_calibration.py` (`KEY_FIELDS`, `parse_calibration`, `Entry.apply`), `cuts.py`, `vlm_confirm.py`, `extras.py`, `pairs.py`, `cal_inputs.py`, `kwhold.freeze.yaml`, task Freeze and existing tests (raw; source-verified). The original freeze's keyword key and null model revision were checked in the recorded calibration artifact; its digest and cut were not changed. The held-out build is not yet made.
+- **Result and evidence (unit):** all pytest commands used project `.venv/Scripts/python.exe -B tools/agent-workflow/test_slot.py -- ... -m pytest -p no:cacheprovider -q -n 2` with worktree `src` in `PYTHONPATH` and basetemps under `.tmp/`. Before fixes: F5 and F8 new tests 2 failed; F3 new test 1 failed; F9 new test 1 failed; F4 two parameter cases failed. After fixes: `tests/fit/test_kwhold_confirm.py` 35 passed before the final F4 change; `experiments/e2elarge/test_extras_heldout.py` 21 passed; `test_extras.py test_extras_fingerprint.py` 30 passed. Final confirmation rerun pending slot at report drafting. Ruff and mypy final results below.
+- **Problems and remaining work:** F1/F2 remain unsafe: `split_digest` depends on answer and label and reservation follows `load_cal_inputs`; `test` does not prove held-out provenance. F6 remains JSON-only; F7 is incomplete as shown in the audit; F10 remains. F3 source-change and gold-copy paths, F9 valid alternate override, and parser/key refusal matrix need broader tests. No red-first tests for F1/F2/F6/F7/F10, no targeted mutants, no config sweep or digest-pin suites were run; these are `not_run` and the task is not ready for review or use. Full suite, build, GPU, VLM, network and paid calls were not run (scope).
+- **Noticed, not done:** pre-existing tracked deletion under the denied secrets path was reported by read-only `git status`; it was neither inspected nor changed. Prior QA scratch belongs to previous workers.
+- **Current status:** IMPLEMENTING, incomplete; do not execute confirmation.
+- **What was already done:** focused F3/F5/F8 regressions green; F9 test green before the last test refinements; correction guard red-first tests added; no frozen cut or artifact digest changed.
+- **What the next agent must do:** complete F1/F2 cohort provenance and pre-read reservation, F6/F7/F10, all missing red/green, mutation, config and import-dependent suites, finish audit and review this partial patch.
+- **What must not be repeated:** do not read the held-out answers or repeat prior calibration tests to choose a cut; do not treat the partial patch as a safe confirmation.
+- **Final focused verification:** the same slot command on `tests/fit/test_kwhold_confirm.py` completed **37 passed** after waiting for `agydeny` PID 39900; this includes both F4 cases and the refined F9 case. `ruff check` on the four changed Python files: `All checks passed!`; `ruff format --check`: `4 files already formatted`; `python -m mypy --cache-dir .tmp/codex-run/kwhfix1-c7053b34c3/tmp/mypy` on the same files: `Success: no issues found in 4 source files`. `git diff --check` on the six scoped files passed. No owned process remains.
+- **Cleanup:** this turn's pytest basetemps `.tmp/kf`, `.tmp/kg`, `.tmp/kh`, `.tmp/kj`, `.tmp/kk`, `.tmp/kl`, `.tmp/km`, `.tmp/kn`, and mypy cache under `.tmp/codex-run/kwhfix1-c7053b34c3/tmp/mypy` remain. The available cleanup helper's help says it scans nested protected names, including secret-directory entries; the assignment prohibits listing those entries, so it was not used. No recursive deletion was attempted.
+
+#### Fix round 1, turn 2 handoff
+
+- **Work:** `vlm_confirm.py` reserves a single marker before CLI input loading and before direct scoring, writes separate aggregate and reliability Parquet files, and requires the profile interval to equal the frozen interval. `kwhold.freeze.yaml` binds Wilson 95%. `precount.py` counts unique `(ask_key, kind)` pairs, reports each backend's retries and uses the configured call budgets as a conservative attempt ceiling; field rejection and probe fallback are not bounded by `retries.max` alone. Tests cover each change.
+- **Result (unit):** through the test slot with `-n 2`, the combined `tests/fit/test_kwhold_confirm.py tests/vlm/test_kwhold_request_kinds.py tests/profile/test_config_key_effect.py` command passed **87 tests** in 133.42 s. Red-first runs: the second CLI read, changed in-memory answer, Parquet writer, interval mismatch (two cases), and cross-kind pre-count all failed before their corresponding changes. F1 red test not_run. `ruff check`: `All checks passed!`; `ruff format --check`: `6 files already formatted`; mypy: `Success: no issues found in 6 source files`; scoped `git diff --check` passed.
+- **Open:** F1 has no held-out build identity or frozen exclusion verification; earlier calibration test rows can still be accepted. The planned c-cal `export-run` does not export S1 content IDs (`experiments/e2elarge/run_score.py:export_run`), so the documented exclusion input cannot yet be produced by that command. F2 is only conservative per-marker-directory reservation until its marker is bound to the verified cohort. F7 still lacks all per-value override/refusal tests; F10 reports the hard budget ceiling and retry configuration separately, not a tighter retry-derived ceiling. Configs sweep, F1 red/green, and all requested mutants are not_run; no claim of completion or safe confirmation.
+- **Research evidence:** source-verified `src/curation/flags/inputs.py` exposes S1 feature content IDs via `Inputs.content_ids`; `run_score.py` exports signals, clusters, routing, VLM calls and answers but no content-ID table. `client.py:_execute` permits field-rejection resends beyond transient `retries.max`; `_probe` can retry using the structured fallback. Budget is the defensible current ceiling, not a measured request estimate.
+- **Current status:** IMPLEMENTING, incomplete. **What was already done:** see changed files and 87-test evidence above; no frozen cut or artifact digest changed. **What the next agent must do:** implement F1 with the approved exclusions and installed-key binding; bind F2 to that identity; complete F7, assess the F10 bound against the requested semantics, run the remaining tests and mutants, and review the full patch. **What must not be repeated:** do not read the held-out answers until the provenance and reservation path is fixed and reviewed; do not use this patch for confirmation.
+- **Cleanup:** new pytest basetemps `.tmp/k2` through `.tmp/k9` and `.tmp/ka` through `.tmp/kc` remain, along with the prior scratch listed above. The available cleanup helper scans protected names, including forbidden secret-directory entries; no recursive cleanup was attempted. No owned process remains. No build, GPU, VLM, network, paid call or Git write was made.
 
 ## Handoff
 
-- **Current status:** Step 0 plan written; no stage, GPU, VLM call, fit or code change ran; nothing is running.
-- **What was already done:** the measurements above (counts in `.tmp/T-KWHOLD/measure.out`, `stats.out`).
-- **What the next agent must do:** wait for the user's answers (questions 1-5) and the implementation command; then step B.
-- **What must not be repeated:** a third read of the T-KWFIX/T-KWREFIT test split to choose or confirm a cut; the measurement scripts need no rerun.
+- **Current status:** IMPLEMENTING; fix round 1 remains incomplete.
+- **What was already done:** partial fixes and tests recorded in the turn 2 handoff above.
+- **What the next agent must do:** implement and test held-out provenance and exclusion binding, complete the audit and missing checks.
+- **What must not be repeated:** reading held-out answers or reusing earlier test scores to choose a cut.

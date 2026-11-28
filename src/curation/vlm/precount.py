@@ -32,18 +32,26 @@ def count_requests(store: Any, settings: StageSettings, inputs: StageInputs) -> 
     }
     answers = AnswerStore(store)
     answers.load()
-    first: dict[str, str] = {}
-    for i in queue:
-        first.setdefault(keys[i.call_id], i.kind)
-    stored = {k for k in first if answers.get(k) is not None}
-    send = Counter(kind for k, kind in first.items() if k not in stored)
+    questions = set(keys.values())
+    stored = {k for k in questions if answers.get(k) is not None}
+    pending = questions - stored
+    send = Counter(kind for key, kind in {(keys[i.call_id], i.kind) for i in queue} if key in pending)
+    retries = {name: backend.retries_max for name, backend in settings.vlm.backends.items()}
+    # The budget is the hard upper bound including transient retries, field rejection retries and probe fallback.
+    # retries.max alone cannot bound all those sends (client._execute and client._probe).
+    budgets = [backend.budget for backend in settings.vlm.backends.values()]
+    if any(budget is None for budget in budgets):
+        raise ValueError("precount requires configured backend call budgets")
+    attempt_bound = sum(int(budget) for budget in budgets if budget is not None) if pending else 0
     return {
         "queue_requests": len(queue),
         "queue_by_kind": dict(sorted(Counter(i.kind for i in queue).items())),
-        "distinct_questions": len(first),
+        "distinct_questions": len(questions),
         "already_answered": len(stored),
-        "would_send": sum(send.values()),
+        "would_send": len(pending),
         "would_send_by_kind": dict(sorted(send.items())),
+        "max_attempts_upper_bound": attempt_bound,
+        "retries_max_by_backend": dict(sorted(retries.items())),
         "request_kinds": list(settings.request_kinds),
         "routing_digest": routing_digest,
     }

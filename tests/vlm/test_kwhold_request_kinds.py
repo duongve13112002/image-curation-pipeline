@@ -119,6 +119,18 @@ def test_the_pre_count_counts_the_queue_and_skips_stored_answers(
     )
 
 
+def test_precount_reports_each_kind_when_ask_keys_collide_and_retry_bound(
+    root: Path, posix_store: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(precount_mod, "ask_key_of", lambda *a: "same")
+    settings = collect(root, ALL)
+    got = count_requests(posix_store, settings, S7Inputs(rows()))
+    assert got["would_send"] == 1
+    assert set(got["would_send_by_kind"]) == {"own", "candidate", "keyword"}
+    assert got["max_attempts_upper_bound"] >= got["would_send"]
+    assert got["retries_max_by_backend"] == {k: b.retries_max for k, b in settings.vlm.backends.items()}
+
+
 @pytest.mark.parametrize("kinds", [ALL, ["keyword", "candidate", "own"]])
 def test_every_kind_leaves_every_profile_hash_and_a_subset_enters_it(kinds: list[str]) -> None:
     """The default chain's bytes: a profile with every kind hashes like one without the key (the shipped pins hold)."""

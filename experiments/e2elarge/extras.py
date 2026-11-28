@@ -637,12 +637,14 @@ def build_extras(xs: ExtrasSpec, log: Any = print) -> dict[str, Any]:
     out.mkdir(parents=True, exist_ok=True)
     atomic_write(state, json.dumps({"spec_digest": xs.digest}).encode("utf-8"))
     base, workers = xs.base, xs["workers"]
-    names, main_used = load_names(base.names_file), used_items(base)
-    used_hash = hash_files({i: source_path(base, i) for i in main_used}, workers)
+    names = load_names(base.names_file)
+    main_rows = pq.read_table(base.output_root / LABEL_FILE, columns=["sha256", "split"]).to_pylist()
+    used_hash = {f"main#{i}": _hex(row["sha256"], f"main label row {i}") for i, row in enumerate(main_rows)}
     more_ids, more_hashes = read_used_inputs(xs)
     used = all_used_ids(xs)
     # the hashes of `used_inputs` join the main corpus's under keys of their own (an input row may have no public item)
     sides: dict[str, Collection[str]] = dict(used)
+    sides.update({f"main#{i}": {str(row["split"])} for i, row in enumerate(main_rows)})
     for h, origin in more_hashes.items():
         used_hash[f"{origin}#{h}"] = h
         sides[f"{origin}#{h}"] = {origin}
@@ -665,6 +667,8 @@ def build_extras(xs: ExtrasSpec, log: Any = print) -> dict[str, Any]:
     def write(o: Out) -> tuple[str, dict[str, Any]]:
         src = Path(o.src.path)
         data = src.read_bytes()
+        if hashlib.sha256(data).hexdigest() != hashes[o.src.item_id]:
+            raise SpecError(f"source changed after planning: {o.src.item_id}")
         suffix = src.suffix.lower()
         dest = crawl / f"{prefix}{o.folder}/{o.stem}{suffix}"
         if not (dest.is_file() and dest.read_bytes() == data):
