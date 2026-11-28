@@ -321,7 +321,7 @@ MANUAL_BYTES = 65536
 BOOTSTRAP_PREFIX = "mx"
 BOOTSTRAP_ROLE = "agy-dev"
 BOOTSTRAP_WINDOW = (".tmp", "pm-state", "agy-matrix-bootstrap.json")
-BOOTSTRAP_WINDOW_KEYS = frozenset({"role", "policy_sha256", "expires_utc"})
+BOOTSTRAP_WINDOW_KEYS = frozenset({"role", "policy_sha256", "tool_sha256", "expires_utc"})
 BOOTSTRAP_LOG = "gate.jsonl"
 # artifact-bound digest markers (R4-1, R4-5): the prefix's filesystem item, and every sibling worktree's `.secrets`
 FILESYSTEM_MARK = "<filesystem-table>"
@@ -965,106 +965,145 @@ def check_matrix_record(
     path = root.joinpath(*cfg["matrix_record"].split("/"))
     codex().refuse_link_components(path)
     outside_worktree(path, ws, "agy.matrix_record")
+    # review 4 agy P3-1: every "no passing record" refusal is RecordStale (a matrix-bootstrap turn may proceed);
+    # custody, pins, agy pin and query failures stay plain refusals (a bootstrap turn refuses too)
+    _stale_if_missing(path, "agy.matrix_record")
     _plain_file(path, "agy.matrix_record")
     try:
         data = guard().strict_json(path.read_bytes())
     except (OSError, guard().Denied) as exc:
-        refuse(f"agy.matrix_record {path}: no readable live-matrix record ({exc})")
+        stale(f"agy.matrix_record {path}: no readable live-matrix record ({exc})")
     if not isinstance(data, dict) or set(data) != MATRIX_KEYS:
-        refuse(f"agy.matrix_record: exactly {sorted(MATRIX_KEYS)}")
+        stale(f"agy.matrix_record: exactly {sorted(MATRIX_KEYS)}")
     hashes = data["tool_sha256"]
     current = tool_hashes(worker)
     if not isinstance(hashes, dict) or set(hashes) != set(current):
-        refuse(f"agy.matrix_record.tool_sha256: exactly {sorted(current)}")
+        stale(f"agy.matrix_record.tool_sha256: exactly {sorted(current)}")
     changed = sorted(k for k, h in current.items() if hashes[k] != h)
     if changed:
-        refuse(f"agy.matrix_record: {changed} changed since the live matrix; rerun it")
-    # D3: the pins first (one source: the file the digest hashes), then nothing runs but the pinned agy
-    pins, pins_digest = load_pins(cfg, root, ws)
+        stale(f"agy.matrix_record: {changed} changed since the live matrix; rerun it")
+    pins_digest, version = matrix_environment(root, cfg, worker, runner, environ)
     if data["pins_sha256"] != pins_digest:
-        refuse("agy.matrix_record: the pins file differs from the measured one; rerun the matrix")
-    if not same_path(ag["exe"], pins["agy"]["path"]):
-        refuse("agy.matrix_record: the worker's agy executable is not the agy pin")
+        stale("agy.matrix_record: the pins file differs from the measured one; rerun the matrix")
     if data["agy_sha256"] != _sha256(Path(ag["exe"])):
-        refuse("agy.matrix_record: the agy binary differs from the measured one")
-    # L11 (DR3-F2a): the pinned image, started in the root with the pinned allowlist environment
-    done = runner(
-        [pins["agy"]["path"], "--version"],
-        capture_output=True,
-        text=True,
-        timeout=cfg["version_timeout_seconds"],
-        cwd=str(root),
-        # code review 2 (P3): the turn's pinned env, workspace PATH items dropped
-        env=child_env(environ, cfg["env_allow"], Path(worker["agy"]["workspace"])),
-        creationflags=no_window.creationflags(),
-    )
-    if done.returncode != 0 or (done.stdout or "").strip() != data["agy_version"]:
-        refuse("agy.matrix_record: the installed agy --version differs from the recorded one")
+        stale("agy.matrix_record: the agy binary differs from the measured one")
+    if version != data["agy_version"]:
+        stale("agy.matrix_record: the installed agy --version differs from the recorded one")
     if data["host"] != host_identity():
-        refuse("agy.matrix_record: measured on another host or platform")
+        stale("agy.matrix_record: measured on another host or platform")
     codex_id, digest = gate_snapshot(cfg, root, worker, environ)
     if data["codex"] != codex_id:
-        refuse("agy.matrix_record: the Codex test sandbox (executable, config or role) changed")
+        stale("agy.matrix_record: the Codex test sandbox (executable, config or role) changed")
     # per role, the digest of the effective policy it was measured under (R3-2)
     roles = data["roles"]
     if not isinstance(roles, dict) or roles.get(ag["role"]) != digest:
-        refuse(
+        stale(
             f"agy.matrix_record: role {ag['role']!r} was not measured under this effective policy (session "
             "rules, sandbox table, environment, Codex home); rerun the live matrix"
         )
     cases = data["cases"]
     if not isinstance(cases, list):
-        refuse("agy.matrix_record.cases: a list")
+        stale("agy.matrix_record.cases: a list")
     ids: list[str] = []
     for case in cases:
         if not isinstance(case, dict) or set(case) != CASE_KEYS:
-            refuse(f"agy.matrix_record.cases: rows of exactly {sorted(CASE_KEYS)}")
+            stale(f"agy.matrix_record.cases: rows of exactly {sorted(CASE_KEYS)}")
         label = str(case["id"])[:60]
         evidence = case["evidence"]
         # a manual row only for a case no live turn can express (T-AGYMATRIX bootstrap, MANUAL_CASES)
         # review 4 P3-1: a non-string id (a list is unhashable) is refused, never a TypeError
         if not isinstance(case["id"], str):
-            refuse(f"agy.matrix_record: case id {label!r} is not a string")
+            stale(f"agy.matrix_record: case id {label!r} is not a string")
         manual = case["result"] == "manual" and case["id"] in MANUAL_CASES
         if (case["result"] != "pass" and not manual) or not isinstance(evidence, str):
-            refuse(f"agy.matrix_record: case {label!r} did not pass")
+            stale(f"agy.matrix_record: case {label!r} did not pass")
         if not isinstance(case["role"], str) or not isinstance(roles.get(case["role"]), str):
-            refuse(f"agy.matrix_record: case {label!r} names an unmeasured role")
+            stale(f"agy.matrix_record: case {label!r} names an unmeasured role")
         if case["role"] == ag["role"]:
             ids.append(str(case["id"]))
         parts = [p for p in re.split(r"[\\/]", evidence) if p]
         plain = all(p not in (".", "..") and ":" not in p for p in parts)
         if len(parts) < 2 or parts[0] != EVIDENCE_DIR or not plain:
-            refuse(f"agy.matrix_record: case {label!r}: evidence not under {EVIDENCE_DIR}/")
+            stale(f"agy.matrix_record: case {label!r}: evidence not under {EVIDENCE_DIR}/")
         file = root.joinpath(*parts)
         codex().refuse_link_components(file)
+        _stale_if_missing(file, "agy.matrix_record evidence")
         _plain_file(file, "agy.matrix_record evidence")
         if case["evidence_sha256"] != _sha256(file):
-            refuse(f"agy.matrix_record: case {label!r}: evidence changed since the record")
+            stale(f"agy.matrix_record: case {label!r}: evidence changed since the record")
         # the evidence attests the case, the role and the policy it measured (case-to-run provenance, R3-2)
         with file.open("rb") as fh:
             first = fh.readline(512).decode("utf-8", "replace").rstrip("\r\n")
-            rest = fh.read(MANUAL_BYTES).decode("utf-8", "replace").splitlines() if manual else []
+            # review 4 agy P3-2: one byte more than the bound, so oversized evidence is refused, never truncated
+            body = fh.read(MANUAL_BYTES + 1) if manual else b""
+        if len(body) > MANUAL_BYTES:
+            stale(f"agy.matrix_record: manual case {label!r}: evidence over {MANUAL_BYTES} bytes")
+        rest = body.decode("utf-8", "replace").splitlines()
         expect = ATTEST.format(id=case["id"], role=case["role"], policy=roles[case["role"]])
         if first != expect:
-            refuse(f"agy.matrix_record: case {label!r}: the evidence does not attest {expect!r}")
+            stale(f"agy.matrix_record: case {label!r}: the evidence does not attest {expect!r}")
         basis = [line for line in rest[1:] if line]
         if manual and (
             rest[:1] != [MANUAL_KIND]
             or not basis
             or not all(MANUAL_BASIS.fullmatch(line) for line in basis)
         ):
-            refuse(
+            stale(
                 f"agy.matrix_record: manual case {label!r}: the evidence needs a {MANUAL_KIND!r} line, then "
                 "one or more 'basis=<repo path or test node id> sha256=<hex>' lines"
             )
     need = required_cases(ag["tools"])
     if len(ids) != len(set(ids)) or set(ids) != need:
         missing, unknown = sorted(need - set(ids)), sorted(set(ids) - need)
-        refuse(
+        stale(
             f"agy.matrix_record.cases: every required id once (missing {missing[:8]}, unknown {unknown[:8]})"
         )
     return digest
+
+
+class RecordStale(SystemExit):
+    """A refusal meaning only "no passing live-matrix record" (missing, malformed, a failed or stale case, a changed
+    hash): the one refusal of the record check a matrix-bootstrap turn proceeds past (review 4 agy P3-1)."""
+
+
+def stale(message: str) -> None:
+    raise RecordStale(f"agy config refused: {message}")
+
+
+def _stale_if_missing(path: Path, owner: str) -> None:
+    """A missing record or evidence file is "no passing record"; any other custody failure stays a refusal."""
+    if not os.path.lexists(path):
+        stale(f"{owner} {path}: missing")
+
+
+def matrix_environment(
+    root: Path, cfg: dict[str, Any], worker: dict[str, Any], runner: Any, environ: Any
+) -> tuple[str, str]:
+    """(pins digest, `agy --version` output) of this host: the pins load (D3), the worker's agy is the agy pin, and
+    the pinned image answers `--version` (L11, DR3-F2a: started in the root with the pinned allowlist environment).
+    Any failure is a plain refusal, for the record check and a matrix-bootstrap turn alike (review 4 agy P3-1)."""
+    ag = worker["agy"]
+    ws = Path(ag["workspace"])
+    # D3: the pins first (one source: the file the digest hashes), then nothing runs but the pinned agy
+    pins, pins_digest = load_pins(cfg, root, ws)
+    if not same_path(ag["exe"], pins["agy"]["path"]):
+        refuse("agy.matrix_record: the worker's agy executable is not the agy pin")
+    try:
+        done = runner(
+            [pins["agy"]["path"], "--version"],
+            capture_output=True,
+            text=True,
+            timeout=cfg["version_timeout_seconds"],
+            cwd=str(root),
+            # code review 2 (P3): the turn's pinned env, workspace PATH items dropped
+            env=child_env(environ, cfg["env_allow"], ws),
+            creationflags=no_window.creationflags(),
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        refuse(f"agy --version query failed ({type(exc).__name__}: {exc})")
+    if done.returncode != 0:
+        refuse(f"agy --version query failed (exit {done.returncode})")
+    return pins_digest, (done.stdout or "").strip()
 
 
 def tool_hashes(worker: dict[str, Any]) -> dict[str, str]:
@@ -1086,8 +1125,11 @@ def bootstrap_window(root: Path, worker: dict[str, Any]) -> dict[str, Any]:
         refuse(f"matrix bootstrap window {path}: unreadable ({exc})")
     if not isinstance(data, dict) or set(data) != BOOTSTRAP_WINDOW_KEYS:
         refuse(f"matrix bootstrap window: exactly {sorted(BOOTSTRAP_WINDOW_KEYS)}")
-    if not all(isinstance(data[k], str) for k in BOOTSTRAP_WINDOW_KEYS):
-        refuse("matrix bootstrap window: every value is a string")
+    if not all(isinstance(data[k], str) for k in BOOTSTRAP_WINDOW_KEYS - {"tool_sha256"}):
+        refuse("matrix bootstrap window: role, policy_sha256 and expires_utc are strings")
+    hashes = data["tool_sha256"]
+    if not isinstance(hashes, dict) or not all(isinstance(v, str) for v in hashes.values()):
+        refuse("matrix bootstrap window: tool_sha256 maps each bound file to its sha256 string")
     try:
         expires = datetime.fromisoformat(data["expires_utc"])
     except ValueError:
@@ -1126,10 +1168,12 @@ def bootstrap_check(name: str, argv: list[str], log: Path) -> Any:
         window = bootstrap_window(root, worker)
         if window["role"] != role:
             refuse(f"matrix bootstrap window names role {window['role']!r}, not {role!r}")
+        # review 4 agy P3-1: the pins, the agy pin and its `--version` query hold even with no record at all
+        matrix_environment(root, cfg, worker, runner, environ)
         try:
             check_matrix_record(root, cfg, worker, runner, environ)
-        except SystemExit:
-            pass  # no accepted record: the bootstrap is what produces it
+        except RecordStale:
+            pass  # no passing record: the bootstrap is what produces it; any other refusal propagates
         else:
             refuse("record already passes; drop --matrix-bootstrap")
         _, digest = gate_snapshot(cfg, root, worker, environ)
@@ -1137,12 +1181,15 @@ def bootstrap_check(name: str, argv: list[str], log: Path) -> Any:
             refuse(
                 "matrix bootstrap window: policy_sha256 is not the effective-policy digest the gate computes now"
             )
+        hashes = tool_hashes(worker)
+        if window["tool_sha256"] != hashes:
+            refuse("matrix bootstrap window: tool_sha256 is not the file map the gate hashes now")
         row = {
             "time_utc": datetime.now(UTC).isoformat(),
             "argv": list(argv),
             "role": role,
             "policy_sha256": digest,
-            "tool_sha256": tool_hashes(worker),
+            "tool_sha256": hashes,
             "bootstrap": True,
         }
         log.parent.mkdir(parents=True, exist_ok=True)

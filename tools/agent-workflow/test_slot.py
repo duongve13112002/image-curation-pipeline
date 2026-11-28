@@ -360,8 +360,13 @@ def _sweep_stages(folder: Path) -> None:
     so it occupies nothing, and an empty one may still be a live publisher's before its write."""
     for stage in folder.glob(f"{STAGE_PREFIX}*"):
         try:
-            owner = int(stage.read_text(encoding="ascii").split()[0])
+            text = stage.read_text(encoding="ascii")
+            owner = int(text.split()[0])
         except (OSError, ValueError, IndexError):
+            continue
+        # review 4 agy P3-4: only a complete owner record (its closing newline written); a partial one may be a
+        # live publisher's mid-write whose PID prefix names another, dead process
+        if not text.endswith("\n"):
             continue
         if not _alive(owner):
             unlink_bounded(stage)

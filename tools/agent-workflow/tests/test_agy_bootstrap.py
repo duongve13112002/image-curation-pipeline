@@ -45,6 +45,7 @@ def write_window(b: Any, **over: Any) -> Path:
     data = {
         "role": "agy-dev",
         "policy_sha256": _digest(b),
+        "tool_sha256": ab.tool_hashes(b.w.entry),
         "expires_utc": (datetime.now(UTC) + timedelta(hours=1)).isoformat(),
     }
     data.update(over)
@@ -419,3 +420,82 @@ def test_a_stage_orphan_of_a_dead_owner_is_swept_and_a_live_or_empty_one_kept(
     empty.write_text("", encoding="ascii")
     TS._sweep_stages(tmp_path)
     assert not dead.exists() and live.exists() and empty.exists()
+
+
+# --- review 4 agy (P3-1, P3-2, P3-4) -------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("tools", "match"),
+    [({"cli_worker.py": "0" * 64}, "tool_sha256 is not"), ("x", "maps each bound file")],
+    ids=["other-map", "not-a-map"],
+)
+def test_the_window_binds_the_tool_file_map(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tools: Any, match: str
+) -> None:
+    b = B1.Build(tmp_path, monkeypatch, matrix=False)
+    write_window(b, tool_sha256=tools)
+    log = tmp_path / "gate.jsonl"
+    with pytest.raises(SystemExit, match=match):
+        ab.turn_gate(b.root, b.w.cfg, b.w.entry, check=ab.bootstrap_check("mx1", [], log))
+    assert not log.exists()
+
+
+def _version_fails(argv: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
+    """TEST DOUBLE (labelled) of the pinned agy whose `--version` query fails."""
+    return subprocess.CompletedProcess(argv, 1, "", "boom")
+
+
+@pytest.mark.parametrize("failure", ["version-query", "pins-missing", "record-hardlink"])
+def test_an_environment_or_custody_failure_refuses_the_bootstrap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    """P3-1: only "no passing record" is passed over; a failed query, missing pins or an unsafe record refuse."""
+    b = B1.Build(tmp_path, monkeypatch, matrix=False)
+    write_window(b)
+    runner: Any = subprocess.run
+    if failure == "version-query":
+        runner = _version_fails
+    elif failure == "pins-missing":
+        b.root.joinpath(*b.w.cfg["pins_file"].split("/")).unlink()
+    else:
+        record = B1.write_matrix_record(b.w, lambda d: d["cases"][0].update(result="fail"))
+        os.link(record, record.with_name("twin.json"))
+    log = tmp_path / "gate.jsonl"
+    with pytest.raises(SystemExit) as exc:
+        ab.turn_gate(b.root, b.w.cfg, b.w.entry, runner, check=ab.bootstrap_check("mx1", [], log))
+    assert not isinstance(exc.value, ab.RecordStale), exc.value
+    assert "record already passes" not in str(exc.value) and not log.exists()
+
+
+def test_a_stale_record_lets_the_bootstrap_proceed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    b = B1.Build(tmp_path, monkeypatch, matrix=False)
+    write_window(b)
+    B1.write_matrix_record(b.w, lambda d: d["cases"][0].update(result="fail"))
+    with pytest.raises(ab.RecordStale, match="did not pass"):
+        ab.check_matrix_record(b.root, b.w.cfg, b.w.entry)
+    log = tmp_path / "gate.jsonl"
+    check = ab.bootstrap_check("mx1", [], log)
+    assert ab.turn_gate(b.root, b.w.cfg, b.w.entry, check=check) == _digest(b)
+    assert len(log.read_text(encoding="utf-8").splitlines()) == 1
+
+
+def test_oversized_manual_evidence_is_refused_not_truncated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P3-2: a valid head followed by padding past MANUAL_BYTES was read truncated and accepted."""
+    b = B1.Build(tmp_path, monkeypatch, matrix=False)
+    body = f"kind=manual\nbasis=a sha256={'a' * 64}\n" + "\n" * ab.MANUAL_BYTES
+    B1.write_matrix_record(b.w, manual_rows(b, {"H-pin"}, body))
+    with pytest.raises(SystemExit, match="evidence over"):
+        ab.check_matrix_record(b.root, b.w.cfg, b.w.entry)
+
+
+def test_a_partial_stage_record_is_never_swept(tmp_path: Path) -> None:
+    """P3-4: a record without its closing newline may be a live publisher's mid-write: kept."""
+    partial = tmp_path / f"{TS.STAGE_PREFIX}p"
+    partial.write_text(_dead_pid(), encoding="ascii")  # PID and nonce, no newline
+    TS._sweep_stages(tmp_path)
+    assert partial.exists()

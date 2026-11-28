@@ -418,3 +418,28 @@ Noticed, not done: `agy_purge.py` and other `unlink` users outside the three fil
 **Current status:** QA done; every mutant is killed; review-4 P3-1..3 are closed; not committed.
 **What the next agent must do:** commit (PM); the live matrix runs on the new bytes.
 **What must not be repeated:** the red-first runs and mutants on these bytes.
+
+### Security review 4 (agy) P3-1, P3-2, P3-4 (head `df8f9c66`)
+- **Root cause of P3-1:** one refusal type covered both "no passing record" and an environment failure, so `bootstrap_check` could not tell them apart.
+  - New `RecordStale(SystemExit)` plus `stale()` carry every "no passing record" refusal in `check_matrix_record`: a missing record or evidence file (`_stale_if_missing`), malformed JSON or keys, a changed tool hash, pins or binary or version differing from the record, host, Codex, role digest, a failed or unknown case, evidence hash or attest, the manual format.
+  - Plain refusals remain for link components, a record inside the workspace, a non-plain file, and everything in `matrix_environment`: the pins load, the worker's agy not being the agy pin, a `--version` query that raises or exits non-zero.
+  - `bootstrap_check` runs `matrix_environment` first (so it runs even with no record) and catches only `RecordStale`.
+  - **Final window keys:** exactly `role` (string, `agy-dev`), `policy_sha256` (string, the gate's digest), `tool_sha256` (object: file name to sha256 string, equal to `agy_backend.tool_hashes(worker)`: the `MATRIX_FILES` keys plus `agy_profiles.json`, the loaded profile), `expires_utc` (ISO 8601 string with an offset).
+- **P3-2:** the manual evidence body is read with `MANUAL_BYTES + 1`; over the bound refuses ("evidence over 65536 bytes").
+- **P3-4:** `_sweep_stages` removes only a complete record (ending in a newline) whose PID is gone.
+- **Audit:** no new literal. `MANUAL_BYTES` keeps its row (now enforced, not only bounding the read); `BOOTSTRAP_WINDOW_KEYS` gains `tool_sha256` (artifact-bound).
+- **Red-first on `df8f9c66`:** the 8 new tests give `8 failed` (tool map ×2, environment/custody ×3, stale record proceeds, oversized evidence, partial stage).
+- **Mutants** (baseline M0 `81 passed, 1 skipped`), all killed:
+  - N1 `except SystemExit`, killed by `[record-hardlink]`
+  - N2 no `matrix_environment` call, killed by `[version-query]`
+  - N3 no window tool check, killed by `[other-map]`
+  - N4 no size check, killed by `oversized`
+  - N5 sweep of partial records, killed by `partial_stage`
+  - N6 `stale` raising a plain `SystemExit`, killed by `test_a_bootstrap_turn_runs_and_logs_every_gate_call`
+- **Checks:**
+  - Affected set: `856 passed, 6 skipped`. It ran before two message-text shortenings (format) and the matching test regex; the M0 baseline ran on the final bytes.
+  - `ruff check`: "All checks passed!"; `ruff format --check`: "3 files already formatted".
+  - mypy on `agy_backend.py` and `test_slot.py`: "Success: no issues found in 2 source files".
+- **Behaviour change:** a `--version` exit other than 0 now reads "agy --version query failed (exit N)" (it was "differs from the recorded one"). A raised query error is now a refusal, not an exception.
+- **Open issue (pre-existing, out of scope):** review 4 agy P3-3, Claude workers can write `.tmp/pm-state/` (the window and the record live there).
+- **The runner (amrun) must** write `tool_sha256` into the window (`matrix_run.py:846` writes only `role`, `policy_sha256` and `expires_utc` today).
