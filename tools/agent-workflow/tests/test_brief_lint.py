@@ -322,6 +322,35 @@ def test_run_brief_needs_smoke_gate_and_preflight() -> None:
 
 
 @pytest.mark.parametrize(
+    ("form", "accepted"),
+    [
+        ("run_approval_gate.py --worktree .tmp/worktrees/b check --run R", True),
+        ('run_approval_gate.py --worktree ".tmp/worktrees/my b" check', True),
+        ("run_approval_gate.py --project-root . --worktree w check", True),
+        ("run_approval_gate.py --worktree check", False),  # the option has no value
+        ("run_approval_gate.py --worktree  check", False),  # same, with a wider gap
+        ("run_approval_gate.py --worktree w record --run R", False),  # another sub-command
+        ("run_approval_gate.py --worktree w", False),  # no sub-command
+        ("run_approval_gate.py w check", False),  # a bare word is not a global option
+        ("run_approval_gate.py --worktree w checks", False),  # a longer word is not `check`
+        ("tools/agent-workflow/run_approval_gate.py check", True),  # path prefix, forward slash
+        ("tools\\agent-workflow\\run_approval_gate.py check", True),  # path prefix, backslash
+        ("run_approval_gate.py --worktree 'w x' --project-root . check", True),  # two options
+        ('run_approval_gate.py --worktree "a check" record --run R', False),  # `check` in a value
+        ("run_approval_gate.py --worktree 'a check' record --run R", False),  # same, single quotes
+        ('run_approval_gate.py --worktree "a check"', False),  # quoted value, no sub-command
+        ("run_approval_gate.py --worktree 'a check'", False),  # same, single quotes
+        ('run_approval_gate.py --worktree a"b check"', False),  # quote inside a bare-looking value
+        ("other_run_approval_gate.py check", False),  # another script
+        ("my-run_approval_gate.py check", False),  # another script, hyphen prefix
+    ],
+)
+def test_run_brief_accepts_the_gate_check_with_global_options(form: str, accepted: bool) -> None:
+    text = SMOKE.replace("run_approval_gate.py check", form)
+    assert (rules(brief("run", text)) == set()) is accepted
+
+
+@pytest.mark.parametrize(
     "line",
     [
         "Use `ANTHROPIC_BASE_URL` empty.",

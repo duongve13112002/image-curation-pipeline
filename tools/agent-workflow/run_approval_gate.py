@@ -4,6 +4,10 @@ Usage (PM tooling; needs the project `.venv` and `src` on the path, no network, 
   python -B run_approval_gate.py record  --run R --profile configs/... --approved-by "<date and user words>"
   python -B run_approval_gate.py approve --run R --key /vlm/roles/planner/model --to '"x"' --source "<date, words>"
   python -B run_approval_gate.py check   --run R --profile configs/...
+  python -B run_approval_gate.py --worktree .tmp/worktrees/<branch> check --run R --profile <profile>
+`--worktree` (record and check) loads the profile with that checkout's source in a fresh interpreter: a branch
+run is checked against the same manifest and rules with the branch's code; a tree outside the project root, or
+one that is missing or does not import, refuses (exit 2) and never falls back to the root's source.
 Exit 0: every difference is listed as approved. Exit 1: refused (unapproved difference, missing manifest, wrong
 profile). Exit 2: the gate could not run (profile does not load, bad arguments).
 
@@ -22,10 +26,12 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import importlib
+import importlib.util
 import json
 import os
 import posixpath
 import re
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -34,6 +40,19 @@ from typing import Any, NamedTuple
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import project_config  # noqa: E402  (sibling module; the gate runs as a script)
 
+
+def _load_no_window() -> Any:
+    """hooks/no_window.py, the shared hidden-console `creationflags` (decision 562); loaded by path."""
+    path = Path(__file__).resolve().parent / "hooks" / "no_window.py"
+    spec = importlib.util.spec_from_file_location("no_window", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+no_window = _load_no_window()
 ROOT = Path(__file__).resolve().parents[2]
 SCHEMA = "run-approval/1"
 RUN_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,80}")
@@ -138,8 +157,8 @@ def normalize_profile(root: Path, profile: str) -> str:
     return canonical_text(relative.as_posix())
 
 
-def resolve_values(root: Path, profile: str) -> dict[str, Any]:
-    """The flattened resolved settings of one project profile (imports the project package lazily)."""
+def runtime_binding(root: Path) -> project_config.ProjectConfig:
+    """The project binding of `root`, refused unless it names a runtime configuration module."""
     try:
         binding = project_config.load(root)
     except project_config.ProjectConfigError as exc:
@@ -149,23 +168,116 @@ def resolve_values(root: Path, profile: str) -> dict[str, Any]:
             "no runtime configuration module is bound: set python.package and python.runtime_config_module "
             f"in {project_config.REL_PATH} once the project has code"
         )
-    src = str(root / binding.src_dir)
-    if src not in sys.path:
-        sys.path.insert(0, src)
-    module = binding.runtime_config_module
+    return binding
+
+
+def source_tree(root: Path, worktree: str) -> Path:
+    """`<worktree>/<python.src_dir>` of a checkout inside the project root, links resolved; anything else refuses
+    (exit 2). A relative spelling is relative to the project root, like `--profile`."""
+    binding = runtime_binding(root)
+    base = root.resolve()
     try:
-        load_runtime_settings = getattr(
-            importlib.import_module(module), binding.runtime_config_loader
-        )
-    except (ImportError, AttributeError) as exc:
+        tree = (base / worktree.strip()).resolve(strict=True)
+    except OSError:
+        raise GateError(f"worktree {worktree!r} does not exist") from None
+    if not tree.is_relative_to(base):
+        raise GateError(f"worktree {tree} is outside the project root {base}")
+    if tree == base:
         raise GateError(
-            f"{module}.{binding.runtime_config_loader} is not importable from {src}: {exc}"
+            f"worktree {worktree!r} is not a checkout inside the project root: it is the root itself "
+            "(omit --worktree to check the root's source)"
+        )
+    if not tree.is_dir():
+        raise GateError(f"worktree {tree} is not a directory")
+    src = (tree / binding.src_dir).resolve()
+    # Contained in the checkout, not merely in the root: a `src` link back to `<root>/src` loads the root's code.
+    if not src.is_relative_to(tree):
+        raise GateError(f"source tree {src} is outside its worktree {tree}")
+    if not src.is_dir():
+        raise GateError(f"worktree {tree} has no {binding.src_dir} directory")
+    return src
+
+
+def load_flat(root: Path, profile: str, src: Path | None) -> dict[str, Any]:
+    """The flattened resolved settings of one profile, loaded by the runtime module of `src` (default: the
+    root's `python.src_dir`). A module that comes from another tree (already imported, or found by a meta-path
+    finder first) is refused, never used."""
+    binding = runtime_binding(root)
+    tree = (root / binding.src_dir) if src is None else src
+    if str(tree) not in sys.path:
+        sys.path.insert(0, str(tree))
+    module_name = str(binding.runtime_config_module)
+    try:
+        module = importlib.import_module(module_name)
+        load_runtime_settings = getattr(module, binding.runtime_config_loader)
+    except (
+        Exception
+    ) as exc:  # ImportError, AttributeError, and whatever the module's own top level raises
+        raise GateError(
+            f"{module_name}.{binding.runtime_config_loader} is not importable from {tree}: "
+            f"{type(exc).__name__}: {exc}"
         ) from exc
+    origin = getattr(module, "__file__", None)
+    if origin is None or not Path(origin).resolve().is_relative_to(tree.resolve()):
+        raise GateError(f"{module_name} was imported from {origin}, not from {tree}")
     try:
         resolved = load_runtime_settings(profile, root)
     except Exception as exc:  # ConfigurationError and friends: the profile itself is the problem
         raise GateError(f"profile {profile} does not load: {type(exc).__name__}: {exc}") from exc
     return flatten(resolved.settings.model_dump(mode="json"))
+
+
+# The child of `--worktree`: a fresh interpreter (`-I`: no PYTHONPATH, user site or current directory) imports the
+# gate from argv[1] and loads with the branch source only; the loader's own stdout goes to stderr, so stdout carries
+# exactly one JSON answer.
+CHILD = """
+import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import run_approval_gate as gate
+answer, sys.stdout = sys.stdout, sys.stderr
+try:
+    result = {"values": gate.load_flat(Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4]))}
+except gate.GateError as exc:
+    result = {"error": str(exc)}
+answer.write(json.dumps(result))
+answer.flush()
+"""
+
+
+def load_in_child(root: Path, profile: str, src: Path) -> dict[str, Any]:
+    """`load_flat` in a fresh interpreter: modules this process already imported from the root cannot leak in."""
+    command = [sys.executable, "-I", "-B", "-c", CHILD, str(Path(__file__).resolve().parent)]
+    done = subprocess.run(
+        [*command, str(root), profile, str(src)],
+        stdout=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        check=False,
+        creationflags=no_window.creationflags(),
+    )
+    try:
+        answer = json.loads(done.stdout)
+    except ValueError:
+        answer = None
+    if not isinstance(answer, dict) or done.returncode != 0:
+        raise GateError(
+            f"the source check of {src} failed (child exit {done.returncode}); see stderr"
+        )
+    if "error" in answer:
+        raise GateError(str(answer["error"]))
+    values = answer.get("values")
+    if not isinstance(values, dict):
+        raise GateError(f"the source check of {src} returned no values")
+    return values
+
+
+def resolve_values(root: Path, profile: str, worktree: str | None = None) -> dict[str, Any]:
+    """The flattened resolved settings of one project profile: in this process from the root's source, or, with
+    a worktree, in a child that imports only that worktree's source (no fallback to the root)."""
+    if worktree is None:
+        return load_flat(root, profile, None)
+    return load_in_child(root, profile, source_tree(root, worktree))
 
 
 def read_manifest(path: Path) -> dict[str, Any]:
@@ -230,6 +342,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0] if __doc__ else None)
     parser.add_argument("--project-root", type=Path, default=ROOT)
     parser.add_argument("--approvals-dir", help="default: <project root>/.tmp/pm-state/approvals")
+    parser.add_argument(
+        "--worktree",
+        help="record/check with the source of this checkout inside the project root (its python.src_dir), "
+        "imported in a fresh interpreter; default: the project root's source",
+    )
     sub = parser.add_subparsers(dest="cmd", required=True)
     rec = sub.add_parser("record", help="store the approved resolved profile")
     rec.add_argument("--run", required=True)
@@ -262,7 +379,7 @@ def main(argv: list[str] | None = None) -> int:
             if path.exists() and not args.replace:
                 raise GateError(f"{path.name} exists; pass --replace to record a new approval")
             profile = normalize_profile(root, args.profile)
-            values = resolve_values(root, profile)
+            values = resolve_values(root, profile, args.worktree)
             write_manifest(
                 path,
                 {
@@ -292,7 +409,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"approved {args.key} -> {shown(target)} ({len(changes)} listed)")
             return 0
         profile = normalize_profile(root, args.profile)
-        code, lines = check(manifest, profile, resolve_values(root, profile))
+        code, lines = check(manifest, profile, resolve_values(root, profile, args.worktree))
         print("\n".join(lines))
         return code
     except GateError as exc:

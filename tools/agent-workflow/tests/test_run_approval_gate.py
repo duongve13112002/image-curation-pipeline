@@ -13,7 +13,7 @@ from types import ModuleType
 from typing import Any
 
 import pytest
-from aw_helpers import load_scratch_dirs
+from aw_helpers import load_scratch_dirs, make_link
 from hypothesis import given
 from hypothesis import strategies as st
 
@@ -54,7 +54,7 @@ def area() -> Iterator[Path]:
 def values(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     """The 'resolved profile' the CLI sees; tests change it between record and check."""
     current = {"v": gate.flatten(BASE)}
-    monkeypatch.setattr(gate, "resolve_values", lambda root, profile: current["v"])
+    monkeypatch.setattr(gate, "resolve_values", lambda root, profile, worktree=None: current["v"])
     return current
 
 
@@ -391,6 +391,210 @@ def test_a_loader_of_the_wrong_signature_stays_refused(
     assert gate_record(project) == 2
     assert "does not load" in capsys.readouterr().err
     assert not (project / "approvals" / "r.json").exists()
+
+
+# ---- branch worktrees (T-GATEFIX, decision 540): `--worktree` imports the branch's source in a child ----
+# A strict loader double refuses a profile key its source does not know, like the project's schema; the root
+# source knows `x`, the branch source also knows `new_key`. `TREE` names the source a value came from.
+STRICT_LOADER_BODY = '''
+from pathlib import Path
+
+
+class _Settings:
+    def __init__(self, values):
+        self._values = values
+
+    def model_dump(self, mode="json"):
+        return dict(self._values)
+
+
+class _Resolved:
+    def __init__(self, values):
+        self.settings = _Settings(values)
+
+
+def load_runtime_settings(profile, root):
+    """Labelled double of a strict profile loader; it also chatters on stdout."""
+    print("labelled double: chatter on stdout")
+    values = {}
+    for line in (Path(root) / profile).read_text(encoding="utf-8").splitlines():
+        key, _, value = line.partition(":")
+        if key.strip() not in KNOWN:
+            raise ValueError(f"labelled double: unknown key {key.strip()}")
+        values[key.strip()] = int(value)
+    return _Resolved({"tree": TREE, **values})
+'''
+WT = ".tmp/worktrees/b"
+BRANCH_PROFILE = f"{WT}/configs/new.yaml"
+
+
+def strict_loader(tree: str, known: list[str]) -> str:
+    return f"KNOWN = {known!r}\nTREE = {tree!r}\n" + STRICT_LOADER_BODY
+
+
+def make_tree(path: Path, source: str | None) -> Path:
+    (path / "configs").mkdir(parents=True)
+    if source is not None:
+        (path / "src").mkdir()
+        (path / "src" / "fixture_runtime.py").write_text(source, encoding="utf-8")
+    return path
+
+
+@pytest.fixture
+def branch(project: Path) -> Path:
+    """The fixture project with a strict root loader and a branch worktree under `.tmp/worktrees/b`."""
+    (project / "src" / "fixture_runtime.py").write_text(
+        strict_loader("root", ["x"]), encoding="utf-8"
+    )
+    tree = make_tree(project / WT, strict_loader("branch", ["x", "new_key"]))
+    (tree / "configs" / "new.yaml").write_text("x: 1\nnew_key: 2\n", encoding="utf-8")
+    return project
+
+
+def wt_record(root: Path, worktree: str, profile: str = BRANCH_PROFILE) -> int:
+    return gate_cli(
+        root,
+        "--worktree",
+        worktree,
+        "record",
+        "--run",
+        "b",
+        "--profile",
+        profile,
+        "--approved-by",
+        "t",
+    )
+
+
+def manifest_values(root: Path, run: str = "b") -> dict[str, Any]:
+    data = json.loads((root / "approvals" / f"{run}.json").read_text(encoding="utf-8"))
+    values: dict[str, Any] = data["values"]
+    return values
+
+
+def test_a_branch_only_key_does_not_load_from_the_root_source(
+    branch: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The 26/11 T-032 failure: without `--worktree` the root source refuses the branch profile."""
+    assert gate_record(branch, run="b", profile=BRANCH_PROFILE) == 2
+    assert "unknown key new_key" in capsys.readouterr().err
+
+
+def test_the_worktree_option_records_and_checks_with_the_branch_source(
+    branch: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert wt_record(branch, WT) == 0
+    assert manifest_values(branch) == {"/tree": "branch", "/x": 1, "/new_key": 2}
+    check = ("check", "--run", "b", "--profile", BRANCH_PROFILE)
+    assert gate_cli(branch, "--worktree", WT, *check) == 0
+    assert gate_cli(branch, "--worktree", str(branch / WT), *check) == 0  # absolute spelling
+    # the same refusal rules: a changed branch value is refused until approved
+    (branch / WT / "configs" / "new.yaml").write_text("x: 1\nnew_key: 3\n", encoding="utf-8")
+    capsys.readouterr()
+    assert gate_cli(branch, "--worktree", WT, *check) == 1
+    assert "REFUSED changed /new_key: approved 2, now 3" in capsys.readouterr().out
+    # without the option the root source is asked, and it still refuses the branch-only key
+    assert gate_cli(branch, *check) == 2
+
+
+def test_a_root_module_already_imported_does_not_leak_into_the_branch_check(branch: Path) -> None:
+    sys.path.insert(0, str(branch / "src"))  # sys.path is the fixture's copy
+    module = importlib.import_module("fixture_runtime")
+    assert module.TREE == "root"
+    assert wt_record(branch, WT) == 0
+    assert manifest_values(branch)["/tree"] == "branch"
+    assert sys.modules["fixture_runtime"] is module  # the caller's process is untouched
+
+
+def test_load_flat_refuses_a_module_imported_from_another_tree(branch: Path) -> None:
+    sys.path.insert(0, str(branch / "src"))
+    importlib.import_module("fixture_runtime")
+    with pytest.raises(gate.GateError, match="not from"):
+        gate.load_flat(branch, "configs/p.yaml", branch / WT / "src")
+
+
+def test_a_worktree_outside_the_project_root_is_refused(
+    branch: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    make_tree(tmp_path / "other", strict_loader("other", ["x", "new_key"]))
+    for text in (str(tmp_path / "other"), "../other", (tmp_path / "other").as_posix()):
+        assert wt_record(branch, text, profile="configs/p.yaml") == 2, text
+        assert "outside the project root" in capsys.readouterr().err
+    link = branch / ".tmp" / "worktrees" / "link"
+    try:
+        link.symlink_to(tmp_path / "other", target_is_directory=True)
+    except OSError:
+        pass  # no symlink privilege (Windows without developer mode): the spellings above still ran
+    else:
+        assert wt_record(branch, ".tmp/worktrees/link", profile="configs/p.yaml") == 2
+        assert "outside the project root" in capsys.readouterr().err
+    assert not (branch / "approvals" / "b.json").exists()
+
+
+def test_a_worktree_outside_the_root_is_refused_even_when_its_src_links_back_inside(
+    branch: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The worktree itself must be inside the root, not only its resolved `src` (mutant m1 of turn 2)."""
+    outside = tmp_path / "outside-tree"
+    outside.mkdir()
+    if not make_link(outside / "src", branch / "src"):
+        pytest.skip("the platform refused a junction or symlink")
+    assert wt_record(branch, str(outside), profile="configs/p.yaml") == 2
+    assert "outside the project root" in capsys.readouterr().err
+    assert not (branch / "approvals" / "b.json").exists()
+
+
+def test_a_src_that_links_back_to_the_root_source_is_refused(
+    branch: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A worktree inside the root whose `src` is a link to `<root>/src` would load the root code (review 2, P1)."""
+    tree = branch / ".tmp" / "worktrees" / "linked"
+    (tree / "configs").mkdir(parents=True)
+    if not make_link(tree / "src", branch / "src"):
+        pytest.skip("the platform refused a junction or symlink")
+    assert wt_record(branch, ".tmp/worktrees/linked", profile="configs/p.yaml") == 2
+    assert "source tree" in capsys.readouterr().err
+    assert not (branch / "approvals" / "b.json").exists()
+
+
+@pytest.mark.parametrize("spelling", ["", "  ", ".", "./", "src/..", "BRANCH_ROOT"])
+def test_an_empty_or_root_worktree_is_refused(
+    branch: Path, capsys: pytest.CaptureFixture[str], spelling: str
+) -> None:
+    """These all resolve to the project root: the root source is the default without the option."""
+    text = str(branch) if spelling == "BRANCH_ROOT" else spelling
+    assert wt_record(branch, text, profile="configs/p.yaml") == 2
+    assert "not a checkout inside the project root" in capsys.readouterr().err
+    assert not (branch / "approvals" / "b.json").exists()
+
+
+@pytest.mark.parametrize(
+    ("name", "source", "words"),
+    [
+        ("none", "missing", "does not exist"),
+        ("nosrc", None, "has no src"),
+        ("empty", "", "is not importable"),
+        ("bad", "def broken(:\n", "is not importable"),
+        ("file.txt", "file", "is not a directory"),
+    ],
+)
+def test_a_missing_or_broken_tree_is_refused_without_falling_back(
+    branch: Path, capsys: pytest.CaptureFixture[str], name: str, source: str | None, words: str
+) -> None:
+    """`configs/p.yaml` loads from the root source: exit 2 proves the gate never retried the root."""
+    path = branch / ".tmp" / "worktrees" / name
+    if source == "file":
+        path.write_text("x", encoding="utf-8")
+    elif source != "missing":
+        make_tree(path, source)
+        if source == "":
+            (path / "src" / "fixture_runtime.py").unlink()
+    assert gate_record(branch, run="root-ok", profile="configs/p.yaml") == 0  # the root would pass
+    capsys.readouterr()
+    assert wt_record(branch, f".tmp/worktrees/{name}", profile="configs/p.yaml") == 2
+    err = capsys.readouterr().err
+    assert words in err and name in err, err
+    assert not (branch / "approvals" / "b.json").exists()
 
 
 # ---- property tests (decision 130) ----
