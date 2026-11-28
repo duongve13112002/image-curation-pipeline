@@ -87,6 +87,10 @@ class World:
                 data["agy"]["env_allow"] = [
                     "FAKE_AGY_SCRIPT"
                 ]  # the labelled double's script (env allowlist)
+            if "command_acl_grant" in TRACKED["agy"]:
+                # TEST FIXTURE (T-AGYDENY): no real ACL change in a fixture turn; the grant has its own tests in
+                # test_agy_deny.py, which re-enable it through `mutate` with a labelled DACL double
+                data["agy"]["command_acl_grant"] = None
             if over.get("mutate"):
                 over["mutate"](data)
 

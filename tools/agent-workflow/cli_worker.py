@@ -2104,6 +2104,10 @@ def _agy_turn(
                 cfg["command_slot_grace_seconds"],
             )
             holder.start()
+        # decision 593 (T-AGYDENY): a command role's sandboxed commands may write the turn's worktree for this turn
+        # only; after the slot wait (review 1 P3) and inside this `try`, so `finish_turn` restores and compares the
+        # ACL on every outcome
+        backend.grant_turn_acl(prepared, worker, ROOT, cfg)
         cmd = backend.build_command(worker, prepared, timeout_minutes)
         rc = launch_turn(
             name,
@@ -2576,7 +2580,23 @@ def main() -> int:
         help="reviews 11-12: also archive a ledger that does not parse or has an old format; only after a reboot "
         "since its last write (no process of before a reboot runs)",
     )
+    ar = sub.add_parser(
+        "acl-recover",
+        help="PM only (T-AGYDENY review 1): undo an agy worktree ACL grant a killed host left, from its write-ahead "
+        "record, and verify the DACL equals the recorded before DACL; refuses (record kept) otherwise",
+    )
+    ar.add_argument(
+        "--workspace", required=True, help="the agy worktree (a direct child of .tmp/worktrees)"
+    )
     a = ap.parse_args()
+    if a.cmd == "acl-recover":
+        backend = sibling("agy_backend")
+        # review 2 P2: absolute but never resolved, so a linked or junctioned worktree is refused, not followed
+        note = backend.recover_turn_acl(
+            ROOT, backend.load_agy_config(), Path(os.path.abspath(a.workspace))
+        )
+        print(note or f"no ACL record for {a.workspace}; nothing to recover")
+        return 0
     if a.cmd == "drain-clear":
         with RegistryLock():
             entry = load().get(a.name)
