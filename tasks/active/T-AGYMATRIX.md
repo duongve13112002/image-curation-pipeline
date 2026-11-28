@@ -385,3 +385,36 @@ No user-tunable value was added, so no profile, override or refusal rows apply.
 **What the next agent must do:** run 3-6 mutants on the new lines (suggested: drop the `startswith` check; accept `manual` for any ID; skip the "record already passes" refusal; `release` returning True on failure; skip the `aside` text recheck). Run the red-first suite on base `403deeb1`. Review it. Update the README agy section (flag, window, `gate.jsonl`, manual rows) at acceptance. The PM fixes `PM_POLICY.md` :36 and :43 (agy F4).
 **What must not be repeated:** the full suite. Running `ruff format` through the shell (tracked writes are blocked; use Edit).
 Noticed, not done: `agy_purge.py` and other `unlink` users outside the three files are outside this class audit.
+
+### QA round (mutants, red-first, mypy; PM note: review 4 Sonnet P3-1..3 added)
+**Code edits (review 4; they change matrix-bound bytes):**
+- `agy_backend.py`: a non-string case id is refused ("is not a string") before the `MANUAL_CASES` membership test (it was a TypeError). The two unused `# type: ignore[no-any-return]` comments are removed (mypy `unused-ignore`).
+- `test_slot.py`: `_take_mutex` uses `unlink_bounded` for `aside` in both branches. New `_sweep_stages` runs once per `_acquire` round and removes `stage-*` orphans whose owner PID is provably gone. Empty or foreign ones are kept: they match no `slot-*.lock` glob, so they occupy nothing, and an empty one may still belong to a live publisher before its write.
+
+**Tests added:** a list id; 6 window variants (hard link, symlink, junction, inside the workspace via a labelled seam, a non-string value, malformed JSON); `start` through `main` writing `matrix_bootstrap: true` and 2 `gate.jsonl` lines; the flag on a codex `start` giving `ap.error` (exit 2); the stage sweep; the `own_slot` retry across `step()` (`test_agy_matrix.py`).
+
+**Red-first** (scratch `git archive` copies under `.tmp/T-AGYMATRIX-bs/`, runner `mut.py`, through `test_slot.py`):
+- On `403deeb1` with the round-3 tests: `25 failed, 38 passed`. All 26 new `test_agy_bootstrap.py` tests fail except `test_manual_is_refused_for_any_other_case` (a guard against over-acceptance; the parent refused every manual row). The reader twin in `test_agy_matrix.py` passes, as expected: it makes the round-2 failure path visible, with no code change behind it.
+- On `eddd4cc3` with the review-4 tests: `2 failed, 8 passed, 1 skipped`. The id and sweep tests fail; the window, start and step tests cover code that already existed. The symlink case skips here (no symlink privilege on this host).
+- An earlier attempt showed 2 teardown ERRORs: the copy lacked the repo-root `tests/protected_names.py` and the basetemp sat outside the copy's `.tmp`. Fixed in the runner before any result was recorded.
+
+**Mutants** (one run each, `-x`, on a HEAD copy holding the worktree's source and tests; M0 is the unmutated baseline: `73 passed, 1 skipped`):
+| ID | Mutation | Result | Killed by |
+|---|---|---|---|
+| M1 | window expiry compared with 1970 | killed | `refuses[expired]` |
+| M2 | "record already passes" refusal removed | killed | `refuses[record-passes]` |
+| M3 | manual accepted for any id | killed | `test_manual_is_refused_for_any_other_case` |
+| M4 | manual check without basis lines | killed | `..._is_refused[no-basis]` |
+| M5 | `release` always True | killed | `test_release_retries_a_reader_held_slot_lock_and_never_raises` |
+| M6 | holder drops an unreleased slot | survived on the first run; killed after the new test | `test_an_unreleased_slot_is_kept_and_released_next_step` |
+| M7 | id type check removed | killed | `test_a_non_string_case_id_is_refused_not_a_type_error` |
+| M8 | stage sweep removes live owners' stages | killed | `test_a_stage_orphan_..._kept` |
+
+**Checks on the final bytes:**
+- Affected set (`test_agy_*.py`, `test_cli_worker_agy.py`, `test_test_slot.py`): `848 passed, 6 skipped`. This ran before the comment-only removal of the two `type: ignore` comments and a test-line split; the M0 baseline ran after them.
+- `ruff check` (4 files): "All checks passed!"; `ruff format --check`: "4 files already formatted".
+- mypy 2.4.1 (Windows) on the 4 source files: `cli_worker.py:1114` and `:1575` "Cannot infer type of lambda [misc]". Both predate this change: `git diff 403deeb1 -- cli_worker.py` holds no lambda.
+
+**Current status:** QA done; every mutant is killed; review-4 P3-1..3 are closed; not committed.
+**What the next agent must do:** commit (PM); the live matrix runs on the new bytes.
+**What must not be repeated:** the red-first runs and mutants on these bytes.

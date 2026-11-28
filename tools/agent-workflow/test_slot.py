@@ -347,13 +347,24 @@ def _take_mutex(mutex: Path) -> bool:
             os.link(aside, mutex)
         except OSError:
             return False
-        aside.unlink(missing_ok=True)
+        unlink_bounded(aside)  # review 4 P3-3: the second name only, bounded like every unlink here
         return False
-    try:
-        aside.unlink(missing_ok=True)
-    except OSError:
+    if not unlink_bounded(aside):
         return False
     return _take_mutex_once(mutex)
+
+
+def _sweep_stages(folder: Path) -> None:
+    """Remove orphan staged records of `_publish` whose owner is provably gone (review 4 P3-3): a publisher killed
+    between its write and its unlink. An empty or foreign one is kept: it never matches the `slot-*.lock` globs,
+    so it occupies nothing, and an empty one may still be a live publisher's before its write."""
+    for stage in folder.glob(f"{STAGE_PREFIX}*"):
+        try:
+            owner = int(stage.read_text(encoding="ascii").split()[0])
+        except (OSError, ValueError, IndexError):
+            continue
+        if not _alive(owner):
+            unlink_bounded(stage)
 
 
 def _take_mutex_once(mutex: Path) -> bool:
@@ -393,6 +404,7 @@ def _acquire(stop: threading.Event | None = None) -> Path:
     while True:
         reclaimed = False
         giveback[:] = [s for s in giveback if not unlink_bounded(s)]
+        _sweep_stages(slots)
         legacy = _legacy_live()
         for index in range(max(0, _limit() - legacy)):
             slot = slots / f"slot-{index}.lock"

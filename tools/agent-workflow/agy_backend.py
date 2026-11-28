@@ -1022,6 +1022,9 @@ def check_matrix_record(
         label = str(case["id"])[:60]
         evidence = case["evidence"]
         # a manual row only for a case no live turn can express (T-AGYMATRIX bootstrap, MANUAL_CASES)
+        # review 4 P3-1: a non-string id (a list is unhashable) is refused, never a TypeError
+        if not isinstance(case["id"], str):
+            refuse(f"agy.matrix_record: case id {label!r} is not a string")
         manual = case["result"] == "manual" and case["id"] in MANUAL_CASES
         if (case["result"] != "pass" and not manual) or not isinstance(evidence, str):
             refuse(f"agy.matrix_record: case {label!r} did not pass")
@@ -1179,7 +1182,7 @@ def turn_gate(
     # code review 2 (P2): a read-only command role runs workspace code too, so its host-path check is not skipped
     host_paths_outside(root, cfg, worker)
     if not builder:
-        return record_check(root, cfg, worker, runner)  # type: ignore[no-any-return]
+        return record_check(root, cfg, worker, runner)
     if sys.platform not in CONTAINED_PLATFORMS:
         refuse(
             f"file-editing agy roles run only on {list(CONTAINED_PLATFORMS)}: containment unverified"
@@ -1194,7 +1197,7 @@ def turn_gate(
     for test in worker["tests"]:
         if not test or not same_path(str(test[0]), str(venv_python)):
             refuse(f"each PM test starts the venv interpreter {venv_python}, not {test[:1]}")
-    return record_check(root, cfg, worker, runner)  # type: ignore[no-any-return]
+    return record_check(root, cfg, worker, runner)
 
 
 def load_agy_config(path: Path | None = None) -> dict[str, Any]:

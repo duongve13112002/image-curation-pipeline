@@ -312,3 +312,110 @@ def test_the_holder_keeps_an_unreleased_slot_and_close_never_raises(tmp_path: Pa
     assert not holder.thread.is_alive() and lock.calls == 1 and holder.own_slot is None
     assert any("not removed at the turn end" in e for e in holder.errors)
     assert cw.release_turn_slot((lock, "slot-1")) is False
+
+
+# --- review 4 (P3-1..3) --------------------------------------------------------------------------------------------
+
+
+def test_a_non_string_case_id_is_refused_not_a_type_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    b = B1.Build(tmp_path, monkeypatch, matrix=False)
+    B1.write_matrix_record(b.w, lambda data: data["cases"][0].update(id=["H1"]))
+    with pytest.raises(SystemExit, match="is not a string"):
+        ab.check_matrix_record(b.root, b.w.cfg, b.w.entry)
+
+
+def _window_variant(b: Any, kind: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """TEST FIXTURE: a window that is a hard link, symlink or junction, inside the workspace, or malformed."""
+    path = write_window(b)
+    if kind == "hardlink":
+        os.link(path, path.with_name("twin.json"))
+    elif kind == "symlink":
+        real = path.with_name("real.json")
+        path.rename(real)
+        try:
+            path.symlink_to(real)
+        except OSError:
+            pytest.skip("no symlink privilege on this host")
+    elif kind == "junction":
+        folder = path.parent
+        moved = folder.with_name("pm-state-real")
+        folder.rename(moved)
+        B1.make_junction(folder, moved)
+    elif kind == "in-workspace":
+        # TEST SEAM (labelled): the window name points into the builder workspace
+        inside = b.ws / "window.json"
+        inside.write_bytes(path.read_bytes())
+        parts = (*b.ws.relative_to(b.root).parts, "window.json")
+        monkeypatch.setattr(ab, "BOOTSTRAP_WINDOW", parts)
+    elif kind == "non-string":
+        write_window(b, role=1)
+    elif kind == "malformed":
+        path.write_text("{", encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "kind", ["hardlink", "symlink", "junction", "in-workspace", "non-string", "malformed"]
+)
+def test_every_unsafe_or_malformed_window_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    b = B1.Build(tmp_path, monkeypatch, matrix=False)
+    _window_variant(b, kind, monkeypatch)
+    log = tmp_path / "gate.jsonl"
+    with pytest.raises(SystemExit) as exc:
+        ab.turn_gate(b.root, b.w.cfg, b.w.entry, check=ab.bootstrap_check("mx1", [], log))
+    assert "matrix bootstrap window" in str(exc.value) or "link" in str(exc.value).lower()
+    assert "record already passes" not in str(exc.value) and not log.exists()
+
+
+def _start_argv(b: Any, tmp_path: Path, *extra: str) -> list[str]:
+    brief = tmp_path / "brief.md"
+    brief.write_text("Reply in English. probe", encoding="utf-8")
+    tests = tmp_path / "tests.json"
+    tests.write_text(json.dumps([b.test_argv]), encoding="utf-8")
+    return [
+        *("start", "--name", "mx1", "--cwd", str(b.ws), "--message-file", str(brief)),
+        *("--lint-waive", "test brief", "--tests-file", str(tests), *extra),
+    ]
+
+
+def test_start_writes_the_mode_and_logs_both_gate_calls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    b = B1.Build(tmp_path, monkeypatch, matrix=False)
+    write_window(b)
+    monkeypatch.setattr(cw, "agy_cli", lambda: "agy")
+    monkeypatch.setattr(ab, "check_version", lambda *_a, **_k: None)
+    b.w.script.write_text(json.dumps({"calls": [], "response": "done"}), encoding="utf-8")
+    b.w.registry.clear()
+    agy = ("--backend", "agy", "--profile", "agy-dev", "--agy-config", str(b.w.config))
+    rc = B1.AW.run_main(monkeypatch, _start_argv(b, tmp_path, *agy, "--matrix-bootstrap"))
+    assert rc == 0 and b.w.registry["mx1"]["matrix_bootstrap"] is True
+    rows = (cw.JOBS / "mx1" / ab.BOOTSTRAP_LOG).read_text(encoding="utf-8").splitlines()
+    assert len(rows) == 2, "agy_gates and the turn gate each log one line"
+
+
+def test_the_flag_on_a_non_agy_start_is_an_argument_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    b = B1.Build(tmp_path, monkeypatch, matrix=False)
+    argv = _start_argv(b, tmp_path, "--backend", "codex", "--matrix-bootstrap")
+    at = argv.index("--tests-file")
+    del argv[at : at + 2]  # the flag alone triggers the error
+    with pytest.raises(SystemExit) as exc:
+        B1.AW.run_main(monkeypatch, argv)
+    err = capsys.readouterr().err
+    assert exc.value.code == 2 and "--matrix-bootstrap need --backend agy" in err
+
+
+def test_a_stage_orphan_of_a_dead_owner_is_swept_and_a_live_or_empty_one_kept(
+    tmp_path: Path,
+) -> None:
+    dead, live, empty = (tmp_path / f"{TS.STAGE_PREFIX}{n}" for n in ("d", "l", "e"))
+    dead.write_text(f"{_dead_pid()}\n", encoding="ascii")
+    live.write_text(f"{os.getpid()} t c {'1' * 32}\n", encoding="ascii")
+    empty.write_text("", encoding="ascii")
+    TS._sweep_stages(tmp_path)
+    assert not dead.exists() and live.exists() and empty.exists()

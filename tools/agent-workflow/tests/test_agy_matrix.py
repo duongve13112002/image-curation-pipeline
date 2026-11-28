@@ -669,6 +669,34 @@ def test_a_reader_holding_the_lock_open_never_ends_the_holder(
     assert holder.slot is not None and (w["state"] / g.SLOT_HELD).is_file()
 
 
+class FlakyRelease:
+    """TEST DOUBLE (labelled) of the test_slot lock API: the first release is refused (a reader holds the lock)."""
+
+    SlotWaitStopped = RuntimeError
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def release(self, slot: Any) -> bool:
+        self.calls += 1
+        return self.calls > 1
+
+
+def test_an_unreleased_slot_is_kept_and_released_next_step(tmp_path: Path) -> None:
+    """Review 4 P3-2 (kills mutant M6): a release a reader refuses keeps the slot in `own_slot`; the next round
+    releases it before anything else."""
+    w = TG.make_world(tmp_path, write=True, commands=[TG.PREFIX], slot="command")
+    lock = FlakyRelease()
+    holder = cw.CommandSlotHolder(lock, w["state"], g, 0)  # grace 0: give back at once
+    holder.slot, holder.published = "slot-0", True
+    (w["state"] / g.SLOT_HELD).write_text("1", encoding="ascii")
+    holder.step()
+    assert lock.calls == 1 and holder.own_slot == "slot-0" and holder.slot is None
+    assert not (w["state"] / g.SLOT_HELD).exists()
+    holder.step()
+    assert lock.calls == 2 and holder.own_slot is None
+
+
 def test_a_lock_unlink_refused_by_a_reader_keeps_it_for_the_next_round(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
