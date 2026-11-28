@@ -446,9 +446,13 @@ def canonical(text: object) -> bool:
 
 
 def check_input(
-    data: Any, mode: str, policy: dict[str, Any]
+    data: Any, mode: str, policy: dict[str, Any], row: dict[str, Any] | None = None
 ) -> tuple[str, int, str, str, dict[str, Any]]:
-    """The measured stdin contract: returns (conversation, step, call id, tool name, args)."""
+    """The measured stdin contract: returns (conversation, step, call id, tool name, args).
+    Fix round 4 (live wave 1, B1): once the envelope and the identity (conversation, step, call id) are checked,
+    `row` (the receipt) is bound to them and to the tool name BEFORE the call shape, tool name and argument checks.
+    One bind-first path for allow and deny: a disallowed tool's deny receipt is bound to its step like an allow
+    receipt, so the backend accounts it as a denial. An input whose envelope or identity fails stays unbound."""
     if not isinstance(data, dict):
         raise Denied("hook input is not an object")
     keys = set(data)
@@ -471,11 +475,22 @@ def check_input(
         ws
     ]:
         raise Denied("workspace paths are not exactly the job workspace")
-    if not isinstance(call, dict) or set(call) != {"id", "name", "args"}:
+    if not isinstance(call, dict):
         raise Denied("tool call has an unexpected shape")
-    name, args, call_id = call["name"], call["args"], call["id"]
+    call_id = call.get("id")
     if not isinstance(call_id, str) or not call_id or len(call_id) > 200:
         raise Denied("tool call id missing")
+    name = call.get("name")
+    if row is not None:  # bind first (B1): every refusal below is a bound deny of this step
+        row.update(
+            step=step,
+            call_id=call_id,
+            conversation_id=conversation,
+            tool=name[:200] if isinstance(name, str) else None,
+        )
+    if set(call) != {"id", "name", "args"}:
+        raise Denied("tool call has an unexpected shape")
+    args = call["args"]
     if not isinstance(name, str) or name not in TOOL_ARGS:
         raise Denied(f"tool {str(name)[:60]!r} is not allowed for this run")
     if not isinstance(args, dict):
@@ -955,14 +970,9 @@ def _decide_and_receipt(
             raise Denied("hook input too large")
         data = strict_json(raw)
         row["arg_keys"] = arg_keys(data)
-        conversation, step, call_id, name, args = check_input(data, mode, policy)
-        row.update(
-            step=step,
-            call_id=call_id,
-            conversation_id=conversation,
-            tool=name,
-            args_digest=digest(args),
-        )
+        # binds step, call id, conversation and tool into `row` before its tool checks (B1)
+        conversation, _, _, name, args = check_input(data, mode, policy, row)
+        row["args_digest"] = digest(args)
         pin_conversation(state, conversation)
         check_hook_file(policy)  # before every decision: a tampered guard never decides
         exclusive = (

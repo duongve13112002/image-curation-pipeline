@@ -365,7 +365,15 @@ STEP_SHAPES: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     # tool data); a known no-op type: nothing is bound, its usage counts (never under-count quota). Unknown types
     # stay malformed.
     "checkpoint": (frozenset(), frozenset({"usage", "duration_seconds"})),
+    # fix round 4 (live wave 1, B2; experiment, runs/matrix/raw/T2/job/001.jsonl): agy 1.5.18 prints `invoke_subagent` as a `subagent` step (T2 stream
+    # L35-36: ACTIVE with `subagent_info.subagents` [{type_name, role, initial_prompt}], then ERROR with an empty
+    # list and `duration_seconds`). It carries no allowed tool: `verify` binds it only to a deny receipt, and a DONE
+    # state, an allow receipt or a subagent left at the end fails the turn.
+    "subagent": (frozenset({"tool_name", "subagent_info"}), frozenset({"duration_seconds"})),
 }
+# protocol-bound (B2): the measured `subagent_info` keys and the keys of one requested subagent; any other is malformed
+SUBAGENT_INFO_KEYS = frozenset({"subagents"})
+SUBAGENT_KEYS = frozenset({"type_name", "role", "initial_prompt"})
 STEP_STATES = frozenset({"ACTIVE", "DONE", "ERROR"})
 # protocol-bound (fix round 1, finding 6): the only measured `checkpoint` state; any other is malformed
 STEP_STATES_OF = {"checkpoint": frozenset({"DONE"})}
@@ -2017,6 +2025,7 @@ def manifest_drift(before: list[Any], ws: Path, names: list[str]) -> list[str]:
 def parse_stream(text: str) -> dict[str, Any]:
     """The stream-json events agy 1.5.16 prints: `init`, `step_update`, `result` (shapes measured, probe log)."""
     steps: dict[int, dict[str, Any]] = {}
+    subagents: dict[int, dict[str, Any]] = {}
     results: list[dict[str, Any]] = []
     other: list[str] = []
     conversations: set[str] = set()
@@ -2076,6 +2085,13 @@ def parse_stream(text: str) -> dict[str, Any]:
                 err = info.get("error")
                 if isinstance(err, dict) and isinstance(err.get("message"), str):
                     row["errors"].append(err["message"][:500])
+            elif su.get("step_type") == "subagent":
+                # B2: its own kind, never a tool step; `verify` admits it only under a deny receipt
+                agent = subagents.setdefault(
+                    su["step_index"], {"tool": su["tool_name"], "states": [], "subagents": []}
+                )
+                agent["states"].append(su["state"])
+                agent["subagents"] = su["subagent_info"]["subagents"]  # the last record's list
             elif su.get("tool_name") or su.get("tool_info"):
                 # tool data on a step the binding does not cover (another step_type): never silently dropped
                 untyped.append(f"{str(su.get('step_type'))[:60]}:{str(su.get('tool_name'))[:60]}")
@@ -2087,6 +2103,7 @@ def parse_stream(text: str) -> dict[str, Any]:
             other.append(line[:500])
     return {
         "steps": steps,
+        "subagents": subagents,
         "results": results,
         "other": other,
         "conversations": conversations,
@@ -2128,6 +2145,17 @@ def step_shape_problem(su: dict[str, Any]) -> str | None:
         err = info.get("error")
         if err is not None and not (isinstance(err, dict) and isinstance(err.get("message"), str)):
             return "tool step error without a message"
+    if kind == "subagent":
+        info = su["subagent_info"]
+        if not isinstance(su["tool_name"], str):
+            return "subagent step without a tool name"
+        if not isinstance(info, dict) or set(info) != SUBAGENT_INFO_KEYS:
+            return "subagent step subagent_info keys"
+        agents = info["subagents"]
+        if not isinstance(agents, list) or not all(
+            isinstance(a, dict) and set(a) <= SUBAGENT_KEYS for a in agents
+        ):
+            return "subagent step subagents outside the measured shape"
     return None
 
 
@@ -2214,9 +2242,25 @@ def verify(
                 problems.append(
                     f"step {index} ({tool}) failed the re-check after use: {after.get('reason')}"
                 )
+    # B2: a `subagent` step carries no allowed tool; only a bound denial of it that never completed passes
+    agents = parsed.get("subagents", {})
+    for index, agent in sorted(agents.items()):
+        tool, receipt = agent["tool"], pre.get(index)
+        if index in parsed["steps"]:
+            problems.append(f"step {index} is both a tool step and a subagent step")
+        if receipt is None or receipt.get("decision") != "deny" or receipt.get("tool") != tool:
+            problems.append(f"subagent step {index} ({tool}) has no bound guard denial: fail open")
+        else:
+            denials.append(f"{tool}: {receipt.get('reason')}")
+        if "DONE" in agent["states"]:
+            problems.append(f"subagent step {index} ({tool}) completed: fail open")
+        if agent["subagents"]:
+            problems.append(f"subagent step {index} ({tool}) ended with a subagent: fail open")
+        if index in post:
+            problems.append(f"subagent step {index} ({tool}): PostToolUse after a denied call")
     for item in parsed.get("untyped", []):
         problems.append(f"tool data on a step that is not a tool step ({item}): unbound")
-    for index in sorted(set(pre) - set(parsed["steps"])):
+    for index in sorted(set(pre) - set(parsed["steps"]) - set(agents)):
         problems.append(f"guard receipt for step {index} matches no recorded tool step")
     for index in sorted(set(post) - set(pre)):
         problems.append(f"PostToolUse for step {index} without a PreToolUse receipt: fail open")
@@ -2339,11 +2383,7 @@ def resolve_test_runner(
         dict.fromkeys(
             [
                 *cx["deny"],
-                *(
-                    str(wt / n)
-                    for n in cfg["write_protected_names"]
-                    if n.casefold() not in cb.SANDBOX_READ_ONLY
-                ),
+                *(str(wt / n) for n in runner_denied_names(cfg)),
                 *(str(p) for p in worktree_secrets(root) if p.exists()),
             ]
         )
@@ -2361,6 +2401,26 @@ def resolve_test_runner(
         if not any(Path(os.path.normcase(p)).is_relative_to(d) for d in denied)
     ]
     return dict(cx)
+
+
+def runner_denied_names(cfg: dict[str, Any]) -> list[str]:
+    """The workspace-top names the test runner's sandbox denies for writing: the write-protected names except the
+    ones Codex already keeps read-only (`codex_backend.SANDBOX_READ_ONLY`)."""
+    read_only = codex().SANDBOX_READ_ONLY
+    return [n for n in cfg["write_protected_names"] if n.casefold() not in read_only]
+
+
+def make_deny_placeholders(wt: Path, names: list[str]) -> None:
+    """Fix round 4 (live wave 1, C1): the Codex sandbox creates every missing deny path as an empty folder at its
+    start (experiment: T3 `.codex`, `.gemini`, `pytest.py`, `sitecustomize.py`, `usercustomize.py`, one mtime, the
+    exact missing runner-denied set). The host creates them first, so the strict before/after manifest sees no
+    change from the sandbox's own setup while any write into or over a placeholder still drifts. Tolerating "a new
+    empty folder" in `manifest_drift` was rejected: it would hide a test that creates one. An existing entry of any
+    kind (also a link) is left as it is (`lexists`); the manifest refuses a link."""
+    for n in names:
+        path = wt / n
+        if not os.path.lexists(path):
+            path.mkdir()  # never `parents` or `exist_ok`: a race or a missing workspace is an OSError
 
 
 def outside_worktree(path: Path, wt: Path, owner: str) -> None:
@@ -3059,6 +3119,83 @@ def feedback_text(record: dict[str, Any], limit: int) -> str:
     return "\n".join(lines)
 
 
+# TEST SEAM: a labelled test replaces the contained launcher of the sandboxed scratch cleanup (None: run_contained)
+SCRATCH_RUNNER: Any = None
+# protocol-bound (fix round 4, C2): the payload that empties the scratch tmp as the sandbox user. pytest 9.2.0 makes
+# its basetemp, `pytest-of-<user>` and every `mktemp` folder with `mkdir(mode=0o700)` (`_pytest/tmpdir.py:141, 162,
+# 198, 208, 212`), so `--basetemp` cannot avoid it; on Windows CPython 3.12.10 that mode gives an owner-only protected
+# DACL (CVE-2024-4030 fix; documented, note pending), which only the owning sandbox user can list and remove. A link or junction is
+# removed as an entry, never entered; the exit code is 1 when anything is left.
+SCRATCH_CLEAN_CODE = """\
+import os, stat, sys
+left = 0
+def clear(path):
+    global left
+    with os.scandir(path) as found:
+        entries = list(found)
+    for e in entries:
+        try:
+            if e.is_symlink() or getattr(e, "is_junction", lambda: False)():
+                try:
+                    os.unlink(e.path)
+                except OSError:
+                    os.rmdir(e.path)
+            elif e.is_dir(follow_symlinks=False):
+                clear(e.path)
+                os.rmdir(e.path)
+            else:
+                try:
+                    os.unlink(e.path)
+                except PermissionError:
+                    os.chmod(e.path, stat.S_IWRITE)
+                    os.unlink(e.path)
+        except OSError:
+            left += 1
+try:
+    clear(sys.argv[2])
+except OSError:
+    left += 1
+print(f"scratch tmp entries left: {left}")
+sys.exit(1 if left else 0)
+"""
+# protocol-bound (C2): the `-c` loader of SCRATCH_CLEAN_CODE, passed as hex in argv[1]: no newline or quote has to
+# survive the Windows command-line quoting of the host and of `codex sandbox`
+SCRATCH_CLEAN_LOADER = "import sys;exec(bytes.fromhex(sys.argv[1]).decode())"
+
+
+def clean_tmp_in_sandbox(
+    cfg: dict[str, Any], root: Path, wt: Path, job_dir: Path, number: int, ctx: dict[str, Any]
+) -> list[str]:
+    """Fix round 4 (live wave 1, C2): empty the scratch tmp as the cycle's last sandboxed launch, so the sandbox
+    user that created a `0o700` folder removes it (T3: the host's `clean_scratch` got WinError 5 on
+    `pytest-of-ADMIN`). The admitted prefix and interpreter pin, rechecked first (X5); a relinked tmp is never
+    cleaned (D15). The host's `clean_scratch` still runs afterwards, and a leftover still fails the turn. Returns
+    problems; an error of the launch itself propagates to the caller."""
+    env, launch = ctx["env"], ctx["launch"]
+    tmp = Path(env["TEMP"])
+    if ctx["tmp_identity"] is None or _identity(tmp) != ctx["tmp_identity"]:
+        return [f"the scratch tmp {tmp} was relinked or replaced; not cleaned in the sandbox"]
+    recheck_launch(cfg, root, ctx["cx"], wt, launch)
+    code = SCRATCH_CLEAN_CODE.encode("ascii").hex()
+    payload = [launch["interpreter"]["path"], "-B", "-I", "-S", "-c", SCRATCH_CLEAN_LOADER]
+    argv = [*launch["prefix"], "--", *payload, code, str(tmp)]
+    out = job_dir / f"{number:03d}.scratch-clean.log"
+    with out.open("wb") as sink:
+        # D13: started in the root; the sandbox `-C` is the worktree
+        rc, timed_out, containment = (SCRATCH_RUNNER or run_contained)(
+            argv, env, root, cfg["test_timeout_seconds"], sink, subprocess.STDOUT
+        )
+    problems: list[str] = []
+    if rc != 0 or timed_out:
+        said = CONTROL_CHARS.sub("", tail_text(out)[-200:]).strip()
+        problems.append(
+            f"scratch cleanup in the sandbox failed (rc {rc}, timed out {timed_out}): {said}"
+        )
+    if containment not in ("job_empty", "proven"):
+        problems.append(f"scratch cleanup containment {containment} (a defect)")
+    return problems
+
+
 def test_cycle(
     name: str,
     worker: dict[str, Any],
@@ -3085,7 +3222,11 @@ def test_cycle(
     }
     problems: list[str] = []
     before: list[Any] | None = None
+    # C2: filled once a sandboxed process may have written the scratch
+    sandboxed_env: dict[str, Any] = {}
     try:
+        # C1: the sandbox's own deny placeholders exist before the snapshot; the drift check stays strict
+        make_deny_placeholders(wt, runner_denied_names(cfg))
         before = protected_manifest(wt, cfg["write_protected_names"])
         require_canaries(root, wt)
         cx = resolve_test_runner(cfg, root, wt, name, environ)
@@ -3112,6 +3253,8 @@ def test_cycle(
         # contained like every agy-side process (code review 1 F6); a labelled double replaces it in tests
         version_runner = CODEX_VERSION_RUNNER or query_runner(job_dir)
         codex().hook_module().check_version(cx, env, version_runner, cwd=root)
+        # C2: from the probe on, a sandboxed process may leave files in the scratch tmp the host cannot remove
+        sandboxed_env.update(env=env, launch=launch, cx=cx, tmp_identity=tmp_identity)
         check = fresh_check_dir(root, cfg, wt)
         try:
             # resolved: the probe never runs in the workspace (F5)
@@ -3176,6 +3319,15 @@ def test_cycle(
                 json.dumps({**record, "steps": []}, indent=1), encoding="utf-8"
             )
         raise
+    # C2: the last sandboxed launch of the cycle, after any outcome but an interrupt
+    if sandboxed_env:
+        try:
+            problems += clean_tmp_in_sandbox(cfg, root, wt, job_dir, number, sandboxed_env)
+        except (SystemExit, OSError, ValueError) as exc:
+            problems.append(f"scratch cleanup in the sandbox refused: {exc}")
+            if drain_noted(exc):  # DR4-F1: `send` refuses after it
+                record["containment"] = DRAIN_STATE
+                problems.append(f"scratch cleanup containment {DRAIN_STATE} (a defect)")
     if before is not None:  # always, also after a refusal mid-cycle (F6)
         problems += manifest_drift(before, wt, cfg["write_protected_names"])
     passed = not problems and bool(record["steps"]) and all(s["rc"] == 0 for s in record["steps"])

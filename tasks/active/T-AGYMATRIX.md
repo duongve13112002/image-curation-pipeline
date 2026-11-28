@@ -443,3 +443,56 @@ Noticed, not done: `agy_purge.py` and other `unlink` users outside the three fil
 - **Behaviour change:** a `--version` exit other than 0 now reads "agy --version query failed (exit N)" (it was "differs from the recorded one"). A raised query error is now a refusal, not an exception.
 - **Open issue (pre-existing, out of scope):** review 4 agy P3-3, Claude workers can write `.tmp/pm-state/` (the window and the record live there).
 - **The runner (amrun) must** write `tool_sha256` into the window (`matrix_run.py:846` writes only `role`, `policy_sha256` and `expires_utc` today).
+
+## Fix round 4 (live wave 1; R-034, R-040; decisions 557, 559, 575)
+
+### Step 0
+- **Unknowns (ranked):** (1) whether the Codex sandbox user can delete a pytest `mkdir(0o700)` folder it owns (assumption until the PM's live rerun); (2) whether the pinned base interpreter starts inside the sandbox (assumption: the venv redirector of every PM test starts it there); (3) whether Codex creates missing deny names on Linux too (unmeasured; pre-creation is harmless either way); (4) whether agy 1.5.18 prints other `subagent` keys (DONE, output) than the measured ACTIVE/ERROR pair (unmeasured: any other key is malformed); (5) none for the user (PM note: B1 must be one bind-first path for allow and deny; `UNGUARDED_TOOLS`/`TOOL_ARGS` unchanged).
+- **Plan:** B1 `check_input` binds conversation, step, call id and tool name into the receipt right after the envelope and identity checks, before the call shape, tool name and argument checks. B2 `subagent` shape (measured keys), recorded as its own step kind and bound only to a deny receipt; DONE, an allow receipt, a non-empty `subagents` at the end, or a missing receipt fail the turn. C1 create the missing runner-denied names as empty folders before the `before` snapshot (strict drift check kept). C2 one sandboxed cleanup of the scratch `TEMP` as the cycle's last sandboxed launch (pytest 9.2.0 makes every basetemp `0o700`, so `--basetemp` cannot help); host `clean_scratch` still runs and still fails the turn on a leftover.
+- **Finish line:** red-first tests for B1, B2, C1, C2 fail on `f2773b70` and pass after; the affected agy test set passes; 4-8 mutants killed; ruff clean.
+
+### Research evidence
+| Claim | Class | Source |
+|---|---|---|
+| Every deny receipt of T2 has `step -1`, `conversation_id None` (deny raised at `check_input` before the bind) | source-verified + experiment | `hooks/agy_guard.py` (old :459-480, :958-965); T2 receipts per `wave1-diag.md` B |
+| `subagent` step keys: common + `tool_name`, `subagent_info` {`subagents`: [{`type_name`,`role`,`initial_prompt`}]}; ERROR adds `duration_seconds`; states ACTIVE, ERROR | experiment | `runs/matrix/raw/T2/job/001.jsonl` L35-36 (read verbatim) |
+| Codex creates the missing runner-denied names as empty folders | experiment (Codex source not verified) | `wave1-diag.md` C3 (T3 mtimes, exact set) |
+| pytest 9.2.0 makes basetemp, `pytest-of-<user>` and every `mktemp` dir with `mkdir(mode=0o700)` | source-verified | `.venv/Lib/site-packages/_pytest/tmpdir.py:141, 162, 198, 208, 212` (pytest-9.2.0.dist-info) |
+| CPython 3.12.10 on Windows: `mkdir(0o700)` gives an owner/SYSTEM/Administrators protected DACL | documented (CVE-2024-4030), primary page not re-read | `wave1-diag.md` C3; `docs/note` entry pending |
+
+### Changes
+- **B1** `hooks/agy_guard.py` `check_input(..., row=None)`: after the envelope (object, contract keys, event, cwd, workspace paths) and identity (conversation canonical and matching, step, call id) checks it binds `step`, `call_id`, `conversation_id`, `tool` into the receipt, then checks the call shape, tool name and arguments. `_decide_and_receipt` passes the row; allow and deny use this one path (PM note: a later allowed tool binds the same way). Audited early refusals: size, unparsable JSON, envelope and identity stay unbound (no trusted identity, or an agy protocol change that must fail the turn); every tool-content refusal is now bound; everything after `check_input` (pin, hook file, locks, `decide`) was already bound.
+- **B2** `agy_backend.py`: `STEP_SHAPES["subagent"]`, `SUBAGENT_INFO_KEYS`, `SUBAGENT_KEYS`; `step_shape_problem` checks the inner shape; `parse_stream` records `subagents[index]` (never a tool step); `verify` admits it only with a bound pre deny receipt of the same tool, and fails on DONE, an allow or missing receipt, a non-empty last `subagents`, a PostToolUse, or an index shared with a tool step.
+- **C1** `runner_denied_names(cfg)` (shared with `resolve_test_runner`) and `make_deny_placeholders(wt, names)` before the `before` snapshot in `test_cycle`. Pre-creating was chosen over tolerating new empty folders in `manifest_drift`: the tolerant variant would hide a test that creates an empty `.git`/`.codex`/`sitecustomize.py` folder, while pre-creation keeps every write into or over a placeholder visible (test `test_a_write_into_a_placeholder_still_drifts`).
+- **C2** `clean_tmp_in_sandbox`: the cycle's last sandboxed launch (admitted prefix, interpreter pin `-B -I -S -c SCRATCH_CLEAN_LOADER <hex code> <TEMP>`, rechecked first; skipped with a problem when TEMP was relinked), after any outcome except an interrupt. It runs once a sandboxed process may have run (from the probe on). A non-zero exit, a timeout, an unproven containment or a launch error is a problem, and a drain failure sets `DRAIN_STATE`. The host `clean_scratch` (`cli_worker.py:2957`, unchanged) still runs afterwards and still fails the turn on a leftover. `--basetemp` was rejected: pytest uses `0o700` for it too (`tmpdir.py:198`). The fix is in `agy_backend.py`, not `cli_worker.py`, because only `test_cycle` holds the launch form and environment.
+- Tests: new `tests/test_agy_live1.py` (23); `test_agy_build.Build` gains the labelled `SCRATCH_RUNNER` double (runs the real payload unsandboxed).
+
+### Configuration impact and audit
+| Value | Class | Config / test |
+|---|---|---|
+| `subagent` shape, `SUBAGENT_INFO_KEYS`, `SUBAGENT_KEYS` | protocol-bound (measured agy 1.5.18) | malformed-variant tests |
+| `SCRATCH_CLEAN_CODE`, `SCRATCH_CLEAN_LOADER` | protocol-bound | payload tests (real run) |
+| `SCRATCH_RUNNER` | test-only seam | `Build.scratch_double` |
+| Cleanup timeout | configurable: reuses `agy.test_timeout_seconds` (existing row, no new key) | existing sweep |
+| Placeholder names | derived from `write_protected_names` (existing row) | C1 tests |
+No new profile key, no `src/` change, so no example-profile, override or refusal row is added. `policy_sha256` inputs are unchanged. `tool_sha256` changes: the record pins `agy_backend.py` and `hooks/agy_guard.py`.
+
+### Checks
+- Red-first on `f2773b70` bytes (scratch copy): `15 failed, 8 passed, 1 error`. The 8 passes are regression guards that hold on both versions (unbound identity ×4, malformed variants ×3, placeholder write drifts). The error is a teardown artifact of the copy location (conftest expects `<root>/tests/protected_names.py`).
+- Final bytes: `test_agy_*.py`, `test_cli_worker_agy.py`, `test_no_window.py`: `868 passed, 6 skipped in 149.00s`.
+- Mutants (scratch copy), all 8 killed: M1 no bind-first, M2 bind without tool, M3 subagent DONE ignored, M4 subagent left ignored, M5 allow receipt admitted, M6 no placeholders, M7 no sandboxed cleanup, M8 cleanup rc ignored. M0 on the copy: `23 passed` (plus the same copy-only teardown error).
+- `ruff check`: "All checks passed!"; `ruff format --check`: "4 files already formatted". Two comment-only edits came after the test run, and lint was re-run on them.
+- **not_run:** mypy (the guard blocked the computed command, and it was not retried); any live agy, Codex or sandbox run (out of scope). The cross-user `0o700` delete by the real sandbox user is an assumption until the PM's rerun. Hypothesis: none added (no new parser grammar; the shape check is a fixed key set).
+- **PM note (exit codes):** no fix relies on an agy-relayed exit code. The test steps and the cleanup run host-side through `run_contained` (`agy_backend.py` `run_test_step`, `clean_tmp_in_sandbox`), and only 0 versus non-zero is read. B1 and B2 read receipts and stream states, never an exit code.
+
+### Noticed, not done
+- `docs/note` entries for the `subagent` shape and the CVE-2024-4030 DACL (docs at acceptance).
+- `agy_probe.py:590` checks denied-tool DONE only on `parsed["steps"]`, not on `subagents` (`verify` covers it).
+- If the pinned `PATHEXT` held `.PY`, `refuse_loader_files` would refuse the Codex-made `pytest.py` folders (pre-existing; unchanged by C1).
+- The leftover `mxt3/.../pytest-of-ADMIN` still needs an elevated shell or the sandbox user.
+
+### Labels
+- **Current status:** B1, B2, C1, C2 fixed, uncommitted in `agyfix4`; the affected set is green.
+- **What was already done:** root causes from `wave1-diag.md`, red-first tests, fixes, 8 mutants, lint.
+- **What the next agent must do:** review the delta; the PM re-measures the `tool_sha256` pins, re-bootstraps the record and reruns the whole matrix. That rerun measures whether the sandbox user deletes `pytest-of-*`.
+- **What must not be repeated:** `--basetemp` as a C2 fix (also `0o700`); tolerating empty new folders in `manifest_drift`.
