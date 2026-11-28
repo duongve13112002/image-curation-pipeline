@@ -876,3 +876,51 @@ No profile key, no `policy_sha256` input. `tool_sha256` changes, because the rec
   - **Current status:** the review 14 P2 and 2 P3 are fixed; uncommitted on `f2af9072`.
   - **Next:** re-review the delta; the PM re-pins `tool_sha256`.
   - **Do not repeat:** a zero-tolerance comparison of a second-truncated local time with an epoch boot time.
+
+### Matrix B fix (startup-probe containment race; H8b manual; on `b489f8c9`)
+- Changes:
+  - `agy_backend.py`: new `CHILD_EXIT_GRACE_SECONDS = 0.5` (safety-bound) and `_win_settled`, which polls the Job's active count every 5 ms for up to the grace after a normal child exit. The Windows `run_contained` verdict uses it instead of a single `_win_active` read. There is no rule on image names (S36).
+  - POSIX branch: not changed. It has no single read after the exit: it kills the process group unconditionally, and its containment is `unverified`.
+  - `contained_error` sets `exc.containment`. `codex_backend.startup_check` reports that measured state (`containment survivors_killed ...`) instead of `VENV_READ_GRANT_HELP`. The help text is kept for the non-containment `OSError` paths.
+  - `MANUAL_CASES` adds H8b (PM decision, pending user review). Basis: `tools/agent-workflow/tests/test_agy_build.py::test_manifest_refuses_a_same_gitdir_byte_change_before_host_git`. It runs the real `finish_turn` and changes only the `.git` bytes after the turn and before host Git; a clean control returns `[]`.
+- Research evidence:
+
+| Claim | Class | Source |
+|---|---|---|
+| Out of 20 Codex startup checks, 5 gave `survivors_killed`, each with one `conhost.exe` in the Job. The Job was empty 10.5-21.4 ms later. | experiment | `runs/matrix/basis/B-startup-probe-20261128T114043Z.json` |
+| 0.5 s is about 23x the measured maximum | derived from the row above | same file |
+
+- Configuration audit:
+  - `CHILD_EXIT_GRACE_SECONDS`: safety-bound (a containment verdict bound, not a deployment choice). It cites the measurement.
+  - `exc.containment`: protocol-bound attribute.
+  - `"H8b"`: protocol-bound case id.
+  - No new user value, so no profile row.
+- Tests:
+  - New `tests/test_agy_matrixb.py`:
+    - a stub Job that empties after 20 ms is settled;
+    - a stub Job that never empties is not settled, after at least the grace;
+    - the real `run_contained` with a member leaving 20 ms after the child gives `job_empty`;
+    - the startup check reports the containment, not the grant.
+  - New H8b basis test in `test_agy_build.py`.
+  - `test_agy_bootstrap.py` now expects the seven manual rows.
+- Red-first on the `b489f8c9` sources (scratch copy): the 4 new tests and the manual-rows test fail.
+  - The `run_contained` test gives `survivors_killed`.
+  - The codex test shows the read-only-grant text.
+- Mutants (scratch copy), 4 of 4 killed, each by its intended test:
+  - M1: single read, no grace;
+  - M2: zero deadline;
+  - M3: the codex branch ignores the state;
+  - M4: H8b removed from `MANUAL_CASES`.
+- Checks on the final bytes:
+  - Affected set, `-n 2`: `test_agy_*.py`, `test_cli_worker*.py`, `test_codex_hook_probe.py`, `test_codex_hooks.py`, `test_no_window.py`, `test_guard_settings.py`, `test_pm_supervisor.py`, `test_brief_lint.py`. Result: 1963 passed, 10 skipped. This includes the detached-grandchild tests (`test_agy_fix1.py`, `test_agy_build5.py`, `test_agy_review2.py`, `test_no_window.py`).
+  - After that run, a `ruff format` fix moved one comment in `_win_settled` onto its own line, with no code change. On those final bytes, ruff check and format, `test_agy_matrixb.py` and `test_agy_fix1.py` were rerun: 37 passed, 1 skipped.
+  - There is no `test_codex_backend*.py` file.
+  - ruff check and `ruff format --check` are clean.
+  - mypy on `agy_backend.py`, `cli_worker.py` and `codex_backend.py` shows only the 2 pre-existing lambda errors, in `cli_worker.py:1118` and `cli_worker.py:1605`.
+- `not_run`:
+  - a live Codex startup check, because no agy job or network call is allowed;
+  - the POSIX tests, because this machine runs Windows.
+- Current status: done, awaiting review.
+- What was already done: the grace, the containment message, the H8b manual row and its basis test, with red-first and mutants.
+- What the next agent must do: the runner's plan cites the H8b basis node id above. A re-measurement of group B after the merge confirms the 5-in-20 rate is gone.
+- What must not be repeated: do not key the verdict on image names, and do not apply the grace to the POSIX branch.
