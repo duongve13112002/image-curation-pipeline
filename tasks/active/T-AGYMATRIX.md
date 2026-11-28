@@ -519,4 +519,29 @@ No new profile key, no `src/` change, so no example-profile, override or refusal
   - Affected set: `879 passed, 6 skipped in 154.54s`.
   - `ruff check`: "All checks passed!"; `ruff format --check`: "4 files already formatted".
   - mypy (through `test_slot.py`, win32): "Success: no issues found in 2 source files".
+
+### Review 7 fixes (of `ac2cfb65`: agy security FAIL M1-M3, Sonnet PASS)
+- **M1:** one end rule, `end_problem`, for `tool` and `subagent` steps, based on the PM's measurement of the live T2 and T3 streams (allowed steps end DONE, denied steps end ERROR, none ends ACTIVE). A denied step must end in ERROR ("did not end in ERROR: fail open"). An allowed step must not end ACTIVE ("still ACTIVE at the end of the turn: fail open"). An allowed step that ends ERROR is a tool error and is admitted.
+- **M2 (the smaller sound fix):** the sandboxed cleanup is skipped whenever `DRAIN_STATE` is recorded; the turn fails, and the host `clean_scratch` reports any leftovers. The invariant comment in `test_cycle` cites the path that proves no writer is alive when the cleanup runs:
+  - every earlier sandboxed launch ended with its Job verified empty by `run_contained`; the probe goes through `contained_runner` and each step through `run_test_step`, otherwise DRAIN is recorded;
+  - the agy turn before the cycle is drained the same way;
+  - links the test code left are static and are caught by the payload's `lstat`;
+  - agy's file tools cannot create links (`agy_guard.check_path` refuses a link or reparse component).
+
+  Handle-anchoring through `anchored_fs.py` was rejected: it would load an unpinned host module inside the `-I -S` sandbox payload.
+- **M3:** `persist_drain`, the one unwind path, is used by the main cycle and by one wrapper around the cleanup and the drift check. On any `BaseException`, a recorded drain failure (`drained(record)`) or a noted one writes `NNN.tests.json` with `DRAIN_STATE` and adds `DRAIN_NOTE` to the exception.
+- **M3 class audit:**
+  - `contained_runner` and `query_runner` now raise through `contained_error`, which carries `DRAIN_NOTE` on a drain failure.
+  - `codex_backend.startup_check` turns the runner's OSError into a refusal that drops the note, so `contained_runner` exposes `states` and `test_cycle` records DRAIN from them (`codex_backend.py` unchanged).
+- **Also:** `REPARSE_TWIN` now uses `or 0`.
+- **Audit:** no new literal outside messages; `end_problem`, `drained`, `persist_drain` and `contained_error` are logic only. No profile key changes.
+- **Checks:**
+  - Red-first on `ac2cfb65` bytes (scratch copy): the 8 new tests give `8 failed`. They are: end rule ×3, cleanup refused after a drain, unnoted interrupt after a drain, probe drain behind the refusal, runner note ×2.
+  - One test double first interrupted the agy turn's own `manifest_drift`. It was fixed to interrupt only the cycle's call, then re-checked: green on the fix, failing on `ac2cfb65`.
+  - Mutants, 5 of 5 killed (re-run after the test fix): N1 deny end rule removed, N2 allow-ACTIVE rule removed, N3 cleanup after a drain, N4 persist only when noted, N5 probe states ignored.
+  - Final bytes: affected set `887 passed, 6 skipped in 159.34s`.
+  - `ruff check`: "All checks passed!"; `ruff format --check`: "4 files already formatted" (and "1 file already formatted" after the last test edit).
+  - mypy (through `test_slot.py`, win32) on `agy_backend.py` and `hooks/agy_guard.py`: "Success: no issues found in 2 source files". The source did not change after this run; only the test did.
+- **not_run:** mypy on linux; any live run.
+- **Noticed, not done:** `codex_backend.startup_check` could keep the cause's notes in its `refuse` (it is outside this delta, and the host-side `states` read covers it).
 - **Current status:** F1-F5 and both Sonnet P3 fixed, uncommitted on top of `bd346e3f`. **Next:** re-review of the delta, then the PM re-pins and reruns the matrix. **Do not repeat:** `DirEntry` methods for link tests in the payload.

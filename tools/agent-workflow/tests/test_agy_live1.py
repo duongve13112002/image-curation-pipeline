@@ -331,7 +331,8 @@ _mark = os.path.normcase(os.environ["TWIN"])
 class _St:
     def __init__(s, st):
         s.st_mode, s.st_nlink = st.st_mode, st.st_nlink
-        s.st_file_attributes = getattr(st, "st_file_attributes", 0) | stat.FILE_ATTRIBUTE_REPARSE_POINT
+        flags = getattr(st, "st_file_attributes", 0) or 0
+        s.st_file_attributes = flags | stat.FILE_ATTRIBUTE_REPARSE_POINT
 def _patched(p, *a, **k):
     st = _lstat(p, *a, **k)
     return _St(st) if os.path.normcase(os.fspath(p)) == _mark else st
@@ -471,3 +472,103 @@ def test_an_interrupted_cleanup_with_a_failed_drain_leaves_the_record(
     with pytest.raises(KeyboardInterrupt):
         b.turn()
     assert cycle_record(b)["containment"] == ab.DRAIN_STATE
+
+
+# ---- review 7 (M1-M3) ---------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("tool", "states", "decision", "expected"),
+    [
+        ("run_workflow", ["ACTIVE"], "deny", "did not end in ERROR: fail open"),
+        ("run_command", ["ACTIVE"], "deny", "did not end in ERROR: fail open"),
+        ("write_file", ["ACTIVE"], "allow", "still ACTIVE at the end of the turn: fail open"),
+    ],
+)
+def test_a_tool_step_must_end_in_error_when_denied_and_never_active(
+    tool: str, states: list[str], decision: str, expected: str
+) -> None:
+    """M1: one end rule for tool and subagent steps (live T2/T3: allowed steps end DONE, denied ones ERROR)."""
+    params = {"CommandLine": "x"} if tool == "run_command" else {"Path": "x"}
+    parsed = ab.parse_stream("\n".join(tool_lines(T2_CONV, 7, tool, params, states)))
+    row = {**deny_receipt(T2_CONV, 7, tool), "decision": decision, "binding": "x"}
+    problems, _ = ab.verify(parsed, [row], T2_CONV)
+    assert any(expected in p for p in problems), problems
+
+
+def drained_step(b: Any) -> Any:
+    """TEST DOUBLE of a test step whose Job drain failed: a writer may still be alive in the sandbox."""
+
+    def run(argv: list[str], env: dict[str, str], *_: Any, **__: Any) -> Any:
+        b.runs.append({"argv": list(argv)})
+        return {"rc": 0, "timed_out": False, "output": "", "containment": ab.DRAIN_STATE}
+
+    return run
+
+
+def test_the_cleanup_is_refused_after_a_failed_drain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M2: no sandboxed cleanup while a writer may be alive; the host check then reports the leftovers."""
+    b = TB.Build(tmp_path, monkeypatch)
+    monkeypatch.setattr(ab, "run_test_step", drained_step(b))
+    assert b.turn() != 0
+    assert b.scratch_runs == []
+    assert f"skipped after {ab.DRAIN_STATE}" in b.problems()
+
+
+def test_an_unnoted_interrupt_after_a_failed_drain_keeps_the_drain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M3: a KeyboardInterrupt without DRAIN_NOTE in the drift check still persists the earlier drain failure."""
+    b = TB.Build(tmp_path, monkeypatch)
+    monkeypatch.setattr(ab, "run_test_step", drained_step(b))
+
+    inner, calls = ab.manifest_drift, []
+
+    def interrupted(*a: Any, **k: Any) -> Any:
+        """TEST DOUBLE: the agy turn's own drift check (first call) runs; the test cycle's is interrupted."""
+        calls.append(1)
+        if len(calls) == 1:
+            return inner(*a, **k)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(ab, "manifest_drift", interrupted)
+    with pytest.raises(KeyboardInterrupt) as caught:
+        b.turn()
+    assert cycle_record(b)["containment"] == ab.DRAIN_STATE
+    assert ab.DRAIN_NOTE in getattr(caught.value, "__notes__", [])
+
+
+def test_a_probe_drain_failure_survives_the_startup_check_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M3 audit: `startup_check` turns the runner's OSError into a refusal without the note; the runner's states
+    still record the drain, and no cleanup runs."""
+    b = TB.Build(tmp_path, monkeypatch)
+
+    def probe(argv: list[str], **_: Any) -> Any:
+        probe.states.append(ab.DRAIN_STATE)  # type: ignore[attr-defined]
+        raise ab.contained_error("startup probe containment drain_unverified", ab.DRAIN_STATE)
+
+    probe.states = []  # type: ignore[attr-defined]
+    monkeypatch.setattr(ab, "SANDBOX_RUNNER", probe)
+    assert b.turn() != 0
+    assert cycle_record(b)["containment"] == ab.DRAIN_STATE and b.scratch_runs == []
+
+
+@pytest.mark.parametrize("make", ["contained", "query"])
+def test_runner_drain_refusals_carry_the_note(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, make: str
+) -> None:
+    monkeypatch.setattr(ab, "run_contained", lambda *a, **k: (0, False, ab.DRAIN_STATE))
+    runner = (
+        ab.contained_runner(tmp_path / "p", tmp_path)
+        if make == "contained"
+        else ab.query_runner(tmp_path / "q")
+    )
+    with pytest.raises(OSError) as caught:
+        runner(["x"], env={}, cwd=str(tmp_path), timeout=5)
+    assert ab.drain_noted(caught.value)
+    if make == "contained":
+        assert runner.states == [ab.DRAIN_STATE]

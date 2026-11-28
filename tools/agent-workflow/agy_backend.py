@@ -1443,6 +1443,24 @@ def drain_noted(exc: BaseException) -> bool:
     return DRAIN_NOTE in getattr(exc, "__notes__", ())
 
 
+def drained(record: dict[str, Any]) -> bool:
+    """Review 7 M2/M3: the test cycle record already holds a drain failure (alone or in a step list)."""
+    return DRAIN_STATE in str(record.get("containment", "")).split(",")
+
+
+def persist_drain(record: dict[str, Any], exc: BaseException, job_dir: Path, number: int) -> None:
+    """Review 7 M3: on every unwind of the test cycle, a drain failure seen so far (recorded, or noted on `exc`)
+    is written to `NNN.tests.json` and noted on `exc`, so `send` refuses whatever interrupted the cycle."""
+    if not (drained(record) or drain_noted(exc)):
+        return
+    record.update(containment=DRAIN_STATE, problems=[f"interrupted: {type(exc).__name__}"])
+    (job_dir / f"{number:03d}.tests.json").write_text(
+        json.dumps({**record, "steps": []}, indent=1), encoding="utf-8"
+    )
+    if not drain_noted(exc):
+        exc.add_note(DRAIN_NOTE)
+
+
 def refuse_after_drain(worker: dict[str, Any], job_dir: Path) -> None:
     """DR4-F1 (third item): `send` never starts after a turn or test step whose Job drain was unverified: a
     survivor may still write the workspace between the D18 scan and the launch. The sources are the registry's
@@ -2186,6 +2204,19 @@ def same_binding(a: object, b: object, tool: object) -> bool:
     return os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(b))
 
 
+def end_problem(label: str, states: list[Any], denied: bool) -> str | None:
+    """Review 7 M1: one end rule for `tool` and `subagent` steps. Measured on the live wave-1 streams (T2, T3
+    `job/001.jsonl`, PM): every allowed step ends DONE, every denied one ERROR, none ACTIVE. A denied step must end
+    in ERROR; no step may end ACTIVE (an unfinished call may still run after the turn). An allowed step that ends
+    in ERROR is a tool error, not a policy breach."""
+    last = states[-1] if states else None
+    if denied and last != "ERROR":
+        return f"{label} did not end in ERROR: fail open"
+    if not denied and last == "ACTIVE":
+        return f"{label} was still ACTIVE at the end of the turn: fail open"
+    return None
+
+
 def verify(
     parsed: dict[str, Any], receipts: list[dict[str, Any]], conversation: str | None
 ) -> tuple[list[str], list[str]]:
@@ -2236,6 +2267,8 @@ def verify(
                 problems.append(
                     f"step {index} ({tool}) completed although the guard denied it: fail open"
                 )
+            elif ended := end_problem(f"step {index} ({tool})", step["states"], denied=True):
+                problems.append(ended)
             if index in post:  # a denied call never runs, so it has no PostToolUse (R2-8)
                 problems.append(f"step {index} ({tool}): PostToolUse after a denied PreToolUse")
             continue
@@ -2243,6 +2276,8 @@ def verify(
             problems.append(
                 f"step {index} ({tool}): the recorded arguments differ from the checked ones"
             )
+        if ended := end_problem(f"step {index} ({tool})", step["states"], denied=False):
+            problems.append(ended)
         after = post.get(index)
         if after is None:
             if "DONE" in step["states"]:
@@ -2266,8 +2301,8 @@ def verify(
             denials.append(f"{tool}: {receipt.get('reason')}")
         if "DONE" in agent["states"]:
             problems.append(f"subagent step {index} ({tool}) completed: fail open")
-        elif agent["states"][-1] != "ERROR":  # review 6 F2: still ACTIVE at the end may run on
-            problems.append(f"subagent step {index} ({tool}) did not end in ERROR: fail open")
+        elif ended := end_problem(f"subagent step {index} ({tool})", agent["states"], denied=True):
+            problems.append(ended)  # review 6 F2, review 7 M1: the same end rule as a tool step
         if agent["subagents"]:
             problems.append(f"subagent step {index} ({tool}) ended with a subagent: fail open")
         if index in post:
@@ -3058,6 +3093,15 @@ def run_contained(
         return proc.returncode, timed_out, containment
 
 
+def contained_error(text: str, state: str) -> OSError:
+    """Review 7 M3 audit: a runner's refusal for an unverified drain carries DRAIN_NOTE like `run_contained`'s own
+    raise, so the test cycle records DRAIN_STATE and `send` refuses (a survivor may still write)."""
+    exc = OSError(text)
+    if state == DRAIN_STATE:
+        exc.add_note(DRAIN_NOTE)
+    return exc
+
+
 def contained_runner(base: Path, cwd: Path) -> Any:
     """A `subprocess.run`-shaped runner for `codex_backend.startup_check` that runs each probe through
     `run_contained`, stdout and stderr captured separately in files `<base>.N.out/.err` (G5). A timeout raises
@@ -3071,15 +3115,20 @@ def contained_runner(base: Path, cwd: Path) -> Any:
             rc, timed_out, state = run_contained(
                 list(argv), dict(kw["env"]), Path(kw.get("cwd") or cwd), kw["timeout"], out, err
             )
+        # review 7 M3 audit: `codex_backend.startup_check` turns this runner's OSError into a refusal that drops
+        # the note, so the caller also reads the states seen here
+        seen.append(state)
         if timed_out:
             raise subprocess.TimeoutExpired(argv, kw["timeout"])
         # the probe's containment is a decision input, never discarded (R2-3)
         if state != "job_empty":
-            raise OSError(f"startup probe containment {state}")
+            raise contained_error(f"startup probe containment {state}", state)
         text = [tail_text(p) for p in paths]
         return subprocess.CompletedProcess(argv, rc, text[0], text[1])
 
+    seen: list[str] = []
     run.contained = True  # type: ignore[attr-defined]
+    run.states = seen  # type: ignore[attr-defined]
     return run
 
 
@@ -3100,7 +3149,7 @@ def query_runner(scratch: Path) -> Any:
             if timed_out:
                 raise subprocess.TimeoutExpired(argv, kw["timeout"])
             if state == DRAIN_STATE:
-                raise OSError(f"query containment {state}")
+                raise contained_error(f"query containment {state}", state)
             text = []
             for fh in (out, err):
                 fh.seek(0)
@@ -3295,6 +3344,7 @@ def test_cycle(
         # C2: from the probe on, a sandboxed process may leave files in the scratch tmp the host cannot remove
         sandboxed_env.update(env=env, launch=launch, cx=cx, tmp_identity=tmp_identity)
         check = fresh_check_dir(root, cfg, wt)
+        runner: Any = None
         try:
             # resolved: the probe never runs in the workspace (F5)
             outside_worktree(check, wt, "agy.check_dir")
@@ -3310,6 +3360,10 @@ def test_cycle(
             )
         finally:
             problems += remove_check_dir(check)
+            # review 7 M3 audit: a probe drain failure survives `startup_check`'s refusal
+            if DRAIN_STATE in getattr(runner, "states", ()):
+                record["containment"] = DRAIN_STATE
+                problems.append(f"startup probe containment {DRAIN_STATE} (a defect)")
         record["startup_check"] = "passed"
         states = []
         for index, test in enumerate(worker["tests"], 1):
@@ -3351,40 +3405,43 @@ def test_cycle(
             record["containment"] = DRAIN_STATE
             problems.append(f"test step containment {DRAIN_STATE} (a defect; cycle stopped)")
     except BaseException as exc:
-        # code review 2 (P2): an interrupt whose step drain failed still leaves the record `send` refuses on
-        if drain_noted(exc):
-            record.update(containment=DRAIN_STATE, problems=[f"interrupted: {type(exc).__name__}"])
-            (job_dir / f"{number:03d}.tests.json").write_text(
-                json.dumps({**record, "steps": []}, indent=1), encoding="utf-8"
-            )
+        # code review 2 (P2), review 7 M3: an interrupt after a failed drain still leaves the record `send` refuses
+        persist_drain(record, exc, job_dir, number)
         raise
-    # C2: the last sandboxed launch of the cycle, after any outcome but an interrupt
-    if sandboxed_env:
-        try:
-            found, cleanup_state = clean_tmp_in_sandbox(
-                cfg, root, wt, job_dir, number, sandboxed_env
+    try:
+        # C2: the last sandboxed launch of the cycle, after any outcome but an interrupt. Review 7 M2: never after a
+        # drain failure. The payload is path-based between `lstat` and `scandir`/`rmdir`; that is sound because it
+        # runs only when no writer is alive: every earlier sandboxed launch of this cycle (the probe through
+        # `contained_runner`, each step through `run_test_step`) ended with its Job verified empty by
+        # `run_contained` (KILL_ON_JOB_CLOSE, zero members; else DRAIN_STATE is recorded and this branch is
+        # skipped), and the agy turn before the cycle is drained the same way. Links the test code left behind are
+        # static, and the payload's `lstat` sees them. agy's file tools cannot create links (`agy_guard.check_path`
+        # refuses a link or reparse component). The rejected alternative, handle-anchored traversal through
+        # `anchored_fs.py`, would load an unpinned host module inside the `-I -S` sandbox payload.
+        if sandboxed_env and drained(record):
+            problems.append(
+                f"scratch cleanup in the sandbox skipped after {DRAIN_STATE}: a writer may be alive"
             )
-            problems += found
-            # review 6 F3: a returned drain failure; `send` refuses
-            if cleanup_state == DRAIN_STATE:
-                record["containment"] = DRAIN_STATE
-        except (SystemExit, OSError, ValueError) as exc:
-            problems.append(f"scratch cleanup in the sandbox refused: {exc}")
-            if drain_noted(exc):  # DR4-F1: `send` refuses after it
-                record["containment"] = DRAIN_STATE
-                problems.append(f"scratch cleanup containment {DRAIN_STATE} (a defect)")
-        except BaseException as exc:
-            # review 6 F3, as the steps above: an interrupt whose drain failed still leaves the refusing record
-            if drain_noted(exc):
-                record.update(
-                    containment=DRAIN_STATE, problems=[f"interrupted: {type(exc).__name__}"]
+        elif sandboxed_env:
+            try:
+                found, cleanup_state = clean_tmp_in_sandbox(
+                    cfg, root, wt, job_dir, number, sandboxed_env
                 )
-                (job_dir / f"{number:03d}.tests.json").write_text(
-                    json.dumps({**record, "steps": []}, indent=1), encoding="utf-8"
-                )
-            raise
-    if before is not None:  # always, also after a refusal mid-cycle (F6)
-        problems += manifest_drift(before, wt, cfg["write_protected_names"])
+                problems += found
+                # review 6 F3: a returned drain failure; `send` refuses
+                if cleanup_state == DRAIN_STATE:
+                    record["containment"] = DRAIN_STATE
+            except (SystemExit, OSError, ValueError) as exc:
+                problems.append(f"scratch cleanup in the sandbox refused: {exc}")
+                if drain_noted(exc):  # DR4-F1: `send` refuses after it
+                    record["containment"] = DRAIN_STATE
+                    problems.append(f"scratch cleanup containment {DRAIN_STATE} (a defect)")
+        if before is not None:  # always, also after a refusal mid-cycle (F6)
+            problems += manifest_drift(before, wt, cfg["write_protected_names"])
+    except BaseException as exc:
+        # review 7 M3: one unwind path for the cleanup and the drift check; an earlier drain failure survives it
+        persist_drain(record, exc, job_dir, number)
+        raise
     passed = not problems and bool(record["steps"]) and all(s["rc"] == 0 for s in record["steps"])
     feedback = feedback_text(record, cfg["test_feedback_bytes"])
     record["problems"] = problems
