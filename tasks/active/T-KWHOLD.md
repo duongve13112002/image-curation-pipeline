@@ -537,9 +537,10 @@ The historical turn records below, through the next Handoff, are superseded by t
 
 ## Handoff
 
-- **Current status:** REVIEWING; completion implementation awaits independent review.
-- **What was already done:** shared provenance gate, historical source binding, unavailable calx disclosure, audit and tests described in fix-round completion above.
-- **What the next agent must do:** review the diff and audit; after approval, step C can compute the frozen digests.
+- **Current status:** ACCEPTED for merge (steps A-B and fix rounds 1-2), 2026-11-29. Re-reviews of fix round 2 both PASS: Claude (`.tmp/pm-state/reviews/T-KWHOLD.review5-claude.md`, 7 probes) and agy (`T-KWHOLD.review6-agy.md`). Steps C-E not run.
+- **Known limitations (P3, accepted):** (1) the read-once registry `.kwhold-confirm-reservations` lives under the checkout's project root, so steps C-E must run from the main checkout only; another checkout or worktree would have its own registry. (2) The reservation is taken before the answer loader runs, so a loader error burns the cohort (fail-closed); recovery is a new held-out build and a new freeze. (3) calx coverage is unproven and disclosed through `exclusions_unavailable`.
+- **What was already done:** shared provenance gate inside `confirm_once`, historical source binding, frozen question coverage, build-keyed reservation, unavailable calx disclosure, audit and tests (fix round 2 report above).
+- **What the next agent must do:** step C (build the held-out set, compute the frozen digests and the question coverage before any answer is read), then D and E as in "Commands for C, D, E", from the main checkout.
 - **What must not be repeated:** reading held-out answers or reusing earlier test scores to choose a cut.
 
 ## Fix round 2 (R-001, R-004, R-006, R-007, R-030, R-031)

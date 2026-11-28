@@ -35,4 +35,4 @@ exclusion_ccal:
 exclusions_unavailable:
   calx: "The removed data/e2elarge-x build has no surviving item list; full hash coverage is unproven."
 min_rows_at_cut: 1000           # n target (Step 0 section 4): fewer rows at or above the cut = insufficient, no decision
-marker_dir: runs/kwhold/confirm-markers   # one marker per scored split digest: a second read is refused
+marker_dir: runs/kwhold/confirm-markers   # cohort-reservation.json per build, plus the build-digest registry under the project root: a second read is refused
