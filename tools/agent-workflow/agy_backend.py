@@ -2556,6 +2556,11 @@ class WinDacl:
             "AddAccessAllowedAceEx": (wt.BOOL, [vp, wt.DWORD, wt.DWORD, wt.DWORD, vp]),
             "EqualSid": (wt.BOOL, [vp, vp]),
             "GetLengthSid": (wt.DWORD, [vp]),
+            "ConvertStringSecurityDescriptorToSecurityDescriptorW": (
+                wt.BOOL,
+                [wt.LPCWSTR, wt.DWORD, pvp, vp],
+            ),
+            "SetFileSecurityW": (wt.BOOL, [wt.LPCWSTR, wt.DWORD, vp]),
         }
         for name, (res, args) in sigs.items():
             fn = getattr(self.adv, name)
@@ -2719,6 +2724,22 @@ class WinDacl:
 
         return bool(self._held(path, sid, use))
 
+    def reset(self, path: str, sddl: str) -> None:
+        """Write the folder's DACL back verbatim from `sddl`, control flags included, without computing inheritance
+        and without touching any child. `SetNamedSecurityInfoW` cannot do this for a DACL that is not
+        auto-inherited: it re-inherits the parent's ACEs into it (T-AGYACLFIX), so the caller uses this only to
+        undo exactly that (`reinherited_only`)."""
+        sd = self.c.c_void_p()
+        if not self.adv.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl, SDDL_REVISION_1, self.c.byref(sd), None
+        ):
+            self._fail("ConvertStringSecurityDescriptorToSecurityDescriptorW")
+        try:
+            if not self.adv.SetFileSecurityW(path, DACL_SECURITY_INFORMATION, sd):
+                self._fail("SetFileSecurityW")
+        finally:
+            self.k32.LocalFree(sd)
+
 
 def windows_host() -> bool:
     return os.name == "nt"
@@ -2820,6 +2841,43 @@ def dacl_equal(before: str, after: str) -> bool:
     return norm(before) == norm(after)
 
 
+def _sddl_aces(sddl: str) -> tuple[str, list[str]]:
+    """(header without the auto-inherited flag, ACE strings) of a DACL SDDL; an ACE that itself holds parentheses
+    (a conditional ACE) splits wrongly, which only makes `reinherited_only` False (the difference is refused)."""
+    head, sep, rest = sddl.partition("(")
+    return head.replace("AI", ""), [a.rstrip(")") for a in rest.split("(")] if sep else []
+
+
+def _ace_inherited(ace: str) -> bool:
+    """The ACE's flags field (SDDL two-letter tokens) holds `ID` (INHERITED_ACE)."""
+    flags = ace.split(";")[1] if ace.count(";") >= 5 else ""
+    return "ID" in (flags[i : i + 2] for i in range(0, len(flags), 2))
+
+
+def reinherited_only(before: str, after: str) -> bool:
+    """Only the inherited ACEs (flag `ID`) differ: the same header (ignoring `AI`) and the same explicit ACEs in the
+    same order. This is what `SetNamedSecurityInfoW` does to a DACL that is not auto-inherited: it recomputes the
+    inherited ACEs from the parent (measured in T-AGYACLFIX: the parent's ACEs are added, stale inherited ones
+    dropped, inherited ones listed after the explicit ones). An explicit ACE added, removed, changed or reordered is
+    a real difference."""
+    head_b, aces_b = _sddl_aces(before)
+    head_a, aces_a = _sddl_aces(after)
+    return head_b == head_a and [a for a in aces_b if not _ace_inherited(a)] == [
+        a for a in aces_a if not _ace_inherited(a)
+    ]
+
+
+def settle_dacl(api: Any, ws: str, before: str) -> tuple[str, bool]:
+    """(the folder's DACL after the removal, whether it was reset): when the removal's write only re-inherited the
+    parent's ACEs into a DACL that was not auto-inherited, the recorded before DACL is written back verbatim; the
+    caller still compares the result with `dacl_equal`, so any other difference stays a failure."""
+    after = str(api.sddl(ws))
+    if dacl_equal(before, after) or not reinherited_only(before, after):
+        return after, False
+    api.reset(ws, before)
+    return str(api.sddl(ws)), True
+
+
 ACL_RECORD_KEYS = frozenset({"workspace", "identity", "sid", "ace", "before", "record"})
 
 
@@ -2901,7 +2959,7 @@ def recover_turn_acl(root: Path, cfg: dict[str, Any], ws: Path, api: Any = None)
         )
     api = dacl_api() if api is None else api
     removed = api.remove(str(ws), record["sid"])
-    after = api.sddl(str(ws))
+    after, _ = settle_dacl(api, str(ws), record["before"])
     if not dacl_equal(record["before"], after):
         refuse(
             f"workspace ACL of {ws} differs from the recorded before DACL after recovery (record kept): "
@@ -2914,7 +2972,9 @@ def recover_turn_acl(root: Path, cfg: dict[str, Any], ws: Path, api: Any = None)
 def restore_turn_acl(prepared: dict[str, Any]) -> list[str]:
     """Undo `grant_turn_acl`: remove exactly the ACE it added (never another ACE of the SID), then require the
     folder DACL (SDDL) to equal the before DACL; every difference or error is a problem (the turn fails loudly)
-    and keeps the write-ahead record for the next turn or the PM. Never raises (the turn's cleanup must finish)."""
+    and keeps the write-ahead record for the next turn or the PM. When the removal only re-inherited the parent's
+    ACEs into a DACL that was not auto-inherited, the before DACL is written back first (`settle_dacl`, T-AGYACLFIX).
+    Never raises (the turn's cleanup must finish)."""
     entry = prepared.pop("acl", None)  # restored at most once; a second finish_turn call is a no-op
     if entry is None:
         return []
@@ -2931,7 +2991,7 @@ def restore_turn_acl(prepared: dict[str, Any]) -> list[str]:
         else:
             api = entry["api"]
             found = api.remove(ws, entry["sid"])
-            entry["after"] = api.sddl(ws)
+            entry["after"], entry["reset"] = settle_dacl(api, ws, entry["before"])
             outcome = "restored"
             if not found:
                 problems.append(
