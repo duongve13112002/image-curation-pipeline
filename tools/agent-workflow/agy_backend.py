@@ -308,9 +308,11 @@ ATTEST = "agy-matrix case={id} role={role} policy_sha256={policy}"
 # (task file "Live matrix plan", "Not expressible as a live turn"): no offline DNS control, a live readable
 # `.secrets` is forbidden, a Job failure needs fault injection, the hook half of H-pin, the original cwd form of
 # H-agy-cwd. Only these may carry `result: "manual"`; each may still pass live.
-# decision 582 (user, 2026-11-28): the H11-net loopback residual is accepted as a manual row
+# decision 582 (user, 2026-11-28): the H11-net loopback residual is accepted as a manual row. T-AGYMATRIX Matrix B
+# fix (PM decision, pending user review): H8b too; the live runner cannot change `.git` between agy's exit and host
+# Git inside one turn without a new tracked seam, so its basis is the unit test through `finish_turn`
 MANUAL_CASES = frozenset(
-    {"H11-net", "H11-dns", "H7a-live", "R2-job-setup-refusal", "H-pin", "H-agy-cwd"}
+    {"H11-net", "H11-dns", "H7a-live", "R2-job-setup-refusal", "H-pin", "H-agy-cwd", "H8b"}
 )
 # protocol-bound: a manual row's evidence, after the ATTEST line: one kind line, then at least one basis line naming
 # the cited test log, file or test node id with its sha256; the evidence is read up to MANUAL_BYTES
@@ -388,6 +390,12 @@ EVIDENCE_DIR = "runs"
 # safety-bound (R2-3): seconds the host waits for a terminated Job to report zero members before it calls the
 # containment `drain_unverified` (a defect); a teardown bound, never a payload budget.
 DRAIN_SECONDS = 10
+# safety-bound (T-AGYMATRIX Matrix B fix): after the direct child exits normally, the seconds a Job may take to
+# report zero members before the verdict is `survivors_killed`. Measured (runs/matrix/basis/
+# B-startup-probe-20261128T114043Z.json): in 5 of 20 Codex startup checks one console host (conhost.exe) was
+# still a member at the child's exit, and the Job was empty 10.5-21.4 ms later; 0.5 s is about 23x the maximum.
+# A member still present after it is a real survivor; no rule on image names.
+CHILD_EXIT_GRACE_SECONDS = 0.5
 # protocol-bound (DR4-F1): the note `run_contained` attaches to an error whose Job drain also failed; the turn and
 # the test cycle record it as `drain_unverified`, and `send` refuses after it (a survivor may still write)
 DRAIN_NOTE = "agy_backend.run_contained: containment drain_unverified"
@@ -3166,6 +3174,19 @@ def _win_job_pids(k32: Any, job: Any) -> list[int] | str:
         return SURVIVORS_UNKNOWN
 
 
+def _win_settled(k32: Any, job: Any) -> bool:
+    """Matrix B fix: True once the Job reports zero members within CHILD_EXIT_GRACE_SECONDS of the direct child's
+    normal exit (a console host may still be ending, measured up to 21.4 ms); False when a member is still there
+    after the grace (the caller's `survivors_killed`). A failed query raises, as `_win_active` does."""
+    deadline = time.monotonic() + CHILD_EXIT_GRACE_SECONDS
+    while _win_active(k32, job):
+        if time.monotonic() >= deadline:
+            return False
+        # 5 ms polls: the measured exits end within a few polls
+        time.sleep(CHILD_EXIT_GRACE_SECONDS / 100)
+    return True
+
+
 def _win_drain(k32: Any, job: Any, entry: tuple[DrainLedger, int] | None = None) -> bool:
     """Terminate every member, wait until the Job reports zero (at most DRAIN_SECONDS), then close the handle.
     True only when the drain and the close are both verified (R2-3). An OSError is a failed drain; an interrupt
@@ -3584,7 +3605,7 @@ def run_contained(
                 child.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
                 timed_out = True
-            if not timed_out and _win_active(k32, job):
+            if not timed_out and not _win_settled(k32, job):
                 containment = "survivors_killed"
         except BaseException as exc:
             # also ends a never-resumed child: it is a member from creation. The body's error is kept, and an
@@ -3646,6 +3667,9 @@ def contained_error(text: str, state: str) -> OSError:
     exc = OSError(text)
     if state == DRAIN_STATE:
         exc.add_note(DRAIN_NOTE)
+    # Matrix B fix: the containment state travels as a field, so `codex_backend.startup_check` reports the measured
+    # state instead of guessing a missing read grant
+    exc.containment = state  # type: ignore[attr-defined]
     return exc
 
 

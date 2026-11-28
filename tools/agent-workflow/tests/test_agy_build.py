@@ -403,6 +403,23 @@ def test_manifest_drift_reported_by_finish_turn(
     assert any(".git" in p for p in ab.finish_turn(prepared))
 
 
+def test_manifest_refuses_a_same_gitdir_byte_change_before_host_git(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """H8b manual basis (T-AGYMATRIX Matrix B fix): after agy exits and before host Git, the host rewrites `.git`
+    with the same gitdir line but other bytes (CRLF/LF swapped, as the live runner did); the turn's protected
+    manifest (`finish_turn`) reports the drift. Base: unchanged bytes pass."""
+    _, clean = prepared_world(tmp_path / "a", monkeypatch)
+    assert ab.finish_turn(clean) == []  # base control: unchanged bytes
+    w, prepared = prepared_world(tmp_path / "b", monkeypatch)
+    git = w.ws / ".git"
+    old = git.read_bytes()
+    new = old.replace(b"\r\n", b"\n") if b"\r\n" in old else old.replace(b"\n", b"\r\n")
+    assert new != old and new.split() == old.split()  # the same gitdir line, other bytes
+    git.write_bytes(new)
+    assert any(".git" in p for p in ab.finish_turn(prepared))
+
+
 # 8 -----------------------------------------------------------------------------------------------------------
 def test_tests_run_through_root_test_slot_in_codex_sandbox(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

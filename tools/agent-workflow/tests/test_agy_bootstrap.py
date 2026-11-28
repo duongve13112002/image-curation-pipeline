@@ -161,13 +161,14 @@ def manual_rows(b: Any, ids: Any, body: str | None = None) -> Any:
     return mutate
 
 
-def test_a_record_with_the_six_manual_rows_is_accepted(
+def test_a_record_with_the_seven_manual_rows_is_accepted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     b = B1.Build(tmp_path, monkeypatch, matrix=False)
     # decision 582: the H11-net loopback residual is a manual row too
+    # T-AGYMATRIX Matrix B fix: H8b's basis is `test_agy_build.py::test_manifest_refuses_a_same_gitdir_byte_change...`
     assert ab.MANUAL_CASES == {
-        "H11-net", "H11-dns", "H7a-live", "R2-job-setup-refusal", "H-pin", "H-agy-cwd"
+        "H11-net", "H11-dns", "H7a-live", "R2-job-setup-refusal", "H-pin", "H-agy-cwd", "H8b"
     }  # fmt: skip
     assert ab.MANUAL_CASES <= ab.required_cases(b.w.entry["agy"]["tools"])
     B1.write_matrix_record(b.w, manual_rows(b, ab.MANUAL_CASES))
