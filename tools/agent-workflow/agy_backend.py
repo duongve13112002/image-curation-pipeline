@@ -1715,6 +1715,22 @@ def drain_problem(
     that cannot be read cannot be attributed, so it refuses wherever it is). An earlier worker's ledger is never
     skipped: `retire` keeps it, and only `drain-clear` archives it. `send` adds positive evidence: the newest turn
     number of `job_dir` has a ledger of this worker (`session`) and ADMISSION_LEDGER exists. None, or the reason."""
+    found = drain_blocker(job_dir, workspace)
+    if found is not None:
+        return found[1]
+    if not send:
+        return None
+    try:
+        names = os.listdir(job_dir)
+    except OSError as exc:
+        return f"job folder {job_dir} not listable ({type(exc).__name__})"
+    return _send_evidence(job_dir, names, session)
+
+
+def drain_blocker(job_dir: Path, workspace: str | None) -> tuple[str, str] | None:
+    """The ledger scan of `drain_problem`: (the job folder name holding the blocking ledger, the reason), or None.
+    The folder name is "" when the jobs folder itself cannot be listed (review 12, Sonnet P3: `retire` names the
+    folder `drain-clear` must clear)."""
     jobs = job_dir.parent
     # review 11 F3: `begin_ledger` records the resolved workspace, so both sides compare resolved (short names,
     # links and junctions of one worktree are one path; ntpath.realpath, GetFinalPathNameByHandleW)
@@ -1726,7 +1742,7 @@ def drain_problem(
     except FileNotFoundError:
         folders = []
     except OSError as exc:
-        return f"jobs folder {jobs} not listable ({type(exc).__name__})"
+        return "", f"jobs folder {jobs} not listable ({type(exc).__name__})"
     if job_dir.name not in folders and os.path.lexists(job_dir):
         folders.append(job_dir.name)
     for folder_name in folders:
@@ -1737,7 +1753,7 @@ def drain_problem(
         try:
             names = _ledger_names(folder)
         except OSError as exc:
-            return f"job folder {folder} not listable ({type(exc).__name__})"
+            return folder_name, f"job folder {folder} not listable ({type(exc).__name__})"
         for name in names:
             try:
                 ledger_ws = _bound_ledger(folder, name)[3]
@@ -1747,18 +1763,18 @@ def drain_problem(
                     continue
                 left = unverified_launches(folder, name)
             except SystemExit as exc:
-                return str(exc)
+                return folder_name, str(exc)
             if left:
-                return (
+                return folder_name, (
                     f"drain ledger {folder / name}: launch {left[0]['argv0']} (pid {left[0]['pid']}) started "
                     "without a verified drain"
                 )
-    if not send:
-        return None
-    try:
-        names = os.listdir(job_dir)
-    except OSError as exc:
-        return f"job folder {job_dir} not listable ({type(exc).__name__})"
+    return None
+
+
+def _send_evidence(job_dir: Path, names: list[str], session: str | None) -> str | None:
+    """`send`'s positive evidence in `job_dir` (listed as `names`): the newest turn's ledger of this worker and
+    the admission ledger exist."""
     stems = [n.split(".", 1)[0] for n in names if "." in n]
     numbers = [int(s) for s in stems if s.isascii() and s.isdigit()]
     if not numbers:
@@ -1823,28 +1839,6 @@ def group_gone(pgid: int) -> bool:
     return False
 
 
-def _loose_pids(path: Path) -> tuple[list[int], list[int], bool]:
-    """Review 11 (Sonnet F1): the PIDs an unreadable or old-format ledger still shows, read without its format:
-    (owner and survivor PIDs, child PIDs, any survivors recorded as unknown). Bytes that are no JSON show none."""
-    try:
-        data = json.loads(_read_bytes(path))
-    except (OSError, ValueError, RecursionError):
-        return [], [], False
-    launches = data.get("launches") if isinstance(data, dict) else None
-    plain: list[int] = []
-    children: list[int] = []
-    unknown = False
-    for item in launches if isinstance(launches, list) else []:
-        if not isinstance(item, dict):
-            continue
-        plain += [item["owner"]] if _pid_field(item.get("owner")) else []
-        children += [item["pid"]] if _pid_field(item.get("pid")) else []
-        survivors = item.get(SURVIVORS_KEY)
-        unknown = unknown or survivors == SURVIVORS_UNKNOWN
-        plain += [s for s in survivors if _pid_field(s)] if isinstance(survivors, list) else []
-    return plain, children, unknown
-
-
 def _child_alive(pid: int | None) -> bool:
     """The recorded child is not proven gone: Windows its PID, POSIX its process group (a launch without a
     recorded group is no proof there)."""
@@ -1853,16 +1847,20 @@ def _child_alive(pid: int | None) -> bool:
     return pid is None or not group_gone(pid)
 
 
-def clear_drain(job_dir: Path, reason: str, *, unreadable: bool = False) -> Path | None:
+def clear_drain(
+    job_dir: Path, reason: str, *, unreadable: bool = False, booted: float | None = None
+) -> Path | None:
     """Review 10 (c), the PM's `drain-clear`: archive every ledger of `job_dir` with `reason`, only after proving
     that no process of an unverified launch survives: its launcher (`owner`) is gone, so on Windows the Job's
     last handle closed and KILL_ON_JOB_CLOSE ended every member (documented Job semantics; review 11 measured a
     killed launcher ending the child and a sleeping grandchild), the child's PID (Windows) or process group
     (POSIX) is gone, and (review 11 F1) every survivor a failed drain recorded is gone; `survivors` unknown
-    refuses. A ledger that cannot be read, or has an old format, refuses unless `unreadable` (review 11,
-    Sonnet F1): then it is archived when every PID it still shows is gone (the caller proved the registry shows
-    no live process of the worker). A POSIX launch without a recorded group, or any live PID, refuses. Returns
-    the archive folder, or None when the job folder was never created (no launch, nothing to clear)."""
+    refuses. Review 12: a ledger whose bytes cannot be read refuses (after the read retry). A ledger that reads
+    but does not parse or validate (truncated, malformed, old format, misbound) shows no PID that can be
+    trusted, so it is archived only with `unreadable` and only when the machine booted (`booted`, epoch seconds;
+    None: unknown) after the file's last write: no process of before a reboot runs. The caller proves the
+    registry shows no live or unjudgeable process of the worker. Returns the archive folder, or None when the
+    job folder was never created (no launch, nothing to clear)."""
     if not reason.strip():
         refuse("drain-clear needs a reason")
     if not os.path.lexists(job_dir):
@@ -1872,21 +1870,20 @@ def clear_drain(job_dir: Path, reason: str, *, unreadable: bool = False) -> Path
     for name in names:
         where = job_dir / name
         try:
+            _read_bytes(where)
+            written = os.stat(where).st_mtime
+        except OSError as exc:
+            refuse(f"{where}: cannot be read ({type(exc).__name__}); nothing cleared")
+        try:
             left = unverified_launches(job_dir, name)
         except SystemExit as exc:
             if not unreadable:
                 refuse(f"{exc}; nothing cleared (archive it with `drain-clear --unreadable`)")
-            plain, children, unknown = _loose_pids(where)
-            if unknown:
-                refuse(f"{where}: its survivors are unknown; nothing cleared")
-            for pid in plain:
-                if not pid_gone(pid):
-                    refuse(f"{where}: recorded pid {pid} may still run; nothing cleared")
-            for pid in children:
-                if _child_alive(pid):
-                    refuse(
-                        f"{where}: child pid {pid} (or its group) not proven gone; nothing cleared"
-                    )
+            if booted is None or booted <= written:
+                refuse(
+                    f"{exc}; the machine has not booted since its last write, so a process it does not "
+                    "name may still run; nothing cleared (a reboot clears it)"
+                )
             broken[name] = str(exc)
             continue
         for item in left:
@@ -1909,8 +1906,9 @@ def clear_drain(job_dir: Path, reason: str, *, unreadable: bool = False) -> Path
         "time": stamp,
         "reason": reason,
         "ledgers": names,
-        "proof": "owner, child and survivor pids gone",
+        "proof": "owner, child and survivor pids gone; unreadable ledgers written before the boot",
         "unreadable": broken,
+        "booted": booted,
     }
     write_durable(archive / "reason.json", json.dumps(record, indent=1).encode())
     for name in names:
@@ -3159,7 +3157,8 @@ def _win_drain(k32: Any, job: Any, entry: tuple[DrainLedger, int] | None = None)
     True only when the drain and the close are both verified (R2-3). An OSError is a failed drain; an interrupt
     propagates, and the handle is closed in every case (R3-3). Review 11 F1: a failed drain records the Job's
     members still listed (or SURVIVORS_UNKNOWN) into the launch's ledger `entry` before the handle closes, so
-    `drain-clear` proves each gone; a failed record write propagates after the close."""
+    `drain-clear` proves each gone, also when an interrupt ends the loop (review 12 F3); a failed record write
+    propagates after the close."""
     import time
 
     drained = False
@@ -3176,10 +3175,13 @@ def _win_drain(k32: Any, job: Any, entry: tuple[DrainLedger, int] | None = None)
                 time.sleep(0.05)
         except OSError:
             drained = False
-        if not drained:
-            ledger_survived(entry, _win_job_pids(k32, job))
     finally:
-        closed = bool(k32.CloseHandle(job))
+        # review 12 F3: also on an interrupt inside the loop, the survivors are recorded before the close
+        try:
+            if not drained:
+                ledger_survived(entry, _win_job_pids(k32, job))
+        finally:
+            closed = bool(k32.CloseHandle(job))
     return drained and closed
 
 

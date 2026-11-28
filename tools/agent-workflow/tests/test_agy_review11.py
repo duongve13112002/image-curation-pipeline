@@ -99,6 +99,34 @@ def test_a_failed_drain_records_the_job_members_before_the_handle_closes(
     assert ab.SURVIVORS_KEY not in ab.read_ledger(led2.path)[2][0]
 
 
+def test_an_interrupt_in_the_drain_loop_still_records_the_survivors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review 12 F3: the record runs in `finally`, before the Job handle closes."""
+    k32, order = FakeK32(), []
+
+    def interrupted(*_a: Any) -> int:
+        raise KeyboardInterrupt
+
+    def pids(_k32: Any, _job: Any) -> list[int]:
+        """TEST DOUBLE of the Job's process-id list query."""
+        order.append(list(k32.closed))
+        return [DEAD]
+
+    monkeypatch.setattr(ab, "_win_active", interrupted)
+    monkeypatch.setattr(ab, "_win_job_pids", pids)
+    led = ab.begin_ledger(
+        tmp_path / "001.drain.json", "turn 001", session=SESSION, workspace="W", carry=True
+    )
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            ab._win_drain(k32, "job", ab.ledger_start(["agy"]))
+    finally:
+        ab.end_ledger(led)
+    assert order == [[]] and k32.closed == ["job"]
+    assert ab.read_ledger(led.path)[2][0][ab.SURVIVORS_KEY] == [DEAD]
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="Win32 Job Objects")
 def test_the_real_job_query_lists_an_empty_job_and_refuses_a_failed_query() -> None:
     k32, job = ab._win_job()
@@ -172,13 +200,17 @@ def test_main_claims_the_worker_busy_before_the_agy_gates(
     assert run_main(monkeypatch, *start) == 0
     assert seen == [("start", "busy", os.getpid())]
     send = ["send", "--name", "n1", "--message-file", str(brief), "--lint-waive", "t"]
+    # review 12 (Sonnet P3): a send passes the claim and the real gates, and its turn ends the claim
+    assert run_main(monkeypatch, *send) == 0
+    assert seen[-1] == ("send", "busy", os.getpid()) and w.registry["n1"]["status"] == "idle"
+    assert w.registry["n1"]["turns"] == 2
     # a send beside a live launcher of the worker is refused before any gate or ledger write
     w.registry["n1"].update(
         status="busy", launcher_pid=os.getpid(), launcher_created=cw.own_start(os.getpid())
     )
     with pytest.raises(SystemExit, match="not available"):
         run_main(monkeypatch, *send)
-    assert len(seen) == 1
+    assert len(seen) == 2
     # a gate refusal marks the claimed worker `error refused` and drops its process identities
     for key in cw.PROCESS_KEYS:
         w.registry["n1"].pop(key, None)
@@ -256,29 +288,99 @@ OLD_FORMAT = json.dumps(
 )
 
 
-def test_an_old_format_ledger_blocks_until_drain_clear_unreadable(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+# review 12 F1: bytes that hide a live process (truncated after a live owner, a malformed survivors list, a POSIX
+# null pid) are never parsed for proof; only a reboot after the last write clears them
+UNREADABLE = {
+    "old-format": OLD_FORMAT,
+    "truncated": f'{{"scope": "turn 001", "launches": [{{"owner": {os.getpid()}, "pid": nu',
+    "bad-survivors": with_survivors("turn 001", ["unknown"], owner=os.getpid()),
+    "null-pid": ledger_json("turn 001", ("started",), pid=None).replace('"session"', '"x"'),
+}
+
+
+@pytest.mark.parametrize("kind", sorted(UNREADABLE))
+def test_an_unparsed_ledger_is_cleared_only_after_a_reboot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
 ) -> None:
     b = TB.Build(tmp_path, monkeypatch)
     old = cw.JOBS / "old" / "001.drain.json"
-    write(old, OLD_FORMAT)
+    write(old, UNREADABLE[kind])
+    written = os.stat(old).st_mtime
     ws = b.w.registry["w1"]["agy"]["workspace"]
-    assert "malformed" in (ab.drain_problem(cw.JOBS / "w1", ws) or "")  # still fails closed
+    assert ab.drain_problem(cw.JOBS / "w1", ws) is not None  # still fails closed everywhere
+    clear = ["drain-clear", "--name", "old", "--reason", "checked"]
     with pytest.raises(SystemExit, match="--unreadable"):
-        run_main(monkeypatch, "drain-clear", "--name", "old", "--reason", "checked")
-    # a PID the unreadable ledger still shows that is alive refuses even with --unreadable
-    write(old, OLD_FORMAT.replace('"verified"}', f'"verified", "owner": {os.getpid()}}}'))
-    with pytest.raises(SystemExit, match=f"recorded pid {os.getpid()} may still run"):
-        run_main(monkeypatch, "drain-clear", "--name", "old", "--reason", "checked", "--unreadable")
-    write(old, OLD_FORMAT)
-    assert run_main(
-        monkeypatch, "drain-clear", "--name", "old", "--reason", "checked", "--unreadable"
-    ) == 0  # fmt: skip
+        run_main(monkeypatch, *clear)
+    for booted in (None, written - 5):  # unknown boot time, or no reboot since the write
+        monkeypatch.setattr(cw, "boot_time", lambda value=booted: value)
+        with pytest.raises(SystemExit, match="a reboot clears it"):
+            run_main(monkeypatch, *clear, "--unreadable")
+        assert old.exists()
+    monkeypatch.setattr(cw, "boot_time", lambda: written + 5)  # TEST DOUBLE: booted after the write
+    assert run_main(monkeypatch, *clear, "--unreadable") == 0
     assert not old.exists()
     [archive] = (cw.JOBS / "old" / ab.DRAIN_ARCHIVE).iterdir()
     kept = json.loads((archive / "reason.json").read_text(encoding="utf-8"))
-    assert "malformed" in kept["unreadable"]["001.drain.json"]
+    assert "001.drain.json" in kept["unreadable"] and kept["booted"] == written + 5
     assert ab.drain_problem(cw.JOBS / "w1", ws) is None
+
+
+def test_a_ledger_whose_bytes_cannot_be_read_is_never_cleared(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job = tmp_path / "w1"
+    write(job / "001.drain.json", OLD_FORMAT)
+    monkeypatch.setattr(ab, "REPLACE_WAIT_SECONDS", 0)
+    monkeypatch.setattr(Path, "read_bytes", lambda _self: (_ for _ in ()).throw(PermissionError()))
+    with pytest.raises(SystemExit, match="cannot be read .PermissionError."):
+        ab.clear_drain(job, "checked", unreadable=True, booted=2.0**40)  # even after a "reboot"
+    assert (job / "001.drain.json").exists()
+
+
+REGISTRY_STATES = {
+    "alive": lambda: {"launcher_pid": os.getpid(), "launcher_created": cw.own_start(os.getpid())},
+    "unknown": lambda: {"launcher_pid": os.getpid(), "launcher_created": "damaged"},
+    "busy-no-pid": lambda: {"status": "busy"},
+    "damaged-pid": lambda: {"worker_pid": "damaged"},
+}
+
+
+@pytest.mark.parametrize("state", sorted(REGISTRY_STATES))
+def test_drain_clear_refuses_an_unjudgeable_registry_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str
+) -> None:
+    """Review 12 F2, the normal (parsed) path: a launch whose launcher and child are gone."""
+    b = TB.Build(tmp_path, monkeypatch)
+    for key in cw.PROCESS_KEYS:
+        b.w.registry["w1"].pop(key, None)
+    b.w.registry["w1"].update({"status": "idle", **REGISTRY_STATES[state]()})
+    ledger = cw.JOBS / "w1" / "001.drain.json"
+    write(ledger, ledger_json("turn 001", ("started",)))
+    clear = ["drain-clear", "--name", "w1", "--reason", "checked"]
+    with pytest.raises(SystemExit, match="still runs" if state == "alive" else "cannot be judged"):
+        run_main(monkeypatch, *clear)
+    assert ledger.exists()
+    if state == "alive":  # --pid-checked never overrides a process proven alive
+        with pytest.raises(SystemExit, match="still runs"):
+            run_main(monkeypatch, *clear, "--pid-checked")
+        return
+    assert run_main(monkeypatch, *clear, "--pid-checked") == 0  # the PM checked the host
+    assert not ledger.exists()
+
+
+def test_retire_names_the_job_folder_that_holds_the_blocking_ledger(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review 12 (Sonnet P3): the `drain-clear` hint names `w2`, whose ledger blocks `w1`'s retire."""
+    b = TB.Build(tmp_path, monkeypatch)
+    b.w.registry["w1"]["status"] = "idle"
+    ws = b.w.registry["w1"]["agy"]["workspace"]
+    write(
+        cw.JOBS / "w2" / "004.drain.json",
+        ledger_json("turn 004", ("started",), session="x", workspace=ws),
+    )
+    with pytest.raises(SystemExit, match="run `drain-clear --name w2 "):
+        run_main(monkeypatch, "retire", "--name", "w1", "--force")
 
 
 # ---- the P3s --------------------------------------------------------------------------------------------------

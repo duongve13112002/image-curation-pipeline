@@ -751,7 +751,7 @@ No profile key, no `policy_sha256` input. `tool_sha256` changes, because the rec
   No profile key, no `policy_sha256` input. `tool_sha256` changes (both pinned files changed).
 - **Tests (`test_agy_review11.py`, 13 cases, + `test_agy_bootstrap.py`):** a failed drain records survivors ×2 (queried before close) and a proven drain records none; the real empty-Job query and a failed query; `drain-clear` with a live, unknown or gone survivor; `main` claims busy before the gates, refuses a send beside a live launcher before any gate, and marks a gate refusal; a junction alias blocks, another worktree does not; `retire` refuses on another worker's ledger of its workspace, then passes; an old-format ledger blocks until `--unreadable` (a live recorded PID refuses); the read retry; a never-created job folder; the host cleanup both ways; one passing auto-fix chain (turns 001 and 002 verified, `send` admits).
 - **Checks:**
-  - Red-first on the `88e380d3` sources (scratch copy, 3.0 MB): 12 failed, 2 passed (the cleanup `[True]` case and the auto-fix chain are regression guards), plus the known copy-location error.
+  - Red-first on the `88e380d3` sources (scratch copy, 3.0 MB): 11 of the 13 new cases failed; the 2 that passed (the cleanup `[True]` case and the auto-fix chain) are regression guards. The manual-case test in `test_agy_bootstrap.py` also failed, and there was 1 copy-location error (corrected in review 12; the round-6 text said "12 failed").
   - Mutants (scratch copy), 6 of 6 killed: N1 no survivor record (2 failed), N2 unknown survivors admitted, N3 gate refusal not marked, N4 alias unresolved, N5 retire without workspace, N6 unreadable PIDs unchecked (each 1 failed). M0: 13 passed, 1 error (copy location).
   - Affected set on the final bytes (`test_agy_*.py`, `test_cli_worker*.py`, `test_codex_hook_probe.py`, `test_codex_hooks.py`, `test_no_window.py`): `1763 passed, 7 skipped in 266.59s`.
   - `ruff check`: "All checks passed!"; `ruff format --check`: "4 files already formatted".
@@ -763,3 +763,53 @@ No profile key, no `policy_sha256` input. `tool_sha256` changes, because the rec
   - **What the next agent must do:** re-review the delta. The PM re-pins `tool_sha256` and clears old-format ledgers with `drain-clear --unreadable`.
   - **What must not be repeated:** gates before the busy claim; comparing a resolved and an unresolved path; a drain-clear that ignores recorded survivors.
 - **Noticed, not done:** a failed survivors write leaves no survivors record (residual above).
+
+### Review 12 fixes (of `04102b3b`: agy FAIL F1-F2 P2, F3 P3; Sonnet PASS, 3 P3; decision 579, last round)
+- **Root cause (PM, S31):** `--unreadable` tried to prove liveness from bytes it could not parse. No parser of damaged bytes is sound, and a regex scan would be a hand-written rule (S36).
+- **Bug-class audit, all checked:**
+  - `_loose_pids`: removed; it had no other caller.
+  - `clear_drain`: one caller (`main` `drain-clear`), plus the tests.
+  - `recorded_processes` in `drain-clear`: now inside `drain_clear_registry_gate`.
+  - `recorded_processes` in `retire`: unchanged (UNKNOWN refuses without `--force`; the ledger gate refuses even with it).
+  - `drain_problem` callers: unchanged. `retire` now calls the split-out `drain_blocker`.
+- **agy F1:**
+  - Every ledger's bytes are first read with the retry. An `OSError` refuses, even with `--unreadable`.
+  - A ledger that reads but does not parse or validate (truncated, malformed, old format, misbound, malformed `survivors`, POSIX null `pid` in a bad file) is archived only with `--unreadable`, and only when `cli_worker.boot_time()` is later than the file's `st_mtime`. Otherwise it refuses with "a reboot clears it".
+  - `boot_time()` is the existing helper: Windows `GetTickCount64`; POSIX `/proc/stat` `btime`, with None (refuses) where neither exists. No profile key.
+  - `reason.json` records `booted`.
+  - Assumption: the wall clock was not set back across the reboot.
+- **agy F2:**
+  - `drain_clear_registry_gate` runs on every `drain-clear` path. It refuses ALIVE, UNKNOWN, a damaged present `*_pid`, and a missing launcher PID while `busy`.
+  - New `--pid-checked` (CLI flag, the reviewer's fix) lifts all of these except ALIVE, after the PM checks the host. It never lifts the ledger's own proof. Without it, an UNKNOWN entry would deadlock against `retire --force`.
+- **agy F3:** in `_win_drain` the survivors record runs in the outer `finally` whenever the drain failed, and `CloseHandle(job)` runs in an inner `finally`.
+- **Sonnet P3s:**
+  - `retire` names the job folder that holds the blocking ledger (`drain_blocker` returns the folder name and the reason).
+  - New test: a successful `send` through `main` (the claim, then the real gates; `turns == 2`, idle after).
+  - The round-6 red-first count is corrected above.
+- **Audit (new literals):** `--pid-checked` (drain-clear) is protocol-bound (CLI flag); `"booted"` (`reason.json` key) is artifact-bound. No profile key, no `policy_sha256` input; `tool_sha256` changes.
+- **Tests (`test_agy_review11.py`, now 23 cases):**
+  - An unparsed ledger is cleared only after a reboot, for 4 byte kinds (old format, truncated after a live owner, bad survivors, null pid). Each kind refuses without `--unreadable`, refuses with an unknown or earlier boot, and is archived after a later one.
+  - A ledger whose bytes cannot be read is never cleared.
+  - The registry states alive, unknown, busy without PID and damaged PID all refuse; `--pid-checked` passes all but alive.
+  - An interrupt in the drain loop still records the survivors before the close.
+  - `retire` names `w2`.
+  - The successful `send` above.
+  - The round-6 old-format test was replaced by the reboot test.
+- **Checks:**
+  - Red-first on the `04102b3b` sources (scratch copy): 11 failed, 12 passed, 1 error (copy location).
+  - Mutants, 5 of 5 killed:
+    - P1 no reboot check (4 failed);
+    - P2 read error ignored;
+    - P3 UNKNOWN admitted;
+    - P4 busy without PID admitted;
+    - P5 survivors recorded only without an exception (the round-6 behaviour).
+    - P2-P5 each gave 1 failed. M0: 23 passed, 1 error.
+  - Affected set on the final bytes (`test_agy_*.py`, `test_cli_worker*.py`, `test_codex_hook_probe.py`, `test_codex_hooks.py`, `test_no_window.py`): `1773 passed, 7 skipped in 271.00s`.
+  - `ruff check`: "All checks passed!"; `ruff format --check`: "3 files already formatted".
+  - mypy (win32, through `test_slot.py`): only the 2 pre-existing lambda errors (`cli_worker.py:1114`, and `:1595`, the old `:1573` moved by the new function).
+- **not_run:** mypy on linux; the POSIX `btime` branch (Windows host); a live reboot; any live run.
+- **Labels:**
+  - **Current status:** review 12 agy F1-F3 and Sonnet P3 ×3 are fixed; uncommitted on `04102b3b`.
+  - **What was already done:** the audit, red-first, 5 mutants, the affected set, lint and mypy.
+  - **What the next agent must do:** re-review the delta. The PM re-pins `tool_sha256`. Old-format ledgers written before the last boot clear with `drain-clear --unreadable`; newer ones need a reboot.
+  - **What must not be repeated:** reading PIDs out of bytes that do not parse.

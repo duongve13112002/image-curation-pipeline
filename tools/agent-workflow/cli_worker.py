@@ -1228,6 +1228,28 @@ def recorded_processes(entry: dict[str, Any], state: str) -> list[str]:
     return found
 
 
+def drain_clear_registry_gate(name: str, entry: dict[str, Any], pid_checked: bool) -> None:
+    """Review 12 F2: `drain-clear` (every path) refuses while the registry shows a process of the worker that is
+    alive, cannot be judged (UNKNOWN), or is missing or damaged while the worker is `busy` (NO_PID: a turn may
+    run unrecorded) or present but damaged. `pid_checked` (the PM checked the host) lifts only the last two;
+    a process proven alive always refuses."""
+    if live_processes(entry):
+        raise SystemExit(f"worker {name} still runs; nothing cleared")
+    if pid_checked:
+        return
+    found = recorded_processes(entry, UNKNOWN)
+    for role in ("launcher", "worker"):
+        pid, state = entry_process_state(entry, role)
+        damaged = entry.get(f"{role}_pid") is not None and pid is None
+        if damaged or (role == "launcher" and state == NO_PID and entry.get("status") == "busy"):
+            found.append(f"{role}_pid {entry.get(f'{role}_pid')!r}")
+    if found:
+        raise SystemExit(
+            f"worker {name}: {', '.join(found)} cannot be judged (missing, damaged or unmatched); nothing "
+            "cleared; check the host, then rerun `drain-clear` with --pid-checked"
+        )
+
+
 def unverifiable_message(name: str, found: list[str]) -> str:
     """The refusal for recorded PIDs that cannot be matched to a process (legacy entry, PID possibly reused)."""
     return (
@@ -2541,21 +2563,23 @@ def main() -> int:
     dc.add_argument(
         "--unreadable",
         action="store_true",
-        help="review 11: also archive a ledger that cannot be read or has an old format, once the registry shows "
-        "no live or unverifiable process of the worker and every PID the ledger still shows is gone",
+        help="reviews 11-12: also archive a ledger that does not parse or has an old format; only after a reboot "
+        "since its last write (no process of before a reboot runs)",
+    )
+    dc.add_argument(
+        "--pid-checked",
+        action="store_true",
+        help="review 12: the PM checked on the host that the worker's unjudgeable or missing recorded PIDs are not "
+        "the worker's; never overrides a process proven alive, nor the ledger's own proof",
     )
     a = ap.parse_args()
     if a.cmd == "drain-clear":
         with RegistryLock():
             entry = load().get(a.name)
-            if isinstance(entry, dict) and live_processes(entry):
-                raise SystemExit(f"worker {a.name} still runs; nothing cleared")
-            if a.unreadable and isinstance(entry, dict) and recorded_processes(entry, UNKNOWN):
-                raise SystemExit(
-                    f"worker {a.name} has a process that cannot be judged; nothing cleared"
-                )
+            if isinstance(entry, dict):
+                drain_clear_registry_gate(a.name, entry, a.pid_checked)
             archive = sibling("agy_backend").clear_drain(
-                JOBS / a.name, a.reason, unreadable=a.unreadable
+                JOBS / a.name, a.reason, unreadable=a.unreadable, booted=boot_time()
             )
         if archive is None:
             print(f"worker {a.name}: no job folder, so no drain ledger; nothing to clear")
@@ -2615,14 +2639,18 @@ def main() -> int:
             if entry.get("backend") == "agy":
                 # review 11 F3: the worker's own workspace, so a ledger of another worker on it blocks too
                 # (`agy_retire_cleanup` cleans scratch in that worktree)
-                blocked = sibling("agy_backend").drain_problem(
+                blocked = sibling("agy_backend").drain_blocker(
                     JOBS / a.name, (entry.get("agy") or {}).get("workspace")
                 )
                 if blocked is not None:
-                    raise SystemExit(
-                        f"worker {a.name}: {blocked}; check the host, then run `drain-clear --name {a.name} "
-                        "--reason ...` first"
+                    # review 12 (Sonnet P3): name the job folder that holds the blocking ledger
+                    folder, why = blocked
+                    hint = (
+                        f"run `drain-clear --name {folder} --reason ...` first"
+                        if folder
+                        else "fix the jobs folder first"
                     )
+                    raise SystemExit(f"worker {a.name}: {why}; check the host, then {hint}")
             entry["status"] = "retired"
             for key in (*PROCESS_KEYS, "current_log"):
                 entry.pop(key, None)
