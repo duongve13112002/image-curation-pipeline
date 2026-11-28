@@ -34,7 +34,7 @@ Measurement 2 (the per-test guard that this task adds, `tests/conftest.py`, base
 - `tests/owned_stores.py` (new): `own`, `mark`, `close_since`: stores a helper opened for a test are closed when the test ends, on every outcome; module and session fixtures are before the mark and untouched.
 - `tests/conftest.py`: autouse `_a_test_leaves_no_pool_thread_alive`: mark, yield, `close_since`, then the guard; the failing test is the one that caused the leak. Cost: two `threading.enumerate()` calls per test.
 - `tests/stages/stage_helpers.py:open_store`: registers the store with `owned_stores.own`.
-- `tests/storage/test_pool_thread_guard.py` (new, 10 tests): clean case, open store named / closed store clean, unreachable-unclosed store told apart, foreign `BoundedPool`, race tolerance, baseline thread ignored, `close_since` mark and failure semantics.
+- `tests/storage/test_pool_thread_guard.py` (new, 9 tests): clean case, open store named / closed store clean, unreachable-unclosed store told apart, foreign `BoundedPool`, race tolerance, baseline thread ignored, `close_since` mark and failure semantics.
 - The `moto_endpoint` end-of-session assertion stays as a backstop.
 
 ## 4. Checks
