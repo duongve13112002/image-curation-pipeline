@@ -26,6 +26,7 @@ outside the job that swaps a path between the check and the use is not stopped; 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -33,6 +34,7 @@ import re
 import stat
 import sys
 import threading
+import time
 import uuid
 from collections.abc import Callable
 from pathlib import Path
@@ -47,6 +49,9 @@ MAX_INPUT_BYTES = (
 )  # bound: a hook input larger than this is denied unread (write_file carries content)
 MAX_PATH_CHARS = 4096  # bound: longer paths are denied
 MAX_COMMAND_CHARS = 4096  # bound: longer command lines are denied
+# protocol-bound (parser limit; review 6 F5): a longer call id is denied, and the tool name a receipt binds is cut
+# to it (a longer name then differs from the stream's and fails the turn, never passes)
+MAX_CALL_FIELD = 200
 MAX_LINE_NUMBER = (
     2**31 - 1
 )  # bound: a larger read_file StartLine/EndLine is denied (parser limit, no config exists)
@@ -119,10 +124,44 @@ READ_ONLY_FLAGS = frozenset(
 )
 RECEIPTS = "receipts"  # artifact-bound: receipt folder below the state directory
 PIN = "conversation.txt"  # artifact-bound: the conversation this job is bound to
+# T-AGYMATRIX P3-1: one decision at a time for the tools that exclude each other (a file tool and a command of one
+# turn); the lock spans the check and the receipt, so two hooks of one model step never both pass. artifact-bound.
+DECIDE_LOCK = "decide.lock"
+EXCLUSIVE_TOOLS = ("write_file", "edit_file", "run_command")
+FILE_TOOLS = frozenset({"write_file", "edit_file"})
+# bound (poll granularity of the lock wait; the wait itself is a quarter of the policy deadline)
+LOCK_POLL_SECONDS = 0.05
+# T-AGYMATRIX P3-5 (`agy.command_slot`): protocol-bound values; with `command` the host holds a test slot only while a
+# command is wanted or pending. Marker files in the state directory (artifact-bound): the host holds a slot (written
+# by the host), a command asked for one (written here).
+SLOT_SCOPES = ("turn", "command")
+SLOT_HELD = "slot-held"
+SLOT_WANTED = "slot-wanted"
+# T-AGYMATRIX fix round 1 (artifact-bound): the reclaim mutex of a dead owner's decision lock, the prefix of a
+# staged file (written whole, then linked into place), and the receipt mark of a slot-wait answer (not a policy
+# denial: `agy_backend.verify` leaves it out of `fail_on_denial`)
+RECLAIM_LOCK = "decide.lock.reclaim"
+STAGE_PREFIX = "stage-"
+SLOT_WAIT = "slot"
+WINDOWS_PID_MAX = 2**32 - 1  # protocol-bound: a Windows process id is a DWORD
+ERROR_INVALID_PARAMETER = 87  # protocol-bound: OpenProcess of a process id no process has
+STILL_ACTIVE = 259  # protocol-bound: GetExitCodeProcess of a running process
+# bound (fix round 2): an unlink of a lock another process may hold open for reading (Windows opens files without
+# FILE_SHARE_DELETE: PermissionError while the read lasts) is retried this many times, this far apart
+UNLINK_TRIES = 20
+UNLINK_PAUSE_SECONDS = 0.01
+# safety-bound TEST SEAM (P3-2): the platforms whose hook queries its Job; elsewhere a command role cannot edit files
+# (`agy_backend.CONTAINED_PLATFORMS`). A labelled test widens it to run the check on any host.
+JOB_QUERY_PLATFORMS: tuple[str, ...] = ("win32",)
 
 
 class Denied(Exception):
     """The call is refused; the message is the reason agy shows the model."""
+
+
+class SlotWait(Denied):
+    """`command_slot` `command`: an allowed command found no test slot within its bounded wait. Not a policy denial:
+    its receipt carries `wait: slot`, so `fail_on_denial` counts policy denials only (fix round 1, finding 2)."""
 
 
 class DeadlinePassed(Exception):
@@ -351,9 +390,13 @@ def load_policy(path: Path) -> dict[str, Any]:
         "deadline_seconds",
         "command_min_wait_ms",
         "loader_suffixes",
+        "agy_image",
+        "command_slot",
     }
     if not isinstance(data, dict) or set(data) != keys or data["schema"] != POLICY_SCHEMA:
         raise Denied("policy file has an unexpected shape")
+    if data["command_slot"] not in SLOT_SCOPES:
+        raise Denied(f"policy command_slot is not one of {list(SLOT_SCOPES)}")
     loaders = data["loader_suffixes"]
     if not isinstance(loaders, list) or not all(
         isinstance(s, str) and s.startswith(".") and len(s) > 1 for s in loaders
@@ -386,7 +429,7 @@ def load_policy(path: Path) -> dict[str, Any]:
         r"[0-9a-f]{64}", data["hooks_sha256"]
     ):
         raise Denied("policy hooks_sha256 is not a sha256")
-    for key in ("workspace", "state_dir", "hooks_file"):
+    for key in ("workspace", "state_dir", "hooks_file", "agy_image"):
         if not isinstance(data[key], str) or not os.path.isabs(data[key]):
             raise Denied(f"policy {key} is not absolute")
     for key in ("protected_names", "write_protected_names"):
@@ -406,9 +449,13 @@ def canonical(text: object) -> bool:
 
 
 def check_input(
-    data: Any, mode: str, policy: dict[str, Any]
+    data: Any, mode: str, policy: dict[str, Any], row: dict[str, Any] | None = None
 ) -> tuple[str, int, str, str, dict[str, Any]]:
-    """The measured stdin contract: returns (conversation, step, call id, tool name, args)."""
+    """The measured stdin contract: returns (conversation, step, call id, tool name, args).
+    Fix round 4 (live wave 1, B1): once the envelope and the identity (conversation, step, call id) are checked,
+    `row` (the receipt) is bound to them and to the tool name BEFORE the call shape, tool name and argument checks.
+    One bind-first path for allow and deny: a disallowed tool's deny receipt is bound to its step like an allow
+    receipt, so the backend accounts it as a denial. An input whose envelope or identity fails stays unbound."""
     if not isinstance(data, dict):
         raise Denied("hook input is not an object")
     keys = set(data)
@@ -431,11 +478,22 @@ def check_input(
         ws
     ]:
         raise Denied("workspace paths are not exactly the job workspace")
-    if not isinstance(call, dict) or set(call) != {"id", "name", "args"}:
+    if not isinstance(call, dict):
         raise Denied("tool call has an unexpected shape")
-    name, args, call_id = call["name"], call["args"], call["id"]
-    if not isinstance(call_id, str) or not call_id or len(call_id) > 200:
+    call_id = call.get("id")
+    if not isinstance(call_id, str) or not call_id or len(call_id) > MAX_CALL_FIELD:
         raise Denied("tool call id missing")
+    name = call.get("name")
+    if row is not None:  # bind first (B1): every refusal below is a bound deny of this step
+        row.update(
+            step=step,
+            call_id=call_id,
+            conversation_id=conversation,
+            tool=name[:MAX_CALL_FIELD] if isinstance(name, str) else None,
+        )
+    if set(call) != {"id", "name", "args"}:
+        raise Denied("tool call has an unexpected shape")
+    args = call["args"]
     if not isinstance(name, str) or name not in TOOL_ARGS:
         raise Denied(f"tool {str(name)[:60]!r} is not allowed for this run")
     if not isinstance(args, dict):
@@ -537,11 +595,247 @@ def no_live_command(policy: dict[str, Any]) -> None:
     with that image denies `write_file` / `edit_file`, so no command and no child of it (which ends with the
     command's own Job, `agy_contain.py`) can swap a checked path before the write."""
     prefixes = policy["tools"]["run_command"]["prefixes"]
-    if not prefixes:
+    if not prefixes or sys.platform not in JOB_QUERY_PLATFORMS:
         return
+    images = {os.path.normcase(os.path.normpath(i)) for i in job_images()}
+    # T-AGYMATRIX P3-2: a hook whose immediate Job lacks the agy pin (a launcher's or a per-hook Job) sees none of
+    # the turn's commands; an empty list then proves nothing, so the blind check denies (fail closed)
+    if os.path.normcase(os.path.normpath(policy["agy_image"])) not in images:
+        raise Denied("agy is not in this hook's Job: the hook cannot see the turn's commands")
     wanted = {os.path.normcase(os.path.normpath(p.split(" ")[0])) for p in prefixes}
-    if any(os.path.normcase(os.path.normpath(i)) in wanted for i in job_images()):
+    if images & wanted:
         raise Denied("a command of this turn is still running: file tools wait until it returns")
+
+
+def pending_steps(rows: list[dict[str, Any]], tools: frozenset[str] | set[str]) -> list[int]:
+    """Steps of an allowed PreToolUse of one of `tools` whose PostToolUse receipt is not written yet: the call is
+    pending or running (agy runs PostToolUse after the tool returns; measured by the live matrix, M-async)."""
+    done = {r.get("step") for r in rows if r.get("event") == "post"}
+    return sorted(
+        r["step"]
+        for r in rows
+        if r.get("event") == "pre"
+        and r.get("decision") == "allow"
+        and r.get("tool") in tools
+        and isinstance(r.get("step"), int)
+        and r["step"] not in done
+    )
+
+
+def pid_alive(pid: int) -> bool:
+    """Liveness as `test_slot._alive`: only a provably gone process is dead; a process id no process can own, one
+    that cannot be opened or inspected, or any unknown error counts as alive (its lock is kept: fail closed)."""
+    if pid <= 0:
+        return True
+    if sys.platform == "win32":
+        if pid > WINDOWS_PID_MAX:
+            return True
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined,unused-ignore]
+        k32.OpenProcess.restype = ctypes.c_void_p
+        # fix round 2 (P3): explicit, as `job_images` does
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        handle = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return bool(ctypes.get_last_error() != ERROR_INVALID_PARAMETER)  # type: ignore[attr-defined,unused-ignore]
+        try:
+            code = ctypes.c_ulong()
+            if not k32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return True
+            return bool(code.value == STILL_ACTIVE)
+        finally:
+            k32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    # EPERM (another user or sandbox), a PID beyond pid_t, anything unknown
+    except (OverflowError, OSError):
+        return True
+    return True
+
+
+def publish(state: Path, path: Path, text: str) -> None:
+    """Create `path` holding `text`, whole and exclusively (fix round 1, finding 3): the text is written to a staged
+    file of the state directory and hard-linked into place, so a lockless reader sees no file or the whole file;
+    an existing `path` raises FileExistsError, as `O_EXCL` does. The staged name is unique and always removed."""
+    stage = state / f"{STAGE_PREFIX}{uuid.uuid4().hex}"
+    fd = os.open(stage, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="ascii") as fh:
+            fh.write(text)
+        os.link(stage, path)
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(stage)
+
+
+def unlink_bounded(path: Path) -> bool:
+    """Remove `path`, retrying a bounded number of times while another process holds it open (Windows
+    PermissionError); True when it is gone. False leaves it: the caller keeps it and retries later (fix round 2)."""
+    for attempt in range(UNLINK_TRIES):
+        try:
+            os.unlink(path)
+            return True
+        except FileNotFoundError:
+            return True
+        except PermissionError:
+            if attempt + 1 < UNLINK_TRIES:
+                time.sleep(UNLINK_PAUSE_SECONDS)
+        except OSError:
+            return False
+    return False
+
+
+def owner_record() -> str:
+    """The text of a lock this process takes: its PID and a fresh nonce, so a lock of a reused PID never reads as
+    the dead owner's lock (fix round 2, P1)."""
+    return f"{os.getpid()} {uuid.uuid4().hex}"
+
+
+def lock_owner(text: str) -> int | None:
+    """The PID of an `owner_record` text, None for any other text (never reclaimed: fail closed)."""
+    parts = text.split(" ")
+    if len(parts) != 2 or not parts[0].isdigit() or len(parts[1]) != 32:
+        return None
+    return int(parts[0])
+
+
+def reclaim_dead_lock(state: Path, path: Path) -> bool:
+    """Remove a decision lock whose owner is provably gone (a hook ended by its deadline or killed); True when
+    removed. One hook reclaims at a time (exclusive `RECLAIM_LOCK`); inside it the record is read again and must be
+    the same owner record (PID and nonce) and its PID must still be dead, so a fresh lock, of a live hook or of one
+    with a reused PID, is never removed (fix round 2, P1). An unreadable or foreign record, a live owner, a held
+    reclaim mutex or one left by a hook that died while reclaiming keep the lock (deny: fail closed)."""
+    try:
+        text = path.read_text(encoding="ascii")
+    except OSError:
+        return False
+    owner = lock_owner(text)
+    # this process counts as alive too: another thread of it (the host's holder) may own the lock
+    if owner is None or pid_alive(owner):
+        return False
+    mutex = state / RECLAIM_LOCK
+    if not take_mutex(state, mutex):
+        return False
+    try:
+        if path.read_text(encoding="ascii") != text or pid_alive(owner):
+            return False
+        return unlink_bounded(path)
+    except OSError:
+        return False
+    finally:
+        # review 3 P3-4: never ignored; a mutex left behind holds this owner record, reclaimed once it ends
+        if not unlink_bounded(mutex):
+            raise Denied("the reclaim mutex could not be removed: retry the tool call")
+
+
+def take_mutex(state: Path, mutex: Path) -> bool:
+    """Publish `mutex` with this process's owner record; True when taken (bootstrap round, review 3 P3-1). A mutex
+    whose owner is provably gone (a hook killed while reclaiming, or whose unlink failed) is moved aside under a
+    unique name, which one hook wins; the moved file must still hold the record first read (else a live hook's
+    fresh mutex was moved: it is linked back and this call gives up), then it is removed and the publish is tried
+    once more. A foreign record or a live owner keeps it (fail closed)."""
+    try:
+        publish(state, mutex, owner_record())
+        return True
+    except FileExistsError:
+        pass
+    try:
+        text = mutex.read_text(encoding="ascii")
+    except OSError:
+        return False
+    owner = lock_owner(text)
+    if owner is None or pid_alive(owner):
+        return False
+    aside = state / f"{mutex.name}.dead-{uuid.uuid4().hex}"
+    try:
+        os.rename(mutex, aside)
+    except OSError:
+        return False
+    try:
+        moved: str | None = aside.read_text(encoding="ascii")
+    except OSError:
+        moved = None
+    if moved != text:
+        # fails when a newer mutex exists: the moved one stays aside, inert
+        try:
+            os.link(aside, mutex)
+        except OSError:
+            return False
+        unlink_bounded(aside)  # the second name only; the mutex is back in place
+        return False
+    if not unlink_bounded(aside):
+        return False
+    try:
+        publish(state, mutex, owner_record())
+        return True
+    except FileExistsError:
+        return False
+
+
+def take_lock(state: Path, wait_seconds: float) -> Path:
+    """The turn's decision lock (exclusive create, the owner's PID published with it), waited for at most
+    `wait_seconds`; a dead owner's lock is reclaimed (fix round 1, finding 5); held by a live one: Denied."""
+    path = state / DECIDE_LOCK
+    end = time.monotonic() + wait_seconds
+    while True:
+        try:
+            publish(state, path, owner_record())
+            return path
+        except FileExistsError:
+            pass
+        if reclaim_dead_lock(state, path):
+            continue
+        if time.monotonic() >= end:
+            raise Denied("another tool call of this turn is being decided: retry it")
+        time.sleep(LOCK_POLL_SECONDS)
+
+
+def exclusive_checks(name: str, policy: dict[str, Any]) -> None:
+    """T-AGYMATRIX P3-1 (under the decision lock): a file tool waits while a command of this turn is pending or
+    running and a command waits while a file tool is pending, whatever order agy runs the hooks of one model step
+    in; any pending call of the other class denies, one with the same `stepIdx` included (fix round 1, finding 4)."""
+    try:
+        rows = load_receipts(Path(policy["state_dir"]))
+    except (OSError, ValueError) as exc:
+        raise Denied(f"receipts unreadable: {exc}") from None
+    other = frozenset({"run_command"}) if name in FILE_TOOLS else FILE_TOOLS
+    busy = pending_steps(rows, other)
+    if busy:
+        raise Denied(
+            f"step {busy[0]} of this turn has not returned: {name} waits until it does (one at a time)"
+        )
+
+
+def wait_for_slot(state: Path, policy: dict[str, Any], lock_box: list[Path]) -> bool:
+    """`command_slot` `command` (T-AGYMATRIX P3-5, fix round 1 findings 1-2), for a command `decide` allowed, under
+    the decision lock: True when the host already holds a test slot. Else it asks for one (`SLOT_WANTED`), gives the
+    lock back so the host can publish `SLOT_HELD`, waits at most a quarter of the policy deadline (lock wait, slot
+    wait and lock wait again end before the deadline), takes the lock again and returns False (the caller re-checks
+    everything) or raises SlotWait. The wait is in the hook: a denied call is not retried by the model reliably."""
+    held = state / SLOT_HELD
+    if held.is_file():
+        return True
+    os.close(os.open(state / SLOT_WANTED, os.O_WRONLY | os.O_CREAT, 0o600))
+    # still open by a reader: the host cannot publish; kept, released after the receipt
+    if not unlink_bounded(lock_box[-1]):
+        raise SlotWait("the decision lock could not be given back: run the command again later")
+    lock_box.pop()
+    quarter = policy["deadline_seconds"] / 4
+    end = time.monotonic() + quarter
+    while not held.is_file() and time.monotonic() < end:
+        time.sleep(LOCK_POLL_SECONDS)
+    lock_box.append(take_lock(state, quarter))
+    if not held.is_file():
+        raise SlotWait(
+            "every machine test slot is busy: the host keeps asking for one; run the same command again later"
+        )
+    return False
 
 
 def decide(name: str, args: dict[str, Any], policy: dict[str, Any]) -> str:
@@ -617,23 +911,19 @@ def digest(args: Any) -> str:
 def pin_conversation(state: Path, conversation: str) -> None:
     """Bind the job to the first conversation id its hook sees; later events of another id are denied."""
     pin = state / PIN
-    try:
-        fd = os.open(pin, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:  # published whole: a parallel hook never reads an empty pin (fix round 1, finding 3 class)
+        publish(state, pin, conversation)
     except FileExistsError:
         if pin.read_text(encoding="ascii").strip() != conversation:
             raise Denied("another conversation than the pinned one") from None
-        return
-    with os.fdopen(fd, "w", encoding="ascii") as fh:
-        fh.write(conversation)
 
 
 def write_receipt(state: Path, row: dict[str, Any]) -> None:
+    """One receipt file, published whole and exclusively (`publish`): lockless readers never see a partial one."""
     folder = state / RECEIPTS
     folder.mkdir(exist_ok=True)
     name = f"{row['event']}-{row['step']:06d}-{hashlib.sha256(row['call_id'].encode()).hexdigest()[:16]}"
-    fd = os.open(folder / f"{name}.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w", encoding="ascii") as fh:
-        fh.write(json.dumps(row, sort_keys=True, ensure_ascii=True))
+    publish(state, folder / f"{name}.json", json.dumps(row, sort_keys=True, ensure_ascii=True))
 
 
 def load_receipts(state: Path) -> list[dict[str, Any]]:
@@ -660,25 +950,52 @@ def run(
     policy = load_policy(policy_path)
     state = Path(policy["state_dir"])
     row: dict[str, Any] = {"event": mode, "step": -1, "call_id": "", "conversation_id": None}
+    lock_box: list[Path] = []
+    try:
+        return _decide_and_receipt(mode, policy, state, raw, row, claim, lock_box)
+    finally:
+        for lock in lock_box:  # after the receipt: the next decision sees it
+            # bounded (fix round 2); one left behind names this PID, which ends now: the next hook reclaims it
+            unlink_bounded(lock)
+
+
+def _decide_and_receipt(
+    mode: str,
+    policy: dict[str, Any],
+    state: Path,
+    raw: bytes,
+    row: dict[str, Any],
+    claim: Callable[[], bool],
+    lock_box: list[Path],
+) -> dict[str, Any]:
     try:
         if len(raw) > MAX_INPUT_BYTES:
             raise Denied("hook input too large")
         data = strict_json(raw)
         row["arg_keys"] = arg_keys(data)
-        conversation, step, call_id, name, args = check_input(data, mode, policy)
-        row.update(
-            step=step,
-            call_id=call_id,
-            conversation_id=conversation,
-            tool=name,
-            args_digest=digest(args),
-        )
+        # binds step, call id, conversation and tool into `row` before its tool checks (B1)
+        conversation, _, _, name, args = check_input(data, mode, policy, row)
+        row["args_digest"] = digest(args)
         pin_conversation(state, conversation)
         check_hook_file(policy)  # before every decision: a tampered guard never decides
+        exclusive = (
+            mode == "pre" and name in EXCLUSIVE_TOOLS and policy["tools"]["run_command"]["prefixes"]
+        )
+        if exclusive:
+            lock_box.append(take_lock(state, policy["deadline_seconds"] / 4))
+            exclusive_checks(name, policy)
         row["binding"] = decide(name, args, policy)
+        # fix round 1 finding 2: only a command `decide` allowed asks for a slot; after a wait (lock given back)
+        # every check runs again on the state of now
+        if exclusive and name == "run_command" and policy["command_slot"] == "command":
+            if not wait_for_slot(state, policy, lock_box):
+                exclusive_checks(name, policy)
+                row["binding"] = decide(name, args, policy)
         row["decision"] = "allow"
     except Denied as exc:
         row.update(decision="deny", reason=str(exc))
+        if isinstance(exc, SlotWait):
+            row["wait"] = SLOT_WAIT
     if row["step"] < 0:
         row["call_id"] = uuid.uuid4().hex  # unbound input: a unique violation receipt
     if not claim():

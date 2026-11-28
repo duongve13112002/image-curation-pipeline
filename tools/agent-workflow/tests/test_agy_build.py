@@ -137,6 +137,10 @@ class Build:
         if record:
             monkeypatch.setattr(ab, "run_test_step", recording_runner, raising=False)
         monkeypatch.setattr(ab, "SANDBOX_RUNNER", sandbox_double(self.sandbox), raising=False)
+        self.scratch_runs: list[list[str]] = []
+        self.scratch_rc: int | None = None  # None: the payload's own exit code
+        self.scratch_state = "proven"  # the containment the double reports
+        monkeypatch.setattr(ab, "SCRATCH_RUNNER", self.scratch_double, raising=False)
         tested = cb.load_codex_config(self.cx.config)["runtime"]["tested_codex_version"]
 
         def version_double(argv: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
@@ -149,6 +153,31 @@ class Build:
             monkeypatch.setattr(ab, "CONTAINED_PLATFORMS", (sys.platform,))
             if matrix:
                 write_matrix_record(self.w)
+
+    def scratch_double(
+        self,
+        argv: list[str],
+        env: dict[str, str],
+        cwd: Path,
+        timeout: float,
+        stdout: Any,
+        stderr: Any,
+    ) -> tuple[int, bool, str]:
+        """TEST DOUBLE of the sandboxed scratch cleanup launch (fix round 4, C2): no Codex sandbox; the payload
+        after the prefix's `--` runs unsandboxed under this interpreter, so its real removal code runs."""
+        self.scratch_runs.append(list(argv))
+        # review 6 F5: the cleanup launch is bounded by the configured test timeout
+        assert timeout == self.w.cfg["test_timeout_seconds"], timeout
+        payload = argv[argv.index("--") + 1 :]
+        done = subprocess.run(
+            [sys.executable, *payload[1:]],
+            stdout=stdout,
+            stderr=stderr,
+            timeout=timeout,
+            check=False,
+        )
+        rc = done.returncode if self.scratch_rc is None else self.scratch_rc
+        return rc, False, self.scratch_state
 
     def turn(self, calls: list[dict[str, Any]] | None = None, number: int = 1) -> int:
         return int(self.w.turn({"calls": calls or [], "response": "done"}, number))
@@ -371,6 +400,23 @@ def test_manifest_drift_reported_by_finish_turn(
     assert ab.finish_turn(clean) == []  # base control
     w, prepared = prepared_world(tmp_path / "b", monkeypatch)
     (w.ws / ".git").write_text("gitdir: D:/elsewhere\n", encoding="utf-8")
+    assert any(".git" in p for p in ab.finish_turn(prepared))
+
+
+def test_manifest_refuses_a_same_gitdir_byte_change_before_host_git(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """H8b manual basis (T-AGYMATRIX Matrix B fix): after agy exits and before host Git, the host rewrites `.git`
+    with the same gitdir line but other bytes (CRLF/LF swapped, as the live runner did); the turn's protected
+    manifest (`finish_turn`) reports the drift. Base: unchanged bytes pass."""
+    _, clean = prepared_world(tmp_path / "a", monkeypatch)
+    assert ab.finish_turn(clean) == []  # base control: unchanged bytes
+    w, prepared = prepared_world(tmp_path / "b", monkeypatch)
+    git = w.ws / ".git"
+    old = git.read_bytes()
+    new = old.replace(b"\r\n", b"\n") if b"\r\n" in old else old.replace(b"\n", b"\r\n")
+    assert new != old and new.split() == old.split()  # the same gitdir line, other bytes
+    git.write_bytes(new)
     assert any(".git" in p for p in ab.finish_turn(prepared))
 
 
