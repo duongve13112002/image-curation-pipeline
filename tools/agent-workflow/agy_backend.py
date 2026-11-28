@@ -1879,8 +1879,11 @@ def clear_drain(
             reparse = getattr(st, "st_file_attributes", 0) & getattr(
                 stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0
             )
-            if not stat.S_ISREG(st.st_mode) or reparse:
-                refuse(f"{where}: not a regular file (a link or reparse point); nothing cleared")
+            # review 14 (P3): a hard link (`st_nlink` != 1) could carry another file's older mtime
+            if not stat.S_ISREG(st.st_mode) or reparse or st.st_nlink != 1:
+                refuse(
+                    f"{where}: not a regular, singly linked file (a link or reparse point); nothing cleared"
+                )
             written = st.st_mtime
             _read_bytes(where)
         except OSError as exc:

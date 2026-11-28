@@ -369,17 +369,21 @@ def test_an_unjudgeable_registry_entry_is_admitted_only_after_a_boot_after_its_t
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str
 ) -> None:
     b = TB.Build(tmp_path, monkeypatch)
-    turn = _me()
-    clear = unjudged(b, state, dt.datetime.fromtimestamp(turn).isoformat())
+    # review 14 (P3): the turn start as `now()` stores it, truncated to seconds
+    text = dt.datetime.fromtimestamp(_me()).isoformat(timespec="seconds")
+    clear = unjudged(b, state, text)
+    turn = dt.datetime.fromisoformat(text).timestamp()
+    margin = getattr(cw, "DST_FOLD_SECONDS", 3600) + cw.PROCESS_TIME_TOLERANCE_SECONDS + 1
     ledger = cw.JOBS / "w1" / "001.drain.json"
-    for booted in (None, turn - 5):  # unknown boot, or no boot since the turn began
+    # unknown boot, no boot since the turn began, a boot inside the margin, a boot at its edge
+    for booted in (None, turn - 5, turn + 5, turn + margin):
         monkeypatch.setattr(cw, "boot_time", lambda value=booted: value)
         expected = "still runs" if state == "alive" else "a reboot clears it"
         with pytest.raises(SystemExit, match=expected):
             run_main(monkeypatch, *clear)
         assert ledger.exists()
-    # TEST DOUBLE: booted after the turn start
-    monkeypatch.setattr(cw, "boot_time", lambda: turn + 5)
+    # TEST DOUBLE: booted after the turn start plus the margin (review 14)
+    monkeypatch.setattr(cw, "boot_time", lambda: turn + margin + 1)
     if state == "alive":  # a process proven alive always refuses
         with pytest.raises(SystemExit, match="still runs"):
             run_main(monkeypatch, *clear)
@@ -419,11 +423,22 @@ def test_a_linked_ledger_is_never_cleared(tmp_path: Path) -> None:
     job.mkdir()
     link_dir(target, job / "001.drain.json")
     try:
-        with pytest.raises(SystemExit, match="not a regular file"):
+        with pytest.raises(SystemExit, match="not a regular"):
             ab.clear_drain(job, "checked", unreadable=True, booted=2.0**40)
     finally:  # the link only, never its target
         (os.rmdir if sys.platform == "win32" else os.unlink)(job / "001.drain.json")
     assert (target / "x").exists()
+
+
+def test_a_hard_linked_ledger_is_never_cleared(tmp_path: Path) -> None:
+    """Review 14 (P3): a second name of an older file would carry that file's mtime."""
+    job, older = tmp_path / "w1", tmp_path / "older.json"
+    write(older, OLD_FORMAT)
+    job.mkdir()
+    os.link(older, job / "001.drain.json")
+    with pytest.raises(SystemExit, match="singly linked"):
+        ab.clear_drain(job, "checked", unreadable=True, booted=2.0**40)
+    assert (job / "001.drain.json").exists() and older.exists()
 
 
 def test_retire_names_the_job_folder_that_holds_the_blocking_ledger(

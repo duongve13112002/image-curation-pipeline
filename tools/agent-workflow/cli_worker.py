@@ -560,6 +560,10 @@ def pid_alive(pid: int) -> bool:
 # Linux `btime` and clock-tick rounding; it is a safety-bound identity limit (a reused PID must also have been created
 # within it of the original, i.e. the original must have died that fast), not a deployment choice.
 PROCESS_TIME_TOLERANCE_SECONDS = 2.0
+# safety-bound (review 14): `last_used` is naive local time truncated to seconds (`now()`), so the turn start it
+# gives can be up to one second early, or one hour early after a DST fall-back fold. A boot proves a turn's
+# processes gone only when it is later than the turn start by this fold, the process tolerance and one second.
+DST_FOLD_SECONDS = 3600
 ALIVE, GONE, UNKNOWN, NO_PID = "alive", "gone", "unknown", "none"
 WINDOWS_EPOCH_OFFSET_100NS = 116_444_736_000_000_000  # 1601-01-01 to 1970-01-01 in FILETIME ticks
 STILL_ACTIVE = 259
@@ -1247,7 +1251,9 @@ def drain_clear_registry_gate(name: str, entry: dict[str, Any], booted: float | 
     if not found:
         return
     turn = turn_start_epoch(entry)
-    if booted is None or turn is None or booted <= turn:
+    # review 14: see DST_FOLD_SECONDS
+    margin = DST_FOLD_SECONDS + PROCESS_TIME_TOLERANCE_SECONDS + 1
+    if booted is None or turn is None or booted <= turn + margin:
         raise SystemExit(
             f"worker {name}: {', '.join(found)} cannot be judged (missing, damaged or unmatched) and the "
             "machine has not provably booted since the turn started; nothing cleared (a reboot clears it)"

@@ -858,3 +858,21 @@ No profile key, no `policy_sha256` input. `tool_sha256` changes, because the rec
   - **What was already done:** the premise check, red-first, 3 mutants, the affected set, lint and mypy.
   - **What the next agent must do:** re-review the delta. The PM re-pins `tool_sha256`. A worker blocked on an unjudgeable registry entry or an unparsed ledger is cleared after a reboot with `drain-clear` (`--unreadable` for the ledger).
   - **What must not be repeated:** an operator override flag on the drain gate.
+
+### Review 14 fixes (of `f2af9072`: Sonnet PASS, 2 P3 unchanged; agy FAIL P2 boot-after-turn precision, 2 P3)
+- **P2 (PM decision: keep the registry time format):** `drain_clear_registry_gate` admits the unjudgeable states only when `booted > turn + DST_FOLD_SECONDS + PROCESS_TIME_TOLERANCE_SECONDS + 1`. A reboot clears such a block only when it came more than about an hour (3603 s) after the turn started.
+  - `DST_FOLD_SECONDS = 3600` in `cli_worker.py`: safety-bound. It covers a DST fall-back fold, and the one-second truncation of `now()`'s naive local `last_used`.
+- **P3:** `clear_drain` also refuses a ledger with `st_nlink != 1` (as `_plain_file` `:960` does).
+- **P3 (test):** the turn start is written with `isoformat(timespec="seconds")`, as `now()` stores it. New cases: a boot inside the margin (+5 s) and at its edge (+margin) refuse; +margin+1 admits. A hard-linked ledger refuses.
+- **Audit (new literal):** `DST_FOLD_SECONDS` 3600 is safety-bound (reason above). No profile key; `tool_sha256` changes.
+- **Checks:**
+  - Red-first on the `f2af9072` sources (scratch copy): 5 failed (the 4 unjudgeable states, the hard link), 23 passed, 1 error (copy location).
+  - Mutants, 2 of 2 killed: R1 no margin (4 failed); R2 hard links admitted (1 failed). M0 new bytes: 28 passed.
+  - Affected set on the final bytes (`test_agy_*.py`, `test_cli_worker*.py`, `test_codex_hook_probe.py`, `test_codex_hooks.py`, `test_no_window.py`): `1778 passed, 7 skipped in 278.32s`.
+  - `ruff check`: "All checks passed!"; `ruff format --check`: "3 files already formatted".
+  - mypy (win32): only the 2 pre-existing lambda errors (now `cli_worker.py:1118`, `:1604`; checked before the last comment-only reformat).
+- **not_run:** mypy on linux; the POSIX branches; a live reboot; any live run.
+- **Labels:**
+  - **Current status:** the review 14 P2 and 2 P3 are fixed; uncommitted on `f2af9072`.
+  - **Next:** re-review the delta; the PM re-pins `tool_sha256`.
+  - **Do not repeat:** a zero-tolerance comparison of a second-truncated local time with an epoch boot time.
