@@ -2728,7 +2728,7 @@ class WinDacl:
         """Write the folder's DACL back verbatim from `sddl`, control flags included, without computing inheritance
         and without touching any child. `SetNamedSecurityInfoW` cannot do this for a DACL that is not
         auto-inherited: it re-inherits the parent's ACEs into it (T-AGYACLFIX), so the caller uses this only to
-        undo exactly that (`reinherited_only`)."""
+        undo exactly that (`reset_is_exact`)."""
         sd = self.c.c_void_p()
         if not self.adv.ConvertStringSecurityDescriptorToSecurityDescriptorW(
             sddl, SDDL_REVISION_1, self.c.byref(sd), None
@@ -2843,7 +2843,7 @@ def dacl_equal(before: str, after: str) -> bool:
 
 def _sddl_aces(sddl: str) -> tuple[str, list[str]]:
     """(header without the auto-inherited flag, ACE strings) of a DACL SDDL; an ACE that itself holds parentheses
-    (a conditional ACE) splits wrongly, which only makes `reinherited_only` False (the difference is refused)."""
+    (a conditional ACE) splits wrongly, which only makes `reset_is_exact` False (the difference is refused)."""
     head, sep, rest = sddl.partition("(")
     return head.replace("AI", ""), [a.rstrip(")") for a in rest.split("(")] if sep else []
 
@@ -2854,26 +2854,91 @@ def _ace_inherited(ace: str) -> bool:
     return "ID" in (flags[i : i + 2] for i in range(0, len(flags), 2))
 
 
-def reinherited_only(before: str, after: str) -> bool:
-    """Only the inherited ACEs (flag `ID`) differ: the same header (ignoring `AI`) and the same explicit ACEs in the
-    same order. This is what `SetNamedSecurityInfoW` does to a DACL that is not auto-inherited: it recomputes the
-    inherited ACEs from the parent (measured in T-AGYACLFIX: the parent's ACEs are added, stale inherited ones
-    dropped, inherited ones listed after the explicit ones). An explicit ACE added, removed, changed or reordered is
-    a real difference."""
+SDDL_ALLOW_TYPES = frozenset({"A", "OA", "XA", "ZA"})  # SDDL ACE types of a DACL that grant
+
+
+def _ace_fields(ace: str) -> list[str] | None:
+    """The six `;`-separated fields of a plain ACE (type;flags;rights;object;inherit object;trustee), else None:
+    a conditional or resource-attribute ACE (extra fields, nested parentheses) is not parsed, so it is refused."""
+    fields = ace.split(";")
+    return fields if len(fields) == 6 and fields[0] and ")" not in ace else None
+
+
+def _inherited_allow(ace: str) -> bool:
+    fields = _ace_fields(ace)
+    return fields is not None and fields[0] in SDDL_ALLOW_TYPES and _ace_inherited(ace)
+
+
+SDDL_DENY_TYPES = frozenset(
+    {"D", "OD"}
+)  # plain deny ACE types (a conditional `XD` has more fields: refused)
+
+
+_TwinKey = tuple[str, frozenset[str], str, str, str, str]
+
+
+def _twin_key(ace: str) -> _TwinKey:
+    """(type, flag tokens without `ID`, rights, object GUID, inherit-object GUID, trustee) of a plain ACE."""
+    fields = _ace_fields(ace) or ["", "", "", "", "", ""]
+    flags = frozenset(fields[1][i : i + 2] for i in range(0, len(fields[1]), 2)) - {"ID"}
+    return (fields[0], flags, fields[2], fields[3], fields[4], fields[5])
+
+
+def _redundant_inherited_deny(ace: str, twins: set[_TwinKey]) -> bool:
+    """An inherited (`ID`) deny whose explicit twin (the same type, trustee, rights and flags apart from `ID`) is an
+    earlier ACE of the DACL that is kept: dropping it changes no access, as the twin denies the same earlier."""
+    fields = _ace_fields(ace)
+    return (
+        fields is not None
+        and fields[0] in SDDL_DENY_TYPES
+        and _ace_inherited(ace)
+        and _twin_key(ace) in twins
+    )
+
+
+def reset_is_exact(before: str, after: str) -> bool:
+    """T-AGYACLFIX2 (S31): the one rule that lets `settle_dacl` write `before` back verbatim. `before`'s ACE list
+    must equal `after`'s ACE list with zero or more removable ACEs dropped, in the same order; the headers must be
+    equal ignoring `AI` (the normalisation of `dacl_equal`). Removable: an inherited (`ID`) ALLOW ACE, or (round 2) an
+    inherited DENY ACE whose explicit twin (`_redundant_inherited_deny`) precedes it in the kept list, so the reset
+    changes no access it keeps. It cannot reorder an ACE, drop or add any other deny, drop an explicit ACE, or grant
+    an ACE the folder lacks, whatever the record file said. An ACE that does not parse as a plain six-field ACE makes
+    it False. The OS re-inheritance on a DACL that is not auto-inherited (N222 claim 4) adds the parent's ACEs
+    after the explicit ones (a fresh folder holds the parent's deny as an explicit copy), so that restore passes."""
     head_b, aces_b = _sddl_aces(before)
     head_a, aces_a = _sddl_aces(after)
-    return head_b == head_a and [a for a in aces_b if not _ace_inherited(a)] == [
-        a for a in aces_a if not _ace_inherited(a)
-    ]
+    if head_b != head_a or any(_ace_fields(a) is None for a in aces_b + aces_a):
+        return False
+    # greedy is exact: a removable ACE equal to the next wanted one may always be the match (the twin set only grows)
+    matched = 0
+    twins: set[_TwinKey] = set()  # the explicit ACEs matched so far
+    for ace in aces_a:
+        if matched < len(aces_b) and ace == aces_b[matched]:
+            matched += 1
+            if not _ace_inherited(ace):
+                twins.add(_twin_key(ace))
+        elif not (_inherited_allow(ace) or _redundant_inherited_deny(ace, twins)):
+            return False
+    return matched == len(aces_b)
 
 
-def settle_dacl(api: Any, ws: str, before: str) -> tuple[str, bool]:
+class DaclRace(RuntimeError):
+    """The folder changed identity between the ACE removal and the reset; nothing was written."""
+
+
+def settle_dacl(
+    api: Any, ws: str, before: str, identity: tuple[int, int] | list[int]
+) -> tuple[str, bool]:
     """(the folder's DACL after the removal, whether it was reset): when the removal's write only re-inherited the
-    parent's ACEs into a DACL that was not auto-inherited, the recorded before DACL is written back verbatim; the
-    caller still compares the result with `dacl_equal`, so any other difference stays a failure."""
+    parent's ACEs into a DACL that was not auto-inherited, the recorded before DACL is written back verbatim, unless
+    that is not exactly the current DACL minus inherited allow ACEs (`reset_is_exact`; the record file's `before` is
+    not trusted) or the folder is no longer the recorded object (`DaclRace`). The caller still compares the result
+    with `dacl_equal`, so a refused reset stays a failure with both SDDL strings."""
     after = str(api.sddl(ws))
-    if dacl_equal(before, after) or not reinherited_only(before, after):
+    if dacl_equal(before, after) or not reset_is_exact(before, after):
         return after, False
+    if _identity(Path(ws)) != tuple(identity):
+        raise DaclRace(f"{ws} was replaced between the ACE removal and the reset; nothing written")
     api.reset(ws, before)
     return str(api.sddl(ws)), True
 
@@ -2959,7 +3024,10 @@ def recover_turn_acl(root: Path, cfg: dict[str, Any], ws: Path, api: Any = None)
         )
     api = dacl_api() if api is None else api
     removed = api.remove(str(ws), record["sid"])
-    after, _ = settle_dacl(api, str(ws), record["before"])
+    try:
+        after, _ = settle_dacl(api, str(ws), record["before"], record["identity"])
+    except DaclRace as exc:
+        refuse(f"workspace ACL record {path}: {exc}; record kept")
     if not dacl_equal(record["before"], after):
         refuse(
             f"workspace ACL of {ws} differs from the recorded before DACL after recovery (record kept): "
@@ -2991,7 +3059,9 @@ def restore_turn_acl(prepared: dict[str, Any]) -> list[str]:
         else:
             api = entry["api"]
             found = api.remove(ws, entry["sid"])
-            entry["after"], entry["reset"] = settle_dacl(api, ws, entry["before"])
+            entry["after"], entry["reset"] = settle_dacl(
+                api, ws, entry["before"], entry["identity"]
+            )
             outcome = "restored"
             if not found:
                 problems.append(
