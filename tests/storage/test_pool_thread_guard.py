@@ -63,7 +63,7 @@ def test_a_bounded_pool_of_another_owner_is_named_too() -> None:
     try:
         assert pool.map(lambda n: n, range(4)) == [0, 1, 2, 3]
         message = pool_threads.leaked_since(before, SHORT_GRACE_S)
-        assert message is not None and "flags-input_1" in message
+        assert message is not None and "flags-input_" in message
     finally:
         pool.close()
     assert pool_threads.leaked_since(before, SHORT_GRACE_S) is None
@@ -119,8 +119,9 @@ def test_close_since_tries_every_store_and_raises_the_first_failure() -> None:
             closed.append("fine")
 
     position = owned_stores.mark()
-    owned_stores.own(Fine())  # type: ignore[type-var]  # a double: only `close` is used
-    owned_stores.own(Failing())  # type: ignore[type-var]
+    fine, failing = Fine(), Failing()
+    owned_stores.own(fine)  # type: ignore[type-var]  # a double: only `close` is used
+    owned_stores.own(failing)  # type: ignore[type-var]
     with pytest.raises(RuntimeError, match="close failed"):
         owned_stores.close_since(position)
     assert closed == ["failing", "fine"]

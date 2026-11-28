@@ -7,17 +7,21 @@ from __future__ import annotations
 import copy
 import io
 import struct
+import sys
 import zlib
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import numpy as np
-import owned_stores
 from PIL import Image
 
 from curation.decode import STAGE, DecodeSettings, InlinePool, PassReport, run_decode_pass
 from curation.storage import ShardState, Storage, StorageSettings
+
+# Child processes import this helper without pytest's tests/ path.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import owned_stores  # noqa: E402
 
 # test-only: the default test profile's `integrity.max_image_pixels` (conftest preloads OpenCV with twice this)
 MAX_IMAGE_PIXELS = 200000

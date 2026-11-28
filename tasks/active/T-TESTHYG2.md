@@ -39,7 +39,31 @@ Measurement 2 (the per-test guard that this task adds, `tests/conftest.py`, base
 
 ## 4. Checks
 
-See section 6 (filled at the end).
+Current attempt: fixed the foreign-pool assertion to match the stable prefix; worker index depends on scheduling. Next: run the guard and split the wider set within the time limit.
+
+Guard set: 9 passed in 5.47 s. `tests/flags`: 277 passed in 115.46 s, no teardown errors. Both used the limiter, `-n 2`, `.tmp/b`; next is `tests/gpu_pass`.
+
+`tests/gpu_pass`: 1013 passed, 19 skipped, 7 warnings in 550.74 s, no teardown errors. Same limiter, interpreter, flags and basetemp. `tests/stages`, `tests/storage` (other than guard), and mutants: not_run, step budget exhausted. The previously recorded set 3 remains applicable: only the guard's test assertion changed since that run.
+
+QA turn 2: stages first run: 9 failed, 375 passed, 1 skipped, no guard or teardown errors (152.61 s). Two weak-reference assertions exposed the owner's strong references after explicit close; seven child-process tests exposed `stage_helpers` importing `owned_stores` without `tests/` on the child's import path. Changed the registry to weak references and made the test helper add that path for subprocesses; retained references to owner-test doubles. Rerun pending. Earlier runs preceded this owner change and are not evidence for the final bytes.
+
+QA turn 2 final results, Windows unit tests, project venv, `PYTHONPATH=<worktree>/src`, `PYTHONNOUSERSITE=1`, `PYTHONDONTWRITEBYTECODE=1`, worktree TEMP/TMP: `python -B tools/agent-workflow/test_slot.py -- python -m pytest -p no:cacheprovider -q -n 2 --basetemp=.tmp/b <set>`: stages 384 passed, 1 skipped in 137.17 s; storage 752 passed, 4 skipped, 1 failed in 200.04 s; flags 277 passed in 143.98 s; the five named gpu_pass leak tests in section 1, 5 passed in 19.98 s. No guard or teardown errors in these runs; the nine guard tests passed in storage. Storage failure is `test_map_unit_tickets.py::test_an_admitted_unit_never_runs_after_its_window_expired_across_a_drain[read-ahead]`: `_SubmitPark.resume.wait(PARK)` expired and `park.timeouts` contained `submit park`; this is the same previously observed harness timing failure, not a proven product failure. Its scheduling cause is not resolved. Full gpu_pass and set 3 results above precede the owner change; only the five previously leaking gpu_pass cases were rerun after it.
+
+QA turn 3: the read-ahead test alone passed with the guard (1 passed, 1.12 s) and with the guard removed in a scratch copy of root conftest (1 passed, 1.00 s), both through the limiter. The latter used `-p unguarded --confcutdir=tests/storage`; scratch copied the root conftest except its guard fixture. The equal outcomes are consistent with a load-sensitive timing harness; the exact scheduling cause is unproved. `git log --all --oneline -- tests/storage/test_map_unit_tickets.py` lists `0945f510` and `dfc0ba67` but does not document an earlier failure. Search of `tests/ground_truth`, `tests/fit`, `tests/vlm` for the three module names found the direct importer `tests/ground_truth/test_keyword_review.py` and a comment in `tests/ground_truth/conftest.py`; no other importer.
+
+QA turn 3 final: on the revised owner, the limiter command `python -B tools/agent-workflow/test_slot.py -- python -m pytest -p no:cacheprovider -q -n 2 --basetemp=.tmp/b <set>` yielded `tests/gpu_pass`: 1013 passed, 19 skipped, 7 warnings in 373.30 s; `tests/ground_truth/test_keyword_review.py`: 17 passed in 6.43 s. Both had zero guard and teardown errors. The original complete storage run remains 1 failed; the individual comparison does not turn it green.
+
+Scratch-copy mutants, each once through the limiter with `-p mutant_plugin -p no:cacheprovider -q --basetemp=.tmp/b tests/storage/test_pool_thread_guard.py`, `PYTHONPATH` beginning with the corresponding `.tmp/t/mutants/<case>`: `no_close` killed (2 failed, 7 passed, 1 teardown error); `zero_mark` killed (1 failed, 8 passed); `zero_join` killed (1 failed, 8 passed). The plugin loads only the altered scratch module; failures are mutation evidence. Ruff, format and mypy on the three changed files: `All checks passed!`, `3 files already formatted`, `Success: no issues found in 3 source files`.
+
+Windows static checks on the changed files: `ruff check` output `All checks passed!`; `ruff format --check` outputs `7 files already formatted` and `1 file already formatted`; `mypy` outputs `Success: no issues found in 7 source files` and `Success: no issues found in 1 source file` (the first group included an unchanged storage fixture; the second covered the remaining changed helper). The test slot is occupied by other worktrees; the guard command is waiting.
+
+Merged tree `4ec4364b`, Windows, project venv, `PYTHONPATH` points to this worktree (`curation.__file__` verified). Test commands use `test_slot.py`, `-n 2`, separate worktree basetemps.
+
+- Guard set: **1 failed, 8 passed**. `test_a_bounded_pool_of_another_owner_is_named_too` expects `flags-input_1`, but the guard reported the live `flags-input_2`; worker identity varies with scheduling. Fix required.
+- Windows static checks on the seven changed test files: `ruff check`: `All checks passed!`; `ruff format --check`: `7 files already formatted`; `mypy`: `Success: no issues found in 7 source files`.
+- Wider set `tests/flags tests/gpu_pass tests/stages tests/storage`: interrupted at 41% after four failures appeared; pytest printed no failure details. Result incomplete, no claim on teardown.
+- `tests/ground_truth tests/fit tests/vlm`, `-x`: 153 passed, 1 failed, 1 error; Windows path lengths of 262 characters exceeded 259. Retried using `.tmp/c`: **3062 passed, 3 skipped, 643.17 s**. This exceeded the brief's 10-minute limit by 43 seconds.
+- Mutations: not_run, pending implementation command and fix. Linux checks: not_run, Windows environment only.
 
 ## 5. Noticed, not done
 
@@ -56,3 +80,25 @@ Configuration impact: none. Only test code changes; no profile key, schema, mode
 | `GRACE_S = 5.0` (join window of the guard) | none (test harness) | the `grace_s` parameter, tests pass `1.0` and `5.0` | none | `test_pool_thread_guard.py` race and leak tests | test-only |
 | `POOL_THREAD_PREFIXES` | none | names the worker threads `BoundedPool` gives (`storage/layer.py:176-183`, `flags/inputs.py:126`) | none | foreign-pool test | artifact-bound |
 | `SHORT_GRACE_S = 1.0` | none | tests only | none | the same tests | test-only |
+
+Audit evidence: the guard set passes within storage, exercising the race, leak, owner and foreign-pool tests named above; all three targeted mutants were killed. No runtime value or profile key changed. Weak-reference ownership and subprocess import path are test-only lifecycle and test-discovery behavior, validated by the guard, stages, GPU-pass and keyword-review runs above; no profile, override or refusal applies. The earlier storage run has one load-sensitive timing failure; the individual test passed both with and without the guard.
+
+## Completion report
+
+QA turn 3: read-ahead comparison passed with and without the guard; the earlier full storage run still has one timing failure. On the revised owner, GPU-pass passed 1013 tests with 19 skipped and the sole relevant set 3 importer passed 17 tests. Earlier stages passed 384 with 1 skipped, flags 277, and three mutants were killed. Full evidence and audit are in sections 4 and 6. Scratch paths `.tmp/b`, `.tmp/t`, `.tmp/c`, `.tmp/T-TESTHYG2-run` remain after prior host-guard denials; no retry. No Git writes, GPU or network calls. Git previously reported restricted `.secrets/README.md` missing; it was not accessed or changed.
+
+## Handoff
+
+- **Current status:** TESTING; the full storage run has one timing failure, with the individual comparison passing both ways.
+- **What was already done:** Stages, flags, revised-owner GPU-pass and the set 3 importer passed; three mutants killed; storage had no guard or teardown errors.
+- **What the next agent must do:** Review the load-sensitive storage failure and decide whether to rerun the full storage set; PM removes listed scratch safely.
+- **What must not be repeated:** Do not attribute the storage timeout to the guard without evidence, raise a timeout, retry policy-denied cleanup, or traverse links.
+- **Lessons learned:** Test ownership must permit explicitly closed stores to be collected; subprocesses need their own test-helper import path.
+
+## Worker completion
+
+- [x] Changes: Fixed the worker-name assertion, changed the test store registry to weak references and fixed helper imports in subprocesses; updated this record.
+- [x] Checks: Stages 384 passed, 1 skipped; storage 752 passed, 4 skipped, 1 failed; read-ahead passed once with and once without guard; flags 277 passed; gpu_pass 1013 passed, 19 skipped; keyword-review 17 passed; three mutants killed; Ruff, format and mypy passed. Details in section 4.
+- [x] Cleanup: `.tmp/b`, `.tmp/t`, `.tmp/c` and `.tmp/T-TESTHYG2-run` remain; prior inspection or cleanup was blocked by the host guard. No test command started by this attempt remains running.
+- [x] Remaining: The full storage run has one load-sensitive timing failure despite both individual comparisons passing; PM to review and remove listed scratch. No green full-storage claim.
+
