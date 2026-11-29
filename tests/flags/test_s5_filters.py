@@ -16,7 +16,7 @@ from hypothesis import strategies as st
 
 from curation.flags import FlagsInputError, FlagsSettings, ScoreColumn
 from curation.flags.filters import FlagsResult, compute_flags, lowest_fraction
-from s5_helpers import NSFW_LABELS, S5Image, cid, s5_inputs, s5_settings, s5_unfitted_settings
+from s5_helpers import FIT, NSFW_LABELS, S5Image, cid, s5_inputs, s5_settings, s5_unfitted_settings
 
 
 def run(settings: FlagsSettings, images: list[S5Image], **kw: Any) -> FlagsResult:
@@ -257,34 +257,17 @@ def test_s5_nsfw_maps_the_models_own_label_to_a_flag_and_one_model_never_rejects
     assert next(o for o in r.outcomes if o.name == "nsfw").notes == {"capped_to_review": 1, "uncertain": 0}
 
 
-def test_s5_nsfw_rejects_when_the_profile_does_not_require_a_second_model_or_a_second_model_agrees(
-    root: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_s5_nsfw_rejects_when_the_profile_does_not_require_a_second_model(root: Path) -> None:
     images = nsfw_images()
     s = s5_settings(root, **{"filters.nsfw.reject_requires_two_models": False})
     assert table(run(only(s, "nsfw"), images), images)[("high", "nsfw_explicit")][2] == "reject"
-    # a second NSFW signal (the later NudeNet head) lifts the cap: TEST-ONLY extension of the signal list
-    monkeypatch.setattr("curation.flags.filters.NSFW_SIGNALS", ("nsfw_level", "nsfw_second"))
-    x = s5_inputs(images)
-    x.scores["nsfw_second"] = ScoreColumn(np.array([3]), np.array([1.0]), [None], "repo/other@rev:0")
-    both = compute_flags(only(s5_settings(root), "nsfw"), x)
-    assert next(r for r in both.rows if r.flag == "nsfw_explicit").action == "reject"
-    # the second model scored another image (node 2, `medium`), not the explicit one (node 3): that image has
-    # one model only, so it stays `review` even though two models exist in the run
-    x = s5_inputs(images)
-    x.scores["nsfw_second"] = ScoreColumn(np.array([2]), np.array([1.0]), [None], "repo/other@rev:0")
-    other = compute_flags(only(s5_settings(root), "nsfw"), x)
-    assert next(r for r in other.rows if r.flag == "nsfw_explicit").action == "review"
-    assert next(o for o in other.outcomes if o.name == "nsfw").notes["capped_to_review"] == 1
 
 
-def test_s5_nsfw_reads_only_nsfw_level_so_a_nudenet_row_does_not_lift_the_reject_cap(root: Path) -> None:
-    """T-NSFWSIG (decision 409): `NSFW_SIGNALS` is `("nsfw_level",)`, so the NudeNet rows S2 writes are not read here and an
-    explicit reject stays `review` under `reject_requires_two_models: true` (R-001). The cap lifts only when a later change
-    adds the second model to the signal list, as the test above does with a stand-in."""
+def test_s5_nsfw_unfitted_nudenet_cuts_do_not_lift_the_reject_cap(root: Path) -> None:
+    """Unfitted detector cuts cannot authorize a reject, even when both score rows exist (R-004)."""
     from curation.flags.filters import NSFW_SIGNALS
 
-    assert NSFW_SIGNALS == ("nsfw_level",)
+    assert "nudenet_explicit" in NSFW_SIGNALS
     images = nsfw_images()
     x = s5_inputs(images)
     for signal in ("nudenet_suggestive", "nudenet_explicit"):
@@ -292,6 +275,96 @@ def test_s5_nsfw_reads_only_nsfw_level_so_a_nudenet_row_does_not_lift_the_reject
     got = compute_flags(only(s5_settings(root), "nsfw"), x)
     assert next(r for r in got.rows if r.flag == "nsfw_explicit").action == "review"
     assert next(o for o in got.outcomes if o.name == "nsfw").notes["capped_to_review"] == 1
+
+
+@pytest.mark.parametrize(
+    ("nodes", "scores", "action"),
+    [([3], [0.9], "reject"), ([3], [0.7], "reject"), ([3], [0.1], "review"), ([2], [0.9], "review")],
+)
+def test_s5_explicit_requires_fitted_per_image_detector_agreement(
+    root: Path, nodes: list[int], scores: list[float], action: str
+) -> None:
+    images = nsfw_images()
+    x = s5_inputs(images)
+    x.scores["nudenet_explicit"] = ScoreColumn(
+        np.array(nodes), np.array(scores), [None], "repo/nudenet@rev:0"
+    )
+    s = s5_settings(root, **{"filters.nsfw.nudenet_cuts": {"suggestive": 0.4, "explicit": 0.7}})
+    got = compute_flags(only(s, "nsfw"), x)
+    assert next(r for r in got.rows if r.node == 3 and r.flag == "nsfw_explicit").action == action
+
+
+@given(
+    action=st.sampled_from(["flag", "review", "reject"]),
+    uncertain=st.sampled_from(["flag", "review"]),
+    single_source=st.sampled_from(["classifier", "detector", "detector_only"]),
+)
+def test_explicit_agreement_action_is_monotone(
+    root: Path, action: str, uncertain: str, single_source: str
+) -> None:
+    s = only(
+        s5_settings(
+            root,
+            **{
+                "filters.nsfw.nudenet_cuts": {"suggestive": 0.4, "explicit": 0.7},
+                "filters.nsfw.actions.nsfw_explicit": action,
+                "filters.nsfw.uncertain": uncertain,
+            },
+        ),
+        "nsfw",
+    )
+    results = []
+    for detector_score in (0.2, 0.9):
+        image = nsfw_images()[0 if single_source == "detector" and detector_score == 0.2 else 3]
+        x = s5_inputs([image])
+        if single_source == "detector_only" and detector_score == 0.2:
+            del x.scores["nsfw_level"]
+        score = 0.9 if single_source == "detector_only" else detector_score
+        if single_source == "detector" and detector_score == 0.2:
+            score = 0.9
+        x.scores["nudenet_explicit"] = ScoreColumn(
+            np.array([0]), np.array([score]), [None], "repo/nudenet@rev:0"
+        )
+        result = compute_flags(s, x)
+        row = next(r for r in result.rows if r.node == 0 and r.flag == "nsfw_explicit")
+        if single_source == "classifier" and detector_score == 0.2:
+            assert row.level == "uncertain:high"
+        results.append(
+            (row.action, next(o for o in result.outcomes if o.name == "nsfw").notes["capped_to_review"])
+        )
+    expected_single = "review" if action == "reject" else action
+    assert results[0] == (expected_single, int(action == "reject"))
+    assert results[1] == (action, 0)
+
+
+@pytest.mark.parametrize("cuts", [{"suggestive": FIT, "explicit": 0.7}, {"suggestive": 0.4, "explicit": FIT}])
+def test_s5_nudenet_suggestive_and_unfitted_cut(root: Path, cuts: dict[str, Any]) -> None:
+    images = nsfw_images()
+    x = s5_inputs(images)
+    x.scores["nudenet_suggestive"] = ScoreColumn(np.array([0]), np.array([0.6]), [None], "repo/nudenet@rev:0")
+    fitted = s5_settings(root, **{"filters.nsfw.nudenet_cuts": {"suggestive": 0.4, "explicit": 0.7}})
+    assert any(
+        r.node == 0 and r.flag == "nsfw_suggestive" for r in compute_flags(only(fitted, "nsfw"), x).rows
+    )
+    held = s5_settings(root, **{"filters.nsfw.nudenet_cuts": cuts})
+    assert not any(r.node == 0 for r in compute_flags(only(held, "nsfw"), x).rows)
+
+
+def test_s5_suggestive_detector_does_not_lower_explicit_classifier(root: Path) -> None:
+    x = s5_inputs(nsfw_images())
+    x.scores["nudenet_suggestive"] = ScoreColumn(np.array([3]), np.array([0.6]), [None], "repo/nudenet@rev:0")
+    s = s5_settings(root, **{"filters.nsfw.nudenet_cuts": {"suggestive": 0.4, "explicit": 0.7}})
+    row = next(r for r in compute_flags(only(s, "nsfw"), x).rows if r.node == 3)
+    assert (row.flag, row.action) == ("nsfw_explicit", "review")
+
+
+def test_s5_nudenet_without_classifier_is_uncertain(root: Path) -> None:
+    x = s5_inputs(nsfw_images())
+    del x.scores["nsfw_level"]
+    x.scores["nudenet_explicit"] = ScoreColumn(np.array([3]), np.array([0.9]), [None], "repo/nudenet@rev:0")
+    s = s5_settings(root, **{"filters.nsfw.nudenet_cuts": {"suggestive": 0.4, "explicit": 0.7}})
+    row = next(r for r in compute_flags(only(s, "nsfw"), x).rows if r.node == 3)
+    assert (row.flag, row.action) == ("nsfw_explicit", "review")
 
 
 def test_s5_nsfw_a_label_mapped_to_review_uses_the_uncertain_action(root: Path) -> None:

@@ -47,7 +47,7 @@ from .tables import (
 
 # v3: per-mark metadata flags change the S5 output; v4 (T-ROOTFREE, decision 307): a root file of a folder-mode source
 # ranks as free-style in `folder_mode_first`, which can change the elected representative
-CODE_VERSION = "flags.v4"
+CODE_VERSION = "flags.v5"
 SAFE_POINT = "S5 flags"  # protocol-bound: the stage named by a cooperative stop
 
 

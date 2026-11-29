@@ -226,6 +226,16 @@ def _filter(block: Mapping[str, Any], name: str) -> FilterSettings:
         thresholds[key] = _threshold(raw, f"{where}.{key}", key, kind)
     if name == "nsfw":
         thresholds.update(_safe_pair(raw, where))
+        cuts = raw.get("nudenet_cuts")
+        if not isinstance(cuts, Mapping):
+            raise FlagsConfigError(f"{where}.nudenet_cuts must be a mapping")
+        thresholds["nudenet_cuts"] = {
+            key: _threshold(cuts, f"{where}.nudenet_cuts.{key}", key, "unit")
+            for key in ("suggestive", "explicit")
+        }
+        if all(v is not None for v in thresholds["nudenet_cuts"].values()):
+            if thresholds["nudenet_cuts"]["suggestive"] > thresholds["nudenet_cuts"]["explicit"]:
+                raise FlagsConfigError(f"{where}.nudenet_cuts.suggestive must not exceed explicit")
     if name == "watermark":
         _require_rising(where, thresholds)
     actions: dict[str, str] = {}

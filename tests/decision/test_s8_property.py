@@ -12,6 +12,67 @@ from test_s8_policy import ABSENT_MAX, BOOK, CAT, DOG, FISH, PRESENT_MIN, ROUTER
 from curation.decision import Facts, RouteFact
 from curation.decision.policy import ACTIONS, FLAG_REASON, CandidateFact, FlagFact, KeywordFact, VlmFact
 
+RelationCase = tuple[int, dict[tuple[int, int], tuple[str, str]], list[bool], list[int], list[int]]
+
+
+@st.composite
+def relation_cases(draw: st.DrawFn) -> RelationCase:
+    n = draw(st.integers(2, 6))
+    pairs = [(a, b) for a in range(n) for b in range(a + 1, n)]
+    labels = draw(
+        st.lists(
+            st.tuples(
+                st.sampled_from(["none", "parent", "child", "related", "same"]),
+                st.sampled_from(["user", "model"]),
+            ),
+            min_size=len(pairs),
+            max_size=len(pairs),
+        )
+    )
+    confirmed = draw(st.lists(st.booleans(), min_size=n - 1, max_size=n - 1))
+    ranks = draw(st.lists(st.integers(0, 10), min_size=n - 1, max_size=n - 1))
+    order = draw(st.permutations(tuple(range(1, n))))
+    return n, dict(zip(pairs, labels, strict=True)), confirmed, ranks, order
+
+
+@given(relation_cases())
+def test_selection_final_set_invariants(case: RelationCase) -> None:
+    from test_s8_policy import facts, ok, route
+
+    from curation.concepts.tree.relations import Decision as TreeDecision
+    from curation.decision import TagBook, decide
+    from curation.decision.bind import TreeRelations
+    from curation.decision.inputs import SourceRelations
+    from curation.ground_truth.keywords import Compare
+
+    n, labels, confirmed, ranks, order = case
+    decisions = {
+        pair: TreeDecision(label, source) for pair, (label, source) in labels.items() if label != "none"
+    }
+    relations = TreeRelations({"a": SourceRelations(decisions, n, "property")})
+    book = TagBook({("a", i): (f"concept-{i}",) for i in range(n)}, Compare("NFC", True))
+    p = policy(book=book, relations=relations)
+    candidates = tuple(CandidateFact("a", i, ranks[i - 1] / 10, "topk") for i in order)
+    keys = [ask("candidate", ("a", i)) for i in range(1, n)]
+    answers = {key: ok(0.9 if confirmed[i] else 0.1) for i, key in enumerate(keys)}
+    r = route("present", own=0, candidates=candidates, asked=frozenset(keys), answers=answers)
+    result = decide(facts(r), p)
+    eligible = {0} | {i for i in range(1, n) if confirmed[i - 1]}
+    kept = {int(tag.removeprefix("concept-")) for tag in result.tags}
+    assert kept <= eligible
+    assert all(relations.allowed_together(("a", a), ("a", b)) for a in kept for b in kept if a != b)
+    for i in eligible - kept:
+        blockers = {j for j in kept if not relations.allowed_together(("a", i), ("a", j))}
+        assert blockers
+        # A child blocked solely by its direct parents must replace those parents.
+        assert any(("a", j) not in relations.parents(("a", i)) for j in blockers)
+    assert ("MULTI_CONCEPT" in result.reasons) == (len(kept) > 1)
+    reversed_route = route(
+        "present", own=0, candidates=candidates[::-1], asked=frozenset(keys), answers=answers
+    )
+    assert decide(facts(reversed_route), p) == result
+
+
 CONCEPTS = [CAT, DOG, FISH]
 statuses = st.sampled_from(
     ["ok", "non_image", "corrupt", "truncated", "animated", "unprocessed", "too_large"]

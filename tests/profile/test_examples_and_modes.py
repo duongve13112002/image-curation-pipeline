@@ -23,6 +23,17 @@ from profile_helpers import (
 STATUS_MESSAGE = "set `status: ready`"
 
 
+@pytest.mark.parametrize("cap", [None, True, -1])
+def test_monitor_cap_rejects_invalid_profile_values(root: Path, ready: dict[str, Any], cap: Any) -> None:
+    ready["review"]["monitor_sample_max"] = cap
+    assert any(p.path == "review.monitor_sample_max" for p in problems_of(root, ready))
+
+
+def test_monitor_cap_is_required_by_profile(root: Path, ready: dict[str, Any]) -> None:
+    del ready["review"]["monitor_sample_max"]
+    assert has_problem(problems_of(root, ready), "review.monitor_sample_max", "missing_key")
+
+
 def test_sentinel_names_match_the_contract() -> None:
     assert tuple(SENTINEL_NAMES) == SENTINELS
 

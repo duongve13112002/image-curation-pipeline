@@ -29,9 +29,8 @@ from .tables import ACTION_RANK
 F64 = NDArray[np.float64]
 B8 = NDArray[np.bool_]
 
-# protocol-bound: the signals S2 writes for the NSFW filter (one model today; contracts/README.md names `nudenet` as
-# a later one). `reject_requires_two_models` counts the signals of this tuple that have values.
-NSFW_SIGNALS = ("nsfw_level",)
+# protocol-bound: the score signals written by the two NSFW detectors.
+NSFW_SIGNALS = ("nsfw_level", "nudenet_suggestive", "nudenet_explicit")
 # protocol-bound: signals no head writes yet, so their filters cannot run (docs/stages/S2-gpu-pass.md)
 NO_MODEL = {
     "ai_detected": "no head writes `aigc_p` yet (phase 2)",
@@ -187,10 +186,7 @@ def _text_heavy(f: FilterSettings, x: Inputs) -> list[FlagRow]:
 
 
 def _nsfw(f: FilterSettings, x: Inputs) -> tuple[list[FlagRow], dict[str, int]]:
-    models = [s for s in NSFW_SIGNALS if s in x.scores]
-    if not models:
-        raise _NotRun("no `nsfw_level` scores (gpu_pass.heads.nsfw_level)")
-    col = x.scores["nsfw_level"]
+    col = x.scores.get("nsfw_level")
     level_map: dict[str, str] = f.thresholds["level_map"]
     labels: tuple[str, ...] | None = None
     rows: list[FlagRow] = []
@@ -199,13 +195,18 @@ def _nsfw(f: FilterSettings, x: Inputs) -> tuple[list[FlagRow], dict[str, int]]:
     safe_cut: float | None = f.thresholds.get("safe_probability_max")  # None: the pair is absent
     if safe_cut is not None:
         notes.update({"safe_cut_promoted": 0, "safe_cut_capped_to_review": 0})
-    # models that scored each image: an image seen by one model only never reaches `reject` (R-001), even when
-    # another model scored other images. Whether a second model also agrees on the level is decided where its
-    # output is mapped (the later NudeNet head); here only the presence of an independent score counts.
-    scored_by = np.zeros(len(x.content_ids), dtype=np.int64)
-    for signal in models:
-        scored_by[x.scores[signal].node] += 1
-    for node, value, extra in zip(col.node.tolist(), col.value.tolist(), col.extra, strict=True):
+    cuts = f.thresholds["nudenet_cuts"]
+    fitted = cuts["suggestive"] is not None and cuts["explicit"] is not None
+    nude = {
+        level: dense(x.scores[signal], len(x.content_ids))
+        for level, signal in (("suggestive", "nudenet_suggestive"), ("explicit", "nudenet_explicit"))
+        if signal in x.scores
+    }
+    if col is None and (not fitted or not nude):
+        raise _NotRun("no `nsfw_level` scores (gpu_pass.heads.nsfw_level)")
+    scored = set(col.node.tolist()) if col is not None else set()
+    entries = zip(col.node.tolist(), col.value.tolist(), col.extra, strict=True) if col is not None else ()
+    for node, value, extra in entries:
         got, probs = _labels_and_probs(extra, x.content_ids[node])
         if labels is None:
             labels = got
@@ -225,6 +226,26 @@ def _nsfw(f: FilterSettings, x: Inputs) -> tuple[list[FlagRow], dict[str, int]]:
             )
         label = labels[max(range(len(probs)), key=lambda i: (probs[i], -i))]  # first label of the largest p
         target = level_map[label]
+        explicit = fitted and "explicit" in nude and nude["explicit"][node] >= cuts["explicit"]
+        suggestive = fitted and "suggestive" in nude and nude["suggestive"][node] >= cuts["suggestive"]
+        if target != "nsfw_explicit" and explicit:
+            target = "nsfw_explicit"
+            if f.reject_requires_two_models:
+                action = f.actions[target]
+                if action == "reject":
+                    action = "review"
+                    notes["capped_to_review"] += 1
+                rows.append(FlagRow(node, target, f.name, f"uncertain:{label}", action, value))
+                continue
+        elif target == "none" and suggestive:
+            target = "nsfw_suggestive"
+        if fitted and target == "nsfw_explicit" and not explicit and f.reject_requires_two_models:
+            action = f.actions[target]
+            if action == "reject":
+                action = "review"
+                notes["capped_to_review"] += 1
+            rows.append(FlagRow(node, target, f.name, f"uncertain:{label}", action, value))
+            continue
         # The fitted cut on the summed safe probability only promotes (T-NSFWFIT2): a `none` or `review` row becomes
         # `nsfw_suggestive`; a row the map already made suggestive or explicit is left alone, and the action never falls
         # below the one the map gave. It never writes `nsfw_explicit` and never reads `level_map` for its own level.
@@ -252,15 +273,39 @@ def _nsfw(f: FilterSettings, x: Inputs) -> tuple[list[FlagRow], dict[str, int]]:
             rows.append(FlagRow(node, "nsfw_suggestive", f.name, f"uncertain:{label}", f.uncertain, value))
             continue
         action = f.actions[target]
-        if (
-            target == "nsfw_explicit"
-            and action == "reject"
-            and f.reject_requires_two_models
-            and scored_by[node] < 2
-        ):
+        if target == "nsfw_explicit" and action == "reject" and f.reject_requires_two_models and not explicit:
             action = "review"  # one model never rejects alone (R-001)
             notes["capped_to_review"] += 1
         rows.append(FlagRow(node, target, f.name, label, action, value))
+    if fitted:
+        nude_nodes = {
+            int(node)
+            for signal in ("nudenet_suggestive", "nudenet_explicit")
+            if signal in x.scores
+            for node in x.scores[signal].node
+        }
+        for node in sorted(nude_nodes - scored):
+            explicit = "explicit" in nude and nude["explicit"][node] >= cuts["explicit"]
+            suggestive = "suggestive" in nude and nude["suggestive"][node] >= cuts["suggestive"]
+            if explicit:
+                action = f.actions["nsfw_explicit"]
+                if f.reject_requires_two_models and action == "reject":
+                    action = "review"
+                    notes["capped_to_review"] += 1
+                rows.append(
+                    FlagRow(node, "nsfw_explicit", f.name, "nudenet:explicit", action, nude["explicit"][node])
+                )
+            elif suggestive:
+                rows.append(
+                    FlagRow(
+                        node,
+                        "nsfw_suggestive",
+                        f.name,
+                        "nudenet:suggestive",
+                        f.actions["nsfw_suggestive"],
+                        nude["suggestive"][node],
+                    )
+                )
     return rows, notes
 
 
@@ -359,7 +404,12 @@ def filter_signals(f: FilterSettings) -> tuple[str, ...]:
     if f.name == "text_heavy":
         return (f.signal,) if f.signal is not None else ()
     if f.name == "nsfw":
-        return NSFW_SIGNALS
+        cuts = f.thresholds["nudenet_cuts"]
+        return (
+            NSFW_SIGNALS
+            if all(cuts[level] is not None for level in ("suggestive", "explicit"))
+            else ("nsfw_level",)
+        )
     return ()
 
 

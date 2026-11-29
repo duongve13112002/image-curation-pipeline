@@ -14,7 +14,7 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 
-from .graph import CYCLE, Contradiction, contradicted_pairs
+from .graph import CYCLE, Contradiction, contradicted_pairs, strongly_connected
 from .relations import CHILD, PARENT, RELATED, SOURCE_MODEL, Decision, invert
 
 Pair = tuple[int, int]
@@ -27,7 +27,6 @@ class RelationGraph:
         self._decisions = dict(decisions)
         self._doubt = contradicted_pairs(contradictions)
         self._constraining: dict[Pair, str] = {}
-        self._children: dict[int, set[int]] = defaultdict(set)
         for pair, decision in self._decisions.items():
             if not self._gives_constraint(pair, decision) or decision.relation not in (
                 PARENT,
@@ -36,10 +35,25 @@ class RelationGraph:
             ):
                 continue
             self._constraining[pair] = decision.relation
+        adjacency: dict[int, list[int]] = defaultdict(list)
+        for (a, b), relation in self._constraining.items():
+            if relation == PARENT:
+                adjacency[a].append(b)
+            elif relation == CHILD:
+                adjacency[b].append(a)
+        cycles = [
+            component for component in strongly_connected(sorted(adjacency), adjacency) if len(component) > 1
+        ]
+        cycle_of = {node: i for i, component in enumerate(cycles) for node in component}
+        self._children: dict[int, set[int]] = defaultdict(set)
+        for pair, relation in list(self._constraining.items()):
             a, b = pair
-            if decision.relation == PARENT:
+            if relation in (PARENT, CHILD) and a in cycle_of and cycle_of.get(b) == cycle_of[a]:
+                del self._constraining[pair]
+                continue
+            if relation == PARENT:
                 self._children[a].add(b)
-            elif decision.relation == CHILD:
+            elif relation == CHILD:
                 self._children[b].add(a)
 
     def _gives_constraint(self, pair: Pair, decision: Decision) -> bool:

@@ -85,6 +85,44 @@ def test_a_decided_label_counts_in_a_label_conflict_but_not_inside_a_cycle() -> 
     assert g.constraint(0, 1) is None  # no decided label is trusted inside a cycle: a cycle cannot be true
 
 
+def test_hidden_cycle_drops_only_cycle_edges() -> None:
+    labels = {
+        (0, 1): "parent",
+        (1, 2): "parent",
+        (0, 2): "child",
+        (0, 3): "same",
+        (1, 3): "same",
+        (2, 3): "same",
+        (2, 4): "parent",
+    }
+    d = decisions(labels, "user")
+    g = RelationGraph(d, find_contradictions(labels, 5))
+    assert all(g.constraint(*pair) is None for pair in ((0, 1), (1, 2), (0, 2)))
+    assert g.constraint(2, 4) == "parent"
+    assert g.keep_compatible([0, 1, 2, 4]) == [0, 1, 4]
+
+
+@given(
+    st.lists(st.sampled_from(["same", "parent", "child", "related", "sibling"]), min_size=15, max_size=15),
+    st.lists(st.sampled_from(["user", "agent", "model"]), min_size=15, max_size=15),
+)
+def test_effective_parent_edges_are_acyclic_for_any_label_source_mix(
+    labels: list[str], sources: list[str]
+) -> None:
+    from curation.concepts.tree.graph import strongly_connected
+
+    pairs = [(a, b) for a in range(6) for b in range(a + 1, 6)]
+    d = {pair: Decision(label, source) for pair, label, source in zip(pairs, labels, sources, strict=True)}
+    g = RelationGraph(d, find_contradictions({pair: v.relation for pair, v in d.items()}, 6))
+    adjacency: dict[int, list[int]] = {i: [] for i in range(6)}
+    for a, b in pairs:
+        if g.constraint(a, b) == "parent":
+            adjacency[a].append(b)
+        elif g.constraint(a, b) == "child":
+            adjacency[b].append(a)
+    assert all(len(component) == 1 for component in strongly_connected(range(6), adjacency))
+
+
 @given(
     st.lists(
         st.sampled_from(["same", "parent", "child", "sibling", "related", "unrelated"]),

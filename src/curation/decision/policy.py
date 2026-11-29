@@ -424,12 +424,16 @@ def _own_state(r: RouteFact, p: Policy, own: Concept) -> tuple[str, tuple[int, .
 
 def _compose(
     p: Policy, own: Concept | None, own_indices: Sequence[int] | None, extras: Sequence[CandidateFact]
-) -> tuple[tuple[str, ...], int, tuple[str, ...]]:
+) -> tuple[tuple[str, ...], int, tuple[str, ...], int]:
     """(tags, number of other concepts added, generated tags). Tags of the own concept (all keywords, or the given ones),
-    then those of the other present concepts, highest probability first, each only while it may stand with every tag
-    already kept: a pair labelled parent-child or related constrains tags, an unlabelled one does not (decision 136,
+    then those of the other present concepts, highest probability first. A kept child displaces its direct parent;
+    related pairs keep the earlier concept, and an unlabelled pair does not constrain tags (decision 136,
     direct pairs only). A kept tag is generated when every concept that gave it here has VLM-written keyword text
-    (T-CTXGEN, design change a): one concept with a real text file, CSV row or folder name giving it makes it real."""
+    (T-CTXGEN, design change a): one concept with a real text file, CSV row or folder name giving it makes it real.
+    For an acyclic parent graph, assign each concept weight (n+1)**depth, where depth increases down each parent edge.
+    Every admission increases the sum of kept weights even when it removes up to n lower-weight parents. Therefore a
+    kept set cannot recur. At most 2**n distinct sets exist; repeated sets or more changed scans indicate an internal
+    invariant failure and raise instead of looping. The bound is safety-bound and derives from the input size."""
     kept: list[Concept] = []
     tags: list[str] = []
     real: set[str] = set()  # folded tags given by at least one concept whose keyword text is not generated
@@ -440,18 +444,34 @@ def _compose(
         if not p.book.is_generated(c):
             real.update(p.book.fold(t) for t in got)
 
-    if own is not None:
-        kept.append(own)
-        give(own, own_indices)
-    added = 0
-    for c in extras:
-        cc = (c.source_id, c.ordinal)
-        if cc in kept or not p.book.has(cc):
-            continue
-        if all(p.relations.allowed_together(cc, k) for k in kept):
-            kept.append(cc)
-            give(cc)
-            added += 1
+    eligible = [c for c in extras if p.book.has((c.source_id, c.ordinal))]
+    candidates = list(
+        dict.fromkeys(([own] if own is not None else []) + [(c.source_id, c.ordinal) for c in eligible])
+    )
+    seen: set[frozenset[Concept]] = {frozenset()}
+    scans = 0
+    while True:
+        changed = False
+        for cc in candidates:
+            if cc in kept:
+                continue
+            blockers = [k for k in kept if not p.relations.allowed_together(cc, k)]
+            parents = p.relations.parents(cc)
+            if all(k in parents for k in blockers):
+                kept = [k for k in kept if k not in blockers]
+                kept.append(cc)
+                changed = True
+        if not changed:
+            break
+        scans += 1
+        state = frozenset(kept)
+        if state in seen or scans.bit_length() > len(candidates):
+            raise RuntimeError("concept selection did not converge: invalid relation constraints")
+        seen.add(state)
+    kept.sort(key=candidates.index)
+    for concept in kept:
+        give(concept, own_indices if concept == own else None)
+    added = sum(concept != own for concept in kept)
     if p.add_parent_tag:
         for k in list(kept):
             for parent in p.relations.parents(k):
@@ -460,7 +480,7 @@ def _compose(
     out = p.book.distinct(tags)
     if p.max_tags is not None:
         out = out[: p.max_tags]
-    return tuple(out), added, tuple(t for t in out if p.book.fold(t) not in real)
+    return tuple(out), added, tuple(t for t in out if p.book.fold(t) not in real), len(kept)
 
 
 def _concept(f: Facts, p: Policy) -> Decision:
@@ -474,7 +494,7 @@ def _concept(f: Facts, p: Policy) -> Decision:
         tags: tuple[str, ...] = ()
         gen: tuple[str, ...] = ()
         if known is not None and p.book.has(known):
-            tags, _, gen = _compose(p, known, None, ())
+            tags, _, gen, _ = _compose(p, known, None, ())
         return Decision(
             KEEP,
             tags,
@@ -547,8 +567,8 @@ def _route_rules(r: RouteFact, p: Policy) -> Decision:
     else:
         state, idx = _own_state(r, p, own)
     if state == PRESENT:
-        tags, added, gen = _compose(p, own, None, present)
-        reasons_present = ("MULTI_CONCEPT",) if added else ()
+        tags, _, gen, count = _compose(p, own, None, present)
+        reasons_present = ("MULTI_CONCEPT",) if count > 1 else ()
         return _probe_doubt(r, p, Decision(KEEP, tags, reasons=reasons_present, generated_tags=gen))
     if state == PARTIAL and idx:
         assert own is not None
@@ -556,7 +576,7 @@ def _route_rules(r: RouteFact, p: Policy) -> Decision:
         if len(idx) < p.book.n_keywords(own):
             if weak and not _keeps(p, Q_UNCERTAIN):
                 return _review(UNCERTAIN_CONCEPT, Q_UNCERTAIN)
-            tags, added, gen = _compose(
+            tags, added, gen, _ = _compose(
                 p, own, idx, retag
             )  # a retag needs strong evidence besides the VLM yes
             reasons.append("KEYWORD_SUBSET")
@@ -573,13 +593,13 @@ def _route_rules(r: RouteFact, p: Policy) -> Decision:
                     generated_tags=gen,
                 )
         else:
-            tags, added, gen = _compose(p, own, idx, present)
-            if added:
+            tags, _, gen, count = _compose(p, own, idx, present)
+            if count > 1:
                 reasons.append("MULTI_CONCEPT")
         return _probe_doubt(r, p, Decision(KEEP, tags, reasons=tuple(reasons), generated_tags=gen))
     if state in (ABSENT, PARTIAL):
         if retag and not weak:
-            tags, _, gen = _compose(p, None, None, retag)
+            tags, _, gen, _ = _compose(p, None, None, retag)
             return Decision(KEEP, tags, reasons=("RETAGGED",), generated_tags=gen)
         # a candidate with a VLM yes but no strong evidence is doubt, never a no match (R-001)
         if state == ABSENT and own is not None and not doubtful and not present:
@@ -597,9 +617,12 @@ def _route_rules(r: RouteFact, p: Policy) -> Decision:
     ):
         # T-032 use C: the probe is sure the image belongs to its folder (a precision cut fitted at the target), so the
         # folder's tags are kept without the `uncertain` flag; a weak candidate still makes doubt (R-001)
-        tags, added, gen = _compose(p, own, None, retag)
+        tags, _, gen, count = _compose(p, own, None, retag)
         return Decision(
-            KEEP, tags, reasons=(PROBE_CONFIRMED, *(("MULTI_CONCEPT",) if added else ())), generated_tags=gen
+            KEEP,
+            tags,
+            reasons=(PROBE_CONFIRMED, *(("MULTI_CONCEPT",) if count > 1 else ())),
+            generated_tags=gen,
         )
     # uncertain own concept, an unverified partial match, an unadjudicated candidate or no own concept: review
     if not _keeps(p, Q_UNCERTAIN):
@@ -609,8 +632,12 @@ def _route_rules(r: RouteFact, p: Policy) -> Decision:
     # one, R-001); a candidate still needs its strong evidence, so a weak or unadjudicated one adds nothing. An own
     # concept found absent (two signals) keeps none, as `no_match` does
     keep_own = own if state in (UNCERTAIN, PARTIAL) else None
-    tags, added, gen = _compose(p, keep_own, None, retag)
-    extra = () if not added else ("MULTI_CONCEPT",) if keep_own is not None else ("RETAGGED",)
+    tags, added, gen, count = _compose(p, keep_own, None, retag)
+    extra = (
+        (("MULTI_CONCEPT",) if count > 1 else ())
+        if keep_own is not None
+        else (("RETAGGED",) if added else ())
+    )
     return Decision(
         KEEP,
         tags,

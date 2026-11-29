@@ -39,7 +39,7 @@ E2E = "configs/curation.dev.e2elarge.yaml"  # the shipped profile whose S8 setti
 # main 6e04c563, POLICY_SALT v9
 E2E_STAGE_V9 = "sha256:e4025a53c5d6480870084880ca9c34bc917d53a922172c2a31061f8719652cc1"
 # T-KWFIX: POLICY_SALT v10 (the present cuts' `at_or_above` rule); the S8 input bytes are unchanged (`S8_INPUT`)
-E2E_STAGE = "sha256:d1fbd77f0d73cc9a1d4187a6586a16d4d713c527645516b9589ff812fc119c79"
+E2E_STAGE = "sha256:f76c753ba3ff117d9a5632543a238bc1e7dce6d2d6cca3461c69f90f77bb8258"  # T-SCANFIX v11
 # T-KWFIX: the whole-profile hash moved with the fit-only key `fit.calibration.isotonic_min_block_rows` (was
 # sha256:e809b17f..., main 6e04c563); E2E_STAGE, the S8 identity, is unchanged. The merge of main a804c232 into
 # T-GPUSTART re-measured it (was sha256:2316a344... on main): the four GPU worker lifecycle keys are in
@@ -86,7 +86,7 @@ def test_kwfix_the_present_cut_rule_change_moves_the_s8_stage_hash(monkeypatch: 
     from curation.decision import settings as s8
 
     config = _load(E2E)
-    assert s8.POLICY_SALT == b"decisions.policy.v10"
+    assert s8.POLICY_SALT == b"decisions.policy.v11"
     assert _sha(config.stage_hash_input("S8")) == S8_INPUT[E2E]
     monkeypatch.setattr(s8, "POLICY_SALT", b"decisions.policy.v9")
     assert DecisionSettings.from_config(config).stage_hash == E2E_STAGE_V9 != E2E_STAGE

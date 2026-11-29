@@ -1210,8 +1210,8 @@ def build_profile_spec() -> Obj:
                 min=0
             ),  # which batches the cross-family check samples (never a hidden seed)
             # T-NOREVIEW (decision 291): the monitoring sample of the images S8 kept in doubt, drawn at `review-export`:
-            # at most this many per run (null: no cap, every kept-in-doubt image goes out), chosen by this seed
-            monitor_sample_max=integer(min=0, nullable=True),
+            # at most this many per run, chosen by this seed
+            monitor_sample_max=integer(min=0),
             monitor_sample_seed=integer(min=0),
             # T-024: the audit sample of the images S8 REMOVED, drawn at `review-export` per removal reason: `per_reason_max`
             # items for every reason present, chosen by `seed`; judged with `prompt_id`. Measurement only: no decision changes

@@ -103,7 +103,7 @@ def test_keep_flagged_sends_only_the_capped_sample_and_a_rerun_sends_nothing(roo
     again = export_review(store, d, ReviewSettings.from_values(_vals(1)), w, "run-a")
     assert (again.written, again.monitor_sent_before) == ([], 1)
     # a larger cap adds the rest, never an item twice
-    more = export_review(store, d, ReviewSettings.from_values(_vals(None)), w, "run-a")
+    more = export_review(store, d, ReviewSettings.from_values(_vals(2)), w, "run-a")
     assert more.monitor_items == 1
 
 
@@ -186,8 +186,12 @@ def test_review_settings_read_the_monitor_keys_and_refuse_bad_values() -> None:
     over = set_in(set_in(values(), "review.monitor_sample_max", 0), "review.monitor_sample_seed", 4)
     s = ReviewSettings.from_values(over)
     assert (s.monitor_sample_max, s.monitor_sample_seed) == (0, 4)
-    assert ReviewSettings.from_values(_vals(None)).monitor_sample_max is None
-    for key, bad in [("monitor_sample_max", -1), ("monitor_sample_max", True), ("monitor_sample_seed", -2)]:
+    for key, bad in [
+        ("monitor_sample_max", None),
+        ("monitor_sample_max", -1),
+        ("monitor_sample_max", True),
+        ("monitor_sample_seed", -2),
+    ]:
         with pytest.raises(DecisionConfigError, match=key):
             ReviewSettings.from_values(set_in(values(), f"review.{key}", bad))
     missing = values()

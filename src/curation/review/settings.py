@@ -36,8 +36,8 @@ class ReviewSettings:
     read_ahead_batches: int
     verdict_schema: str
     user_folder: str
-    # T-NOREVIEW (decision 291): the monitoring sample of the occurrences S8 kept in doubt, per run (None: no cap)
-    monitor_sample_max: int | None
+    # T-NOREVIEW (decision 291): the monitoring sample of the occurrences S8 kept in doubt, per run.
+    monitor_sample_max: int
     monitor_sample_seed: int
     # T-024: the audit sample of the REMOVED occurrences, per removal reason (`review.audit.*`); measurement only
     audit_enabled: bool
@@ -111,7 +111,7 @@ class ReviewSettings:
             read_ahead_batches=int_at(run, "review.run", "read_ahead_batches", 0),
             verdict_schema=text_at(review, "review", "verdict_schema"),
             user_folder=user_folder,
-            monitor_sample_max=_cap(review),
+            monitor_sample_max=int_at(review, "review", "monitor_sample_max", 0),
             monitor_sample_seed=int_at(review, "review", "monitor_sample_seed", 0),
             audit_enabled=enabled,
             audit_per_reason_max=int_at(audit, "review.audit", "per_reason_max", 0),
@@ -123,12 +123,3 @@ class ReviewSettings:
         from curation.profile import thaw
 
         return cls.from_values(thaw(config.values))
-
-
-def _cap(review: Mapping[str, Any]) -> int | None:
-    """`review.monitor_sample_max`: required; null (no cap) or an integer >= 0 (0 sends no monitoring item)."""
-    if "monitor_sample_max" not in review:
-        raise DecisionConfigError("review.monitor_sample_max is missing")
-    if review["monitor_sample_max"] is None:
-        return None
-    return int_at(review, "review", "monitor_sample_max", 0)

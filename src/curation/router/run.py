@@ -3,7 +3,7 @@ cluster routed on its representative occurrence's content (docs/stages/S6-router
 
 Per cluster: the calibrated `p_present` of the own concept and of every top-K candidate (one calibrator, two heads), the
 band, the VLM queue priority, the per-keyword probabilities of a `partial` image, the candidate concepts (S3 top-K above
-`router.candidate_p_min` and the folders of the other cluster members, minus parent, child and related pairs) and the
+`router.candidate_p_min` and the folders of the other cluster members, minus related pairs) and the
 folder-review flag. The representative is routed in the shard that holds its occurrence, so a cluster has one row. Every
 shard commits through the storage layer (state file last, decision 92): one writer per shard, no process-local lock."""
 
@@ -66,7 +66,7 @@ from .tables import (
 # bump when a table layout or a rule changes: it enters every stage hash. v3 (T-ROOTFREE, decision 307): a representative
 # directly in a folder-mode root, and every representative of a folder-mode source without a concept, takes the
 # free-style row
-CODE_VERSION = "router.v3"
+CODE_VERSION = "router.v4"
 # protocol-bound (T-032): the version of the probe hook (use A, `probe_p`); in the hash only while the probe is on
 PROBE_HOOK_VERSION = "router-probe.v1"
 RELATIONS_ABSENT = "RELATIONS_ABSENT"  # protocol-bound: stage warning code (contracts/README.md, Warnings)
@@ -74,10 +74,10 @@ REPRESENTATIVE_UNROUTED = "REPRESENTATIVE_UNROUTED"  # protocol-bound: a represe
 ORPHAN_SOURCE = "*"  # protocol-bound: the index `source_id` of the shard of unrouted representatives
 ORPHAN_SHARD = "route-orphans"  # protocol-bound: the name the orphan shard's id is derived from
 RERUN_S6 = "run stage S6 again (`python -m curation route`)"
-# protocol-bound: `concept_relations.relation` values that remove a candidate (parent-child and related, S6 doc)
-DROPPING_RELATIONS = ("parent", "child", "related")
+# protocol-bound: only related concepts are suppressed before candidate verification.
+DROPPING_RELATIONS = ("related",)
 
-Relations = Callable[[str], "set[frozenset[int]]"]
+Relations = Callable[[str], pa.Table]
 
 
 def related_pairs_from_table(table: pa.Table) -> set[frozenset[int]]:
@@ -277,7 +277,7 @@ def plan_routing(
     reps_by_source: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for row in reps.to_pylist() if reps is not None else []:
         reps_by_source[row["source_id"]].append(row)
-    related = {sid: relations(sid) for sid in folder_sources} if relations is not None else {}
+    related = {sid: related_pairs_from_table(relations(sid)) for sid in folder_sources} if relations else {}
     warnings = [RELATIONS_ABSENT] if relations is None and folder_sources else []
     # the relations of a source decide which candidates are dropped, so they are an input of that source's shards
     rel_digest = {
@@ -399,7 +399,7 @@ def run_router(
     *,
     relations: Relations | None = None,
 ) -> RouterSummary:
-    """Route every cluster. `relations(source_id)` returns the concept-ordinal pairs whose relation drops a candidate
+    """Route every cluster. `relations(source_id)` returns the labelled concept-ordinal relation table
     (the concept tree, T-010); `None` means no relations exist yet: candidates stay unfiltered (more calls, never a lost
     concept) and the summary carries the `RELATIONS_ABSENT` warning."""
     plan = plan_routing(store, settings, inputs, relations)

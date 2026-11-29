@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
@@ -290,7 +291,7 @@ def test_own_present_adds_other_present_concepts_highest_first_with_multi_concep
     assert d.tags == ("Cat", "Feline", "Fish", "Dog")  # candidates by routing probability
 
 
-def test_related_and_parent_child_concepts_are_not_added_but_unlabelled_ones_are() -> None:
+def test_confirmed_child_displaces_parent_but_unlabelled_concepts_remain() -> None:
     cands = (CandidateFact("a", 1, 0.9, "topk"), CandidateFact("a", 2, 0.8, "topk"))
     r = route(
         "present",
@@ -299,9 +300,198 @@ def test_related_and_parent_child_concepts_are_not_added_but_unlabelled_ones_are
         answers={ask("candidate", DOG): ok(0.9), ask("candidate", BIRD): ok(0.9)},
     )
     d = decide(facts(r), policy(relations=Related()))
-    assert d.tags == ("Cat", "Feline", "Bird") and d.reasons == (
-        "MULTI_CONCEPT",
-    )  # DOG is the child of CAT; "cat" folds to Cat
+    assert d.tags == ("Dog", "Bird", "Cat") and d.reasons == ("MULTI_CONCEPT",)
+
+
+def test_unconfirmed_child_does_not_displace_parent() -> None:
+    r = route("present", candidates=(CandidateFact("a", 1, 0.9, "topk"),))
+    assert decide(facts(r), policy(relations=Related())).tags == ("Cat", "Feline")
+
+
+@pytest.mark.parametrize("parent_is_own", [True, False])
+def test_blocked_child_does_not_displace_parent(parent_is_own: bool) -> None:
+    from curation.concepts.tree.relations import Decision as TreeDecision
+    from curation.decision.bind import TreeRelations
+    from curation.decision.inputs import SourceRelations
+
+    decisions = {(0, 1): TreeDecision("parent", "user"), (1, 2): TreeDecision("related", "user")}
+    relations = TreeRelations({"a": SourceRelations(decisions, 4, "d")})
+    candidates = [(2, 0.95), (1, 0.9)] if parent_is_own else [(0, 0.99), (2, 0.95), (1, 0.9)]
+    r = route(
+        "present",
+        own=0 if parent_is_own else 3,
+        candidates=tuple(CandidateFact("a", ordinal, score, "topk") for ordinal, score in candidates),
+        asked=frozenset(ask("candidate", ("a", ordinal)) for ordinal, _ in candidates),
+        answers={ask("candidate", ("a", ordinal)): ok(score) for ordinal, score in candidates},
+    )
+    tags = decide(facts(r), policy(relations=relations)).tags
+    assert "Feline" in tags and "Bird" in tags and "Dog" not in tags
+
+
+def test_extra_parent_ranked_above_child_is_displaced() -> None:
+    from curation.concepts.tree.relations import Decision as TreeDecision
+    from curation.decision.bind import TreeRelations
+    from curation.decision.inputs import SourceRelations
+
+    relations = TreeRelations({"a": SourceRelations({(0, 1): TreeDecision("parent", "user")}, 4, "d")})
+    r = route(
+        "present",
+        own=3,
+        candidates=(CandidateFact("a", 0, 0.95, "topk"), CandidateFact("a", 1, 0.9, "topk")),
+        asked=frozenset({ask("candidate", CAT), ask("candidate", DOG)}),
+        answers={ask("candidate", CAT): ok(0.95), ask("candidate", DOG): ok(0.9)},
+    )
+    assert decide(facts(r), policy(relations=relations)).tags == ("Fish", "Dog")
+
+
+def test_tree_direct_child_displaces_own_parent() -> None:
+    from curation.concepts.tree.relations import Decision as TreeDecision
+    from curation.decision.bind import TreeRelations
+    from curation.decision.inputs import SourceRelations
+
+    relations = TreeRelations({"a": SourceRelations({(0, 1): TreeDecision("parent", "user")}, 4, "d")})
+    r = route(
+        "present",
+        candidates=(CandidateFact("a", 1, 0.9, "topk"),),
+        asked=frozenset({ask("candidate", DOG)}),
+        answers={ask("candidate", DOG): ok(0.9)},
+    )
+    result = decide(facts(r), policy(relations=relations))
+    assert result.tags == ("Dog",)
+    assert "MULTI_CONCEPT" not in result.reasons
+
+
+def test_displaced_parent_does_not_block_related_candidate() -> None:
+    from curation.concepts.tree.relations import Decision as TreeDecision
+    from curation.decision.bind import TreeRelations
+    from curation.decision.inputs import SourceRelations
+
+    decisions = {(0, 1): TreeDecision("parent", "user"), (0, 2): TreeDecision("related", "user")}
+    relations = TreeRelations({"a": SourceRelations(decisions, 4, "d")})
+    r = route(
+        "present",
+        own=1,
+        candidates=(CandidateFact("a", 0, 0.95, "topk"), CandidateFact("a", 2, 0.9, "topk")),
+        asked=frozenset({ask("candidate", ("a", 0)), ask("candidate", ("a", 2))}),
+        answers={ask("candidate", ("a", 0)): ok(0.95), ask("candidate", ("a", 2)): ok(0.9)},
+    )
+    result = decide(facts(r), policy(relations=relations))
+    assert result.tags == ("Dog", "Bird", "Cat")
+    assert "MULTI_CONCEPT" in result.reasons
+
+
+def test_concept_cycle_hidden_by_same_returns() -> None:
+    import subprocess
+    import sys
+
+    code = """
+import sys
+sys.path.insert(0, 'tests/decision')
+from test_s8_policy import facts, ok, route, ask, policy
+from curation.concepts.tree.relations import Decision
+from curation.decision import decide
+from curation.decision.bind import TreeRelations
+from curation.decision.inputs import SourceRelations
+from curation.decision.policy import CandidateFact
+edges = {(0,1): 'parent', (1,2): 'parent', (0,2): 'child',
+         (0,3): 'same', (1,3): 'same', (2,3): 'same'}
+rel = TreeRelations({'a': SourceRelations({k: Decision(v, 'user') for k, v in edges.items()}, 4, 'test')})
+candidates = (CandidateFact('a', 1, 0.9, 'topk'), CandidateFact('a', 2, 0.8, 'topk'))
+keys = [ask('candidate', ('a', i)) for i in (1, 2)]
+r = route('present', own=0, candidates=candidates, asked=frozenset(keys), answers={k: ok(0.9) for k in keys})
+assert decide(facts(r), policy(relations=rel)).tags == ('Cat', 'Feline', 'Dog', 'Bird')
+class CyclicProvider:
+    def parents(self, concept):
+        return (('a', {0: 2, 1: 0, 2: 1}[concept[1]]),)
+    def allowed_together(self, a, b):
+        return a == b
+try:
+    decide(facts(r), policy(relations=CyclicProvider()))
+except RuntimeError as error:
+    assert 'concept selection did not converge' in str(error)
+else:
+    raise AssertionError('cyclic provider must fail clearly')
+"""
+    try:
+        completed = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=10)
+    except subprocess.TimeoutExpired:
+        pytest.fail("concept cycle did not terminate within 10 seconds")
+    assert completed.returncode == 0, completed.stderr
+
+
+def test_selection_rejects_repeating_provider_state() -> None:
+    class CyclicProvider:
+        calls = 0
+
+        def parents(self, concept: tuple[str, int]) -> tuple[tuple[str, int], ...]:
+            self.calls += 1
+            if self.calls > 50:
+                raise AssertionError("selection guard failed to stop the cycle")
+            return (("a", {0: 2, 1: 0, 2: 1}[concept[1]]),)
+
+        def allowed_together(self, a: tuple[str, int], b: tuple[str, int]) -> bool:
+            return a == b
+
+    candidates = (CandidateFact("a", 1, 0.9, "topk"), CandidateFact("a", 2, 0.8, "topk"))
+    keys = [ask("candidate", ("a", i)) for i in (1, 2)]
+    r = route(
+        "present", own=0, candidates=candidates, asked=frozenset(keys), answers={k: ok(0.9) for k in keys}
+    )
+    with pytest.raises(RuntimeError, match="concept selection did not converge"):
+        decide(facts(r), policy(relations=CyclicProvider()))
+
+
+def test_tree_does_not_infer_a_grandparent_relation() -> None:
+    from curation.concepts.tree.relations import Decision as TreeDecision
+    from curation.decision.bind import TreeRelations
+    from curation.decision.inputs import SourceRelations
+
+    decisions = {(0, 1): TreeDecision("parent", "user"), (1, 3): TreeDecision("parent", "user")}
+    relations = TreeRelations({"a": SourceRelations(decisions, 4, "d")})
+    r = route(
+        "present",
+        candidates=(CandidateFact("a", 3, 0.9, "topk"),),
+        asked=frozenset({ask("candidate", FISH)}),
+        answers={ask("candidate", FISH): ok(0.9)},
+    )
+    assert decide(facts(r), policy(relations=relations)).tags == ("Cat", "Feline", "Fish")
+
+
+def test_contradicted_model_parent_does_not_displace_own_tag() -> None:
+    from curation.concepts.tree.relations import Decision as TreeDecision
+    from curation.decision.bind import TreeRelations
+    from curation.decision.inputs import SourceRelations
+
+    decisions = {
+        (0, 1): TreeDecision("parent", "model"),
+        (0, 2): TreeDecision("same", "model"),
+        (1, 2): TreeDecision("related", "model"),
+    }
+    relations = TreeRelations({"a": SourceRelations(decisions, 4, "d")})
+    r = route(
+        "present",
+        candidates=(CandidateFact("a", 1, 0.9, "topk"),),
+        asked=frozenset({ask("candidate", DOG)}),
+        answers={ask("candidate", DOG): ok(0.9)},
+    )
+    assert decide(facts(r), policy(relations=relations)).tags == ("Cat", "Feline", "Dog")
+
+
+@pytest.mark.parametrize(("score", "expected"), [(0.9, "reject"), (0.1, "review")])
+def test_nsfw_agreement_from_s5_reaches_s8(root: Path, score: float, expected: str) -> None:
+    import numpy as np
+    from test_s5_filters import nsfw_images, only
+
+    from curation.flags import ScoreColumn
+    from curation.flags.filters import compute_flags
+    from s5_helpers import s5_inputs, s5_settings
+
+    x = s5_inputs(nsfw_images())
+    x.scores["nudenet_explicit"] = ScoreColumn(np.array([3]), np.array([score]), [None], "test/nudenet")
+    s = s5_settings(root, **{"filters.nsfw.nudenet_cuts": {"suggestive": 0.4, "explicit": 0.7}})
+    row = next(r for r in compute_flags(only(s, "nsfw"), x).rows if r.node == 3)
+    d = decide(facts(flags=(FlagFact(row.flag, row.action),)), policy(signal_weights={"nsfw_explicit": 2}))
+    assert d.outcome == expected
 
 
 def test_max_tags_caps_the_list_and_parent_tag_is_added_only_when_configured() -> None:
