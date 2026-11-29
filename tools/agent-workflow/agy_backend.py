@@ -2914,22 +2914,46 @@ def reset_is_exact(before: str, after: str) -> bool:
     changes no access it keeps. It cannot reorder an ACE, drop or add any other deny, drop an explicit ACE, or grant
     an ACE the folder lacks, whatever the record file said. An ACE that does not parse as a plain six-field ACE makes
     it False. The OS re-inheritance on a DACL that is not auto-inherited (N222 claim 4) adds the parent's ACEs
-    after the explicit ones (a fresh folder holds the parent's deny as an explicit copy), so that restore passes."""
+    after the explicit ones (a fresh folder holds the parent's deny as an explicit copy), so that restore passes.
+
+    T-AGYACLFIX3: a fresh `git worktree add` folder holds explicit and inherited ACEs interleaved (not canonical);
+    the removal's write re-inherits and the OS lists the explicit ACEs first, then the inherited ones. So the match
+    runs against `before` in that canonical order (a stable partition: explicit ACEs, then inherited ones, each in
+    `before`'s order). When that differs from `before`, the reset writes an order `after` does not hold, so `before`
+    must also be deny-first (`_deny_first`): then no allow can win over a deny, `before` grants exactly its allows
+    minus its denies, which is at most what its canonical order grants, which the subsequence rule bounds by
+    `after`. Every other reorder (explicit ACEs, inherited ACEs among themselves) is still refused."""
     head_b, aces_b = _sddl_aces(before)
     head_a, aces_a = _sddl_aces(after)
     if head_b != head_a or any(_ace_fields(a) is None for a in aces_b + aces_a):
+        return False
+    wanted = [a for a in aces_b if not _ace_inherited(a)] + [a for a in aces_b if _ace_inherited(a)]
+    if wanted != aces_b and not _deny_first(aces_b):
         return False
     # greedy is exact: a removable ACE equal to the next wanted one may always be the match (the twin set only grows)
     matched = 0
     twins: set[_TwinKey] = set()  # the explicit ACEs matched so far
     for ace in aces_a:
-        if matched < len(aces_b) and ace == aces_b[matched]:
+        if matched < len(wanted) and ace == wanted[matched]:
             matched += 1
             if not _ace_inherited(ace):
                 twins.add(_twin_key(ace))
         elif not (_inherited_allow(ace) or _redundant_inherited_deny(ace, twins)):
             return False
-    return matched == len(aces_b)
+    return matched == len(wanted)
+
+
+def _deny_first(aces: list[str]) -> bool:
+    """No allow ACE precedes a deny ACE, and every ACE is a plain allow or deny (any other type is refused, as its
+    place in the order could matter)."""
+    allow_seen = False
+    for ace in aces:
+        kind = (_ace_fields(ace) or [""])[0]
+        if kind in SDDL_ALLOW_TYPES:
+            allow_seen = True
+        elif kind not in SDDL_DENY_TYPES or allow_seen:
+            return False
+    return True
 
 
 class DaclRace(RuntimeError):
@@ -2941,8 +2965,9 @@ def settle_dacl(
 ) -> tuple[str, bool]:
     """(the folder's DACL after the removal, whether it was reset): when the removal's write only re-inherited the
     parent's ACEs into a DACL that was not auto-inherited, the recorded before DACL is written back verbatim, unless
-    that is not exactly the current DACL minus inherited allow ACEs (`reset_is_exact`; the record file's `before` is
-    not trusted) or the folder is no longer the recorded object (`DaclRace`). The caller still compares the result
+    that is not exactly the current DACL minus removable ACEs, up to the OS's canonical reorder of a deny-first
+    `before` (`reset_is_exact`; the record file's `before` is not trusted) or the folder is no longer the recorded
+    object (`DaclRace`). The caller still compares the result
     with `dacl_equal`, so a refused reset stays a failure with both SDDL strings."""
     after = str(api.sddl(ws))
     if dacl_equal(before, after) or not reset_is_exact(before, after):

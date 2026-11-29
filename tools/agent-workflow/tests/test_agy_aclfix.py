@@ -619,12 +619,26 @@ def test_every_accepted_reset_is_an_ordered_subsequence_lacking_only_inherited_a
     before: list[str], after: list[str], protected: bool
 ) -> None:
     """Property (both directions): `settle_dacl` writes `before` exactly when it equals `after` minus inherited allow
-    ACEs in the same order (`before == after` needs no write), and then writes `before` itself, unchanged."""
+    ACEs in the same order (`before == after` needs no write), and then writes `before` itself, unchanged.
+    T-AGYACLFIX3 (oracle changed): "the same order" is `before`'s canonical order (explicit ACEs, then inherited ones),
+    and a `before` that is not already canonical must hold no allow ahead of a deny."""
     sddl_before = ("D:P" if protected else "D:") + "".join(before)
     sddl_after = ("D:PAI" if protected else "D:AI") + "".join(after)
     api = _Rec(sddl_after)
     result, reset = ab.settle_dacl(api, str(HERE), sddl_before, ab._identity(HERE))
-    expected = before != after and _is_ordered_subsequence_lacking_only_removable(before, after)
+    canonical = [a for a in before if "ID" not in _parts(a)[1]] + [
+        a for a in before if "ID" in _parts(a)[1]
+    ]
+    kinds = [_parts(a)[0] for a in before]
+    allow_then_deny = any(
+        k in ("D", "OD") and any(j in ("A", "OA", "XA") for j in kinds[:i])
+        for i, k in enumerate(kinds)
+    )
+    expected = (
+        before != after
+        and (canonical == before or not allow_then_deny)
+        and _is_ordered_subsequence_lacking_only_removable(canonical, after)
+    )
     assert reset is expected
     if reset:
         assert api.written == sddl_before
