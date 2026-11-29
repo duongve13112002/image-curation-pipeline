@@ -1,0 +1,320 @@
+# T-022P Production-origin fit — Step 0 design
+
+## Turn 2: manifest contract
+
+### Step 0
+
+- **Unknowns and failure modes:** Existing label vocabulary, occurrence identity, split semantics, JSON bounds and data-root rules must be verified; mismatched bytes, ambiguous labels, duplicate keys, path escape, stale snapshots or mixed origins must fail closed. Provenance hashes cannot prove attestation truthfulness.
+- **Questions:** None currently blocking: decision 621 supplies the provenance and attestation product meaning. If source evidence exposes a material ambiguity, report it rather than inventing semantics.
+- **Plan:** (1) In progress: inspect current schemas, builders, readers, parser helpers and decisions. (2) Define an exact versioned manifest and validation interface, mapping fields to existing columns. (3) Add the contract index, synthetic red-first tests and configuration impact; verify the scoped files and stop for PM review.
+
+- **Progress:** Existing scenario rows bind `(scenario_id, relative_path)` to `source_occurrence_id`; `gold_fingerprint` alone does not certify real-crawl origin. `storage/state.py:82-124` demonstrates canonical JSON, duplicate-key refusal and bounded parsing; next specify an independent versioned manifest and consumer boundary.
+
+### Validator interface — implementation contract for both builders
+
+The only public module is `curation.ground_truth.production_provenance`. These signatures are normative for the build; `Path` is `pathlib.Path`. Error class is the existing `curation.ground_truth.errors.GroundTruthError`; all parse, I/O and validation failures are translated into it with field/path context and no writes. Frozen classes use tuples rather than mutable collections, no default values, and all string values retain input code points. Type aliases: `Sha256 = str` (`sha256:` and 64 lowercase hex); `Outcome = Literal["keep", "reject", "no_match"]`; `Split = Literal["dev", "test"]`; `Certainty = Literal["gold_exact", "gold_partial"]`.
+
+```python
+@dataclass(frozen=True, slots=True)
+class Labels:
+    task: Literal["concept"]
+    expected_outcome: Outcome | None
+    forbidden_outcomes: tuple[Outcome, ...]
+    expected_tags: tuple[str, ...]
+    known_present_tags: tuple[str, ...]
+    unknown_tags: tuple[str, ...]
+    label_certainty: Certainty
+    annotator: str
+
+@dataclass(frozen=True, slots=True)
+class Item:
+    relative_path: str
+    content_sha256: Sha256
+    labeller: str
+    split: Split
+    split_group: str
+    labels: Labels
+
+@dataclass(frozen=True, slots=True)
+class ProductionManifest:
+    schema_version: Literal[1]
+    source_id: str
+    snapshot_id: str
+    sampling_method: str
+    population_count: int | None
+    sample_count: int
+    attestation_who: str
+    attestation_when: str
+    attestation_statement: str
+    attestation_confirmed: Literal[True]
+    items: tuple[Item, ...]
+    canonical_bytes: bytes
+    production_provenance_digest: Sha256
+
+@dataclass(frozen=True, slots=True)
+class ValidatedProductionInputs:
+    source_id: str
+    snapshot_id: str
+    source_root: Path  # resolved absolute local directory
+    manifests: tuple[ProductionManifest, ...]  # sorted by digest
+    items: tuple[Item, ...]  # sorted by relative_path, Unicode code-point order
+    provenance_digests: tuple[Sha256, ...]  # sorted, unique
+
+def parse_manifest(data: bytes) -> ProductionManifest: ...
+
+def validate_manifests(
+    manifest_paths: tuple[Path, ...], *, project_root: Path, data_root: Path,
+    source_root: Path, expected_source_id: str, expected_snapshot_id: str,
+) -> ValidatedProductionInputs: ...
+```
+
+`parse_manifest` is pure: bounded strict UTF-8 JSON, field and within-document cross-field validation, canonical bytes and digest, but **does not** verify files, root containment, labeller independence or actual user identity; its return is not authority for production fitting. `validate_manifests` requires a nonempty set of unique local manifest paths; resolves project/data/source roots and all manifest and item paths, requires manifest and source roots inside project or configured local data root and items inside source root, compares every source byte hash, verifies expected source/snapshot, and validates duplicates, path collisions, group/content split consistency across the complete batch. It returns no mutable mappings and performs no writes. It opens files read-only, refuses URI roots, regular-file failures, malformed data, race-induced read errors or digest mismatches. Source byte changes during reading are detected by hashing the opened content and by the caller's mandatory revalidation at commit; the validator does not promise an atomic snapshot. Relative path arguments resolve against `project_root`, not the shell working directory; `data_root` and `source_root` must be explicit, never inferred from manifest strings. `source_root` must be associated with `expected_source_id`/snapshot by the caller's trusted configuration; the validator only compares the manifest's text. `source_root` and `data_root` may be the same directory. No class or digest is proof of attestor identity or gold quality.
+
+**Ingestion boundary:** An ingestion caller independently verifies user attestation and gold-label eligibility, then calls `validate_manifests` on the entire input set and records the exact digests, source mapping and labels transactionally. It must re-read/revalidate at commit or use an immutable verified snapshot. A caller cannot authorize production merely from `parse_manifest`, a hand-constructed dataclass, the presence of a `confirmed` field, an `origin` profile value, or matching text in an evidence record. A production fit must validate committed scenario-to-source lineage and all inputs before writes, not assume a prior `ValidatedProductionInputs` remains fresh. Different production sources must be validated per source and jointly checked for content/split leakage; dev/unknown sources are never mixed. The parser cannot establish user identity or whether labels meet the existing gold standard; until ingestion can establish both, reject and leave affected fit keys unfitted.
+
+### Consumers and configuration impact
+
+| Consumer | Interface item and obligation |
+|---|---|
+| Ground-truth ingestion / `build.py`, `tables.py` | `validate_manifests`, `ValidatedProductionInputs.items` and each `Labels`: bind source occurrence, exact label, digest and scenario derivation; preserve actual annotator and construction-only transforms. |
+| `fit/inputs.py`, `fit/run.py` (b, e) | Consume committed bindings and `provenance_digests`; reject missing, stale, dev/mixed or unsupported provenance per result before writes; hash affected production shard inputs without changing dev hashes. |
+| `fit/evidence.py`, `fit/overlay.py`, `profile/rules.py` (c, d) | Bind each production record to its sorted digests and evidence hash; preserve per-record value, origin, model and artifact checks and decision-355 dev path. Record verification must not assert manifest digest proves a truthful crawl or gold. |
+| CLI/profile and importers | Carry a source selected by existing configuration; no origin selector. Confirm attestation through the ingestion flow and refuse before writes when not established. |
+
+| Value | Proposed schema / validation | Example | Override and refusal tests |
+|---|---|---|---|
+| Manifest location | No new profile key specified in this contract; an ingestion input path is passed to the validator by the caller, resolved inside project/local data root. Exact CLI or key and its existing source-profile mapping are deferred to the ingestion design, not guessed here. | Synthetic project-local manifest fixture; future example profile only if a profile key is introduced. | Ingestion builder must test a non-default path with a changed digest and reject missing, escape, bad link, inaccessible and unsupported URI paths. |
+| Source root / id and snapshot | Existing configured source selection must bind explicit source id and root; snapshot id and manifest content are user evidence. Source root is confined to project or local data root in v1. | Synthetic source fixture. | Override id/root/snapshot and observe actual validated item; refuse mismatch, missing and escapes. |
+| Parser constants | `schema_version=1`, maximum 16 MiB per manifest, depth 8: bounded protocol/parser values, not configurable deployment choices. Multiple documents allow larger sets. | Contract v1. | Boundary, over-limit and multi-document tests below. |
+| Fit settings, output paths, resources | No new choices specified; retain existing validated schemas and profiles. | Existing examples. | Existing config sweep, key-effect and refusal tests; none run in this turn. |
+
+No new configurable profile key is introduced in this turn. If build requires one, its exact schema, requiredness, example profile, override and missing/invalid refusal tests must be added to configuration impact before runtime code. No network, GPU or model configuration is affected by this contract.
+
+### Red-first validator tests (synthetic only)
+
+1. Valid manifest produces the exact immutable structures and independently computed canonical SHA-256; alternate JSON whitespace/key order has the same digest, changed ordered list/item/attestation changes it.
+2. Missing/extra/duplicate fields at every level, malformed UTF-8/JSON, BOM, trailing input, unpaired surrogates, nonfinite and floating values, invalid timestamps, schema versions, hashes and types all raise `GroundTruthError`.
+3. Exact per-document 16 MiB and depth 8 boundaries, over-limit and deeply nested parser inputs fail safely; use duplicate-key / nonfinite strategy analogous to `storage/state.py:82-124` and `review/answer.py:40-79`.
+4. Hypothesis, derandomized `ci` profile: arbitrary bounded bytes and nested JSON either yield a valid round-tripping canonical result or `GroundTruthError`, never an unexpected exception or write.
+5. Missing/unconfirmed attestation, empty identifiers, invalid counts, unknown outcomes/certainty, duplicate tags, forbidden expected outcome and contradictory known/unknown tags refuse; multilingual labels round-trip verbatim.
+6. Hash changes, missing/unreadable/nonregular images, paths containing traversal/absolute/drive/UNC/backslash and links escaping root refuse; inside-root links resolve according to contract.
+7. Duplicate manifest paths/digests, duplicate occurrences including case collisions and unequal counts refuse; two distinct manifest documents for one snapshot validate as a batch.
+8. Same bytes or same split group across dev/test, including across manifests, refuse; duplicate bytes on the same side with different occurrences remain valid.
+9. Different expected source id/snapshot, manifest/source outside approved roots, and object URI refuse; independent non-default roots and source identities work.
+10. `parse_manifest` performs no file I/O and cannot itself authorize production; `validate_manifests` never writes and detects a changed source on revalidation.
+11. Gold-only, dev-plus-production, an unverified user attestation or uncertified label set and T-025 review-truth are refused by the integration caller before any output; fitting rows cannot silently change `annotator` to `user`.
+
+### Turn 2 handoff
+
+- **Current status:** REVIEWING. Contract and interface written; no runtime code or tests run. Build test sets from turn 1 remain required.
+- **What was already done:** Compared `ground_truth/tables.py`, `build.py`, `fit/inputs.py`, `hooks.py`, `storage/state.py`, `review/answer.py` and `contracts/README.md`; documented parser and lineage boundaries. Decisions 620 and 621 are supplied in the assignment but were not found in the current `DECISIONS_INDEX.md`; treat the assignment as the source for 621.
+- **What the next agent must do:** PM reads contract; validator builder implements the exact interface and red-first tests, and fit builder implements ingestion/lineage, binding and resume against it. Resolve concrete gold eligibility and user attestation verification in ingestion before enabling production, and add any necessary source path key to the audit before code.
+- **What must not be repeated:** Treat a parser result, digest, self-asserted snapshot or `confirmed` boolean as verified identity or proof of production origin; mix development data or fit review-truth; overwrite the dev byte path.
+- **Checks / cleanup:** Contract and task-file inspection only; tests, lint, `ruff format --check`, mutations, recall build/search are `not_run` (documentation-only turn; recall build writes outside scope). No scratch or processes created. No Git write. No test results claimed.
+- **Noticed, not done:** No single shared bounded JSON helper was found; `storage.state.parse_state` and `review.answer` are existing patterns, not a reusable general-purpose manifest validator. `git grep -n test_json_depth -- tests tools/agent-workflow` found only brief-lint references, not a test definition; locate its actual owner before the build suite.
+
+## Worker completion
+
+- **Changes:** Added `contracts/production-provenance.md`, one index line in `contracts/README.md`, and this interface and handoff.
+- **Checks:** Read the cited schemas and parsers; counted 28 manifest field rows and checked the task section headings. Tests and lint are `not_run` for this contract-only turn.
+- **Cleanup:** No scratch files or background processes created; no Git write.
+- **Remaining:** PM review, validator implementation and tests, and an ingestion workflow that establishes user attestation and gold eligibility before a production fit.
+
+## Step 0
+
+**Unknowns and failure modes.** Existing ground-truth scenario provenance identifies a gold build, not whether its images originated in a real crawl. There is no existing fit-readable field that proves production origin. A label, configured path, fingerprint or `purpose: production` alone cannot establish this. Unverified or mixed sources, stale content/labels, improperly inherited dev records, a non-atomic publication or a stale resume could falsely release thresholds. Authenticating an externally supplied provenance assertion is a trust limitation, not something a hash can solve. Review-truth is evaluation-only (decision 402).
+
+**Ranked product question (recommended default):** What evidence should establish that a labelled sample is from the real production crawl? Recommend a user-supplied, content-bound crawl-sampling and labelling manifest, linked to the actual source snapshot and labelled rows, with sample selection and labeler recorded; require explicit user attestation of its source at ingestion, never a fit origin switch. Do not assume the existing gold folder satisfies it. PM review is required before implementation of this unresolved contract.
+
+**Plan (2–5 items).**
+1. Done: trace fit, loader, input schemas and current evidence limits; map R-001, R-004, R-006, R-007, R-031 and R-040.
+2. In progress: PM reviews the design and resolves the provenance contract and input construction feasibility.
+3. Build turn only: create/import the agreed evidence-bound production inputs through the existing ground-truth and fit flow, implement strict production bindings and retain dev behavior.
+4. Red-first synthetic tests, required config/digest/import suites, two independent high-risk reviews, delta fixes; finish when a production fit round-trips and all refusal, resume, audit and dev digest checks pass.
+
+## Findings and proposed design
+
+**(a) Provenance.** `ground_truth/tables.py:21-43,46-58` contains `source_occurrence_id`, `tier`, `annotator`, `split_group`, `config_hash` and `gold_fingerprint`, but no production-origin field; `ground_truth/build.py:293-302,409-414` writes a gold source and fingerprint; `fit/inputs.py:216-226,425-463` checks matching gold fingerprints and records them. None proves real-crawl provenance. Today CLI `fit/__main__.py:27-33,123-124` refuses *all* production profiles, including gold-only, and `overlay.py:39` writes dev. Proposed field read by fit: versioned committed scenario metadata `production_provenance_digest`, referencing a validated manifest with source snapshot/content identities, sample selection, label set and attribution, split/group and producer attestation; the builder/importer must derive it from validated source records, not a fit flag. Until a verified real-crawl source and labels are bound, refuse production and mixed/unverifiable inputs before writes. This is a proposed contract, not an existing field; its producer, user attestation and source-root identity require the ranked answer. Hashes prevent accidental mismatch, not deliberate fabrication. Synthetic transformations/benchmarks and silver cannot be promoted just by attachment to a production scenario; each adopted result must depend on qualifying source provenance and the existing family/label checks. Never fit T-025 `review_truth` (G-ground-truth.md:141-149).
+
+**(b) Values.** Existing experiments can conditionally adopt `filters.min_side.flag_below`, `filters.aspect.flag_above`, `filters.file_bytes.flag_below` (technical.py:158-166); `concepts.health.{coherence_rank_fraction,min_coherence}` (health.py:44-46,315); `dedup.near_dup.{phash_hamming_max,sscd_cosine_min}`, `dedup.possible_dup_band`, `dedup.max_cluster_size`, `dedup.medoid_cosine_min`, `dedup.crop_copies.band` (dedup.py:73-81,273,445,620,727,790); router calibrator and cuts `router.{present_p_min,absent_p_max,absent_proto_cos_max,candidate_p_min,keyword_present_p_min}` and applicable reference keys (router.py:430-527,684-792); soft blur/compression/watermark/NSFW only with their own eligible, sufficiently labelled inputs and prevalence where required (soft.py:419-447,525-540,711; G-ground-truth.md:105-113). This is eligibility, not a promise of confirmation: existing dev/test split, confirmation, ownership, operating points and R-001 gates still apply. `router.candidate_strong_p_min` requires separately confirmed external and gold cuts on the same scale (fit/combine.py:1-12,148-187), not the standard fit alone. `integrity.min_side_px` is not produced (run-guide.md:52-54). S7 calibration and VLM cuts require labelled production-backend collection and independent calibration (gaps C/D; run-guide.md:190-196); no transfer from dev. `fit_from_bench` and gap H remain until server benchmarks; `fit_from_pilot` and unconfirmed/inapplicable GT/audit values remain sentinels (proposal.md:63-74). The run itself must not accidentally promote bench, constructed labels, or review-truth to production truth.
+
+**(c) Overlay.** Existing CLI requires `--overlay` (fit/__main__.py:53,123-124). Proposed production chain: a separate generated `configs/curation.production.fitted.yaml` extends `curation.server.proposal.yaml`; a user's local deployment profile extends that overlay. Preserve the existing decision-355 dev-tested `curation.server.fitted.yaml` as a separate path: do not merge dev and production `fitted` blocks or silently inherit the `production_use` source. Require explicit, validated project-contained output file and production purpose, preserve header/marker, atomic writes, rollback and reload (N151:11-12,20-25; fit/run.py:564-618). No default output destination or automatic profile rewrite.
+
+**(d) Loader.** `profile/model.py:1446-1456` already accepts the origin enum; remove only the unconditional production refusal (`rules.py:1049-1056`) after implementing the production checks. For either origin retain key validation, evidence existence, same origin and exact record values, embedding/dedup/VLM bindings, per-key one-to-one records and evidence ordering (`rules.py:835-885,1030-1048,1057-1112,1319-1375`). `_production_use` (`rules.py:1153-1185`) remains exact for dev-origin and must reject its use on production-origin records explicitly. Existing loader verifies evidence *existence*, not report bytes/hash (`rules.py:1319-1335`); do not claim otherwise. Proposed production records additionally bind a SHA-256 of the report bytes and canonical provenance manifest; verify each record, adopted status, manifest and source/label hashes without downgrading legacy dev. Persist compact, project-contained evidence sufficient for loading without access to private data; cross-check production eligibility per record on merge so a dev record cannot be retained under production. Hashes are integrity checks, not signatures; coordinated forgery remains a stated limitation (N151:17-23).
+
+**(e) Resume.** `fit/run.py:132-150` computes each experiment shard's stage hash from format, experiment, rule revision and relevant settings view, and input digest from extracted inputs; `resume_check(STAGE, shard, stage_hash, input_digest)` gates reuse. Include production provenance manifest digest, validated source/label snapshots and any changed eligibility rules in each affected production shard's relevant digest; changing them invalidates only affected shards. Preserve the exact dev digest and serialization path. Test unchanged resume, changed provenance/labels/config recompute, partial-failure recovery, and independent shard reuse. Ground-truth scenario states also bind origin metadata and upstream content; never reuse dev shards as production.
+
+### Planned build files
+
+`src/curation/ground_truth/{tables,build, ...}.py` and appropriate import/CLI modules for the agreed provenance producer and versioned input contract; `src/curation/fit/{inputs,run,evidence,overlay,__main__}.py`; `src/curation/profile/{rules,model}.py` only if schema needs change; focused `tests/ground_truth/`, `tests/fit/`, `tests/profile/`, CLI tests; example production overlay and affected `docs/run-guide.md`, `docs/stages/G-ground-truth.md`, `docs/note/N151-fit-overlay-and-fitted-provenance.md`, contracts as needed. Exact producer/files depend on the answer; feasibility must be verified before editing. Narrow rejected alternative: allow a profile or CLI origin flag and copy a dev record; it cannot establish input origin.
+
+### Research required before code
+
+Read the chosen existing ground-truth import/build, storage state and schema versioning paths in full; determine whether they can consume an independently labelled real-crawl sample without treating gold-only rows as production. Verify sample/source/label joins, every experiment's actual input lineage, all producer-specific scenario and source classes, evidence publication/rollback, hash canonicalization and resolved path checks, dev/production inheritance and `production_use`, held cuts, `combine`, model/artifact provenance and storage resume. Verify installed external APIs only if newly used; no external API assumed in this design. Map every output key to its true input class and leave unsupported experiments at sentinels. Obtain the question's answer before claiming the proposed manifest establishes origin.
+
+### Configuration impact
+
+Existing `purpose`, `--overlay`, `fit.evidence_root`, `fit.report_root`, `storage.data_root`, scenario IDs, fit settings, `fit.operating_points`, source and model/artifact choices remain validated in their existing profile/CLI schemas; their values and effects must be inventoried against `curation.profile.model` and existing settings before code. No new origin flag or default. Proposed new *artifact schema* field `production_provenance_digest` is derived, not user-set configuration; its strict digest and reference validation, canonical serialization and missing/changed refusal need tests. A user-selected manifest/input path may be needed in the existing ground-truth import interface: exact key/CLI form is unresolved; if introduced, require strict project/data-root path validation, a synthetic example profile, a non-default override effect test and missing/invalid/traversal refusal tests. No new model, provider, device, GPU, concurrency, cost, retry, timeout or lifecycle choice is proposed. `fitted.origin` is an existing generated schema key, not user configuration. Do not approve runtime work until all affected configuration rows and literals are inventoried.
+
+### Pre-mortem
+
+| Failure | Consequence | Guard and red-first probe |
+|---|---|---|
+| Dev scenario relabelled production | False evidence | Recompute lineage and reject changed origin and forged/missing manifest binding |
+| Gold-only input | Dev set masquerades as crawl | Reject before overlay/report write |
+| Mixed dev and real inputs | Contaminated cut | Per-result lineage and source eligibility, reject unsupported mixes |
+| Source or labels change | Stale result resumes | Hash source/labels/manifest into relevant shard state, mutate each |
+| Wrong backend/family | Miscalibrated S7 or self-label | Preserve backend and scorer-family checks; missing production calls leave sentinel |
+| Production and dev records merged | Origin laundering | Validate every retained record and origin; preserve decision-355 separate chain |
+| Interrupted write | Overlay points to stale evidence | Atomic publication/rollback, failure injection |
+| Hash treated as authentication | Fabricated origin accepted | Record trust/attestation and limitations; no claim of cryptographic proof |
+| Partial experiment confirmation | Unsafe cutoff | Preserve fit ownership, holdouts and status checks; sentinel on unconfirmed |
+| Changing dev serialization | Existing fits or pins break | Pin original overlay bytes and shard digest suites |
+
+### Red-first tests (12; synthetic fixtures only)
+
+1. Dev overlay origin relabelled production is refused.
+2. Production fit on gold-only inputs is refused before writes.
+3. Production fit with valid synthetic representation of eligible lineage writes and loads identical values.
+4. Pin and compare the pre-change existing dev overlay byte SHA-256 `1b74e25198989c328486f9abde6a1e88f48994636cfbb4556882501134a491e5` (`configs/curation.dev.fitted.yaml`, measured this turn); additionally exercise a generated dev overlay byte comparison using a stable fixture.
+5. Missing, mismatched, mixed, stale or tampered provenance/source/label identities are refused.
+6. Changed production record origin, value, report bytes, keys, evidence ordering, missing report or non-adopted result is refused.
+7. Multiple production records merge only with compatible per-key lineage; dev `production_use` remains exact.
+8. Backend/model/scale/family mismatch and review-truth input never adopt a VLM or other cutoff.
+9. Unconfirmed, missing inputs, benchmark and pilot keys remain sentinel, and existing operating points remain respected.
+10. Unchanged production stage/shard/config/input resumes; changed lineage, label or relevant config reruns affected shards only.
+11. Interrupted report/overlay publication rolls back and no partially bound profile loads.
+12. Manifest path non-default override takes effect and missing, invalid, outside-root and traversal paths are refused, if a new configurable path is needed.
+
+Build test sets touched: configs sweep and profile importers (new profile/schema/rules); `test_config_key_effect` (any new configurable source); `test_evidence_hash_scopes` (new production-only lineage and evidence hash scope); `test_json_depth` (new bounded manifest/record parser); digest-pin suites (dev unchanged and production selective invalidation). Run all requested sets, focused suites, linters and required mutation tests through the prescribed test slot in the build turn.
+
+### Research evidence
+
+| Question | Source | Read | Finding | Class |
+|---|---|---|---|---|
+| Existing origin input | ground_truth/tables.py:21-58; fit/inputs.py:216-226,425-463 | raw | Gold fingerprint and labels carry no real-crawl origin proof | source-verified |
+| Existing binding | profile/rules.py:835-885,1026-1056,1319-1375; N151:11-23 | raw | Same origin, values and per-record keys; report exists, its bytes are not hashed | source-verified |
+| Scope and excluded truth | proposal.md:63-74; G-ground-truth.md:105-113,141-149; run-guide.md:184-196 | raw | Production origin, backend calibration and server benchmarks are separate; review truth is evaluation-only | documented |
+| Decisions 55, 61, 71 | tasks/archive/DECISIONS_INDEX-2026-11-15.md:61,67,77 | raw | Silver is checked against gold and paid calls require a user budget; dev first and user runs server; thresholds require experiments and committed evidence | documented |
+| Existing resumption | fit/run.py:132-150 | raw | Experiment shard hash and extracted input digest control reuse | source-verified |
+| Proposed manifest | No existing producer shown | design | Attestation and bound provenance need a product decision and implementation | assumption |
+
+### Configuration audit (design only; build must complete and run tests)
+
+| Operational value or behavior | Validated configuration path | Validation | Example/profile | Non-default override test and refusal test | Retained-literal class |
+|---|---|---|---|---|---|
+| Production provenance source | Proposed manifest path, form pending | Must resolve within permitted root; verify digest, source, labels, attestation | Planned synthetic example | Test 12 planned; not_run | configurable |
+| Origin | Existing generated `fitted.origin`, scenario provenance | Enum and per-record lineage, no user origin flag | Planned production overlay | Tests 1–3, 5–7 planned; not_run | protocol-bound |
+| Overlay and evidence paths | Existing `--overlay`, `fit.evidence_root`, `fit.report_root` | Existing path/schema rules plus project containment | Planned production overlay | Existing path override/refusal plus test 11; not_run | configurable |
+| Fit resource/model/settings | Existing profile and settings | Existing validators and model bindings preserved | Existing profiles | Existing config sweep and override/refusal; not_run | configurable |
+| Resume identity | Existing stage and shard hash | Production lineage bound, dev digest unchanged | Synthetic fixture | Tests 4 and 10; not_run | protocol-bound |
+
+## Completion report
+
+- **Work completed:** Step 0 and design in this task file only; no runtime changes.
+- **Result and evidence:** read-only source/document inspection; SHA-256 of existing dev overlay via `Get-FileHash configs/curation.dev.fitted.yaml -Algorithm SHA256`. No tests, lint, format, mutants, GPU, network or live data: not_run, design-only scope.
+- **Important changes and reasons:** No existing field proves production origin; manifest is an unapproved proposed contract, not a working source.
+- **Problems, risks and remaining work:** Product question and PM review pending; `recall.py build/search` not_run because build writes outside the sole authorized task file. Exact full config inventory and experiment-by-experiment origin map remain for build. Git status reported inaccessible `.secrets/` and a deleted README entry; no secret was intentionally opened and no Git write occurred.
+- **Noticed, not done:** the current evidence report itself is not hash-verified by the loader; the production proposal addresses this only for new records.
+
+## Handoff
+
+- **Current status:** REVIEWING — Step 0 complete; implementation not started.
+- **What was already done:** Source-backed design, 12 planned synthetic tests, 9 pre-mortem rows and baseline overlay digest.
+- **What the next agent must do:** PM resolves provenance question, reads Step 0 and approves build; complete research/configuration audit, then implement and obtain high-risk reviews.
+- **What must not be repeated:** Never relabel dev/gold inputs as production, use review-truth for fitting, treat a hash as independent proof, or change dev checks/digests.
+
+## Worker completion
+
+- **Changes:** Wrote the Step 0 design, provenance question, configuration impact, pre-mortem and planned synthetic tests in this task file only.
+- **Checks:** Inspected the cited source and documents and measured the existing dev overlay SHA-256. Tests, lint, format, mutations and recall build/search are `not_run` for this design-only scope.
+- **Cleanup:** No scratch files or processes were created; no Git write was performed.
+- **Remaining:** PM review and a product decision on production provenance precede implementation; complete the detailed build research and configuration audit, tests and high-risk reviews.
+
+---
+
+## Copied task template
+
+# Agent Task and Configuration Audit Template
+
+## Brief header
+
+- **Goal:** one result, finished in one run; a redo loop is the failure.
+- **Done check:** a runnable command or checkable item (a passing test, a rendered file, a size, hash or command output), never vague; the worker stops when it passes.
+- **Scope:** the files the task may change; one owner per file.
+- **Out of scope:** what the worker must not do (side refactors, audits, other stages, optional checks); found issues go under `Noticed, not done`.
+- **Output:** the report format and a size cap (for example "report under 15 lines; details in the task file").
+- **Step budget:** about how many tool calls the task should take; past it, stop and report (split larger work into phases).
+- **Run limit:** time, plus what is not allowed (GPU, network, paid calls).
+- **Trivial:** `yes` only for a wording or configuration-value edit; it skips Step 0.
+
+## Step 0 (before any edit)
+
+Unless the header says `Trivial: yes`, write into the task file first:
+
+1. **Unknowns and failure modes:** how this could fail (tools, data, formats, edge cases, rule conflicts, hooks or CI reading the files).
+2. **Questions:** at most 5, ranked by impact, each with a proposed answer.
+3. **Plan:** what exists, what is missing, the steps, and finish checks mapped to the done check.
+
+A file-changing task then replies with Step 0 and stops until the plan is approved (who reads it: `../../.agents/policy/PM_POLICY.md` section 4; a code path, not a link, so the text stays valid when copied into `tasks/active/`). Reviewers, scouts, checkers and researchers put Step 0 at the top of their report and continue. Step 0 reuses `Research required before code` and the hazard map; it adds no separate research step.
+
+After approval, build one step at a time inside scope, with a two-line summary per step under `## Steps` in the task file. Deliver the output, the plan, the check results and `not_run` (what was not done, with the reason).
+
+> [!IMPORTANT]
+> Runtime work cannot start until `Configuration impact` is complete and cannot be accepted until every changed operational value has a tested row in `Configuration audit`. Missing or ignored configuration is a failed task.
+
+Use this compact template for every delegated task. Remove irrelevant rows only when the `Configuration impact` section explains why they are not applicable.
+
+## Task brief
+
+- **Task name:**
+- **Responsible role:**
+- **Task difficulty and assigned model:** (host, model and `.claude/agents/*.md` definition on Claude Code)
+- **Reasoning effort and reason:**
+- **Preloaded skills:**
+- **Current status:**
+- **What was already done:**
+- **Expected output:** (goal, done check and scope: brief header)
+- **Constraints and security cautions:**
+- **What must not be repeated:**
+- **Ignored evidence paths:** (required for review and audit briefs) local, Git-ignored files the verdict depends on, such as `configs/**/*.local.yaml`, `runs/` reports and `.tmp/` evidence; write `None` with a reason.
+
+### Research required before code
+
+List the questions that must be answered from primary sources before any implementation: official docs, model cards, papers, library source at the installed version, and existing notes under `docs/note/`. Write `None` only with a concrete reason, for example "pure refactor of project-owned code, no external API or algorithm". The implementer records answers in `Research evidence` before the first code change. A handoff without it fails.
+
+### Configuration impact
+
+Name every affected model/provider/path/device/resource/concurrency/inference/timeout/lifecycle setting and its schema plus profile source. Write `None` only with a concrete reason.
+
+## Completion report
+
+- **Work completed:**
+- **Result and evidence:**
+- **Important changes and reasons:**
+- **Problems, risks and remaining work:**
+
+### Research evidence
+
+| Question | Source (URL or file plus version, commit or tag) | Read raw or summary | Finding | Class: documented / source-verified / experiment / assumption |
+|---|---|---|---|---|
+|  |  |  |  |  |
+
+Every external function, class, algorithm, formula, model convention or protocol the change relies on has a row. Re-use an existing note by citing it rather than re-researching. Reviewers check this table first; an unbacked external claim is a finding.
+
+### Configuration audit
+
+| Operational value or behavior | Validated configuration path | Validation | Example/profile | Non-default override test and refusal test | Retained-literal class |
+|---|---|---|---|---|---|
+|  |  |  |  |  | Configurable / protocol-bound / artifact-bound / safety-bound / test-only / defect |
+
+An unclassified runtime literal, ignored configured field, hidden material default, or a setting without both an override test and a refusal test, is a release blocker.
+
+## Handoff
+
+- **Current status:**
+- **What was already done:**
+- **What the next agent must do:**
+- **What must not be repeated:**
+
+
