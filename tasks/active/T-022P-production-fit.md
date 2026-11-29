@@ -1,5 +1,9 @@
 # T-022P Production-origin fit — Step 0 design
 
+## Review 6 (Claude, delta `52c0acdf..ab8421e1`)
+
+PASS, no P0-P2. The review-5 probe passes in all three cases: a label on the non-representative copy is skipped and counted `keyword_duplicate_excluded`, never a negative. The gold path is unchanged: every new line is under `if production:`, and no gold counter key was added. The direct-loader concept-label limit is not reachable: the only production caller of `load_cal_inputs` is `run_fit` (`src/curation/fit/run.py:458-481`), which calls `check_production_label_sources` first; `__main__.py:137` also calls it; `external_run.py:51` and `vlm_confirm.py:663` pass neither `production` nor labels. P3 (no fix): a skipped non-representative label bypasses the split and keyword-in-gold checks of `keyword_verdicts` (`cal_inputs.py:602-619`); the row is unused. Not run by the reviewer: pytest (slot held by the PM full suite); probes ran as direct scripts. Merge state: fix round 4 is beyond the three counted rounds (PM decision pending user review); not merged until the user agrees.
+
 ## Review 5 (Claude, delta)
 
 PASS with findings: P2 keyword labels or exclusions on nonrepresentative duplicate copies can fail production calibration; P3 VLM counters include skipped duplicates or retain zero keys, and a sole null-outcome row is miscounted as a duplicate. Gold behavior and per-fit representative selection were confirmed. Concept-label input was not probed.
