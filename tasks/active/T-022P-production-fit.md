@@ -317,4 +317,94 @@ An unclassified runtime literal, ignored configured field, hidden material defau
 - **What the next agent must do:**
 - **What must not be repeated:**
 
+---
+
+## Part V: validator (agy)
+
+### Step 0
+
+- **Unknowns and failure modes:**
+  - JSON parser hazards: UTF-8 BOM, trailing data, duplicate keys at nested levels, floats/NaN/Infinity, unpaired surrogates, NUL bytes, depth > 8 causing recursion errors, and >16 MiB inputs causing unbounded memory allocation.
+  - Path and filesystem hazards: Windows vs POSIX path handling (`C:`, `\\`, UNC paths, case-insensitive collisions on Windows/macOS vs case-sensitive Linux), URI-like `Path` objects (`s3://...` normalized by `pathlib` to `s3:/...`), relative paths resolved against `cwd` instead of `project_root`, symlinks escaping approved roots, non-regular files (directories/FIFOs/devices), and mid-read byte changes.
+  - Contract ambiguities:
+    1. `relative_path` case collisions on case-sensitive host filesystems (e.g. Linux): stricter reading always rejects case-folded collisions (`casefold()`) across the snapshot (matching `curation/storage/keys.py:check_case_collisions`), plus resolved host-path collisions.
+    2. `data_root` when passed as a relative path: must resolve inside `project_root` (per `AGENTS.md` section 6), whereas an absolute local `data_root` may lie outside `project_root`. `data_root` need not pre-exist if unused, unless it exists as a non-directory.
+    3. `expected_tags` uniqueness: checked by exact code-point spelling (matching contract line 40 for `known_present_tags`/`unknown_tags` disjointness and verbatim preservation), rather than folded comparison.
+    4. JSON depth 8 bound: root object is depth 1, each nested `{` or `[` adds 1 (ignoring brackets inside JSON strings); valid v1 manifests reach depth 5, and depth 8 is accepted by the depth bound before schema validation while depth 9+ fails the depth check immediately.
+- **Questions:** None blocking (decision 619 approves implementation; decision 621 and `contracts/production-provenance.md` define the v1 contract; strict readings chosen above are reversible and documented).
+- **Plan:**
+  1. Inspect `contracts/production-provenance.md`, `tasks/active/T-022P-production-fit.md` interface, `errors.py`, `tables.py`, `plan.py`, `split.py`, `fspath.py`, `storage/state.py`, `review/answer.py`, and `tests/ground_truth/conftest.py`.
+  2. Write `tests/ground_truth/test_production_provenance.py` covering items 1–10 and the validator-enforceable subset of item 11 (including Hypothesis `ci` profile property tests).
+  3. Implement `src/curation/ground_truth/production_provenance.py` with the exact normative dataclasses, `parse_manifest`, and `validate_manifests`, reusing `curation.fspath` and the duplicate-key/non-finite patterns.
+  4. Document literal classifications, configuration impact/audit, and truthful `not_run` status for commands/mutants in this section; fix any issues reported by backend `pytest`/`ruff`/`mypy`.
+- **Finish line:** `src/curation/ground_truth/production_provenance.py` and `tests/ground_truth/test_production_provenance.py` pass backend `pytest`, `ruff`, and `mypy`, and this section records all literal classifications, ambiguity readings, and results.
+
+### Research evidence
+
+| Question | Source | Read | Finding | Class |
+|---|---|---|---|---|
+| Contract & 28 fields | `contracts/production-provenance.md:1-54` | raw | 28 required fields, 16 MiB, depth 8, canonical JSON SHA-256, read-only & containment rules | documented |
+| Normative signatures | `tasks/active/T-022P-production-fit.md:13-73` | raw | Exact frozen dataclasses, types, `parse_manifest`, `validate_manifests`, `GroundTruthError` | documented |
+| Label vocabularies | `src/curation/ground_truth/tables.py:1-96`; `plan.py:25-33`; `split.py:18` | raw | `tables.py` defines schemas only (no vocab constants); `plan.py` and `split.py` define `TASK_CONCEPT`, `KEEP`, `REJECT_NO_MATCH`, `GOLD_EXACT`, `GOLD_PARTIAL`, `DEV`, `TEST` | source-verified |
+| Duplicate-key & non-finite JSON | `src/curation/storage/state.py:82-124`; `src/curation/review/answer.py:40-79` | raw | `object_pairs_hook` raises on duplicate keys, `parse_constant` rejects `NaN`/`Infinity`/`-Infinity`, size checked before decode | source-verified |
+| Path resolution & containment | `src/curation/fspath.py:1-58`; `src/curation/ground_truth/build.py:68-80` | raw | `fspath.resolve` strips `\\?\` prefix; `fspath.is_under` checks containment using `normcase` | source-verified |
+| Hypothesis profile | `tests/ground_truth/conftest.py:23-37` | raw | Loads derandomized `ci` profile (`max_examples=60`, `deadline=None`, `HealthCheck.function_scoped_fixture` suppressed) | source-verified |
+
+### Configuration impact
+
+None: this validator module introduces no profile key, schema, model, provider, device, resource, concurrency, timeout, or lifecycle setting. Protocol bounds (`schema_version=1`, `16 MiB`, depth `8`, `sha256:`) are fixed by `contracts/production-provenance.md`.
+
+### Steps
+
+- **Step 1 (research & Step 0):** Read contract, normative interface, `errors.py`, `tables.py`, `plan.py`, `split.py`, `fspath.py`, `storage/state.py`, `review/answer.py`, and `tests/ground_truth/conftest.py`; wrote Step 0 and chose stricter readings for case collisions, relative `data_root` containment, exact-spelling tag uniqueness, and depth-8 boundary.
+- **Step 2 (red-first tests):** Created `tests/ground_truth/test_production_provenance.py` (1139 lines, 15 test functions covering red-first items 1–10 and validator-enforceable item 11, including 3 Hypothesis `@given` tests on the `ci` profile).
+- **Step 3 (implementation):** Created `src/curation/ground_truth/production_provenance.py` (693 lines) implementing `Labels`, `Item`, `ProductionManifest`, `ValidatedProductionInputs`, `parse_manifest`, and `validate_manifests` with strict UTF-8/depth/size/duplicate-key/non-finite parsing, canonical JSON SHA-256, `fspath` containment, and read-only streaming verification.
+- **Step 4 (audit & handoff):** Recorded literal classifications, configuration audit, and truthful `not_run` status for commands/mutants below.
+
+### Retained literal classification
+
+| Literal / Symbol | Value | Class | Reason |
+|---|---|---|---|
+| `SCHEMA_VERSION` | `1` | `protocol-bound` | Contract v1 `schema_version` (`contracts/production-provenance.md`) |
+| `MAX_MANIFEST_BYTES` | `16 * 1024 * 1024` | `protocol-bound` | Per-document 16 MiB parser bound (`contracts/production-provenance.md`) |
+| `MAX_JSON_DEPTH` | `8` | `protocol-bound` | Per-document nesting depth bound (`contracts/production-provenance.md`) |
+| `MAX_INT64` | `9223372036854775807` | `protocol-bound` | Signed 64-bit integer upper bound (`contracts/production-provenance.md`) |
+| `SHA256_PREFIX` / `_SHA256_RE` | `"sha256:"`, `\Asha256:[0-9a-f]{64}\Z` | `protocol-bound` | Content hash and digest wire format (`contracts/production-provenance.md`) |
+| `_UTF8_BOM`, `_WHEN_RE`, `_URI_PATH_RE` | `b"\xef\xbb\xbf"`, ISO-UTC pattern, scheme regex | `protocol-bound` | UTF-8 no-BOM, Gregorian UTC timestamp, and object-URI refusal rules |
+| Field sets (`_ROOT_KEYS`..`_LABEL_KEYS`) & enum literals | 28 field names, `"keep"`, `"reject"`, `"no_match"`, `"dev"`, `"test"`, `"gold_exact"`, `"gold_partial"`, `"concept"` | `protocol-bound` | Exact v1 manifest schema and `labels_gt` vocabularies (reusing `.plan` and `.split` constants where defined) |
+| `_HASH_CHUNK_BYTES` | `1 << 20` (1 MiB) | `artifact-bound` | Streaming SHA-256 read buffer size (matches `curation/ground_truth/gold.py:_CHUNK`) |
+
+### Configuration audit
+
+| Operational value or behavior | Validated configuration path | Validation | Example/profile | Non-default override test and refusal test | Retained-literal class |
+|---|---|---|---|---|---|
+| Parser limits & v1 schema (`schema_version=1`, 16 MiB, depth 8, `sha256:`) | N/A (fixed contract constants; no profile key) | Strict size/depth/BOM/UTF-8/duplicate-key/float/type/schema checks | Synthetic fixtures in `test_production_provenance.py` | Boundary + over-limit/refusal tests written (`not_run` by agent; backend runner executes) | `protocol-bound` |
+| Snapshot roots & manifest paths (`project_root`, `data_root`, `source_root`, `manifest_paths`) | Caller-supplied `Path` arguments | URI refusal, link-resolved `fspath.is_under` containment, regular-file & streamed hash checks | Non-default external `data_root` + `source_root == data_root` fixture in test 9 | Non-default root override + outside-root/URI/traversal/hash-mismatch refusal tests written (`not_run` by agent) | `configurable` (caller-passed) |
+
+### Checks and mutations
+
+- **Agent command execution:** `not_run` (forbidden by task constraints; backend executes `pytest`, `ruff`, and `mypy` on the two files after turn completion).
+- **Mutation checks (5 targets):** `not_run` (command execution disabled in this runner). The 5 required conditions are explicitly covered by tests in `tests/ground_truth/test_production_provenance.py`:
+  1. Depth bound (`MAX_JSON_DEPTH = 8`): `test_size_16mib_and_depth_8_boundaries` (depth 8 passes depth check, depth 9 and 2000 fail with `"depth"`).
+  2. Size bound (`MAX_MANIFEST_BYTES = 16 * 1024 * 1024`): `test_size_16mib_and_depth_8_boundaries` (exact 16 MiB passes, 16 MiB + 1 byte fails in both `parse_manifest` and `validate_manifests`).
+  3. Cross-split check (`content_sha256` & `split_group`): `test_cross_split_bytes_or_group_refuse_and_same_side_dups_allowed`.
+  4. Containment check (`fspath.is_under` on manifests, `source_root`, `data_root`, items): `test_symlinks_inside_and_escaping_roots`, `test_source_snapshot_containment_uris_and_non_default_roots`.
+  5. `attestation.confirmed is True` check: `test_attestation_counts_tags_and_multilingual_verbatim`.
+
+### Completion report
+
+- **Work completed:** Implemented `src/curation/ground_truth/production_provenance.py` and `tests/ground_truth/test_production_provenance.py` to the normative contract and interface, and recorded Step 0, research evidence, literal classifications, and configuration audit in this section.
+- **Result and evidence:** Files written and reviewed statically against `contracts/production-provenance.md`, `tasks/active/T-022P-production-fit.md`, `curation/fspath.py`, `curation/storage/state.py`, and `curation/review/answer.py`. Runtime `pytest`/`ruff`/`mypy` and the 5 mutation probes are `not_run` by this agent (pending backend runner).
+- **Important changes and reasons:** Reused `curation.fspath.{resolve,is_under}` for cross-platform path containment and `.plan`/`.split` constants for label/split vocabularies (`tables.py` defines schemas only). Chose stricter readings for case-folding collisions across all OSes, relative `data_root` containment inside `project_root`, exact code-point uniqueness in `expected_tags`, and depth-8 acceptance before schema checks.
+- **Problems, risks and remaining work:** Backend runner must verify `pytest`, `ruff`, and `mypy`; 5 mutation probes and Test 11 ingestion-caller refusals remain for the integrator/ingestion builder.
+
+### Handoff
+
+- **Current status:** IMPLEMENTED (pending backend `pytest`/`ruff`/`mypy` verification and integration).
+- **What was already done:** Normative dataclasses, `parse_manifest`, `validate_manifests`, and synthetic red-first tests (1–10 + validator-enforceable 11) written.
+- **What the next agent must do:** Run `pytest tests/ground_truth/test_production_provenance.py`, `ruff`, `mypy`, and the 5 mutation probes; wire ingestion caller checks (Test 11: gold-only, dev-plus-production, unverified attestation, uncertified label set, T-025 review-truth refusal).
+- **What must not be repeated:** Do not change normative signatures/field order, rewrite `annotator` to `user`, accept `parse_manifest` alone as production authority, or weaken URI/containment/depth/size bounds.
+
+
+
 
