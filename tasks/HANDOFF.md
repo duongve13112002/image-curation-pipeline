@@ -2,7 +2,7 @@
 
 End-to-end runs and results: [e2e-results](../docs/e2e-results.md).
 
-State of `main` at `9385c8e8` (29/11 13:30). Last CI: run 46232623963, ubuntu and windows, success; the repository is private (read back). Item-by-item audit: [T-PLANAUDIT-1129](active/T-PLANAUDIT-1129.md), with 29 met, 21 not met and 6 cannot tell across 56 items. Live state: [STATUS](STATUS.md). User guide: [run-guide](../docs/run-guide.md).
+State of `main` at `979de359` (30/11 01:55), plus docs-only commits to `9771faba`. Last CI: run 46297993304 on `979de359`, ubuntu and windows, success; the repository is private (read back). Full local suite on `979de359`: 17,343 passed, 65 skipped, 0 failed (1:18:43). Merged since 29/11 13:30: T-R031GAP, T-SCANFIX (decision 624), T-UNFINISHED-1129, T-CIFIX-1130, T-E2EDOC-1130. Unfinished-work list: [T-UNFINISHED-1129](active/T-UNFINISHED-1129.md). Item-by-item audit: [T-PLANAUDIT-1129](active/T-PLANAUDIT-1129.md), with 29 met, 21 not met and 6 cannot tell across 56 items. Live state: [STATUS](STATUS.md). User guide: [run-guide](../docs/run-guide.md).
 
 ## What works on the dev machine (R-040)
 
@@ -33,7 +33,7 @@ State of `main` at `9385c8e8` (29/11 13:30). Last CI: run 46232623963, ubuntu an
 The checklist with owners is in [run-guide "Gate 3 checklist"](../docs/run-guide.md#production-server-run-proposal). In short:
 
 1. Deploy placeholders and server benchmarks (gap H).
-2. Labelled crawl data and the production-fit code task (gap B; the loader refuses `origin: production` today).
+2. Labelled crawl data and the production-fit code (gap B). The code is built on branch `pfit` (T-022P, task file `tasks/active/T-022P-production-fit.md` on that branch), review 6 PASS, and it merges without conflict; it is not merged because fix round 4 went beyond the three counted rounds, so it waits for your agreement. Until then the loader on `main` refuses `origin: production`.
 3. S7 collection and calibration on your backend (gaps C, D).
 4. The timed full run.
 5. Your go for `apply --execute`.
@@ -42,7 +42,8 @@ Still open from the plan, each needing your data, scope or approval: T-014 real-
 
 ## Cleanup and leftovers
 
-- The worktrees of today's finished workers were removed. 20 linked worktrees remain:
-  - the agy matrix's PM-made decoy and turn worktrees (`mxt*`, `mxtr`, `mxtp`, `mxh0`) and the matrix runner `agymatrix`, kept for the next matrix rerun;
-  - `d3x` (T-D3X part 2, tip `32322eac` of 26/11, not merged, recorded in STATUS).
-- `.tmp/T-AGYVER4/B` stays: it holds a test decoy `.secrets` folder that purge refuses by design.
+- The worktrees and branches of finished workers were removed (30/11: `scan`, `pfitg2`, `pfitg5`, `cifx`, `e2edoc`). Linked worktrees that remain:
+  - the agy matrix's PM-made decoy and turn worktrees (`mxt*`, `mxtr`, `mxtp`, `mxh0`, `mxcmp`, `mxsib`) and the matrix runner `agymatrix`, kept for the next matrix rerun;
+  - `d3x` (T-D3X part 2, tip `32322eac` of 26/11, not merged, recorded in STATUS);
+  - `pfit` (T-022P, unmerged, see above) and `pfagy` (validator branch, tip `22bc0058`, already contained in `pfit`; its worktree holds a sandbox-owned `.tmp/b`, so purge refuses it).
+- Left for the user to delete by hand, because purge refuses them by design: `.tmp/T-AGYVER4/B` (test decoy `.secrets` folder), `.tmp/worktrees/scfx` and `.tmp/worktrees/pfagy/.tmp/b` (sandbox-owned), `.tmp/b-full` (a stopped suite's base temp holding a fixture folder named `models`); the other items of U-31 in [T-UNFINISHED-1129](active/T-UNFINISHED-1129.md).
