@@ -426,8 +426,8 @@ def _compose(
     p: Policy, own: Concept | None, own_indices: Sequence[int] | None, extras: Sequence[CandidateFact]
 ) -> tuple[tuple[str, ...], int, tuple[str, ...]]:
     """(tags, number of other concepts added, generated tags). Tags of the own concept (all keywords, or the given ones),
-    then those of the other present concepts, highest probability first, each only while it may stand with every tag
-    already kept: a pair labelled parent-child or related constrains tags, an unlabelled one does not (decision 136,
+    then those of the other present concepts, highest probability first. A present child displaces its direct parent;
+    related pairs keep the earlier concept, and an unlabelled pair does not constrain tags (decision 136,
     direct pairs only). A kept tag is generated when every concept that gave it here has VLM-written keyword text
     (T-CTXGEN, design change a): one concept with a real text file, CSV row or folder name giving it makes it real."""
     kept: list[Concept] = []
@@ -440,13 +440,16 @@ def _compose(
         if not p.book.is_generated(c):
             real.update(p.book.fold(t) for t in got)
 
-    if own is not None:
+    eligible = [c for c in extras if p.book.has((c.source_id, c.ordinal))]
+    present = ([own] if own is not None else []) + [(c.source_id, c.ordinal) for c in eligible]
+    parents_of_present = {parent for c in present for parent in p.relations.parents(c)}
+    if own is not None and own not in parents_of_present:
         kept.append(own)
         give(own, own_indices)
     added = 0
-    for c in extras:
+    for c in eligible:
         cc = (c.source_id, c.ordinal)
-        if cc in kept or not p.book.has(cc):
+        if cc in kept or cc in parents_of_present:
             continue
         if all(p.relations.allowed_together(cc, k) for k in kept):
             kept.append(cc)

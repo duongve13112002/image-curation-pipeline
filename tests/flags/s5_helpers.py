@@ -66,6 +66,7 @@ def s5_filters() -> dict[str, Any]:
         },
         "nsfw": {
             "enabled": True,
+            "nudenet_cuts": {"suggestive": FIT, "explicit": FIT},
             "level_map": {
                 "neutral": "none",
                 "low": "none",

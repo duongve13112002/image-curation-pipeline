@@ -190,7 +190,7 @@ def test_s6_candidates_come_from_the_top_k_and_from_member_folders(store: Storag
 
 
 def test_s6_related_pairs_drop_candidates_but_never_the_own_concept(store: Storage) -> None:
-    related = {frozenset((0, 1))}  # cat and dog: parent-child or related
+    related = pa.table({"a": [0], "b": [1], "relation": ["related"]})
     summary = route(store, scenario(), relations=lambda sid: related)
     rows = rows_of(store)
     assert summary.warnings == []
@@ -410,7 +410,7 @@ def test_s6_a_representative_table_that_is_stale_or_inconsistent_is_refused() ->
         reps_from_rows(two, folders)
 
 
-def test_s6_only_parent_child_and_related_pairs_drop_candidates() -> None:
+def test_s6_only_related_pairs_drop_candidates() -> None:
     t = pa.table(
         {
             "a": [0, 0, 1, 2, 3],
@@ -418,7 +418,13 @@ def test_s6_only_parent_child_and_related_pairs_drop_candidates() -> None:
             "relation": ["parent", "sibling", "related", "unrelated", "child"],
         }
     )
-    assert related_pairs_from_table(t) == {frozenset((0, 1)), frozenset((1, 2)), frozenset((0, 3))}
+    assert related_pairs_from_table(t) == {frozenset((1, 2))}
+
+
+def test_s6_injected_parent_relation_keeps_topk_and_member_candidates(store: Storage) -> None:
+    table = pa.table({"a": [0], "b": [1], "relation": ["parent"]})
+    route(store, scenario(), relations=lambda sid: table)
+    assert [c["folder"] for c in rows_of(store)["k9"]["candidates"]] == ["dog", "bird"]
 
 
 def test_s6_the_missing_keys_of_the_profile_are_refused_before_any_work() -> None:
@@ -452,20 +458,32 @@ def test_s6_a_free_style_representative_keeps_the_folder_concepts_of_its_members
 def test_s6_a_changed_relation_is_seen_on_resume_in_both_directions(store: Storage) -> None:
     """F4: `concept_relations` is an input of the folder shards: a change re-routes, the same relations resume."""
     inputs = scenario()
-    first = route(store, inputs, relations=lambda sid: {frozenset((0, 1))})
+    first = route(
+        store, inputs, relations=lambda sid: pa.table({"a": [0], "b": [1], "relation": ["related"]})
+    )
     assert {s.status for s in first.shards if s.source_id == "a"} == {"done"}
     assert [c["folder"] for c in rows_of(store)["k9"]["candidates"]] == ["bird"]
     same = route(
-        store, inputs, relations=lambda sid: {frozenset((1, 0))}, write=False
+        store,
+        inputs,
+        relations=lambda sid: pa.table({"a": [1], "b": [0], "relation": ["related"]}),
+        write=False,
     )  # the same pair, other order
     assert {s.status for s in same.shards} == {"resumed"}
-    gone = route(store, inputs, relations=lambda sid: set(), write=False)  # the relation no longer holds
+    gone = route(
+        store, inputs, relations=lambda sid: pa.table({"a": [], "b": [], "relation": []}), write=False
+    )
     assert {s.status for s in gone.shards if s.source_id == "a"} == {"done"}
     assert [c["folder"] for c in rows_of(store)["k9"]["candidates"]] == ["dog", "bird"]
     absent = route(store, inputs, relations=None, write=False)  # no relations at all: unfiltered, and said so
     assert {s.status for s in absent.shards if s.source_id == "a"} == {"done"}
     assert absent.warnings == [RELATIONS_ABSENT]
-    back = route(store, inputs, relations=lambda sid: {frozenset((0, 1))}, write=False)
+    back = route(
+        store,
+        inputs,
+        relations=lambda sid: pa.table({"a": [0], "b": [1], "relation": ["related"]}),
+        write=False,
+    )
     assert {s.status for s in back.shards if s.source_id == "a"} == {"done"}
     assert back.warnings == [] and [c["folder"] for c in rows_of(store)["k9"]["candidates"]] == ["bird"]
 

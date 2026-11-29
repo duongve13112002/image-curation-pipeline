@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
@@ -290,7 +291,7 @@ def test_own_present_adds_other_present_concepts_highest_first_with_multi_concep
     assert d.tags == ("Cat", "Feline", "Fish", "Dog")  # candidates by routing probability
 
 
-def test_related_and_parent_child_concepts_are_not_added_but_unlabelled_ones_are() -> None:
+def test_confirmed_child_displaces_parent_but_unlabelled_concepts_remain() -> None:
     cands = (CandidateFact("a", 1, 0.9, "topk"), CandidateFact("a", 2, 0.8, "topk"))
     r = route(
         "present",
@@ -299,9 +300,80 @@ def test_related_and_parent_child_concepts_are_not_added_but_unlabelled_ones_are
         answers={ask("candidate", DOG): ok(0.9), ask("candidate", BIRD): ok(0.9)},
     )
     d = decide(facts(r), policy(relations=Related()))
-    assert d.tags == ("Cat", "Feline", "Bird") and d.reasons == (
-        "MULTI_CONCEPT",
-    )  # DOG is the child of CAT; "cat" folds to Cat
+    assert d.tags == ("Dog", "Bird", "Cat") and d.reasons == ("MULTI_CONCEPT",)
+
+
+def test_unconfirmed_child_does_not_displace_parent() -> None:
+    r = route("present", candidates=(CandidateFact("a", 1, 0.9, "topk"),))
+    assert decide(facts(r), policy(relations=Related())).tags == ("Cat", "Feline")
+
+
+def test_tree_direct_child_displaces_own_parent() -> None:
+    from curation.concepts.tree.relations import Decision as TreeDecision
+    from curation.decision.bind import TreeRelations
+    from curation.decision.inputs import SourceRelations
+
+    relations = TreeRelations({"a": SourceRelations({(0, 1): TreeDecision("parent", "user")}, 4, "d")})
+    r = route(
+        "present",
+        candidates=(CandidateFact("a", 1, 0.9, "topk"),),
+        asked=frozenset({ask("candidate", DOG)}),
+        answers={ask("candidate", DOG): ok(0.9)},
+    )
+    assert decide(facts(r), policy(relations=relations)).tags == ("Dog",)
+
+
+def test_tree_does_not_infer_a_grandparent_relation() -> None:
+    from curation.concepts.tree.relations import Decision as TreeDecision
+    from curation.decision.bind import TreeRelations
+    from curation.decision.inputs import SourceRelations
+
+    decisions = {(0, 1): TreeDecision("parent", "user"), (1, 3): TreeDecision("parent", "user")}
+    relations = TreeRelations({"a": SourceRelations(decisions, 4, "d")})
+    r = route(
+        "present",
+        candidates=(CandidateFact("a", 3, 0.9, "topk"),),
+        asked=frozenset({ask("candidate", FISH)}),
+        answers={ask("candidate", FISH): ok(0.9)},
+    )
+    assert decide(facts(r), policy(relations=relations)).tags == ("Cat", "Feline", "Fish")
+
+
+def test_contradicted_model_parent_does_not_displace_own_tag() -> None:
+    from curation.concepts.tree.relations import Decision as TreeDecision
+    from curation.decision.bind import TreeRelations
+    from curation.decision.inputs import SourceRelations
+
+    decisions = {
+        (0, 1): TreeDecision("parent", "model"),
+        (0, 2): TreeDecision("same", "model"),
+        (1, 2): TreeDecision("related", "model"),
+    }
+    relations = TreeRelations({"a": SourceRelations(decisions, 4, "d")})
+    r = route(
+        "present",
+        candidates=(CandidateFact("a", 1, 0.9, "topk"),),
+        asked=frozenset({ask("candidate", DOG)}),
+        answers={ask("candidate", DOG): ok(0.9)},
+    )
+    assert decide(facts(r), policy(relations=relations)).tags == ("Cat", "Feline", "Dog")
+
+
+@pytest.mark.parametrize(("score", "expected"), [(0.9, "reject"), (0.1, "review")])
+def test_nsfw_agreement_from_s5_reaches_s8(root: Path, score: float, expected: str) -> None:
+    import numpy as np
+    from test_s5_filters import nsfw_images, only
+
+    from curation.flags import ScoreColumn
+    from curation.flags.filters import compute_flags
+    from s5_helpers import s5_inputs, s5_settings
+
+    x = s5_inputs(nsfw_images())
+    x.scores["nudenet_explicit"] = ScoreColumn(np.array([3]), np.array([score]), [None], "test/nudenet")
+    s = s5_settings(root, **{"filters.nsfw.nudenet_cuts": {"suggestive": 0.4, "explicit": 0.7}})
+    row = next(r for r in compute_flags(only(s, "nsfw"), x).rows if r.node == 3)
+    d = decide(facts(flags=(FlagFact(row.flag, row.action),)), policy(signal_weights={"nsfw_explicit": 2}))
+    assert d.outcome == expected
 
 
 def test_max_tags_caps_the_list_and_parent_tag_is_added_only_when_configured() -> None:

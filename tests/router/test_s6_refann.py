@@ -47,8 +47,9 @@ MAIN_PIN = {
     # T-ROOTFREE: `router.v3` changes the stage hash, which the routing rows carry; features and states are unchanged
     # T-032: the routing table gains the columns `probe_p` and `absent_by` (null with the probe off), so its bytes
     # move; the stage hash, features and states stay main's (the probe off routes and hashes as before)
-    "routing": "c14a9120f842bc840a4ad69cd42265f877603586f22896f74bfcd3692cb64bef",
-    "stage_hash": "sha256:da04a43d93dc07cb6ab24a8f40bfc57e94124d213c5932e32481e57c1d0b5179",
+    # T-SCANFIX: router.v4 changes the stage hash carried by routing rows.
+    "routing": "09a80fd4e07bd17e556c2c5c0748998078d7aeb4271f0310186824619a534b12",
+    "stage_hash": "sha256:f3387e94b3a73a6395434dbaa060e883a1e0a52e2845b1d27792b349bcb168d1",
     "states": "02483c22bac386ebfa6bbe7760d326ed35f1d58c26692ba2bbf60f609f8dd67a",
 }
 # labelled test overrides: the reference branch on (decision 292 needs the block for the ANN toggle)

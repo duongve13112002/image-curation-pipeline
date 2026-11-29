@@ -27,6 +27,25 @@ def test_s5_the_fitted_profile_parses_into_typed_settings(root: Path) -> None:
     assert all(not f.unfitted() for f in s.filters.values())
 
 
+@pytest.mark.parametrize("cuts", [{"suggestive": 0.8, "explicit": 0.2}, {"suggestive": 0.4}, None])
+def test_s5_nudenet_cuts_refuse_missing_or_invalid_values(root: Path, cuts: Any) -> None:
+    with pytest.raises(FlagsConfigError, match="nudenet_cuts"):
+        s5_settings(root, **{"filters.nsfw.nudenet_cuts": cuts})
+
+
+def test_s5_nudenet_cuts_override_changes_flags_hash(root: Path) -> None:
+    from curation.flags.filters import filter_signals
+    from curation.flags.run import flags_hash
+
+    a = s5_settings(root, **{"filters.nsfw.nudenet_cuts": {"suggestive": 0.2, "explicit": 0.6}})
+    suggestive = s5_settings(root, **{"filters.nsfw.nudenet_cuts": {"suggestive": 0.3, "explicit": 0.6}})
+    explicit = s5_settings(root, **{"filters.nsfw.nudenet_cuts": {"suggestive": 0.2, "explicit": 0.7}})
+    assert flags_hash(a) != flags_hash(suggestive)
+    assert flags_hash(a) != flags_hash(explicit)
+    assert filter_signals(s5_settings(root).filters["nsfw"]) == ("nsfw_level",)
+    assert "nudenet_explicit" in filter_signals(a.filters["nsfw"])
+
+
 def test_s5_every_fit_sentinel_becomes_none_and_is_listed_by_key(root: Path) -> None:
     s = s5_unfitted_settings(root)
     listed = sorted(k for f in s.filters.values() for k in f.unfitted())

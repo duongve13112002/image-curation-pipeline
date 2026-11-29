@@ -1883,7 +1883,7 @@
         },
         "cross_family_check_fraction": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["fit_from_pilot"]}]},
         "cross_family_seed": {"type": "integer", "minimum": 0},
-        "monitor_sample_max": {"anyOf": [{"type": "integer", "minimum": 0}, {"type": "null"}]},
+        "monitor_sample_max": {"type": "integer", "minimum": 0},
         "monitor_sample_seed": {"type": "integer", "minimum": 0},
         "audit": {
           "type": "object",

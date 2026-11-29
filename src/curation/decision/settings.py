@@ -21,7 +21,7 @@ from .errors import DecisionConfigError
 
 # protocol-bound: S8 stage hash; v9 = decision 397 (user-only reject reason); v10 = T-KWFIX, the own and candidate present
 # cuts count a value one rounding error below the cut at the cut (`cuts.at_or_above`)
-POLICY_SALT = b"decisions.policy.v10"
+POLICY_SALT = b"decisions.policy.v11"
 # protocol-bound: S8 stage hash of a probe-on profile; v1 = a stored review verdict wins over every probe use (T-032 step 7)
 PROBE_POLICY_SALT = b"decisions.probe.v1"
 

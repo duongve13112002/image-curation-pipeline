@@ -134,9 +134,10 @@ def test_without_the_pair_rows_notes_and_the_stage_hash_are_the_old_ones(root: P
     images = nsfw_images()
     got = run(plain, images)
     assert next(o for o in got.outcomes if o.name == "nsfw").notes == {"capped_to_review": 1, "uncertain": 0}
-    assert set(plain.filters["nsfw"].thresholds) == {"level_map"} and plain.filters["nsfw"].unfitted() == []
+    assert set(plain.filters["nsfw"].thresholds) == {"level_map", "nudenet_cuts"}
+    assert plain.filters["nsfw"].unfitted() == []
     assert flags_hash(s5_settings(root)) != flags_hash(s5_settings(root, **PAIR))
-    # the hashed keys of the filter are exactly the pre-T-NSFWFIT2 ones: no new key, so the stage hash is unchanged
+    # T-SCANFIX adds the detector cuts to the hash; omitting the optional safe pair adds nothing else.
     assert _filter_keys(plain.filters["nsfw"]) == {
         "enabled": True,
         "thresholds": {
@@ -145,7 +146,8 @@ def test_without_the_pair_rows_notes_and_the_stage_hash_are_the_old_ones(root: P
                 "low": "none",
                 "medium": "nsfw_suggestive",
                 "high": "nsfw_explicit",
-            }
+            },
+            "nudenet_cuts": {"suggestive": None, "explicit": None},
         },
         "actions": {"nsfw_suggestive": "flag", "nsfw_explicit": "reject"},
         "signals": [],

@@ -124,8 +124,8 @@ def test_the_decision_307_router_code_version_changes_the_stage_hash(monkeypatch
     """A `router.v2` shard (root reps routed with the root concept) never resumes under `router.v3`."""
     import curation.router.run as router_run
 
-    assert CODE_VERSION == "router.v3"
+    assert CODE_VERSION == "router.v4"  # T-SCANFIX keeps parent-child candidates for S7
     s = s6_settings()
     now = stage_hash(s, None)
-    monkeypatch.setattr(router_run, "CODE_VERSION", "router.v2")
+    monkeypatch.setattr(router_run, "CODE_VERSION", "router.v3")
     assert router_run.stage_hash(s, None) != now
