@@ -380,6 +380,67 @@ def test_displaced_parent_does_not_block_related_candidate() -> None:
     assert "MULTI_CONCEPT" in result.reasons
 
 
+def test_concept_cycle_hidden_by_same_returns() -> None:
+    import subprocess
+    import sys
+
+    code = """
+import sys
+sys.path.insert(0, 'tests/decision')
+from test_s8_policy import facts, ok, route, ask, policy
+from curation.concepts.tree.relations import Decision
+from curation.decision import decide
+from curation.decision.bind import TreeRelations
+from curation.decision.inputs import SourceRelations
+from curation.decision.policy import CandidateFact
+edges = {(0,1): 'parent', (1,2): 'parent', (0,2): 'child',
+         (0,3): 'same', (1,3): 'same', (2,3): 'same'}
+rel = TreeRelations({'a': SourceRelations({k: Decision(v, 'user') for k, v in edges.items()}, 4, 'test')})
+candidates = (CandidateFact('a', 1, 0.9, 'topk'), CandidateFact('a', 2, 0.8, 'topk'))
+keys = [ask('candidate', ('a', i)) for i in (1, 2)]
+r = route('present', own=0, candidates=candidates, asked=frozenset(keys), answers={k: ok(0.9) for k in keys})
+assert decide(facts(r), policy(relations=rel)).tags == ('Cat', 'Feline', 'Dog', 'Bird')
+class CyclicProvider:
+    def parents(self, concept):
+        return (('a', {0: 2, 1: 0, 2: 1}[concept[1]]),)
+    def allowed_together(self, a, b):
+        return a == b
+try:
+    decide(facts(r), policy(relations=CyclicProvider()))
+except RuntimeError as error:
+    assert 'concept selection did not converge' in str(error)
+else:
+    raise AssertionError('cyclic provider must fail clearly')
+"""
+    try:
+        completed = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=10)
+    except subprocess.TimeoutExpired:
+        pytest.fail("concept cycle did not terminate within 10 seconds")
+    assert completed.returncode == 0, completed.stderr
+
+
+def test_selection_rejects_repeating_provider_state() -> None:
+    class CyclicProvider:
+        calls = 0
+
+        def parents(self, concept: tuple[str, int]) -> tuple[tuple[str, int], ...]:
+            self.calls += 1
+            if self.calls > 50:
+                raise AssertionError("selection guard failed to stop the cycle")
+            return (("a", {0: 2, 1: 0, 2: 1}[concept[1]]),)
+
+        def allowed_together(self, a: tuple[str, int], b: tuple[str, int]) -> bool:
+            return a == b
+
+    candidates = (CandidateFact("a", 1, 0.9, "topk"), CandidateFact("a", 2, 0.8, "topk"))
+    keys = [ask("candidate", ("a", i)) for i in (1, 2)]
+    r = route(
+        "present", own=0, candidates=candidates, asked=frozenset(keys), answers={k: ok(0.9) for k in keys}
+    )
+    with pytest.raises(RuntimeError, match="concept selection did not converge"):
+        decide(facts(r), policy(relations=CyclicProvider()))
+
+
 def test_tree_does_not_infer_a_grandparent_relation() -> None:
     from curation.concepts.tree.relations import Decision as TreeDecision
     from curation.decision.bind import TreeRelations

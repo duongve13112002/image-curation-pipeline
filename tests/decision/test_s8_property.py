@@ -12,7 +12,7 @@ from test_s8_policy import ABSENT_MAX, BOOK, CAT, DOG, FISH, PRESENT_MIN, ROUTER
 from curation.decision import Facts, RouteFact
 from curation.decision.policy import ACTIONS, FLAG_REASON, CandidateFact, FlagFact, KeywordFact, VlmFact
 
-RelationCase = tuple[int, dict[tuple[int, int], str], list[bool], list[int], list[int]]
+RelationCase = tuple[int, dict[tuple[int, int], tuple[str, str]], list[bool], list[int], list[int]]
 
 
 @st.composite
@@ -21,7 +21,12 @@ def relation_cases(draw: st.DrawFn) -> RelationCase:
     pairs = [(a, b) for a in range(n) for b in range(a + 1, n)]
     labels = draw(
         st.lists(
-            st.sampled_from(["none", "parent", "child", "related"]), min_size=len(pairs), max_size=len(pairs)
+            st.tuples(
+                st.sampled_from(["none", "parent", "child", "related", "same"]),
+                st.sampled_from(["user", "model"]),
+            ),
+            min_size=len(pairs),
+            max_size=len(pairs),
         )
     )
     confirmed = draw(st.lists(st.booleans(), min_size=n - 1, max_size=n - 1))
@@ -41,7 +46,9 @@ def test_selection_final_set_invariants(case: RelationCase) -> None:
     from curation.ground_truth.keywords import Compare
 
     n, labels, confirmed, ranks, order = case
-    decisions = {pair: TreeDecision(label, "user") for pair, label in labels.items() if label != "none"}
+    decisions = {
+        pair: TreeDecision(label, source) for pair, (label, source) in labels.items() if label != "none"
+    }
     relations = TreeRelations({"a": SourceRelations(decisions, n, "property")})
     book = TagBook({("a", i): (f"concept-{i}",) for i in range(n)}, Compare("NFC", True))
     p = policy(book=book, relations=relations)

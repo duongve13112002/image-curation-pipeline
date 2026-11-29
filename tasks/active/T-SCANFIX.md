@@ -1,5 +1,46 @@
 # Agent Task and Configuration Audit Template
 
+## Review 3 (Claude, delta)
+
+- P1 `src/curation/decision/policy.py:447-459`: `_compose` does not terminate on `cycle_same`: source `a`, four concepts, user-decided 0 parent 1, 1 parent 2, 2 parent 0, and 3 `same` as each of 0/1/2; own 0, confirmed candidates 1/2. Reviewer probe timed out at 30 seconds (exit 124), with parents 0->[2], 1->[0], 2->[1]. `find_contradictions` skips intra-same-class edges in the class-level cycle graph and reports `same_conflict`; `RelationGraph._gives_constraint` retains user-decided labels in that conflict, so a concept-level cycle survives. The plain cycle without `same` is flagged and does not hang. The property generator lacked `same` and source mixes.
+- P3 accepted limit (decision 41): one-model explicit with `actions.nsfw_explicit: flag` writes `flag` while the classifier alone writes `uncertain`; the configured action is the user's policy, with no recall loss. No NSFW change in this round.
+
+## Fix round 3
+
+### Step 0
+- Unknowns: decided edges in `same_conflict` and `label_conflict` may jointly form cycles; mixed sources and multiple sources affect filtering; test slots and isolated mutant imports may affect evidence.
+- Questions: none; decision 624 approves this fix. The P1 is a must-fix for termination and R-001; the NSFW P3 is the explicit accepted limit above.
+- Plan: audit effective graph and consumers; write timeout-bounded regression and properties, record red; suppress every edge on an effective concept-level cycle and add a selection guard with a proof; run specified suites, mutants, static checks and document the audit. In progress: red tests.
+
+### Configuration impact
+- Existing `concepts.add_parent_tag`, `concepts.max_tags`, candidate ranks and confirmed states govern S8 selection; tree labels and their source determine constraints. No profile/schema/settings, model, provider, path, device, concurrency or lifecycle setting changes. Selection guard derives solely from eligible concept count and is safety-bound.
+
+### Root cause and class audit
+- `graph.find_contradictions` contracts `same` classes and excludes intra-class edges from its class graph; `tags.RelationGraph` suppresses model labels in any contradiction but user/agent labels only for class-level `cycle`. Thus decided parent edges inside `same_conflict`, and decided edges retained in `label_conflict` or combinations of those, must all be audited together after source filtering. Mixed model/user edges can participate if the model edges survive the existing filter; suppressing all concept-level cyclic edges after that filter covers every source mix. `TreeRelations` constructs one graph per source, so cross-source edges do not exist. Unlabelled/same/related edges are not parent edges; `same` may hide a cycle, and related constraints stay unchanged.
+- Consumers: S8 `TreeRelations.parents` and `allowed_together`, and public `RelationGraph.keep_compatible`. S6 `router.run.related_pairs_from_table` consumes labelled tables directly, drops only `related`, and does not call `RelationGraph`; production CLI passes no tree provider. Therefore suppressing parent constraints changes S8 and `RelationGraph` consumers, not S6 routing. `router.v4`, `decisions.policy.v11` and `flags.v5` are already unmerged; retain them.
+- Added timeout-bounded `cycle_same` regression, mixed-source `same`/parent/child Hypothesis inputs, and an independent effective-graph acyclicity property. Red batch PID 45416 and slot PID 108004 are waiting for the shared slot; runtime bytes remain at 234eedda. Next capture red before the fix.
+- Red on 234eedda: `test_concept_cycle_hidden_by_same_returns` failed at `tests/decision/test_s8_policy.py:407` because its owned subprocess timed out after 10 seconds; 1 failed in 16.24s. Evidence `.tmp/scfxf3/run3.log`. The slot waiter exited. Next apply the graph fix and independent guard.
+- `RelationGraph` now removes all effective parent edges internal to each concept-level strongly connected component after existing contradiction/source filtering, retaining non-cyclic edges. `_compose` checks repeated kept states and an input-derived bound. Graph/guard regression tests and S3/S8 rules updated. The green/mutant batch started as PID 104528, slot PID 67808; next inspect `.tmp/scfxf3/run3.log`. Preliminary Ruff and mypy passed; test formatting needs the recorded one-line correction after the run.
+- Green batch progress: past 58% without failure markers at the latest short log read; the requested full concepts/router union is slow. Runtime and selected test bytes are unchanged while it runs. Next: await the union and three mutants, then final static checks.
+- Later progress read: around 67%, still no failure markers; full union continues slowly. Batch PID 104528 and its recorded slot PID 67808 remain owned; no other worker's process or lock has been touched.
+- Green union: **1,712 passed in 2,970.17s**. Three scratch mutants killed: cycle-edge deletion disabled, child-edge orientation omitted, and the repeated-state/size guard disabled. Each loaded its named scratch file; log `.tmp/scfxf3/run3.log`. Only a formatting-only test edit followed the union; no rerun was needed for that whitespace change. Final Ruff `All checks passed!`, format `5 files already formatted`, mypy `Success: no issues found in 5 source files`; scoped `git diff --check` passed. Recorded PIDs 45416, 108004, 104528, 67808, 94900, 74780 and 60916 exited.
+
+### Fix round 3 configuration audit
+| Operational value or behavior | Validated configuration path | Validation | Example/profile | Override and refusal tests | Literal class |
+|---|---|---|---|---|---|
+| Tag selection and parent inclusion | `concepts.add_parent_tag`, `concepts.max_tags` via decision settings | Existing boolean and optional bounded integer validation | `configs/curation.example.yaml` | `test_max_tags_caps_the_list_and_parent_tag_is_added_only_when_configured`, `test_a_bad_value_is_refused_with_its_key`, `test_a_missing_key_is_refused_and_never_defaulted`, final-set Hypothesis property; all in 1,712-pass union | configurable; relation labels protocol-bound |
+| Effective concept relations | Source-local relation table and source-priority verdict merge | Existing labelled-pair/decision validation; effective parent cycles suppressed after prior contradiction filtering | Concept-tree profiles | `test_hidden_cycle_drops_only_cycle_edges`, `test_effective_parent_edges_are_acyclic_for_any_label_source_mix`, `test_concept_cycle_hidden_by_same_returns`, existing tree settings refusal tests; union | relation labels protocol-bound; cycle suppression safety-bound |
+| Selection termination guard | Derived from eligible concept count; no configuration key | Repeated set or more than `2**n` changed scans raises an internal error | Not applicable | `test_selection_rejects_repeating_provider_state`; guard mutant killed | input-derived state bound safety-bound |
+| Digest identities | `router.v4`, `decisions.policy.v11`, `flags.v5` | Immutable code identity; all are unmerged | Router/S8/S5 pin suites | Selected router, decision and flags suites passed; S6 reads raw `related` table and output cannot change from this parent-edge filter | artifact-bound |
+
+### Fix round 3 handoff
+- **Work completed:** `RelationGraph` drops all concept-level cyclic effective parent edges after existing source/contradiction filtering. `_compose` has repeated-state and `2**n` changed-scan guards. S3 and S8 docs describe the rules; mixed-source/`same` properties and bounded regressions added. S6 raw-related router output is unaffected.
+- **Proof:** with n eligible concepts, assign each concept weight `(n+1)**depth` for a topological parent depth. A candidate admission adds positive weight and, if it replaces blockers, each blocker is a direct parent with smaller depth; one admitted weight exceeds the sum of at most n removed parent weights. Each changed scan strictly increases the sum, so it cannot revisit one of the at most `2**n` kept sets. Repeated-state/size checks fail clearly if a provider violates the assumptions.
+- **Evidence:** red 1 failed at `tests/decision/test_s8_policy.py:407` (owned subprocess timed out, 234eedda); CPU union 1,712 passed and all three mutants killed, with static outputs and log above. Test expectations concern synthetic fixtures, not live model evidence.
+- **Limits and cleanup:** configured one-signal NSFW flag P3 is an accepted limit per decision 41. No model-quality or performance claim. Prior exact-file scratch cleanup was policy-rejected; no retry. `.tmp/scfxf3/` contains the batch scripts, scratch mutants and cited logs; `.tmp/b` retains a pre-existing access-denied item. No recorded process remains.
+- **Current status:** REVIEWING. **What was already done:** class audit, red, fix, tests, mutants, configuration audit and docs. **What the next agent must do:** independent delta review and authorized scratch cleanup. **What must not be repeated:** retry rejected cleanup, claim a live/GPU result, touch secrets or another worker's process/lock, or rerun unchanged union.
+- **not_run:** config sweep, profile importers and profile key-effect test (no profile/schema/settings changes); GPU, paid calls, `apply --execute`, model-quality and performance runs. No known-content hash or CSAM screening exists (R-009).
+
 ## Review 2 (agy)
 
 P2-a `src/curation/decision/policy.py:446-458` (C2 `_compose`): a displaced parent still blocks compatible `related` candidates before `parents_of_kept` drops it. Reproduction: `own=("a",1)` (Dog), confirmed `extras=[("a",0,0.95), ("a",2,0.90)]`, relations `(0,1)="parent"`, `(0,2)="related"`, `(1,2)` compatible; observed `kept=[("a",1)]` (Dog), expected Dog and Bird. Reviewer fix: re-filter `[own, *eligible]` with `allowed_together` after excluding displaced parents. Class: every place where a concept that will be displaced still takes part in blocking, ranking or counting.
@@ -32,7 +73,7 @@ P3 `src/curation/decision/policy.py:458-461` and `:557-558` (C2 `_decide`): a PR
 - **Current status:** REVIEWING. **What was already done:** fixes, properties, union, mutants and audit. **What the next agent must do:** independent review and authorized scratch cleanup. **What must not be repeated:** claim a GPU or live-model result, touch secrets or another worker's locks, or retry the policy-rejected cleanup.
 - **not_run:** config sweep, profile importers and profile key-effect suite (no profile, schema or settings edit); GPU, paid calls, `apply --execute`, model-quality and performance tests. No known-content hash or CSAM screening exists (R-009).
 
-## Worker completion
+### Worker completion (fix round 2, turn 2)
 
 - [x] **Changes:** Reworked concept selection and S8 documentation; added randomized selection and NSFW action properties. Existing S5 fixes and unmerged digest pins remain.
 - [x] **Checks:** Red property exposed two shrunk counterexamples; green union 829 passed; expanded property 1 passed; three mutants killed; Ruff, format and mypy passed.
@@ -73,7 +114,7 @@ P3 `src/curation/decision/policy.py:458-461` and `:557-558` (C2 `_decide`): a PR
 - **Current status:** TESTING, not ready for acceptance. **What was already done:** changes, evidence, and static checks above. **What the next agent must do:** reproduce the multi-parent case, fix if confirmed, and obtain valid mutation evidence and review. **What must not be repeated:** claim the invalid mutant as killed, repeat the unchanged union, or touch secrets or another worker's processes.
 - **not_run:** config sweep, profile importers and profile key-effect suite (no profile/schema/settings edit); GPU, paid calls, `apply --execute`; live model or performance tests. No known-content hash or CSAM screening exists (R-009).
 
-## Worker completion
+### Worker completion (fix round 2, turn 1)
 
 - [x] **Changes:** Updated policy selection and reason counting, NSFW action caps, regression tests, and S5/S8 documentation; full policy class closure remains unverified.
 - [x] **Checks:** Red 17 failed / 3 passed; union 844 passed / 1 incorrect test assertion; corrected test 1 passed. One mutant killed, one invalid, one survived; Ruff, format and mypy passed.
@@ -274,7 +315,7 @@ An unclassified runtime literal, ignored configured field, hidden material defau
 
 **Current status:** RESEARCH COMPLETE. **What was already done:** decision and caller trace, three public-function probes and proposed designs. **What the next agent must do:** obtain explicit implementation command, complete configuration-impact gate, then implement and validate the approved fixes. **What must not be repeated:** no GPU, paid calls, guessed fitted cuts or in-place mutants; no assumption that the synthetic S8 probe proves full S6 execution. **Noticed, not done:** repository reports pre-existing missing `.secrets/README.md` in Git status; the denied path was not opened. **Lessons learned:** none requiring a new prevention rule.
 
-## Worker completion
+### Worker completion (build)
 
 - [x] **Changes:** C1 finite cap and profile schema; C2 direct-child routing and policy; C3 fitted two-model NSFW agreement; tests, pins and requested docs.
 - [x] **Checks:** Red evidence and green behavior tests recorded above; broad run 7,521 passed, 25 skipped, 12 failed, with seven corrected in a 589-pass delta. Five Windows review teardown failures remain; static checks passed; mutants not_run.
@@ -318,7 +359,7 @@ An unclassified runtime literal, ignored configured field, hidden material defau
 - **What must not be repeated:** do not rerun the 834-test batch on unchanged bytes, claim mutants killed, touch another worker's locks or processes, or access secrets.
 - **Noticed, not done:** pre-existing deleted denied-path README; outside scope.
 
-## Worker completion
+### Worker completion (fix round 1)
 
 - [x] **Changes:** Fixed kept-child displacement for own and extra parents; added policy and NSFW regression tests and updated S8 documentation. Retained `decisions.policy.v11`.
 - [x] **Checks:** Red 2 failed and 2 passed; green 834 passed; Ruff, format, mypy and scoped diff check passed. Turn 2 killed all three mutants with scratch import evidence.
@@ -378,10 +419,17 @@ Run alone on committed bytes through the slot: **5 passed in 8s** (`.tmp/scfxrv1
 ### not_run
 Broad suite (instructed), GPU, paid calls, `apply --execute`, main-checkout comparison of lifecycle tests (they passed).
 
-## Worker completion
+### Worker completion (fix round 2, final)
 
 - [x] Changes: Reworked selection, documented the final-set rule, and added Hypothesis properties for selection and NSFW actions; retained unmerged v11/v5 pins.
 - [x] Checks: Red found two shrunk counterexamples; green union 829 passed, expanded property 1 passed, and three mutants were killed. Ruff, format and mypy passed.
 - [x] Cleanup: Recorded processes exited; scratch and `.tmp/b` remain because cleanup was rejected or had a pre-existing access-denied item.
 - [x] Remaining: Independent review and authorized scratch cleanup.
+
+## Worker completion
+
+- [x] Changes: Suppressed effective concept-level parent cycles, added a bounded selection guard, expanded properties and regressions, and updated S3/S8 documentation.
+- [x] Checks: Red timed out at test line 407 on 234eedda; green union 1,712 passed; three scratch mutants killed; Ruff, format, mypy and scoped diff check passed.
+- [x] Cleanup: All recorded process IDs exited. Scratch and `.tmp/b` remain because prior cleanup was rejected and an access-denied item pre-existed.
+- [x] Remaining: Independent delta review and authorized scratch cleanup; no profile or schema changes.
 

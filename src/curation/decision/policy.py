@@ -429,7 +429,11 @@ def _compose(
     then those of the other present concepts, highest probability first. A kept child displaces its direct parent;
     related pairs keep the earlier concept, and an unlabelled pair does not constrain tags (decision 136,
     direct pairs only). A kept tag is generated when every concept that gave it here has VLM-written keyword text
-    (T-CTXGEN, design change a): one concept with a real text file, CSV row or folder name giving it makes it real."""
+    (T-CTXGEN, design change a): one concept with a real text file, CSV row or folder name giving it makes it real.
+    For an acyclic parent graph, assign each concept weight (n+1)**depth, where depth increases down each parent edge.
+    Every admission increases the sum of kept weights even when it removes up to n lower-weight parents. Therefore a
+    kept set cannot recur. At most 2**n distinct sets exist; repeated sets or more changed scans indicate an internal
+    invariant failure and raise instead of looping. The bound is safety-bound and derives from the input size."""
     kept: list[Concept] = []
     tags: list[str] = []
     real: set[str] = set()  # folded tags given by at least one concept whose keyword text is not generated
@@ -444,6 +448,8 @@ def _compose(
     candidates = list(
         dict.fromkeys(([own] if own is not None else []) + [(c.source_id, c.ordinal) for c in eligible])
     )
+    seen: set[frozenset[Concept]] = {frozenset()}
+    scans = 0
     while True:
         changed = False
         for cc in candidates:
@@ -457,6 +463,11 @@ def _compose(
                 changed = True
         if not changed:
             break
+        scans += 1
+        state = frozenset(kept)
+        if state in seen or scans.bit_length() > len(candidates):
+            raise RuntimeError("concept selection did not converge: invalid relation constraints")
+        seen.add(state)
     kept.sort(key=candidates.index)
     for concept in kept:
         give(concept, own_indices if concept == own else None)
