@@ -4,7 +4,7 @@ Decisions, deviations, assumptions, tradeoffs, rejected alternatives and risks, 
 
 ## T-022P production ingestion
 
-**PM decisions pending user review:** (A) ingestion requires an explicit per-run digest for every reviewed manifest, exactly matching the validator's digest set; there is no origin switch or default. (B) v1 accepts only `labels.annotator == "user"` as gold; other annotators refuse the entire input. Both choices are reversible and supplement the manifest's own attestation; neither authenticates the user or proves a sample is representative.
+**PM decision pending user review:** (A) ingestion requires an explicit per-run digest for every reviewed manifest, exactly matching the validator's digest set; there is no origin switch or default. **Decision 626 (user, option A):** v1 accepts only `labels.annotator == "user"` as gold; other annotators refuse the entire input. These choices supplement the manifest's own attestation; neither authenticates the user or proves a sample is representative.
 
 **Decision 625 (user, option A):** Production router and VLM calibration use only explicitly labelled occurrence/concept pairs from the manifest; unlabelled and unknown pairs do not become construction negatives. Insufficient evidence leaves the existing sentinel in place. Silver and benchmark inputs do not establish production origin.
 

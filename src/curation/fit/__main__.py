@@ -25,10 +25,7 @@ from .settings import FitSettings
 def _smoke(config: object, what: str) -> None:
     purpose = config.get("purpose")  # type: ignore[attr-defined]
     if purpose != "smoke":
-        raise FitError(
-            f"{what} has purpose {purpose!r}: the fit mode of T-022a writes dev-fitted values and refuses a "
-            "production profile (they would serve dev runs only)"
-        )
+        raise FitError(f"{what} has purpose {purpose!r}: a smoke fit requires a smoke profile and overlay")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -128,7 +125,9 @@ def main(argv: list[str] | None = None) -> int:
         overlay_config = load_profile(overlay, project_root=root)
         if production:
             if overlay_config.get("purpose") != "production":
-                _smoke(config, f"profile {args.profile}")
+                raise FitError(
+                    f"production fit requires a production overlay: overlay {args.overlay} has purpose {overlay_config.get('purpose')!r}"
+                )
             for name, candidate in (("profile", config), ("overlay", overlay_config)):
                 fitted = candidate.values.get("fitted")
                 if fitted is not None and fitted.get("origin") != "production":

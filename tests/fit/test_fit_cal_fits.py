@@ -137,7 +137,11 @@ def test_the_truth_of_a_scenario_keeps_gold_and_counts_what_it_drops() -> None:
 def test_production_router_pairs_use_only_explicit_own_concept(
     outcome: str | None, expected: bool | None
 ) -> None:
-    label = {**_label("a", ["dog"]), "expected_outcome": outcome, "forbidden_outcomes": []}
+    label = {
+        **_label("a", [] if outcome == "no_match" else ["dog"]),
+        "expected_outcome": outcome,
+        "forbidden_outcomes": [],
+    }
     truth, _ = truth_of("s", [label], [_file("a", "c1")], production=True)
     pairs, _ = router_pairs(
         "s",
@@ -169,6 +173,31 @@ def test_production_router_excludes_unknown_keyword() -> None:
         n_keyword_texts=8,
     )
     assert not pairs
+
+
+def test_production_contradictory_truth_is_never_labelled() -> None:
+    from curation.fit.pairs import production_concept_label
+
+    item = ImageTruth("dev", "dogs", frozenset({"dog"}), frozenset(), "g", True, "no_match")
+    assert production_concept_label(["dog"], item, own=True) is None
+    keyword = {"content_id": "c1", "concept_ordinal": 0, "keyword_index": 0, "rank": 1, "z": 1.0}
+    pairs, _ = router_pairs(
+        "s",
+        {"c1": item},
+        concept_rows(),
+        [score_row("c1")],
+        [keyword],
+        features=["rank_fraction", "z", "margin", "proto_cos", "is_own"],
+        keyword_features=["rank_fraction", "z", "is_own"],
+        top_k=2,
+        n_keyword_texts=8,
+    )
+    assert not pairs
+    calls = [_kcall("own", "c1"), _kcall("keyword", "c1", keyword_index=0)]
+    rows, _ = vlm_rows(
+        calls, {"s": {"c1": item}}, {("s", 0): ("dog",)}, ROLES, GROUPS, folders_of={("s", 0): "dogs"}
+    )
+    assert not rows
 
 
 @pytest.mark.parametrize(
@@ -660,7 +689,11 @@ def test_vlm_rows_refuse_a_calibrated_run_and_another_prompt_and_count_the_unlab
 
 @pytest.mark.parametrize(("outcome", "expected"), [("keep", True), ("no_match", False), (None, None)])
 def test_production_vlm_rows_exclude_unlabelled_concepts(outcome: str | None, expected: bool | None) -> None:
-    label = {**_label("a", ["dog"]), "expected_outcome": outcome, "forbidden_outcomes": []}
+    label = {
+        **_label("a", [] if outcome == "no_match" else ["dog"]),
+        "expected_outcome": outcome,
+        "forbidden_outcomes": [],
+    }
     truth, _ = truth_of("s", [label], [_file("a", "c1")], production=True)
     base = {
         "call_id": "k1",

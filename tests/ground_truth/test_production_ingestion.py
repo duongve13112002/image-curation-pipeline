@@ -97,6 +97,15 @@ def test_empty_manifest_set_refused_before_validation(tmp_path: Path) -> None:
         )
 
 
+def test_production_import_help_explains_relative_manifest_paths(capsys: pytest.CaptureFixture[str]) -> None:
+    from curation.ground_truth.__main__ import main
+
+    with pytest.raises(SystemExit) as exc:
+        main(["production-import", "--help"])
+    assert exc.value.code == 0
+    assert "relative to --project-root" in " ".join(capsys.readouterr().out.split())
+
+
 def test_configured_source_root_and_snapshot_are_forwarded(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -123,7 +132,7 @@ def test_real_validator_binds_reviewed_manifest_and_user_label(tmp_path: Path) -
     source = tmp_path / "crawl" / "folder"
     source.mkdir(parents=True)
     (source / "01.jpg").write_bytes(b"synthetic-image-bytes-01")
-    document = {
+    document: dict[str, Any] = {
         "schema_version": 1,
         "source_snapshot": {"source_id": "crawl", "snapshot_id": "snapshot"},
         "sampling": {"method": "synthetic", "population_count": 1, "sample_count": 1},
@@ -158,6 +167,12 @@ def test_real_validator_binds_reviewed_manifest_and_user_label(tmp_path: Path) -
     digest = parse_manifest(manifest.read_bytes()).production_provenance_digest
     validated = _invoke(tmp_path, (digest,))
     assert validated.source_id == "crawl"
+    document["items"][0]["labeller"] = "a freely stated identity"
+    document["items"][0]["labels"]["annotator"] = "agent"
+    manifest.write_text(json.dumps(document), encoding="utf-8")
+    agent_digest = parse_manifest(manifest.read_bytes()).production_provenance_digest
+    with pytest.raises(GroundTruthError, match="annotator"):
+        _invoke(tmp_path, (agent_digest,))
     with pytest.raises(GroundTruthError, match="digest"):
         _invoke(tmp_path, ("sha256:" + "0" * 64,))
 
@@ -189,6 +204,34 @@ def test_scenario_rows_preserve_source_labels_and_split(tmp_path: Path) -> None:
     assert rows[0]["expected_tags"] == ["cat"]
     assert rows[0]["split_group"] == "group"
     assert files[0]["sha256"] == "a" * 64
+
+
+def test_duplicate_keep_is_preserved() -> None:
+    labels = SimpleNamespace(
+        task="concept",
+        expected_outcome="keep",
+        forbidden_outcomes=(),
+        expected_tags=(),
+        known_present_tags=(),
+        unknown_tags=(),
+        label_certainty="gold_exact",
+        annotator="user",
+    )
+    items = tuple(
+        SimpleNamespace(
+            relative_path=f"cats/{name}.jpg",
+            content_sha256="sha256:" + "a" * 64,
+            split="dev",
+            split_group="group",
+            labels=labels,
+        )
+        for name in ("a", "b")
+    )
+    validated: Any = SimpleNamespace(source_id="crawl", items=items)
+    split: Any = SimpleNamespace(side={"cats": "dev"}, group={"cats": "group"}, strategy="per_folder")
+    gold: Any = {item.relative_path: SimpleNamespace(sha256="a" * 64, size=42) for item in items}
+    rows, _ = prepare_scenario_rows(validated, split, gold, seed=17)
+    assert [row["expected_outcome"] for row in rows] == ["keep", "keep"]
 
 
 def test_scenario_rows_refuse_manifest_split_not_matching_builder() -> None:

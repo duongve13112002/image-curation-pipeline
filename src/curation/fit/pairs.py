@@ -101,9 +101,23 @@ class ImageTruth:
     forbidden: frozenset[str] = frozenset()
 
 
+def _production_inconsistent(truth: ImageTruth) -> bool:
+    return bool(
+        (truth.outcome == "no_match" and truth.present)
+        or (truth.present & truth.unknown)
+        or (truth.outcome is not None and truth.outcome in truth.forbidden)
+    )
+
+
 def production_concept_label(keywords: Sequence[str], truth: ImageTruth, *, own: bool) -> bool | None:
     """Use only the manifest's label for this occurrence's own concept."""
-    if not own or truth.outcome is None or not keywords or set(keywords) & truth.unknown:
+    if (
+        not own
+        or truth.outcome is None
+        or not keywords
+        or set(keywords) & truth.unknown
+        or _production_inconsistent(truth)
+    ):
         return None
     if truth.outcome == "no_match":
         return False
@@ -480,7 +494,13 @@ def router_pairs(
                 continue
             applied = user.note(counts, hit, hit.value, prior, content, [word])
         if item.production:
-            if not in_own_folder or item.outcome is None or word in item.unknown or word not in item.present:
+            if (
+                not in_own_folder
+                or item.outcome is None
+                or word in item.unknown
+                or word not in item.present
+                or _production_inconsistent(item)
+            ):
                 counts["keyword_unknown"] += 1
                 continue
             label = True
@@ -704,6 +724,7 @@ def vlm_rows(
                 True
                 if own_folder
                 and item.outcome is not None
+                and not _production_inconsistent(item)
                 and keyword in item.present
                 and keyword not in item.unknown
                 else None

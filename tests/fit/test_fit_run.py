@@ -789,7 +789,7 @@ def test_cli_refuses_a_production_profile(
     if populated:  # the inherited dev block is refused by the loader before the fit command's own check (decisions 55, 61)
         assert "1 problem(s)" in err and "fitted.origin" in err and "decisions 55 and 61" in err
     else:  # no block: the refusal is the fit command's own purpose check
-        assert "purpose 'production'" in err and "refuses a production profile" in err
+        assert "overlay" in err and "requires a production overlay" in err
 
 
 @pytest.mark.parametrize("populated", [False, True], ids=["no_fit_yet", "after_a_fit"])
@@ -834,7 +834,7 @@ def test_cli_refuses_a_production_overlay(
         # a production overlay holding dev-fitted values is refused by the loader (decisions 55, 61)
         assert "1 problem(s)" in err and "fitted.origin" in err and "decisions 55 and 61" in err
     else:  # no block: the fit command's own check names the overlay
-        assert "overlay" in err and "refuses a production profile" in err
+        assert "overlay" in err and "requires a smoke profile and overlay" in err
 
 
 def test_cli_refuses_a_profile_that_still_has_sentinels_the_mode_reads(

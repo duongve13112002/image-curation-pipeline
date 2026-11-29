@@ -537,6 +537,17 @@ def load_inputs(
         "gold_fingerprints": sorted({str(loaded[sid].scenario["gold_fingerprint"]) for sid in scenario_ids}),
         "split_strategies": sorted({str(r["split_strategy"]) for sid in live for r in loaded[sid].labels}),
     }
+    production_records = sorted(
+        (sid, str(sc.report["snapshot_id"]), digest)
+        for sid, sc in loaded.items()
+        if sc.report.get("schema") == "production_scenario.v1"
+        for digest in sc.report["production_provenance_digests"]
+    )
+    if production_records:
+        info["production_provenance"] = [
+            {"source_id": sid, "snapshot_id": snapshot, "digest": digest}
+            for sid, snapshot, digest in production_records
+        ]
     technical = [sid for sid in live if FAMILY_TECHNICAL in families and kinds[sid] in TECHNICAL_KINDS]
     images: list[GoldImage] | None = None
     if technical:

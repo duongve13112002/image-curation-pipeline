@@ -12,6 +12,54 @@ from curation.profile.problems import Ctx
 from curation.profile.rules import _evidence_problems, _production_use
 
 
+@pytest.mark.parametrize(
+    ("profile_purpose", "overlay_purpose", "message"),
+    [
+        ("production", "smoke", "overlay"),
+        ("smoke", "production", "overlay"),
+    ],
+)
+def test_cli_purpose_refusal_names_overlay(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    profile_purpose: str,
+    overlay_purpose: str,
+    message: str,
+) -> None:
+    from curation.fit import __main__ as cli
+
+    class Config:
+        values: dict[str, Any] = {}
+
+        def __init__(self, purpose: str) -> None:
+            self.purpose = purpose
+
+        def get(self, key: str) -> str:
+            assert key == "purpose"
+            return self.purpose
+
+    configurations = iter([Config(profile_purpose), Config(overlay_purpose)])
+    monkeypatch.setattr(cli, "load_profile", lambda *args, **kwargs: next(configurations))
+    result = cli.main(
+        [
+            "--profile",
+            str(tmp_path / "profile.yaml"),
+            "--project-root",
+            str(tmp_path),
+            "--run-id",
+            "r",
+            "--overlay",
+            str(tmp_path / "overlay.yaml"),
+            "--scenario",
+            "s",
+        ]
+    )
+    assert result == 2
+    error = capsys.readouterr().err
+    assert message in error and "overlay.yaml" in error
+
+
 def test_production_origin_rejects_dev_production_use(tmp_path: Path) -> None:
     ctx = Ctx()
     _production_use(

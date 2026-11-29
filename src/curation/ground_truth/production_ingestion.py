@@ -105,9 +105,7 @@ def prepare_scenario_rows(
                 "occurrence_id": occurrence,
                 "scenario_id": validated.source_id,
                 "task": label.task,
-                "expected_outcome": None
-                if duplicate and label.expected_outcome == "keep"
-                else label.expected_outcome,
+                "expected_outcome": label.expected_outcome,
                 "forbidden_outcomes": list(label.forbidden_outcomes),
                 "expected_tags": list(label.expected_tags),
                 "known_present_tags": list(label.known_present_tags),

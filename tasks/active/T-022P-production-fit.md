@@ -1,5 +1,169 @@
 # T-022P Production-origin fit — Step 0 design
 
+## Review 1 (Claude)
+
+Scope: `git diff 66017e0c..bc456d3c -- src contracts configs docs tests` (committed bytes, branch `pfit`). Read-only; no Git write; `cal_inputs.py` composition left to the parallel worker. R-IDs: R-001, R-004, R-006, R-007, R-031, R-040; decisions 619, 621, 625, 613.
+
+## Step 0 unknowns (answered while reading)
+1. Does the loader re-derive anything from manifest bytes? No: the loader cannot (it has no data root); it checks record origin, provenance-digest shape, `report_sha256` of the markdown, adopted-status. Digest-to-manifest binding is enforced at ingest and at each fit start (`production_provenance`), not by the loader.
+2. Does resume key include manifests? Yes: fit shard input digest wraps `production_provenance_digests` (`run.py:636-641`); ingestion shard digest hashes the canonical manifests, snapshot and gold fingerprint (`production_ingestion.py:155-173`).
+3. Parser limits: 16 MiB, depth 8, duplicate keys, floats/NaN, BOM, strict UTF-8, NUL, lone surrogates, bool-as-int, int64: all present (`production_provenance.py:148-170, 365-461`).
+
+## Verdict: PASS with findings (no proven P0-P2)
+
+## Findings
+
+**P3-1 labeller is never enforced** (`production_provenance.py:351`, `production_ingestion.py:62,98`). `items[].labeller` is parsed and kept in the manifest bytes only; ingestion gates on `labels.annotator == "user"`. A manifest whose `labeller` names an AI system with `annotator: "user"` is accepted. Observed: only the user's attestation stands between AI labels and gold (R-007). Expected: either compare `labeller` with `attestation.who` for `annotator == user`, or state in the contract that `labeller` is informational. Minimal fix: one equality check, or one sentence in the contract. Not a proven defect: the attestation covers label accuracy.
+
+**P3-2 ingestion rewrites a user label** (`production_ingestion.py:106-109`). For byte-duplicate occurrences `expected_outcome == keep` becomes `None` (conservative: positives are dropped, never added), while the contract (line 42) says labels are copied without semantic alteration. The fit-time recheck uses the same function, so it is self-consistent. Fix: document it in the contract and G-ground-truth, or keep `keep`.
+
+**P3-3 contradictory manifest label accepted** (`production_provenance.py:307-343`, `pairs.py:108`). `expected_outcome: no_match` together with the concept's keywords in `known_present_tags` or `expected_tags` passes validation and becomes an explicit negative (`production_concept_label` returns False before reading `present`). Expected: refuse the contradiction at parse time (like the keep/forbidden check), or return None. Impact bounded (one user-made row; the user attests labels).
+
+**P3-4 revalidation at the commit boundary is start-only for the fit** (`fit/run.py:452-486`, `fit/__main__.py:109`; contract line 50). `production_provenance` runs at CLI preflight and again at `run_fit` start (source hashed twice), but not just before `write_overlay`. Mitigation that keeps it P3: the fit statistics come from S0 `content_id` values that `production_provenance` already compared with the manifest hashes, so a later source edit cannot change the fitted rows, only make S0 stale. Fix: call it once more before `check_overlay`, or drop the double start-up validation and state the limit.
+
+**P3-5 record is not signed** (`rules.py:857-876`). A hand-edited record plus overlay with `origin: production`, well-formed digests and a recomputed `report_sha256` loads as production. The check detects accidental relabelling (a dev record has no `report_sha256`/digests, so a relabelled dev overlay fails: covered by `test_production_record_refuses_missing_provenance_and_unconfirmed_result`) but not deliberate forgery. Accepted limit, already stated in the contract ("a digest detects mismatch, not fabrication"); keep it in the run guide.
+
+**P3-6 misleading refusal text** (`fit/__main__.py:52-53`). A production profile with a non-production overlay raises through `_smoke(config...)`, whose message says the fit "refuses a production profile". Refusal is correct; wording is wrong. Fix: a dedicated message.
+
+**P3-7 workflow trap in the run guide** (`docs/run-guide.md` (a) vs (g)). (a) tells the user to extend `curation.server.fitted.yaml` (dev `production_use` block) through the deploy example; the production fit refuses a profile that inherits dev-fitted values, and two chain files cannot both carry `fitted`. The user must re-root the local profile on the production overlay, which drops the 11 dev-tested values until refitted. Suggest one sentence in (g) saying so.
+
+**P3-8 relative `--manifest` paths resolve against `--project-root`, not the cwd** (`production_provenance.py:593`; `__main__.py` production-import). The report stores `manifest_paths` as given; fit resolves them the same way, so it is consistent; it differs from other CLI paths (`against_cwd`). Document.
+
+## Pre-mortem (most likely failures, tests that cover them)
+1. Dev or relabelled overlay accepted as production. Guards: loader origin/purpose pairing, production record needs sorted unique digests plus matching report hash, `_production_use` refuses non-dev origin, CLI refuses a profile or overlay that inherits dev-fitted values, evidence target refuses a dev record. Tests: `test_production_origin_rejects_dev_production_use`, `test_production_evidence_checks_report_digest_and_adopted_status`, `test_production_record_refuses_missing_provenance_and_unconfirmed_result`, `test_production_cannot_overwrite_dev_fit_evidence`. Gap: deliberate forgery (P3-5).
+2. Manifest not binding exact bytes or labels. Ingest compares per-run digest to the validated set, hashes every item, requires source image set == manifest set, requires builder split equality; fit recomputes rows and files and compares them with the stored scenario (`inputs.py:298-327`). Tests: `test_missing_wrong_or_duplicate_review_digest_refused`, `test_publication_revalidates_before_commit`, `test_scenario_rows_refuse_*`. Gaps: P3-1, P3-2, P3-4.
+3. Construction negative leaking into a production pool. Router: only the own concept gets a label; keyword rows are positive-only; VLM keyword kind is positive-only; other concepts, unknown tags and null outcomes give None; construction/wrong-folder notes removed. Tests: `test_production_router_pairs_use_only_explicit_own_concept`, `..._excludes_unknown_keyword`, `test_production_vlm_rows_exclude_unlabelled_concepts`, `test_one_sided_vlm_pool_keeps_sentinel_and_reports_reason`. Technical fits read only `keep` rows; health and dedup have no negatives in a baseline-only run (not run here: `not_run`). Gap: P3-3.
+4. Resume mixing manifests or snapshots. Covered by `test_production_digest_invalidates_fit_shards`, `test_manifest_to_calibration_overlay_resumes_after_interruption`, `test_publication_round_trips_and_resumes`. A re-import with a changed manifest replaces the scenario for the same source id by design; fit refuses stale S0 (content id mismatch).
+5. Threshold from too little evidence. Existing minimums and one-sided checks apply per profile; production keeps the sentinel and says why (`test_one_sided_vlm_pool_...`, `test_too_few_items_or_an_all_null_feature_keep_the_sentinels`). Note: because only explicit `no_match` rows are negatives, most real manifests will leave router and VLM keys at the sentinel: by design (decision 625), worth a line in the run guide.
+6. Path escape. Overlay, evidence report/record and manifest/source containment checked (`test_production_fit_rejects_overlay_outside_project`, validator tests). Not verified: the bulk `fit.report_root` is checked only for overlap with the source, not for project containment on the production path (the dev path is unchanged and presumably validates it in settings); `not_run`.
+
+## Parsing limits, configuration audit, lifecycle
+- Validator limits: OK (see Step 0). Depth is pre-checked on the text before `json.loads`; ints beyond 4300 digits raise ValueError and are caught; `_strict_production_record` bounds depth at 64 (protocol-bound literal, labelled).
+- Configuration audit: no new deployment literal; new constants are protocol-bound and labelled; the example overlay loads at inspect level (`python -m curation.profile configs/curation.production.fitted.example.yaml --project-root .`: accepted, sentinels listed); schema rule text updated; dev overlay SHA-256 unchanged (`1b74e251...491e5`, checked).
+- Lifecycle: read-only storage is closed in `finally`; no server or process is started by the change.
+
+## Decisions A and B (pending user review)
+- A (explicit per-run digest): does not block a legitimate workflow; it is friction, since the user prints the digest with the documented one-liner and pastes it back. It gives tamper evidence between review and import, not authentication. Question: accept it as is.
+- B (annotator must be `user`): blocks a user whose labels were made by a team member or a tool under another annotator name: the whole input is refused, and the contract forbids relabelling to `user`. That follows the existing `concept_reference_rows` rule and R-007, so it is a policy choice rather than a defect (P3/question). Pair with P3-1.
+
+## Mutants
+One batched slot run (`.tmp/pfitrv1/run_mutants.py`, log `mut3.log`), scratch copies of `src` per mutant, `-o pythonpath` plus `PYTHONPATH` pointing at the copy; each run's import origin was recorded and is the mutated copy. Baseline on the same selection (production tests of `test_fit_cal_fits.py`, loader guard, ingestion CLI, ingestion): 43 passed. Two earlier driver attempts failed on harness errors (probe plugin not importable; basetemp parent missing), not on tests, and are not counted.
+
+| Mutant | Change | Result |
+|---|---|---|
+| M1 | `pairs.py:106` drop `not own` guard (non-own concepts labelled) | killed (5 failed) |
+| M2 | `pairs.py:106` drop unknown-tags exclusion | killed (`test_production_router_excludes_unknown_keyword`) |
+| M3 | `rules.py` drop `report_sha256 == actual` | killed (`test_production_evidence_checks_report_digest_and_adopted_status`) |
+| M5 | `production_ingestion.py:60` drop reviewed-digest comparison | killed (2 failed) |
+| M6 | `inputs.py:307` drop stored-manifest-bytes comparison | **survived** (13 passed) |
+| M8 | `run.py:625` drop dev-evidence origin refusal | killed (`test_production_cannot_overwrite_dev_fit_evidence`) |
+
+Killed 5/6. Survivor M6 is a manifest-binding check with no test; it is largely redundant at run time (the recomputed digests are compared with `report["production_provenance_digests"]`, and `sc.labels != expected_rows` binds labels), so it is P3-9, not a hole.
+
+**P3-9 untested manifest-bytes check** (`fit/inputs.py:307`). No test tampers the stored `manifests` text of a production scenario report while its digest list stays valid. Fix: one test that edits `report.json` `manifests`, expecting `scenario ... manifest bytes changed`; or delete the check if the digest and row comparisons are judged enough.
+
+## not_run
+Whole suites (per brief); health/dedup behaviour on a baseline-only production run (read, not executed); object-store and non-posix refusals (read only); live provenance of any real manifest (no user data).
+
+## Review 2 (agy)
+
+FAIL: P2 (`pairs.py:165,482-486,700-710`), an item in `dogs` (keyword `dog`) with `expected_outcome: no_match`, `expected_tags: [dog]`, `known_present_tags: []` and `unknown_tags: []` passes parsing and import; `truth_of` adds `dog` to present and the router/VLM builders derive a positive. Expected: no positive for own-folder keywords. P3 (`fit/__main__.py:130-131`): the production overlay refusal names `profile`. P3 (`fit/inputs.py:430` against contract): the provenance record omits source/snapshot identities.
+
+## Fix round 1
+
+**Turn 3 plan:** (1) In progress: run the omitted config-reference files, profile suite/key effect, direct importers and outside-suite digest pins in one slot-limited batch, excluding secret, GPU/model and loopback-network cases. (2) Verify mypy, Ruff and format on changed tests. (3) Record the results, close only supported audit rows and clean owned scratch without traversing links. Finish when evidence and any exclusions are explicit.
+
+**Turn 3 research:** `git diff --name-only` shows no changed `configs/`, profile, schema or example file. `rg` is unavailable; scoped PowerShell `Select-String` found the config-reference files and outside fit/ground-truth importers. Prior turn-2 mypy already passed after targeted fixes to the two pre-existing lines. `tests/dedup/test_crop_off_path_pins.py` is the omitted outside-suite digest-pin test; fit and ground-truth pin suites ran in turn 2.
+
+**Turn 3 progress 1:** Started one background batch through `test_slot.py` with output and owned PIDs in `.tmp/pfitf/run3.log`. Excluded `tests/vlm/test_vlm_secret.py` and `tests/profile/test_paths.py` (secret-path operations), `tests/gpu_pass/test_gpu_smoke.py` and `tests/gpu_pass/test_real_models.py` (real GPU/model files), and `tests/vlm/test_s7s_stage.py` (loopback network). The two other GPU-named configuration tests use synthetic CPU/pure-function paths and remain included. Changed-test static checks: Ruff `All checks passed!`; format `6 files already formatted`; mypy `Success: no issues found in 6 source files`.
+
+**Turn 3 progress 2:** At the ten-minute check the batch had reached 36% with no failure marker. The existing row-by-row audit remains open until the batch finishes. The prior shell guard refused deletion of the mutant scratch paths; those paths will not be retried, and cleanup of unrelated owned cache/runner files is prepared with root and link checks.
+
+**Turn 3 progress 3:** The second scheduled log check reached 81% without a failure marker; the process is still running. No tested file has changed during the batch.
+
+**Turn 3 result:** The supplementary one-slot batch completed `2735 passed in 1418.62s`; exact command, owned runner and slot PIDs, and exit 0 are in `.tmp/pfitf/run3.log`. It covered the profile suite including `test_config_key_effect`, the CPU-safe configuration references, direct outside importers and `tests/dedup/test_crop_off_path_pins.py`. Fit/ground-truth pin tests were not repeated after their turn-2 pass. The runner and its waited child completed. Ruff `All checks passed!`; format `6 files already formatted`; mypy `Success: no issues found in 6 source files`.
+
+**Turn 3 cleanup:** The Python cleanup removed the owned mypy cache and runner scripts without following links; the checked absolute target was this worktree's `.tmp/pfitf`. The earlier shell guard refusal covered the M1/M2/M3/M6 scratch paths, so those paths were not retried and remain, alongside cited `run.log` and `run3.log`. No other owned process remains: both background invocations returned, and the runner waited for its child.
+
+**Excluded-test indexing:** A shell guard refused the attempt to enumerate individual test functions in the five excluded files; the attempt was not retried. The excluded files and reasons are listed in progress 1; individual function names remain unenumerated.
+
+**Turn 2 authorization:** Main-checkout `tasks/DECISIONS_INDEX.md:293` records decision 619 as the implementation command; the user confirms this review fix is within that build. The earlier blocked checkpoint is superseded. Decision 626 requires `annotator == "user"`; `labeller` is free text and its human or system identity cannot be determined by a closed rule. User attestation remains the trust basis; this is an accepted limit. All other requested review items are explicitly in scope and must be fixed. Contract evidence identities are protocol data, not a profile key.
+
+**Turn 2 progress 1:** Added red-first tests for no-match/present conflicts, expected/unknown overlap, contradictory pair input, duplicate keep and stored manifest tampering; existing non-user annotator refusal is included. The background test script is queued at the shared slot (one slot available); no runtime edits have started. Package origin resolves to this worktree's `src/curation/__init__.py`.
+
+**Turn 2 progress 2:** Baseline `575d8371`, unit and synthetic integration: `5 failed, 2 passed` (`.tmp/pfitf/run.log`). Refusals did not raise at `test_production_provenance.py:114` (both present fields) and `:120` (expected/unknown); duplicate keep was null at `test_production_ingestion.py:209`; contradictory concept was false at `test_fit_cal_fits.py:178`. Annotator and stored-manifest tampering checks passed; M6 remains to be mutated. Implemented initial parser, pair, duplicate, CLI and evidence changes; verification pending.
+
+**Turn 2 progress 3:** The green `tests/fit tests/ground_truth` run is active through the slot. Ruff: `All checks passed!`; format: `12 files already formatted`. Mypy found six test errors, including two existing in the unchanged provenance-test lines and four in new test code; fixes and final mypy are pending after the running tests finish. The runner as written does not yet include the required outside-suite configuration sweep or mutants; those remain outstanding and are not represented as passed.
+
+**Turn 2 progress 4:** The combined batch finished `1 failed, 2338 passed, 4 skipped in 640.17s`: the pre-existing multilingual fixture placed `العربية` in both expected and unknown tags, and the new consistency rule correctly refused it. The fixture now uses a distinct Korean unknown tag and verifies its verbatim value; the narrow rerun and four scratch mutants are running. Corrected new test typing; final Ruff `All checks passed!`, format `12 files already formatted`. Mypy on six runtime files: `Success: no issues found in 6 source files`; all 12 files: two errors remain at pre-existing `test_production_provenance.py:441,496` (Hypothesis type and untyped call).
+
+**Turn 2 progress 5:** Corrected multilingual fixture rerun: `1 passed in 7.62s`. M6 (stored-manifest comparison), M1 (no-match/present refusal), M2 (expected/unknown refusal) and M3 (pair inconsistency guard) were killed by their intended assertions, with scratch-module import origins recorded in `.tmp/pfitf/run.log`. Added targeted type ignores for the two pre-existing test typing issues; final Ruff `All checks passed!`, format `12 files already formatted`, mypy `Success: no issues found in 12 source files`. Both background script invocations completed; `subprocess.run` waited for each owned child. The runner was invoked twice (red/combined batch, then the focused rerun/mutants), an orchestration deviation from the requested single background invocation.
+
+**Class audit:** `expected_outcome` intersecting `forbidden_outcomes` and `known_present_tags` intersecting `unknown_tags` were already rejected. `expected_tags` intersecting `unknown_tags`, and `no_match` with either present-tag field, were previously accepted; both are now refused. In production, `truth_of` merges both present fields; own-concept, router keyword and VLM own/keyword paths consume the result. All three selection paths now share an inconsistency guard covering present/unknown, no-match/present and expected/forbidden, including hand-constructed truth that bypasses parsing. Exact duplicate occurrences retain each manifest label verbatim; conflicting duplicate truth remains excluded by the existing content-level disagreement check in `truth_of`. Empty, unknown and unlabelled rows still do not create inferred negatives. Gold requires `annotator == "user"`; the free-text labeller identity is an attested limit, not classified by word matching.
+
+### Step 0
+
+- **Unknowns and failure modes:** The implementation authorization gate is not yet met; the contract leaves `labeller` free text and does not define a machine-readable human identity set; duplicate handling and all label consumers need a full class audit before any patch.
+- **Questions:** 1. Implementation gate: request the literal implementation command required by AGENTS.md. 2. No other blocking product question identified; do not infer a human identity from free text.
+- **Plan:** (1) In progress: complete class audit and research. (2) After implementation authorization, add red-first tests and fixes for the entire contradictory-label class and requested findings. (3) Run the requested bounded tests, mutants and static checks; document results and configuration audit.
+- **Finish line:** Refusals occur before writes, pair builders reject contradictions, source/snapshot evidence and documentation agree, the requested checks pass, and the dev overlay digest remains unchanged.
+
+### Configuration impact
+
+No new profile key, model, provider, device, resource, concurrency, inference, timeout or lifecycle setting is planned. Existing manifest and project-root paths, source/snapshot identities, gold-label eligibility and production evidence are affected protocol inputs; their validation and existing profile/CLI examples require row-by-row audit. The contract change is not a profile key. New label and evidence literals must be classified protocol-bound; tests are test-only.
+
+### Research evidence and initial class audit
+
+At `575d8371`, `production_provenance.py:318-329` refuses an outcome also forbidden and known-present/unknown overlap, but does not reject `no_match` plus present tags or expected/unknown overlap. `pairs.py:165` unions expected and known-present tags, while keyword paths independently consume that union; `pairs.py:108` returns a negative for `no_match`. Thus one contradictory row can yield conflicting positive and negative labels. Audit all builder paths and cross-field combinations before implementation.
+
+The contract defines `labeller` as the verbatim identity of a person or system, with no closed identity vocabulary or defined equality with the attester; `annotator` is `user` only if actually user-labelled. Consequently a system identity cannot be reliably inferred from a free-text name. R-007 distinguishes user gold from AI silver. `production_ingestion.py:108-110` rewrites duplicate `keep` to null although the contract requires labels copied without semantic alteration.
+
+**Accepted limits:** P3-4 has no source recheck immediately before overlay publication; S0 content binding mitigates the risk. P3-5 production evidence is unsigned and a deliberate forgery may load; digests are not authentication.
+
+**Progress:** Read the task file, both available reviews, contract, cited source paths, R-007 and skill instructions. `rg` is unavailable; PowerShell `Select-String` was used for scoped inspection. No test or runtime code was changed.
+
+### Configuration audit
+
+| Operational value or behavior | Validated configuration path | Validation | Example/profile | Non-default override and refusal evidence | Literal class |
+|---|---|---|---|---|---|
+| Manifest outcome and tag consistency | Manifest v1 fields; no profile key | Parse-time cross-field refusal and production pair guards | `contracts/production-provenance.md` | Red tests `test_no_match_refuses_present_tags`, `test_expected_tags_cannot_also_be_unknown`, `test_production_contradictory_truth_is_never_labelled`; the combined batch passed these cases | protocol-bound |
+| Gold provenance | Manifest `annotator`, `labeller` and attestation; no profile key | Ingestion requires `annotator == user`; labeller is attested free text | Same contract | `test_non_user_label_refused`, `test_real_validator_binds_reviewed_manifest_and_user_label` passed in the combined batch | protocol-bound; attestation is a trust limit |
+| Duplicate source labels | Manifest labels and content hashes; no profile key | Preserve duplicate `keep` verbatim | Same contract | `test_duplicate_keep_is_preserved` passed in the combined batch; conflicting content truth is dropped by existing selector logic | protocol-bound |
+| Evidence source and snapshot identities | Scenario report and validated source/snapshot; no profile key | Revalidation checks binding; sorted triples enter fit info | Same contract | Synthetic `test_manifest_to_calibration_overlay_resumes_after_interruption` checks stored bytes and output record; passed in the combined batch and killed M6 | artifact-bound and protocol-bound |
+| CLI profile/overlay and manifest path | Existing CLI paths and profile purpose | Profile loader, purpose checks and project-root path resolution | `docs/run-guide.md` | `test_cli_purpose_refusal_names_overlay`, `test_production_import_help_explains_relative_manifest_paths`, `test_source_snapshot_containment_uris_and_non_default_roots` and `test_unsafe_relative_paths_refuse` passed in the combined batch | configurable paths; protocol-bound purpose and refusal text |
+
+No model, endpoint, device, resource, worker, inference, timeout or lifecycle setting changed. The contract update introduces no profile key. The CPU-safe configuration sweep, profile/key-effect suite, outside importers and remaining digest-pin suite passed in turn 3. The listed secret-path, real GPU/model and network test files are `not_run` by scope; their individual function names could not be enumerated because the shell guard refused that action. **Configuration audit: complete for the changed paths and allowed tests**, subject to those exclusions and the attestation/signature/recheck limits above.
+
+### Research evidence
+
+| Question | Source | Read | Finding | Class |
+|---|---|---|---|---|
+| Implementation authorization | Main-checkout `tasks/DECISIONS_INDEX.md:293`, decision 619 | Raw | User authorized the T-022P build and review fixes | documented |
+| Label and attestation semantics | `contracts/production-provenance.md`, `tasks/REQUIREMENTS.md` R-007 | Raw | Gold is user-labelled; labeller has no closed identity vocabulary; labels must be preserved | documented |
+| Contradictions and consumers | `production_provenance.py`, `production_ingestion.py`, `pairs.py` at `575d8371` | Raw | Missing cross-field checks and independent keyword consumers caused inconsistent labels | source-verified |
+| Evidence record and paths | `fit/inputs.py`, `fit/__main__.py`, `ground_truth/__main__.py`, contract and run guide | Raw | Fit info carries manifest binding; relative manifests use project root; purpose text named the wrong target | source-verified |
+
+### Completion report
+
+- **Work completed:** The scoped source, tests, contract and docs are updated as described in the audit. No profile or dev overlay was edited.
+- **Commands and evidence:** `.tmp/pfitf/run.py` used `D:/Project_github/image-curation-pipeline/.venv/Scripts/python.exe -B tools/agent-workflow/test_slot.py -- D:/Project_github/image-curation-pipeline/.venv/Scripts/python.exe -m pytest -p no:cacheprovider <tests> -q -rf --basetemp=.tmp/b`; results and mutant origin probes are in `.tmp/pfitf/run.log`. Ruff, format and mypy results are in progress 5. Evidence is synthetic unit/integration, not live-model evidence.
+- **Limits and outstanding:** Unsigned evidence can be forged; no immediate pre-overlay source recheck (S0 binding mitigates); free-text labeller relies on attestation. The initial batch had one corrected fixture failure; its focused rerun and the separate supplementary batch passed. Excluded test files and the denied individual-name enumeration are recorded above; independent review remains.
+- **Git and resources:** No commit or push. The initial Git status reported a pre-existing deletion in a restricted area, which was not inspected or changed. No GPU, paid call, model, user data, network call or apply execution. Owned background commands have completed.
+
+### Handoff
+
+- **Current status:** REVIEWING; implementation audit and allowed supplementary checks are complete.
+- **What was already done:** Review fixes, class audit, red evidence, combined batch and corrected fixture, four killed mutants, static checks and `2735 passed` supplementary batch are recorded above.
+- **What the next agent must do:** Review the fix-round delta and audit, and handle the retained guarded scratch through the authorized owner.
+- **What must not be repeated:** Do not infer a human or system from a free-text `labeller`; do not call the initially failed combined run green or rerun unchanged passing tests.
+
+## Worker completion
+
+- [x] Changes: Turn 3 changed only this task record; the prior round's scoped implementation and tests remain in the Git diff.
+- [x] Checks: Supplementary batch `2735 passed`; previous batch `1 failed, 2338 passed, 4 skipped`, corrected fixture `1 passed`, four mutants killed. Changed tests: Ruff `All checks passed!`; format `6 files already formatted`; mypy `Success: no issues found in 6 source files`.
+- [x] Cleanup: All owned processes completed. The mypy cache and runner files were removed; prior guard-refused M1/M2/M3/M6 scratch and cited logs remain. No commit.
+- [x] Remaining: Independent review and owner cleanup of guard-refused scratch; excluded test files remain `not_run`, with individual-name enumeration blocked by the shell guard. No GPU, paid call or user data.
+
 ## Turn 8: merge check
 
 ### Step 0
@@ -98,7 +262,7 @@ No new user-configurable value is planned. Existing fit inputs, scenario identit
 - **Progress 5:** Pre-change snapshot red: `3 failed, 92 deselected` with the expected missing production argument; it was executed after implementation began because the shared slot was occupied. Four scratch selector mutants were detected (`4 failed`, each an assertion on changed behavior). Final-byte batch is queued; final Ruff `All checks passed!`, Ruff format `5 files already formatted`, mypy `Success: no issues found in 5 source files`. Host guard denied deletion of the task's scratch copies; they remain for PM cleanup.
 - **Progress 6:** Final-byte slot batch: `4934 passed, 6 skipped in 2080.32s`; it covered `tests/fit tests/ground_truth tests/profile` and direct importers of changed modules outside those directories. The separate configuration-reference sweep outside those directories was not run, to avoid repeating the complete prior wide sweep. The synthetic selector tests use label rows rather than exercising a manifest-to-fit integration; no live evidence was collected.
 
-## Worker completion
+## Worker completion — turn 8
 
 - [x] Changes: Verified merged production VLM collection path shares routing-identity and extent checks; no runtime source change was needed.
 - [x] Checks: Merge batch `2346 passed, 4 skipped`; Ruff `All checks passed!`; format `1 file already formatted`; mypy `Success: no issues found in 1 source file`.

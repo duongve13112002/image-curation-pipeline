@@ -120,12 +120,28 @@ def test_manifest_to_calibration_overlay_resumes_after_interruption(
             for row in items
         ]
         monkeypatch.setattr(fit_inputs, "_read_files", lambda *args: scored)
+        real_info = fit_inputs.load_inputs(store, config, ["crawl"], families=()).info
+        assert real_info["production_provenance"] == [
+            {"source_id": "crawl", "snapshot_id": "s1", "digest": digest}
+        ]
+        original_load = load_scenario
+
+        def tampered_report(*args: Any) -> Any:
+            scenario = original_load(*args)
+            assert scenario is not None
+            scenario.report["manifests"] = ["tampered"]
+            return scenario
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(fit_inputs, "load_scenario", tampered_report)
+            with pytest.raises(FitInputError, match="manifest bytes changed"):
+                fit_inputs.production_provenance(store, config, project, project / "data", ["crawl"])
         assert fit_inputs.production_provenance(store, config, project, project / "data", ["crawl"]) == (
             digest,
         )
         with pytest.raises(FitInputError, match="no production provenance"):
             fit_inputs.production_provenance(store, config, project, project / "data", ["crawl", "dev"])
-        _exercise_calibration_resume(project, configs, config, scored, digest, monkeypatch)
+        _exercise_calibration_resume(project, configs, config, scored, digest, monkeypatch, real_info)
         (project / "crawl" / "one" / "a.png").write_bytes(b"changed")
         with pytest.raises(GroundTruthError, match="SHA-256 mismatch"):
             fit_inputs.production_provenance(store, config, project, project / "data", ["crawl"])
@@ -140,6 +156,7 @@ def _exercise_calibration_resume(
     scored: list[dict[str, str]],
     digest: str,
     monkeypatch: pytest.MonkeyPatch,
+    provenance_info: dict[str, Any],
 ) -> None:
     """Real ingestion, provenance, calibration and publication; S0/S3 and baseline fit inputs are doubles."""
     from cal_helpers import cal_settings
@@ -191,7 +208,9 @@ def _exercise_calibration_resume(
     monkeypatch.setattr(
         fit_run,
         "load_inputs",
-        lambda *args, **kwargs: FitInputs(baseline.gold_images, None, None, baseline.info),
+        lambda *args, **kwargs: FitInputs(
+            baseline.gold_images, None, None, {**baseline.info, **provenance_info}
+        ),
     )
     overlay = configs / "manifest-calibration.yaml"
     overlay.write_text(
@@ -224,6 +243,9 @@ def _exercise_calibration_resume(
             (project / "evidence/fit/production-fit/fit_result.json").read_text(encoding="utf-8")
         )
         assert record["info"]["production_provenance_digests"] == [digest]
+        assert record["info"]["production_provenance"] == [
+            {"source_id": "crawl", "snapshot_id": "s1", "digest": digest}
+        ]
         assert record["info"]["calibration"]["router_pairs"]["crawl"]["pairs"] == len(scored)
         assert fit_run.run_fit(writable, ProductionConfig(), fit_settings(), ["crawl"], **arguments).resumed
         assert overlay.read_bytes() == first

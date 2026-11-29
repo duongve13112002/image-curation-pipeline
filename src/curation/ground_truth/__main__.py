@@ -180,7 +180,13 @@ def main(argv: list[str] | None = None) -> int:
     production.add_argument("--run-id", required=True)
     production.add_argument("--source-id", required=True)
     production.add_argument("--snapshot-id", required=True)
-    production.add_argument("--manifest", required=True, action="append", type=Path)
+    production.add_argument(
+        "--manifest",
+        required=True,
+        action="append",
+        type=Path,
+        help="manifest path; relative to --project-root",
+    )
     production.add_argument("--reviewed-digest", required=True, action="append")
     args = parser.parse_args(argv)
     # a relative profile path is read against the current directory, as `python -m curation` and `curation.profile` do

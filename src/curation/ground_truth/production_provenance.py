@@ -323,6 +323,12 @@ def _parse_labels(raw: Any, where: str) -> Labels:
     expected_tags = _require_unique_str_list(obj["expected_tags"], f"{where}.expected_tags")
     known_present_tags = _require_unique_str_list(obj["known_present_tags"], f"{where}.known_present_tags")
     unknown_tags = _require_unique_str_list(obj["unknown_tags"], f"{where}.unknown_tags")
+    if expected_outcome == "no_match":
+        for field, tags in (("expected_tags", expected_tags), ("known_present_tags", known_present_tags)):
+            if tags:
+                raise GroundTruthError(f"{where}.expected_outcome no_match conflicts with {field}")
+    if set(expected_tags) & set(unknown_tags):
+        raise GroundTruthError(f"{where}.expected_tags and unknown_tags must be disjoint")
     overlap = set(known_present_tags) & set(unknown_tags)
     if overlap:
         raise GroundTruthError(
@@ -501,7 +507,9 @@ def _read_manifest_file(resolved: Path, display_path: Path) -> bytes:
     try:
         st = resolved.stat()
     except OSError as exc:
-        raise GroundTruthError(f"manifest file {display_path.as_posix()!r} cannot be stat-ed: {exc}") from None
+        raise GroundTruthError(
+            f"manifest file {display_path.as_posix()!r} cannot be stat-ed: {exc}"
+        ) from None
     if not stat.S_ISREG(st.st_mode):
         raise GroundTruthError(f"manifest path {display_path.as_posix()!r} is not a regular file")
     try:
@@ -577,8 +585,7 @@ def validate_manifests(
 
     resolved_source = _resolve_against(resolved_project, src_in, "source_root")
     if not (
-        fspath.is_under(resolved_source, resolved_project)
-        or fspath.is_under(resolved_source, resolved_data)
+        fspath.is_under(resolved_source, resolved_project) or fspath.is_under(resolved_source, resolved_data)
     ):
         raise GroundTruthError("source_root resolves outside project_root and data_root")
     if not resolved_source.is_dir():
@@ -667,9 +674,7 @@ def validate_manifests(
                     f"source item {item.relative_path!r} cannot be resolved: {exc}"
                 ) from None
             if resolved_item == resolved_source or not fspath.is_under(resolved_item, resolved_source):
-                raise GroundTruthError(
-                    f"source item {item.relative_path!r} resolves outside source_root"
-                )
+                raise GroundTruthError(f"source item {item.relative_path!r} resolves outside source_root")
 
             actual_sha256 = _hash_regular_file(resolved_item, item.relative_path)
             if actual_sha256 != item.content_sha256:

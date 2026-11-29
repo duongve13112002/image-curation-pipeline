@@ -107,6 +107,20 @@ def _encode(doc: dict[str, Any]) -> bytes:
     return json.dumps(doc, ensure_ascii=False).encode("utf-8")
 
 
+@pytest.mark.parametrize("field", ["expected_tags", "known_present_tags"])
+def test_no_match_refuses_present_tags(field: str) -> None:
+    item = _sample_item(expected_outcome="no_match", expected_tags=[], known_present_tags=[], unknown_tags=[])
+    item["labels"][field] = ["dog"]
+    with pytest.raises(GroundTruthError, match=rf"items\[0\].*expected_outcome.*{field}"):
+        parse_manifest(_encode(_sample_doc(items=[item])))
+
+
+def test_expected_tags_cannot_also_be_unknown() -> None:
+    item = _sample_item(expected_tags=["dog"], known_present_tags=[], unknown_tags=["dog"])
+    with pytest.raises(GroundTruthError, match=r"items\[0\].*expected_tags.*unknown_tags"):
+        parse_manifest(_encode(_sample_doc(items=[item])))
+
+
 def _make_symlink(link: Path, target: Path, *, target_is_directory: bool = False) -> None:
     try:
         link.symlink_to(target, target_is_directory=target_is_directory)
@@ -424,7 +438,7 @@ def test_hypothesis_nested_json_parse_or_ground_truth_error(value: Any) -> None:
 
 
 _valid_scalar_text = st.text(
-    alphabet=st.characters(blacklist_categories=("Cs",), blacklist_characters="\x00"),
+    alphabet=st.characters(blacklist_categories=("Cs",), blacklist_characters="\x00"),  # type: ignore[arg-type]
     min_size=1,
     max_size=24,
 ).filter(lambda s: bool(s.strip()))
@@ -479,7 +493,7 @@ def test_attestation_counts_tags_and_multilingual_verbatim() -> None:
         lambda d: d["items"][0]["labels"].__setitem__("expected_tags", ["  "]),
     ):
         bad = _sample_doc()
-        setter(bad)
+        setter(bad)  # type: ignore[no-untyped-call]
         with pytest.raises(GroundTruthError):
             parse_manifest(_encode(bad))
 
@@ -537,7 +551,7 @@ def test_attestation_counts_tags_and_multilingual_verbatim() -> None:
                 b"multi",
                 expected_tags=[nfd_tag, nfc_tag, "日本語", "العربية"],
                 known_present_tags=[nfd_tag],
-                unknown_tags=["العربية"],
+                unknown_tags=["한국어"],
                 certainty="gold_partial",
             )
         ]
@@ -545,6 +559,7 @@ def test_attestation_counts_tags_and_multilingual_verbatim() -> None:
     parsed = parse_manifest(_encode(multi_doc))
     assert parsed.items[0].relative_path == f"{nfd_path}/ảnh_01.jpg"
     assert parsed.items[0].labels.expected_tags == (nfd_tag, nfc_tag, "日本語", "العربية")
+    assert parsed.items[0].labels.unknown_tags == ("한국어",)
     assert parsed.items[0].labels.label_certainty == "gold_partial"
 
 
