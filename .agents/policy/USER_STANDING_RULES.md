@@ -41,4 +41,3 @@ S42 | Shared machine: max 3 agents per PM (Claude, Codex, Gemini together), one 
 S43 | Use the server to capacity: no serial requests or stage barriers; decode once; back off only on overload; no accuracy loss; prove equal to serial | decision 296 | remembered only
 S44 | Models: never add, drop, switch or turn off a pipeline model, or pick its tier, without asking the user | decision 306 | remembered only
 S45 | Numbers or nothing: every claim, decision, report and worker brief has measured numbers with source (record path, command output); no assumption shown as settled; else `unmeasured` + a planned measurement | decision 424 | remembered only
-S46 | Limit or must-fix: classify every defect first; fix only what blocks the goal or breaks R-001/R-031, list the rest as limits with measured impact; no fix rounds on details; cheapest way in time and tokens; never avoid a hard task (agy gets real coding work) | decision 613 | brief footer item 18
