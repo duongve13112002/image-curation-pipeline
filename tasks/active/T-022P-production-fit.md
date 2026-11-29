@@ -1,5 +1,26 @@
 # T-022P Production-origin fit — Step 0 design
 
+## Turn 8: merge check
+
+### Step 0
+
+- **Unknowns:** Whether the merged production VLM path always reaches the routing-bound extent and chunk checks, and whether merged fixtures remain compatible.
+- **Questions:** None blocking; decisions 619, 621, 622 and 625 define the authorized behavior.
+- **Plan:** (1) In progress: inspect the merge and call paths. (2) Run the requested fit, ground-truth and VLM regression batch through the shared slot. (3) Record static checks and merge evidence; fix only a demonstrated composition defect.
+- **Finish line:** Routing identity is enforced for production VLM collection runs, the requested batch has a recorded result and remaining limits are stated.
+
+### Configuration impact
+
+No runtime or configuration change is planned; this is a merge verification. A demonstrated runtime defect would require updating this impact and the audit before editing.
+
+- **Progress 1:** `git diff bc456d3c f99715d4 -- src/curation/fit/cal_inputs.py` shows routing-bound extent and chunk checks in `_vlm_calls`; both local and external collection roots call `_vlm_calls` before `vlm_rows`, independent of production, and absent extents are refused. No runtime change is indicated by inspection. The merge changed `tests/fit/test_fit_vlm_runs.py`; no profile or digest-pin file appeared in the scoped diff.
+- **Progress 2:** The requested single pytest batch is queued through `test_slot.py`; final static checks on `cal_inputs.py`: Ruff `All checks passed!`, format `1 file already formatted`, mypy `Success: no issues found in 1 source file`. No source edit was made.
+- **Progress 3:** The requested merge batch completed `2346 passed, 4 skipped in 637.35s`; no runtime fix was needed. Synthetic tests are not live-model evidence. The config sweep, profile importers and digest pins were not rerun in this merge check; previous results are recorded in turns 5–7, and the scoped merge diff changed no profile or digest-pin file.
+
+### Configuration audit
+
+No runtime or configuration values changed in this verification. The existing production fit and routing-identity settings and refusal behavior remain covered by the earlier audits and the requested merge batch. No model, provider, device, resource or threshold default was introduced.
+
 ## Turn 7
 
 ### Step 0
@@ -79,13 +100,13 @@ No new user-configurable value is planned. Existing fit inputs, scenario identit
 
 ## Worker completion
 
-- [x] Changes: Strengthened the production manifest-to-calibration test to assert its labelled router-pair count; completed the configuration audit. No runtime source changed.
-- [x] Checks: Changed test files `13 passed`; strengthened integration `1 passed`. Ruff `All checks passed!`; format `2 files already formatted`; mypy `Success: no issues found in 2 source files`.
+- [x] Changes: Verified merged production VLM collection path shares routing-identity and extent checks; no runtime source change was needed.
+- [x] Checks: Merge batch `2346 passed, 4 skipped`; Ruff `All checks passed!`; format `1 file already formatted`; mypy `Success: no issues found in 1 source file`.
 - [x] Cleanup: No processes or slot waiters remain, and no commit was made. Scratch remains for PM cleanup as previously instructed.
-- [x] Remaining: Two independent high-risk reviews. Secret-path and GPU/model tests were not run under the brief; synthetic doubles are not live model evidence.
+- [x] Remaining: Two independent high-risk reviews; secret-path and GPU/model work were not run. Config/profile/pin suites were not repeated because no related merge files changed.
 
-- **Current status:** REVIEWING; corrected tests and final configuration audit pass.
-- **What was already done:** User decision 625 recorded; source/configuration batches, corrected tests and targeted selector mutants ran.
+- **Current status:** REVIEWING; merged calibration path and requested test batch pass.
+- **What was already done:** Production VLM and routing identity composition inspected; merge regression and static checks passed.
 - **What the next agent must do:** Obtain two independent high-risk reviews of provenance binding, fit selection, resume and audit.
 - **What must not be repeated:** Do not rerun unchanged passing suites without a new reason; do not infer negative labels from absence.
 
