@@ -1,0 +1,123 @@
+# T-KWHOLD rebuild (QA feedback turn 2, PM ruling S46): the calibration-side profile chain that the held-out step D and
+# option A runs extended, written as ONE tracked file. The chain was scratch inside the removed worktrees: kr-cal.yaml ->
+# T-032D1/d1-cal.yaml -> T-032/t032-cal.yaml -> byte copies of runs/e2elarge/calxb-layer.yaml and overlay.router.yaml ->
+# configs/curation.dev.e2elarge.cal.yaml. Every value below is taken from the written record (T-032 steps 4 and 5, the
+# T-032D1 notes, runs/e2elarge overlay files, the tracked configs) and is proven by the stage hashes of the step D run
+# (tasks/active/T-KWHOLD.md, section "Option A rebuild"). Dev evidence only (purpose smoke); never a shipped profile.
+schema_version: 1
+extends: ../../configs/curation.dev.e2elarge.cal.yaml
+status: ready
+purpose: smoke
+
+ground_truth:
+  min_items_per_class: 30
+
+concepts:
+  probe:
+    enabled: true
+    compute: cpu
+    cpu_processes: 2
+    hard_negatives: {count: 200, neighbors: 5}
+
+input:
+  sources:
+    - {id: web-folders-cal, root: data/e2elarge/crawl/calibration/web-folders, mode: folder, concept_csv: auto, info_root: null}
+    - {id: mixed-crawl-cal, root: data/e2elarge/crawl/calibration/mixed-crawl, mode: free_style, concept_csv: null, info_root: null}
+    - {id: root-files-cal, root: data/e2elarge/crawl/calibration/root-files, mode: folder, concept_csv: null, info_root: null}
+    - {id: gold-copy-cal, root: data/e2elarge/crawl/calibration/gold-copy, mode: folder, concept_csv: auto, info_root: null}
+    - {id: calxb-cal, root: data/e2elarge-x2/crawl/calibration/calxb, mode: folder, concept_csv: auto, info_root: null}
+
+# --- the router-fit overlay values (runs/e2elarge/overlay.router.yaml), written by the fit that produced them ---
+fit:
+  min_folders_per_class: 8
+  precision_min:
+    blur: 0.99
+    compression: 0.99
+    watermark_slight: 0.99
+    watermark_medium: 0.99
+    watermark_obvious: 0.99
+    nsfw_suggestive: 0.99
+    nsfw_explicit: 0.99
+  vlm_precision_min:
+    present: 0.99
+    keyword: 0.99
+    candidate: 0.99
+  calibration:
+    ece_max: 0.05
+    isotonic_min_block_rows: 30
+dedup:
+  max_cluster_size: 11
+  medoid_cosine_min: 0.783653199672699
+  near_dup:
+    phash_hamming_max: 6
+    sscd_cosine_min: 0.9932936429977417
+filters:
+  aspect:
+    flag_above: 3.0
+  file_bytes:
+    flag_below: 5120
+  min_side:
+    flag_below: 256
+  nsfw:
+    level_map:
+      high: review
+      low: review
+      medium: review
+      neutral: none
+fitted:
+  evidence:
+  - evidence/fit/rebuild-cal-router-v1-1/fit_evidence.md
+  - evidence/fit/t022b-A-fit-1/fit_evidence.md
+  - evidence/fit/t022b-clrun-fit-1/fit_evidence.md
+  - runs/e2elarge/evidence/e2e-cal-router/fit_evidence.md
+  keys:
+  - dedup.max_cluster_size
+  - dedup.medoid_cosine_min
+  - dedup.near_dup.phash_hamming_max
+  - dedup.near_dup.sscd_cosine_min
+  - filters.aspect.flag_above
+  - filters.file_bytes.flag_below
+  - filters.min_side.flag_below
+  - filters.nsfw.level_map
+  - router.calibrator.artifact
+  - router.calibrator.kind
+  - router.keyword_present_p_min
+  origin: dev
+  records:
+  - evidence: evidence/fit/rebuild-cal-router-v1-1/fit_evidence.md
+    keys:
+    - filters.aspect.flag_above
+    - filters.file_bytes.flag_below
+    - filters.min_side.flag_below
+  - evidence: evidence/fit/t022b-A-fit-1/fit_evidence.md
+    keys:
+    - filters.nsfw.level_map
+  - evidence: evidence/fit/t022b-clrun-fit-1/fit_evidence.md
+    keys:
+    - dedup.max_cluster_size
+    - dedup.medoid_cosine_min
+    - dedup.near_dup.phash_hamming_max
+    - dedup.near_dup.sscd_cosine_min
+  - evidence: runs/e2elarge/evidence/e2e-cal-router/fit_evidence.md
+    keys:
+    - router.calibrator.artifact
+    - router.calibrator.kind
+    - router.keyword_present_p_min
+router:
+  calibrator:
+    artifact: router_calibrator.json
+    kind: logistic
+  keyword_present_p_min: 0.9630390469934967
+  candidate_p_min: 0.0   # calxb-layer.yaml
+
+# T-032 RV2-1 (tasks/active/T-032.md line 876): c-cal = a-cal + B frozen from the arm (a) overlay, C left as the sentinel. The B
+# values are those of the held-out chain built on the same overlay (runs/t032h2/resolved-h2-s7.txt, decision.probe.doubt_p_max).
+decision:
+  probe:
+    doubt_p_max: {healthy: 0.8783049174225087, unhealthy: 0.777448370378961}
+
+vlm:
+  budget_calls: {main: 0, cloud_claude: 0, cloud_gemini: 0}   # t032-cal.yaml: every backend 0
+
+# --- T-GPUSTART keys, newer than the lost chain (dev values of configs/curation.dev.example.yaml); unhashed clocks ---
+gpu_pass: {worker_start_timeout_s: 0.3, worker_exit_timeout_s: 12.3}
