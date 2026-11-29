@@ -240,10 +240,31 @@ An unclassified runtime literal, ignored configured field, hidden material defau
 
 ## Worker completion
 
-- **Changes:** Fixed kept-child displacement for own and extra parents; added the requested policy and NSFW regression tests and updated S8 documentation. Retained unmerged `decisions.policy.v11`.
-- **Checks:** Red 2 failed and 2 passed; green 834 passed; Ruff and format passed; mypy passed on three changed Python files; scoped diff check passed.
-- **Cleanup:** No commit; scratch mutant files remain because the terminated tool cell did not establish whether its owned child waiter exited. No other worker's locks or processes touched.
-- **Remaining:** Verify the owned waiter has exited; run M4-equivalent, M9 and a fixed-line mutant with import-origin evidence; obtain independent review. Mutant results and waiter teardown are unconfirmed.
+- [x] **Changes:** Fixed kept-child displacement for own and extra parents; added policy and NSFW regression tests and updated S8 documentation. Retained `decisions.policy.v11`.
+- [x] **Checks:** Red 2 failed and 2 passed; green 834 passed; Ruff, format, mypy and scoped diff check passed. Turn 2 killed all three mutants with scratch import evidence.
+- [x] **Cleanup:** PM confirmed the previous waiter exited; turn 2 recorded process IDs exited and named scratch files were removed. The small mutant evidence log remains.
+- [x] **Remaining:** Obtain independent review; no mutation work remains.
+
+## Fix round 1 turn 2: mutants
+
+### Step 0
+- Unknowns: shared slot availability and whether the three isolated mutants are killed; each import must resolve to its scratch source.
+- Questions: none; scope approved by decision 624. The PM reports no process remained from turn 1.
+- Plan: prepare changed-file-only mutants; run all three sequentially through the limiter in a logged background batch; record outcomes and confirm the owned process exited. In progress: batch preparation.
+- Research: turn-1 task notes, `.tmp/scfxf-f30a3301d4/tmp/prepare_mutants.py`, `mutant_plugin.py`, and reviewer M4/M9 definitions in `.tmp/scfxrv1/driver.py`; M4 must be adapted to the new displacement line, M9 is unchanged.
+- Configuration impact: none; scratch-only mutations and tests, no runtime or profile change.
+- Batch started: launcher PID 103576, Python batch PID 43364, first slot PID 97460. Worktree import origin verified; the limiter reports waiting for one shared slot. Next: inspect the log at the requested interval.
+- Results: **3/3 killed**: M4 1/1 (`test_extra_parent_ranked_above_child_is_displaced`); M9 1/1 (`test_s5_suggestive_detector_does_not_lower_explicit_classifier`); fixed-line mutant 1/1 (both `test_blocked_child_does_not_displace_parent` parameters failed). Each loaded its scratch-mutated module, verified in `.tmp/scfxf/mutants.log`; no test was added this turn.
+- Cleanup: batch completion logged, stderr empty; `Get-Process -Id 103576,43364,97460,56052,82168 -ErrorAction SilentlyContinue` found no recorded launcher, batch or slot PID. Removed named mutant source copies, plugin, preparation and batch scripts; retained the cited log. No other process or lock touched.
+- **Configuration audit:** no operational values or runtime literals changed in this turn; no profile, schema, settings or pin changed.
+- **Current status:** REVIEWING; mutation evidence complete. **What was already done:** 3/3 mutants killed with origin evidence, 834-test green run in turn 1. **What the next agent must do:** independent review. **What must not be repeated:** rerun the unchanged 834-test batch or claim paid/GPU evidence.
+- **not_run:** config sweep, importers, profile key-effect and digest-pin suites (no settings change, explicitly excluded); GPU, paid calls and `apply --execute` (outside scope).
+
+### Worker completion (turn 2)
+- [x] **Changes:** Scratch-only mutants; no tracked code or tests changed.
+- [x] **Checks:** M4, M9 and fixed-line mutant killed, 3/3, with scratch import origins recorded in the log.
+- [x] **Cleanup:** Recorded process IDs exited; named scratch files removed; small evidence log retained.
+- [x] **Remaining:** Independent review by the PM's designated reviewer.
 
 ## Review 1 (Claude)
 
