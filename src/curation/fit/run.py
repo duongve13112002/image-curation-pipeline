@@ -1,4 +1,4 @@
-"""The fit run: read the committed stage tables, run the experiments, write the evidence report and the dev overlay.
+"""Read committed stage tables, run the experiments and write the evidence report and fitted overlay.
 
 Each experiment (`technical`, `health`, `dedup`) is one resumable shard of the stage `fit` (R-031): its stage hash covers
 the fit settings and the format version, its input digest the extracted data it fits on, and its state file is written
@@ -24,6 +24,7 @@ from curation.ground_truth.hooks import load_defect_rows
 from curation.ground_truth.keyword_agent_labels import read_keyword_labels
 from curation.ground_truth.silver import read_silver
 from curation.ground_truth.silver_agent_labels import read_agent_labels
+from curation.profile.rules import FIT_RECORD_MAX_BYTES
 from curation.storage import Storage
 from curation.storage.keys import shard_id_for
 
@@ -36,7 +37,7 @@ from .errors import FitConfigError, FitError
 from .evidence import REPORT_JSON, REPORT_MD, report_dir, write_atomic, write_report
 from .health import fit_health
 from .held_pairs import held_dedup, held_nudenet, holds_any
-from .inputs import FitInputs, load_inputs
+from .inputs import FitInputs, load_inputs, production_provenance
 from .label_sources import DEFECTS, NSFW, LabelSources
 from .operating import apply_operating_points
 from .overlay import check_overlay, write_overlay
@@ -123,6 +124,29 @@ class RunReport:
 
 def _missing(names: tuple[str, ...], why: str) -> list[FitResult]:
     return [not_run(n, why) for n in names]
+
+
+def check_production_evidence_target(project_root: Path, evidence_root: str, run_id: str) -> None:
+    """A production run must not replace evidence belonging to a dev fit."""
+    directory = report_dir(project_root, evidence_root, run_id)
+    record = directory / REPORT_JSON
+    for path in (record, directory / REPORT_MD):
+        try:
+            path.resolve().relative_to(project_root.resolve())
+        except ValueError:
+            raise FitError("production evidence target resolves outside the project root") from None
+    if not record.exists():
+        if (directory / REPORT_MD).exists():
+            raise FitError("production evidence target has a report without its fit record")
+        return
+    try:
+        if record.stat().st_size > FIT_RECORD_MAX_BYTES:
+            raise FitError("production evidence target has an oversized fit record")
+        body = json.loads(record.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError) as exc:
+        raise FitError(f"production evidence target is unreadable: {exc}") from exc
+    if not isinstance(body, dict) or body.get("origin") != "production":
+        raise FitError("production fit will not replace dev or unclassified evidence")
 
 
 def _experiment(
@@ -366,6 +390,12 @@ def run_experiments(
         if extra_view and name in views:
             views[name] = {**views[name], **extra_view}
     all_jobs = [*jobs, *((f"soft.{n}", d, c) for n, d, c in soft_jobs), *cal_jobs]
+    provenance = info.get("production_provenance_digests")
+    if provenance:
+        all_jobs = [
+            (name, {"inputs": digest, "production_provenance_digests": provenance}, compute)
+            for name, digest, compute in all_jobs
+        ]
     with ThreadPoolExecutor(max_workers=max(1, len(all_jobs))) as pool:
         futures = {
             name: pool.submit(_experiment, store, views[name], name, digest, compute, info)
@@ -405,7 +435,40 @@ def run_fit(
     calibration_only: bool = False,
     benchmark_sources: Sequence[str] = (),
     soft_labels: bool = False,
+    production: bool = False,
 ) -> RunReport:
+    production_digests: tuple[str, ...] = ()
+    if production:
+        try:
+            overlay.resolve().relative_to(project_root.resolve())
+        except ValueError:
+            raise FitError("production overlay resolves outside the project root") from None
+        profile_values = getattr(config, "values", {})
+        if (
+            isinstance(profile_values, Mapping)
+            and profile_values
+            and profile_values.get("purpose") != "production"
+        ):
+            raise FitError("production fit requires a production profile")
+        fitted = profile_values.get("fitted") if isinstance(profile_values, Mapping) else None
+        if isinstance(fitted, Mapping) and fitted.get("origin") != "production":
+            raise FitError("production fit profile cannot inherit dev-fitted values")
+        check_production_evidence_target(project_root, settings.evidence_root, run_id)
+        if (
+            silver_run
+            or silver_agent_labels
+            or router
+            or vlm_calls
+            or keyword_labels
+            or concept_labels
+            or benchmark_sources
+            or soft_labels
+        ):
+            raise FitError("production fit currently accepts only its attested baseline scenarios")
+        data_root = store.local_root()
+        if data_root is None:
+            raise FitError("production fit requires a local data root")
+        production_digests = production_provenance(store, config, project_root, data_root, scenario_ids)
     if soft_labels and not calibration_only:
         raise FitError(
             "--soft-labels extends --calibration-only (the restricted run); a full run already reads the "
@@ -433,6 +496,8 @@ def run_fit(
     # what the router and VLM fits use, and the gold fits it skips must not refuse its scenarios
     # (passed only when restricted, like the other optional arguments below: a default run calls it as before)
     inputs = load_inputs(store, config, scenario_ids, **({"families": ()} if calibration_only else {}))
+    if production:
+        inputs.info["production_provenance_digests"] = list(production_digests)
     if (
         cv.by_folds
     ):  # what the evidence report says about the scope (absent at the default, so its text is unchanged)
@@ -571,7 +636,16 @@ def run_fit(
     replaced = planned_artifact_hashes(results, run_id, md_rel)  # empty unless a result carries an artifact
     # T-VLMCAL: the VLM file is adopted with its digest and `adjudicate`, so report, record and overlay carry all three
     results = bind_artifact_values(results, replaced)
-    previous, merged = check_overlay(overlay, root, results, [md_rel], scope, operating, replaced)
+    previous, merged = check_overlay(
+        overlay,
+        root,
+        results,
+        [md_rel],
+        scope,
+        operating,
+        replaced,
+        **({"origin": "production"} if production else {}),
+    )
     # the overlay cites this record and the loader compares the two: the old overlay is valid only against the old one
     old_record = {name: _read_bytes(evidence / name) for name in (REPORT_MD, REPORT_JSON)}
     # the artifacts go first and are put back with the record: a calibrator must not outlive the report and overlay that cite
@@ -593,6 +667,7 @@ def run_fit(
             info=info,
             overlay=overlay_rel,
             bulk=bulk.relative_to(root).as_posix(),
+            **({"origin": "production"} if production else {}),
         )
         values = write_overlay(
             overlay,
@@ -603,6 +678,7 @@ def run_fit(
             previous=previous,
             operating=operating,
             calibrators=replaced,
+            **({"origin": "production"} if production else {}),
         )
     except BaseException:
         if written is not None:

@@ -41,7 +41,7 @@ Start from the shipped dev smoke profile, [configs/curation.dev.smoke.yaml](../c
 | VLM backend | `vlm.backends.main.base_urls`, `model.revision`, `timeout_s`, `retries`, `vlm.budget_calls`, `vlm.stage.calibration_artifact` (a collection file for a first run: [below](#before-route-the-s7-calibration-file)) | the smoke profile's values are load-only placeholders (`rev-test`, loopback URL); `route` needs yours and a call budget you decided |
 | Models | `models.*`, `model_store.*`, `paths.models_dir` | pinned in the example; a missing file is acquired only as `model_store` permits |
 
-Not typed by hand, never: the values `fit` produces (`router.*`, `filters.*` thresholds, `dedup.near_dup.*` and `dedup.possible_dup_band`, `concepts.health.*`, `decision.vlm_*`, `vlm.keyword_verification.*`; `fit_from_*` keys are written by `fit`, and the smoke profile types `features.working_size_long_side: 512` as a load-only value, not measured) and the review values from a pilot (`review.batch_size`, `review.contact_sheet.*`, `review.cross_family_check_fraction`, `fit_from_pilot` keys). `fit` writes the dev-fitted values into `configs/curation.dev.fitted.yaml` and refuses a `purpose: production` profile today: values fitted on the dev machine serve dev runs only.
+Not typed by hand, never: the values `fit` produces (`router.*`, `filters.*` thresholds, `dedup.near_dup.*` and `dedup.possible_dup_band`, `concepts.health.*`, `decision.vlm_*`, `vlm.keyword_verification.*`; `fit_from_*` keys are written by `fit`, and the smoke profile types `features.working_size_long_side: 512` as a load-only value, not measured) and the review values from a pilot (`review.batch_size`, `review.contact_sheet.*`, `review.cross_family_check_fraction`, `fit_from_pilot` keys). Dev fits write `configs/curation.dev.fitted.yaml`; production fits need attested production-origin scenarios and a separate production overlay, as in (g).
 
 Load a profile alone with `python -m curation.profile <file> --project-root . --mode score`; it lists every remaining sentinel with its hint.
 
@@ -176,7 +176,7 @@ The command never moves, copies or deletes an image; only the apply script does,
 
 1. User: fill deploy placeholders and resolve gap J; see [profile and run order](#production-server-run-proposal).
 2. User: measure server benchmarks, gap H; see (c) below.
-3. PM and implementer: deliver and review production-fit code, gap B; user supplies labelled crawl data; see (g).
+3. User supplies a labelled crawl sample and reviews its manifest; run the production import and fit in (g), after code review.
 4. User: score the crawl, then collect and calibrate S7 on the user's backend, gaps C and D; see (d) and run order below.
 5. PM and user: resolve applicable remaining gaps A, F and G using the [gap register](../evidence/final-config/proposal.md#gaps-what-must-run-before-a-value-is-honest); E is a known limit and I is optional.
 6. User: run the timed full run when prerequisites are met; `apply --execute` needs the user's separate go, see (b).
@@ -193,7 +193,15 @@ The command never moves, copies or deletes an image; only the apply script does,
 
 **(f) Review without the dev machine's agent CLIs.** Agent review is the dev machine's (R-034). On the server `decide` writes `uncertain`-flagged items kept, never rejected on one signal (decisions 214, 291); only `review.monitor_sample_max` items (accepted recommendation, decision 357) go to review. Run `review-export`, hand the batches to whichever reviewer you use, and bring the `verdicts-<n>.parquet` files back with `review-import` ([Agent review hand-off](#agent-review-hand-off)). Items with no verdict stay `review`. A training loader drops or keeps `uncertain` rows by its own rule; the pipeline only writes the flag.
 
-**(g) The production fit and its evidence rules (gap B).** Today `python -m curation.fit` writes only the dev overlay (`origin: dev`, `purpose: smoke`) and the loader refuses `origin: production`: a production fit needs a code task and production-origin labelled data, and its evidence report must be committed with the value (R-004). Until then every `fit_from_gt`, `fit_from_audit` and `fit_from_pilot` key of the proposal stays a sentinel. The one value the user fixed from a curve is the folder-health operating point of decision 245 (0.4878 / 0.90), named in `fit.operating_points`; refit it on a labelled real-crawl sample.
+**(g) The production fit and its evidence rules (gap B).** Prepare and review a [production manifest](../contracts/production-provenance.md) with real-crawl source bytes and user-labelled rows. This first implementation accepts local storage and the ground-truth builder's one-level folder layout; each supplied split and group must match the builder's configured split. It imports only user-annotated gold, and each independently reviewed manifest needs its exact canonical digest. It never uses `review_truth` for fitting. After review, print each digest, then pass each manifest and reviewed digest to the importer:
+
+```text
+python -c "from pathlib import Path; from curation.ground_truth.production_provenance import parse_manifest; print(parse_manifest(Path('data/sample.json').read_bytes()).production_provenance_digest)"
+python -m curation.ground_truth production-import --profile configs/curation.production.local.yaml --project-root . --run-id prod-import-001 --source-id SOURCE_ID --snapshot-id SNAPSHOT_ID --manifest data/sample.json --reviewed-digest DIGEST
+python -m curation.fit --profile configs/curation.production.local.yaml --project-root . --run-id prod-fit-001 --overlay configs/curation.production.fitted.local.yaml --scenario SOURCE_ID
+```
+
+Copy [the production overlay example](../configs/curation.production.fitted.example.yaml) beside it as `curation.production.fitted.local.yaml`, set `status: ready`, and make the local run profile extend it with the required server and fit settings. The configured `input.sources[]` entry named by `SOURCE_ID` must point to the same local sample root; score that source before fitting. Each additional manifest needs its own `--manifest` and `--reviewed-digest`. The report and record are bound to the manifest digests and report hash. A hash detects a mismatch, not dishonest attestation. Only baseline technical and folder-health experiments are enabled for this production fit; router, VLM, silver and benchmark inputs are refused until their independent production lineage is supported. Unconfirmed values and unrelated `fit_from_*` keys remain sentinels. The user-set folder-health operating point of decision 245 remains controlled by `fit.operating_points`.
 
 **(h) Who owns what.**
 
@@ -205,7 +213,7 @@ The command never moves, copies or deletes an image; only the apply script does,
 | Measured on your server | every `fit_from_bench` key (gap H) |
 | Produced by `fit` once a production fit exists | thresholds, calibrators, cuts (gaps A-G) |
 
-**Run order.** (1) Benchmarks (c), type the measured values. (2) `python -m curation score --profile configs/curation.server.local.yaml --project-root . --run-id run-001` (needs `features.working_size_long_side`, gap J; `integrity.min_side_px` is 32 by decision 374; wrap it in the VRAM check). (3) The production fit (g), blocked by gap B today. (4) `route`, after the S7 calibration file exists (d). (5) `decide`. (6) The review sample (f). (7) The apply dry run (b); `--execute` is a separate decision of yours. Refusals by design: while a sentinel the mode reads remains, `route` and `decide` exit 1 and name each key.
+**Run order.** (1) Benchmarks (c), type the measured values. (2) `python -m curation score --profile configs/curation.server.local.yaml --project-root . --run-id run-001` (needs `features.working_size_long_side`, gap J; `integrity.min_side_px` is 32 by decision 374; wrap it in the VRAM check). (3) The production import and baseline fit (g). (4) `route`, after the S7 calibration file exists (d) and its remaining cuts are fitted. (5) `decide`. (6) The review sample (f). (7) The apply dry run (b); `--execute` is a separate decision of yours. Refusals by design: while a sentinel the mode reads remains, `route` and `decide` exit 1 and name each key.
 
 ## Exit codes
 

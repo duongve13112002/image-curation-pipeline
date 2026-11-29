@@ -1,5 +1,59 @@
 # T-022P Production-origin fit — Step 0 design
 
+## Turn 4
+
+### Step 0
+
+- **Unknowns:** Validator compatibility and actual split and occurrence binding need verification. The source snapshot, attestation, labels and committed scenario must remain bound across failures, fits and resumes; the current loader still refuses production.
+- **Questions:** None blocking: decisions 619–621 and the assignment settle the authorized build and PM decisions A/B.
+- **Plan:** (1) In progress: inspect validator and existing storage/fit paths and start the focused tests through the shared slot. (2) Implement ingestion and fail-closed evidence binding, then the production fit and digest-sensitive resume. (3) Complete synthetic tests, documentation, configuration audit and required checks; finish only when the production round trip and dev digest are verified.
+- **Finish line:** production data ingest and fit round-trip with provenance checked; dev/forged/mixed inputs refuse; dev byte and digest pins remain unchanged; requested test and audit evidence recorded.
+
+- **Progress 1:** Merged validator dataclasses and public signatures match the agreed interface. Through `test_slot.py`, `tests/ground_truth/test_production_ingestion.py tests/ground_truth/test_production_provenance.py -q` produced `71 passed, 2 skipped in 3.01s` (synthetic; no GPU). Next implement committed scenario binding without misrepresenting manifest-provided splits as a builder-assigned strategy.
+
+- **Progress 2:** Added a red-first `_production_use` rejection (first run failed, subsequent batch `27 passed, 1 skipped`) and a production baseline ingestion path that checks manifest splits against the existing builder. The split and folder-layout restriction is material and must be tested and documented; fit and loader still refuse production.
+
+- **Progress 3:** Added source-byte/label revalidation, production-only shard digest binding and report SHA-256 checking; the existing loader refusal remains. Focused batch: `44 passed, 1 failed`; the failure was the old smoke-overlay refusal text and its code path has been restored, pending rerun. Report-hash test was red before its guard was implemented.
+
+- **Progress 4:** Production origin is now admitted only with per-record report hashes, digests and adopting statuses; production-use still refuses a relabelled dev overlay. The import writes an atomic baseline shard after repeated manifest/source/split validation. The baseline currently requires the builder's one-level layout and exact split, and disallows production router/VLM/silver/benchmark fitting; this is a functional limit, not completion of all requested fit families. Synthetic regression batch is running through the shared slot.
+
+- **Progress 5:** The focused regression command completed `652 passed, 1 skipped` on the code collected at its start; later changes include source revalidation and new synthetic tests, so a current-bytes run is still needed. A new focused batch is queued; it includes actual validator/CLI ingestion and production fit round-trip tests.
+
+- **Progress 6:** The current wide sweep reported two failures while running; inspection found two legacy tests explicitly expecting the removed unconditional production refusal. Updated those assertions to require per-record production evidence while retaining the dev-record mismatch refusal. Added source/write-root isolation and a guard against overwriting dev evidence. Rerun of the updated tests remains required.
+
+- **Progress 7:** Production scenario resume now binds the complete source fingerprint, and the fit revalidates manifest, source labels, builder split and current S0 content. The real synthetic ingestion and record/overlay batch returned `22 passed`; further current-byte tests and eight scratch-only mutants are queued behind the wide sweep. Production router/VLM fitting remains refused because existing router pair code treats unlabelled concepts as construction negatives, while the manifest contract does not imply absence.
+
+- **Progress 8:** Current changed Python files pass Ruff (`All checks passed!`), Ruff format (`12 files already formatted`) and mypy (`Success: no issues found in 12 source files`). The broad test sweep and queued follow-up tests remain running; production support is incomplete for router, VLM, silver and benchmark inputs.
+
+- **Progress 9:** Wide sweep: `2 failed, 5041 passed, 6 skipped, 5 deselected in 2446.41s`; both failures were old unconditional-production-refusal assertions, updated after collection. Current-byte focused reruns: `27 passed` and `29 passed`, including both corrected assertions. Eight scratch mutations were detected: seven removed a required refusal; the eighth changed the required `GroundTruthError` to `IndexError`. The targeted mutants are test doubles, not live evidence.
+
+## Worker completion
+
+- [x] Changes: Added attested scenario ingestion, production baseline fit/evidence and loader checks, production-only resume bindings, synthetic tests, run guide, stage documentation and example overlay. No commit. R-001, R-004, R-007, R-031, R-040.
+- [x] Checks: Wide and focused results are in Progress 9; dev overlay SHA-256 remains `1b74e25198989c328486f9abde6a1e88f48994636cfbb4556882501134a491e5`. Ruff: `All checks passed!`; `ruff format --check`: `12 files already formatted`; mypy: `Success: no issues found in 12 source files`. Mutants: 8/8 detected as described above. No live model, paid call, GPU or user data used.
+- [x] Cleanup: All test-slot waiters and subprocesses started for checks have completed. Scratch `.tmp/t022p4` is retained for PM cleanup: the available recursive cleanup would inspect nested protected-name fixtures, and link-safe deletion under the task constraints was not established. No Git write.
+- [x] Remaining: This is an incomplete checkpoint, not a green full build. Production router, VLM, silver and benchmark inputs are refused; source layout/split restrictions are documented. Finish those paths and all requested red-first cases and importer coverage, rerun the complete sweep on final bytes, complete the configuration audit and obtain two independent high-risk reviews. Process inspection was denied by the environment; it was not retried. Hashes detect mismatch, not forgery.
+
+- **Current status:** Partial production baseline; full requested build and final audit remain open.
+- **What was already done:** Validated manifest ingestion, baseline production fit and record-bound loader checks, synthetic round trip, selective resume digest binding and documented limits.
+- **What the next agent must do:** Resolve production label semantics and implement the remaining fit families, then execute the outstanding coverage and review.
+- **What must not be repeated:** Do not relax the review-digest or user-label gate, infer negative labels from absence, relabel dev evidence as production, or rerun the completed unchanged checks without a reason.
+
+### Turn 4 configuration audit
+
+| Operational value or behavior | Validated configuration path | Validation | Example/profile | Non-default override and refusal test | Retained-literal class |
+|---|---|---|---|---|---|
+| Manifest file list | `production-import --manifest` (repeatable) | Required; validator checks local resolved containment, canonical JSON and source bytes; entire set validated before writable storage opens | `docs/run-guide.md` (g) | `test_real_validator_binds_reviewed_manifest_and_user_label`; validator multi-manifest/escape tests; current-byte rerun pending | configurable |
+| Reviewed digest list | `production-import --reviewed-digest` (repeatable) | Required, unique, exact set from validated manifests | `docs/run-guide.md` (g) | `test_missing_wrong_or_duplicate_review_digest_refused`, CLI wrong-digest no-write test; current-byte rerun pending | configurable |
+| Source / snapshot identity | `--source-id`, `--snapshot-id`; source root from `input.sources[]` | Source component and configured id, snapshot equality; local source bytes and user labels verified | `docs/run-guide.md` (g) | Source override/refusal and real CLI ingestion tests; current-byte rerun pending | configurable |
+| Storage and source isolation | Existing `storage.{data_root,scratch.*}` and `input.sources[].root` | Local data root; resolved source never overlaps writable storage-owned paths or scratch | Existing profiles and run guide | `test_writable_storage_never_overlaps_the_source`; current-byte rerun pending | configurable |
+| Production overlay and evidence roots | Existing `--overlay`, `fit.{evidence_root,report_root}` | Project containment, no source overlap, do not replace dev evidence | `configs/curation.production.fitted.example.yaml` | `test_production_fit_rejects_overlay_outside_project`, `test_production_cannot_overwrite_dev_fit_evidence`, writer round-trip; current-byte rerun pending | configurable |
+| Manifest origin, evidence hash and record ownership | Derived `production_provenance_digests`, `report_sha256`, `fitted.{origin,records}` | Per-record origin, adopting status, valid digest set, report hash, duplicate-key/depth bound | Synthetic record and profile tests | Production writer/loader round-trip, relabel/hash/status/parser refusals; current-byte rerun pending | protocol-bound |
+| Resume identity | `ground_truth` and `fit` stage/shard/input hashes | Includes source fingerprint and relevant production digests; legacy dev path unchanged | Synthetic fixture | `test_publication_round_trips_and_resumes`, `test_production_digest_invalidates_fit_shards`; current-byte rerun pending | artifact-bound |
+| Other model/provider, device, resources, thresholds and operating points | Existing validated profile keys | No new choices; production router/VLM/silver/benchmark inputs refused | Existing profiles | Existing config sweep and importers running; no new override claimed | configurable |
+
+New or changed retained literals: `production_scenario.v1` is artifact-bound; `gold_baseline`, `production`, `user`, JSON field names and SHA-256 prefix/shape are protocol-bound; record depth 64 is a bounded protocol parser limit. Test fixture values are test-only. No model, provider, device, concurrency, timeout, retry, threshold or lifecycle defaults were added. This audit is provisional until the queued tests and high-risk review finish.
+
 ## Turn 3: build
 
 ### Step 0

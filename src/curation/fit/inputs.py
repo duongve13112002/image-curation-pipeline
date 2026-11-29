@@ -16,6 +16,7 @@ from collections import defaultdict
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from itertools import combinations
+from pathlib import Path
 from typing import Any
 
 from curation.ground_truth import LoadedScenario, load_scenario
@@ -354,6 +355,79 @@ def _read_files(store: Any, scenario_id: str) -> list[Row]:
             f"stage S0/S1 (decode pass): no current `files` table for source {scenario_id!r}: {exc}; "
             "run the score mode on this scenario first"
         ) from exc
+
+
+def production_provenance(
+    store: Any, config: Any, project_root: Path, data_root: Path, scenario_ids: Sequence[str]
+) -> tuple[str, ...]:
+    """Revalidate production scenario evidence, source bytes, labels and current S0 occurrences."""
+    from curation.ground_truth.build import build_context
+    from curation.ground_truth.config import GroundTruthSettings
+    from curation.ground_truth.gold import scan_gold
+    from curation.ground_truth.production_ingestion import prepare_scenario_rows, validate_production_input
+    from curation.profile import thaw
+
+    if not scenario_ids or len(set(scenario_ids)) != len(scenario_ids):
+        raise FitInputError("production fit needs unique production scenarios")
+    digests: set[str] = set()
+    content_sides: dict[str, str] = {}
+    for sid in scenario_ids:
+        sc = load_scenario(store, sid)
+        if sc is None or sc.report.get("schema") != "production_scenario.v1":
+            raise FitInputError(f"scenario {sid!r} has no production provenance; dev inputs cannot be mixed")
+        report = sc.report
+        paths = report.get("manifest_paths")
+        hashes = report.get("production_provenance_digests")
+        snapshot = report.get("snapshot_id")
+        if not (
+            isinstance(paths, list)
+            and all(isinstance(p, str) for p in paths)
+            and isinstance(hashes, list)
+            and all(isinstance(h, str) for h in hashes)
+            and isinstance(snapshot, str)
+            and report.get("source_id") == sid
+            and sc.scenario.get("kind") == "gold_baseline"
+        ):
+            raise FitInputError(f"scenario {sid!r} has invalid production provenance")
+        valid = validate_production_input(
+            thaw(config.values),
+            manifest_paths=tuple(Path(p) for p in paths),
+            reviewed_digests=tuple(hashes),
+            project_root=project_root,
+            data_root=data_root,
+            source_id=sid,
+            snapshot_id=snapshot,
+        )
+        if report.get("manifests") != [m.canonical_bytes.decode("utf-8") for m in valid.manifests]:
+            raise FitInputError(f"scenario {sid!r} manifest bytes changed")
+        settings = GroundTruthSettings.from_config(config)
+        gold = scan_gold(valid.source_root, settings.exclude, settings.folder_mode)
+        context = build_context(settings, gold, project_root)
+        gold_files = {image.rel: image for folder in gold.folders for image in folder.images}
+        expected_rows, expected_files = prepare_scenario_rows(
+            valid, context.split, gold_files, seed=settings.seed
+        )
+        if (
+            sc.scenario.get("gold_fingerprint") != gold.fingerprint
+            or report.get("gold_fingerprint") != gold.fingerprint
+            or sc.scenario.get("config_hash") != settings.config_hash()
+            or sc.labels != expected_rows
+            or sc.files != expected_files
+        ):
+            raise FitInputError(f"scenario {sid!r} source, split or label binding changed")
+        rows = {occurrence(r): r for r in sc.labels}
+        source_files = files_by_occurrence(_read_files(store, sid))
+        if len(rows) != len(sc.labels) or len(rows) != len(valid.items):
+            raise FitInputError(f"scenario {sid!r} label occurrences do not match its manifest")
+        for item in valid.items:
+            key = (sid, item.relative_path)
+            current = source_files.get(key)
+            if current is None or current.get("content_id") != item.content_sha256:
+                raise FitInputError(f"scenario {sid!r} source {item.relative_path!r} differs from current S0")
+            if content_sides.setdefault(item.content_sha256, item.split) != item.split:
+                raise FitInputError("production content crosses the dev/test split across sources")
+        digests.update(valid.provenance_digests)
+    return tuple(sorted(digests))
 
 
 def embedding_identity(config: Any) -> dict[str, str]:
