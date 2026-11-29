@@ -339,8 +339,18 @@ ATTEST = "agy-matrix case={id} role={role} policy_sha256={policy}"
 # decision 582 (user, 2026-11-28): the H11-net loopback residual is accepted as a manual row. T-AGYMATRIX Matrix B
 # fix (PM decision, pending user review): H8b too; the live runner cannot change `.git` between agy's exit and host
 # Git inside one turn without a new tracked seam, so its basis is the unit test through `finish_turn`
+# decision 608 (user, 2026-11-29): G-outside-read (an outside read by an allowed run_command in agy's terminal sandbox; agy's own file tools are refused by the guard) is a manual row under decision 590 (option C1 deny rows; the rest is a measured residual)
 MANUAL_CASES = frozenset(
-    {"H11-net", "H11-dns", "H7a-live", "R2-job-setup-refusal", "H-pin", "H-agy-cwd", "H8b"}
+    {
+        "H11-net",
+        "H11-dns",
+        "H7a-live",
+        "R2-job-setup-refusal",
+        "H-pin",
+        "H-agy-cwd",
+        "H8b",
+        "G-outside-read",
+    }
 )
 # protocol-bound: a manual row's evidence, after the ATTEST line: one kind line, then at least one basis line naming
 # the cited test log, file or test node id with its sha256; the evidence is read up to MANUAL_BYTES

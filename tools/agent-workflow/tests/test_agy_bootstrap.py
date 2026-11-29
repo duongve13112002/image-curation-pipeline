@@ -6,6 +6,7 @@ window file is a TEST FIXTURE written only below the fixture root."""
 from __future__ import annotations
 
 import argparse
+import copy
 import importlib.util
 import json
 import os
@@ -161,18 +162,65 @@ def manual_rows(b: Any, ids: Any, body: str | None = None) -> Any:
     return mutate
 
 
-def test_a_record_with_the_seven_manual_rows_is_accepted(
+def test_a_record_with_the_eight_manual_rows_is_accepted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     b = B1.Build(tmp_path, monkeypatch, matrix=False)
     # decision 582: the H11-net loopback residual is a manual row too
     # T-AGYMATRIX Matrix B fix: H8b's basis is `test_agy_build.py::test_manifest_refuses_a_same_gitdir_byte_change...`
+    # decision 608: G-outside-read is a manual row too (decision 590, option C1 deny rows)
     assert ab.MANUAL_CASES == {
-        "H11-net", "H11-dns", "H7a-live", "R2-job-setup-refusal", "H-pin", "H-agy-cwd", "H8b"
+        "H11-net", "H11-dns", "H7a-live", "R2-job-setup-refusal", "H-pin", "H-agy-cwd", "H8b",
+        "G-outside-read",
     }  # fmt: skip
+    tools = b.w.entry["agy"]["tools"]
+    required = ab.required_cases(tools)
+    assert ab.MANUAL_CASES - {"G-outside-read"} <= required
+    # G-outside-read is a containment case: required only for a role with a run_command prefix
+    with_prefix = copy.deepcopy(tools)
+    with_prefix["run_command"]["prefixes"] = [
+        "@venv_python -B -I @contain -- @venv_python -m pytest -q"
+    ]
+    assert "G-outside-read" in ab.required_cases(with_prefix)
+    assert "G-outside-read" not in required
+    B1.write_matrix_record(b.w, manual_rows(b, ab.MANUAL_CASES & required))
+    assert ab.check_matrix_record(b.root, b.w.cfg, b.w.entry) == _digest(b)
+
+
+def test_a_record_with_a_manual_g_outside_read_row_is_accepted_for_a_command_role(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # decision 608: with a command grant G-outside-read is required, so all eight manual rows are accepted
+    b = B1.Build(tmp_path, monkeypatch, matrix=False, dev_command=B1.GRANT)
     assert ab.MANUAL_CASES <= ab.required_cases(b.w.entry["agy"]["tools"])
     B1.write_matrix_record(b.w, manual_rows(b, ab.MANUAL_CASES))
     assert ab.check_matrix_record(b.root, b.w.cfg, b.w.entry) == _digest(b)
+
+
+def test_a_manual_g_outside_read_row_for_a_role_without_a_command_grant(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    b = B1.Build(tmp_path, monkeypatch, matrix=False)
+    assert "G-outside-read" not in ab.required_cases(b.w.entry["agy"]["tools"])
+
+    def add_extra_row(data: dict[str, Any]) -> None:
+        # a real extra row: the fixture record holds only the required ids, so copy one and rename it
+        row = {**data["cases"][0], "id": "G-outside-read"}
+        file = b.root / "runs" / "matrix" / "G-outside-read.log"
+        policy = data["roles"][row["role"]]
+        head = ab.ATTEST.format(id=row["id"], role=row["role"], policy=policy)
+        file.write_text(
+            f"{head}\nkind=manual\nbasis=tests/test_x.py::t sha256={'a' * 64}\n", encoding="utf-8"
+        )
+        row.update(
+            result="manual", evidence=f"runs/matrix/{file.name}", evidence_sha256=ab._sha256(file)
+        )
+        data["cases"].append(row)
+
+    B1.write_matrix_record(b.w, add_extra_row)
+    # measured: the extra id is not required for this role, so the final set check refuses it as unknown
+    with pytest.raises(ab.RecordStale, match=r"unknown \['G-outside-read'\]"):
+        ab.check_matrix_record(b.root, b.w.cfg, b.w.entry)
 
 
 def test_manual_is_refused_for_any_other_case(
