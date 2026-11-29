@@ -18,11 +18,12 @@ precision_min: 0.99             # fit.vlm_precision_min.keyword of the kwrefit f
 confirm: point_estimate         # decision 566; the Wilson 95% interval is reported beside it
 interval_method: wilson
 interval_confidence: 0.95
-heldout_build_sha256: "sha256:9cee1094df3abbef7904d818c5f42a2c2ded7e4d2158c73530e871cc904b4679"  # sha256 of the raw label table bytes (.tmp/kwhc1/bind.py)
-heldout_label_table: data/e2elarge-kh2/label_table.parquet   # kh2, not kh: a first build attempt left a partial data/e2elarge-kh that could not be removed
-heldout_key_sha256: "sha256:fd45d886832d1a67221f3bc337938718bbc39c96023bd55c8a77e3079e3b8aa1"  # install.digest of scenario calk read from runs/kwhold/kh (.tmp/kwhc1/bind.py)
-question_count: 460  # frozen from the S7 pre-count queue (keyword requests of runs/kwhold/kh.yaml) before any answer existed: .tmp/kwhd/coverage.py, runs/kwhold/coverage.out
-question_sha256: "sha256:110f8ddb0082735152b146a0f76646eba73ed1c7dc67e5209a88ab6fce3c45f3"  # question_coverage() of the sorted ask_key list (460 distinct, no duplicate)
+# Decision 607 (option A): the 2,260-image calk cohort (data/e2elarge-kh2, scenario calk, 460 questions, key never read) is superseded by calk2.
+heldout_build_sha256: "sha256:255723bf5edd9db67c5dc7206192280b8630153a5aa5bcd81f6b4e113174e92b"  # sha256 of the raw label table bytes of data/e2elarge-kh3 (.tmp/kwhe1/bind.py)
+heldout_label_table: data/e2elarge-kh3/label_table.parquet   # scenario calk2 (pass --scenario calk2)
+heldout_key_sha256: "sha256:138bcb81866f7ebd10520e40d8df90bc5985ba19c4a46e257c97331017a3c6cc"  # install.digest of scenario calk2 read from runs/kwhold/kh2 (.tmp/kwhe1/bind.py)
+question_count: fit_from_collection  # freeze after collecting keyword questions, before reading answers (calk2: from the pre-count queue, as for calk)
+question_sha256: fit_from_collection  # SHA-256 of compact UTF-8 JSON sorted ask_key list, including duplicates
 calx_path: data/e2elarge-x
 exclusion_tables:
   main: {path: data/e2elarge/label_table.parquet, sha256: "sha256:1a8eb3c779b78d3a00989ef05b287e0874e3809f30b0a2caf7000f1c67bfe480"}  # sha256sum of the raw file
