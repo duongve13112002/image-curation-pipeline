@@ -55,6 +55,13 @@ def test_r6_1_three_recorded_presses_are_never_a_success_when_the_body_ends_befo
 ) -> None:
     forced: list[bool] = []
     real_force = main_mod._force
+    real_acknowledge = cancel.acknowledge
+
+    def acknowledge(count: int) -> None:
+        real_acknowledge(count)
+        if count == 2:
+            body = main_mod._pending
+            assert body is not None and body.ended.wait(WAIT_S)
 
     def force(notices: Any, restore: Any, body: Any, *, hard: bool) -> int:
         forced.append(body.ended.is_set())
@@ -69,10 +76,11 @@ def test_r6_1_three_recorded_presses_are_never_a_success_when_the_body_ends_befo
         return 0
 
     monkeypatch.setattr(main_mod, "_force", force)
+    monkeypatch.setattr(cancel, "acknowledge", acknowledge)
     previous = signal.getsignal(signal.SIGINT)
     code = main_mod._supervise(command, hard=False)
     assert code == main_mod.EXIT_FORCED  # never the body's 0
-    assert forced == [True]  # the forced route ran, on the wake-up the body's end caused
+    assert forced == [True]  # the third press was read only after the body ended
     assert signal.getsignal(signal.SIGINT) is previous
     assert main_mod.pending() is None  # the body had ended: nothing is left to clean up
 
