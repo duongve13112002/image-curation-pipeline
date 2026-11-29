@@ -23,9 +23,19 @@ Exit 4 in these score runs means recorded `not_run` stages or filters, not a suc
 ## Recall and quality
 
 - Smoke 3 retained [661 of 661 keyed keeps](../tasks/active/T-ROOTFREE-SMOKE.md#L32); its monitoring sample contained [20 items](../tasks/active/T-E2E-SMOKE-3.md#L98).
-- Before agent review, fitted held-out replay retained 7,791/7,791 correct keeps, with 0 wrong rejects (`runs/e2elarge/run-record.md` line 51, local run record, Git-ignored). After the final review, it retained 7,787/7,791 = 0.9995; 4 key-keep removals (`runs/e2elarge/run-record.md` line 128, local run record, Git-ignored). Those four are wrong by `expected_outcome`, while the tag key calls them correct removals; the second judge shares the verifier's provider family, a limitation of that review ([evidence](../tasks/active/T-E2EREV2.md#L34)).
+- Before agent review, fitted held-out replay retained 7,791/7,791 correct keeps, with 0 wrong rejects (`runs/e2elarge/run-record.md` line 51, local run record, Git-ignored). After the final review, it retained 7,787/7,791 = 0.9995; 4 key-keep removals (`runs/e2elarge/run-record.md` line 128, local run record, Git-ignored). This recall uses the answer key's `expected_outcome`, which counts those four removals as wrong; the tag key counts them as correct removals. The second judge shares the verifier's provider family, a limitation of that review ([evidence](../tasks/active/T-E2EREV2.md#L34)).
 - The held-out monitoring sample had 500 items (`runs/e2elarge/run-record.md` line 49, local run record, Git-ignored). Before review, [436/436 constructed off-topic images were kept with the wrong folder tag](../tasks/active/T-E2ELARGE.md#L70); this is a quality limitation of that configuration.
 - The removal audit sampled [153 of 306 removals before the last review](../tasks/active/T-E2EREV2.md#L35). It was measurement only; it did not change decisions. Unsure counts against agreement, and missing thumbnails made some reasons unmeasurable (audit (`runs/e2elarge/held2-audit-report.md` line 3, local audit report, Git-ignored)).
+
+Final held-out decision across all 10,045 label rows (`runs/e2elarge/run-record.md` lines 128–130, local run record, Git-ignored; `data/e2elarge-run/exports/latest.json` identifies the decide5 manifests). Shares are exact fractions; uncertain and awaiting-agreement rows overlap kept rows.
+
+| Outcome | Rows | Share of 10,045 |
+|---|---:|---:|
+| Kept | 9,734 | 9,734/10,045 |
+| Kept with `uncertain` (doubt kept) | 1,627 | 1,627/10,045 |
+| Sent to review (decision outcome) | 0 | 0/10,045 |
+| Removed | 311 | 311/10,045 |
+| Awaiting agreement (`second_judge`) | 27 | 27/10,045 |
 
 | Reason | Sampled / judged | Agree / disagree / unsure | Agreement; Wilson 95% |
 |---|---:|---:|---|
