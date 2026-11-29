@@ -708,3 +708,97 @@ Result: **83 of 83 records equal in every field, `diff -rq` of `shards/` and `re
 - `not_run`: coverage freeze, approval gate, paid smoke, collection, step E, S8/S9, tests (no source change). Noticed, not done: `runs/kwfix/kw-cal.yaml` still extends the removed `d1-cal.yaml` (not on this chain); the c-cal overlay's own B digits could not be read (see rebuild bullet 1).
 
 **Handoff (option A GPU, stopped at the pre-count).** Current status: chain rebuilt and proven equal; calk2 scored (S0-S5, probe) and routed on `runs/kwhold/kh2`; pre-count 40 questions, so the paid collection did not start. What was already done: rebuild and hash proof, score, 5-item check, plan route, pre-count. What the next agent must do: the PM/user decide what a 40-question collection is worth (option: collect those 40 for 40 calls and add them to the 460 of calk, giving 500 questions, still below `min_rows_at_cut: 1000`, so step E would still report `insufficient`) or choose another input with many several-keyword folders; nothing in this turn needs a rerun. What must not be repeated: do not rerun `score` or `route` on `kh2` (all shards committed); never read the calk or calk2 key before step E; do not raise the kh2 cap above 2,540.
+
+## Option A2 merged kind (code)
+
+### Step 0
+
+**Goal and finish:** R-001, R-004, R-007, R-011, R-013, R-030, R-031, R-037; decisions 79, 81, 570, 607, 613, 615. Add seeded, disjoint merged folders to the existing extras path; synthetic tests, fingerprint compatibility, 3–6 scratch mutants and scoped Ruff checks pass. No data build, stage, GPU, VLM, paid call, profile or Git write.
+
+**Source-verified answers:**
+- (a) No: `extras.py:393-407,463-485` sets own `true_tags` and calls `label_table.expectation`; `label_table.py:116-124,141-147` makes a BASE row's `expected_tags` *all* folder keywords, with no unknowns. `key_label_row` preserves them (`label_table.py:301-321`); `pairs.py:148-153,117-120,663-674` grades each keyword from that union, so all members would be present. Smallest scoped fix: in extras row construction for merged BASE rows set `expected_tags` to the image's own class only and `unknown_tags` empty, retaining known tags; add a test through `key_rows`/`truth_of`/`vlm_rows` for present and absent. No install or confirm change is needed for this correction. This is the brief's construction-label semantics, not evidence that an image cannot depict multiple classes.
+- (b) `cal_inputs.py:528-552` can read calls from multiple `fit.vlm_runs` data roots, but joins them to one loaded scenario's truth and concepts. Confirm CLI requires exactly one scenario (`vlm_confirm.py:620-626,640-641`); `verified_build` binds one scenario and build and `verify_installed_key` binds its key (`vlm_confirm.py:266-283,299-311,339-340`). Separate kh and new scenarios therefore cannot be pooled as one confirmation without changing provenance and cohort binding; the new root must independently reach 1,000 rows *at the cut* (`vlm_confirm.py:489-499`). A pooling redesign is outside this code-only builder goal; no confirm change proposed.
+- (c) Proposed `folders.merged` count and `merged_keywords_per_folder` k (integer >= 2; required when count > 0); validate divisibility and origins. Both absent means the kind was not requested, not an operational fallback: omit both from normalized digest input and leave the old plan path/order untouched. The absence marker is **protocol-bound** legacy schema compatibility, not a selected k or hidden deployment default; explicit merged requests require k, and malformed/partial declarations are refused. Preserve old bytes and digest with regression tests; `extras.py:143-155,186-192,359-390` currently requires exact keys and hashes normalized values.
+- (d) `layout.py:104-106,309-329` uses folder name itself as the sole keyword for `folder_name`, and joins keywords with the configured separator only for `text_file` or `csv`. Merged folders therefore select only those origins and refuse if neither has positive weight; no separator-bearing folder name.
+
+**Unknowns and failure modes:** Humanized class collisions, folder-name collisions and limited per-class surplus could prevent a disjoint valid plan; refuse clearly, never reuse an input or silently weaken the requested count. Misplaced rows must use the source image's own class, including when sourced from a merged folder. The floor counts answered rows at the cut, not planned questions. Preserve old serialized plan and fingerprint; no run proves a new corpus will meet the floor. The docs procedure is `tasks/active/T-E2ELARGE-cfg.md` (linked from `docs/execution.md:18`); verify its extras section before editing.
+
+**Questions (ranked; proposed answers for PM approval):** 1. Treat other merged members as absent construction labels even though class membership cannot exclude additional depicted objects? Proposed: yes, as explicitly requested; report this limit. 2. Pool kh with a different scenario? Proposed: no, keep current single-cohort provenance; new cohort must meet floor alone. 3. Legacy omission? Proposed: both keys absent means no merged kind; any requested merged count needs explicit k.
+
+**Plan:** 1. In progress: PM reviews Step 0 and explicit implementation authorization. 2. Validate optional legacy schema without changing old digest or streams; add seeded disjoint member selection, balanced own images, valid origins and source-class tags for misplaced rows. 3. Correct merged BASE key rows locally in the builder and document extras spec; test end-to-end truth, validation, old fingerprints and k=3. 4. Run named test sets through the limiter, 3–6 isolated scratch mutants with import-origin evidence, and Ruff once; record configuration audit, counts, limits and `not_run`.
+
+### Configuration impact
+
+Builder-only `ExtrasSpec` (`experiments/e2elarge/extras.py`), not `curation.profile.approval`: new `folders.merged` and `merged_keywords_per_folder`; existing `seed`, `own_per_folder`, `misplaced_per_folder`, `keyword_origin_shares`, base folder separator and description template affect the new path. Validate k, divisibility, disjoint availability and allowed origin; example and override/refusal tests required. Legacy key absence is a protocol-bound version marker as above. Model, provider, endpoint, device, resource budgets, concurrency, timeout, lifecycle and runtime profiles are unaffected; no external API or dependency is introduced. Full row-by-row audit follows implementation.
+
+**Status:** awaiting PM approval and the explicit `BẮT ĐẦU IMPLEMENTATION T-KWHOLD` command required by AGENTS.md. No code or tests run.
+
+## Worker completion
+
+- **Changes:** Appended Option A2 Step 0 and configuration impact to this task file only.
+- **Checks:** Inspected the builder, key, confirmation and layout source paths; verified the task-file diff has 24 insertions before this completion entry. Tests, mutants and lint are not run before approval.
+- **Cleanup:** No task scratch or processes were created; recall index was rebuilt as required by the brief.
+- **Remaining:** PM approval and explicit implementation command, then implementation, documentation, tests, mutants, lint and configuration audit.
+
+### Steps (approval follow-up)
+
+- Step 1: PM approved the plan and confirmed decision 568 supplies the implementation command; rulings 1–6 supersede the Step 0 proposals where different.
+- Step 2: Builder and initial synthetic checks drafted; next verify truth, legacy compatibility, refusal paths and formatter output.
+- Step 3: Initial named suite: 172 passed, 2 failed, both the same must-fix (`Stream` labels require strings); converted all new index labels to strings and added folded-keyword disjointness across merged folders. Targeted retest is queued through the limiter.
+- Step 4: Added the spec and single-cohort sizing guidance to `tasks/active/T-E2ELARGE-cfg.md`; next complete tests, mutants and audit.
+- Step 5: Named suites: 174 passed in 32.27 s after the Stream-label fix; scratch mutants killed 3/3. Original HEAD scratch import produced legacy plan SHA-256 `246347176c45cac42a2a5a82261984164ed14d1fb20c16da414df3f377154b46`, matched by the changed builder (1 passed).
+- Step 6: Added tests for seed, CSV/separator/template and zero count. The delta run could not set up any of its 3 tests: `PermissionError [WinError 5]` creating `.tmp/e2e/orvbop2d`; policy forbids retrying a denied operation. Those added assertions are unverified. Ruff check: `All checks passed!`; Ruff format: `2 files already formatted`.
+
+## Completion report (approval follow-up)
+
+**Work completed:** `experiments/e2elarge/extras.py` implements seeded merged folders, balanced member images, origin restriction, actual-class misplaced tags, merged own-key truth and summary counts. `experiments/e2elarge/test_extras.py` adds synthetic checks; `tasks/active/T-E2ELARGE-cfg.md` documents settings and single-cohort sizing. No confirmation, profile or source-package change.
+
+**Checks (unit):** project venv, `PYTHONNOUSERSITE=1`, `PYTHONDONTWRITEBYTECODE=1`, worktree `src` on `PYTHONPATH`, `TEMP`/`TMP` under `.tmp/t-kwhold-a2/tmp`; package origin was this worktree's `src/curation/__init__.py`. Through `test_slot.py -- python -m pytest -p no:cacheprovider -q` the four named files (`test_extras.py`, `test_extras_heldout.py`, `test_extras_fingerprint.py`, `tests/fit/test_kwhold_confirm.py`) first yielded 172 passed / 2 failed (both integer Stream labels), then 174 passed in 32.27 s after fixing them. The subsequent legacy-snapshot delta passed 1/1. Three separate scratch-copy mutant pytest runs: 3 killed / 3; each printed the scratch `extras.py` import origin. A final 3-test delta run errored at fixture setup as above; no assertions executed. Last commands `ruff check experiments/e2elarge/extras.py experiments/e2elarge/test_extras.py` -> `All checks passed!`; `ruff format --check` on those files -> `2 files already formatted`.
+
+**Research evidence:** project-owned behavior, source-verified: `src/curation/ground_truth/rng.py:23,43` Stream labels are strings; `experiments/e2elarge/label_table.py:116-147,301-321` and `src/curation/fit/pairs.py:117-120,148-153,663-674` key truth; `experiments/e2elarge/layout.py:309-329` metadata writer; `src/curation/fit/vlm_confirm.py:266-283,299-311,640-641` one-cohort binding. No new external API.
+
+### Configuration audit (approval follow-up)
+
+| Operational value or behavior | Validated configuration path | Validation | Example/profile | Override / refusal evidence | Retained-literal class |
+|---|---|---|---|---|---|
+| Merged count | extras `folders.merged` | paired, integer >= 1; shortage refused | `tasks/active/T-E2ELARGE-cfg.md` | `test_merged_plan_and_key_truth`, `test_merged_three_and_refusals`; zero-count assertion added but not run | configurable |
+| Members per folder | extras `merged_keywords_per_folder` | paired, integer >= 2; own count divisible | same doc | `test_merged_three_and_refusals` k=3, bad k, missing pair, nondivisible and shortage passed before final test-only additions | configurable |
+| Omitted merged keys | extras schema | both absent selects legacy protocol; one absent refused | existing specs | `test_legacy_spec_digest_is_unchanged` passed against HEAD plan snapshot and digest; partial-pair refusal passed | protocol-bound |
+| Origin selection | extras `keyword_origin_shares` | positive text or CSV share required; renormalize | same doc | text override and all-folder-name refusal passed; new CSV override assertion not run | configurable |
+| Seed and own/misplaced counts | extras `seed`, `own_per_folder`, `misplaced_per_folder` | existing integer validators, plus divisibility and available pools | existing extras specs | existing `test_non_default_override_changes_the_plan`, missing-key/refusal suite and merged balance passed; new seed override assertion not run | configurable |
+| Separator and description | base `layout.folder_source.keyword_separator`, `description_template` | existing corpus schema and writer | existing corpus spec | new merged CSV separator/template assertion not run after fixture permission denial | configurable; incomplete evidence |
+| Own-class truth and naming | construction schema and seeded `Stream` | own tag only; unknown empty; generated name token length is artifact convention | documented construction semantics | `test_merged_plan_and_key_truth` and truth mutant passed/killed | protocol-bound / artifact-bound |
+
+**Limits:** Source sets are single-label; a member image may depict another member, yielding unknown label noise (not measured; decision 613); the run must check five merged-folder images. No measured question yield or assurance of 1,000 at the cut. The two ignored held-out spec files were not executed; legacy compatibility is proven on a synthetic pre-change plan and digest only. No data build, stages, GPU, VLM, paid calls, profile/config/digest-pin sweeps or Git writes (`not_run`: out of scope or not applicable). The initial recursive documentation search encountered an access-denied `.secrets` path; no secret contents were read, and no retry was made. The final fixture access denial and a subsequent failure to create the cleanup script mean task scratch cleanup is unconfirmed; do not retry denied operations in this session.
+
+## Handoff (approval follow-up)
+
+- **Current status:** BLOCKED on denied fixture/scratch access; final added assertions and complete configuration audit evidence remain unverified.
+- **What was already done:** Builder code passed the named 174-test set; 3/3 mutants killed; synthetic pre-change legacy plan and digest match; Ruff clean.
+- **What the next agent must do:** Resolve fixture/scratch permissions, run the last merged/legacy delta assertions, complete audit evidence and clean only owned scratch without traversing links; review the final diff. PM handles the pre-existing `.secrets/README.md` status without this worker inspecting it.
+- **What must not be repeated:** Do not build held-out data, run GPU/stages or spend calls; do not rerun passed checks on unchanged bytes without a reason; no Git write by worker.
+
+## Worker completion (approval follow-up)
+
+- **Changes:** Builder, synthetic tests, spec procedure and this append-only report.
+- **Checks:** 174 passed; three mutants killed; legacy baseline 1 passed; final test delta 3 setup errors; Ruff clean.
+- **Cleanup:** Scratch removal unconfirmed after access-related failures; no process started by this task remains running.
+- **Remaining:** Resolve permission failure, run unverified assertions, complete audit and review; PM owns delivery.
+
+## Worker completion
+
+- [x] **Changes:** Merged-folder builder, synthetic tests, spec guidance and task report.
+- [x] **Checks:** 174 passed before the last test additions; three mutants killed; legacy snapshot passed; final delta had three fixture setup errors; Ruff clean.
+- [x] **Cleanup:** No owned process remains; task scratch cleanup is unconfirmed after a failed cleanup-script write.
+- [x] **Remaining:** Resolve fixture permissions, run the unverified assertions, complete the audit and review, and clean owned scratch; PM owns Git delivery.
+
+### PM host run (final bytes; the worker's fixture permission denial does not apply on the host)
+
+- `.tmp/pm-scripts/kwmg1_tests.ps1` (project venv, worktree `src;.` on `PYTHONPATH`, basetemp `<worktree>/.tmp/b`, removed after) through `test_slot.py`, `-n 2`: `experiments/e2elarge/test_extras.py test_extras_heldout.py test_extras_fingerprint.py tests/fit/test_kwhold_confirm.py` = **174 passed in 37.72 s**, including the three new tests `test_merged_plan_and_key_truth`, `test_merged_three_and_refusals`, `test_legacy_spec_digest_is_unchanged` with the final assertions (seed, CSV, separator, template, zero count). `ruff check` on both changed files: `All checks passed!`; `ruff format --check`: `2 files already formatted`. The audit rows marked "not run" above are covered by this run.
+
+### Review of the merged kind (Codex `codex-review`; recorded by the PM: the role hook blocked the reviewer's edit and its pytest setup)
+
+- Verdict FAIL with two P2; source review otherwise confirmed own-class-only truth, donor exclusion for merged hosts, seeded selection, the refusals and legacy digest omission. Reviewer pytest and mutants `not_run`.
+- **A2-1:** a member class whose humanized name contains the configured `keyword_separator` would be split by the metadata reader (`layout.py:326`, `src/curation/concepts/discover.py:716`), so its own images would be graded absent. **PM classification (decision 613): accepted Limit, measured impact 0 for this run:** the separator is `|` (`runs/kwhold/corpus.base.kwhold.yaml:72,81`) and the class names are dataset folder names, which cannot contain `|` on Windows; the run step also counts members whose keyword contains the separator and stops if the count is above 0.
+- **A2-2:** folded keyword disjointness is enforced among merged folders but not between a merged member and a plain folder chosen later (`extras.py:383`), so `red fox` and `RED FOX` could land in two folders. **PM classification: accepted Limit, impact measured on the real plan:** the run step counts folded keyword collisions across all folders of the dry plan before the build and stops if the count is above 0 (then a fix round is a must-fix).
+- PM acceptance: merged with both limits and their run-time checks.
