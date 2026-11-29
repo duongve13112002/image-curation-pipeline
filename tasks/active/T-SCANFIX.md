@@ -201,3 +201,79 @@ An unclassified runtime literal, ignored configured field, hidden material defau
 - [x] **Cleanup:** No waiter remains. Removed named scratch copies, red/delta basetemps and mypy caches; `.tmp/b` removal stopped at Windows access denied and was not retried. Small cited probe and log retained.
 - [x] **Remaining:** Investigate five review teardown failures, arrange authorized mutation tests, remove residual `.tmp/b`, and obtain independent review.
 
+## Fix round 1
+
+### Step 0
+- Unknowns: relation blocking and direct-parent displacement interact for own and extra concepts; hash-pin and test import coverage must be measured; scratch mutants must import the mutated module.
+- Questions: none; decision 624 approves this scope.
+- Plan: audit both displacement paths; add red-first regressions; fix and check affected tests, pins, mutants and static checks. Finish with evidence and configuration audit.
+- Classification: lost own or extra tags is a must-fix under R-001; the two explicitly requested P3 gaps are tests, not independent runtime fixes.
+
+### Configuration impact
+- Existing `concepts.add_parent_tag` and `concepts.max_tags` in decision settings and example profiles continue to govern tags; no key, validation, deployment, resource or lifecycle change.
+
+### Research and root-cause class audit
+- Review 1 and `.tmp/scfxrv1/probe.py` use real `TreeRelations` and `decide`: eligible candidates include confirmed but relation-blocked children. `_compose` computes `parents_of_present` before blocking, so both own parents and extra parents can be dropped for children that never survive. The same set also suppresses an extra parent ranked above its child. Parent-child pairs must be compatible during selection, followed by displacement based on kept direct children; render tags and count extras only after displacement. Related pairs still block by order; no transitive inference. Source: `policy.py` at 96dfc2c8, S8 policy doc and reviewer mutant notes (source-verified; no external API claim).
+- Pin choice: `decisions.policy.v11` is unmerged and has not shipped; its existing version already identifies this final behavior, so no v12 bump. Digest pins need no change if the salt remains v11.
+- Red on 96dfc2c8 through `test_slot.py`: 2 failed, 2 passed; both own and extra parent cases failed at `tests/decision/test_s8_policy.py:328` because `Feline` was missing. The two requested gap tests passed on the original code, as expected.
+- Selection now permits direct parent-child pairs, blocks related candidates in order, and only then displaces parents of kept children; tag generation and extra counts use survivors. S8 wording and both regression modules updated. The affected-suite run is in progress; targeted scratch mutants and final checks remain.
+- Static checks: Ruff `All checks passed!`; Ruff format `3 files already formatted`; mypy `Success: no issues found in 3 source files`. An earlier mypy run found a reused loop variable type; renamed before this clean run. Scoped `git diff --check` passed.
+- Green unit/contract batch through `test_slot.py`: 834 passed in 601.45s; `tests/decision`, `tests/flags`, direct importers and relevant digest suites included. No profile/schema/settings changes; config sweep, profile importers and `test_config_key_effect.py` were excluded as instructed, except `test_t032_fix1_identity.py` which directly imports policy.
+- Mutant batch was started through the limiter with scratch-only module substitutions and import-origin assertions, but the tool cell produced no result for several minutes and was terminated; M4, M9 and new mutant are **not_run / unconfirmed**, not claimed killed. Process termination cannot be independently established from that tool result; the next agent must check the owned waiter before running mutants.
+
+### Configuration audit (fix round 1)
+| Operational value or behavior | Validated configuration path | Validation | Example/profile | Override and refusal tests | Literal class |
+|---|---|---|---|---|---|
+| Parent inclusion and tag cap | `concepts.add_parent_tag`, `concepts.max_tags` in decision settings/profile | existing boolean and optional bounded integer validation | `configs/curation.example.yaml` | `test_max_tags_caps_the_list_and_parent_tag_is_added_only_when_configured`; `test_a_bad_value_is_refused_with_its_key`, `test_a_missing_key_is_refused_and_never_defaulted` (834-pass batch) | configurable; relation labels protocol-bound |
+| Policy digest version | stage code version `decisions.policy.v11` | immutable code identity; v11 is unmerged | stage digest pins | existing S8 stage and settings digest tests in green batch | artifact-bound |
+
+### Fix round 1 handoff
+- **Work completed:** corrected parent displacement after selection; added own/extra blocked-child, ranked extra parent and classifier-explicit regressions; updated S8 wording.
+- **Research evidence:** review and real-tree probe, reviewer mutant notes, policy source and S8 documentation at 96dfc2c8, source-verified; no external API claim.
+- **Important changes and reasons:** v11 already covers the unmerged behavior; no new version or profile key. No GPU, paid call or apply execution.
+- **Problems, risks and remaining work:** mutants unconfirmed and terminated tool cell did not prove waiter teardown; independent review remains required. No known-content hash or CSAM screening exists (R-009).
+- **Current status:** TESTING, incomplete mutation evidence.
+- **What was already done:** red 2 failed / 2 passed, green 834 passed, static checks clean, class audit and configuration row above.
+- **What the next agent must do:** verify the owned mutant waiter has exited; run M4-equivalent, M9 and a fixed-line mutant through the limiter on isolated source, prove module origin, and independently review.
+- **What must not be repeated:** do not rerun the 834-test batch on unchanged bytes, claim mutants killed, touch another worker's locks or processes, or access secrets.
+- **Noticed, not done:** pre-existing deleted denied-path README; outside scope.
+
+## Worker completion
+
+- **Changes:** Fixed kept-child displacement for own and extra parents; added the requested policy and NSFW regression tests and updated S8 documentation. Retained unmerged `decisions.policy.v11`.
+- **Checks:** Red 2 failed and 2 passed; green 834 passed; Ruff and format passed; mypy passed on three changed Python files; scoped diff check passed.
+- **Cleanup:** No commit; scratch mutant files remain because the terminated tool cell did not establish whether its owned child waiter exited. No other worker's locks or processes touched.
+- **Remaining:** Verify the owned waiter has exited; run M4-equivalent, M9 and a fixed-line mutant with import-origin evidence; obtain independent review. Mutant results and waiter teardown are unconfirmed.
+
+## Review 1 (Claude)
+
+**Step 0 (read-only, continued):** unknowns: whether production S6 even passes a relation provider (it does not: `cli/compose.py:844` `relations=None`, so C2's S6 change only affects an injected provider); whether the lifecycle failures reproduce outside the implementer's sandbox; whether a related-blocked child can strand the own parent. No questions needed.
+
+**Verdict: FAIL (one proven P2; fix is about 10 lines; C1 and C3 are correct, C3 has two test gaps).**
+
+### Findings
+- **P2 `src/curation/decision/policy.py:443-445`** (C2): the own parent is displaced when a child merely is *present* (`parents_of_present` is built from `eligible`), not when the child is actually *kept*. A kept earlier candidate that is `related` to the child blocks the child in the loop (`allowed_together`), so the own concept and the child are both lost. Repro (`.tmp/scfxrv1/probe.py`, real `TreeRelations` + `decide`, `report.txt`): own CAT, DOG child of CAT, BIRD related to DOG ranked first, all confirmed. Observed tags come from BIRD alone (`Bird`, `cat`-spelled `Cat`; DOG and CAT's own keyword `Feline` absent). Before `ccaf08ad` the result was Cat, Feline, Bird (own kept, DOG blocked by CAT). Expected: the own concept keeps its tags unless its child really enters the tags. Minimal fix: compose in the existing order, treat a parent-child pair as compatible while building `kept`, then drop from `kept` every concept that is the direct parent of another kept concept (and give tags afterwards); or when a present child is skipped by `allowed_together`, restore its parent. Add a test with the related blocker ranked first.
+- **P3 `tests/decision/test_s8_policy.py`** mutant M4 survived: no test ranks an extra *parent* above its extra *child* (without the `cc in parents_of_present` check the parent is kept and the child blocked). Add that ordering.
+- **P3 `tests/flags/test_s5_filters.py`** mutant M9 survived (`elif target == "none" and suggestive` widened to `elif suggestive`): no test has classifier explicit plus NudeNet at suggestive only, fitted cuts; the mutant would lower explicit to suggestive. Add that case (expected: `nsfw_explicit` row, review).
+- **P3 (note, no fix):** with `concepts.add_parent_tag: false`, a displaced own parent's tags (the user's folder label) are absent from the tags by design of the tree rule; recorded as intended in S8 doc, not a defect.
+- **P3 (note):** S6 production never receives a relation provider, so `router.v4` invalidates S6 caches without changing any production output; harmless.
+
+### Pre-mortem (3-5 ways to fail, coverage)
+1. C2 unconfirmed child displaces parent: covered (`test_unconfirmed_child_does_not_displace_parent`).
+2. C2 transitive child displaces grandparent: covered (`test_tree_does_not_infer_a_grandparent_relation`); contradicted/cyclic labels: covered, plus my probe B (3-cycle of parent labels keeps all, no loss).
+3. C2 present-but-blocked child strands the parent: **not covered, defect F1.**
+4. C3 one detector alone rejects / sentinel cut acts: covered (`..._unfitted_nudenet_cuts_do_not_lift_the_reject_cap`, `..._requires_fitted_per_image_detector_agreement`, `..._without_classifier_is_uncertain`; M7, M8, M10 killed). S8 counts an S5 `nsfw_explicit` reject as two signals only when `reject_requires_two_models`, so no change needed there. Gap: M9 (above). Per-image vs per-cluster: scores are indexed by node, `dense()` fills NaN (a missing detector score compares false), no cluster mix-up found.
+5. C1 shipped or example profile refused: all four shipped profiles set 20 or 500 (`rg monitor_sample_max configs`); no null anywhere; test `test_monitor_cap_rejects_invalid_profile_values` plus refusals pass (M11, M12 killed). Validation-only change: no stage hash scope reads the cap (`profile/reads.py:320` RX), so no salt is required.
+
+### Pins and audit
+`router.v3->v4`, `decisions.policy.v10->v11`, `flags.v4->v5` all bump on the changed behaviour (diff-verified); the profile schema is regenerated for C1. Configuration audit rows are consistent with the code; nudenet cuts stay `fit_from_gt` sentinels in the example profile, so default behaviour is unchanged. Docs (S5, S6, S8, execution, implementation-notes) match the code.
+
+### Targeted mutants (batched slot run, scratch copies under `.tmp/scfxrv1/m*`, removed after; report `.tmp/scfxrv1/report2.txt`)
+12 run, **9 killed, 3 survived**: M1, M2, M3, M6, M7, M8, M10, M11, M12 killed; M4 and M9 survived (gaps above); M5 (own child no longer displaces an extra parent) survived and is equivalent, because the own child is kept first and `allowed_together` already blocks the parent. A first attempt (`report.txt`, rc=4) was my own driver error (backslash path in `-o pythonpath`); rerun with forward slashes loaded the mutants (origin line checked).
+
+### Five lifecycle tests
+Run alone on committed bytes through the slot: **5 passed in 8s** (`.tmp/scfxrv1/report.txt`). They do not fail outside the implementer's sandbox, so they are not a defect of this change; the PM lead (sandbox denies process inspection) fits. Not run on main (no failure to classify).
+
+### not_run
+Broad suite (instructed), GPU, paid calls, `apply --execute`, main-checkout comparison of lifecycle tests (they passed).
+

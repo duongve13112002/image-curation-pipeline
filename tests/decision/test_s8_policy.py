@@ -308,6 +308,42 @@ def test_unconfirmed_child_does_not_displace_parent() -> None:
     assert decide(facts(r), policy(relations=Related())).tags == ("Cat", "Feline")
 
 
+@pytest.mark.parametrize("parent_is_own", [True, False])
+def test_blocked_child_does_not_displace_parent(parent_is_own: bool) -> None:
+    from curation.concepts.tree.relations import Decision as TreeDecision
+    from curation.decision.bind import TreeRelations
+    from curation.decision.inputs import SourceRelations
+
+    decisions = {(0, 1): TreeDecision("parent", "user"), (1, 2): TreeDecision("related", "user")}
+    relations = TreeRelations({"a": SourceRelations(decisions, 4, "d")})
+    candidates = [(2, 0.95), (1, 0.9)] if parent_is_own else [(0, 0.99), (2, 0.95), (1, 0.9)]
+    r = route(
+        "present",
+        own=0 if parent_is_own else 3,
+        candidates=tuple(CandidateFact("a", ordinal, score, "topk") for ordinal, score in candidates),
+        asked=frozenset(ask("candidate", ("a", ordinal)) for ordinal, _ in candidates),
+        answers={ask("candidate", ("a", ordinal)): ok(score) for ordinal, score in candidates},
+    )
+    tags = decide(facts(r), policy(relations=relations)).tags
+    assert "Feline" in tags and "Bird" in tags and "Dog" not in tags
+
+
+def test_extra_parent_ranked_above_child_is_displaced() -> None:
+    from curation.concepts.tree.relations import Decision as TreeDecision
+    from curation.decision.bind import TreeRelations
+    from curation.decision.inputs import SourceRelations
+
+    relations = TreeRelations({"a": SourceRelations({(0, 1): TreeDecision("parent", "user")}, 4, "d")})
+    r = route(
+        "present",
+        own=3,
+        candidates=(CandidateFact("a", 0, 0.95, "topk"), CandidateFact("a", 1, 0.9, "topk")),
+        asked=frozenset({ask("candidate", CAT), ask("candidate", DOG)}),
+        answers={ask("candidate", CAT): ok(0.95), ask("candidate", DOG): ok(0.9)},
+    )
+    assert decide(facts(r), policy(relations=relations)).tags == ("Fish", "Dog")
+
+
 def test_tree_direct_child_displaces_own_parent() -> None:
     from curation.concepts.tree.relations import Decision as TreeDecision
     from curation.decision.bind import TreeRelations

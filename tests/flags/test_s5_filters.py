@@ -307,6 +307,14 @@ def test_s5_nudenet_suggestive_and_unfitted_cut(root: Path, cuts: dict[str, Any]
     assert not any(r.node == 0 for r in compute_flags(only(held, "nsfw"), x).rows)
 
 
+def test_s5_suggestive_detector_does_not_lower_explicit_classifier(root: Path) -> None:
+    x = s5_inputs(nsfw_images())
+    x.scores["nudenet_suggestive"] = ScoreColumn(np.array([3]), np.array([0.6]), [None], "repo/nudenet@rev:0")
+    s = s5_settings(root, **{"filters.nsfw.nudenet_cuts": {"suggestive": 0.4, "explicit": 0.7}})
+    row = next(r for r in compute_flags(only(s, "nsfw"), x).rows if r.node == 3)
+    assert (row.flag, row.action) == ("nsfw_explicit", "review")
+
+
 def test_s5_nudenet_without_classifier_is_uncertain(root: Path) -> None:
     x = s5_inputs(nsfw_images())
     del x.scores["nsfw_level"]
