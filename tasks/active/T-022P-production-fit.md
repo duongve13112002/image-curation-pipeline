@@ -1,5 +1,51 @@
 # T-022P Production-origin fit — Step 0 design
 
+## Review 5 (Claude, delta)
+
+PASS with findings: P2 keyword labels or exclusions on nonrepresentative duplicate copies can fail production calibration; P3 VLM counters include skipped duplicates or retain zero keys, and a sole null-outcome row is miscounted as a duplicate. Gold behavior and per-fit representative selection were confirmed. Concept-label input was not probed.
+
+## Fix round 4
+
+### Step 0
+
+- **Unknowns:** Exact keyword/exclusion identities and refusal ordering; concept and other label inputs; which evidence hashes cover counters; VLM discarded-call counter semantics.
+- **Questions:** None blocking; the PM-approved extra round is reversible and the branch cannot be merged without the user's agreement.
+- **Plan:** (1) In progress: audit label joins and add red tests. (2) Filter production-only nonrepresentatives and correct counters. (3) Run scoped tests, mutants, static checks, hash audit and handoff.
+- **Finish line:** Review reproductions pass without altering gold counters; evidence, review limitations and branch status are recorded (R-004, R-007, R-001, R-005).
+- **Configuration impact:** No settings, profiles, model/provider, paths, resources, concurrency, timeouts or lifecycle changes; existing occurrence identities, label provenance and counter names are protocol inputs/outputs.
+- **Classification:** P2 is a must-fix because it blocks the fit; P3 counters are explicitly assigned by the user. The extra round is PM decision pending user review, and the branch must not be merged until the user agrees.
+- **Research:** Review and `test_probe2.py` are direct source-verified repros; `keyword_verdicts` validates the occurrence, content and keyword before assigning values. `concept_labels` validates against full-build `truth_of` before filtering and the top-level production gate refuses concept/keyword external labels; the direct loader accepts them. User verdict and VLM exclusion files are refused in production. `run.py` hashes pairs/rows and selected label provenance, not `calibration` counters; `evidence.py` embeds `info` in `fit_result.json` and hashes rendered markdown, so record/pin scope requires explicit validation.
+
+**Progress 1:** Red on `52c0acdf`, `.tmp/pfitg3/run4.log`: keyword duplicate/exclusion cases fail at `test_fit_keyword_labels.py:648`; sole null counter fails at `:662`; VLM counter case fails at `:688` (5 failed, 1 passed). Next: apply production-only filtering with identity validation retained.
+
+**Progress 2:** Production keyword labels and exclusions now skip verified nonrepresentative occurrences; VLM calls are counted after representative filtering; null outcomes use `unknown_or_partial`. Focused limiter run: 6 passed. Ruff `All checks passed!`; format `2 files already formatted`; mypy `Success: no issues found in 2 source files`. The green batch and mutants are running. Hash audit: calibration counters are not in the router/VLM input digests (`run.py:256-286`), and `report_sha256` hashes markdown, not JSON; however `FitResult.data` can embed `info` in the hashed shard output record (`run.py:183-191`, `result.py:103-120`), so digest-pin suites are required. The driver includes the S4 pin; remaining fit/ground-truth pin suites must also run.
+
+**Progress 3:** Initial broad batch `575 passed`, two mutants killed. Self-review found that a keyword row without any elected representative was also being called a duplicate; it now falls through to the existing `keyword_without_gold_truth` exclusion counter, with a regression assertion. The same background script was invoked again because the runtime bytes changed; its final run adds the remaining digest-pin suites and repeats the two mutants. This second invocation is a deviation from the brief's one-invocation request. Ruff `All checks passed!`; format `2 files already formatted`; mypy `Success: no issues found in 2 source files`.
+
+### Configuration audit — round 4
+
+| Behavior | Configuration / validation / example | Override and refusal or exclusion evidence | Literal class |
+|---|---|---|---|
+| Keyword labels and exclusions | Existing occurrence/content identities and gold keyword truth; no profile key | `test_production_keyword_duplicate_occurrences_are_skipped` covers representative, duplicate, both and exclusion; stale identity remains subject to existing validation; keyword mutant killed | protocol-bound |
+| Sole unlabelled occurrence | Existing manifest outcome and decoded content | `test_production_sole_null_outcome_is_not_a_duplicate` checks `unknown_or_partial` and `keyword_without_gold_truth`, with no duplicate count | protocol-bound |
+| VLM counters | Existing call/occurrence identity and per-run counts | `test_production_vlm_counts_exclude_nonrepresentative_calls` checks no-raw, unknown, missing-concept and zero-key behavior; VLM mutant killed | protocol-bound |
+| Gold path | Existing gold labels and calls | Filtering is guarded by `production`; gold tests in final batch and round-3 gold ordering regression passed | protocol-bound |
+| Other label inputs | Production restrictions in `run.py:129-143,474-480` | Top-level production fit refuses external concept labels, keyword labels, silver and benchmarks; direct-loader concept limitation remains below | protocol-bound; direct-call limitation |
+
+No profile, schema, model, provider, path, threshold, endpoint, resource, concurrency, timeout or lifecycle setting changed. New literals are existing protocol fields/counter names; fixtures are test-only. Configs sweep and profile-importer sweep were not triggered (no contract, schema, example or profile changed). Router/VLM input digests do not include these `info.calibration` counters (`run.py:256-286`), but `FitResult.data` can embed them in the checksummed shard output (`run.py:183-191`, `result.py:103-120`, `storage/base.py:38`); digest-pin suites were run. `report_sha256` covers markdown bytes, not the JSON record (`evidence.py:407`).
+
+### Completion report and handoff — round 4
+
+- **Work completed:** `cal_inputs.py` skips/counts verified nonrepresentative keyword labels and exclusions before joining, filters production VLM calls before counting, and uses existing unknown counters for content with no elected representative. The new tests reproduce both findings; gold branches remain unchanged.
+- **Results (unit/synthetic):** `.tmp/pfitg3/run4.py` invoked `D:/Project_github/image-curation-pipeline/.venv/Scripts/python.exe -B tools/agent-workflow/test_slot.py -- D:/Project_github/image-curation-pipeline/.venv/Scripts/python.exe -m pytest -p no:cacheprovider <tests> -q -rf --basetemp=.tmp/b`. Final-byte batch including all direct importers, named suites and digest pins: **630 passed in 106.25s**; two scratch-source mutants killed. Red on 52c0acdf: keyword duplicate/exclusion `test_fit_keyword_labels.py:648` (three cases), null counter `:662`, VLM counter `:688`; 5 failed, 1 passed. Full test list, origins and logs: `.tmp/pfitg3/run4.log`; mutant definitions `.tmp/pfitg3/mutations4.json`.
+- **Static checks and cleanup:** Ruff `All checks passed!`; `ruff format --check` `2 files already formatted`; mypy `Success: no issues found in 2 source files`; `git diff --check` exit 0. Dev overlay SHA-256 `1b74e25198989c328486f9abde6a1e88f48994636cfbb4556882501134a491e5`. Both owned drivers and awaited children exited; mutant copies and marker files removed; cited scripts/logs and prior test/mypy caches remain.
+- **Label class audit:** Direct-loader `concept_labels` validation calls `truth_of` on the full build before checking each occurrence (`ground_truth/concept_pairs.py:153-179`); different-folder duplicate truth can be dropped and yield an identity refusal, the same class of direct-loader limitation. This is source-verified, not experimentally probed. The public production fit refuses concept and keyword external labels before the loader (`run.py:129-143,474-480`); production user-verdict and VLM-exclusion files are also refused. `router_pairs` only applies agent concept verdicts to candidate negatives, which production does not create. **Noticed, not done:** decide whether the unsupported direct-loader concept-label case should be guarded or made representative-aware; do not treat it as tested.
+- **Risks / not_run:** Extra fix round is **PM decision pending user review**: no merge until the user agrees. Independent review, GPU, paid calls, user data, network and `apply --execute` `not_run`; no commit or push. The same background script was invoked twice because the no-representative counter edge was corrected after the first green; final-byte results and both mutants are from the second invocation. Prior implementation-note wording remains outside this task's scope.
+- **Current status:** REVIEWING; direct-loader concept-label limitation pending PM review, branch not mergeable until user agreement.
+- **What was already done:** Red tests, final-byte suite and digest pins, two killed mutants, static checks, overlay digest and class audit above.
+- **What the next agent must do:** Review the delta, assess the direct-loader concept-label limitation and seek the user's agreement to the extra round before any merge.
+- **What must not be repeated:** Do not turn excluded copies into negatives, drop stale-identity refusals, count a sole unlabelled item as a duplicate, or treat the first green as final-byte evidence.
+
 ## Review 4 (Claude, delta)
 
 PASS with findings: P2 gold duplicate counting regressed; P3 calibration resolves conflicting duplicate truth before selection; P3 representative selection ignores each fit's eligibility. All three are explicitly assigned for this round; the P2 is a must-fix and the P3 fixes are user-directed.
@@ -135,10 +181,10 @@ No model, provider, profile, threshold, endpoint, path, resource, worker or life
 
 ## Worker completion
 
-- [x] **Changes:** Gold VLM processing restored to run-by-run order; production collection and representative choice retained.
-- [x] **Checks:** Final synthetic batch 500 passed; two mutants killed; Ruff, format and mypy passed; red line and overlay digest above.
-- [x] **Cleanup:** Driver and awaited children exited; mutant copies and markers removed. Cited scripts, logs and prior test/mypy caches remain.
-- [x] **Remaining:** Independent review; stale implementation-note wording is outside this turn's authorized scope. No commit was made.
+- [x] **Changes:** Production keyword duplicate filtering and calibration counters corrected; non-production flow retained.
+- [x] **Checks:** Final batch 630 passed; two mutants killed; Ruff, format and mypy passed; red lines and overlay digest above.
+- [x] **Cleanup:** Drivers and awaited children exited; mutant copies and markers removed. Cited scripts, logs and prior test/mypy caches remain.
+- [x] **Remaining:** Review the direct-loader concept-label limitation and final delta; user agreement required before merge. No commit was made.
 
 ## Review 3 (Claude, delta)
 

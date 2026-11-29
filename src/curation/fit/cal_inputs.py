@@ -417,6 +417,7 @@ def load_cal_inputs(
     for sid in live:
         labels = loaded[sid].labels
         excluded = 0
+        unlabelled = 0
         if production:
             by_occ = files_by_occurrence(files[sid])
             selected = []
@@ -430,7 +431,10 @@ def load_cal_inputs(
                     and file.get("content_id") is not None
                 ):
                     if representatives.get(file["content_id"]) != key:
-                        excluded += 1
+                        if file["content_id"] in representatives:
+                            excluded += 1
+                        else:
+                            unlabelled += 1
                         continue
                 selected.append(row)
             labels = selected
@@ -438,6 +442,8 @@ def load_cal_inputs(
         if production:
             if excluded:
                 counts["duplicate_excluded"] = excluded
+            if unlabelled:
+                counts["unknown_or_partial"] = unlabelled
         info["calibration"]["truth"][sid] = counts
     data = CalData(info=info)
     data.folders = {(sid, content): item.folder for sid in live for content, item in truth[sid].items()}
@@ -577,7 +583,7 @@ def load_cal_inputs(
                 )
                 if (own_score and concept_label is not None) or keyword_label:
                     usable_router.add(key)
-            truth, _ = _production_truth_for_fit(scenario_rows, candidates, usable_router)
+            truth, router_reps = _production_truth_for_fit(scenario_rows, candidates, usable_router)
             data.folders = {
                 (sid, content): item.folder for sid in live for content, item in truth[sid].items()
             }
@@ -587,9 +593,40 @@ def load_cal_inputs(
             vcounts: dict[str, int] = {}
             if keyword_labels is not None:
                 assert s.keyword_cross_rows is not None
+                keyword_rows = agent_rows
+                excluded_rows = keyword_labels.excluded
+                skipped_keyword = 0
+                if production:
+                    by_occ = files_by_occurrence(files[sid])
+
+                    def representative_keyword(
+                        row: dict[str, Any],
+                        scenario_id: str = sid,
+                        files_index: dict[tuple[str, str], Any] = by_occ,
+                    ) -> bool:
+                        nonlocal skipped_keyword
+                        if row["source_id"] != scenario_id:
+                            return True
+                        key = (row["source_id"], row["relative_path"])
+                        file = files_index.get(key)
+                        if (
+                            file is not None
+                            and file["status"] == STATUS_OK
+                            and file.get("content_id") == row["content_id"]
+                            and router_reps.get(row["content_id"]) is not None
+                            and router_reps.get(row["content_id"]) != key
+                        ):
+                            skipped_keyword += 1
+                            return False
+                        return True
+
+                    keyword_rows = [row for row in keyword_rows if representative_keyword(row)]
+                    excluded_rows = [row for row in excluded_rows if representative_keyword(row)]
                 by_content, vcounts = keyword_verdicts(
-                    sid, agent_rows, keyword_labels.excluded, files[sid], truth[sid]
+                    sid, keyword_rows, excluded_rows, files[sid], truth[sid]
                 )
+                if skipped_keyword:
+                    vcounts["keyword_duplicate_excluded"] = skipped_keyword
                 verdicts = KeywordVerdicts(by_content, s.keyword_cross_rows)
             # T-REFINFO B5: the reference rows only when the head reads them or ANN candidates are merged (as S6); the
             # leak guard always
@@ -706,6 +743,16 @@ def load_cal_inputs(
                     (sid, content): item.folder for sid in live for content, item in vlm_truth[sid].items()
                 }
         for entry_id, calls in collected:
+            skipped_calls = 0
+            if production:
+                retained_calls = []
+                for call in calls:
+                    rep = vlm_reps.get(call["content_id"])
+                    if rep is not None and rep != (call["source_id"], call["relative_path"]):
+                        skipped_calls += 1
+                        continue
+                    retained_calls.append(call)
+                calls = retained_calls
             run_rows, run_counts[entry_id] = vlm_rows(
                 calls,
                 vlm_truth,
@@ -716,21 +763,8 @@ def load_cal_inputs(
                 exclusions,
                 **({"folders_of": folders_of} if production else {}),
             )
-            if production:
-                retained = []
-                for vlm_row in run_rows:
-                    if vlm_reps.get(vlm_row.content_id) == (vlm_row.source_id, vlm_row.relative_path):
-                        retained.append(vlm_row)
-                    else:
-                        label_key = (
-                            f"{vlm_row.kind}_{'present' if vlm_row.label else 'absent'}_{vlm_row.population}"
-                        )
-                        run_counts[entry_id][label_key] -= 1
-                        run_counts[entry_id]["duplicate_excluded"] = (
-                            run_counts[entry_id].get("duplicate_excluded", 0) + 1
-                        )
-                run_rows = retained
-                run_counts[entry_id]["rows"] = len(run_rows)
+            if skipped_calls:
+                run_counts[entry_id]["duplicate_excluded"] = skipped_calls
             per_run.append((entry_id, run_rows))
         data.vlm, merged = merge_runs(per_run)
         # the mode of an answer is the one it was scored in, not the profile's (a first-token role answered by the fallback)
