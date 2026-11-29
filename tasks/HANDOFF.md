@@ -1,5 +1,7 @@
 # Handoff report (deadline 30/11 20:00, decision 574)
 
+End-to-end runs and results: [e2e-results](../docs/e2e-results.md).
+
 State of `main` at `9385c8e8` (29/11 13:30). Last CI: run 46232623963, ubuntu and windows, success; the repository is private (read back). Item-by-item audit: [T-PLANAUDIT-1129](active/T-PLANAUDIT-1129.md), with 29 met, 21 not met and 6 cannot tell across 56 items. Live state: [STATUS](STATUS.md). User guide: [run-guide](../docs/run-guide.md).
 
 ## What works on the dev machine (R-040)
