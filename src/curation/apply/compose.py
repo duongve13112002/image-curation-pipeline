@@ -10,6 +10,7 @@ from typing import Any
 from curation.concepts import ConceptsConfigError, ConceptsError, ConceptsStale
 from curation.decision import DecisionError
 from curation.decode import DecodeConfigError, IndexStale
+from curation.dedup import DedupConfigError
 from curation.flags import FlagsError
 from curation.gpu_pass.settings import GpuPassConfigError
 from curation.storage import Storage, StorageError
@@ -26,6 +27,7 @@ _NOT_READY = (
     ConceptsStale,
     DecisionError,
     DecodeConfigError,
+    DedupConfigError,
     FlagsError,
     GpuPassConfigError,  # S2 settings, built inside `ConceptsSettings`
     IndexStale,

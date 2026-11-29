@@ -107,6 +107,17 @@ def test_check_d_is_refused_not_skipped_when_the_real_reader_finds_no_decode_ind
     assert "decode pass" in err  # the missing stage, named by the real reader
 
 
+def test_unfitted_dedup_settings_are_refused_without_traceback(
+    root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    make_root(root)
+    profile = _profile(root, **{"dedup.candidate_search.k": "fit_from_bench"})
+    make_world(root)
+    code, out, err = _run(root, profile, capsys)
+    assert code == 2 and "plan id" not in out
+    assert "dedup.candidate_search.k" in err and "Traceback" not in err
+
+
 def test_delete_mode_plans_on_a_current_manifest_and_is_refused_on_a_stale_one(
     world: tuple[World, Path], root: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -303,6 +314,8 @@ def test_the_shared_composition_hands_the_reader_what_decide_hands_it(
     # T-VLMCAL: the S7 binding of the profile, and (fix round 1, F1/G1) a lazy S7 stage hash that is this profile's
     stage_hash = kwargs.pop("vlm_stage_hash")
     assert stage_hash() == expected_stage_hash(StageSettings.from_config(config, root.resolve()))
+    assert callable(kwargs.pop("eager"))
+    assert kwargs.pop("check_routing") is True
     assert kwargs == {
         "chunk_set": ds.chunk_set,
         "rep_stage_hash": rep_hash(FlagsSettings.from_config(config)),

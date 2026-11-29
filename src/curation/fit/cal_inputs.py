@@ -198,7 +198,7 @@ def _vlm_calls(
     """Every row of the committed `vlm_calls` chunks of one collection run (`_run_chunks`: the latest run's extent; `None`:
     the unnamed `vlm/N` layout; a name: `vlm/<name>/N`, T-VLMFITID). Another set's chunks are never read.
 
-    Refused: no chunk; chunks of more than one stage hash (an earlier, longer run left its chunks behind a newer one, so
+    Refused: no chunk or routing-bound extent; chunks of more than one stage hash (an earlier, longer run left its chunks behind a newer one, so
     reading them all would pool two runs, T-VLMKINDS); a chunk set that is not the latest run's whole queue (T-VLMFITEXT:
     another stage hash than the extent's, fewer chunks than its count); a `retryable` row, with or without an extent
     (the run stopped or could not read an original: no final answer, fix round 1); a call id twice (the same cause with an
@@ -235,7 +235,7 @@ def _vlm_calls(
             "to its end, and list each run in fit.vlm_runs"
         )
     # T-VLMFITEXT: the extent is the latest run's queue (stage hash and length); with one, the pool is that run's whole
-    # queue or it is refused. A set written before extents existed has none and is read as before
+    # queue or it is refused. A set without a routing-bound extent must be rebuilt.
     if run.extent is not None:
         got = next(iter(hashes))  # the one hash: `index > 0` and more than one was refused above
         if got != run.extent.stage_hash:
@@ -252,6 +252,13 @@ def _vlm_calls(
                 "a part of it. Run S7 to its end (stored answers are reused; raise vlm.budget_calls if the budget stopped "
                 "it), then fit"
             )
+        from curation.vlm.chunk_sets import ROUTING_PART
+
+        routing = (run.extent.parts() or {}).get(ROUTING_PART)
+        if routing is None or any((state.parts() or {}).get(ROUTING_PART) != routing for state in states):
+            raise FitInputError(
+                f"stage S7, run {run_id!r}: routing identity is missing or differs; run S7 to its end"
+            )
     # T-VLMFITEXT fix round 1 (F1, F1b): a `retryable` row has no final answer: the stage stopped before asking it (a call
     # budget, a provider stop, contention), or the original could not be read. S7 itself retries such a chunk instead of
     # resuming it (`vlm/stage.py`, the resume check), so a pool holding one is not a finished run, with an extent or without
@@ -264,6 +271,8 @@ def _vlm_calls(
             "them (a call budget, a provider stop) or could not read an original, so the rows read would be a biased part of "
             "it. Run S7 to its end (stored answers are reused; raise vlm.budget_calls if the budget stopped it), then fit"
         )
+    if run.extent is None:
+        raise FitInputError(f"stage S7, run {run_id!r}: routing extent is missing; run S7 to its end")
     call_ids = [r["call_id"] for r in rows]
     if len(set(call_ids)) != len(call_ids):
         raise FitInputError(

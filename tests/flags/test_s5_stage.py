@@ -130,6 +130,69 @@ def test_s5_the_representative_prefers_a_member_that_is_not_rejected(root: Path)
     assert paths["X"] == "lo.jpg" and paths["solo"] == "solo.jpg"  # `hi` carries a reject-action flag
 
 
+def test_eager_s8_refuses_representatives_from_an_older_profile(root: Path) -> None:
+    from curation.decision import DecisionNotRun, StorageDecisionInputs
+    from curation.flags.run import eager_s5_current
+
+    store, src = s5_store(root), provider()
+    old = s5_settings(root)
+    new = s5_settings(
+        root,
+        **{
+            "filters.watermark.slight_min": 0.96,
+            "filters.watermark.medium_min": 0.97,
+            "filters.watermark.obvious_min": 0.99,
+        },
+    )
+    try:
+        run_s5(store, old, provider=src)
+        reader = StorageDecisionInputs(
+            store,
+            [],
+            None,  # type: ignore[arg-type]
+            chunk_set=None,
+            rep_stage_hash=rep_hash(new),
+            eager=lambda: eager_s5_current(store, new, provider=src),
+        )
+        with pytest.raises(DecisionNotRun):
+            reader.clusters()
+    finally:
+        store.close()
+
+
+def test_eager_s8_refuses_flags_from_an_older_profile(root: Path) -> None:
+    from curation.decision import DecisionNotRun, StorageDecisionInputs
+    from curation.flags.run import eager_s5_current
+
+    store, src = s5_store(root), provider()
+    old = s5_settings(root)
+    new = s5_settings(
+        root,
+        **{
+            "filters.watermark.slight_min": 0.96,
+            "filters.watermark.medium_min": 0.97,
+            "filters.watermark.obvious_min": 0.99,
+        },
+    )
+    try:
+        run_s5(store, old, provider=src)
+        assert flags_hash(old) != flags_hash(new) and rep_hash(old) == rep_hash(new)
+        reader = StorageDecisionInputs(
+            store,
+            [],
+            None,  # type: ignore[arg-type]  # no concept access in this fixture
+            chunk_set=None,
+            rep_stage_hash=rep_hash(new),
+            eager=lambda: eager_s5_current(store, new, provider=src),
+        )
+        with pytest.raises(DecisionNotRun, match="flags"):
+            reader.flags()
+        run_s5(store, new, provider=src)
+        assert reader.flags().num_rows == 0
+    finally:
+        store.close()
+
+
 def test_s5_a_changed_flags_table_changes_the_representative_and_makes_the_stage_stale(root: Path) -> None:
     store, src = s5_store(root), provider()
     run_s5(store, s5_settings(root), provider=src)
