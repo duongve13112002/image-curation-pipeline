@@ -6,7 +6,9 @@ TEST-ONLY: a tiny synthetic project (noise images) from `tiny_corpus`; the main 
 from __future__ import annotations
 
 import copy
+import dataclasses
 import hashlib
+import json
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -16,18 +18,23 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from curation.fit.pairs import label_keyword, truth_of
 from experiments.e2elarge.build import build_corpus
 from experiments.e2elarge.extras import (
     _SCHEMA,
     balance_table,
     build_extras,
     expected_pairs,
+    extra_rows,
+    key_rows,
+    plan_extras,
     plan_extras_report,
     spec_from_mapping,
     used_items,
     v_name,
     verify_unique,
 )
+from experiments.e2elarge.layout import load_names, metadata_files
 from experiments.e2elarge.spec import CorpusSpec, SpecError
 from experiments.e2elarge.spec import spec_from_mapping as corpus_spec
 from experiments.e2elarge.tiny_corpus import make_project, short_project_root, tiny_values
@@ -110,6 +117,114 @@ def test_non_default_override_changes_the_plan(main: tuple[Path, CorpusSpec]) ->
         spec_from_mapping(extras_values(misplaced_per_folder=1, own_per_folder=2), root, base)
     )
     assert a["misplaced"] == 12 and b["misplaced"] == 6 and a["own"] == 6 and b["own"] == 12
+
+
+def merged_values(k: int = 2, count: int = 2) -> dict[str, Any]:
+    return extras_values(
+        folders={"numbered": 0, "plain": 0, "translated": 0, "ambiguous": 0, "merged": count},
+        merged_keywords_per_folder=k,
+        own_per_folder=6,
+        misplaced_per_folder=1,
+        keyword_origin_shares={"text_file": 0.01, "csv": 0, "folder_name": 0.99},
+    )
+
+
+def test_merged_plan_and_key_truth(main: tuple[Path, CorpusSpec]) -> None:
+    root, base = main
+    xs = spec_from_mapping(merged_values(), root, base)
+    names = load_names(base.names_file)
+    plan = plan_extras(xs, names, {})
+    assert plan == plan_extras(xs, names, {})
+    assert len(plan.folders) == 2
+    assert all(f.origin == "text_file" and len(f.keywords) == 2 for f in plan.folders)
+    assert not set(plan.folders[0].keywords) & set(plan.folders[1].keywords)
+    for folder in plan.folders:
+        own = [o for o in plan.outs if o.folder == folder.name and o.kind == "base"]
+        assert sorted(Counter(o.true_tags for o in own).values()) == [3, 3]
+        assert {o.true_tags[0] for o in own} == set(folder.keywords)
+    assert all(len(o.true_tags) == 1 for o in plan.outs)
+    assert all(o.true_tags[0] not in o.folder_keywords for o in plan.outs if o.kind == "off_topic")
+    rows = extra_rows(xs, plan, None)
+    labels, _ = key_rows(xs, rows)
+    files = [
+        {
+            "source_id": xs.scenario_id,
+            "relative_path": r["relative_path_in_source"],
+            "status": "ok",
+            "content_id": r["source_item_id"],
+            "folder": r["folder_name"],
+        }
+        for r in rows
+    ]
+    truth, _ = truth_of(xs.scenario_id, labels, files)
+    for row in rows:
+        if row["folder_correct"]:
+            t = truth[row["source_item_id"]]
+            for keyword in row["folder_concept_tags"]:
+                assert label_keyword(keyword, t) == (keyword in row["true_tags"])
+    report = plan_extras_report(xs)
+    assert report["folders"]["merged"] == report["multi_keyword_folders"] == 2
+    changed_seed = spec_from_mapping({**merged_values(), "seed": 8}, root, base)
+    assert plan != plan_extras(changed_seed, names, {})
+    values = copy.deepcopy(base.values)
+    fs = values["layout"]["folder_source"]
+    fs["keyword_separator"] = ";"
+    fs["description_template"] = "Classes: {keywords} ({dataset})"
+    changed_base = dataclasses.replace(base, values=values)
+    raw = merged_values()
+    raw["keyword_origin_shares"] = {"text_file": 0, "csv": 1, "folder_name": 0}
+    csv_spec = spec_from_mapping(raw, root, changed_base)
+    csv_plan = plan_extras(csv_spec, names, {})
+    csv_bytes = b"".join(metadata_files(csv_spec.view, csv_plan).values())
+    assert all(f.origin == "csv" for f in csv_plan.folders)
+    assert b";" in csv_bytes and b"Classes:" in csv_bytes
+
+
+def test_merged_three_and_refusals(main: tuple[Path, CorpusSpec]) -> None:
+    root, base = main
+    names = load_names(base.names_file)
+    xs = spec_from_mapping(merged_values(3), root, base)
+    plan = plan_extras(xs, names, {})
+    assert all(len(f.keywords) == 3 for f in plan.folders)
+    assert plan != plan_extras(spec_from_mapping(merged_values(2), root, base), names, {})
+    for change in (
+        {"merged_keywords_per_folder": 1},
+        {"own_per_folder": 5},
+        {"merged_keywords_per_folder": True},
+        {"keyword_origin_shares": {"text_file": 0, "csv": 0, "folder_name": 1}},
+    ):
+        with pytest.raises(SpecError):
+            spec_from_mapping({**merged_values(), **change}, root, base)
+    for key in ("merged_keywords_per_folder", "folders.merged"):
+        raw = merged_values()
+        if key == "folders.merged":
+            del raw["folders"]["merged"]
+        else:
+            del raw[key]
+        with pytest.raises(SpecError, match="supplied together"):
+            spec_from_mapping(raw, root, base)
+    with pytest.raises(SpecError, match="folders.merged"):
+        plan_extras(spec_from_mapping(merged_values(count=100), root, base), names, {})
+    with pytest.raises(SpecError, match="folders.merged"):
+        spec_from_mapping(merged_values(count=0), root, base)
+
+
+def test_legacy_spec_digest_is_unchanged(main: tuple[Path, CorpusSpec]) -> None:
+    root, base = main
+    raw = extras_values()
+    xs = spec_from_mapping(raw, root, base)
+    legacy = {k: v for k, v in raw.items() if k not in ("side", "used_inputs")}
+    expected = hashlib.sha256(
+        (json.dumps(legacy, sort_keys=True, ensure_ascii=False) + base.digest).encode()
+    ).hexdigest()
+    assert xs.digest == expected
+    plan = dataclasses.asdict(plan_extras(xs, load_names(base.names_file), {}))
+    for out in plan["outs"]:
+        out["src"].pop("path")
+    body = json.dumps(plan, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    assert hashlib.sha256(body.encode()).hexdigest() == (
+        "246347176c45cac42a2a5a82261984164ed14d1fb20c16da414df3f377154b46"
+    )
 
 
 @settings(max_examples=60, derandomize=True, deadline=None)

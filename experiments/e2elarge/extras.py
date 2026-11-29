@@ -6,7 +6,7 @@ misplaced image yields an own-absent request (the host folder's concept), a host
 the host folder) and, when the router offers the image's true folder, a candidate-present request. The corpus held 29/4
 candidate-present and 24/10 keyword-absent (dev/test) rows, so the kinds stayed below the floor.
 
-Design (every number is a validated value of the extras spec, a missing or unknown key is refused):
+Design (every number is a validated value of the extras spec; legacy specs omit the paired merged keys):
 - a SEPARATE spec and output root: the main corpus spec, its digest and its build are untouched; the extras read the main
   spec (`base_spec`) for the public sets, names file, storage and layout, and its built label table for what is used;
 - images are unused public-set items of the classes the folders stand for; an item the corpus uses, or whose bytes equal a
@@ -189,7 +189,26 @@ def digest_values(values: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def spec_from_mapping(raw: Mapping[str, Any], base_dir: Path, base: CorpusSpec | None = None) -> ExtrasSpec:
-    values: dict[str, Any] = v_obj(_SCHEMA)(dict(raw), "")
+    raw = dict(raw)
+    folders = raw.get("folders")
+    has_count = isinstance(folders, dict) and "merged" in folders
+    has_size = "merged_keywords_per_folder" in raw
+    if has_count != has_size:
+        raise SpecError("folders.merged and merged_keywords_per_folder must be supplied together")
+    merged = None
+    if has_count:
+        folders = dict(folders)
+        count = v_int(1)(folders.pop("merged"), "folders.merged")
+        size = v_int(2)(raw.pop("merged_keywords_per_folder"), "merged_keywords_per_folder")
+        raw["folders"] = folders
+        merged = (count, size)
+    values: dict[str, Any] = v_obj(_SCHEMA)(raw, "")
+    if merged is not None:
+        values["folders"]["merged"], values["merged_keywords_per_folder"] = merged
+        if values["own_per_folder"] % merged[1]:
+            raise SpecError("own_per_folder must be divisible by merged_keywords_per_folder")
+        if not any(values["keyword_origin_shares"][k] > 0 for k in ("text_file", "csv")):
+            raise SpecError("merged folders need a positive text_file or csv origin share")
     if sum(values["folders"].values()) < 2:
         raise SpecError("folders: a misplaced image needs at least two folders in the source")
     if values["side"] == CALIBRATION and values["dev_share"] is None:
@@ -339,13 +358,15 @@ def plan_extras(
     item ids to skip (items whose bytes the build found equal to another item's)."""
     base, seed = xs.base, xs["seed"]
     own_n, mis_n = xs["own_per_folder"], xs["misplaced_per_folder"]
+    merged_size = xs.values.get("merged_keywords_per_folder")
+    minimum = own_n // merged_size + mis_n if merged_size is not None else own_n + mis_n
     free: dict[tuple[str, str], list[SrcItem]] = {}
     for entry in base["public_sets"]:
         for cls, items in discover_set(base, entry).items():
             left = [i for i in items if i.item_id not in used and i.item_id not in banned]
-            if len(left) >= own_n + mis_n:
+            if len(left) >= minimum:
                 free[(entry["name"], cls)] = Stream(seed, "x-items", entry["name"], cls).shuffled(left)
-    keys_all = sorted(free)
+    keys_all = sorted(k for k, items in free.items() if len(items) >= own_n + mis_n)
     eligible = {
         "translated": [k for k in keys_all if f"{k[0]}/{k[1]}" in names["translated"]],
         "ambiguous": [k for k in keys_all if f"{k[0]}/{k[1]}" in names["ambiguous"]],
@@ -356,6 +377,39 @@ def plan_extras(
     folders: list[Folder] = []
     used_keys: set[tuple[str, str]] = set()
     seen_names: set[str] = set()
+    members: dict[str, list[tuple[str, str]]] = {}
+    if merged_size is not None:
+        candidates = Stream(seed, "x-merged-members").shuffled(sorted(free))
+        used_words: set[str] = set()
+        for index in range(xs["folders"]["merged"]):
+            chosen: list[tuple[str, str]] = []
+            words: set[str] = set()
+            for key in candidates:
+                word = fold(humanize(key[1]))
+                if key not in used_keys and word not in words and word not in used_words:
+                    chosen.append(key)
+                    words.add(word)
+                    if len(chosen) == merged_size:
+                        break
+            if len(chosen) != merged_size:
+                raise SpecError(
+                    f"folders.merged: asked for {xs['folders']['merged']}, only {index} folders have enough eligible classes"
+                )
+            used_keys.update(chosen)
+            used_words.update(words)
+            keywords = tuple(
+                Stream(seed, "x-merged-keywords", str(index)).shuffled([humanize(k[1]) for k in chosen])
+            )
+            name = f"merged-{Stream(seed, 'x-merged-name', str(index)).token(12)}"
+            origin = _weighted_origin(
+                Stream(seed, "x-merged-origin", str(index)), xs["keyword_origin_shares"], ("text_file", "csv")
+            )
+            description = template.format(
+                dataset=", ".join(k[0] for k in chosen), keywords=", ".join(keywords)
+            )
+            folders.append(Folder(name, chosen[0], "merged", keywords, origin, keywords, description))
+            members[name] = chosen
+            seen_names.add(name.casefold())
     for kind in ("translated", "ambiguous", "numbered", "plain"):
         got = 0
         for key in Stream(seed, "x-folders", kind).shuffled(eligible[kind]):
@@ -397,10 +451,17 @@ def plan_extras(
             unit=item.item_id,
         )  # fmt: skip
 
-    pools = {f.name: list(free[f.cls_key]) for f in folders}
+    pools = {
+        f.name: [item for key in members.get(f.name, [f.cls_key]) for item in free[key]] for f in folders
+    }
     outs: list[Out] = []
     for f in folders:
-        own, pools[f.name] = pools[f.name][:own_n], pools[f.name][own_n:]
+        if f.name in members:
+            per_member = own_n // len(members[f.name])
+            own = [item for key in members[f.name] for item in free[key][:per_member]]
+            pools[f.name] = [item for key in members[f.name] for item in free[key][per_member:]]
+        else:
+            own, pools[f.name] = pools[f.name][:own_n], pools[f.name][own_n:]
         f.n_own = len(own)
         outs += [
             make(s, f, (humanize(s.cls),), BASE) for s in own
@@ -420,8 +481,20 @@ def plan_extras(
         for j in range(mis_n):
             for step in range(len(others)):
                 g = others[(shift + j + step) % len(others)]
-                if pools[g.name]:
-                    outs.append(make(pools[g.name].pop(0), f, g.keywords, OFF))
+                pool = pools[g.name]
+                eligible_items = (
+                    [
+                        i
+                        for i, item in enumerate(pool)
+                        if fold(humanize(item.cls)) not in {fold(k) for k in f.keywords}
+                    ]
+                    if f.kind == "merged" or g.kind == "merged"
+                    else list(range(len(pool)))
+                )
+                if eligible_items:
+                    item = pool.pop(eligible_items[0])
+                    tags = (humanize(item.cls),) if f.kind == "merged" or g.kind == "merged" else g.keywords
+                    outs.append(make(item, f, tags, OFF))
                     break
             else:
                 raise SpecError(
@@ -467,6 +540,8 @@ def extra_rows(
             "sha256": hashlib.sha256(o.src.item_id.encode("utf-8")).hexdigest(), "width": None, "height": None,
         }  # fmt: skip
         e = expectation(o, (), ())
+        if o.folder_name_kind == "merged" and o.kind == BASE:
+            e = {**e, "expected": o.true_tags, "known": o.true_tags, "unknown": ()}
         in_src = f"{o.folder}/{o.stem}{r['suffix']}"
         rows.append(
             {
@@ -575,7 +650,10 @@ def plan_extras_report(
     pairs = expected_pairs(xs, rows)
     report: dict[str, Any] = {
         "source_id": xs.scenario_id,
-        "folders": {k: sum(1 for f in plan.folders if f.kind == k) for k in NAMING_KINDS},
+        "folders": {
+            k: sum(1 for f in plan.folders if f.kind == k)
+            for k in (*NAMING_KINDS, *(["merged"] if "merged" in xs["folders"] else []))
+        },
         "multi_keyword_folders": sum(1 for f in plan.folders if len(f.keywords) > 1),
         "files": len(plan.outs),
         "own": sum(1 for o in plan.outs if o.kind == BASE),
