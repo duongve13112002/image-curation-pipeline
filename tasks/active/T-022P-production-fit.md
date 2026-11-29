@@ -1,5 +1,56 @@
 # T-022P Production-origin fit — Step 0 design
 
+## Turn 3: build
+
+### Step 0
+
+- **Unknowns and failure modes:** The validator is not yet available in this worktree; production scenarios must bind actual attested source bytes and labels to every fit input without confusing gold/dev, and loader and resume checks must not permit stale or mixed provenance. Publication and evidence hash changes must preserve legacy dev bytes and rollback.
+- **Questions:** None blocking: decision 619 authorizes implementation; the assignment supplies PM decisions A and B pending user review.
+- **Plan:** (1) In progress: trace scenario storage, fit, CLI, overlay and profile checks; record configuration impact and decisions A/B. (2) Add red-first synthetic ingestion and provenance tests, then build against the specified validator interface. (3) Add production fit/loader/resume only with complete evidence binding; document and audit. (4) Run scoped tests and required checks, reporting missing validator dependencies and all failures honestly.
+- **Finish line:** An attested production sample can enter the existing fit and produce a validated production overlay, gold-only/dev/mixed inputs cannot, dev bytes and digest pins remain unchanged, and required tests, config audit and reviews have evidence.
+
+### Configuration impact before runtime edits
+
+| Value | Schema/source and validation | Example | Planned override and refusal test | Literal classification |
+|---|---|---|---|---|
+| Reviewed manifest digest(s) | Required repeated ingestion CLI argument; each exact `sha256:` manifest digest must match the validator's full set, no default | Ingestion guide command | Two manifests/digests and changed value; missing, duplicate or mismatch refused before writes | configurable |
+| Manifest locations and source root | Ingestion CLI paths; resolved project/local data-root containment and configured source identity, validator contract | Ingestion guide command | Alternate valid paths; missing, escaped, incompatible URI refused | configurable |
+| Source and snapshot identity | Ingestion CLI plus existing source config; must exactly match validated manifest and configured source | Ingestion guide command | Alternate matching ids; missing or mismatch refused | configurable |
+| Fit output and evidence paths | Existing `--overlay`, `fit.evidence_root`, `fit.report_root`; profile schema and project containment | Production overlay example | Existing non-default paths and invalid/escape refusal | configurable |
+| Production provenance and report hashes | Derived committed input/evidence records, never an origin flag; immutable SHA-256 comparisons | Synthetic fixtures | Changed manifest/report hash or source refuses; existing dev digest pin unchanged | protocol-bound |
+| Other resources and models | Existing schemas and profiles; no new device, provider, concurrency, lifecycle or thresholds | Existing profiles | Existing config sweep and refusal tests | configurable |
+
+- **Progress 1:** `Storage.open` precedes `run_fit` provenance reads; scenario rows contain only the gold fingerprint. Production must remain refused until a committed binding and pre-write validation exist. Next build the validator-backed ingestion preflight and red-first synthetic tests; the parallel validator has not been merged.
+
+- **Progress 2:** Added an isolated, read-only ingestion preflight and synthetic validator-double tests for reviewed digest equality, configured source selection and user annotators. It is not connected to a command or fit; the existing production refusal remains. Two limiter attempts waited for the sole shared slot and were interrupted before pytest started.
+
+### Turn 3 configuration audit and checkpoint
+
+| Operational value or behavior | Validated configuration path | Validation | Example/profile | Override and refusal tests | Class |
+|---|---|---|---|---|---|
+| Manifest paths / reviewed digests | `validate_production_input` arguments; CLI not implemented | Nonempty paths, nonempty unique exact digest set; delegated validator must read and validate files | Command example not yet written | Synthetic tests planned for digest mismatch, duplicates and empty list; not run | configurable |
+| Source ID and root | Existing `input.sources[].{id,root}` | Exactly one configured source and local root; delegated validator binds expected ID and snapshot | Existing source profile | Synthetic source and root forwarding/refusal tests; not run | configurable |
+| Snapshot identity and data root | Explicit function arguments; CLI not implemented | Passed to validator for equality and containment | No command example yet | Forwarding test planned; not run; validation awaits validator | configurable |
+| User labels | Manifest `items[].labels.annotator` | Every returned item must say `user`; empty set refused | Synthetic fixtures | Non-user refusal test; not run | safety-bound |
+| Other fit/profile/model settings | Existing schemas; fit/loader not changed | Existing production refusal remains | Existing examples | Build suites not run | configurable |
+
+The audit is incomplete and blocks acceptance. Decisions A and B are recorded in `docs/implementation-notes.md` as PM decisions pending user review. No guide or stage documentation was changed because no ingestion command exists yet. `configs/curation.dev.fitted.yaml` SHA-256 remains `1B74E25198989C328486F9ABDE6A1E88F48994636CFBB4556882501134A491E5` (`Get-FileHash`).
+
+**Checks actually performed:** `ruff check --no-cache` on the two new Python files: `All checks passed!`; `ruff format --check` on them: `2 files already formatted`. The first format check found one unformatted function signature, which was fixed. `mypy --no-incremental --cache-dir .tmp/codex-run/pfit1-8d2d69f652/tmp/mypy` on the two files: `src\\curation\\ground_truth\\production_ingestion.py:12: error: Skipping analyzing "curation.ground_truth.production_provenance": module is installed, but missing library stubs or py.typed marker  [import-untyped]`; `Found 1 error in 1 file (checked 2 source files)`. The validator file is absent, as expected until the parallel branch is merged. Import-origin check resolved to this worktree's `src/curation/__init__.py`.
+
+**Tests and mutations:** `not_run`: two `test_slot.py` invocations waited for the single occupied slot and were interrupted; pytest never started, so no red-first or green result exists. Required configs sweep, profile importers, digest pins, full importing suites, evidence/hash probes and eight mutants are also `not_run`. GPU, paid calls and live data are `not_run` by scope. The initial test command did not explicitly set `TEMP`/`TMP`; no pytest process started. The second used project-local temporary paths.
+
+**Cleanup:** Stopped both waiting test sessions and removed the empty `.tmp/b` directory. A mypy cache directory exists under `.tmp/codex-run/pfit1-8d2d69f652/tmp/mypy` and was not recursively inspected or removed because this task forbids recursive `.tmp` scans; PM may clean the owned scratch. No Git write. Scoped `git status --short`: modified `docs/implementation-notes.md`, this task file; untracked `src/curation/ground_truth/production_ingestion.py`, `tests/ground_truth/test_production_ingestion.py`.
+
+**Remaining and risks:** Must connect an ingestion command, commit and revalidate source/label-to-scenario provenance, implement production fit/evidence/overlay/loader/resume and example profile, write all remaining tests and docs, complete the audit, obtain high-risk reviews and run the required checks. In particular, the existing builder records `split_strategy` from its own settings whereas the manifest supplies splits: the integration must establish their true correspondence without falsely labelling a manifest split as builder-generated. The user-provided digest is only an attestation aid, not identity authentication. The unfinished helper must not be treated as a working production feature.
+
+## Worker completion
+
+- [x] **Changes:** Added a validator-backed preflight helper and synthetic tests; recorded the two pending PM decisions in implementation notes.
+- [x] **Checks:** Ruff check and format pass; mypy fails on the absent parallel validator; pytest and mutation checks did not start because the test slot was occupied.
+- [x] **Cleanup:** Stopped waiting test processes and removed the empty test directory; mypy scratch remains as noted above.
+- [x] **Remaining:** Merge the validator, finish ingestion and production provenance binding end to end, then run tests, docs, configuration audit and high-risk reviews. Production fit remains refused.
+
 ## Turn 2: manifest contract
 
 ### Step 0
