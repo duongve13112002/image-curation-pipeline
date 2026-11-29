@@ -97,6 +97,9 @@ def build_body(root: Path, settings: VlmSettings, *, structured: bool = True) ->
     role = settings.roles["scorer"]
     backend = settings.backends[role.backend]
     schema, _ = load_schema(root, role.output["schema_id"], profile_path="test")
+    # The scorer sends an image, so these settings are present (T-023 F1); narrow the Optional types for mypy.
+    assert settings.image_resample is not None and settings.max_image_pixels is not None
+    assert backend.accepted_image_formats is not None
     prepared = prepare_image(
         IMG,
         max_side=settings.image_max_side,

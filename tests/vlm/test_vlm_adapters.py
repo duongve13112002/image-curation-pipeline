@@ -62,6 +62,9 @@ def make_input(
     r, b = s.roles["scorer"], s.backends[backend]
     prepared = None
     if image is not None and r.image is not None:
+        # An image role always has these settings (T-023 F1); narrow the Optional types for mypy.
+        assert s.image_resample is not None and s.max_image_pixels is not None
+        assert b.accepted_image_formats is not None
         prepared = prepare_image(
             image,
             max_side=s.image_max_side,
