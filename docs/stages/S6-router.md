@@ -1,5 +1,7 @@
 # S6 Router
 
+Production-origin fitting uses only explicit labels for each occurrence's own concept; it never constructs negatives from other concepts or unknown tags. Explicit `no_match` is negative; a pool that cannot meet the existing calibration rule keeps the sentinel with a reason in the report. See [production ingestion](G-ground-truth.md#production-origin-baseline-t-022p).
+
 **Purpose.** Put each cluster into one of the bands (`present`, `absent`, `uncertain`, `partial`; `general_only` for free-style sources) so the VLM runs only where cheap signals cannot decide.
 
 **Input and output.** `concept_scores`, `concept_stats`, `clusters`, `flags`, `concepts.health`, then `routing` (`cluster_id`, `band`, `priority`, `candidates[]` with `p_present`, and `keyword_p[]` in band `partial`). A cluster is routed on its representative occurrence's content.

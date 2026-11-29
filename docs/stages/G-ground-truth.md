@@ -140,6 +140,8 @@ Gold never says "absent": the fits label a construction negative or an `own_wron
 
 ## Production-origin baseline (T-022P)
 
+Production router and VLM calibration use only manifest-labelled own-concept pairs. `no_match` supplies an explicit negative; unlabelled concepts, unknown tags and null outcomes are excluded. Keyword positives must be explicitly present. Small or one-sided pools leave the relevant sentinel and report the reason. Silver labels and public benchmarks do not establish production origin and are refused.
+
 The `production-import` command validates the reviewed [production manifest](../../contracts/production-provenance.md), checks every `labels.annotator` is `user`, and requires a matching `--reviewed-digest` for each manifest before opening writable storage. It binds each label to its original source occurrence and commits the manifest evidence with the baseline scenario. It rechecks source bytes and manifests before publication; an unchanged input resumes the same shard. Existing dev scenarios cannot be overwritten. The first implementation accepts the existing one-level gold folder layout, requires the source's images to match the labelled manifest set exactly, and requires the manifest's split groups and sides to match the configured ground-truth builder split. It uses local data roots only. The production fit revalidates the source, split and current S0 files; it refuses dev or mixed scenario inputs. The user's attestation and hashes establish recorded provenance and integrity, not authenticated identity or sample representativeness.
 
 ## Review truth: user verdicts on agent-judged review items (T-025, decisions 399, 401, 402; R-007, R-034)

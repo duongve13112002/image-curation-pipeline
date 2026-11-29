@@ -1,5 +1,48 @@
 # T-022P Production-origin fit — Step 0 design
 
+## Turn 5
+
+### Step 0
+
+- **Unknowns:** The existing router and VLM pool joins, the exact label-to-concept identity, and existing insufficient-evidence reporting must be verified before choosing a production-only selector. Dev fit identity and bytes must remain unchanged.
+- **Questions:** None blocking: the brief supplies the explicit-label-only PM decision pending user review and requires conservative exclusion of unknown labels.
+- **Plan:** (1) In progress: trace pair selection, ingestion labels and existing family tests. (2) Add synthetic red-first selection and refusal tests, implement the production path, and retain current fit rules. (3) Update docs and the configuration audit; run a bounded final-bytes test batch, static checks and targeted mutants.
+- **Finish line:** Explicit production positives and negatives reach router and VLM calibration without inferred negatives; insufficient pools retain sentinels with reasons, dev digest stays pinned, and final-byte evidence and audit are recorded.
+
+### Configuration impact
+
+No new user-configurable value is planned. Existing fit inputs, scenario identities, model bindings, split settings and calibration rules remain validated by their existing profiles and evidence checks; production pair eligibility is derived from manifest-bound labels. The configuration audit must identify tests for the affected existing settings and classify all added literals.
+
+- **Progress 1:** `pairs.py` supplies both router and VLM labels from `ImageTruth`; production must preserve the manifest outcome and own-folder identity through `truth_of`, leaving the default dev selector unchanged. Added synthetic router and VLM selection tests; the red-first router test is waiting for the shared slot.
+- **Progress 2:** The shared slot remained occupied, so the queued red test was bound to a scratch copy of the exact pre-change selector; implementation proceeded while it waits. Added production-only own-concept selection, source-table folder binding for VLM calls, explicit nonproduction label-source refusals, and refusal of external verdict/exclusion files. Red/green execution remains pending; do not treat this as tested.
+- **Progress 3:** The report path also carried unconditional dev-construction notes; production reports now replace those notes with the explicit-label rule, without changing dev notes. Ruff and mypy passed on an earlier intermediate version; final-byte checks remain pending. Four isolated selector mutants are queued through the shared slot.
+- **Progress 4:** A forbidden `keep` can describe rejection for reasons other than concept absence, so it is not a negative concept label. `no_match` is the explicit negative; supported tags and forbidden `no_match` can support a positive. This conservative mapping is reversible and remains pending test execution.
+- **Progress 5:** Pre-change snapshot red: `3 failed, 92 deselected` with the expected missing production argument; it was executed after implementation began because the shared slot was occupied. Four scratch selector mutants were detected (`4 failed`, each an assertion on changed behavior). Final-byte batch is queued; final Ruff `All checks passed!`, Ruff format `5 files already formatted`, mypy `Success: no issues found in 5 source files`. Host guard denied deletion of the task's scratch copies; they remain for PM cleanup.
+- **Progress 6:** Final-byte slot batch: `4934 passed, 6 skipped in 2080.32s`; it covered `tests/fit tests/ground_truth tests/profile` and direct importers of changed modules outside those directories. The separate configuration-reference sweep outside those directories was not run, to avoid repeating the complete prior wide sweep. The synthetic selector tests use label rows rather than exercising a manifest-to-fit integration; no live evidence was collected.
+
+## Worker completion
+
+- [x] Changes: Production router and VLM selectors, report notes, refusals, synthetic tests and docs drafted; explicit-label PM decision recorded pending user review.
+- [x] Checks: Red snapshot `3 failed`; final-byte batch `4934 passed, 6 skipped`; four selector mutants detected. Ruff `All checks passed!`; `ruff format --check`: `5 files already formatted`; mypy `Success: no issues found in 5 source files`. Dev overlay SHA-256 `1b74e25198989c328486f9abde6a1e88f48994636cfbb4556882501134a491e5`.
+- [x] Cleanup: No commit; `.tmp/b` and `.tmp/t022p4` retained as requested. Deletion of `.tmp/t022p5` scratch copies was denied by the host guard and was not retried.
+- [x] Remaining: Complete the configuration-reference sweep outside the batch, add a manifest-to-production-calibration integration test and an evidence-report assertion for a one-sided production pool, and obtain high-risk review. The sample selection restrictions and hashes-not-forgery limit from turn 4 still apply. This is a partial checkpoint, not a full green handoff.
+
+- **Current status:** TESTING; the final-byte fit/ground-truth/profile batch is green, broader required coverage and high-risk review remain.
+- **What was already done:** Explicit manifest-row selection in router and VLM pools; pre-change red, current-byte regression and four targeted mutants; documentation and configuration audit below.
+- **What the next agent must do:** Run the remaining configuration-reference sweep, integrate manifest-to-calibration and report assertions, then request two independent high-risk reviews.
+- **What must not be repeated:** Do not infer negative concepts from unlabelled pairs, unknown tags or a forbidden `keep`; do not repeat the completed unchanged batch.
+
+### Turn 5 configuration audit
+
+| Operational value or behavior | Validated configuration path | Validation | Example/profile | Override and refusal test | Literal class |
+|---|---|---|---|---|---|
+| Production pair selection | Manifest fields `expected_outcome`, `forbidden_outcomes`, tags and split; scenario source provenance | Manifest validator and exact own-concept join; null and unknown excluded | `contracts/production-provenance.md` | `test_production_router_pairs_use_only_explicit_own_concept`, `test_production_vlm_rows_exclude_unlabelled_concepts`, `test_production_router_excludes_unknown_keyword` passed; manifest-to-fit integration outstanding | protocol-bound |
+| Router and VLM family selection | Existing `--router`, `--vlm-calls` and validated model/mode profiles | Existing calibration and per-class rules; no new default | `docs/run-guide.md` (g), existing profile examples | `tests/fit` calibration suites and one-sided VLM test passed; production evidence-report assertion outstanding | configurable |
+| Silver and benchmark sources | Existing `--silver-run`, `--benchmark-source` and fit source settings | Production refuses AI-labelled silver and public benchmark evidence | Existing profiles | `test_production_refuses_nonproduction_label_sources` passed | safety-bound |
+| External verdicts and exclusions | Existing `fit.user_verdicts.file`, `fit.vlm_label_exclusions.file` | Non-null files refused for production calibration to enforce manifest-only labels | Existing example profile declares null | `test_every_value_the_settings_read_changes_the_hashed_view`, `test_production_calibration_refuses_external_verdict_files` passed | configurable |
+
+No model, device, threshold, path or resource default is added. Outcome and tag names are protocol-bound; the production-only report wording is artifact-bound evidence text; fixture constants are test-only. Audit coverage remains incomplete where the table identifies outstanding integration assertions and the separate configuration-reference sweep.
+
 ## Turn 4
 
 ### Step 0
@@ -27,7 +70,7 @@
 
 - **Progress 9:** Wide sweep: `2 failed, 5041 passed, 6 skipped, 5 deselected in 2446.41s`; both failures were old unconditional-production-refusal assertions, updated after collection. Current-byte focused reruns: `27 passed` and `29 passed`, including both corrected assertions. Eight scratch mutations were detected: seven removed a required refusal; the eighth changed the required `GroundTruthError` to `IndexError`. The targeted mutants are test doubles, not live evidence.
 
-## Worker completion
+### Turn 4 worker completion
 
 - [x] Changes: Added attested scenario ingestion, production baseline fit/evidence and loader checks, production-only resume bindings, synthetic tests, run guide, stage documentation and example overlay. No commit. R-001, R-004, R-007, R-031, R-040.
 - [x] Checks: Wide and focused results are in Progress 9; dev overlay SHA-256 remains `1b74e25198989c328486f9abde6a1e88f48994636cfbb4556882501134a491e5`. Ruff: `All checks passed!`; `ruff format --check`: `12 files already formatted`; mypy: `Success: no issues found in 12 source files`. Mutants: 8/8 detected as described above. No live model, paid call, GPU or user data used.
@@ -98,7 +141,7 @@ The audit is incomplete and blocks acceptance. Decisions A and B are recorded in
 
 **Remaining and risks:** Must connect an ingestion command, commit and revalidate source/label-to-scenario provenance, implement production fit/evidence/overlay/loader/resume and example profile, write all remaining tests and docs, complete the audit, obtain high-risk reviews and run the required checks. In particular, the existing builder records `split_strategy` from its own settings whereas the manifest supplies splits: the integration must establish their true correspondence without falsely labelling a manifest split as builder-generated. The user-provided digest is only an attestation aid, not identity authentication. The unfinished helper must not be treated as a working production feature.
 
-## Worker completion
+### Turn 3 worker completion
 
 - [x] **Changes:** Added a validator-backed preflight helper and synthetic tests; recorded the two pending PM decisions in implementation notes.
 - [x] **Checks:** Ruff check and format pass; mypy fails on the absent parallel validator; pytest and mutation checks did not start because the test slot was occupied.
@@ -218,7 +261,7 @@ No new configurable profile key is introduced in this turn. If build requires on
 - **Checks / cleanup:** Contract and task-file inspection only; tests, lint, `ruff format --check`, mutations, recall build/search are `not_run` (documentation-only turn; recall build writes outside scope). No scratch or processes created. No Git write. No test results claimed.
 - **Noticed, not done:** No single shared bounded JSON helper was found; `storage.state.parse_state` and `review.answer` are existing patterns, not a reusable general-purpose manifest validator. `git grep -n test_json_depth -- tests tools/agent-workflow` found only brief-lint references, not a test definition; locate its actual owner before the build suite.
 
-## Worker completion
+### Turn 2 worker completion
 
 - **Changes:** Added `contracts/production-provenance.md`, one index line in `contracts/README.md`, and this interface and handoff.
 - **Checks:** Read the cited schemas and parsers; counted 28 manifest field rows and checked the task section headings. Tests and lint are `not_run` for this contract-only turn.
@@ -329,7 +372,7 @@ Build test sets touched: configs sweep and profile importers (new profile/schema
 - **What the next agent must do:** PM resolves provenance question, reads Step 0 and approves build; complete research/configuration audit, then implement and obtain high-risk reviews.
 - **What must not be repeated:** Never relabel dev/gold inputs as production, use review-truth for fitting, treat a hash as independent proof, or change dev checks/digests.
 
-## Worker completion
+### Turn 1 worker completion
 
 - **Changes:** Wrote the Step 0 design, provenance question, configuration impact, pre-mortem and planned synthetic tests in this task file only.
 - **Checks:** Inspected the cited source and documents and measured the existing dev overlay SHA-256. Tests, lint, format, mutations and recall build/search are `not_run` for this design-only scope.

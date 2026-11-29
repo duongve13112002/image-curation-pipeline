@@ -96,6 +96,20 @@ class ImageTruth:
     group: str = (
         ""  # the answer key's `split_group` (a keyword component): the unit the folds of T-FITCV never split
     )
+    production: bool = False
+    outcome: str | None = None
+    forbidden: frozenset[str] = frozenset()
+
+
+def production_concept_label(keywords: Sequence[str], truth: ImageTruth, *, own: bool) -> bool | None:
+    """Use only the manifest's label for this occurrence's own concept."""
+    if not own or truth.outcome is None or not keywords or set(keywords) & truth.unknown:
+        return None
+    if truth.outcome == "no_match":
+        return False
+    if truth.outcome == "keep" or "no_match" in truth.forbidden or set(keywords) <= truth.present:
+        return True
+    return None
 
 
 def label_concept(keywords: Sequence[str], truth: ImageTruth) -> bool | None:
@@ -121,7 +135,7 @@ def label_keyword(keyword: str, truth: ImageTruth) -> bool | None:
 
 
 def truth_of(
-    scenario_id: str, labels: Iterable[Row], files: Iterable[Row]
+    scenario_id: str, labels: Iterable[Row], files: Iterable[Row], *, production: bool = False
 ) -> tuple[dict[str, ImageTruth], dict[str, int]]:
     """Per decoded gold content of one scenario: its split, folder and the tags the key supports or cannot judge. A
     content named twice with different tags is dropped (counted), never guessed."""
@@ -151,6 +165,9 @@ def truth_of(
             frozenset(row["known_present_tags"]) | frozenset(row["expected_tags"]),
             frozenset(row["unknown_tags"]),
             str(row.get("split_group") or ""),
+            production,
+            row.get("expected_outcome") if production else None,
+            frozenset(row.get("forbidden_outcomes") or ()) if production else frozenset(),
         )
         if content in dropped:
             continue
@@ -315,8 +332,12 @@ def router_pairs(
         head: str = CONCEPT_HEAD,
     ) -> None:
         words = by_ordinal[ordinal]["keywords"]
-        label = label_concept(words, item)
-        wrong = role == KIND_OWN and label is None and own_wrong_folder(words, item)
+        label = (
+            production_concept_label(words, item, own=ordinal == ordinal_of.get(item.folder))
+            if item.production
+            else label_concept(words, item)
+        )
+        wrong = not item.production and role == KIND_OWN and label is None and own_wrong_folder(words, item)
         key = concept_key_of(words, None, occurrence[ordinal])
         source = ""
         hit = user.lookup(content, words) if user is not None else None
@@ -458,7 +479,12 @@ def router_pairs(
                 counts["user_verdict_unsure"] += 1
                 continue
             applied = user.note(counts, hit, hit.value, prior, content, [word])
-        if hit is not None and hit.value is not None and applied:
+        if item.production:
+            if not in_own_folder or item.outcome is None or word in item.unknown or word not in item.present:
+                counts["keyword_unknown"] += 1
+                continue
+            label = True
+        elif hit is not None and hit.value is not None and applied:
             if verdicts is not None and word in verdicts.by_content.get(content, {}):
                 counts["agent_keyword_label_superseded"] += 1
             label, source = hit.value, LABEL_SOURCE
@@ -610,6 +636,8 @@ def vlm_rows(
     kind_groups: Mapping[str, str],
     user: Mapping[str, ScenarioVerdicts] | None = None,
     exclusions: VlmLabelExclusions | None = None,
+    *,
+    folders_of: Mapping[tuple[str, int], str] | None = None,
 ) -> tuple[list[VlmRow], dict[str, int]]:
     """The raw `P_present` of every answered call with its label, keyed like S7's calibration entry (the key's last field is
     the request kind's calibration group, `kind_groups`).
@@ -661,9 +689,28 @@ def vlm_rows(
             counts["without_label"] += 1
             continue
         own_folder = c["concept_source_id"] == c["source_id"] and c["concept_folder"] == item.folder
+        if item.production:
+            own_folder = (
+                own_folder
+                and folders_of is not None
+                and folders_of.get((c["concept_source_id"], int(c["concept_ordinal"]))) == item.folder
+            )
         keyword: str | None = None
         population = POP_GOLD
-        if kind == KIND_KEYWORD:
+        if item.production and kind == KIND_KEYWORD:
+            k = c["keyword_index"]
+            keyword = words[k] if k is not None and 0 <= k < len(words) else None
+            label = (
+                True
+                if own_folder
+                and item.outcome is not None
+                and keyword in item.present
+                and keyword not in item.unknown
+                else None
+            )
+        elif item.production:
+            label = production_concept_label(words, item, own=own_folder)
+        elif kind == KIND_KEYWORD:
             k = c["keyword_index"]
             keyword = words[k] if k is not None and 0 <= k < len(words) else None
             label = None if keyword is None else label_keyword(keyword, item)
@@ -710,7 +757,7 @@ def vlm_rows(
         if label is None:
             counts["unknown_or_partial"] += 1
             continue
-        if not label and population == POP_GOLD:
+        if not label and population == POP_GOLD and not item.production:
             population = POP_CONSTRUCTION
         if excluded is not None and exclusions is not None:
             if item.split == TEST:

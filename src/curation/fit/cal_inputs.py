@@ -318,9 +318,14 @@ def load_cal_inputs(
     vlm: bool,
     keyword_labels: KeywordLabels | None = None,
     concept_labels: tuple[list[dict[str, Any]], dict[str, Any]] | None = None,
+    production: bool = False,
     run_id: str
     | None = None,  # the fit's run id: names the probe record of another data root in `fit.vlm_runs`
 ) -> CalData:
+    if production and (s.user_verdicts_file is not None or s.vlm_label_exclusions_file is not None):
+        raise FitInputError(
+            "production calibration accepts manifest labels only; external verdicts and exclusions are refused"
+        )
     loaded = _scenarios(store, scenario_ids)
     kinds = {sid: str(sc.scenario["kind"]) for sid, sc in loaded.items()}
     live = [
@@ -339,18 +344,20 @@ def load_cal_inputs(
         "ignored_scenarios": sorted(sid for sid in scenario_ids if sid not in live),
         "gold_fingerprints": sorted({str(loaded[sid].scenario["gold_fingerprint"]) for sid in live}),
         "split_strategies": sorted({str(r["split_strategy"]) for sid in live for r in loaded[sid].labels}),
-        "construction_negatives": True,
+        "construction_negatives": not production,
         "calibration": {"truth": {}},
     }
     for sid in live:
-        truth[sid], counts = truth_of(sid, loaded[sid].labels, files[sid])
+        truth[sid], counts = truth_of(
+            sid, loaded[sid].labels, files[sid], **({"production": True} if production else {})
+        )
         info["calibration"]["truth"][sid] = counts
     data = CalData(info=info)
     data.folders = {(sid, content): item.folder for sid in live for content, item in truth[sid].items()}
     tables = {sid: _s3_tables(store, config, sid) for sid in live}
     user_table: UserVerdicts | None = None
     scoped: dict[str, ScenarioVerdicts] = {}
-    if s.user_verdicts_file is not None and s.keyword_compare is not None:
+    if not production and s.user_verdicts_file is not None and s.keyword_compare is not None:
         from curation.ground_truth.user_verdicts import UserVerdictError, read_user_verdicts
 
         try:
@@ -366,7 +373,7 @@ def load_cal_inputs(
                 gold_copies(loaded[sid].labels, files_by_occurrence(files[sid])),
             )
     exclusions: VlmLabelExclusions | None = None
-    if vlm and s.vlm_label_exclusions_file is not None and s.keyword_compare is not None:
+    if not production and vlm and s.vlm_label_exclusions_file is not None and s.keyword_compare is not None:
         from curation.ground_truth.vlm_label_exclusions import ExclusionError, read_exclusions
 
         try:
@@ -528,6 +535,9 @@ def load_cal_inputs(
         keywords_of = {
             (sid, int(c["concept_ordinal"])): tuple(c["keywords"]) for sid in live for c in tables[sid][0]
         }
+        folders_of = {
+            (sid, int(c["concept_ordinal"])): str(c["folder"]) for sid in live for c in tables[sid][0]
+        }
         per_run: list[tuple[str, list[VlmRow]]] = []
         run_counts: dict[str, Any] = {}
         for entry_id, entry_root, entry_set in s.vlm_runs:
@@ -546,7 +556,14 @@ def load_cal_inputs(
                 finally:
                     other.close(run_id)
             run_rows, run_counts[entry_id] = vlm_rows(
-                calls, truth, keywords_of, data.roles, s.vlm_kind_groups, scoped or None, exclusions
+                calls,
+                truth,
+                keywords_of,
+                data.roles,
+                s.vlm_kind_groups,
+                scoped or None,
+                exclusions,
+                **({"folders_of": folders_of} if production else {}),
             )
             per_run.append((entry_id, run_rows))
         data.vlm, merged = merge_runs(per_run)

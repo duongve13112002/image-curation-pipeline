@@ -133,17 +133,16 @@ def main(argv: list[str] | None = None) -> int:
                 fitted = candidate.values.get("fitted")
                 if fitted is not None and fitted.get("origin") != "production":
                     raise FitError(f"production fit {name} cannot inherit dev-fitted values")
-            if (
-                args.silver_run
-                or args.silver_agent_labels
-                or args.router
-                or args.vlm_calls
-                or args.keyword_labels
-                or args.concept_labels
-                or args.benchmark_sources
-                or args.soft_labels
-            ):
-                raise FitError("production fit currently accepts only its attested baseline scenarios")
+            from .run import check_production_label_sources
+
+            check_production_label_sources(
+                silver_run=args.silver_run,
+                silver_agent_labels=args.silver_agent_labels,
+                benchmark_sources=args.benchmark_sources,
+                keyword_labels=args.keyword_labels,
+                concept_labels=args.concept_labels,
+                soft_labels=args.soft_labels,
+            )
         else:
             _smoke(config, f"profile {args.profile}")
             _smoke(overlay_config, f"overlay {args.overlay}")

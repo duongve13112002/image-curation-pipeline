@@ -6,6 +6,8 @@ Decisions, deviations, assumptions, tradeoffs, rejected alternatives and risks, 
 
 **PM decisions pending user review:** (A) ingestion requires an explicit per-run digest for every reviewed manifest, exactly matching the validator's digest set; there is no origin switch or default. (B) v1 accepts only `labels.annotator == "user"` as gold; other annotators refuse the entire input. Both choices are reversible and supplement the manifest's own attestation; neither authenticates the user or proves a sample is representative.
 
+**PM decision pending user review:** Production router and VLM calibration use only explicitly labelled occurrence/concept pairs from the manifest; unlabelled and unknown pairs do not become construction negatives. Insufficient evidence leaves the existing sentinel in place. Silver and benchmark inputs do not establish production origin. This decision is reversible.
+
 ## 2026-11-20 T-031 active-learning simulation: go criterion not met
 
 - **Result (experiment, `data/e2elarge-al/out2/report.md`, config `runs/e2elarge/al-full2.yaml`, 0 paid calls):** pool 1,300 calibration dev items with an S7 answer; held-out side scored only. Labels until the first adopted VLM calibration, seeds 1/2/3: `uncertainty` 1,300/1,300/1,300 (the whole pool), `random` 600/1,200/1,000, `monitor_stratified` (decision 291's sampler) 900/1,000/800. Every adopted point has 0 wrong rejects and kept-correct recall 1.000; with the whole pool every rule gives the reference uncertain share 0.213 (the full fit's result reproduced). Mean over seeds reaches 0.213 at 1,000 labels for `monitor_stratified`, at 1,300 for `uncertainty` and `random` (random seed 2 adopts only at 1,200).

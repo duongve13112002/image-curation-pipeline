@@ -126,6 +126,23 @@ def _missing(names: tuple[str, ...], why: str) -> list[FitResult]:
     return [not_run(n, why) for n in names]
 
 
+def check_production_label_sources(
+    *,
+    silver_run: str | None = None,
+    silver_agent_labels: Any = None,
+    benchmark_sources: Sequence[str] = (),
+    keyword_labels: str | None = None,
+    concept_labels: str | None = None,
+    soft_labels: bool = False,
+) -> None:
+    if silver_run or silver_agent_labels:
+        raise FitError("production fit refuses silver: AI-labelled data is not production-origin gold")
+    if benchmark_sources:
+        raise FitError("production fit refuses benchmark: public data is not production-origin gold")
+    if keyword_labels or concept_labels or soft_labels:
+        raise FitError("production fit requires manifest labels, not external or constructed labels")
+
+
 def check_production_evidence_target(project_root: Path, evidence_root: str, run_id: str) -> None:
     """A production run must not replace evidence belonging to a dev fit."""
     directory = report_dir(project_root, evidence_root, run_id)
@@ -454,17 +471,14 @@ def run_fit(
         if isinstance(fitted, Mapping) and fitted.get("origin") != "production":
             raise FitError("production fit profile cannot inherit dev-fitted values")
         check_production_evidence_target(project_root, settings.evidence_root, run_id)
-        if (
-            silver_run
-            or silver_agent_labels
-            or router
-            or vlm_calls
-            or keyword_labels
-            or concept_labels
-            or benchmark_sources
-            or soft_labels
-        ):
-            raise FitError("production fit currently accepts only its attested baseline scenarios")
+        check_production_label_sources(
+            silver_run=silver_run,
+            silver_agent_labels=silver_agent_labels,
+            benchmark_sources=benchmark_sources,
+            keyword_labels=keyword_labels,
+            concept_labels=concept_labels,
+            soft_labels=soft_labels,
+        )
         data_root = store.local_root()
         if data_root is None:
             raise FitError("production fit requires a local data root")
@@ -513,6 +527,11 @@ def run_fit(
     cal_settings: CalSettings | None = None
     if router or vlm_calls:
         cal_settings = CalSettings.from_config(config, router=router, vlm=vlm_calls, held=held_view)
+        cal_options: dict[str, Any] = {}
+        if production:
+            cal_options["production"] = True
+        if concept_labels is not None:
+            cal_options["concept_labels"] = read_concept_labels(store, concept_labels)
         inputs.cal = load_cal_inputs(
             store,
             config,
@@ -523,11 +542,7 @@ def run_fit(
             vlm=vlm_calls,
             run_id=run_id,
             keyword_labels=read_keyword_labels(store, keyword_labels) if keyword_labels is not None else None,
-            **(
-                {"concept_labels": read_concept_labels(store, concept_labels)}
-                if concept_labels is not None
-                else {}
-            ),
+            **cal_options,
         )
         for key, value in inputs.cal.info.items():
             if key == "embedding_model":
@@ -618,6 +633,25 @@ def run_fit(
         **extra,
     )
     # T-CANDKEYS (decision 245): a key the user chose is never adopted, and the overlay releases a fitted value it holds for it
+    if production:
+        from .router import CONSTRUCTION_NOTE as ROUTER_CONSTRUCTION_NOTE
+        from .router import WRONG_FOLDER_NOTE
+        from .vlm import CONSTRUCTION_NOTE as VLM_CONSTRUCTION_NOTE
+        from .vlm import KIND_NOTE
+
+        excluded_notes = {ROUTER_CONSTRUCTION_NOTE, WRONG_FOLDER_NOTE, VLM_CONSTRUCTION_NOTE, KIND_NOTE}
+        results = [
+            replace(
+                result,
+                notes=(
+                    *(note for note in result.notes if note not in excluded_notes),
+                    "Production labels are explicit manifest labels; unlabelled and unknown pairs are excluded.",
+                ),
+            )
+            if result.name.startswith(("router.", "vlm."))
+            else result
+            for result in results
+        ]
     results = release_to_owner(
         results
     )  # `combine` alone adopts the keys of `owned.OWNED_KEYS` (also from a cached shard)
