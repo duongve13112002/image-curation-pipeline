@@ -273,6 +273,7 @@ def load_profile(path: str | Path, *, project_root: str | Path, mode: str | None
         merged = merge_nodes(merged, later.node)
     ctx = Ctx(
         schema_dir=schema_dir(root),
+        profile_mode=mode,
         inherited=inherited_values(chain, root),
         fitted_chain=chain_facts(chain),
         root_fit_sentinels=root_fit_sentinels(chain, root),

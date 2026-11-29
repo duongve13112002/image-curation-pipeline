@@ -149,6 +149,42 @@ def test_kwfix_the_verified_rule_change_moves_the_s7_stage_hash(
     assert stage_hash(s, cal) != new
 
 
+def test_s7_hash_preserves_head_digest_for_ready_example(root: Path) -> None:
+    from curation.vlm.stage import _stage_hash
+
+    cfg = s7s_config(root, urls={"main": "http://127.0.0.1:9"})
+    settings = StageSettings.from_config(cfg, root)
+    assert _stage_hash(settings, "sha256:" + "0" * 64) == (
+        "sha256:763a02ca5a3aac714efdd8e2c242ea06f0dbb7fce70131858f87672045131574"
+    )
+
+
+def test_s7_hash_preserves_head_digest_for_tracked_a6_profile() -> None:
+    from curation.profile import load_profile
+    from curation.vlm.stage import _stage_hash
+
+    root = Path(__file__).resolve().parents[2]
+    cfg = load_profile(root / "configs/curation.dev.a6.yaml", project_root=root)
+    settings = StageSettings.from_config(cfg, root)
+    # A6 collects calibration, so the stage hash needs a synthetic calibration digest.
+    assert _stage_hash(settings, "sha256:" + "0" * 64) == (
+        "sha256:747ad3edc2fbf46ceb1fe7f3592792290dfd95d7e96065945a01f389085fb804"
+    )
+
+
+def test_mixed_text_backend_stage_hash_handles_omitted_formats(root: Path) -> None:
+    from curation.vlm.stage import _stage_hash
+
+    cfg = s7s_config(root, urls={"main": "http://127.0.0.1:9"})
+    cfg.set("vlm.roles.keyword_scorer.backend", "cloud_gemini")
+    cfg.set("vlm.roles.keyword_scorer.image", None)
+    configured = StageSettings.from_config(cfg, root)
+    digest = _stage_hash(configured, "sha256:" + "0" * 64)
+    cfg.delete("vlm.backends.cloud_gemini.accepted_image_formats")
+    omitted = StageSettings.from_config(cfg, root)
+    assert _stage_hash(omitted, "sha256:" + "0" * 64) != digest
+
+
 def test_s7s_the_calibration_and_the_image_size_enter_the_stage_hash(
     root: Path, posix_store: Storage
 ) -> None:

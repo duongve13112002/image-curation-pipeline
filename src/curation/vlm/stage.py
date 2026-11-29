@@ -425,8 +425,8 @@ def backend_identity(b: Any) -> dict[str, Any]:
         "model_id": b.model_id,
         "revision": b.model_revision,
         "dialect": b.dialect,
-        "accepted_image_formats": sorted(
-            b.accepted_image_formats
+        "accepted_image_formats": (
+            sorted(b.accepted_image_formats) if b.accepted_image_formats is not None else None
         ),  # decides which bytes the image is sent as
         "extra_body": b.extra_body,
         "thinking_off_wire": b.thinking_off_wire,

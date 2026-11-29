@@ -439,6 +439,8 @@ class Obj(Spec):
                     node.mark,
                     f"missing key {key!r}" + (f" ({hint})" if hint else ""),
                 )
+        if not path:
+            _text_only_image_omissions(out, ctx)
         return out
 
     def _json(self) -> dict[str, Any]:
@@ -448,6 +450,42 @@ class Obj(Spec):
             "required": [k for k in self.fields if k not in self.optional],
             "properties": {k: v.json() for k, v in self.fields.items()},
         }
+
+
+def _text_only_image_omissions(values: dict[str, Any], ctx: Ctx) -> None:
+    """Keep missing-image refusals unless every configured VLM role is explicitly text-only."""
+    vlm = values.get("vlm")
+    roles = vlm.get("roles") if isinstance(vlm, dict) else None
+    if (
+        not isinstance(roles, dict)
+        or not roles
+        or not all(
+            isinstance(role, dict) and "image" in role and role["image"] is None for role in roles.values()
+        )
+    ):
+        return
+    from .reads import MODES
+
+    mode = ctx.profile_mode
+    decode = mode is not None and mode in MODES and "S0" in MODES[mode]
+    image_keys = {"vlm.image_max_side", "vlm.image_resample", "vlm.image_memo_bytes"}
+    if not decode:
+        image_keys.add("integrity.max_image_pixels")
+    ctx.problems[:] = [
+        problem
+        for problem in ctx.problems
+        if not (
+            problem.code == "missing_key"
+            and (
+                problem.path in image_keys
+                or (
+                    len(parts := problem.path.split(".")) == 4
+                    and parts[:2] == ["vlm", "backends"]
+                    and parts[3] in {"accepted_image_formats", "max_request_image_bytes"}
+                )
+            )
+        )
+    ]
 
 
 @dataclass(frozen=True, kw_only=True)
