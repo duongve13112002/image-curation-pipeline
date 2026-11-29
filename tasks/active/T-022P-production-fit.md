@@ -1,5 +1,145 @@
 # T-022P Production-origin fit — Step 0 design
 
+## Review 4 (Claude, delta)
+
+PASS with findings: P2 gold duplicate counting regressed; P3 calibration resolves conflicting duplicate truth before selection; P3 representative selection ignores each fit's eligibility. All three are explicitly assigned for this round; the P2 is a must-fix and the P3 fixes are user-directed.
+
+## Fix round 3
+
+### Turn 3 Step 0
+
+- **Unknowns:** Verify first-run validation precedes opening the second; determine whether preliminary truth counts differ for gold; preserve production collection.
+- **Questions:** None blocking; scope and gold compatibility are explicit.
+- **Plan:** (1) In progress: red-first regression and source comparison. (2) Restore gold run-by-run processing. (3) Run tests, two mutants, static checks and audit.
+- **Finish line:** First invalid call fails before the unreadable second run; checks, digest and audit recorded (R-004, R-007).
+- **Configuration impact:** No profile, model, provider, path, resource, concurrency, inference, timeout or lifecycle settings change. Run lists, call identities and labels are existing protocol inputs; literals are protocol-bound or test-only.
+- **Classification and research:** The failure-order defect blocks this brief and must be fixed. The `a9fe01b8` diff verifies the original per-run flow and that preliminary label filtering/count changes are guarded by `production`; no external API is added.
+
+**Turn 3 progress 1:** Red `test_gold_vlm_rejects_first_run_before_reading_unreadable_second` at `test_fit_keyword_labels.py:847`: `KeyError: 'b'` from reading the second run before the invalid first call. `a9fe01b8` comparison shows preliminary truth filtering and count changes are production-only; the gold `truth_of` call receives the same labels and files. Next: restore lazy gold reading.
+
+**Turn 3 progress 2:** `read_runs` now yields each run for gold and is materialized only for production. Ruff `All checks passed!`; format `2 files already formatted`; mypy `Success: no issues found in 2 source files`. The background driver is running the importer batch and two mutants; the dev overlay SHA-256 matches the brief.
+
+### Turn 3 configuration audit and handoff
+
+| Behavior | Configuration / validation / example | Override and refusal or exclusion test | Literal class |
+|---|---|---|---|
+| Gold VLM run order | Existing `fit.vlm_runs` settings and request identity; existing profiles | `test_gold_vlm_rejects_first_run_before_reading_unreadable_second` rejects the invalid first call before reading the second; eager-gold mutant killed | protocol-bound |
+| Production VLM collection | Existing run list and manifest occurrence labels | `test_production_pairs_select_usable_occurrence[vlm]`; lazy-production mutant killed | protocol-bound |
+| Preliminary truth counts | Existing label and file tables | Source comparison with `a9fe01b8`: selection/count changes apply only to production; gold uses the same `truth_of` inputs | protocol-bound |
+| Other round-3 behaviors | Existing technical/health/router protocol inputs | Turn 2 audit rows and final-byte evidence above; no changes in this turn | protocol-bound |
+
+No model, provider, profile, path, threshold, endpoint, resource, concurrency, timeout or lifecycle settings changed; no new operational default or runtime literal. Configs sweep and profile importers are not triggered (no contract, schema, example or profile changed); digest-pin suites are not triggered (no hashed input changed). This audit supersedes the turn-2 open failure-order row.
+
+- **Work completed:** `cal_inputs.py` reads gold VLM runs lazily in their original order and materializes production runs for selection; the regression test demonstrates the first-run refusal. Preliminary truth-count differences are production-only.
+- **Results (unit/synthetic):** `.tmp/pfitg3/run3.py` used `D:/Project_github/image-curation-pipeline/.venv/Scripts/python.exe -B tools/agent-workflow/test_slot.py -- D:/Project_github/image-curation-pipeline/.venv/Scripts/python.exe -m pytest -p no:cacheprovider <tests> -q -rf --basetemp=.tmp/b`. The new test, all `tests/fit` importers, the two named fit suites and five outside importers: **500 passed in 72.02s**; eager-gold and lazy-production mutants killed. Red: `test_fit_keyword_labels.py:847`, `KeyError: 'b'`. Exact test list, scratch import origins and output: `.tmp/pfitg3/run3.log`.
+- **Static checks:** Ruff `All checks passed!`; `ruff format --check` `2 files already formatted`; mypy `Success: no issues found in 2 source files`; `git diff --check` exit 0. Dev overlay SHA-256 `1b74e25198989c328486f9abde6a1e88f48994636cfbb4556882501134a491e5`.
+- **Cleanup / limits:** Driver PID 109508 and its awaited child exited; scratch mutant copies and markers removed. Cited driver/log and prior test/mypy caches remain. No paid calls, GPU, user data, network, apply execution, commit or push; independent review `not_run` and is next. **Noticed, not done:** `docs/implementation-notes.md` still says non-production failure ordering is under review; the brief excludes that file from this turn's scope.
+- **Current status:** REVIEWING; ready for independent review.
+- **What was already done:** Gold failure order restored and red/green/mutant evidence recorded; production collection preserved; gold truth counts unchanged.
+- **What the next agent must do:** Review the final delta and resolve the now-stale implementation-note wording within an authorized scope.
+- **What must not be repeated:** Do not eagerly read gold runs, make production collection lazy, or rerun checks on unchanged bytes.
+
+### Turn 2 Step 0
+
+- **Unknowns:** Router and VLM have distinct scored/call populations; representative selection must not merge their eligible sets or turn excluded labels into negatives. Health requires an own-folder score. Preserve gold behavior and request validation.
+- **Questions:** None blocking; the brief specifies deterministic per-fit selection and the implementation is authorized.
+- **Plan:** (1) In progress: add one red reproduction per path. (2) Select usable occurrences using each fit's actual inputs. (3) Format, run delta suites and three scratch mutants, then audit and hand off.
+- **Finish line:** Each path retains its usable duplicate, scoped checks pass, and the unchanged overlay digest and audit are recorded. R-004, R-007, R-001, R-005.
+- **Configuration impact:** No configuration, profile, model, provider, resource, path, timeout or lifecycle changes. Existing scenario labels, decoded identities, S3 scores and S7 calls are protocol inputs; literals are protocol-bound or test-only.
+- **Classification:** These selection defects block the user's explicit done check and are must-fix for this task. Research: `inputs.py` folder items and representatives, `pairs.py` router/VLM pairs, and `cal_inputs.py` loader, source-verified in this worktree; no external API added.
+
+**Turn 2 progress 1:** All three behavioral reds in `.tmp/pfitg3/run2.log`: health `test_fit_inputs.py:383`; router and VLM `test_fit_keyword_labels.py:560`; 3 failed. Next: elect independently from rows the corresponding builder actually accepts.
+
+**Turn 2 progress 2:** Implemented health score-based election and independent router/VLM elections using their pair builders and stored inputs. The focused run passed the three new cases; an older fixture needed its expected occurrence's own score and was corrected. The required broad delta/importer batch and mutants are running in one driver; formatting, Ruff and mypy passed on four files. Remaining review: preserve gold loader ordering, audit selection counts, and check the completed run before handoff.
+
+**Turn 2 research:** `router/run.py:920-958` verifies an own pair requires its ordinal in the score row; `pairs.py:326-334` rebuilds a concept map per call, so invoking it for every candidate scales as occurrences times concepts. This is a source-verified performance concern for arbitrary-size input (R-037); replace the candidate probe with indexed own-score and keyword eligibility while preserving `production_concept_label` semantics, then verify the delta.
+
+**Turn 2 progress 3:** Initial green: 1586 passed, 1 skipped; all three mutants killed, in `.tmp/pfitg3/run2.log`. Subsequent self-review found the per-candidate concept-map rebuild and gold loader read ordering; replaced the former with indexed own-score/keyword checks, preserved the latter, and corrected VLM duplicate counts. A second invocation of the same background driver is necessary because those bytes changed; it appends the final batch and three fresh mutants to the same log. Ruff `All checks passed!`; format `4 files already formatted`; mypy `Success: no issues found in 4 source files`.
+
+**Turn 2 open check:** The VLM loader currently collects all listed runs before constructing rows, including gold runs; the prior gold loader validated and constructed each run in sequence. The successful output is expected to agree, but failure ordering has not been pinned. Do not claim unchanged gold failure behavior until this is resolved or reviewed.
+
+### Turn 2 configuration audit
+
+| Behavior | Configuration / validation / example | Override and exclusion or refusal evidence | Literal class |
+|---|---|---|---|
+| Gold duplicate counting | Existing label/file protocol; no profile key | `test_gold_images_preserves_duplicate_occurrences`; missing files and invalid split in `test_fit_inputs.py` | protocol-bound |
+| Technical selection | Existing gold-exact user keep labels and decoded content | `test_technical_representative_selects_eligible_keep`; partial, non-user and null excluded | protocol-bound |
+| Health selection | Existing decoded content and S3 own-folder rank | `test_production_health_selects_occurrence_with_own_score`; lower unscored occurrence excluded; mutant killed | protocol-bound |
+| Router selection | Existing S3 own scores, keywords, and manifest labels | `test_production_pairs_select_usable_occurrence[router]`; unsupported own pair excluded; mutant killed | protocol-bound |
+| VLM selection | Existing S7 calls, prompt identity and manifest labels | `test_production_pairs_select_usable_occurrence[vlm]`; unsupported occurrence excluded; mutant killed | protocol-bound |
+| Non-production VLM failure order | Existing run list and request validation | **Open defect:** a later run is now read before an earlier run's invalid call is checked; behavior test `not_run` | defect |
+
+No model, provider, path, profile, threshold, endpoint, resource, worker or lifecycle configuration changed. Runtime literals are existing protocol values; fixture literals are test-only. Configs sweep and profile importers were not triggered (no contract, schema, example or profile change). The audit remains incomplete because the non-production VLM failure-order change conflicts with the requested gold compatibility.
+
+### Turn 2 completion report and handoff
+
+- **Work completed:** `inputs.py` chooses health representatives with own-folder scores; `cal_inputs.py` elects router and VLM representatives separately from usable occurrence inputs. Indexed router checks avoid re-creating a concept map per candidate; production VLM duplicate counts follow retained rows. Tests cover each review path; `docs/implementation-notes.md` records the rule and compatibility issue.
+- **Results (unit/synthetic):** The driver `.tmp/pfitg3/run2.py` ran `D:/Project_github/image-curation-pipeline/.venv/Scripts/python.exe -B tools/agent-workflow/test_slot.py -- D:/Project_github/image-curation-pipeline/.venv/Scripts/python.exe -m pytest -p no:cacheprovider <tests> -q -rf --basetemp=.tmp/b`. On final bytes, `tests/fit` plus the five specified outside importers gave `1586 passed, 1 skipped in 386.64s`; three scratch-file mutants were killed. Full output, commands and import origins: `.tmp/pfitg3/run2.log`; mutant definitions: `.tmp/pfitg3/mutations.json`. The same background driver was invoked twice because self-review changed source after the first green; the second run is the final-byte evidence. Focused pre-green test had 4 passed, 1 failed due to a fixture missing its expected own score; the fixture was corrected before the green run.
+- **Static checks:** Ruff `All checks passed!`; `ruff format --check` `4 files already formatted`; mypy `Success: no issues found in 4 source files`; `git diff --check` exit 0. Dev overlay SHA-256 `1b74e25198989c328486f9abde6a1e88f48994636cfbb4556882501134a491e5`.
+- **Remaining and risks:** Non-production VLM failure ordering differs in source: the loader now reads every run before processing any calls, whereas the earlier loader processed each run before reading the next. A reproducing test and fix are `not_run` because the brief's step budget was exhausted. The shared preliminary `calibration.truth` counts are computed before the per-fit elections and can identify a different selected occurrence across scenarios; audit that evidence separately. No paid call, GPU, user data, network, apply execution, commit, push or final review was performed. Scratch mutant file copies and marker files were removed; cited driver/log/definitions and test/mypy caches remain. Both owned drivers exited after waiting for their children.
+- **Current status:** IMPLEMENTING; not ready for acceptance because gold VLM failure ordering remains unresolved.
+- **What was already done:** Three behavioral red tests, final synthetic suite, three killed mutants, static checks and overlay digest above; source changes remain uncommitted.
+- **What the next agent must do:** Pin and restore non-production VLM run-by-run validation order, assess per-fit truth-count evidence, rerun the affected tests and audit, then request the required review.
+- **What must not be repeated:** Do not present the initial green as final-byte evidence, treat nonrepresentatives as negatives, or assert a gold failure-path equivalence that has not been verified.
+
+### Step 0
+
+- **Unknowns:** Eligibility differs between technical, folder health and calibration; selection must preserve missing-file refusals and split checks. Existing round-2 tests may encode the gold regression.
+- **Questions:** None blocking; decisions 619, 625 and 628 authorize this scope.
+- **Plan:** (1) In progress: add red regressions and identify eligible rows. (2) Select deterministic representatives per fit and filter before truth. (3) Run requested checks, audit and handoff.
+- **Finish line:** Three regressions pass, gold behavior restored, checks and limitations recorded.
+
+### Configuration impact
+
+No model, provider, path, device, resource, concurrency, inference, timeout, lifecycle, profile or schema setting changes. Manifest labels, decoded content IDs, split and fit counts are existing protocol inputs. Audit selection, exclusions and all retained literals; no external API is introduced.
+
+### Research evidence
+
+| Question | Source | Finding | Class |
+|---|---|---|---|
+| Label eligibility and truth | `inputs.py`, `pairs.py`, `ground_truth/hooks.py`, `cal_inputs.py` at 7c7b6cf9 | Technical accepts user gold-exact keep; calibration accepts user gold with its certainty set; truth conflicts by content. | source-verified |
+| Label preservation | `contracts/production-provenance.md` | Occurrence labels remain verbatim. | documented |
+| Findings | `.tmp/pm-state/pfitrv4-review.md` | Three duplicate-selection defects. | source-verified |
+
+**Progress 1:** Red on 7c7b6cf9 in `.tmp/pfitg3/run.log`: gold count `test_fit_inputs.py:36` (1 vs 2); technical eligibility `:46` (missing new eligibility API); calibration `test_fit_keyword_labels.py:526` (0 vs 1, both cases). Next: implement selection and rerun. The technical red identifies the missing selector interface rather than a behavioral assertion.
+
+**Progress 2:** Gold deduplication now applies only to production; technical selection uses eligible gold-exact user keeps; calibration excludes null outcomes and filters before `truth_of`. A broad synthetic batch is running. Ruff check passed; initial format check requested formatting in three files; mypy passed on four files. Investigating score/concept eligibility before claiming complete selection.
+
+**Progress 3:** Direct importer scan found exactly the five outside modules in the brief; all are included. At the first scheduled log read the green batch was at 86%, without reported failures. Remaining defect: health election can select a root or unscored occurrence; calibration election does not yet consider whether the own-concept keywords support a label. Thus per-fit eligibility is incomplete. The technical red was an interface failure rather than a behavioral red; this remains a test evidence limitation.
+
+### Configuration audit — round 3 (incomplete)
+
+| Behavior | Configuration / validation / example | Override and refusal or exclusion evidence | Literal class |
+|---|---|---|---|
+| Gold duplicate counting | No config; existing label and file protocol | `test_gold_images_preserves_duplicate_occurrences` passed; invalid split and missing file covered in `test_fit_inputs.py` | protocol-bound |
+| Technical representative | No config; existing user gold-exact keep labels and decoded content | `test_technical_representative_selects_eligible_keep` passed for partial, non-user and null; red was missing selector API, not a behavioral assertion | protocol-bound |
+| Calibration truth selection | No config; existing manifest outcome and gold certainty | `test_production_calibration_selects_before_truth` passed for keep and null duplicate; own-concept eligibility remains incomplete | protocol-bound |
+| Folder-health selection | No config; existing decoded rows and S3 folder scores | Existing representative test passed; root and missing-score eligibility remain incomplete | protocol-bound; open defect |
+
+No model, provider, profile, threshold, endpoint, path, resource, worker or lifecycle values changed. No contract, schema, example or profile changed, so the configs sweep and profile-importer sweep were not triggered. All changed runtime literals are existing protocol values; test values are test-only. Audit fails until the two open eligibility cases and their tests are addressed.
+
+### Completion report — round 3 (partial)
+
+- **Work completed:** Gold-only duplicate counting restored; technical candidates filter by label eligibility; calibration selects occurrence rows before content truth. `docs/implementation-notes.md` records the incomplete eligibility limit.
+- **Evidence (unit/synthetic):** `.tmp/pfitg3/run.py` invoked `D:/Project_github/image-curation-pipeline/.venv/Scripts/python.exe -B tools/agent-workflow/test_slot.py -- D:/Project_github/image-curation-pipeline/.venv/Scripts/python.exe -m pytest -p no:cacheprovider <tests> -q -rf --basetemp=.tmp/b`; the exact test list and red/green output are in `.tmp/pfitg3/run.log`: 2397 passed, 4 skipped in 700.98s. Red lines and limitation are in progress 1. The dev overlay SHA-256 is `1b74e25198989c328486f9abde6a1e88f48994636cfbb4556882501134a491e5`.
+- **Static checks:** Ruff `All checks passed!`; `ruff format --check` reported `3 files would be reformatted, 1 file already formatted`; mypy `Success: no issues found in 4 source files`. Formatting remains outstanding.
+- **Problems and remaining work:** Per-fit selection remains incomplete as stated in progress 3. Mutants `not_run` (step budget exhausted; scratch driver prepared but not run); no GPU, paid calls, user data, network, apply execution, commit or push. The runner exited 0 and its awaited child completed. Review is `not_run`; this partial round is not ready for acceptance.
+- **Limits:** Unsigned evidence and previously recorded production limits remain. **Noticed, not done:** Full score- and own-concept-aware representative selection and its red-first tests.
+
+### Handoff — round 3
+
+- **Current status:** IMPLEMENTING; incomplete and not ready for review.
+- **What was already done:** Red and green evidence, partial code, audit and unchanged overlay hash are recorded above; the broad green applies to the present runtime/test bytes.
+- **What the next agent must do:** Finish eligible selection for folder health and calibration, add behavioral red-first coverage including the original technical selector, format, rerun affected tests and the required three mutants, then complete the audit and review.
+- **What must not be repeated:** Do not claim the technical interface failure as a behavioral red, turn excluded duplicates into negatives, or treat the current broad green as covering future code changes.
+
+## Worker completion
+
+- [x] **Changes:** Gold VLM processing restored to run-by-run order; production collection and representative choice retained.
+- [x] **Checks:** Final synthetic batch 500 passed; two mutants killed; Ruff, format and mypy passed; red line and overlay digest above.
+- [x] **Cleanup:** Driver and awaited children exited; mutant copies and markers removed. Cited scripts, logs and prior test/mypy caches remain.
+- [x] **Remaining:** Independent review; stale implementation-note wording is outside this turn's authorized scope. No commit was made.
+
 ## Review 3 (Claude, delta)
 
 PASS, static review; probes `not_run` because the slot was busy. P3: technical fit counts duplicate kept occurrences twice, contrary to user decision 628. P3: `production_concept_label` treats `keep` as own-concept positive even when only other tags were labelled, contrary to decision 625. P3 accepted limit: the loader checks flat provenance digests, not the triples; this is within the unsigned-record limit of decision 621.

@@ -108,7 +108,7 @@ def gold_images(
         ):
             duplicate_excluded += 1
             continue
-        if content is not None:
+        if representatives is not None and content is not None:
             if content in seen_content:
                 duplicate_excluded += 1
                 continue
@@ -223,12 +223,20 @@ class ScenarioRows:
     extra: dict[str, Any] = field(default_factory=dict)
 
 
-def production_representatives(scenarios: Sequence[ScenarioRows]) -> dict[str, tuple[str, str]]:
-    """Choose one stable decoded occurrence per content across production sources."""
+def technical_eligible(row: Row) -> bool:
+    return bool(concept_reference_rows([dict(row)])) and row["expected_outcome"] == KEEP
+
+
+def production_representatives(
+    scenarios: Sequence[ScenarioRows], *, eligible: Callable[[Row], bool] = lambda row: True
+) -> dict[str, tuple[str, str]]:
+    """Choose the least decoded eligible occurrence per content across production sources."""
     representatives: dict[str, tuple[str, str]] = {}
     for scenario in scenarios:
         by_occ = files_by_occurrence(scenario.files)
         for row in scenario.labels:
+            if not eligible(row):
+                continue
             key = occurrence(row)
             file = by_occ.get(key)
             content = None if file is None else file.get("content_id")
@@ -580,7 +588,10 @@ def load_inputs(
     rows = [ScenarioRows(sid, kinds[sid], loaded[sid].labels, files[sid]) for sid in live]
     content_splits(rows)  # before any fit: one split side per content across every scenario read
     production_ids = {sid for sid in live if loaded[sid].report.get("schema") == "production_scenario.v1"}
-    representatives = production_representatives([row for row in rows if row.scenario_id in production_ids])
+    production_rows = [row for row in rows if row.scenario_id in production_ids]
+    technical_reps = production_representatives(
+        [row for row in production_rows if row.kind in TECHNICAL_KINDS], eligible=technical_eligible
+    )
     info: dict[str, Any] = {
         "scenarios": {sid: kinds[sid] for sid in scenario_ids},
         "ignored_scenarios": ignored,
@@ -607,7 +618,7 @@ def load_inputs(
             got, counts = gold_images(
                 loaded[sid].labels,
                 files[sid],
-                **({"representatives": representatives} if sid in production_ids else {}),
+                **({"representatives": technical_reps} if sid in production_ids else {}),
             )
             images.extend(got)
             info.setdefault("technical", {})[sid] = counts
@@ -616,15 +627,41 @@ def load_inputs(
     if health:
         items = []
         info["embedding_model"] = embedding_identity(config)
+        health_tables = {
+            sid: _read_health_tables(store, config, sid) for sid in health if sid in production_ids
+        }
+        eligible_health: set[tuple[str, str]] = set()
         for sid in health:
-            concepts, scores = _read_health_tables(store, config, sid)
+            if sid not in production_ids:
+                continue
+            concepts, scores = health_tables[sid]
+            ordinals = {c["folder"]: c["concept_ordinal"] for c in concepts if c["folder"] != ROOT_FOLDER}
+            scored = {(s["content_id"], int(ordinal)) for s in scores for ordinal in s["own_concept_ids"]}
+            by_occ = files_by_occurrence(files[sid])
+            for label in loaded[sid].labels:
+                key = occurrence(label)
+                f = by_occ.get(key)
+                if (
+                    f is not None
+                    and f["folder"] in ordinals
+                    and (f.get("content_id"), ordinals[f["folder"]]) in scored
+                ):
+                    eligible_health.add(key)
+        health_reps = production_representatives(
+            [row for row in production_rows if row.scenario_id in health],
+            eligible=lambda row: occurrence(row) in eligible_health,
+        )
+        for sid in health:
+            concepts, scores = (
+                health_tables[sid] if sid in health_tables else _read_health_tables(store, config, sid)
+            )
             got_items, counts = folder_items(
                 sid,
                 loaded[sid].labels,
                 files[sid],
                 concepts,
                 scores,
-                **({"representatives": representatives} if sid in production_ids else {}),
+                **({"representatives": health_reps} if sid in production_ids else {}),
             )
             items.extend(got_items)
             info.setdefault("health", {})[sid] = counts

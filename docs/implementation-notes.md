@@ -8,7 +8,7 @@ Decisions, deviations, assumptions, tradeoffs, rejected alternatives and risks, 
 
 **Decision 625 (user, option A):** Production router and VLM calibration use only explicitly labelled occurrence/concept pairs from the manifest; unlabelled and unknown pairs do not become construction negatives. Insufficient evidence leaves the existing sentinel in place. Silver and benchmark inputs do not establish production origin.
 
-**Decision 628 (user):** A byte-duplicate occurrence retains its `keep` label in the production scenario table; fit inputs use one deterministic representative per content and exclude other occurrences without turning them into negatives.
+**Decision 628 (user):** A byte-duplicate occurrence retains its `keep` label in the production scenario table. Each production fit chooses the least `(source_id, relative_path)` among usable decoded occurrences per content: health requires the own-folder rank, router requires a scored and explicitly labelled own pair, and VLM requires an explicitly labelled call for that occurrence. Other occurrences are excluded, never negatives; gold-only occurrence counting is unchanged, and the non-production VLM loader still validates each run before reading the next (only production collects all runs first, for its representative choice).
 
 ## 2026-11-29 T-R031GAP: S5 and S7 freshness
 

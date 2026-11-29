@@ -6,8 +6,8 @@ output is a `FitInputError` naming the stage (R-031). The S7 rows are the raw an
 
 from __future__ import annotations
 
-from collections import Counter
-from collections.abc import Sequence
+from collections import Counter, defaultdict
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -31,11 +31,13 @@ from .inputs import (
     content_splits,
     embedding_identity,
     files_by_occurrence,
+    occurrence,
     one_build,
     production_representatives,
 )
 from .label_exclusions import VlmLabelExclusions
 from .pairs import (
+    GOLD_CERTAINTY,
     KEYWORD_SCORER,
     REFERENCE_HEAD,
     SCORER,
@@ -47,6 +49,7 @@ from .pairs import (
     keyword_verdicts,
     merge_runs,
     modes_of_answers,
+    production_concept_label,
     router_pairs,
     truth_of,
     vlm_rows,
@@ -74,6 +77,44 @@ class CalData:
     # (scenario id, content id) -> the image's folder in that scenario's crawl: the external fit's per-concept-pair table
     # names it (T-CANDEXT); no fit reads it, and it is no part of a pair, so no pair digest moves
     folders: dict[tuple[str, str], str] = field(default_factory=dict)
+
+
+def _production_candidates(
+    rows: Sequence[ScenarioRows],
+) -> list[tuple[str, tuple[str, str], str, ImageTruth]]:
+    candidates = []
+    for scenario in rows:
+        by_occ = files_by_occurrence(scenario.files)
+        for row in scenario.labels:
+            if (
+                row["tier"] != "gold"
+                or row["annotator"] != "user"
+                or row["label_certainty"] not in GOLD_CERTAINTY
+                or row.get("expected_outcome") is None
+            ):
+                continue
+            key = occurrence(row)
+            f = by_occ.get(key)
+            if f is None or f["status"] != STATUS_OK or f.get("content_id") is None:
+                continue
+            one, _ = truth_of(scenario.scenario_id, [row], [f], production=True)
+            if one:
+                content = f["content_id"]
+                candidates.append((scenario.scenario_id, key, content, one[content]))
+    return candidates
+
+
+def _production_truth_for_fit(
+    rows: Sequence[ScenarioRows],
+    candidates: list[tuple[str, tuple[str, str], str, ImageTruth]],
+    eligible: set[tuple[str, str]],
+) -> tuple[dict[str, dict[str, ImageTruth]], dict[str, tuple[str, str]]]:
+    representatives = production_representatives(rows, eligible=lambda row: occurrence(row) in eligible)
+    selected: dict[str, dict[str, ImageTruth]] = {row.scenario_id: {} for row in rows}
+    for sid, key, content, item in candidates:
+        if representatives.get(content) == key:
+            selected[sid][content] = item
+    return selected, representatives
 
 
 def _scenarios(store: Any, scenario_ids: Sequence[str]) -> dict[str, LoadedScenario]:
@@ -348,10 +389,18 @@ def load_cal_inputs(
         )
     one_build({sid: loaded[sid].scenario for sid in live})
     files = {sid: _read_files(store, sid) for sid in live}
-    content_splits([ScenarioRows(sid, kinds[sid], loaded[sid].labels, files[sid]) for sid in live])
+    scenario_rows = [ScenarioRows(sid, kinds[sid], loaded[sid].labels, files[sid]) for sid in live]
+    content_splits(scenario_rows)
+    candidates = _production_candidates(scenario_rows) if production else []
     representatives = (
         production_representatives(
-            [ScenarioRows(sid, kinds[sid], loaded[sid].labels, files[sid]) for sid in live]
+            scenario_rows,
+            eligible=lambda row: (
+                row["tier"] == "gold"
+                and row["annotator"] == "user"
+                and row["label_certainty"] in GOLD_CERTAINTY
+                and row.get("expected_outcome") is not None
+            ),
         )
         if production
         else {}
@@ -366,13 +415,12 @@ def load_cal_inputs(
         "calibration": {"truth": {}},
     }
     for sid in live:
-        truth[sid], counts = truth_of(
-            sid, loaded[sid].labels, files[sid], **({"production": True} if production else {})
-        )
+        labels = loaded[sid].labels
+        excluded = 0
         if production:
             by_occ = files_by_occurrence(files[sid])
-            excluded = 0
-            for row in loaded[sid].labels:
+            selected = []
+            for row in labels:
                 occ = row["occurrence_id"]
                 key = (occ["source_id"], occ["relative_path"])
                 file = by_occ.get(key)
@@ -383,11 +431,11 @@ def load_cal_inputs(
                 ):
                     if representatives.get(file["content_id"]) != key:
                         excluded += 1
-            truth[sid] = {
-                content: item
-                for content, item in truth[sid].items()
-                if representatives.get(content, (None, None))[0] == sid
-            }
+                        continue
+                selected.append(row)
+            labels = selected
+        truth[sid], counts = truth_of(sid, labels, files[sid], **({"production": True} if production else {}))
+        if production:
             if excluded:
                 counts["duplicate_excluded"] = excluded
         info["calibration"]["truth"][sid] = counts
@@ -500,6 +548,39 @@ def load_cal_inputs(
                 "input_digest": keyword_labels.record["input_digest"],
                 "cross_concept_rows": s.keyword_cross_rows,
             }
+        production_refs = {sid: s3_references(store, config, sid) for sid in live} if production else {}
+        if production:
+            usable_router: set[tuple[str, str]] = set()
+            score_index: dict[tuple[str, str], Any] = {}
+            keyword_index: dict[tuple[str, str], list[Any]] = defaultdict(list)
+            concepts_by_folder = {sid: {c["folder"]: c for c in tables[sid][0]} for sid in live}
+            for sid in live:
+                for score in tables[sid][1]:
+                    score_index.setdefault((sid, score["content_id"]), score)
+                for keyword in tables[sid][2]:
+                    keyword_index[(sid, keyword["content_id"])].append(keyword)
+            for sid, key, content, item in candidates:
+                concept = concepts_by_folder[sid].get(item.folder)
+                if concept is None:
+                    continue
+                ordinal = int(concept["concept_ordinal"])
+                words = concept["keywords"]
+                found_score = score_index.get((sid, content))
+                own_score = found_score is not None and ordinal in found_score["own_concept_ids"]
+                concept_label = production_concept_label(words, item, own=True)
+                keyword_label = any(
+                    int(k["concept_ordinal"]) == ordinal
+                    and 0 <= int(k["keyword_index"]) < len(words)
+                    and words[int(k["keyword_index"])] in item.present
+                    and production_concept_label([words[int(k["keyword_index"])]], item, own=True) is True
+                    for k in keyword_index[(sid, content)]
+                )
+                if (own_score and concept_label is not None) or keyword_label:
+                    usable_router.add(key)
+            truth, _ = _production_truth_for_fit(scenario_rows, candidates, usable_router)
+            data.folders = {
+                (sid, content): item.folder for sid in live for content, item in truth[sid].items()
+            }
         for sid in live:
             concepts, scores, keywords, n_texts, _ = tables[sid]
             verdicts: KeywordVerdicts | None = None
@@ -516,7 +597,7 @@ def load_cal_inputs(
                 raise FitInputError("the router fit needs router.candidates.reference_ann")
             if s.top_k is None:
                 raise FitInputError("the router fit needs concepts.top_k")
-            refs = s3_references(store, config, sid)
+            refs = production_refs[sid] if production else s3_references(store, config, sid)
             common: dict[str, Any] = {
                 "features": s.features,
                 "keyword_features": s.keyword_features,
@@ -579,24 +660,55 @@ def load_cal_inputs(
         }
         per_run: list[tuple[str, list[VlmRow]]] = []
         run_counts: dict[str, Any] = {}
-        for entry_id, entry_root, entry_set in s.vlm_runs:
-            if entry_root is None:
-                calls = _vlm_calls(store, entry_id, entry_set)
-                _check_request(store, entry_id, entry_set, request)
-            else:
-                if run_id is None:
-                    raise FitInputError(
-                        "fit.vlm_runs names another data root: load_cal_inputs needs the fit's run id"
-                    )
-                other = _open_run_store(store, config, project_root, entry_root, run_id)
-                try:
-                    calls = _vlm_calls(other, entry_id, entry_set)
-                    _check_request(other, entry_id, entry_set, request)
-                finally:
-                    other.close(run_id)
+
+        def read_runs() -> Iterator[tuple[str, list[dict[str, Any]]]]:
+            for entry_id, entry_root, entry_set in s.vlm_runs:
+                if entry_root is None:
+                    calls = _vlm_calls(store, entry_id, entry_set)
+                    _check_request(store, entry_id, entry_set, request)
+                else:
+                    if run_id is None:
+                        raise FitInputError(
+                            "fit.vlm_runs names another data root: load_cal_inputs needs the fit's run id"
+                        )
+                    other = _open_run_store(store, config, project_root, entry_root, run_id)
+                    try:
+                        calls = _vlm_calls(other, entry_id, entry_set)
+                        _check_request(other, entry_id, entry_set, request)
+                    finally:
+                        other.close(run_id)
+                yield entry_id, calls
+
+        collected = list(read_runs()) if production else read_runs()
+        vlm_truth = truth
+        vlm_reps: dict[str, tuple[str, str]] = {}
+        if production:
+            by_occurrence: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
+            for _, calls in collected:
+                for call in calls:
+                    by_occurrence[(call["source_id"], call["relative_path"], call["content_id"])].append(call)
+            usable_vlm: set[tuple[str, str]] = set()
+            for sid, key, content, item in candidates:
+                selected_calls = by_occurrence[(sid, key[1], content)]
+                vlm_got, _ = vlm_rows(
+                    selected_calls,
+                    {sid: {content: item}},
+                    keywords_of,
+                    data.roles,
+                    s.vlm_kind_groups,
+                    folders_of=folders_of,
+                )
+                if vlm_got:
+                    usable_vlm.add(key)
+            vlm_truth, vlm_reps = _production_truth_for_fit(scenario_rows, candidates, usable_vlm)
+            if not router:
+                data.folders = {
+                    (sid, content): item.folder for sid in live for content, item in vlm_truth[sid].items()
+                }
+        for entry_id, calls in collected:
             run_rows, run_counts[entry_id] = vlm_rows(
                 calls,
-                truth,
+                vlm_truth,
                 keywords_of,
                 data.roles,
                 s.vlm_kind_groups,
@@ -604,6 +716,21 @@ def load_cal_inputs(
                 exclusions,
                 **({"folders_of": folders_of} if production else {}),
             )
+            if production:
+                retained = []
+                for vlm_row in run_rows:
+                    if vlm_reps.get(vlm_row.content_id) == (vlm_row.source_id, vlm_row.relative_path):
+                        retained.append(vlm_row)
+                    else:
+                        label_key = (
+                            f"{vlm_row.kind}_{'present' if vlm_row.label else 'absent'}_{vlm_row.population}"
+                        )
+                        run_counts[entry_id][label_key] -= 1
+                        run_counts[entry_id]["duplicate_excluded"] = (
+                            run_counts[entry_id].get("duplicate_excluded", 0) + 1
+                        )
+                run_rows = retained
+                run_counts[entry_id]["rows"] = len(run_rows)
             per_run.append((entry_id, run_rows))
         data.vlm, merged = merge_runs(per_run)
         # the mode of an answer is the one it was scored in, not the profile's (a first-token role answered by the fallback)
