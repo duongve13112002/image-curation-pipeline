@@ -336,7 +336,10 @@ def main(argv: list[str] | None = None) -> int:
     out.mkdir(parents=True, exist_ok=True)
     body = json.dumps(report, indent=2, sort_keys=True).encode("utf-8")
     (out / "probe_confirm_fit.json").write_bytes(body)
-    (out / "probe_confirm_overlay.yaml").write_text(overlay_text(results, args.run_id, _sha(body)), "utf-8")
+    # newline="\n": the overlay is the same bytes on every OS, like the report beside it (T-CIFIX-1129)
+    (out / "probe_confirm_overlay.yaml").write_text(
+        overlay_text(results, args.run_id, _sha(body)), "utf-8", newline="\n"
+    )
     print(json.dumps({r.cls: [r.status, r.cut] for r in results}, sort_keys=True))
     return 0
 

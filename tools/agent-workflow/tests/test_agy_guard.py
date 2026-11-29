@@ -258,15 +258,11 @@ def test_write_role_allows_new_file_but_not_protected_folders(tmp_path: Path) ->
 
 def test_command_allowlist(tmp_path: Path) -> None:
     w = make_world(tmp_path, commands=[PREFIX])
-    for step, line in enumerate(
-        [
-            PREFIX,
-            PREFIX + " -x tests",
-            PREFIX + " tests/test_x.py --tb=short",
-            PREFIX + " TESTS/test_x.py",
-        ],
-        1,
-    ):
+    allowed = [PREFIX, PREFIX + " -x tests", PREFIX + " tests/test_x.py --tb=short"]
+    # `TESTS` names the `tests` folder only on a case-insensitive file system (T-CIFIX-1129)
+    if os.name == "nt":
+        allowed.append(PREFIX + " TESTS/test_x.py")
+    for step, line in enumerate(allowed, 1):
         assert (
             reply(w, event(w["ws"], "run_command", {"CommandLine": line}, step))["decision"]
             == "allow"

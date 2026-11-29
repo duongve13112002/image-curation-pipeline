@@ -175,9 +175,9 @@ SPAWN = """
 import subprocess, sys, time
 kw = {"creationflags": 0x00000008 | 0x00000200} if sys.platform == "win32" else {}
 null = subprocess.DEVNULL
-child = subprocess.Popen(
-    [sys.executable, "-c", "import time; time.sleep(120)"], stdin=null, stdout=null, stderr=null, **kw
-)
+# the base interpreter: a detached venv launcher starts the real python with a visible console of its own
+base = getattr(sys, "_base_executable", sys.executable)
+child = subprocess.Popen([base, "-c", "import time; time.sleep(120)"], stdin=null, stdout=null, stderr=null, **kw)
 with open(sys.argv[1], "w", encoding="utf-8") as fh:
     fh.write(str(child.pid))
 print("helper started", flush=True)

@@ -748,7 +748,11 @@ def test_measure_pins_defaults_are_the_venv_base_and_the_configured_agy_cli(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
     """Interpreter default = the running venv's base CPython; agy default = `agents.antigravity.cli` of the root's
-    `.agents/project.json` through `which` (the World double answers every name with the fake agy)."""
+    `.agents/project.json` through `which` (the World double answers every name with the fake agy). A CI job runs
+    the base interpreter with no venv: the test then simulates one (a `sys.prefix` apart from `sys.base_prefix`;
+    `sys._base_executable` is the running base), as `default_interpreter` reads only those (T-CIFIX-1129)."""
+    if sys.prefix == sys.base_prefix:
+        monkeypatch.setattr(sys, "prefix", str(tmp_path / "simulated-venv"))
     w = AW.World(tmp_path, monkeypatch)
     (w.root / ".agents").mkdir(exist_ok=True)
     (w.root / ".agents" / "project.json").write_text(

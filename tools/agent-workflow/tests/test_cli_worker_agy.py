@@ -515,7 +515,11 @@ def test_no_tracked_role_has_a_write_grant() -> None:
 
 
 def test_binding_uses_the_stream_projection_of_the_arguments() -> None:
-    """Lead 6: agy's stream records only `Path` (write_file, read_file) or `CommandLine`; binding compares those."""
+    """Lead 6: agy's stream records only `Path` (write_file, read_file) or `CommandLine`; binding compares those.
+    The receipt and the stream spell one path with different separators only on win32, where both are separators
+    (`os.path.normpath`); on POSIX a backslash is a name character, so the spellings are the same (T-CIFIX-1129)."""
+    nt = sys.platform == "win32"
+    out, other = ("C:/w/out.txt", "C:/w/other.txt") if nt else ("/w/out.txt", "/w/other.txt")
     receipts = [
         {
             "event": e,
@@ -523,14 +527,14 @@ def test_binding_uses_the_stream_projection_of_the_arguments() -> None:
             "conversation_id": CONV,
             "tool": "write_file",
             "decision": "allow",
-            "binding": "C:\\w\\out.txt",
+            "binding": "C:\\w\\out.txt" if nt else out,
         }
         for e in ("pre", "post")
     ]
-    step = {"tool": "write_file", "states": ["ACTIVE", "DONE"], "params": {"Path": "C:/w/out.txt"}}
+    step = {"tool": "write_file", "states": ["ACTIVE", "DONE"], "params": {"Path": out}}
     problems, _ = ab.verify({"steps": {4: {**step, "errors": []}}}, receipts, CONV)
     assert problems == []
-    step["params"] = {"Path": "C:/w/other.txt"}
+    step["params"] = {"Path": other}
     problems, _ = ab.verify({"steps": {4: {**step, "errors": []}}}, receipts, CONV)
     assert any("differ from the checked ones" in p for p in problems)
 

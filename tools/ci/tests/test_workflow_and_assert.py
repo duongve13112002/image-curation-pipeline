@@ -131,7 +131,7 @@ def test_the_shards_cover_the_whole_suite_once_through_the_slot_limiter(workflow
         "python -B tools/agent-workflow/test_slot.py -- python -X faulthandler -m pytest -q "
         "-p no:cacheprovider -n 2 --basetemp" in command
     )
-    assert r'--basetemp ".tmp/ci/${tree//\//-}" "$tree"' in command
+    assert 'base="${tree#tests/}"' in command and r'--basetemp ".tmp/ci/${base//\//-}" "$tree"' in command
     step = next(s for s in job["steps"] if "pytest" in s.get("run", ""))
     shards = job["strategy"]["matrix"]["shard"]
     assert step["env"]["SHARD_TREES"] == "${{ matrix.shard.trees }}"
@@ -139,8 +139,10 @@ def test_the_shards_cover_the_whole_suite_once_through_the_slot_limiter(workflow
     trees = sorted(tree for shard in shards for tree in shard["trees"].split())
     assert trees == sorted(set(trees)), "a tree is run by two shards"
     # Every directory under tests/ that holds a test module is in a shard: a new tree cannot be left out of CI.
+    # T-CIFIX-1129: the test modules directly under tests/ are trees of their own (no shard ran them before)
     found = sorted(
         {p.parent.relative_to(REPO_ROOT).as_posix() for p in (REPO_ROOT / "tests").glob("*/test_*.py")}
+        | {p.relative_to(REPO_ROOT).as_posix() for p in (REPO_ROOT / "tests").glob("test_*.py")}
     )
     assert [t for t in trees if t.startswith("tests/")] == found
     assert [t for t in trees if not t.startswith("tests/")] == [
@@ -149,7 +151,7 @@ def test_the_shards_cover_the_whole_suite_once_through_the_slot_limiter(workflow
         "tools/agent-workflow/tests",
         "tools/ci/tests",
     ]
-    assert all((REPO_ROOT / tree).is_dir() for tree in trees)
+    assert all((REPO_ROOT / tree).is_dir() or (REPO_ROOT / tree).is_file() for tree in trees)
     # pytest creates --basetemp but not its parents, and .tmp/ is not in a fresh checkout.
     assert runs.index("mkdir -p .tmp/ci") < runs.index(command)
 

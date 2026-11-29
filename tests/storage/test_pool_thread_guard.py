@@ -37,7 +37,9 @@ def test_an_open_storage_is_named_and_a_closed_one_is_clean(root: Path, posix_va
     try:
         message = pool_threads.leaked_since(before, SHORT_GRACE_S)
         assert message is not None
-        assert "storage-read_1" in message and "storage-write_1" in message
+        # both pools are named; the serial is not pinned: an idle worker can retire and a later one takes its place
+        # (`BoundedPool.serial` only grows), so on a loaded host `_1` may be gone (CI run 46198913774, T-CIFIX-1129)
+        assert "'storage-read_" in message and "'storage-write_" in message
         assert "still referenced" in message
     finally:
         store.close()
