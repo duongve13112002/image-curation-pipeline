@@ -29,6 +29,48 @@ SC = "sc-1111111111111111"
 
 
 # ---- gold images -------------------------------------------------------------------------------------------------
+def test_gold_images_preserves_duplicate_occurrences() -> None:
+    labels = [fit_label(SC, "b.jpg"), fit_label(SC, "a.jpg")]
+    files = [fit_file(SC, "b.jpg", content="same", size=100), fit_file(SC, "a.jpg", content="same", size=100)]
+    images, counts = gold_images(labels, files)
+    assert len(images) == 2
+    assert counts == {"kept_gold_images": 2, "not_decoded_excluded": 0}
+    assert gold_images(list(reversed(labels)), files) == (images, counts)
+
+
+@pytest.mark.parametrize(
+    "ineligible", [{"certainty": "gold_partial"}, {"annotator": "agent"}, {"outcome": None}]
+)
+def test_technical_representative_selects_eligible_keep(ineligible: dict[str, Any]) -> None:
+    labels = [fit_label(SC, "a.jpg", **ineligible), fit_label(SC, "b.jpg")]
+    files = [fit_file(SC, "a.jpg", content="same"), fit_file(SC, "b.jpg", content="same")]
+    scenarios = [ScenarioRows(SC, "gold_baseline", labels, files)]
+    reps = fit_inputs.production_representatives(scenarios, eligible=fit_inputs.technical_eligible)
+    assert reps == {"same": (SC, "b.jpg")}
+    assert len(gold_images(labels, files, representatives=reps)[0]) == 1
+
+
+def test_production_representatives_use_one_stable_occurrence_across_sources() -> None:
+    scenarios = [
+        ScenarioRows(
+            "b", "gold_baseline", [fit_label("b", "z.jpg")], [fit_file("b", "z.jpg", content="same")]
+        ),
+        ScenarioRows(
+            "a", "gold_baseline", [fit_label("a", "x.jpg")], [fit_file("a", "x.jpg", content="same")]
+        ),
+    ]
+    assert fit_inputs.production_representatives(scenarios) == {"same": ("a", "x.jpg")}
+    assert fit_inputs.production_representatives(list(reversed(scenarios))) == {"same": ("a", "x.jpg")}
+
+
+def test_production_technical_fit_does_not_promote_nonrepresentative_keep() -> None:
+    labels = [fit_label(SC, "b.jpg"), fit_label(SC, "a.jpg", outcome="reject")]
+    files = [fit_file(SC, "b.jpg", content="same"), fit_file(SC, "a.jpg", content="same")]
+    images, counts = gold_images(labels, files, representatives={"same": (SC, "a.jpg")})
+    assert not images
+    assert counts["duplicate_excluded"] == 1
+
+
 def test_gold_images_keep_only_kept_user_labelled_gold_that_decoded() -> None:
     labels = [
         fit_label(SC, "a.jpg"),
@@ -79,6 +121,27 @@ CONCEPTS = [
     {"concept_ordinal": 1, "folder": "b"},
     {"concept_ordinal": 2, "folder": "c"},
 ]
+
+
+def test_production_folder_health_excludes_nonrepresentative_content() -> None:
+    labels = [
+        fit_label(SC, "a/1.jpg", split_group="ga"),
+        fit_label(SC, "b/1.jpg", split_group="gb"),
+        fit_label(SC, "b/2.jpg", split_group="gb"),
+    ]
+    files = [
+        fit_file(SC, "a/1.jpg", folder="a", content="same"),
+        fit_file(SC, "b/1.jpg", folder="b", content="same"),
+        fit_file(SC, "b/2.jpg", folder="b", content="other"),
+    ]
+    scores = [
+        {"content_id": "same", "own_concept_ids": [0, 1], "own_rank": [1, 2]},
+        {"content_id": "other", "own_concept_ids": [1], "own_rank": [3]},
+    ]
+    representatives = {"same": (SC, "a/1.jpg"), "other": (SC, "b/2.jpg")}
+    items, counts = folder_items(SC, labels, files, CONCEPTS, scores, representatives=representatives)
+    assert {item.folder: item.ranks for item in items} == {"a": (1,), "b": (3,)}
+    assert counts["duplicate_excluded"] == 1
 
 
 def health_rows() -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
@@ -308,6 +371,32 @@ def loaded(
         "scenario_id": scenario_id,
     }
     return LoadedScenario(scenario_id, row, labels, [], {})
+
+
+def test_production_health_selects_occurrence_with_own_score(monkeypatch: pytest.MonkeyPatch) -> None:
+    labels = [fit_label(SC, "a/1.jpg", split_group="a"), fit_label(SC, "b/1.jpg", split_group="b")]
+    scenario = replace(
+        loaded(SC, "gold_baseline", labels),
+        report={
+            "schema": "production_scenario.v1",
+            "snapshot_id": "snap",
+            "production_provenance_digests": [],
+        },
+    )
+    files = [
+        fit_file(SC, "a/1.jpg", folder="a", content="same"),
+        fit_file(SC, "b/1.jpg", folder="b", content="same"),
+    ]
+    monkeypatch.setattr(fit_inputs, "load_scenario", lambda *args: scenario)
+    monkeypatch.setattr(fit_inputs, "_read_files", lambda *args: files)
+    monkeypatch.setattr(fit_inputs, "embedding_identity", lambda *args: {})
+    monkeypatch.setattr(
+        fit_inputs,
+        "_read_health_tables",
+        lambda *args: (CONCEPTS, [{"content_id": "same", "own_concept_ids": [1], "own_rank": [3]}]),
+    )
+    result = load_inputs(None, NoConfig(), [SC], families=(fit_inputs.FAMILY_HEALTH,))
+    assert [(item.folder, item.ranks) for item in result.folder_items or []] == [("b", (3,))]
 
 
 def _run_two_builds(

@@ -2,6 +2,8 @@
 
 The single specification of identities, tables, enums and the manifest. No schema code exists yet (task T-005). A change here is a contract change: update the stage documents and [configs/curation.example.yaml](../configs/curation.example.yaml) in the same change. How runs, shards and resume work: [docs/execution.md](../docs/execution.md).
 
+Production fit input: [production-provenance manifest v1](production-provenance.md) (proposed; validator and ingestion are not yet implemented).
+
 ## Identity
 
 | Name | Meaning |

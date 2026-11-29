@@ -279,11 +279,11 @@ def test_a_production_profile_that_copies_a_fitted_value_by_hand_is_refused(
     )
 
 
-def test_origin_production_is_refused_until_a_production_fit_exists(project: Path, unfitted: Path) -> None:
+def test_origin_production_requires_bound_production_evidence(project: Path, unfitted: Path) -> None:
     with_evidence(project, origin="production")
     assert "need purpose 'production'" in refusal(project, fitted_profile(unfitted, origin="production"))
     direct = fitted_profile(unfitted, origin="production", purpose="purpose: production\n")
-    assert "no production fit exists yet" in refusal(project, direct)
+    assert "production fitted values require per-record evidence bindings" in refusal(project, direct)
 
 
 def test_relabelling_the_origin_of_inherited_dev_values_is_refused(project: Path, unfitted: Path) -> None:
@@ -296,7 +296,10 @@ def test_relabelling_the_origin_of_inherited_dev_values_is_refused(project: Path
         name="flip.yaml",
     )
     text = refusal(project, flip)
-    assert "no production fit exists yet" in text and "fit record says 'dev'" in text
+    assert (
+        "production fitted values require per-record evidence bindings" in text
+        and "fit record says 'dev'" in text
+    )
 
 
 def test_a_hand_edited_fitted_value_is_refused_against_the_fit_record(project: Path, unfitted: Path) -> None:

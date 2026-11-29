@@ -1,11 +1,9 @@
 """`python -m curation.fit --profile P --project-root R --run-id ID --overlay O --scenario ID [--scenario ID ...]`.
 
-Fits the gold-only values of docs/execution.md (mode `fit`) on finished ground-truth scenarios whose stages S0 to S4
-already ran, writes the evidence (`fit.evidence_root`, small, tracked) and the bulky tables (`fit.report_root`) and the dev-fitted values into the overlay file `O`
-(`configs/curation.dev.fitted.yaml`; the keys this run fitted replace their old values, every other key keeps its value and
-its evidence report, `overlay.py`). Both the profile and the overlay must have `purpose: smoke`: values fitted here
-serve dev runs only (decisions 55 and 61). Exit code 0 when the run finished (a fit that is `not_run` is a result, not a
-failure), 2 for a refusal.
+Fits finished scored ground-truth scenarios and writes evidence and fitted values to the named overlay. A smoke run
+uses dev provenance. A production run requires an independently ingested production baseline, matching production
+profile and overlay, and revalidates its source evidence before writing. Unsupported production inputs are refused.
+Exit code 0 means the run finished (a `not_run` experiment is a result), 2 means refusal.
 """
 
 from __future__ import annotations
@@ -27,10 +25,7 @@ from .settings import FitSettings
 def _smoke(config: object, what: str) -> None:
     purpose = config.get("purpose")  # type: ignore[attr-defined]
     if purpose != "smoke":
-        raise FitError(
-            f"{what} has purpose {purpose!r}: the fit mode of T-022a writes dev-fitted values and refuses a "
-            "production profile (they would serve dev runs only)"
-        )
+        raise FitError(f"{what} has purpose {purpose!r}: a smoke fit requires a smoke profile and overlay")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -118,12 +113,79 @@ def main(argv: list[str] | None = None) -> int:
     args.profile = against_cwd(args.profile)
     root = args.project_root.resolve()
     overlay = against_cwd(args.overlay)
+    production = False
     try:
         config = load_profile(args.profile, project_root=root, mode="fit")
-        _smoke(config, f"profile {args.profile}")
-        _smoke(load_profile(overlay, project_root=root), f"overlay {args.overlay}")
+        production = config.get("purpose") == "production"
+        if production:
+            try:
+                overlay.resolve().relative_to(root)
+            except ValueError:
+                raise FitError("production overlay resolves outside the project root") from None
+        overlay_config = load_profile(overlay, project_root=root)
+        if production:
+            if overlay_config.get("purpose") != "production":
+                raise FitError(
+                    f"production fit requires a production overlay: overlay {args.overlay} has purpose {overlay_config.get('purpose')!r}"
+                )
+            for name, candidate in (("profile", config), ("overlay", overlay_config)):
+                fitted = candidate.values.get("fitted")
+                if fitted is not None and fitted.get("origin") != "production":
+                    raise FitError(f"production fit {name} cannot inherit dev-fitted values")
+            from .run import check_production_label_sources
+
+            check_production_label_sources(
+                silver_run=args.silver_run,
+                silver_agent_labels=args.silver_agent_labels,
+                benchmark_sources=args.benchmark_sources,
+                keyword_labels=args.keyword_labels,
+                concept_labels=args.concept_labels,
+                soft_labels=args.soft_labels,
+            )
+        else:
+            _smoke(config, f"profile {args.profile}")
+            _smoke(overlay_config, f"overlay {args.overlay}")
         settings = FitSettings.from_config(config)
-        store = Storage.open(StorageSettings.from_config(config), root, args.run_id)
+        storage = StorageSettings.from_config(config)
+        if production:
+            from curation.fspath import is_under, resolve
+            from curation.ground_truth.production_ingestion import check_source_write_isolation
+            from curation.storage.layer import scratch_directory
+
+            from .evidence import report_dir
+            from .inputs import production_provenance
+            from .run import check_production_evidence_target
+
+            check_production_evidence_target(root, settings.evidence_root, args.run_id)
+            if storage.backend != "posix":
+                raise FitError("production fit requires a local data root")
+            data_path = Path(storage.data_root)
+            if not data_path.is_absolute():
+                data_path = root / data_path
+            for sid in args.scenarios:
+                matches = [s for s in config.get("input.sources") if s.get("id") == sid]
+                if len(matches) != 1 or not isinstance(matches[0].get("root"), str):
+                    raise FitError(f"production source {sid!r} has no configured local root")
+                source = Path(matches[0]["root"])
+                if not source.is_absolute():
+                    source = root / source
+                check_source_write_isolation(source, data_path, scratch_directory(root, storage))
+                targets = (
+                    overlay,
+                    report_dir(root, settings.evidence_root, args.run_id),
+                    report_dir(root, settings.report_root, args.run_id),
+                )
+                if any(is_under(resolve(target), resolve(source)) for target in targets):
+                    raise FitError(f"production fit output overlaps source {sid!r}")
+            read_only = Storage.open_read_only(storage, root)
+            try:
+                data_root = read_only.local_root()
+                if data_root is None:
+                    raise FitError("production fit requires a local data root")
+                production_provenance(read_only, config, root, data_root, args.scenarios)
+            finally:
+                read_only.close()
+        store = Storage.open(storage, root, args.run_id)
     except (ProfileError, FitError, GroundTruthError, StorageError, OSError) as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 2
@@ -145,6 +207,7 @@ def main(argv: list[str] | None = None) -> int:
             calibration_only=args.calibration_only,
             benchmark_sources=tuple(args.benchmark_sources),
             soft_labels=args.soft_labels,
+            **({"production": True} if production else {}),
         )
     except (FitError, GroundTruthError, StorageError, OSError) as exc:
         print(f"refused: {exc}", file=sys.stderr)

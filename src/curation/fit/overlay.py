@@ -1,11 +1,11 @@
-"""The dev-fitted profile file: hand-written header above a marker, fitted values and provenance below it.
+"""The fitted profile file: hand-written header above a marker, fitted values and provenance below it.
 
 `write_overlay` merges this run into the generated region below the marker (T-FITMERGE, decision pending user review): a
 run replaces only the keys it adopted, plus the keys of an experiment that ran on the same scenarios and refused them; every
 other key keeps its value and the evidence report it was fitted by, so fits on different scenarios do not erase each other.
 The `fitted` block (`origin`, `evidence`, `keys`, `records`) binds each key to its own evidence report; the profile loader
-checks every value against that report's record (rules.py `fitted_origin`), and a production profile that inherits the
-block is refused, so values fitted on the dev machine cannot reach a production run silently. The header is never touched.
+checks every value against that report's record (rules.py `fitted_origin`); production values have separate evidence
+and dev values require the explicit `production_use` binding. The header is never touched.
 The file is reloaded after the write; a file that does not load, or whose values differ from what was written, is restored to
 its previous bytes and the run fails.
 
@@ -36,7 +36,7 @@ from .owned import DIGEST_OF, OWNED_KEYS, SCALE_BOUND
 from .result import FitResult
 
 MARKER = FIT_OVERLAY_MARKER  # protocol-bound: splits the file; defined once in curation.profile.rules (the loader checks it)
-ORIGIN = "dev"  # protocol-bound: value of `fitted.origin` this mode writes (it refuses any non-smoke profile)
+ORIGIN = "dev"  # protocol-bound: legacy default for dev-only callers
 # protocol-bound: what the fit mode produces (sentinels.py); bench and pilot have other producers. One definition, in the
 # profile package, because the loader's hand-copy rule reads it too (T-RESID)
 FIT_WRITTEN_SENTINELS = _PROFILE_FIT_WRITTEN_SENTINELS
@@ -345,7 +345,7 @@ def merge(
     return Merged(values, source, released, adopted, restored)
 
 
-def generated_block(merged: Merged) -> str:
+def generated_block(merged: Merged, origin: str = ORIGIN) -> str:
     """The YAML text below the marker; empty when no value is left."""
     if not merged.values and not merged.restored:
         return ""
@@ -359,7 +359,7 @@ def generated_block(merged: Merged) -> str:
         bound.setdefault(merged.source[key], []).append(key)
     records = [{"evidence": rel, "keys": keys} for rel, keys in sorted(bound.items())]
     tree["fitted"] = {
-        "origin": ORIGIN,
+        "origin": origin,
         "evidence": [r["evidence"] for r in records],
         "keys": sorted(merged.values),
         "records": records,  # empty when the block only releases: it replaces the parent's records, never merges with them
@@ -483,6 +483,7 @@ def _plan(
     previous: Previous | None,
     operating: Mapping[str, str] | None = None,
     calibrators: Mapping[str, str] | None = None,
+    origin: str = ORIGIN,
 ) -> tuple[bytes, str, Merged]:
     """(old bytes, new text, merge) of a rewrite; refuses a hand-written header that sets a generated key. Pure:
     nothing is written."""
@@ -498,7 +499,7 @@ def _plan(
         calibrators,
         parent_fitted_values(path, project_root),
     )
-    body = generated_block(merged)
+    body = generated_block(merged, origin)
     header = yaml.safe_load(head) or {}
     _refuse_header_in_written_section(path, project_root, header, merged)
     return old, f"{head}\n\n{MARKER}\n{body}", merged
@@ -512,13 +513,16 @@ def check_overlay(
     scenarios: Sequence[str] | None = None,
     operating: Mapping[str, str] | None = None,
     calibrators: Mapping[str, str] | None = None,
+    origin: str = ORIGIN,
 ) -> tuple[Previous, Merged]:
     """Refuse a rewrite that `write_overlay` would refuse before it looks at the profile, so the caller can do it
     before it touches the evidence record the overlay will cite (T-FUP-C, review N2). Returns the region as it stands
     and the merge: the caller hands the region back to `write_overlay`, because the record it was read against is
     rewritten in between, and prints the merge's `released` keys."""
     previous = read_previous(path, project_root)
-    _, new, merged = _plan(path, project_root, results, evidence, scenarios, previous, operating, calibrators)
+    _, new, merged = _plan(
+        path, project_root, results, evidence, scenarios, previous, operating, calibrators, origin
+    )
     if not merged.adopted:
         # T-REFITFIX: nothing is adopted, so the block cites only records that exist already: load the plan now and refuse
         # a loader problem before the report and the artifacts are written. With an adopted value the block cites the new
@@ -560,11 +564,12 @@ def write_overlay(
     previous: Previous | None = None,
     operating: Mapping[str, str] | None = None,
     calibrators: Mapping[str, str] | None = None,
+    origin: str = ORIGIN,
 ) -> dict[str, Any]:
     """Merge this run into the generated region of `path`; returns {dotted key: value} this run adopted. A caller that
     wants the released keys takes them from `check_overlay`, which it runs first."""
     old, new, merged = _plan(
-        path, project_root, results, evidence, scenarios, previous, operating, calibrators
+        path, project_root, results, evidence, scenarios, previous, operating, calibrators, origin
     )
     tmp = path.with_name(path.name + ".part")
     tmp.write_bytes(new.encode("utf-8"))

@@ -174,6 +174,20 @@ def main(argv: list[str] | None = None) -> int:
     rt.add_argument("--profile", required=True, type=Path)
     rt.add_argument("--project-root", required=True, type=Path)
     rt.add_argument("--run-id", required=True, help="one path component naming this run")
+    production = sub.add_parser("production-import", help="ingest a reviewed production-labelled sample")
+    production.add_argument("--profile", required=True, type=Path)
+    production.add_argument("--project-root", required=True, type=Path)
+    production.add_argument("--run-id", required=True)
+    production.add_argument("--source-id", required=True)
+    production.add_argument("--snapshot-id", required=True)
+    production.add_argument(
+        "--manifest",
+        required=True,
+        action="append",
+        type=Path,
+        help="manifest path; relative to --project-root",
+    )
+    production.add_argument("--reviewed-digest", required=True, action="append")
     args = parser.parse_args(argv)
     # a relative profile path is read against the current directory, as `python -m curation` and `curation.profile` do
     # (`load_profile` alone would read it against the project root)
@@ -193,6 +207,8 @@ def main(argv: list[str] | None = None) -> int:
         from .review_truth_cli import run_review_truth_command
 
         return run_review_truth_command(args.profile, args.project_root, args.run_id)
+    if args.command == "production-import":
+        return _production_import(args)
     if args.command in ("pair-export", "pair-judge", "pair-import"):
         from .concept_judge_cli import run_command
 
@@ -249,6 +265,92 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     finally:
         store.close(args.run_id)
+    return 0
+
+
+def _production_import(args: argparse.Namespace) -> int:
+    from curation.profile import thaw
+    from curation.storage.keys import validate_component
+    from curation.storage.layer import scratch_directory
+
+    from .production_ingestion import (
+        check_source_write_isolation,
+        publish_scenario,
+        refuse_dev_collision,
+        validate_production_input,
+    )
+    from .production_provenance import ValidatedProductionInputs
+
+    root = args.project_root.resolve()
+    try:
+        validate_component(args.run_id, what="run id")
+        validate_component(args.source_id, what="source id")
+        config = load_profile(args.profile, project_root=root)
+        settings = GroundTruthSettings.from_config(config)
+        storage = StorageSettings.from_config(config)
+        if storage.backend != "posix":
+            raise GroundTruthError("production ingestion requires a local data root")
+        data_root = Path(storage.data_root)
+        if not data_root.is_absolute():
+            data_root = root / data_root
+        values = thaw(config.values)
+
+        def preflight() -> ValidatedProductionInputs:
+            return validate_production_input(
+                values,
+                manifest_paths=tuple(args.manifest),
+                reviewed_digests=tuple(args.reviewed_digest),
+                project_root=root,
+                data_root=data_root,
+                source_id=args.source_id,
+                snapshot_id=args.snapshot_id,
+            )
+
+        validated = preflight()
+        check_source_write_isolation(validated.source_root, data_root, scratch_directory(root, storage))
+        gold = scan_gold(validated.source_root, settings.exclude, settings.folder_mode)
+        context = build_context(settings, gold, root)
+        gold_files = {image.rel: image for folder in gold.folders for image in folder.images}
+
+        def revalidate() -> ValidatedProductionInputs:
+            current = preflight()
+            current_gold = scan_gold(current.source_root, settings.exclude, settings.folder_mode)
+            current_context = build_context(settings, current_gold, root)
+            if current_gold.fingerprint != gold.fingerprint or current_context.split != context.split:
+                raise GroundTruthError("production source or builder split changed during ingestion")
+            return current
+
+        # Validate the complete key before Storage.open writes its capability record.
+        from .production_ingestion import prepare_scenario_rows
+
+        prepare_scenario_rows(validated, context.split, gold_files, seed=settings.seed)
+        if revalidate() != validated:
+            raise GroundTruthError("manifest or source changed during preflight")
+        if data_root.exists():
+            read_only = Storage.open_read_only(storage, root)
+            try:
+                refuse_dev_collision(read_only, validated.source_id)
+            finally:
+                read_only.close()
+        store = Storage.open(storage, root, args.run_id)
+        try:
+            resumed = publish_scenario(
+                store,
+                validated,
+                context.split,
+                gold_files,
+                seed=settings.seed,
+                config_hash=settings.config_hash(),
+                gold_fingerprint=gold.fingerprint,
+                manifest_paths=tuple(args.manifest),
+                revalidate=revalidate,
+            )
+        finally:
+            store.close(args.run_id)
+    except (ProfileError, GroundTruthError, StorageError, OSError) as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return 2
+    print(f"production scenario {validated.source_id}: {'resumed' if resumed else 'built'}")
     return 0
 
 

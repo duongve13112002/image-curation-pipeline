@@ -16,6 +16,7 @@ from collections import defaultdict
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from itertools import combinations
+from pathlib import Path
 from typing import Any
 
 from curation.ground_truth import LoadedScenario, load_scenario
@@ -77,12 +78,19 @@ def files_by_occurrence(files: Iterable[Row]) -> dict[tuple[str, str], Row]:
 
 
 # ---- technical fits ---------------------------------------------------------------------------------------------
-def gold_images(labels: Sequence[Row], files: Iterable[Row]) -> tuple[list[GoldImage], dict[str, int]]:
+def gold_images(
+    labels: Sequence[Row],
+    files: Iterable[Row],
+    *,
+    representatives: Mapping[str, tuple[str, str]] | None = None,
+) -> tuple[list[GoldImage], dict[str, int]]:
     """Kept gold images (user labels, `gold_exact`, `expected_outcome` keep) that decoded: their sides and byte size.
     A row with a hard technical reason (`files.status` not `ok`) is counted and left out, as the G document says."""
     by_occ = files_by_occurrence(files)
     images: list[GoldImage] = []
     not_decoded = 0
+    duplicate_excluded = 0
+    seen_content: set[str] = set()
     for row in concept_reference_rows([dict(r) for r in labels]):
         if row["expected_outcome"] != KEEP:
             continue
@@ -94,13 +102,27 @@ def gold_images(labels: Sequence[Row], files: Iterable[Row]) -> tuple[list[GoldI
         if f["status"] != STATUS_OK:
             not_decoded += 1
             continue
+        content = f.get("content_id")
+        if representatives is not None and (
+            content is None or representatives.get(content) != occurrence(row)
+        ):
+            duplicate_excluded += 1
+            continue
+        if representatives is not None and content is not None:
+            if content in seen_content:
+                duplicate_excluded += 1
+                continue
+            seen_content.add(content)
         w, h, size = f["width"], f["height"], f["size_bytes"]
         if w is None or h is None or size is None:
             raise FitInputError(
                 f"S0 `files` row {occurrence(row)} has status ok but no width, height or size"
             )
         images.append(GoldImage(_split_of(row), min(int(w), int(h)), fold_aspect(int(w), int(h)), int(size)))
-    return images, {"kept_gold_images": len(images), "not_decoded_excluded": not_decoded}
+    counts = {"kept_gold_images": len(images), "not_decoded_excluded": not_decoded}
+    if duplicate_excluded:
+        counts["duplicate_excluded"] = duplicate_excluded
+    return images, counts
 
 
 # ---- folder health ----------------------------------------------------------------------------------------------
@@ -110,6 +132,8 @@ def folder_items(
     files: Iterable[Row],
     concepts: Iterable[Row],
     scores: Iterable[Row],
+    *,
+    representatives: Mapping[str, tuple[str, str]] | None = None,
 ) -> tuple[list[FolderItem], dict[str, int]]:
     """One item per folder of the scenario that S3 scored: its own ranks, its truth (`mixed_folder` of any image row)
     and its split. `concepts` are the S3 `concepts` rows, `scores` the `concept_scores` rows (own ranks per concept)."""
@@ -126,11 +150,17 @@ def folder_items(
     mixed: dict[str, bool] = {}
     split: dict[str, str] = {}
     groups: dict[str, set[str]] = defaultdict(set)
+    allowed: dict[str, set[str]] = defaultdict(set)
+    duplicate_excluded = 0
     for row in labels:
         f = by_occ.get(occurrence(row))
         if f is None or f.get("content_id") is None or f["status"] != STATUS_OK:
             continue  # side files, orphans and hard technical reasons say nothing about a folder's images
+        if representatives is not None and representatives.get(f["content_id"]) != occurrence(row):
+            duplicate_excluded += 1
+            continue
         folder = f["folder"]
+        allowed[folder].add(f["content_id"])
         if folder == ROOT_FOLDER:
             continue  # decision 307: the root's files are free-style; the root is no folder S3 scores
         group = row.get("split_group")
@@ -155,6 +185,8 @@ def folder_items(
             without_concept += 1
             continue
         own = ranks.get(int(ordinal))
+        if own and representatives is not None:
+            own = {content: rank for content, rank in own.items() if content in allowed[folder]}
         if not own:
             without_scores += 1
             continue
@@ -169,11 +201,14 @@ def folder_items(
                 tuple(sorted(groups[folder])),
             )
         )
-    return items, {
+    counts = {
         "folders": len(items),
         "without_concept": without_concept,
         "without_scores": without_scores,
     }
+    if duplicate_excluded:
+        counts["duplicate_excluded"] = duplicate_excluded
+    return items, counts
 
 
 # ---- near duplicates --------------------------------------------------------------------------------------------
@@ -186,6 +221,29 @@ class ScenarioRows:
     labels: Sequence[Row]
     files: Sequence[Row]
     extra: dict[str, Any] = field(default_factory=dict)
+
+
+def technical_eligible(row: Row) -> bool:
+    return bool(concept_reference_rows([dict(row)])) and row["expected_outcome"] == KEEP
+
+
+def production_representatives(
+    scenarios: Sequence[ScenarioRows], *, eligible: Callable[[Row], bool] = lambda row: True
+) -> dict[str, tuple[str, str]]:
+    """Choose the least decoded eligible occurrence per content across production sources."""
+    representatives: dict[str, tuple[str, str]] = {}
+    for scenario in scenarios:
+        by_occ = files_by_occurrence(scenario.files)
+        for row in scenario.labels:
+            if not eligible(row):
+                continue
+            key = occurrence(row)
+            file = by_occ.get(key)
+            content = None if file is None else file.get("content_id")
+            if file is None or file["status"] != STATUS_OK or content is None:
+                continue
+            representatives[content] = min(key, representatives.get(content, key))
+    return representatives
 
 
 def content_splits(scenarios: Sequence[ScenarioRows]) -> dict[str, str]:
@@ -356,6 +414,79 @@ def _read_files(store: Any, scenario_id: str) -> list[Row]:
         ) from exc
 
 
+def production_provenance(
+    store: Any, config: Any, project_root: Path, data_root: Path, scenario_ids: Sequence[str]
+) -> tuple[str, ...]:
+    """Revalidate production scenario evidence, source bytes, labels and current S0 occurrences."""
+    from curation.ground_truth.build import build_context
+    from curation.ground_truth.config import GroundTruthSettings
+    from curation.ground_truth.gold import scan_gold
+    from curation.ground_truth.production_ingestion import prepare_scenario_rows, validate_production_input
+    from curation.profile import thaw
+
+    if not scenario_ids or len(set(scenario_ids)) != len(scenario_ids):
+        raise FitInputError("production fit needs unique production scenarios")
+    digests: set[str] = set()
+    content_sides: dict[str, str] = {}
+    for sid in scenario_ids:
+        sc = load_scenario(store, sid)
+        if sc is None or sc.report.get("schema") != "production_scenario.v1":
+            raise FitInputError(f"scenario {sid!r} has no production provenance; dev inputs cannot be mixed")
+        report = sc.report
+        paths = report.get("manifest_paths")
+        hashes = report.get("production_provenance_digests")
+        snapshot = report.get("snapshot_id")
+        if not (
+            isinstance(paths, list)
+            and all(isinstance(p, str) for p in paths)
+            and isinstance(hashes, list)
+            and all(isinstance(h, str) for h in hashes)
+            and isinstance(snapshot, str)
+            and report.get("source_id") == sid
+            and sc.scenario.get("kind") == "gold_baseline"
+        ):
+            raise FitInputError(f"scenario {sid!r} has invalid production provenance")
+        valid = validate_production_input(
+            thaw(config.values),
+            manifest_paths=tuple(Path(p) for p in paths),
+            reviewed_digests=tuple(hashes),
+            project_root=project_root,
+            data_root=data_root,
+            source_id=sid,
+            snapshot_id=snapshot,
+        )
+        if report.get("manifests") != [m.canonical_bytes.decode("utf-8") for m in valid.manifests]:
+            raise FitInputError(f"scenario {sid!r} manifest bytes changed")
+        settings = GroundTruthSettings.from_config(config)
+        gold = scan_gold(valid.source_root, settings.exclude, settings.folder_mode)
+        context = build_context(settings, gold, project_root)
+        gold_files = {image.rel: image for folder in gold.folders for image in folder.images}
+        expected_rows, expected_files = prepare_scenario_rows(
+            valid, context.split, gold_files, seed=settings.seed
+        )
+        if (
+            sc.scenario.get("gold_fingerprint") != gold.fingerprint
+            or report.get("gold_fingerprint") != gold.fingerprint
+            or sc.scenario.get("config_hash") != settings.config_hash()
+            or sc.labels != expected_rows
+            or sc.files != expected_files
+        ):
+            raise FitInputError(f"scenario {sid!r} source, split or label binding changed")
+        rows = {occurrence(r): r for r in sc.labels}
+        source_files = files_by_occurrence(_read_files(store, sid))
+        if len(rows) != len(sc.labels) or len(rows) != len(valid.items):
+            raise FitInputError(f"scenario {sid!r} label occurrences do not match its manifest")
+        for item in valid.items:
+            key = (sid, item.relative_path)
+            current = source_files.get(key)
+            if current is None or current.get("content_id") != item.content_sha256:
+                raise FitInputError(f"scenario {sid!r} source {item.relative_path!r} differs from current S0")
+            if content_sides.setdefault(item.content_sha256, item.split) != item.split:
+                raise FitInputError("production content crosses the dev/test split across sources")
+        digests.update(valid.provenance_digests)
+    return tuple(sorted(digests))
+
+
 def embedding_identity(config: Any) -> dict[str, str]:
     """The main embedding the S3 tables were scored with (`open_chain` refuses S2/S3 tables of another stage hash, so
     the profile's model is the tables' model): key, repository and revision. The fit record names it for the values
@@ -456,6 +587,11 @@ def load_inputs(
     files = {sid: _read_files(store, sid) for sid in live}
     rows = [ScenarioRows(sid, kinds[sid], loaded[sid].labels, files[sid]) for sid in live]
     content_splits(rows)  # before any fit: one split side per content across every scenario read
+    production_ids = {sid for sid in live if loaded[sid].report.get("schema") == "production_scenario.v1"}
+    production_rows = [row for row in rows if row.scenario_id in production_ids]
+    technical_reps = production_representatives(
+        [row for row in production_rows if row.kind in TECHNICAL_KINDS], eligible=technical_eligible
+    )
     info: dict[str, Any] = {
         "scenarios": {sid: kinds[sid] for sid in scenario_ids},
         "ignored_scenarios": ignored,
@@ -463,12 +599,27 @@ def load_inputs(
         "gold_fingerprints": sorted({str(loaded[sid].scenario["gold_fingerprint"]) for sid in scenario_ids}),
         "split_strategies": sorted({str(r["split_strategy"]) for sid in live for r in loaded[sid].labels}),
     }
+    production_records = sorted(
+        (sid, str(sc.report["snapshot_id"]), digest)
+        for sid, sc in loaded.items()
+        if sc.report.get("schema") == "production_scenario.v1"
+        for digest in sc.report["production_provenance_digests"]
+    )
+    if production_records:
+        info["production_provenance"] = [
+            {"source_id": sid, "snapshot_id": snapshot, "digest": digest}
+            for sid, snapshot, digest in production_records
+        ]
     technical = [sid for sid in live if FAMILY_TECHNICAL in families and kinds[sid] in TECHNICAL_KINDS]
     images: list[GoldImage] | None = None
     if technical:
         images = []
         for sid in technical:
-            got, counts = gold_images(loaded[sid].labels, files[sid])
+            got, counts = gold_images(
+                loaded[sid].labels,
+                files[sid],
+                **({"representatives": technical_reps} if sid in production_ids else {}),
+            )
             images.extend(got)
             info.setdefault("technical", {})[sid] = counts
     items: list[FolderItem] | None = None
@@ -476,9 +627,42 @@ def load_inputs(
     if health:
         items = []
         info["embedding_model"] = embedding_identity(config)
+        health_tables = {
+            sid: _read_health_tables(store, config, sid) for sid in health if sid in production_ids
+        }
+        eligible_health: set[tuple[str, str]] = set()
         for sid in health:
-            concepts, scores = _read_health_tables(store, config, sid)
-            got_items, counts = folder_items(sid, loaded[sid].labels, files[sid], concepts, scores)
+            if sid not in production_ids:
+                continue
+            concepts, scores = health_tables[sid]
+            ordinals = {c["folder"]: c["concept_ordinal"] for c in concepts if c["folder"] != ROOT_FOLDER}
+            scored = {(s["content_id"], int(ordinal)) for s in scores for ordinal in s["own_concept_ids"]}
+            by_occ = files_by_occurrence(files[sid])
+            for label in loaded[sid].labels:
+                key = occurrence(label)
+                f = by_occ.get(key)
+                if (
+                    f is not None
+                    and f["folder"] in ordinals
+                    and (f.get("content_id"), ordinals[f["folder"]]) in scored
+                ):
+                    eligible_health.add(key)
+        health_reps = production_representatives(
+            [row for row in production_rows if row.scenario_id in health],
+            eligible=lambda row: occurrence(row) in eligible_health,
+        )
+        for sid in health:
+            concepts, scores = (
+                health_tables[sid] if sid in health_tables else _read_health_tables(store, config, sid)
+            )
+            got_items, counts = folder_items(
+                sid,
+                loaded[sid].labels,
+                files[sid],
+                concepts,
+                scores,
+                **({"representatives": health_reps} if sid in production_ids else {}),
+            )
             items.extend(got_items)
             info.setdefault("health", {})[sid] = counts
     dup: DupData | None = None

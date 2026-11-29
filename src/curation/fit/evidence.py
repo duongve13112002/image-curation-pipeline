@@ -16,6 +16,7 @@ table stays beside a report that does not list it.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from collections.abc import Mapping, Sequence
@@ -152,6 +153,11 @@ def render_markdown(
         f"split strategy: {', '.join(info.get('split_strategies', [])) or 'none'}",
         "- Scenarios: " + (", ".join(f"`{s}` ({k})" for s, k in info.get("scenarios", {}).items()) or "none"),
     ]
+    if info.get("production_provenance_digests"):
+        out[2] = (
+            "Fits on attested production-origin labels; fitted on `dev`, confirmed on `test`; origin `production`."
+        )
+        out.append("- Production provenance digests: " + ", ".join(info["production_provenance_digests"]))
     if isinstance(
         silver, Mapping
     ):  # T-022a piece 2: who wrote the labels, and why that teacher counts (R-007)
@@ -350,6 +356,7 @@ def write_report(
     info: Mapping[str, Any],
     overlay: str,
     bulk: str,
+    origin: str = ORIGIN,
 ) -> list[Path]:
     """Write the evidence files into `directory` and the bulky tables into `bulk_directory`; returns the paths
     written (the markdown report first). `overlay` and `bulk` are the project-relative texts the report prints."""
@@ -390,12 +397,14 @@ def write_report(
     summary: dict[str, Any] = {
         "run_id": run_id,
         "config_hash": config_hash,
-        "origin": ORIGIN,
+        "origin": origin,
         "values": adopted,
         "embedding_model": None if embedding_model is None else dict(embedding_model),
         "info": dict(info),
         "results": [r.to_json() for r in results],
     }
+    if origin == "production":
+        summary["report_sha256"] = "sha256:" + hashlib.sha256(md_bytes).hexdigest()
     if (
         dedup_model is not None
     ):  # absent for a record with no dedup value: an older record's bytes stay the same shape

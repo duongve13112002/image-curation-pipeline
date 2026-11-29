@@ -133,6 +133,121 @@ def test_the_truth_of_a_scenario_keeps_gold_and_counts_what_it_drops() -> None:
         truth_of("s", [_label("zz", ["dog"])], files)
 
 
+@pytest.mark.parametrize(("outcome", "expected"), [("keep", True), ("no_match", False), (None, None)])
+def test_production_router_pairs_use_only_explicit_own_concept(
+    outcome: str | None, expected: bool | None
+) -> None:
+    label = {
+        **_label("a", [] if outcome == "no_match" else ["dog"]),
+        "expected_outcome": outcome,
+        "forbidden_outcomes": [],
+    }
+    truth, _ = truth_of("s", [label], [_file("a", "c1")], production=True)
+    pairs, _ = router_pairs(
+        "s",
+        truth,
+        concept_rows(),
+        [score_row("c1")],
+        [],
+        features=["rank_fraction", "z", "margin", "proto_cos", "is_own"],
+        keyword_features=["rank_fraction", "z", "is_own"],
+        top_k=2,
+        n_keyword_texts=8,
+    )
+    assert [(pair.ordinal, pair.label) for pair in pairs] == ([] if expected is None else [(0, expected)])
+
+
+@pytest.mark.parametrize("tags", [[], ["cat"]])
+@pytest.mark.parametrize("kind", ["router", "vlm"])
+def test_production_keep_without_own_tags_is_excluded(tags: list[str], kind: str) -> None:
+    label = {**_label("a", tags), "expected_outcome": "keep", "forbidden_outcomes": []}
+    truth, _ = truth_of("s", [label], [_file("a", "c1")], production=True)
+    pairs, _ = router_pairs(
+        "s",
+        truth,
+        concept_rows(),
+        [score_row("c1")],
+        [],
+        features=["rank_fraction", "z", "margin", "proto_cos", "is_own"],
+        keyword_features=["rank_fraction", "z", "is_own"],
+        top_k=2,
+        n_keyword_texts=8,
+    )
+    rows, _ = vlm_rows(
+        [_kcall("own", "c1")],
+        {"s": truth},
+        {("s", 0): ("dog",)},
+        ROLES,
+        GROUPS,
+        folders_of={("s", 0): "dogs"},
+    )
+    assert not (pairs if kind == "router" else rows)
+
+
+def test_production_router_excludes_unknown_keyword() -> None:
+    label = {**_label("a", [], unknown=["dog"]), "expected_outcome": "keep", "forbidden_outcomes": []}
+    truth, _ = truth_of("s", [label], [_file("a", "c1")], production=True)
+    keyword = {"content_id": "c1", "concept_ordinal": 0, "keyword_index": 0, "rank": 1, "z": 1.0}
+    pairs, _ = router_pairs(
+        "s",
+        truth,
+        concept_rows(),
+        [score_row("c1")],
+        [keyword],
+        features=["rank_fraction", "z", "margin", "proto_cos", "is_own"],
+        keyword_features=["rank_fraction", "z", "is_own"],
+        top_k=2,
+        n_keyword_texts=8,
+    )
+    assert not pairs
+
+
+def test_production_contradictory_truth_is_never_labelled() -> None:
+    from curation.fit.pairs import production_concept_label
+
+    item = ImageTruth("dev", "dogs", frozenset({"dog"}), frozenset(), "g", True, "no_match")
+    assert production_concept_label(["dog"], item, own=True) is None
+    keyword = {"content_id": "c1", "concept_ordinal": 0, "keyword_index": 0, "rank": 1, "z": 1.0}
+    pairs, _ = router_pairs(
+        "s",
+        {"c1": item},
+        concept_rows(),
+        [score_row("c1")],
+        [keyword],
+        features=["rank_fraction", "z", "margin", "proto_cos", "is_own"],
+        keyword_features=["rank_fraction", "z", "is_own"],
+        top_k=2,
+        n_keyword_texts=8,
+    )
+    assert not pairs
+    calls = [_kcall("own", "c1"), _kcall("keyword", "c1", keyword_index=0)]
+    rows, _ = vlm_rows(
+        calls, {"s": {"c1": item}}, {("s", 0): ("dog",)}, ROLES, GROUPS, folders_of={("s", 0): "dogs"}
+    )
+    assert not rows
+
+
+@pytest.mark.parametrize(
+    ("outcome", "forbidden", "expected"),
+    [("reject", ["no_match"], None), ("reject", ["keep"], None), (None, ["no_match"], None)],
+)
+def test_production_forbidden_outcomes_are_explicit(
+    outcome: str | None, forbidden: list[str], expected: bool | None
+) -> None:
+    from curation.fit.pairs import production_concept_label
+
+    item = ImageTruth("dev", "dogs", frozenset(), frozenset(), "g", True, outcome, frozenset(forbidden))
+    assert production_concept_label(["dog"], item, own=True) is expected
+
+
+def test_production_supported_tags_label_the_own_concept() -> None:
+    from curation.fit.pairs import production_concept_label
+
+    item = ImageTruth("dev", "dogs", frozenset({"dog"}), frozenset(), "g", True, "reject")
+    assert production_concept_label(["dog"], item, own=True) is True
+    assert production_concept_label(["cat"], item, own=True) is None
+
+
 def concept_rows() -> list[dict[str, Any]]:
     return [
         {"concept_ordinal": i, "folder": f, "keywords": k}
@@ -508,6 +623,38 @@ def test_a_vlm_world_with_no_usable_key_is_not_run_with_the_reasons() -> None:
     assert "no key has an entry" in res["vlm.calibration"].reason
 
 
+def test_one_sided_vlm_pool_retains_sentinels_and_explains_why() -> None:
+    rows = [row for row in vlm_world() if row.label]
+    results = by_name(fit_vlm(cal_settings(router=False), rows, ROLES, {}))
+    assert all(result.status == NOT_RUN and not result.values for result in results.values())
+    assert "no key has an entry" in results["vlm.calibration"].reason
+
+
+@pytest.mark.parametrize(
+    ("options", "reason"),
+    [({"silver_run": "silver"}, "silver.*AI"), ({"benchmark_sources": ("bench",)}, "benchmark.*public")],
+)
+def test_production_refuses_nonproduction_label_sources(options: dict[str, Any], reason: str) -> None:
+    from curation.fit.errors import FitError
+    from curation.fit.run import check_production_label_sources
+
+    with pytest.raises(FitError, match=reason):
+        check_production_label_sources(**options)
+
+
+@pytest.mark.parametrize("field", ["user_verdicts_file", "vlm_label_exclusions_file"])
+def test_production_calibration_refuses_external_verdict_files(field: str) -> None:
+    from curation.fit.cal_inputs import load_cal_inputs
+
+    settings = (
+        replace(cal_settings(), user_verdicts_file="external.parquet")
+        if field == "user_verdicts_file"
+        else replace(cal_settings(), vlm_label_exclusions_file="external.parquet")
+    )
+    with pytest.raises(FitInputError, match="manifest labels only"):
+        load_cal_inputs(None, None, Path("."), [], settings, router=True, vlm=True, production=True)
+
+
 def test_a_mode_other_than_the_configured_one_never_receives_a_limit() -> None:
     rows = vlm_world(mode="structured_answer")
     res = by_name(fit_vlm(cal_settings(router=False), rows, ROLES, {}))
@@ -565,6 +712,53 @@ def test_vlm_rows_refuse_a_calibrated_run_and_another_prompt_and_count_the_unlab
         vlm_rows([call(p_present=0.4)], truth, kw, ROLES, GROUPS)
     with pytest.raises(FitInputError, match="another prompt"):
         vlm_rows([call(prompt_id="other")], truth, kw, ROLES, GROUPS)
+
+
+@pytest.mark.parametrize(("outcome", "expected"), [("keep", True), ("no_match", False), (None, None)])
+def test_production_vlm_rows_exclude_unlabelled_concepts(outcome: str | None, expected: bool | None) -> None:
+    label = {
+        **_label("a", [] if outcome == "no_match" else ["dog"]),
+        "expected_outcome": outcome,
+        "forbidden_outcomes": [],
+    }
+    truth, _ = truth_of("s", [label], [_file("a", "c1")], production=True)
+    base = {
+        "call_id": "k1",
+        "source_id": "s",
+        "content_id": "c1",
+        "request_kind": "own",
+        "concept_source_id": "s",
+        "concept_ordinal": 0,
+        "concept_folder": "dogs",
+        "relative_path": "dogs/a",
+        "keyword_index": None,
+        "prompt_id": "p-scorer",
+        "scoring_mode": "score_first_token",
+        "provider": "prov",
+        "model_id": "m",
+        "raw_p_present": 0.7,
+        "p_present": None,
+        "ask_key": "ak-0",
+    }
+    other = {
+        **base,
+        "call_id": "k2",
+        "ask_key": "ak-1",
+        "request_kind": "candidate",
+        "concept_ordinal": 1,
+        "concept_folder": "cats",
+    }
+    spoofed = {**other, "call_id": "k3", "ask_key": "ak-2", "concept_folder": "dogs"}
+    rows, _ = vlm_rows(
+        [base, other, spoofed],
+        {"s": truth},
+        {("s", 0): ("dog",), ("s", 1): ("cat",)},
+        ROLES,
+        GROUPS,
+        folders_of={("s", 0): "dogs", ("s", 1): "cats"},
+    )
+    assert [row.label for row in rows] == ([] if expected is None else [expected])
+    assert all(row.population == "gold" for row in rows)
 
 
 def test_the_request_kind_group_is_the_last_key_field_and_follows_the_profile() -> None:

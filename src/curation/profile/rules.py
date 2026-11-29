@@ -8,7 +8,9 @@ them and they must still be discoverable from the schema file.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar
 from pathlib import Path
@@ -831,6 +833,42 @@ def record_value_problems(
     return problems
 
 
+def _strict_production_record(raw: str) -> Any:
+    """Bound nesting and reject ambiguous JSON in production evidence records."""
+    depth = 0
+    in_string = False
+    escaped = False
+    for char in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif char in "[{":
+            depth += 1
+            if depth > 64:  # protocol-bound: evidence JSON parser nesting limit
+                raise ValueError("production fit record exceeds JSON nesting limit")
+        elif char in "]}":
+            depth -= 1
+
+    def pairs(items: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in items:
+            if key in result:
+                raise ValueError(f"duplicate key {key!r} in production fit record")
+            result[key] = value
+        return result
+
+    def constant(value: str) -> Any:
+        raise ValueError(f"non-finite value {value!r} in production fit record")
+
+    return json.loads(raw, object_pairs_hook=pairs, parse_constant=constant)
+
+
 def _fitted_record_problems(
     v: dict[str, Any],
     origin: Any,
@@ -839,6 +877,7 @@ def _fitted_record_problems(
     all_keys: list[Any] | None = None,
     inherited: Mapping[str, Any] | None = None,
     adopted_only: bool = False,
+    report_file: Path | None = None,
 ) -> list[str]:
     """The record of a fit run against this profile: same origin, and every value it adopted is in the profile
     unchanged and listed in `fitted.keys` (so a hand-edited value, a relabelled origin or a key dropped from the list
@@ -849,7 +888,8 @@ def _fitted_record_problems(
     try:
         if record_file.stat().st_size > FIT_RECORD_MAX_BYTES:
             return [f"the fit record {record_file.name!r} is larger than {FIT_RECORD_MAX_BYTES} bytes"]
-        record = json.loads(record_file.read_text(encoding="utf-8"))
+        raw = record_file.read_text(encoding="utf-8")
+        record = _strict_production_record(raw) if origin == "production" else json.loads(raw)
     except FileNotFoundError:
         return [f"the fit record {record_file.name!r} beside the evidence report does not exist (R-004)"]
     except (OSError, ValueError, RecursionError) as exc:
@@ -866,7 +906,27 @@ def _fitted_record_problems(
         if exists:
             present[key] = got
     problems.extend(record_value_problems(values, present, keys, all_keys, inherited))
-    if adopted_only:
+    if origin == "production":
+        info = record.get("info")
+        digests = info.get("production_provenance_digests") if isinstance(info, dict) else None
+        if not (
+            isinstance(digests, list)
+            and digests
+            and all(isinstance(d, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", d) for d in digests)
+            and digests == sorted(set(digests))
+        ):
+            problems.append("production fit record needs sorted unique production provenance digests")
+        expected = record.get("report_sha256")
+        try:
+            if report_file is None:
+                raise OSError("report path is missing")
+            with report_file.open("rb") as handle:
+                actual = "sha256:" + hashlib.file_digest(handle, "sha256").hexdigest()
+            if not isinstance(expected, str) or expected != actual:
+                problems.append("production evidence report SHA-256 does not match its fit record")
+        except OSError as exc:
+            problems.append(f"production evidence report cannot be hashed: {exc}")
+    if adopted_only or origin == "production":
         problems.extend(_status_problems(record, [k for k in keys if isinstance(k, str)]))
     bound = values if all_keys is None else [k for k in keys if isinstance(k, str)]
     problem = _embedding_binding_problem(
@@ -1025,7 +1085,7 @@ def _fitted_key_problem(v: dict[str, Any], dotted: str) -> str | None:
 
 @rule(
     "fitted_origin",
-    "a `fitted` block (written by the fit mode) has origin dev (production is refused until a production fit exists) and purpose smoke; each listed key is a fitted value, each evidence file exists, and the fit record beside it (origin, adopted values) agrees with the profile, and with `records` (T-FITMERGE) each key is checked against the record of the evidence report it is bound to; values fitted on the main embedding's scores (enums.EMBEDDING_FITTED_PREFIXES) name that model and match embedding.main_model.chosen (T-020b); `production_use` (T-DEVPROV, decision 355) lets a purpose-production profile carry dev-fitted values only when exactly one chain file (none of purpose smoke) sets `fitted` and declares it, `records` bind every key to an adopting result (fitted or start_retained), and each binding and value equals the dev-fitted overlay `source_overlay` and its models agree in repository and revision; `evidence`, `keys` and `records` are never empty unless `released` (keys a fit gave back to the chain root) is set, and a block that sets it still has non-empty `evidence` and a `records` list whenever it lists a key, and no `evidence` without a key",
+    "a `fitted` block (written by the fit mode) has origin dev with purpose smoke or production with purpose production; production records require provenance digests and a report hash; each listed key is a fitted value, each evidence file exists, and the fit record beside it (origin, adopted values) agrees with the profile, and with `records` (T-FITMERGE) each key is checked against the record of the evidence report it is bound to; values fitted on the main embedding's scores (enums.EMBEDDING_FITTED_PREFIXES) name that model and match embedding.main_model.chosen (T-020b); `production_use` (T-DEVPROV, decision 355) lets a purpose-production profile carry dev-fitted values only when exactly one chain file (none of purpose smoke) sets `fitted` and declares it, `records` bind every key to an adopting result (fitted or start_retained), and each binding and value equals the dev-fitted overlay `source_overlay` and its models agree in repository and revision; `evidence`, `keys` and `records` are never empty unless `released` (keys a fit gave back to the chain root) is set, and a block that sets it still has non-empty `evidence` and a `records` list whenever it lists a key, and no `evidence` without a key",
 )
 def _fitted(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
     block = v.get("fitted")
@@ -1046,15 +1106,9 @@ def _fitted(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
             f"values fitted with origin {origin!r} need purpose '{needed}', this profile has purpose '{purpose}': "
             "a production run never reads values fitted on the dev machine (decisions 55 and 61); refit on production data",
         )
-    if origin == "production":
-        _err(
-            ctx,
-            "cross",
-            "fitted.origin",
-            "origin 'production' is refused: no production fit exists yet (R-004); a production profile carries no "
-            "`fitted` block, and a dev-fitted block is not relabelled to pass",
-        )
     raw_keys = block.get("keys")
+    if origin == "production" and not isinstance(block.get("records"), list):
+        _err(ctx, "cross", "fitted.records", "production fitted values require per-record evidence bindings")
     keys: list[Any] = raw_keys if isinstance(raw_keys, list) else []
     for i, key in enumerate(keys):
         if isinstance(key, str) and (problem := _fitted_key_problem(v, key)) is not None:
@@ -1155,7 +1209,13 @@ def _production_use(v: dict[str, Any], ctx: Ctx, root: Path, block: dict[str, An
     `fitted.production_use` and every one of them is bound to the dev-fitted overlay `source_overlay` and its fit record."""
     key = "fitted.production_use"
     if block.get("origin") != "dev":
-        return  # origin `production` is refused by the caller; no second message
+        _err(
+            ctx,
+            "cross",
+            key,
+            "origin 'production' is refused with production_use, which is only valid for dev-origin values",
+        )
+        return
     if v.get("purpose") != "production":
         _err(
             ctx,
@@ -1331,8 +1391,13 @@ def _evidence_problems(
         return []  # the schema check reports it
     if not (root / rel).is_file():
         return [f"the evidence report {rel!r} does not exist (R-004)"]
+    if origin == "production" and not fspath.is_under(fspath.resolve(root / rel), fspath.resolve(root)):
+        return [f"the production evidence report {rel!r} resolves outside the project root"]
+    record_file = (root / rel).with_name(FIT_RECORD)
+    if origin == "production" and not fspath.is_under(fspath.resolve(record_file), fspath.resolve(root)):
+        return [f"the production fit record beside {rel!r} resolves outside the project root"]
     return _fitted_record_problems(
-        v, origin, keys, (root / rel).with_name(FIT_RECORD), all_keys, inherited, adopted_only
+        v, origin, keys, record_file, all_keys, inherited, adopted_only, root / rel
     )
 
 

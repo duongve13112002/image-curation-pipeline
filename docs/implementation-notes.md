@@ -2,6 +2,14 @@
 
 Decisions, deviations, assumptions, tradeoffs, rejected alternatives and risks, with links (AGENTS.md section 9). A proposal here is never an approval.
 
+## T-022P production ingestion
+
+**PM decision pending user review:** (A) ingestion requires an explicit per-run digest for every reviewed manifest, exactly matching the validator's digest set; there is no origin switch or default. **Decision 626 (user, option A):** v1 accepts only `labels.annotator == "user"` as gold; other annotators refuse the entire input. These choices supplement the manifest's own attestation; neither authenticates the user or proves a sample is representative.
+
+**Decision 625 (user, option A):** Production router and VLM calibration use only explicitly labelled occurrence/concept pairs from the manifest; unlabelled and unknown pairs do not become construction negatives. Insufficient evidence leaves the existing sentinel in place. Silver and benchmark inputs do not establish production origin.
+
+**Decision 628 (user):** A byte-duplicate occurrence retains its `keep` label in the production scenario table. Each production fit chooses the least `(source_id, relative_path)` among usable decoded occurrences per content: health requires the own-folder rank, router requires a scored and explicitly labelled own pair, and VLM requires an explicitly labelled call for that occurrence. Other occurrences are excluded, never negatives; gold-only occurrence counting is unchanged, and the non-production VLM loader still validates each run before reading the next (only production collects all runs first, for its representative choice).
+
 ## 2026-11-29 T-R031GAP: S5 and S7 freshness
 
 - Eager S8 validates the committed S5 flags and representative election using S5's current-input predicate. S7 records the routing identity on its extent and chunks; S8 and fit refuse an absent or mismatched identity (R-031, R-001, R-002).

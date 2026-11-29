@@ -414,6 +414,189 @@ def _loaded(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
+def test_production_calibration_excludes_keep_without_own_tags(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from test_fit_cal_fits import concept_rows, score_row
+
+    from curation.fit import cal_inputs
+
+    _loaded(monkeypatch)
+    label = {
+        **_gold("dogs/1.jpg"),
+        "known_present_tags": [],
+        "expected_tags": ["cat"],
+        "expected_outcome": "keep",
+        "forbidden_outcomes": [],
+    }
+    scenario = SimpleNamespace(
+        scenario={"kind": "gold_baseline", "skipped_reason": None, "gold_fingerprint": "g"}, labels=[label]
+    )
+    monkeypatch.setattr(cal_inputs, "_scenarios", lambda *args: {"s": scenario})
+    monkeypatch.setattr(
+        cal_inputs, "_s3_tables", lambda *args: (concept_rows(), [score_row("c1")], [], 2, "emb")
+    )
+    data = cal_inputs.load_cal_inputs(
+        None, _Config(), Path("."), ["s"], cal_settings(vlm=False), router=True, vlm=False, production=True
+    )
+    assert not data.pairs
+
+
+def test_production_calibration_excludes_cross_source_duplicate(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from test_fit_cal_fits import concept_rows, score_row
+
+    from curation.fit import cal_inputs
+
+    _loaded(monkeypatch)
+
+    def scenario(sid: str) -> Any:
+        label = {
+            **_gold("dogs/1.jpg"),
+            "occurrence_id": {"source_id": sid, "relative_path": "dogs/1.jpg"},
+            "known_present_tags": ["dog"],
+            "expected_tags": ["dog"],
+            "expected_outcome": "keep",
+            "forbidden_outcomes": [],
+        }
+        return SimpleNamespace(
+            scenario={"kind": "gold_baseline", "skipped_reason": None, "gold_fingerprint": "g"},
+            labels=[label],
+        )
+
+    monkeypatch.setattr(cal_inputs, "_scenarios", lambda *args: {"s": scenario("s"), "a": scenario("a")})
+    monkeypatch.setattr(
+        cal_inputs,
+        "_read_files",
+        lambda store, sid: [
+            {
+                "source_id": sid,
+                "relative_path": "dogs/1.jpg",
+                "folder": "dogs",
+                "content_id": "c1",
+                "status": "ok",
+            }
+        ],
+    )
+    monkeypatch.setattr(
+        cal_inputs, "_s3_tables", lambda *args: (concept_rows(), [score_row("c1")], [], 2, "emb")
+    )
+    data = cal_inputs.load_cal_inputs(
+        None,
+        _Config(),
+        Path("."),
+        ["s", "a"],
+        cal_settings(vlm=False),
+        router=True,
+        vlm=False,
+        production=True,
+    )
+    assert [row.scenario for row in data.pairs or []] == ["a"]
+    assert data.info["calibration"]["truth"]["s"]["duplicate_excluded"] == 1
+
+
+@pytest.mark.parametrize("first_outcome", ["keep", None])
+def test_production_calibration_selects_before_truth(
+    monkeypatch: pytest.MonkeyPatch, first_outcome: str | None
+) -> None:
+    from types import SimpleNamespace
+
+    from test_fit_cal_fits import concept_rows, score_row
+
+    from curation.fit import cal_inputs
+
+    _loaded(monkeypatch)
+    labels = [
+        {**_gold("a/1.jpg"), "expected_outcome": first_outcome, "expected_tags": ["dog"]},
+        {**_gold("z/2.jpg"), "expected_outcome": "keep", "expected_tags": ["cat"]},
+    ]
+    scenario = SimpleNamespace(
+        scenario={"kind": "gold_baseline", "skipped_reason": None, "gold_fingerprint": "g"}, labels=labels
+    )
+    monkeypatch.setattr(cal_inputs, "_scenarios", lambda *args: {"s": scenario})
+    monkeypatch.setattr(
+        cal_inputs,
+        "_read_files",
+        lambda *args: [
+            {"source_id": "s", "relative_path": path, "folder": folder, "content_id": "c1", "status": "ok"}
+            for path, folder in [("a/1.jpg", "dogs"), ("z/2.jpg", "cats")]
+        ],
+    )
+    score = {**score_row("c1"), "own_concept_ids": [0 if first_outcome else 1]}
+    monkeypatch.setattr(cal_inputs, "_s3_tables", lambda *args: (concept_rows(), [score], [], 2, "emb"))
+    data = cal_inputs.load_cal_inputs(
+        None, _Config(), Path("."), ["s"], cal_settings(vlm=False), router=True, vlm=False, production=True
+    )
+    assert data.info["calibration"]["truth"]["s"]["images"] == 1
+    assert data.info["calibration"]["truth"]["s"].get("conflicting_labels", 0) == 0
+    assert data.folders[("s", "c1")] == ("dogs" if first_outcome else "cats")
+
+
+@pytest.mark.parametrize("path", ["router", "vlm"])
+def test_production_pairs_select_usable_occurrence(monkeypatch: pytest.MonkeyPatch, path: str) -> None:
+    from types import SimpleNamespace
+
+    from test_fit_cal_fits import concept_rows, score_row
+
+    from curation.fit import cal_inputs
+    from curation.vlm.settings import VlmSettings
+
+    _loaded(monkeypatch)
+    labels = [
+        {
+            **_gold("a/1.jpg"),
+            "known_present_tags": ["cat"],
+            "expected_tags": ["cat"],
+            "expected_outcome": "keep",
+        },
+        {
+            **_gold("z/2.jpg"),
+            "known_present_tags": ["cat"],
+            "expected_tags": ["cat"],
+            "expected_outcome": "keep",
+        },
+    ]
+    scenario = SimpleNamespace(
+        scenario={"kind": "gold_baseline", "skipped_reason": None, "gold_fingerprint": "g"}, labels=labels
+    )
+    files = [
+        {"source_id": "s", "relative_path": rel, "folder": folder, "content_id": "c1", "status": "ok"}
+        for rel, folder in [("a/1.jpg", "dogs"), ("z/2.jpg", "cats")]
+    ]
+    monkeypatch.setattr(cal_inputs, "_scenarios", lambda *args: {"s": scenario})
+    monkeypatch.setattr(cal_inputs, "_read_files", lambda *args: files)
+    score = {**score_row("c1"), "own_concept_ids": [1]}
+    monkeypatch.setattr(cal_inputs, "_s3_tables", lambda *args: (concept_rows(), [score], [], 2, "emb"))
+    roles = {
+        n: SimpleNamespace(prompt_id=p, mode="structured_answer", backend="main")
+        for n, p in [("scorer", "p-scorer"), ("keyword_scorer", "p-keyword")]
+    }
+    backend = SimpleNamespace(model_revision=None, provider="openai_compatible", logprobs="supported")
+    fake = SimpleNamespace(roles=roles, backends={"main": backend}, image_max_side=1024)
+    monkeypatch.setattr(VlmSettings, "from_config", classmethod(lambda cls, *a, **k: fake))
+    monkeypatch.setattr("curation.vlm.stage.request_identity", lambda *args: "id")
+    monkeypatch.setattr(cal_inputs, "_check_request", lambda *args: None)
+    monkeypatch.setattr(
+        cal_inputs,
+        "_vlm_calls",
+        lambda *args: [_vlm_call(concept_ordinal=1, concept_folder="cats", relative_path="z/2.jpg")],
+    )
+    data = cal_inputs.load_cal_inputs(
+        None,
+        _Config(),
+        Path("."),
+        ["s"],
+        cal_settings(vlm=path == "vlm"),
+        router=path == "router",
+        vlm=path == "vlm",
+        production=True,
+    )
+    rows = data.pairs if path == "router" else data.vlm
+    assert rows and rows[0].label is True
+    assert data.folders[("s", "c1")] == "cats"
+
+
 def _kw_labels(model: str = "sonnet", source: str = "s") -> Any:
     from curation.ground_truth.keyword_agent_labels import KeywordLabels
 
@@ -438,6 +621,156 @@ def _kw_labels(model: str = "sonnet", source: str = "s") -> Any:
         "input_digest": "sha256:x",
     }
     return KeywordLabels("kr", rows, [], record)
+
+
+@pytest.mark.parametrize("variant", ["representative", "duplicate", "both", "excluded"])
+def test_production_keyword_duplicate_occurrences_are_skipped(
+    monkeypatch: pytest.MonkeyPatch, variant: str
+) -> None:
+    from types import SimpleNamespace
+
+    from test_fit_cal_fits import concept_rows, score_row
+
+    from curation.fit import cal_inputs
+    from curation.ground_truth.keyword_agent_labels import KeywordLabels
+
+    _loaded(monkeypatch)
+    labels = [
+        {**_gold(path), "known_present_tags": [tag], "expected_tags": [tag], "expected_outcome": "keep"}
+        for path, tag in [("dogs/1.jpg", "dog"), ("cats/2.jpg", "cat")]
+    ]
+    sc = SimpleNamespace(
+        scenario={"kind": "gold_baseline", "skipped_reason": None, "gold_fingerprint": "g"}, labels=labels
+    )
+    files = [
+        {"source_id": "s", "relative_path": path, "folder": folder, "content_id": "c1", "status": "ok"}
+        for path, folder in [("dogs/1.jpg", "dogs"), ("cats/2.jpg", "cats")]
+    ]
+    monkeypatch.setattr(cal_inputs, "_scenarios", lambda *args: {"s": sc})
+    monkeypatch.setattr(cal_inputs, "_read_files", lambda *args: files)
+    score = {
+        **score_row("c1"),
+        "own_concept_ids": [0, 1],
+        "own_rank": [1, 1],
+        "own_z": [3.0, 3.0],
+        "own_margin": [0.2, 0.2],
+        "proto_cos_own": [None, None],
+    }
+    monkeypatch.setattr(cal_inputs, "_s3_tables", lambda *args: (concept_rows(), [score], [], 2, "emb"))
+    base = _kw_labels()
+    judge = base.labels[0]["judges"]
+    dog = {**lrow("dogs/1.jpg", "dog"), "keyword_index": 0, "judges": judge}
+    cat = {**lrow("cats/2.jpg", "cat"), "keyword_index": 0, "judges": judge}
+    rows = {"representative": [cat], "duplicate": [dog], "both": [dog, cat], "excluded": []}[variant]
+    excluded = [dog] if variant == "excluded" else []
+    record = {**base.record, "labels_by_value": {"visible": len(rows)}}
+    data = cal_inputs.load_cal_inputs(
+        None,
+        _Config(),
+        Path("."),
+        ["s"],
+        cal_settings(vlm=False),
+        router=True,
+        vlm=False,
+        keyword_labels=KeywordLabels("kr", rows, excluded, record),
+        production=True,
+    )
+    counts = data.info["calibration"]["router_pairs"]["s"]
+    assert counts.get("keyword_duplicate_excluded", 0) == (0 if variant == "representative" else 1)
+
+
+def test_production_sole_null_outcome_is_not_a_duplicate(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from curation.fit import cal_inputs
+    from curation.ground_truth.keyword_agent_labels import KeywordLabels
+
+    _loaded(monkeypatch)
+    label = {**_gold("dogs/1.jpg"), "expected_outcome": None}
+    monkeypatch.setattr(
+        cal_inputs,
+        "_scenarios",
+        lambda *args: {
+            "s": SimpleNamespace(
+                scenario={"kind": "gold_baseline", "skipped_reason": None, "gold_fingerprint": "g"},
+                labels=[label],
+            )
+        },
+    )
+    base = _kw_labels()
+    labels = KeywordLabels(base.run_id, [base.labels[0]], [], base.record)
+    data = cal_inputs.load_cal_inputs(
+        None,
+        _Config(),
+        Path("."),
+        ["s"],
+        cal_settings(vlm=False),
+        router=True,
+        vlm=False,
+        keyword_labels=labels,
+        production=True,
+    )
+    counts = data.info["calibration"]["truth"]["s"]
+    assert counts.get("duplicate_excluded", 0) == 0
+    assert counts["unknown_or_partial"] == 1
+    keyword_counts = data.info["calibration"]["router_pairs"]["s"]
+    assert keyword_counts["keyword_without_gold_truth"] == 1
+    assert "keyword_duplicate_excluded" not in keyword_counts
+
+
+def test_production_vlm_counts_exclude_nonrepresentative_calls(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from test_fit_cal_fits import concept_rows, score_row
+
+    from curation.fit import cal_inputs
+    from curation.vlm.settings import VlmSettings
+
+    _loaded(monkeypatch)
+    labels = [
+        {**_gold(path), "known_present_tags": [tag], "expected_tags": [tag], "expected_outcome": "keep"}
+        for path, tag in [("dogs/1.jpg", "dog"), ("cats/2.jpg", "cat")]
+    ]
+    sc = SimpleNamespace(
+        scenario={"kind": "gold_baseline", "skipped_reason": None, "gold_fingerprint": "g"}, labels=labels
+    )
+    files = [
+        {"source_id": "s", "relative_path": path, "folder": folder, "content_id": "c1", "status": "ok"}
+        for path, folder in [("dogs/1.jpg", "dogs"), ("cats/2.jpg", "cats")]
+    ]
+    monkeypatch.setattr(cal_inputs, "_scenarios", lambda *args: {"s": sc})
+    monkeypatch.setattr(cal_inputs, "_read_files", lambda *args: files)
+    monkeypatch.setattr(
+        cal_inputs, "_s3_tables", lambda *args: (concept_rows(), [score_row("c1")], [], 2, "emb")
+    )
+    roles = {
+        n: SimpleNamespace(prompt_id=p, mode="structured_answer", backend="main")
+        for n, p in [("scorer", "p-scorer"), ("keyword_scorer", "p-keyword")]
+    }
+    backend = SimpleNamespace(model_revision=None, provider="openai_compatible", logprobs="supported")
+    monkeypatch.setattr(
+        VlmSettings,
+        "from_config",
+        classmethod(
+            lambda cls, *a, **k: SimpleNamespace(roles=roles, backends={"main": backend}, image_max_side=1024)
+        ),
+    )
+    monkeypatch.setattr("curation.vlm.stage.request_identity", lambda *args: "id")
+    monkeypatch.setattr(cal_inputs, "_check_request", lambda *args: None)
+    calls = [
+        _vlm_call(concept_ordinal=1, concept_folder="cats", relative_path="cats/2.jpg"),
+        _vlm_call(call_id="dup-noraw", raw_p_present=None),
+        _vlm_call(call_id="dup-unknown", concept_ordinal=0),
+        _vlm_call(call_id="dup-missing", concept_ordinal=9),
+    ]
+    monkeypatch.setattr(cal_inputs, "_vlm_calls", lambda *args: calls)
+    data = cal_inputs.load_cal_inputs(
+        None, _Config(), Path("."), ["s"], cal_settings(vlm=True), router=False, vlm=True, production=True
+    )
+    counts = data.info["calibration"]["vlm_rows"]["per_run_rows"]["main"]
+    assert counts["rows"] == 1 and counts["duplicate_excluded"] == 3
+    assert all(key not in counts for key in ("no_raw_probability", "unknown_or_partial", "without_label"))
+    assert all(value != 0 for value in counts.values())
 
 
 class _Config:
@@ -678,6 +1011,24 @@ def _load_vlm(
     assert want is None or checked == want  # every run read is checked against the request identity
     assert checked  # the default run is checked too
     return data
+
+
+def test_gold_vlm_rejects_first_run_before_reading_unreadable_second(monkeypatch: pytest.MonkeyPatch) -> None:
+    runs = [
+        {"id": "first", "data_root": None, "chunk_set": "a"},
+        {"id": "second", "data_root": None, "chunk_set": "b"},
+    ]
+    asked: list[tuple[str, str | None]] = []
+    with pytest.raises(FitInputError, match="first-run"):
+        _load_vlm(
+            monkeypatch,
+            [],
+            "structured_answer",
+            runs=runs,
+            by_set={"a": [_vlm_call(call_id="first-run", p_present=0.4)]},
+            asked=asked,
+        )
+    assert asked == [("first", "a")]
 
 
 class _ChunkStore:

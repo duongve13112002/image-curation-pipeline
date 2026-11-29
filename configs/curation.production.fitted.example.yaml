@@ -1,0 +1,8 @@
+# Production fit overlay example. Copy to a local file beside this profile and set status for the run.
+# The production profile extends the proposal, never the dev-fitted overlay.
+schema_version: 1
+extends: curation.server.proposal.yaml
+status: template
+purpose: production
+
+# --- below this line: written by `python -m curation.fit` ---
