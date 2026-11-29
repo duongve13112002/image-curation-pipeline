@@ -51,8 +51,23 @@ def seam_validate_command(
     return REAL_VALIDATE_COMMAND(owner, field, value, shim_ok)  # type: ignore[no-any-return]
 
 
+def _same_interpreter(left: str, right: str) -> bool:
+    """One interpreter file, whatever its spelling: the agy test-runner admission (`resolve_test_runner`) replaces
+    `command[0]` by `Path(...).resolve()`, so a `sys.executable` spelled with other letter case, a short name or a link
+    (a runner's toolcache path) no longer equals the fixture's list, though it is the project's own interpreter
+    (T-CIFIX-1129B; the production admission is unchanged)."""
+    return os.path.normcase(os.path.realpath(left)) == os.path.normcase(os.path.realpath(right))
+
+
 def seam_check_prefix(prefix: Any) -> None:
-    if list(prefix) != FAKE_PREFIX:
+    items = list(prefix)
+    # the fake's own interpreter prefix is admitted; any other prefix, and any other flag or script, reaches the
+    # real validator
+    if not (
+        len(items) == len(FAKE_PREFIX)
+        and items[1:] == FAKE_PREFIX[1:]
+        and _same_interpreter(items[0], FAKE_PREFIX[0])
+    ):
         REAL_CHECK_PREFIX(prefix)
 
 

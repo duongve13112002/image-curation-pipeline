@@ -154,9 +154,20 @@ def test_windows_directory_inherits_its_parent_access_rules(tmp_path: Path) -> N
     assert "(I)" in _icacls(make_scratch_dir(tmp_path, project_root=tmp_path))
 
 
+# First releases whose `os.mkdir(path, 0o700)` restricts the Windows DACL (docs.python.org `os.mkdir`: "Changed in
+# version 3.11.10" and "3.12.4"; note N223). Python 3.12.4 and later include 3.13 (assumption in N223); 3.11.0-3.11.9
+# and 3.10 and older create an inheriting directory, which is the CPython behaviour, not a defect of this project.
+MKDTEMP_OWNER_ONLY = (3, 11, 10) <= sys.version_info[:3] < (3, 12) or sys.version_info[:3] >= (3, 12, 4)
+
+
 @pytest.mark.skipif(not WINDOWS, reason="the access list is a Windows property")
+@pytest.mark.skipif(
+    not MKDTEMP_OWNER_ONLY,
+    reason="CPython before 3.11.10 / 3.12.4 gives an mkdtemp directory its parent's inherited access rules (N223)",
+)
 def test_windows_mkdtemp_directory_does_not_inherit(tmp_path: Path) -> None:
-    """The reason for the helper (note N209): this fails the day CPython stops making mkdtemp directories owner-only."""
+    """The reason for the helper (note N209): this fails the day CPython stops making mkdtemp directories owner-only
+    on a version that has the restriction. The helper itself is tested on every version by the inheritance test above."""
     path = Path(tempfile.mkdtemp(dir=tmp_path))
     try:
         assert "(I)" not in _icacls(path)
