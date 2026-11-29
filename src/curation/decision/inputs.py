@@ -381,7 +381,10 @@ class StorageDecisionInputs:
             if self._check_routing and (extent.parts() or {}).get(ROUTING_PART) != digest_parts(
                 self._read_routing()[1]
             ):
-                raise DecisionInputError("S7 routing differs from the current routing; run `route` again")
+                raise DecisionInputError(
+                    "S7 routing differs from the current routing; run `route` again "
+                    "(stored answers are reused, no request is sent for them), then decide"
+                )
         while True:
             if extent is not None and extent.input_digest == chunk_extent_digest(len(out)):
                 return out  # the latest run's queue ends here; a chunk past it is an earlier, longer run's
@@ -393,7 +396,10 @@ class StorageDecisionInputs:
             if extent is not None:
                 routing = (extent.parts() or {}).get(ROUTING_PART)
                 if routing is None or parts.get(ROUTING_PART) != routing:
-                    raise DecisionInputError("S7 routing identity is missing or differs; run `route` again")
+                    raise DecisionInputError(
+                        "S7 routing identity is missing or differs; run `route` again "
+                        "(stored answers are reused, no request is sent for them), then decide"
+                    )
             if expected is not None and {k: parts.get(k) for k in expected} != expected:
                 # T-VLMCAL F4: S8 binds rows by call and content id, so a chunk of another calibration (a collection run,
                 # another fit) would be consumed as if it were this profile's; refuse it instead

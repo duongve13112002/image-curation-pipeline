@@ -28,6 +28,26 @@ from vlm_helpers import image_bytes
 STAGE = "vlm_calls"
 
 
+def test_completed_reroute_with_same_chunk_count_is_readable(root: Path) -> None:
+    from test_vlmcal_fix1 import _reader
+
+    s1 = replace(_base(root), chunk_requests=1)
+    doc = _doc(s1, [0.0, 0.1])
+    s = s7s_bind(s1, doc)
+    store = _store(root)
+    try:
+        s7s_write_calibration(store, doc)
+        a = S7Inputs(uncertain(2), images={}, digest="routing-A")
+        b = S7Inputs([uncertain(1)[0], uncertain(1, start=2)[0]], images={}, digest="routing-B")
+        _answer_all(store, s, S7Inputs(uncertain(3), images={}))
+        run_adjudication(store, s, a, client=_NO_SEND)
+        run_adjudication(store, s, b, client=_NO_SEND)
+        assert len(_vlm_calls(store, "run", s.chunk_set)) == 2
+        assert len(_reader(store, s)._chunk_states()) == 2
+    finally:
+        store.close()
+
+
 @pytest.mark.parametrize("consumer", ["fit", "s8"])
 def test_interrupted_reroute_rejects_old_chunks_in_fit_and_s8(
     root: Path, monkeypatch: pytest.MonkeyPatch, consumer: str
@@ -55,7 +75,10 @@ def test_interrupted_reroute_rejects_old_chunks_in_fit_and_s8(
             with pytest.raises(FitInputError, match="routing"):
                 _vlm_calls(store, "run", s.chunk_set)
         else:
-            with pytest.raises(DecisionInputError, match="routing"):
+            with pytest.raises(
+                DecisionInputError,
+                match="stored answers are reused, no request is sent for them.*then decide",
+            ):
                 _reader(store, s).vlm_rows()
     finally:
         store.close()
@@ -78,7 +101,9 @@ def test_s8_refuses_extent_for_an_older_current_routing(root: Path) -> None:
         reader = _reader(store, s)
         reader._check_routing = True
         reader._routing = lambda: ([], "routing-B")
-        with pytest.raises(DecisionInputError, match="current routing"):
+        with pytest.raises(
+            DecisionInputError, match="stored answers are reused, no request is sent for them.*then decide"
+        ):
             reader.vlm_rows()
     finally:
         store.close()

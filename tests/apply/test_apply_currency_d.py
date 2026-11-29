@@ -107,6 +107,17 @@ def test_check_d_is_refused_not_skipped_when_the_real_reader_finds_no_decode_ind
     assert "decode pass" in err  # the missing stage, named by the real reader
 
 
+def test_unfitted_dedup_settings_are_refused_without_traceback(
+    root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    make_root(root)
+    profile = _profile(root, **{"dedup.candidate_search.k": "fit_from_bench"})
+    make_world(root)
+    code, out, err = _run(root, profile, capsys)
+    assert code == 2 and "plan id" not in out
+    assert "dedup.candidate_search.k" in err and "Traceback" not in err
+
+
 def test_delete_mode_plans_on_a_current_manifest_and_is_refused_on_a_stale_one(
     world: tuple[World, Path], root: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
