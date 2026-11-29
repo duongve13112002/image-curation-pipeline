@@ -159,7 +159,7 @@ jobs:
           - name: agent-workflow
             trees: tools/agent-workflow/tests
           - name: fit-vlm
-            trees: tests/fit tests/vlm tools/ci/tests
+            trees: tests/fit tests/probe tests/vlm tests/test_hang_bounds.py tests/test_scratch_dirs.py tests/test_unbounded_waits.py tools/ci/tests
           - name: data
             trees: tests/ground_truth tests/gpu_pass tests/storage tests/decision tests/aesthetic tests/embedding_eval tests/apply
           - name: pipeline
@@ -199,6 +199,29 @@ jobs:
         shell: bash
         run: mkdir -p .tmp/ci
 
+      # The agy tests pin this job's base interpreter with the production `measure_pins`, which refuses a reparse
+      # point in the base folder (D2). The toolcache folder holds `python3.exe` as one (run 46198913774); a python.org
+      # install has no such entry. Only a file link to a regular file in the same folder is removed; anything else
+      # fails the step, so the pin check itself is never relaxed (T-CIFIX-1129).
+      - name: Drop the toolcache alias links from the base interpreter folder
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && runner.os == 'Windows' && matrix.shard.name == 'agent-workflow' }}
+        shell: bash
+        run: |
+          python -B -I - <<'EOF'
+          import os, stat, sys
+          folder = os.path.dirname(os.path.realpath(sys._base_executable))
+          for entry in sorted(os.scandir(folder), key=lambda e: e.name):
+              st = entry.stat(follow_symlinks=False)
+              if not st.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                  continue
+              target = os.path.realpath(entry.path)
+              alias = entry.is_symlink() and os.path.dirname(target) == folder and os.path.isfile(target)
+              if not alias:
+                  sys.exit(f"{entry.path}: a reparse point that is no file alias in {folder}; not removed")
+              print(f"removing {entry.path} (link to {target})")
+              os.remove(entry.path)
+          EOF
+
       # The package is not installed: pytest finds src/ through `pythonpath` in pyproject.toml and the module entry
       # point through PYTHONPATH=src (as tests/profile runs it). CPU profile only: the GPU libraries are not installed,
       # so the torch tests skip with a reason; faiss-cpu comes from requirements-cpu.txt, so a missing wheel fails the
@@ -214,6 +237,8 @@ jobs:
           status=0
           for tree in $SHARD_TREES; do
             echo "=== pytest $tree ==="
-            python -B tools/agent-workflow/test_slot.py -- python -X faulthandler -m pytest -q -p no:cacheprovider -n 2 --basetemp ".tmp/ci/${tree//\//-}" "$tree" || status=1
+            # without the `tests/` prefix: keys of the Windows 259-character path limit fit (run 46198913774)
+            base="${tree#tests/}"
+            python -B tools/agent-workflow/test_slot.py -- python -X faulthandler -m pytest -q -p no:cacheprovider -n 2 --basetemp ".tmp/ci/${base//\//-}" "$tree" || status=1
           done
           exit $status

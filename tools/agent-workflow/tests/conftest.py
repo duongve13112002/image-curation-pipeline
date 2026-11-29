@@ -9,6 +9,7 @@ Fixtures only: plain helpers live in `aw_helpers` (tests import that, never `con
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 from collections.abc import Iterator
@@ -30,6 +31,35 @@ hypothesis.configuration.set_hypothesis_home_dir(
 settings.register_profile("ci", derandomize=True, database=None, deadline=None)
 settings.register_profile("explore", max_examples=2000, database=None, deadline=None)
 settings.load_profile("ci")
+
+# T-CIFIX-1129: the agy file-editing turn tests run on win32 only; the ids and the reason live in one data file
+WIN32_ONLY = Path(__file__).resolve().parent / "win32_only_tests.json"
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """Off win32, skip the listed ids with the file's reason. A listed id of a collected module that no longer exists
+    is a usage error on every OS, so a rename never silently drops a test from the list."""
+    data = json.loads(WIN32_ONLY.read_text(encoding="utf-8"))
+    listed = set(data["tests"])
+    here = Path(__file__).resolve().parent
+    # a deleted or renamed module is stale on every run, whatever the selection (review round 1, P3)
+    gone = sorted({t.split("::")[0] for t in listed if not (here / t.split("::")[0]).is_file()})
+    if gone:
+        raise pytest.UsageError(f"{WIN32_ONLY.name} names test modules that do not exist: {gone}")
+    ids = {f"{item.path.name}::{item.name}" for item in items if item.path.parent == here}
+    modules = {item_id.split("::")[0] for item_id in ids}
+    stale = sorted(t for t in listed if t.split("::")[0] in modules and t not in ids)
+    selected = not (
+        config.option.keyword or config.option.markexpr or any("::" in a for a in config.args)
+    )
+    if stale and selected:
+        raise pytest.UsageError(f"{WIN32_ONLY.name} names tests that do not exist: {stale}")
+    if sys.platform == "win32":
+        return
+    mark = pytest.mark.skip(reason=data["reason"])
+    for item in items:
+        if item.path.parent == here and f"{item.path.name}::{item.name}" in listed:
+            item.add_marker(mark)
 
 
 @pytest.fixture(scope="session", autouse=True)

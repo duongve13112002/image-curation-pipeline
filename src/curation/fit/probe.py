@@ -407,10 +407,11 @@ def main(argv: list[str] | None = None) -> int:
         "values": fit.values,
     }
     report_root.mkdir(parents=True, exist_ok=True)
+    # newline="\n": committed evidence is the same bytes on every OS (text mode wrote CRLF on Windows, T-CIFIX-1129)
     (report_root / "probe_fit.json").write_text(
-        json.dumps(report, indent=2, sort_keys=True, default=_json), "utf-8"
+        json.dumps(report, indent=2, sort_keys=True, default=_json), "utf-8", newline="\n"
     )
-    (report_root / "probe_overlay.yaml").write_text(_overlay(fit.values, args.run_id), "utf-8")
+    (report_root / "probe_overlay.yaml").write_text(_overlay(fit.values, args.run_id), "utf-8", newline="\n")
     if target is not None and fit.a is not None and fit.b is not None:
         from curation.probe.calibrator import build_doc
 

@@ -280,7 +280,8 @@ def test_pid_state_distinguishes_a_failed_query_from_an_exit(
     if state is None:  # the bytes before round 5 only had the boolean
         got = "alive" if probe.pid_alive(1234) else "exited"
     else:
-        got = state(1234, Kernel32Double(handle, code), lambda: error)
+        # posix=False: the Windows branch on every host (the cases are Win32 replies; T-CIFIX-1129)
+        got = state(1234, Kernel32Double(handle, code), lambda: error, posix=False)
     assert got == expected
 
 

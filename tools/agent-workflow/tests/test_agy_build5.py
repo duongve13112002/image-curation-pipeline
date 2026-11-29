@@ -43,8 +43,9 @@ INNER = """
 import os, subprocess, sys
 flags = 0x00000008 | 0x00000200 if os.name == "nt" else 0  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
 if sys.argv[1] != "-":
+    # the base interpreter: a detached venv launcher starts the real python with a visible console of its own
     child = subprocess.Popen(
-        [sys.executable, "-B", "-c", "import time\\nwhile True: time.sleep(0.05)"],
+        [getattr(sys, "_base_executable", sys.executable), "-B", "-c", "import time\\nwhile True: time.sleep(0.05)"],
         creationflags=flags, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     open(sys.argv[1], "w", encoding="ascii").write(str(child.pid))

@@ -161,7 +161,8 @@ def test_the_probe_sampler_and_worker_spawns_pass_the_new_group_flag(monkeypatch
 
     def refuse(argv: Any, **kwargs: Any) -> Any:
         """TEST DOUBLE of subprocess.Popen: records the flags, then fails the start (no process is created)."""
-        seen.append((str(argv[0]), int(kwargs.get("creationflags", -1))))
+        # an absent `creationflags` is Popen's default 0 (POSIX spawns may omit it; T-CIFIX-1129)
+        seen.append((str(argv[0]), int(kwargs.get("creationflags", 0))))
         raise OSError("test: no process is created")
 
     monkeypatch.setattr(subprocess, "Popen", refuse)

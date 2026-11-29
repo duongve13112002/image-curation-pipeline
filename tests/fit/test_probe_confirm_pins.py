@@ -27,8 +27,10 @@ E2E = "configs/curation.dev.e2elarge.yaml"
 RUN_ID = "pin-run"
 
 # recorded at d000ed3a before any Part 3 edit (the first run of this file; tasks/active/T-032.md Part 3 build B1)
-PIN_FIT_JSON = "sha256:c97461d48401107cc28d3f858214921aa60b5752f1c1638095c3794c57596907"
-PIN_OVERLAY = "sha256:1d77a7f75f80be3f7bc732b7bfac6c7c96a8bcb26d7b1b646b91e8760b42f4dd"
+# LF bytes on every OS (T-CIFIX-1129: the earlier pins were Windows CRLF text-mode bytes; these equal the ubuntu CI
+# values of run 46198913774)
+PIN_FIT_JSON = "sha256:1b98dcea698f58ae4365efaf08d4fecbbbebbafcd376440ea9c0cba21233b862"
+PIN_OVERLAY = "sha256:ad095c085e399e2ff4282cb9b9f0315c2fad2b4af29b20fce5e1b853b53a5004"
 PIN_CALIBRATOR_POSIX = "sha256:602fbad4f7b333bb1b8149b15e0e7dc99ddc535ac587a088f67132b8b62b32ad"
 # re-measured after the merge of main `6e04c563`. The d000ed3a values were `04a9de4c...` and `e84a893b...`. The same
 # probe-on profile with main's identity changes undone (T-VLMCAL keys removed, decision 480 credential name restored)

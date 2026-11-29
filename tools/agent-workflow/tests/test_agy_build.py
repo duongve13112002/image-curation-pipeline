@@ -514,7 +514,9 @@ import os, subprocess, sys
 beat = sys.argv[1]
 code = "import time,sys\\nwhile True:\\n open(sys.argv[1],'a').write('.')\\n time.sleep(0.2)\\n"
 flags = 0x00000008 if os.name == "nt" else 0  # DETACHED_PROCESS
-p = subprocess.Popen([sys.executable, "-c", code, beat], creationflags=flags, close_fds=True)
+# the base interpreter: a detached venv launcher starts the real python with a visible console of its own
+base = getattr(sys, "_base_executable", sys.executable)
+p = subprocess.Popen([base, "-c", code, beat], creationflags=flags, close_fds=True)
 open(beat + ".pid", "w").write(str(p.pid))
 """
 

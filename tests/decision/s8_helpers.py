@@ -6,18 +6,27 @@ from __future__ import annotations
 
 import copy
 import io
+import sys
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 import pyarrow as pa
 from PIL import Image
-from probe_values import decision_probe_values, probe_values
 
 from curation.decision import DecisionSettings, ShardData, ShardRef
 from curation.decision.inputs import SourceRelations
 from curation.profile.enums import DOUBT_KINDS
 from curation.router.tables import ROUTING_SCHEMA
 from curation.vlm.stage import call_id_of
+
+# `probe_values` lives in tests/stages: tests/decision/conftest.py puts it on sys.path, but importers in other trees
+# (tests/cli/test_decide_e2e.py) run in their own pytest session on CI without that conftest (T-CIFIX-1129)
+_STAGES = str(Path(__file__).resolve().parents[1] / "stages")
+if _STAGES not in sys.path:
+    sys.path.insert(0, _STAGES)
+
+from probe_values import decision_probe_values, probe_values  # noqa: E402
 
 SCORER, KEYWORD = "score_v1", "kw_v1"  # test-only prompt ids
 CONFIG_HASH, STAGE_INPUT = "sha256:cfg", b"stage-input"
