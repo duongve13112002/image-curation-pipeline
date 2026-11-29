@@ -16,15 +16,18 @@ import pytest
 from s7s_helpers import S7Inputs, s7s_bind, s7s_write_calibration, uncertain
 from test_vlmcal_fix1 import _NO_SEND, _answer_all, _base, _doc, _reader, _store
 
+from curation.concepts.inputs import read_listed_table
 from curation.decision import DecisionInputError
 from curation.fit.cal_inputs import _check_request, _vlm_calls
 from curation.fit.errors import FitInputError
+from curation.router.inputs import digest_parts
 from curation.storage import Storage
-from curation.vlm.chunk_sets import chunk_extent_shard, chunk_shard_id
+from curation.vlm.chunk_sets import ROUTING_PART, chunk_extent_shard, chunk_shard_id
 from curation.vlm.client import VlmClient
 from curation.vlm.stage import request_identity, run_adjudication
 from curation.vlm.stage_calibration import PART_CALIBRATION, PART_REQUEST, PART_USE, use_digest
 from curation.vlm.stage_settings import StageSettings
+from curation.vlm.stage_tables import CALLS_FILE
 
 STAGE = "vlm_calls"
 
@@ -62,7 +65,9 @@ def test_a_chunk_without_the_request_part_is_rebuilt_with_no_send(
         chunk0 = chunk_shard_id(s.chunk_set, 0)
         old = store.read_state(STAGE, chunk0)
         assert old is not None and PART_REQUEST not in (old.parts() or {})
-        rows = _vlm_calls(store, "run", None)
+        rows = read_listed_table(store, old, CALLS_FILE).to_pylist()
+        with pytest.raises(FitInputError, match="routing extent is missing"):
+            _vlm_calls(store, "run", None)
         with pytest.raises(FitInputError, match="unrecorded"):
             _check_request(store, "run", None, request_identity(s.vlm))
         with pytest.raises(DecisionInputError, match="no extent record"):
@@ -76,6 +81,7 @@ def test_a_chunk_without_the_request_part_is_rebuilt_with_no_send(
             PART_CALIBRATION: doc["sha256"],
             PART_USE: use_digest(s.binding.use),
             PART_REQUEST: request_identity(s.vlm),
+            ROUTING_PART: digest_parts(inputs.routing()[1]),
         }
         _check_request(store, "run", None, request_identity(s.vlm))
         assert _vlm_calls(store, "run", None) == rows  # the same rows, under the current parts

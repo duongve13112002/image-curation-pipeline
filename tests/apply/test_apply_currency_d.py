@@ -303,6 +303,8 @@ def test_the_shared_composition_hands_the_reader_what_decide_hands_it(
     # T-VLMCAL: the S7 binding of the profile, and (fix round 1, F1/G1) a lazy S7 stage hash that is this profile's
     stage_hash = kwargs.pop("vlm_stage_hash")
     assert stage_hash() == expected_stage_hash(StageSettings.from_config(config, root.resolve()))
+    assert callable(kwargs.pop("eager"))
+    assert kwargs.pop("check_routing") is True
     assert kwargs == {
         "chunk_set": ds.chunk_set,
         "rep_stage_hash": rep_hash(FlagsSettings.from_config(config)),

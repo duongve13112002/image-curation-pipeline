@@ -909,7 +909,19 @@ def decision_inputs(
             f"{VLM_USE_KEY} is {USE_COLLECT!r}: decisions read only an adjudicating profile (the fit overlay sets the "
             "fitted file, its digest and 'adjudicate'); read-only replays of the collection profile run in `fit`"
         )
-    hooks = lazy_hooks(store, config)  # None under eager: the reader is then exactly the one it was
+    hooks = lazy_hooks(store, config)
+    eager = None
+    if hooks is None:
+        from curation.dedup import DedupSettings, current_clusters
+        from curation.flags import FlagsSettings
+        from curation.flags.run import eager_s5_current
+
+        flags_settings = FlagsSettings.from_config(config)
+        dedup_settings = DedupSettings.from_config(config)
+
+        def eager() -> Any:
+            return eager_s5_current(store, flags_settings, s4=lambda: current_clusters(store, dedup_settings))
+
     rep = _rep_stage_hash(config) if rep_stage_hash is None else rep_stage_hash
     routing = None
     if hooks is not None:
@@ -927,6 +939,8 @@ def decision_inputs(
         chunk_set=ds.chunk_set,
         rep_stage_hash=rep,
         lazy=None if hooks is None else hooks.decided,
+        eager=eager,
+        check_routing=True,
         routing=routing,
         # T-032: eager too, the index must record the profile's probe settings and current calibrator file, on-to-off
         # included; from the probe-specific settings only (RR1-3, RR1-4)

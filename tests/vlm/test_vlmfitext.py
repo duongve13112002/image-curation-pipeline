@@ -28,6 +28,62 @@ from vlm_helpers import image_bytes
 STAGE = "vlm_calls"
 
 
+@pytest.mark.parametrize("consumer", ["fit", "s8"])
+def test_interrupted_reroute_rejects_old_chunks_in_fit_and_s8(
+    root: Path, monkeypatch: pytest.MonkeyPatch, consumer: str
+) -> None:
+    from test_vlmcal_fix1 import _reader
+
+    from curation.decision import DecisionInputError
+
+    s1 = replace(_base(root), chunk_requests=1)
+    doc = _doc(s1, [0.0, 0.1])
+    s = s7s_bind(s1, doc)
+    store = _store(root)
+    try:
+        s7s_write_calibration(store, doc)
+        a = S7Inputs(uncertain(2), images={}, digest="routing-A")
+        b = S7Inputs([uncertain(1)[0], uncertain(1, start=2)[0]], images={}, digest="routing-B")
+        _answer_all(store, s, S7Inputs(uncertain(3), images={}))
+        run_adjudication(store, s, a, client=_NO_SEND)
+        original = Storage.shard_writer
+        _kill_at(monkeypatch, chunk_shard_id(s.chunk_set, 1))
+        with pytest.raises(KeyboardInterrupt):
+            run_adjudication(store, s, b, client=_NO_SEND)
+        monkeypatch.setattr(Storage, "shard_writer", original)
+        if consumer == "fit":
+            with pytest.raises(FitInputError, match="routing"):
+                _vlm_calls(store, "run", s.chunk_set)
+        else:
+            with pytest.raises(DecisionInputError, match="routing"):
+                _reader(store, s).vlm_rows()
+    finally:
+        store.close()
+
+
+def test_s8_refuses_extent_for_an_older_current_routing(root: Path) -> None:
+    from test_vlmcal_fix1 import _reader
+
+    from curation.decision import DecisionInputError
+
+    s1 = replace(_base(root), chunk_requests=1)
+    doc = _doc(s1, [0.0, 0.1])
+    s = s7s_bind(s1, doc)
+    store = _store(root)
+    try:
+        s7s_write_calibration(store, doc)
+        inputs = S7Inputs(uncertain(1), images={}, digest="routing-A")
+        _answer_all(store, s, inputs)
+        run_adjudication(store, s, inputs, client=_NO_SEND)
+        reader = _reader(store, s)
+        reader._check_routing = True
+        reader._routing = lambda: ([], "routing-B")
+        with pytest.raises(DecisionInputError, match="current routing"):
+            reader.vlm_rows()
+    finally:
+        store.close()
+
+
 def _kill_at(monkeypatch: pytest.MonkeyPatch, shard: str) -> None:
     original = Storage.shard_writer
 
@@ -100,11 +156,8 @@ def test_a_run_stopped_inside_its_queue_is_refused_naming_the_chunks_read(
         store.close()
 
 
-def test_a_set_with_no_extent_reads_the_same_rows_as_before(
-    root: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """No extent (written before extents existed): the chunks are read until one is missing and nothing is refused; the
-    rows equal those of the finished run read through its extent."""
+def test_a_set_with_no_extent_requires_rerun(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A legacy set has no routing identity; rebuilding reuses its stored answers."""
     s = replace(_base(root), chunk_requests=1)
     doc = _doc(s, [0.0, 0.1])
     s = s7s_bind(s, doc)
@@ -117,11 +170,11 @@ def test_a_set_with_no_extent_reads_the_same_rows_as_before(
         run_adjudication(store, s, inputs, client=_NO_SEND)
         monkeypatch.setattr(Storage, "shard_writer", original)
         assert store.read_state(STAGE, chunk_extent_shard(s.chunk_set)) is None
-        legacy = _vlm_calls(store, "run", None)
-        assert len(legacy) == 2
+        with pytest.raises(FitInputError, match="routing extent is missing"):
+            _vlm_calls(store, "run", None)
         run_adjudication(store, s, inputs, client=_NO_SEND)  # re-commits under the extent, 0 sends
         assert store.read_state(STAGE, chunk_extent_shard(s.chunk_set)) is not None
-        assert _vlm_calls(store, "run", None) == legacy
+        assert len(_vlm_calls(store, "run", None)) == 2
     finally:
         store.close()
 
