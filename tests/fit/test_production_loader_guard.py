@@ -131,6 +131,43 @@ def test_production_writer_round_trips_its_record(project: Path, configs: Path) 
     assert load_profile(overlay, project_root=project).get(key) == 42
 
 
+def test_one_sided_vlm_pool_keeps_sentinel_and_reports_reason(project: Path, configs: Path) -> None:
+    from cal_helpers import ROLES, cal_settings, vlm_world
+
+    from curation.fit.evidence import write_report
+    from curation.fit.overlay import MARKER, write_overlay
+    from curation.fit.vlm import fit_vlm
+    from fit_helpers import fit_settings
+
+    overlay = configs / "one-sided-production.yaml"
+    overlay.write_text(
+        "schema_version: 1\nextends: curation.server.proposal.yaml\nstatus: template\npurpose: production\n\n"
+        + MARKER
+        + "\n",
+        encoding="utf-8",
+    )
+    before = load_profile(overlay, project_root=project).get("decision.vlm_present_p_min")
+    assert before.name == "fit_from_gt"
+    results = fit_vlm(cal_settings(router=False), [row for row in vlm_world() if row.label], ROLES, {})
+    evidence = project / "evidence" / "fit" / "one-sided"
+    write_report(
+        evidence,
+        project / "runs" / "fit" / "one-sided",
+        results,
+        run_id="one-sided",
+        config_hash="sha256:test",
+        settings=fit_settings(),
+        info={"production_provenance_digests": ["sha256:" + "a" * 64]},
+        overlay="configs/one-sided-production.yaml",
+        bulk="runs/fit/one-sided",
+        origin="production",
+    )
+    write_overlay(overlay, project, results, ["evidence/fit/one-sided/fit_evidence.md"], origin="production")
+    assert load_profile(overlay, project_root=project).get("decision.vlm_present_p_min") == before
+    report = (evidence / "fit_evidence.md").read_text(encoding="utf-8")
+    assert "no key has an entry" in report and "absent labelled pairs" in report
+
+
 def test_production_digest_invalidates_fit_shards(project: Path) -> None:
     from test_fit_run import fit_settings, world
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 from PIL import Image
@@ -21,7 +22,7 @@ from curation.profile import load_profile
 from curation.storage import Storage, StorageSettings
 
 
-def test_production_import_commits_attested_source_and_resumes(
+def test_manifest_to_calibration_overlay_resumes_after_interruption(
     project: Path, configs: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     for folder_name, color in (("one", "red"), ("two", "blue")):
@@ -43,7 +44,7 @@ def test_production_import_commits_attested_source_and_resumes(
     settings = GroundTruthSettings.from_config(config)
     gold = scan_gold(project / "crawl", settings.exclude, settings.folder_mode)
     context = build_context(settings, gold, project)
-    items = []
+    items: list[dict[str, Any]] = []
     for folder in gold.folders:
         image = folder.images[0]
         items.append(
@@ -109,7 +110,13 @@ def test_production_import_commits_attested_source_and_resumes(
         assert len(loaded.labels) == 2
         assert loaded.report["production_provenance_digests"] == [digest]
         scored = [
-            {"source_id": "crawl", "relative_path": row["relative_path"], "content_id": row["content_sha256"]}
+            {
+                "source_id": "crawl",
+                "relative_path": row["relative_path"],
+                "content_id": row["content_sha256"],
+                "folder": row["relative_path"].split("/")[0],
+                "status": "ok",
+            }
             for row in items
         ]
         monkeypatch.setattr(fit_inputs, "_read_files", lambda *args: scored)
@@ -118,8 +125,107 @@ def test_production_import_commits_attested_source_and_resumes(
         )
         with pytest.raises(FitInputError, match="no production provenance"):
             fit_inputs.production_provenance(store, config, project, project / "data", ["crawl", "dev"])
+        _exercise_calibration_resume(project, configs, config, scored, digest, monkeypatch)
         (project / "crawl" / "one" / "a.png").write_bytes(b"changed")
         with pytest.raises(GroundTruthError, match="SHA-256 mismatch"):
             fit_inputs.production_provenance(store, config, project, project / "data", ["crawl"])
     finally:
         store.close()
+
+
+def _exercise_calibration_resume(
+    project: Path,
+    configs: Path,
+    config: object,
+    scored: list[dict[str, str]],
+    digest: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real ingestion, provenance, calibration and publication; S0/S3 and baseline fit inputs are doubles."""
+    from cal_helpers import cal_settings
+    from test_fit_run import world
+
+    from curation.fit import cal_inputs
+    from curation.fit import run as fit_run
+    from curation.fit.cal_inputs import S3References
+    from curation.fit.cal_settings import CalSettings
+    from curation.fit.inputs import FitInputs
+    from curation.fit.overlay import MARKER, write_overlay
+    from curation.profile import thaw
+    from fit_helpers import fit_settings
+
+    actual: Any = config
+
+    class ProductionConfig:
+        values = {**thaw(actual.values), "purpose": "production"}
+
+        def get(self, key: str) -> Any:
+            return "production" if key == "purpose" else actual.get(key)
+
+        def config_hash(self) -> str:
+            return str(actual.config_hash())
+
+    concepts = [
+        {"concept_ordinal": i, "folder": row["folder"], "keywords": [row["folder"]]}
+        for i, row in enumerate(scored)
+    ]
+    scores = [
+        {
+            "content_id": row["content_id"],
+            "own_concept_ids": [i],
+            "own_rank": [1],
+            "own_z": [3.0],
+            "own_margin": [0.2],
+            "proto_cos_own": [None],
+            "topk_concept_ids": [i, 1 - i],
+            "topk_scores": [0.9, 0.5],
+            "topk_z": [3.0, 1.0],
+        }
+        for i, row in enumerate(scored)
+    ]
+    monkeypatch.setattr(cal_inputs, "_read_files", lambda *args: scored)
+    monkeypatch.setattr(cal_inputs, "_s3_tables", lambda *args: (concepts, scores, [], 2, "synthetic"))
+    monkeypatch.setattr(cal_inputs, "s3_references", lambda *args: S3References(None, frozenset()))
+    monkeypatch.setattr(CalSettings, "from_config", lambda *args, **kwargs: cal_settings(vlm=False))
+    baseline = world()
+    monkeypatch.setattr(
+        fit_run,
+        "load_inputs",
+        lambda *args, **kwargs: FitInputs(baseline.gold_images, None, None, baseline.info),
+    )
+    overlay = configs / "manifest-calibration.yaml"
+    overlay.write_text(
+        "schema_version: 1\nextends: curation.server.proposal.yaml\nstatus: template\npurpose: production\n\n"
+        + MARKER
+        + "\n",
+        encoding="utf-8",
+    )
+    writer = write_overlay
+    monkeypatch.setattr(
+        fit_run, "write_overlay", lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("interrupt"))
+    )
+    writable = Storage.open(StorageSettings.from_config(actual), project, "production-fit")
+    arguments: dict[str, Any] = {
+        "project_root": project,
+        "run_id": "production-fit",
+        "overlay": overlay,
+        "production": True,
+        "router": True,
+    }
+    try:
+        with pytest.raises(RuntimeError, match="interrupt"):
+            fit_run.run_fit(writable, ProductionConfig(), fit_settings(), ["crawl"], **arguments)
+        monkeypatch.setattr(fit_run, "write_overlay", writer)
+        result = fit_run.run_fit(writable, ProductionConfig(), fit_settings(), ["crawl"], **arguments)
+        assert "router" in result.resumed and result.overlay_values
+        first = overlay.read_bytes()
+        assert load_profile(overlay, project_root=project).get("fitted.origin") == "production"
+        record = json.loads(
+            (project / "evidence/fit/production-fit/fit_result.json").read_text(encoding="utf-8")
+        )
+        assert record["info"]["production_provenance_digests"] == [digest]
+        assert record["info"]["calibration"]["router_pairs"]["crawl"]["pairs"] == len(scored)
+        assert fit_run.run_fit(writable, ProductionConfig(), fit_settings(), ["crawl"], **arguments).resumed
+        assert overlay.read_bytes() == first
+    finally:
+        writable.close("production-fit")

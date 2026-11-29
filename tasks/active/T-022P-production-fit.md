@@ -1,5 +1,62 @@
 # T-022P Production-origin fit — Step 0 design
 
+## Turn 7
+
+### Step 0
+
+- **Unknowns:** Whether the two corrected test fixtures reach their intended assertions and genuinely verify provenance, report evidence and resume behavior.
+- **Questions:** None blocking; decisions 619, 621 and 625 authorize the scope.
+- **Plan:** (1) In progress: run the two changed test files once through the shared slot. (2) Inspect failures and fix only the failing test if needed. (3) Verify assertions and record the final configuration audit and handoff.
+- **Finish line:** Both tests pass for the stated behavior, the changed test files pass, and audit evidence and any limits are recorded.
+
+### Configuration impact
+
+No runtime changes or new configuration are planned; this turn verifies the existing production provenance and calibration audit rows.
+
+- **Progress 1:** Both changed test files passed through `test_slot.py`: `13 passed in 8.62s`. The earlier failures were a synthetic calibration setting left as `design_required` and comparing a `Sentinel` to a string.
+- **Progress 2:** The integration test's original resume assertion could pass with an empty router pool, so the test now also requires both manifest-labelled items in the router-pair evidence. The strengthened test passed: `1 passed in 5.00s`. S0/S3 scores, calibration settings and baseline inputs are labelled doubles; manifest validation, scenario publication, calibration, evidence, loader and resume use real code.
+- **Checks:** Ruff `All checks passed!`; `ruff format --check`: `2 files already formatted`; mypy `Success: no issues found in 2 source files`. No GPU, paid call, user data or live model used. The secret-path and GPU/model cases were excluded under the brief; the turn-6 config/profile batch otherwise had `2745 passed, 2 skipped` and the source is unchanged.
+
+### Configuration audit — final
+
+| Operational value or behavior | Validation and example | Non-default override and refusal evidence | Literal class |
+|---|---|---|---|
+| Provenance and explicit-label selection | Existing manifest validator, source/split binding and `contracts/production-provenance.md`; decision 625 | `test_manifest_to_calibration_overlay_resumes_after_interruption` passes; its ingestion portion rejects a wrong digest and changed bytes; turn-5 explicit-label tests cover no-match, unknown and unlabelled concepts | protocol-bound |
+| Fit calibration, sentinel and evidence | Existing profiles and calibrated per-class rules, `fit_from_gt` until evidence meets them | `test_one_sided_vlm_pool_keeps_sentinel_and_reports_reason` passes; turn-5 calibration tests exercise alternate settings and insufficient inputs | configurable; fixture settings test-only |
+| Profile and operating-point settings | Existing profile validation and examples | `test_config_key_effect` and profile importer/config sweep cases passed in turn 6; `test_every_value_the_settings_read_changes_the_hashed_view` and production refusal tests passed in turn 5 | configurable |
+| External verdicts, exclusions, silver and benchmarks | Existing settings; production manifest-only restriction | Turn-5 override/hash tests and `test_production_calibration_refuses_external_verdict_files` / `test_production_refuses_nonproduction_label_sources` passed | configurable and safety-bound |
+
+No runtime setting, default or source literal changed in turns 6–7. Configuration audit is complete for the tested paths; high-risk independent review remains. Limits: the integration uses synthetic labelled doubles, and the secret-path and GPU/model tests are `not_run` as instructed.
+
+## Turn 6
+
+### Step 0
+
+- **Unknowns:** Whether the existing synthetic ingestion and scoring fixtures can drive a real calibration fit and simulate interruption at overlay publication without replacing the provenance checks; whether the existing evidence writer records the one-sided reason and retains the sentinel.
+- **Questions:** None blocking; decision 625 settles explicit-label semantics.
+- **Plan:** (1) In progress: trace synthetic ingestion, calibration and storage fixtures. (2) Add integration and one-sided report tests, preserving real provenance and declaring any test doubles. (3) Run the requested single slot batch and static checks; finish the configuration audit and hand off for review.
+- **Finish line:** Synthetic manifest-to-calibration overlay and interruption/resume evidence, one-sided sentinel/report assertion, configuration sweep and importer results are recorded; no user data or live inference.
+
+### Configuration impact
+
+Tests and decision wording only unless a test exposes a must-fix runtime defect; no new operational value, default or literal is planned. Existing turn-5 configuration rows require the two new assertions and the requested configuration sweep.
+
+- **Progress 1:** Extended the real synthetic manifest ingestion test through production provenance validation, real router calibration, an injected overlay-write interruption, resumed shards, evidence-record loading and byte comparison. S0/S3 scores and the baseline technical input are explicitly labelled test doubles. Added a real one-sided VLM fit/report/overlay sentinel assertion. Both are unrun; they may pass immediately because the behavior already exists.
+- **Progress 2:** Decision 625 is recorded in implementation notes. The configuration search found ten test files outside the already-passed fit/ground-truth/profile batch; one is the secret-path test and is excluded by the brief, and GPU/real-model cases are deselected. The requested one-slot batch will include the rest and the profile importer suite.
+- **Progress 3:** The single batch has been issued through `test_slot.py` and is waiting for the shared slot; Ruff `All checks passed!`, Ruff format `2 files already formatted`, and mypy `Success: no issues found in 2 source files`. The test exercises existing behavior, so no pre-implementation red run is claimed. Scratch is retained for the PM.
+- **Progress 4:** The combined slot batch is running and has reported two early failures; detailed tracebacks and the total are pending. No source was changed during the run.
+- **Progress 5:** The sole requested slot batch completed `2 failed, 2745 passed, 2 skipped in 1339.49s`. The integration fixture supplied `design_required` where calibration needs a concrete synthetic setting; the one-sided test compared a `Sentinel` object to a string. Both test fixtures were corrected after the run; their corrected behavior is `not_run` because this turn was limited to one slot command. The source remains unchanged, so turn-5 source digest/importer coverage is still applicable. The secret-path config test and GPU/model tests were excluded under the brief.
+
+### Turn 6 configuration audit — final result: incomplete
+
+| Affected value or behavior | Validation and example | Override/refusal evidence | Result and literal class |
+|---|---|---|---|
+| Manifest pair eligibility and production provenance | Existing validator and `contracts/production-provenance.md`; decision 625 | Turn-5 explicit-label and invalid-provenance tests passed; new manifest-to-calibration test failed on its synthetic setting and was corrected | Incomplete until corrected integration test runs; protocol-bound |
+| Calibration thresholds, model/mode and one-sided evidence | Existing validated fit profile, `fit_from_gt` example and per-class checks | Turn-5 calibration and one-sided result tests passed; new sentinel/report test failed on its assertion and was corrected | Incomplete until corrected report test runs; configurable and test-only synthetic settings |
+| Profile keys and overrides | Existing config profiles and validators | Current config/profile batch's 2,745 passing tests include the profile importers and `test_config_key_effect`; excluded secret-path and GPU/model files are `not_run` under the brief | Partial; configurable |
+
+No runtime configuration, default or production source literal changed this turn. Final Ruff: `All checks passed!`; `ruff format --check`: `2 files already formatted`; mypy: `Success: no issues found in 2 source files`. No model, GPU, paid call or user data was used.
+
 ## Turn 5
 
 ### Step 0
@@ -22,15 +79,15 @@ No new user-configurable value is planned. Existing fit inputs, scenario identit
 
 ## Worker completion
 
-- [x] Changes: Production router and VLM selectors, report notes, refusals, synthetic tests and docs drafted; explicit-label PM decision recorded pending user review.
-- [x] Checks: Red snapshot `3 failed`; final-byte batch `4934 passed, 6 skipped`; four selector mutants detected. Ruff `All checks passed!`; `ruff format --check`: `5 files already formatted`; mypy `Success: no issues found in 5 source files`. Dev overlay SHA-256 `1b74e25198989c328486f9abde6a1e88f48994636cfbb4556882501134a491e5`.
-- [x] Cleanup: No commit; `.tmp/b` and `.tmp/t022p4` retained as requested. Deletion of `.tmp/t022p5` scratch copies was denied by the host guard and was not retried.
-- [x] Remaining: Complete the configuration-reference sweep outside the batch, add a manifest-to-production-calibration integration test and an evidence-report assertion for a one-sided production pool, and obtain high-risk review. The sample selection restrictions and hashes-not-forgery limit from turn 4 still apply. This is a partial checkpoint, not a full green handoff.
+- [x] Changes: Strengthened the production manifest-to-calibration test to assert its labelled router-pair count; completed the configuration audit. No runtime source changed.
+- [x] Checks: Changed test files `13 passed`; strengthened integration `1 passed`. Ruff `All checks passed!`; format `2 files already formatted`; mypy `Success: no issues found in 2 source files`.
+- [x] Cleanup: No processes or slot waiters remain, and no commit was made. Scratch remains for PM cleanup as previously instructed.
+- [x] Remaining: Two independent high-risk reviews. Secret-path and GPU/model tests were not run under the brief; synthetic doubles are not live model evidence.
 
-- **Current status:** TESTING; the final-byte fit/ground-truth/profile batch is green, broader required coverage and high-risk review remain.
-- **What was already done:** Explicit manifest-row selection in router and VLM pools; pre-change red, current-byte regression and four targeted mutants; documentation and configuration audit below.
-- **What the next agent must do:** Run the remaining configuration-reference sweep, integrate manifest-to-calibration and report assertions, then request two independent high-risk reviews.
-- **What must not be repeated:** Do not infer negative concepts from unlabelled pairs, unknown tags or a forbidden `keep`; do not repeat the completed unchanged batch.
+- **Current status:** REVIEWING; corrected tests and final configuration audit pass.
+- **What was already done:** User decision 625 recorded; source/configuration batches, corrected tests and targeted selector mutants ran.
+- **What the next agent must do:** Obtain two independent high-risk reviews of provenance binding, fit selection, resume and audit.
+- **What must not be repeated:** Do not rerun unchanged passing suites without a new reason; do not infer negative labels from absence.
 
 ### Turn 5 configuration audit
 
