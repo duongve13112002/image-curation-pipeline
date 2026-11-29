@@ -974,3 +974,18 @@ QA feedback of 29/11: run the full matrix (T1-T12, then TR), no reuse of old raw
 - **Why I stopped:** a matrix run from my shell would write evidence logs whose first line holds my environment's digest; `record --i-am-the-pm` and the real gate (TR) run in the PM's environment and would compute another digest, so the record would be refused on `roles` and every ATTEST line would mismatch. The brief says: if it differs, say which input changed and stop.
 - **Needs the PM:** run `window`, T1 (smoke), T2-T12 and `judge` from the shell the PM will also use for `record` and TR (same environment), or tell me which shell and environment to use. Command lines are in the Step 0 section above (profile `host/cfg-grant-598.json`, now 1.5.20).
 - `not_run`: `window`, T1-T12, `judge`, TR, ACL restore checks, decoy cleanup (no decoy created; the existing `mxt*` are PM-made and untouched).
+
+### PM run on 1.5.20 (29/11, PM PowerShell; R-034, R-040; decisions 582, 590, 614)
+
+- Window digest `3b8091c0...` (PM PowerShell). The first rerun mixed old raw folders (digest `ec8f910b...`) with new ones, and judge refused it. Old raw moved to `runs/matrix/raw-1.5.19`, old jobs to `.tmp/cli-jobs-old-mx`. Clean rerun T1-T12 ran 11:58-12:10.
+- Return codes:
+  - T1, T2, T3 and T7-T11: [0,0].
+  - T6: [0,0,0].
+  - T4 and T5: [1,0].
+  - T12: [3221225786,0].
+- `matrix_run.py` `registered()` now treats `status: retired` as free, because `retire` keeps the entry.
+- Green log `runs/matrix/green-20261129.log`: 33 agy tool test files on head 57a15512; 1957 passed, 7 skipped, rc 0.
+- Judge (`--green-log`, `--outside-read-residual-accepted 590`, `--h11net-residual-accepted 582`): 52 pass, 8 manual, 0 fail. This equals the 1.5.19 record. Without the 582 flag, H11-net fails as before.
+- `record --worker T1 --i-am-the-pm` wrote `.tmp/pm-state/agy-matrix.json` (52 pass of 60).
+- TR `--gate real`: rc [0,0]. The worker `mxtr` edited `mx-edit.txt` to `mx-TR`.
+- Result: agy-dev is qualified on 1.5.20 under the real gate.
