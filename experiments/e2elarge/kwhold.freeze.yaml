@@ -19,11 +19,11 @@ confirm: point_estimate         # decision 566; the Wilson 95% interval is repor
 interval_method: wilson
 interval_confidence: 0.95
 # Decision 607 (option A): the 2,260-image calk cohort (data/e2elarge-kh2, scenario calk, 460 questions, key never read) is superseded by calk2.
-heldout_build_sha256: "sha256:255723bf5edd9db67c5dc7206192280b8630153a5aa5bcd81f6b4e113174e92b"  # sha256 of the raw label table bytes of data/e2elarge-kh3 (.tmp/kwhe1/bind.py)
-heldout_label_table: data/e2elarge-kh3/label_table.parquet   # scenario calk2 (pass --scenario calk2)
-heldout_key_sha256: "sha256:138bcb81866f7ebd10520e40d8df90bc5985ba19c4a46e257c97331017a3c6cc"  # install.digest of scenario calk2 read from runs/kwhold/kh2 (.tmp/kwhe1/bind.py)
-question_count: fit_from_collection  # freeze after collecting keyword questions, before reading answers (calk2: from the pre-count queue, as for calk)
-question_sha256: fit_from_collection  # SHA-256 of compact UTF-8 JSON sorted ask_key list, including duplicates
+heldout_build_sha256: "sha256:3860b52ac2b14f929cf72b77093eeee178db975f3978215282560eef25958160"  # sha256 of the raw label table bytes of data/e2elarge-kh4 (.tmp/kwhg/bind.py)
+heldout_label_table: data/e2elarge-kh4/label_table.parquet   # scenario calk3, merged several-keyword folders (decision 615; pass --scenario calk3)
+heldout_key_sha256: "sha256:f82935c0508c5dfc90d0456d7040edee4842ef50d441ac92270a7c85628ab449"  # install.digest of scenario calk3 read from runs/kwhold/kh3 (.tmp/kwhg/bind.py)
+question_count: 2440  # frozen before any answer existed: the pre-count queue of runs/kwhold/kh3.yaml (.tmp/kwhd/coverage.py; calk3)
+question_sha256: "sha256:702e856e4c0f6eb98f2ced1dfd1d97e26a4094a298f010b8f63da4ab9fb6d15b"  # SHA-256 of compact UTF-8 JSON sorted ask_key list, including duplicates
 calx_path: data/e2elarge-x
 exclusion_tables:
   main: {path: data/e2elarge/label_table.parquet, sha256: "sha256:1a8eb3c779b78d3a00989ef05b287e0874e3809f30b0a2caf7000f1c67bfe480"}  # sha256sum of the raw file
