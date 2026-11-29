@@ -34,6 +34,7 @@ from curation.router import RouterError, RouterInputError, RouterPopulationError
 from curation.router.run import RoutingProbe
 from curation.storage import ShardState, Storage, shard_id_for
 from curation.vlm.chunk_sets import (
+    ROUTING_PART,
     chunk_extent_digest,
     chunk_extent_shard,
     chunk_set_status,
@@ -200,6 +201,8 @@ class StorageDecisionInputs:
         chunk_set: str | None,
         rep_stage_hash: str,
         lazy: Callable[[], tuple[ShardState, ShardState]] | None = None,
+        eager: Callable[[], tuple[ShardState, ShardState]] | None = None,
+        check_routing: bool = False,
         routing: Callable[[RoutingReader], Callable[[], tuple[list[pa.Table], str]]] | None = None,
         routing_probe: RoutingProbe | None = None,
         vlm_binding: VlmBinding | None = None,
@@ -219,6 +222,8 @@ class StorageDecisionInputs:
             )
         self.store, self.source_ids, self.concepts = store, tuple(source_ids), concepts
         self._lazy = lazy
+        self._eager = eager
+        self._check_routing = check_routing
         self.chunk_set = chunk_set  # `vlm.stage.chunk_set`: required (no default), None is the unnamed layout
         # T-VLMCAL F4: the profile's S7 binding (`cli/compose.decision_inputs` always gives it); None only in unit doubles
         self.vlm_binding = vlm_binding
@@ -253,7 +258,18 @@ class StorageDecisionInputs:
             raise DecisionNotRun(f"the {what} stage has not committed")
         if stage == FLAGS_STAGE:
             self._lazy_check(state, 1, "`flags`")
+            self._eager_check(state, 0, "`flags`")
         return state
+
+    def _eager_check(self, state: ShardState, which: int, what: str) -> None:
+        if self._eager is None:
+            return
+        try:
+            current = self._eager()[which]
+        except FlagsError as exc:
+            raise DecisionNotRun(str(exc)) from exc
+        if current.attempt_id != state.attempt_id:
+            raise DecisionInputError(f"the {what} table changed while it was checked; run the stage again")
 
     def _lazy_check(self, state: ShardState, which: int, what: str) -> None:
         """Lazy schedule: the committed state must be the one the freshness chain finds current now (election: 0,
@@ -277,6 +293,7 @@ class StorageDecisionInputs:
         state = self.store.read_state(REP_STAGE, rep_shard_id())
         if state is None:
             raise DecisionNotRun("the `dedup_rep` (the representatives) stage has not committed")
+        self._eager_check(state, 1, "representative")
         pinned = self._rep_pinned
         if pinned is not None and state.attempt_id == pinned.attempt_id:
             return pinned
@@ -361,6 +378,13 @@ class StorageDecisionInputs:
                     "profile's. Run `route` again (stored answers are reused; only a request never answered is sent), "
                     "then decide"
                 )
+            if self._check_routing and (extent.parts() or {}).get(ROUTING_PART) != digest_parts(
+                self._read_routing()[1]
+            ):
+                raise DecisionInputError(
+                    "S7 routing differs from the current routing; run `route` again "
+                    "(stored answers are reused, no request is sent for them), then decide"
+                )
         while True:
             if extent is not None and extent.input_digest == chunk_extent_digest(len(out)):
                 return out  # the latest run's queue ends here; a chunk past it is an earlier, longer run's
@@ -369,6 +393,13 @@ class StorageDecisionInputs:
             if state is None:
                 return out
             parts = state.parts() or {}
+            if extent is not None:
+                routing = (extent.parts() or {}).get(ROUTING_PART)
+                if routing is None or parts.get(ROUTING_PART) != routing:
+                    raise DecisionInputError(
+                        "S7 routing identity is missing or differs; run `route` again "
+                        "(stored answers are reused, no request is sent for them), then decide"
+                    )
             if expected is not None and {k: parts.get(k) for k in expected} != expected:
                 # T-VLMCAL F4: S8 binds rows by call and content id, so a chunk of another calibration (a collection run,
                 # another fit) would be consumed as if it were this profile's; refuse it instead

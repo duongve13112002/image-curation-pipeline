@@ -31,6 +31,7 @@ CHUNK_MARKER_PART: Final = "set"
 # artifact-bound (fix round 1, F6): the last part of a set's extent state id and the domain of its digest
 CHUNK_EXTENT_PART: Final = "extent"
 EXTENT_DOMAIN: Final = "vlm.chunk_set.extent"
+ROUTING_PART: Final = "routing"  # artifact-bound: routing identity shared by an extent and its chunks
 
 
 def chunk_set_problem(value: object) -> str | None:

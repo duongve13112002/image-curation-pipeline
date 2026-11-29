@@ -33,7 +33,13 @@ from curation.storage import ShardState, Storage
 from curation.storage.completion import Completion, StopClock
 
 from .answer_modes import expected_modes_of
-from .chunk_sets import chunk_extent_digest, chunk_extent_shard, chunk_marker_shard, chunk_shard_id
+from .chunk_sets import (
+    ROUTING_PART,
+    chunk_extent_digest,
+    chunk_extent_shard,
+    chunk_marker_shard,
+    chunk_shard_id,
+)
 from .client import BACKEND_STOP_STATUSES, Dispatch, VlmClient, check_requests
 from .errors import (
     BudgetExhausted,
@@ -900,9 +906,9 @@ def run_adjudication(
             owned.append(VlmClient(settings.vlm, store))
         return owned[0]
 
-    parts = chunk_parts(settings, calibration)
+    parts = {**chunk_parts(settings, calibration), ROUTING_PART: digest_parts(routing_digest)}
     infos: dict[tuple[str, int], ConceptInfo] = {}
-    run = _Run(store, settings, calibration, inputs, answers, infos, shash)
+    run = _Run(store, settings, calibration, inputs, answers, infos, shash, parts)
     try:
         if settings.chunk_set is not None:
             # T-VLMFITP3: the marker is committed before chunk 0, so a budget stop at chunk 0 still leaves a readable set
@@ -915,9 +921,16 @@ def run_adjudication(
         # exactly chunks 0..n-1 of the set and never a chunk an earlier, longer run left behind (a budget stop leaves the
         # later chunks of the extent absent or of another identity, which S8 then reports)
         extent_shard, extent_digest = chunk_extent_shard(settings.chunk_set), chunk_extent_digest(len(chunks))
-        if not store.resume_check(STAGE, extent_shard, shash, extent_digest).done:
-            with store.shard_writer(STAGE, extent_shard, shash, extent_digest):
-                pass  # a state without files: its stage hash and digest are the whole content
+        extent_verdict = store.resume_check(STAGE, extent_shard, shash, extent_digest)
+        if (
+            not extent_verdict.done
+            or extent_verdict.state is None
+            or (extent_verdict.state.parts() or {}).get(ROUTING_PART) != parts[ROUTING_PART]
+        ):
+            with store.shard_writer(
+                STAGE, extent_shard, shash, extent_digest, {ROUTING_PART: parts[ROUTING_PART]}
+            ):
+                pass  # a state without files: stage hash, extent digest and routing part bind the run
         for index, items in enumerate(chunks):
             shard = chunk_shard_id(settings.chunk_set, index)
             for i in items:
@@ -1148,9 +1161,11 @@ class _Run:
         answers: AnswerStore,
         infos: dict[tuple[str, int], ConceptInfo],
         shash: str,
+        parts: dict[str, str],
     ) -> None:
         self._store, self._settings, self._calibration, self._inputs = store, settings, calibration, inputs
         self._answers, self._infos, self._shash = answers, infos, shash
+        self._parts = parts
         self.results: dict[int, ChunkResult] = {}
         self.warnings: dict[str, int] = defaultdict(int)
         self.unreadable: dict[str, int] = defaultdict(int)
@@ -1322,7 +1337,6 @@ class _Run:
                 self.n_rejected += 1
         # T-VLMCAL F4: the chunk names the calibration file and use it was read with, so S8 can refuse another binding's rows
         # fix round 1 (F2): and the request identity the answers were asked under, so the fit never relabels them
-        parts = chunk_parts(self._settings, self._calibration)
-        with self._store.shard_writer(STAGE, chunk.shard, self._shash, chunk.digest, parts) as writer:
+        with self._store.shard_writer(STAGE, chunk.shard, self._shash, chunk.digest, self._parts) as writer:
             writer.write_parquet(CALLS_FILE, calls_table(rows, self._shash))
         self.results[chunk.index] = ChunkResult(chunk.shard, chunk.status, len(chunk.items), _count(rows))

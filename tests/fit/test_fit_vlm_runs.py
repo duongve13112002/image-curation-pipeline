@@ -13,6 +13,7 @@ from hypothesis import strategies as st
 from curation.fit.cal_inputs import _vlm_calls
 from curation.fit.errors import FitInputError
 from curation.storage.keys import shard_id_for
+from curation.vlm.chunk_sets import ROUTING_PART, chunk_extent_digest, chunk_extent_shard
 from curation.vlm.stage_tables import STAGE
 
 
@@ -33,13 +34,27 @@ class ChunkStore:
         """`chunks` are the unnamed `vlm/N` layout; `sets` maps a chunk set name to its `vlm/<name>/N` chunks; `markers`
         names the sets whose marker state (`vlm/<name>/set`, written out here, T-VLMFITP3) is committed."""
         self.states = {
-            shard_id_for("vlm", str(i)): SimpleNamespace(stage_hash=h, calls=[_row(c) for c in ids])
+            shard_id_for("vlm", str(i)): SimpleNamespace(
+                stage_hash=h, calls=[_row(c) for c in ids], parts=lambda: {ROUTING_PART: "routing"}
+            )
             for i, (h, ids) in enumerate(chunks)
         }
+        if chunks:
+            self.states[chunk_extent_shard(None)] = SimpleNamespace(
+                stage_hash=chunks[0][0],
+                input_digest=chunk_extent_digest(len(chunks)),
+                parts=lambda: {ROUTING_PART: "routing"},
+            )
         for name, named in (sets or {}).items():
             for i, (h, ids) in enumerate(named):
                 self.states[shard_id_for("vlm", name, str(i))] = SimpleNamespace(
-                    stage_hash=h, calls=[_row(c) for c in ids]
+                    stage_hash=h, calls=[_row(c) for c in ids], parts=lambda: {ROUTING_PART: "routing"}
+                )
+            if named:
+                self.states[chunk_extent_shard(name)] = SimpleNamespace(
+                    stage_hash=named[0][0],
+                    input_digest=chunk_extent_digest(len(named)),
+                    parts=lambda: {ROUTING_PART: "routing"},
                 )
         for name in markers:
             self.states[shard_id_for("vlm", name, "set")] = SimpleNamespace(stage_hash="sha256:m", calls=[])
