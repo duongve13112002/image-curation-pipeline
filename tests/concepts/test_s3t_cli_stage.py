@@ -18,13 +18,16 @@ from curation.cli import compose
 from curation.cli import outcome as oc
 from curation.cli.compose import run_tree_stage
 from curation.concepts import compute
+from curation.concepts.tree import TreeInputs
 from curation.concepts.tree.plan import pairs_stage_hash, relations_stage_hash
 from curation.concepts.tree.reader import locate
 from curation.concepts.tree.relations import STAGE_RELATIONS
 from curation.profile.sentinels import Sentinel
-from curation.vlm import VlmClient
+from curation.vlm import VlmClient, VlmSettings
+from curation.vlm.client import check_requests
 from doubles import Reply
-from s3t_helpers import Rig, labeler, make_rig, run_s3
+from s3t_helpers import Rig, labeler, make_rig, run_s3, tree_settings
+from vlm_helpers import dict_config
 
 
 @pytest.fixture
@@ -180,3 +183,40 @@ def test_contradictions_are_counted_by_kind_in_the_report(rig: Rig) -> None:
         kinds[c.kind] = kinds.get(c.kind, 0) + 1
     want = ", ".join(f"{k} {n}" for k, n in sorted(kinds.items())) or "none"
     assert any(f"contradictions: {want};" in line for line in out.lines)
+
+
+def test_tree_run_without_image_keys_passes_check_requests_and_matches_full_profile(rig: Rig) -> None:
+    """Decision 606: a text-only tree run with every image-only VLM key absent passes `check_requests`, labels
+    every pair through the labelled loopback double, and commits blocks that a profile holding concrete image keys
+    reuses unchanged with zero requests."""
+    cfg = dict_config(rig.vlm_root, urls={"main": rig.double.url}, budgets={"main": 200})
+    for path in (
+        "vlm.image_max_side",
+        "vlm.image_resample",
+        "vlm.image_memo_bytes",
+        "integrity.max_image_pixels",
+        "vlm.backends.main.accepted_image_formats",
+        "vlm.backends.main.max_request_image_bytes",
+    ):
+        cfg.delete(path)
+    vlm = VlmSettings.from_config(cfg, rig.vlm_root, ("relation_labeler",))
+    no_img = TreeInputs.build(rig.p.settings(), tree_settings(), vlm)
+    check_requests(no_img.vlm)
+
+    first = run_tree_stage(rig.p.store, no_img, run_id="r-no-img").sources["main"]
+    assert first.stopped is None and first.n_pairs > 0
+    assert first.n_labelled == first.n_pairs and first.n_unlabelled == 0
+    sent = rig.double.count
+    assert sent == first.n_pairs
+
+    full = rig.inputs(budget=200)
+    assert relations_stage_hash(no_img) == relations_stage_hash(full)
+    with (
+        VlmClient(no_img.vlm, rig.p.store, sleep=lambda s: None) as c1,
+        VlmClient(full.vlm, rig.p.store, sleep=lambda s: None) as c2,
+    ):
+        assert c1._shape(no_img.role, no_img.backend) == c2._shape(full.role, full.backend)  # noqa: SLF001
+
+    again = run_tree_stage(rig.p.store, full, run_id="r-full").sources["main"]
+    assert again.stopped is None and again.blocks_done_before == first.n_blocks and again.blocks_ran == 0
+    assert rig.double.count == sent

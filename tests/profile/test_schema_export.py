@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 from pathlib import Path
 from typing import Any
@@ -12,7 +13,7 @@ from hypothesis import strategies as st
 from jsonschema import Draft202012Validator
 from referencing import Registry, Resource
 
-from curation.profile import SENTINEL_NAMES, ProfileError, export
+from curation.profile import SENTINEL_NAMES, ProfileError, export, thaw
 from curation.profile.enums import ACTIONS, AI_MARKS, FLAGS, OUTCOMES, REASON_CODES
 from curation.profile.rules import RULE_INDEX
 from profile_helpers import READY_VALUES, REPO, deep_merge, load_data, problems_of, read_yaml, set_path
@@ -34,6 +35,52 @@ def validator(name: str) -> Draft202012Validator:
         [(sid, Resource.from_contents(_load(sid))) for sid in ("vlm_role.v0", *GENERATED)]
     )
     return Draft202012Validator(_load(name), registry=registry)
+
+
+def test_text_only_yaml_image_key_presence_matches_export(root: Path, ready: dict[str, Any]) -> None:
+    original = copy.deepcopy(ready)
+    text_role = ready["vlm"]["roles"]["relation_labeler"]
+    for name in ready["vlm"]["roles"]:
+        ready["vlm"]["roles"][name] = copy.deepcopy(text_role)
+    for key in ("image_max_side", "image_resample", "image_memo_bytes"):
+        del ready["vlm"][key]
+    del ready["integrity"]["max_image_pixels"]
+    for backend in ready["vlm"]["backends"].values():
+        del backend["accepted_image_formats"]
+        del backend["max_request_image_bytes"]
+    loaded = load_data(root, ready, mode="tree")
+    check = validator("profile.v0")
+    assert check.is_valid(thaw(loaded.values))
+    assert check.is_valid(read_yaml(root, "configs/curation.example.yaml"))
+    missing_unrelated = copy.deepcopy(ready)
+    del missing_unrelated["vlm"]["budget_ledger"]
+    assert not check.is_valid(missing_unrelated)
+    with_image = copy.deepcopy(ready)
+    with_image["vlm"]["roles"]["scorer"] = original["vlm"]["roles"]["scorer"]
+    assert not check.is_valid(with_image)
+    with pytest.raises(ProfileError) as exc:
+        load_data(root, ready, mode="score")
+    assert any(p.code == "missing_key" and p.path == "integrity.max_image_pixels" for p in exc.value.problems)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "vlm.image_max_side",
+        "vlm.image_resample",
+        "vlm.image_memo_bytes",
+        "integrity.max_image_pixels",
+        "vlm.backends.main.accepted_image_formats",
+        "vlm.backends.main.max_request_image_bytes",
+    ],
+)
+def test_image_roles_still_require_each_image_key_in_export(ready: dict[str, Any], path: str) -> None:
+    *parents, key = path.split(".")
+    node = ready
+    for parent in parents:
+        node = node[parent]
+    del node[key]
+    assert not validator("profile.v0").is_valid(ready)
 
 
 @given(st.dictionaries(st.sampled_from(AI_MARKS), st.sampled_from(ACTIONS), min_size=6, max_size=6))

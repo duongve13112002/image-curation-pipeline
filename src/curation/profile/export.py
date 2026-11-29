@@ -54,6 +54,50 @@ def template_role(role: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _conditional_image_keys(profile: dict[str, Any]) -> None:
+    """Match the loader's text-only omission rule; mode-specific S0 validation stays in the loader."""
+    props = profile["properties"]
+    vlm = props["vlm"]
+    integrity = props["integrity"]
+    backend = vlm["properties"]["backends"]["additionalProperties"]
+    vlm_keys = ["image_max_side", "image_resample", "image_memo_bytes"]
+    backend_keys = ["accepted_image_formats", "max_request_image_bytes"]
+    for obj, keys in ((vlm, vlm_keys), (integrity, ["max_image_pixels"]), (backend, backend_keys)):
+        obj["required"] = [key for key in obj["required"] if key not in keys]
+    integrity["properties"]["max_image_pixels"]["description"] = (
+        "The profile loader also requires this key in modes that decode images (S0)."
+    )
+    profile["allOf"] = [
+        {
+            "if": {
+                "properties": {
+                    "vlm": {
+                        "properties": {
+                            "roles": {
+                                "not": {
+                                    "additionalProperties": {
+                                        "properties": {"image": {"type": "null"}},
+                                        "required": ["image"],
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "then": {
+                "properties": {
+                    "vlm": {
+                        "required": vlm_keys,
+                        "properties": {"backends": {"additionalProperties": {"required": backend_keys}}},
+                    },
+                    "integrity": {"required": ["max_image_pixels"]},
+                }
+            },
+        }
+    ]
+
+
 def build_schemas(role_schema: dict[str, Any]) -> dict[str, dict[str, Any]]:
     profile = {
         "$schema": DRAFT,
@@ -70,6 +114,7 @@ def build_schemas(role_schema: dict[str, Any]) -> dict[str, dict[str, Any]]:
         "x-sentinels": list(SENTINEL_NAMES),
         "x-cross-field-rules": [{"id": rid, "rule": desc} for rid, desc in RULE_INDEX],
     }
+    _conditional_image_keys(profile)
     decision = {
         "$schema": DRAFT,
         "$id": "decision.v0",

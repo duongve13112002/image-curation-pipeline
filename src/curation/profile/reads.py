@@ -57,6 +57,10 @@ MODES: dict[str, tuple[str, ...]] = {
     "apply": ("CORE", "APPLY"),
 }
 DECIDE_MODE = "decide"  # protocol-bound: the run mode name of S8 and S9 in `MODES`
+TREE_MODE = "tree"  # protocol-bound: the run mode name of the S3 concept tree in `MODES`
+# protocol-bound: backend keys read only by image-sending roles (`vlm/settings.py`); the `tree` mode sends text
+# only (`concepts/tree/settings.py`), so its mode check does not refuse sentinels in them (decision 606)
+BACKEND_IMAGE_KEYS = frozenset({"accepted_image_formats", "max_request_image_bytes"})
 
 # protocol-bound (user decision 327): the backend of a role whose `backend` key is absent or null
 DEFAULT_ROLE_BACKEND = "main"
@@ -539,6 +543,8 @@ def refusals(values: Mapping[str, Any], mode: str) -> list[Refusal]:
             continue
         if mode == "fit" and leaf.name in FIT_SENTINELS:
             continue  # the `fit` mode produces these values
+        if mode == TREE_MODE and _is_backend_image_key(path):
+            continue  # decision 606: the concept tree sends text only and never reads backend image keys
         if (
             mode == "decide"
             and path
@@ -593,6 +599,14 @@ def refusals(values: Mapping[str, Any], mode: str) -> list[Refusal]:
         stages = tuple(sorted({s for _, st in hit for s in st}))
         out.append(Refusal(path, leaf.name, stages, next((r.pending for r, _ in hit if r.pending), "")))
     return out
+
+
+def _is_backend_image_key(path: str) -> bool:
+    parts = _parts(normalize(path))
+    if len(parts) < 4 or parts[0] != "vlm" or parts[1] != "backends":
+        return False
+    leaf = parts[3]
+    return leaf in BACKEND_IMAGE_KEYS or (leaf.endswith("[]") and leaf[:-2] in BACKEND_IMAGE_KEYS)
 
 
 def _stages_of(rule: ReadRule, path: str, values: Mapping[str, Any]) -> set[str]:

@@ -106,14 +106,14 @@ class BackendSettings:
     sampling_fields: tuple[str, ...]  # the `sampling.*` keys this backend's API takes; a role sets only these
     capability_probe: bool
     logprobs: str  # one of `LOGPROBS_SUPPORT`: does the model behind this backend return token logprobs
-    accepted_image_formats: tuple[
-        str, ...
-    ]  # sorted names the backend takes unchanged; any other format is re-encoded
+    accepted_image_formats: (
+        tuple[str, ...] | None
+    )  # sorted names the backend takes unchanged (None for text-only backends); any other format is re-encoded
     budget: int | None  # None: the profile holds a sentinel, every request is refused
     budget_sentinel: str | None
     # T-CTXGEN: the largest sum of prepared image bytes one request may carry (a provider's request-size limit, N198);
-    # a request above it is refused before any call is counted. A limit, not what an answer means: not in any hash.
-    max_request_image_bytes: int
+    # None for text-only backends (decision 606). A limit, not what an answer means: not in any hash.
+    max_request_image_bytes: int | None
 
     def retry_backoff(self, retry_no: int) -> float:
         """The base wait before retry number `retry_no` (1, 2, ...), before `Retry-After` and the jitter.
@@ -133,13 +133,13 @@ class VlmSettings:
     backends: Mapping[str, BackendSettings]
     roles: Mapping[str, RoleSettings]
     image_max_side: int | None
-    image_resample: str  # the name of a PIL.Image.Resampling member
-    max_image_pixels: int  # `integrity.max_image_pixels`, applied per call
+    image_resample: str | None  # the name of a PIL.Image.Resampling member, or None for text-only roles
+    max_image_pixels: int | None  # `integrity.max_image_pixels`, applied per call; None for text-only roles
     ledger_folder: str
     project_root: Path
     image_memo_bytes: (
-        int  # bound of the prepared-image memo (sum of prepared byte lengths); 0 = off (T-RESOPT-VLM)
-    )
+        int | None
+    )  # bound of the prepared-image memo (sum of prepared byte lengths); 0 = off, None for text-only roles
     # decision 327: the roles whose `backend` key was absent or null, so they bind `DEFAULT_BACKEND`. Kept here and not
     # on `RoleSettings`: the S7 stage hash and answer key walk every role field, and a defaulted `main` asks the same
     # thing as a written `main`.
@@ -180,19 +180,29 @@ class VlmSettings:
                         f"(decision 327), which the profile does not define; name a backend or add "
                         f"vlm.backends.{DEFAULT_BACKEND}"
                     )
+        needs_images = any(role.image is not None for role in role_settings.values())
         backends: dict[str, BackendSettings] = {}
         for role in role_settings.values():
             if role.backend not in backends:
-                backends[role.backend] = _backend(config, role.backend)
+                backend_images = any(
+                    r.image is not None for r in role_settings.values() if r.backend == role.backend
+                )
+                backends[role.backend] = _backend(config, role.backend, needs_images=backend_images)
         _same_model_same_budget(backends)
         _role_formats_accepted(role_settings, backends)
         _role_sampling_allowed(role_settings, backends)
         _role_generate_logprobs_allowed(role_settings, backends)
-        side = _get(config, "vlm.image_max_side")
-        if side is not None and (isinstance(side, bool) or not isinstance(side, int) or side < 1):
-            raise VlmConfigError(f"vlm.image_max_side: expected null or a positive integer, got {side!r}")
-        resample = _resample(_get(config, "vlm.image_resample"))
-        max_pixels = _int(config, "integrity.max_image_pixels", 1)
+        side: int | None = None
+        resample: str | None = None
+        max_pixels: int | None = None
+        memo_bytes: int | None = None
+        if needs_images:
+            side = _get(config, "vlm.image_max_side")
+            if side is not None and (isinstance(side, bool) or not isinstance(side, int) or side < 1):
+                raise VlmConfigError(f"vlm.image_max_side: expected null or a positive integer, got {side!r}")
+            resample = _resample(_get(config, "vlm.image_resample"))
+            max_pixels = _int(config, "integrity.max_image_pixels", 1)
+            memo_bytes = _int(config, "vlm.image_memo_bytes", 0)
         folder = _text(config, "vlm.budget_ledger")
         return cls(
             backends=backends,
@@ -202,7 +212,7 @@ class VlmSettings:
             max_image_pixels=max_pixels,
             ledger_folder=folder,
             project_root=Path(project_root),
-            image_memo_bytes=_int(config, "vlm.image_memo_bytes", 0),
+            image_memo_bytes=memo_bytes,
             defaulted_roles=frozenset(defaulted),
         )
 
@@ -380,7 +390,7 @@ def check_endpoint(url: str, path: str) -> None:
         )
 
 
-def _backend(config: Any, name: str) -> BackendSettings:
+def _backend(config: Any, name: str, *, needs_images: bool = True) -> BackendSettings:
     base = f"vlm.backends.{name}"
     provider = _text(config, f"{base}.provider")
     if provider not in PROVIDERS:
@@ -478,10 +488,20 @@ def _backend(config: Any, name: str) -> BackendSettings:
         sampling_fields=_sampling_fields(config, f"{base}.sampling_fields"),
         capability_probe=capability_probe,
         logprobs=logprobs,
-        accepted_image_formats=_image_formats(config, f"{base}.accepted_image_formats"),
+        accepted_image_formats=(
+            _image_formats(config, f"{base}.accepted_image_formats")
+            if needs_images
+            or (
+                _has(config, f"{base}.accepted_image_formats")
+                and isinstance(config.get(f"{base}.accepted_image_formats"), list | tuple)
+            )
+            else None
+        ),
         budget=budget,
         budget_sentinel=sentinel,
-        max_request_image_bytes=_int(config, f"{base}.max_request_image_bytes", 1),
+        max_request_image_bytes=(
+            _int(config, f"{base}.max_request_image_bytes", 1) if needs_images else None
+        ),
     )
     _check_longest_wait(backend, f"{base}.retries")
     _check_settle_wait(backend, f"{base}.admission")
@@ -564,10 +584,13 @@ def _role_formats_accepted(
     """A role encodes its copies in `image.format`; that format must be one its backend takes (else every re-encoded
     copy would be refused by the server). A configuration check, not a per-image failure."""
     for role in roles.values():
-        if role.image is not None and role.image.format not in backends[role.backend].accepted_image_formats:
+        if role.image is None:
+            continue
+        accepted = backends[role.backend].accepted_image_formats
+        if accepted is None or role.image.format not in accepted:
             raise VlmConfigError(
                 f"vlm.roles.{role.name}.image.format: {role.image.format!r} is not in "
-                f"vlm.backends.{role.backend}.accepted_image_formats {list(backends[role.backend].accepted_image_formats)!r}"
+                f"vlm.backends.{role.backend}.accepted_image_formats {list(accepted or ())!r}"
             )
 
 

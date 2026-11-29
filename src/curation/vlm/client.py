@@ -147,7 +147,11 @@ def _check_role(
             f"the {backend.provider} cloud API cannot read; use data_uri"
         )
     adapter_types = adapters[backend.name].media_types
-    if adapter_types is not None:
+    if role.image is not None and adapter_types is not None:
+        if backend.accepted_image_formats is None:
+            raise VlmConfigError(
+                f"vlm.backends.{backend.name}.accepted_image_formats: missing from the profile"
+            )
         for name in backend.accepted_image_formats:
             if MIME_BY_NAME[name] not in adapter_types:
                 raise VlmConfigError(
@@ -272,7 +276,7 @@ class VlmClient:
         self._leases = {
             b.name: Lease(self._ledger, b) for b in settings.backends.values() if b.admission_block_calls > 1
         }
-        self.memo = PreparedMemo(settings.image_memo_bytes)
+        self.memo = PreparedMemo(0 if settings.image_memo_bytes is None else settings.image_memo_bytes)
         self._pools: dict[str, ThreadPoolExecutor] = {}
         self._users = 0
         self._closed = False
@@ -601,6 +605,18 @@ class VlmClient:
                 "transport": role.image.transport,
             }
         )
+        backend_doc: dict[str, Any] = {
+            "provider": backend.provider,
+            "dialect": backend.dialect,
+            "model_id": backend.model_id,
+            "revision": backend.model_revision,
+            # T-LOGPROBFB: what the backend says about logprobs decides the mode, so a stored probe record of one
+            # value is never read under another; the structured limit changes what a structured request asks for
+            "logprobs": backend.logprobs,
+            "structured_max_tokens": backend.structured_max_tokens,
+        }
+        if role.image is not None:
+            backend_doc["accepted_image_formats"] = sorted(backend.accepted_image_formats or ())
         return {
             "role": role.name,
             "prompt_id": role.prompt_id,
@@ -611,17 +627,7 @@ class VlmClient:
             "logprobs": dict(role.logprobs),
             "reasoning": dict(role.reasoning),
             "output": dict(role.output),
-            "backend": {
-                "provider": backend.provider,
-                "dialect": backend.dialect,
-                "model_id": backend.model_id,
-                "revision": backend.model_revision,
-                "accepted_image_formats": sorted(backend.accepted_image_formats),
-                # T-LOGPROBFB: what the backend says about logprobs decides the mode, so a stored probe record of one
-                # value is never read under another; the structured limit changes what a structured request asks for
-                "logprobs": backend.logprobs,
-                "structured_max_tokens": backend.structured_max_tokens,
-            },
+            "backend": backend_doc,
             "extra_body": dict(backend.extra_body),
             "extra_header_names": sorted(backend.extra_headers),
             "dropped": sorted(dropped),
@@ -669,6 +675,12 @@ class VlmClient:
     def _check_size(request: VlmRequest, backend: BackendSettings, prepared: Sequence[PreparedImage]) -> None:
         """Refuse, before anything is counted or sent, a request whose prepared images sum to more bytes than the
         backend takes (N198: the providers' limits are request sizes; the bytes are counted before base64)."""
+        if not prepared:
+            return
+        if backend.max_request_image_bytes is None:
+            raise VlmConfigError(
+                f"vlm.backends.{backend.name}.max_request_image_bytes: missing from the profile"
+            )
         total = sum(len(p.data) for p in prepared)
         if total > backend.max_request_image_bytes:
             raise RequestTooLarge(
@@ -690,15 +702,23 @@ class VlmClient:
     def _prepare_data(self, data: bytes, role: RoleSettings, adapter: Adapter) -> PreparedImage:
         image = role.image
         assert image is not None
-        accepted = tuple(sorted(self.settings.backends[role.backend].accepted_image_formats))
         s = self.settings
+        raw_accepted = s.backends[role.backend].accepted_image_formats
+        if s.image_resample is None or s.max_image_pixels is None or raw_accepted is None:
+            raise VlmConfigError(
+                f"role {role.name!r} sends images, which needs vlm.image_resample, "
+                f"integrity.max_image_pixels and vlm.backends.{role.backend}.accepted_image_formats"
+            )
+        accepted = tuple(sorted(raw_accepted))
+        resample = s.image_resample
+        max_pixels = s.max_image_pixels
         # the memo key holds every argument below, so a hit is what this call would build (T-RESOPT-VLM)
         prepared = self.memo.get(
             data,
             (
                 s.image_max_side,
-                s.image_resample,
-                s.max_image_pixels,
+                resample,
+                max_pixels,
                 image.format,
                 image.jpeg_quality,
                 accepted,
@@ -706,8 +726,8 @@ class VlmClient:
             lambda: prepare_image(
                 data,
                 max_side=s.image_max_side,
-                resample=s.image_resample,
-                max_image_pixels=s.max_image_pixels,
+                resample=resample,
+                max_image_pixels=max_pixels,
                 fmt=image.format,
                 jpeg_quality=image.jpeg_quality,
                 accepted=frozenset(accepted),

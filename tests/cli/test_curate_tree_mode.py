@@ -5,20 +5,22 @@ is in `tests/concepts/test_s3t_cli_stage.py`. No request leaves the process: the
 
 from __future__ import annotations
 
+import copy
 import shutil
 from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 
 from cli_doubles import Calls, make_runners
 from cli_helpers import write_ready
 from curation.cli import main
 from curation.concepts.tree import TreeReport, TreeSourceReport
 from curation.concepts.tree.graph import SAME_CONFLICT, Contradiction
-from curation.profile import load_profile, reads, thaw
+from curation.profile import ProfileError, load_profile, reads, thaw
 from curation.profile.sentinels import Sentinel
-from profile_helpers import make_root
+from profile_helpers import make_root, ready_data
 
 REPO = Path(__file__).resolve().parents[2]
 SCHEMA = "contracts/schemas/concept_relation.v0.schema.json"
@@ -38,6 +40,58 @@ def _profile(root: Path, **over: Any) -> Path:
     return write_ready(
         root, {"vlm.backends.main.base_urls": [URL], "vlm.budget_calls.main": 10, **over}, "tree.yaml"
     )
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "vlm.image_max_side",
+        "vlm.image_resample",
+        "vlm.image_memo_bytes",
+        "integrity.max_image_pixels",
+        "vlm.backends.main.accepted_image_formats",
+        "vlm.backends.main.max_request_image_bytes",
+    ],
+)
+def test_yaml_text_only_profile_omits_image_keys_but_image_roles_refuse(project: Path, path: str) -> None:
+    profile = _profile(project)
+    data = ready_data(project)
+    image_role = copy.deepcopy(data["vlm"]["roles"]["scorer"])
+    text_role = data["vlm"]["roles"]["relation_labeler"]
+    for name in data["vlm"]["roles"]:
+        data["vlm"]["roles"][name] = copy.deepcopy(text_role)
+    keys = path.split(".")
+    parent = data
+    for key in keys[:-1]:
+        parent = parent[key]
+    del parent[keys[-1]]
+    profile.write_text(yaml.safe_dump(data, allow_unicode=True), encoding="utf-8")
+    load_profile(profile, project_root=project, mode="tree")
+    if path == "integrity.max_image_pixels":
+        with pytest.raises(ProfileError) as exc:
+            load_profile(profile, project_root=project, mode="score")
+        assert any(p.code == "missing_key" and p.path == path for p in exc.value.problems)
+    data["vlm"]["roles"]["scorer"] = image_role
+    profile.write_text(yaml.safe_dump(data, allow_unicode=True), encoding="utf-8")
+    with pytest.raises(ProfileError) as exc:
+        load_profile(profile, project_root=project, mode="tree")
+    assert any(p.code == "missing_key" and p.path == path for p in exc.value.problems)
+
+
+def test_yaml_tree_profile_with_all_image_keys_omitted(project: Path) -> None:
+    profile = _profile(project)
+    data = ready_data(project)
+    text_role = data["vlm"]["roles"]["relation_labeler"]
+    for name in data["vlm"]["roles"]:
+        data["vlm"]["roles"][name] = copy.deepcopy(text_role)
+    for key in ("image_max_side", "image_resample", "image_memo_bytes"):
+        del data["vlm"][key]
+    del data["integrity"]["max_image_pixels"]
+    for backend in data["vlm"]["backends"].values():
+        del backend["accepted_image_formats"]
+        del backend["max_request_image_bytes"]
+    profile.write_text(yaml.safe_dump(data, allow_unicode=True), encoding="utf-8")
+    load_profile(profile, project_root=project, mode="tree")
 
 
 def _argv(profile: Path, root: Path, mode: str = "tree") -> list[str]:
@@ -173,3 +227,31 @@ def test_tree_tolerates_the_health_and_reference_sentinels_and_refuses_a_tree_se
     err = capsys.readouterr().err
     # refused by the mode check (`curation.profile.MODES["tree"]`), before any stage setting is built
     assert "concepts.tree.pair_block" in err and "in mode 'tree'" in err and len(calls.log) == 1
+
+
+def test_tree_mode_accepts_image_key_sentinels_and_route_still_refuses_them(
+    project: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Decision 606: `--mode tree` and `python -m curation tree` accept a profile whose image-only VLM keys hold
+    sentinels (and pass `VlmSettings.from_config` and `check_requests`), while `route` still refuses every one and
+    a schema-malformed image key is still refused at profile load."""
+    image_sentinels = {
+        "vlm.image_resample": "design_required",
+        "vlm.backends.main.accepted_image_formats": "deploy_required",
+        "vlm.backends.main.max_request_image_bytes": "deploy_required",
+    }
+    profile = _profile(project, **image_sentinels)
+    config = load_profile(profile, project_root=project)
+    root = project.resolve()
+    assert [p.path for p in config.check_mode("tree", root)] == []
+    assert set(image_sentinels) <= {p.path for p in config.check_mode("route", root)}
+
+    calls = Calls()
+    runners = make_runners(calls, concept_tree=_tree_double(calls, _report(blocks_ran=1)))
+    assert main(_argv(profile, project), runners=runners) == 0
+    assert calls.names() == ["concept_tree"]
+    capsys.readouterr()
+
+    malformed = _profile(project, **{"vlm.image_max_side": 0})
+    assert main(_argv(malformed, project), runners=runners) == 1
+    assert "image_max_side" in capsys.readouterr().err and len(calls.log) == 1

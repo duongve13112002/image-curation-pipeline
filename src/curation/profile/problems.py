@@ -60,6 +60,7 @@ class Ctx:
     """Collects problems, sentinel positions, value origins and path uses during one validation."""
 
     schema_dir: Path | None = None
+    profile_mode: str | None = None
     problems: list[Problem] = field(default_factory=list)
     sentinels: list[tuple[str, str, Mark]] = field(default_factory=list)
     marks: dict[str, Mark] = field(default_factory=dict)

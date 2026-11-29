@@ -14,6 +14,7 @@ import pytest
 from curation.profile.sentinels import Sentinel
 from curation.profile.waits import sleep_limit_s
 from curation.vlm import VlmConfigError, VlmSettings
+from curation.vlm.client import check_requests
 from curation.vlm.transport import READ_BACKSTOP_FACTOR
 from profile_helpers import LINUX_TIMEOUT_MAX, largest_accepted_socket_s, patch_linux_sleep_limits
 from vlm_helpers import dict_config, make_settings
@@ -539,3 +540,87 @@ def test_vlm_settings_same_model_two_budgets_is_refused(root: Path) -> None:
 def test_vlm_settings_no_role_is_refused(root: Path) -> None:
     with pytest.raises(VlmConfigError, match="at least one role"):
         build(dict_config(root), root, ())
+
+
+IMAGE_ONLY_KEYS = (
+    "vlm.image_max_side",
+    "vlm.image_resample",
+    "vlm.image_memo_bytes",
+    "integrity.max_image_pixels",
+    "vlm.backends.main.accepted_image_formats",
+    "vlm.backends.main.max_request_image_bytes",
+)
+
+
+def test_vlm_settings_text_only_role_does_not_require_or_read_image_keys(root: Path) -> None:
+    """Decision 606: a text-only role (`image: null`, such as the concept tree's `relation_labeler`) neither
+    requires nor reads any image-only key, while image-sending roles still refuse every one when absent or sentinel."""
+    absent = dict_config(root)
+    for path in IMAGE_ONLY_KEYS:
+        absent.delete(path)
+    text_only = build(absent, root, ("relation_labeler",))
+    assert (
+        text_only.image_max_side,
+        text_only.image_resample,
+        text_only.max_image_pixels,
+        text_only.image_memo_bytes,
+    ) == (None, None, None, None)
+    assert text_only.backends["main"].accepted_image_formats is None
+    assert text_only.backends["main"].max_request_image_bytes is None
+    check_requests(text_only)
+
+    sentinels = (
+        dict_config(root)
+        .set("vlm.image_resample", Sentinel("design_required"))
+        .set("vlm.backends.main.accepted_image_formats", Sentinel("deploy_required"))
+        .set("vlm.backends.main.max_request_image_bytes", Sentinel("deploy_required"))
+    )
+    check_requests(build(sentinels, root, ("relation_labeler",)))
+    # stage-only resampling validation does not run when no requested role sends images
+    bad_resample = dict_config(root).set("vlm.image_resample", "not_a_pillow_filter")
+    check_requests(build(bad_resample, root, ("relation_labeler",)))
+
+    # an adapter with fixed `media_types` (anthropic) also passes `check_requests` for a text-only role
+    claude_text = (
+        dict_config(root)
+        .set("vlm.roles.relation_labeler.backend", "cloud_claude")
+        .delete("vlm.backends.cloud_claude.accepted_image_formats")
+        .delete("vlm.backends.cloud_claude.max_request_image_bytes")
+    )
+    check_requests(build(claude_text, root, ("relation_labeler",)))
+
+    # image-sending roles (`scorer`, or mixed with `relation_labeler`) still refuse every image-only key
+    for path in IMAGE_ONLY_KEYS:
+        with pytest.raises(VlmConfigError, match="missing from the profile"):
+            build(dict_config(root).delete(path), root, ("scorer",))
+        with pytest.raises(VlmConfigError, match="missing from the profile"):
+            build(dict_config(root).delete(path), root, ("scorer", "relation_labeler"))
+
+    # mixed roles on different backends: only the text-only backend omits backend image keys
+    split = (
+        dict_config(root)
+        .set("vlm.roles.relation_labeler.backend", "cloud_gemini")
+        .delete("vlm.backends.cloud_gemini.accepted_image_formats")
+        .delete("vlm.backends.cloud_gemini.max_request_image_bytes")
+    )
+    mixed = build(split, root, ("scorer", "relation_labeler"))
+    assert mixed.backends["main"].accepted_image_formats is not None
+    assert mixed.backends["cloud_gemini"].accepted_image_formats is None
+    assert mixed.backends["cloud_gemini"].max_request_image_bytes is None
+    check_requests(mixed)
+
+
+def test_mixed_backends_preserve_or_omit_formats_in_stage_identity(root: Path) -> None:
+    from curation.vlm.stage import backend_identity, request_identity
+
+    cfg = dict_config(root).set("vlm.roles.keyword_scorer.backend", "cloud_gemini")
+    cfg.set("vlm.roles.keyword_scorer.image", None)
+    mixed = build(cfg, root, ("scorer", "keyword_scorer"))
+    formats = mixed.backends["cloud_gemini"].accepted_image_formats
+    assert formats is not None
+    assert backend_identity(mixed.backends["cloud_gemini"])["accepted_image_formats"] == sorted(formats)
+    before = request_identity(mixed)
+    cfg.delete("vlm.backends.cloud_gemini.accepted_image_formats")
+    omitted = build(cfg, root, ("scorer", "keyword_scorer"))
+    assert backend_identity(omitted.backends["cloud_gemini"])["accepted_image_formats"] is None
+    assert request_identity(omitted) != before
