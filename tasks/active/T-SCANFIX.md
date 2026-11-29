@@ -1,5 +1,85 @@
 # Agent Task and Configuration Audit Template
 
+## Review 2 (agy)
+
+P2-a `src/curation/decision/policy.py:446-458` (C2 `_compose`): a displaced parent still blocks compatible `related` candidates before `parents_of_kept` drops it. Reproduction: `own=("a",1)` (Dog), confirmed `extras=[("a",0,0.95), ("a",2,0.90)]`, relations `(0,1)="parent"`, `(0,2)="related"`, `(1,2)` compatible; observed `kept=[("a",1)]` (Dog), expected Dog and Bird. Reviewer fix: re-filter `[own, *eligible]` with `allowed_together` after excluding displaced parents. Class: every place where a concept that will be displaced still takes part in blocking, ranking or counting.
+P2-b `src/curation/flags/filters.py:233-244` and `:286-294` (C3 `_nsfw`): with `fitted=True` and `reject_requires_two_models=True`, a one-model explicit uses `f.uncertain` unconditionally while incrementing `capped_to_review`, contradicting line 272 (`action="review"`) and `docs/stages/S5-soft-flags.md:27`. Reproduction: `configs/curation.example.yaml:459` (`actions.nsfw_explicit="reject"`, `uncertain="flag"`), `nudenet_cuts={suggestive:0.4, explicit:0.7}`, classifier `nsfw_explicit` with `nudenet_explicit=0.2`: observed `flag` (no review), expected `review`; and with `actions.nsfw_explicit="flag"`, `uncertain="review"`, one model gives `review` but two give `flag` (one signal must never be stricter than two). Reviewer fix: cap `reject` to `review` only when the configured action is `reject`, otherwise keep the configured action. Class: every action mapping in `_nsfw` must be monotone (two agreeing signals never milder than one) and the counters must match the action actually taken.
+P3 `src/curation/decision/policy.py:458-461` and `:557-558` (C2 `_decide`): a PRESENT own displaced by one confirmed child gives `len(kept)==1` but `reasons=("MULTI_CONCEPT",)`; emit `MULTI_CONCEPT` only when more than one concept is kept.
+
+## Fix round 2
+
+### Turn 2 Step 0
+- Unknowns: effective relation graph contradictions and parent chains may change the shrinking examples; shared slots and scratch-only mutant imports may limit test evidence. No questions: approved scope and existing direct-child precedence apply.
+- Plan: state and test final-set invariants with derandomized Hypothesis, capture red example, implement a terminating selection and document it, then run the selected suites and scratch mutants. In progress: property tests. Both P2 classes are must-fix under R-001/R-035 and the brief.
+- Configuration impact: existing `concepts.add_parent_tag`, `concepts.max_tags`, and NSFW `actions`, `uncertain`, `reject_requires_two_models`, `nudenet_cuts` as audited below; no settings, schema, resource, provider, path or lifecycle change.
+- Research: `tests/decision/conftest.py` loads derandomized `ci` with 60 examples; `_compose`, `_route_rules`, `TreeRelations`, effective `RelationGraph`, turn-1 report and existing tests read. Parent/child and related are incompatible pairs; cycles/contradictions are handled by the relation provider. No external API claim.
+- Red properties: 1 failed, 1 passed in 2.12s (`.tmp/scfxf3/run2.log`); Hypothesis shrank to four concepts, confirmed 0/1/3, equal ranks, direct edges `0 parent 1`, `1 parent 3`. With no other edge, concept 0 is absent with no kept blocker; adding `0 related 3` instead leaves child 3 blocked solely by parent 1. The NSFW property passed. Both are must-fix selection-class defects; next implement final-set selection.
+- Implemented repeated ranked scans: a concept enters only when compatible or its blockers are direct parents, which it then replaces; rescan to maximality. S8 docs updated. Batch PID 100696 / slot PID 3508 waits for the shared slot; Ruff passed, formatting and mypy identified test-only fixes pending after the batch. Pins remain unmerged v11/v5.
+- Green union: 829 passed in 546.43s. All three scratch mutants failed the targeted properties: the survivor loses the `uncertain:high` label, the replacement loses direct-child precedence, and the new-construction mutant skips rescanning. Log: `.tmp/scfxf3/run2.log`. Next: type/format fixes and a small property rerun with both parent directions.
+- Expanded the generator to both parent directions and corrected test typing/formatting; the permitted individual property rerun through `test_slot.py` passed (1 passed in 1.15s). Final static output: Ruff `All checks passed!`; `ruff format --check` `5 files already formatted`; mypy `Success: no issues found in 5 source files`. Scoped `git diff --check` passed. Recorded PIDs 64352, 55600, 100696, 3508, 97628, 99156 and 22604 exited.
+
+### Turn 2 configuration audit
+| Operational value or behavior | Validated configuration path | Validation | Example/profile | Override and refusal tests | Literal class |
+|---|---|---|---|---|---|
+| Parent selection and tag cap | `concepts.add_parent_tag`, `concepts.max_tags` | Existing decision settings validation | `configs/curation.example.yaml` | `test_max_tags_caps_the_list_and_parent_tag_is_added_only_when_configured`, `test_a_bad_value_is_refused_with_its_key`, `test_a_missing_key_is_refused_and_never_defaulted`, new final-set property; union and corrected property rerun | configurable; relation labels protocol-bound |
+| Explicit action, uncertain, detector cuts and agreement | `filters.nsfw.actions`, `uncertain`, `nudenet_cuts`, `reject_requires_two_models` | Existing flags settings validation | `configs/curation.example.yaml` | `test_explicit_agreement_action_is_monotone`, `test_s5_an_out_of_range_value_is_refused_with_its_key`, `test_s5_an_absent_key_is_refused_never_defaulted`, `test_s5_nudenet_cuts_refuse_missing_or_invalid_values`; union | configurable; action/signal labels protocol-bound, two-model cap safety-bound |
+| Digest identities | `decisions.policy.v11`, `flags.v5` | Immutable code identity; both versions unmerged | S8/S5 digest pins | S8 and S5 stage/settings suites in union | artifact-bound |
+
+### Turn 2 handoff
+- **Work completed:** `_compose` now scans candidates in rank order, admits compatible concepts and replaces direct-parent blockers, repeating until maximal; S8 docs describe this. Property tests cover effective relation pairs, confirmed state, ranks, both parent directions, final compatibility/maximality, direct precedence, order and reason counts; NSFW action/counter property covers the three one-signal paths and the uncertainty label.
+- **Result and evidence:** CPU unit/contract evidence only: red counterexamples and 829-pass green union plus 1-pass corrected property rerun as above; survivor, replacement and construction mutants killed 3/3 with scratch origin in `.tmp/scfxf3/run2.log`. Final static outputs and PIDs above. Pins remain v11/v5 because both are unmerged.
+- **Problems and limits:** this is bounded randomized property evidence over 2–6 concepts, not a proof of arbitrary relation sets. Exact-file cleanup was previously rejected by shell policy; no retry was made. Task scratch, scripts and cited logs remain, as does the pre-existing access-denied `.tmp/b` item. No recorded process remains.
+- **Current status:** REVIEWING. **What was already done:** fixes, properties, union, mutants and audit. **What the next agent must do:** independent review and authorized scratch cleanup. **What must not be repeated:** claim a GPU or live-model result, touch secrets or another worker's locks, or retry the policy-rejected cleanup.
+- **not_run:** config sweep, profile importers and profile key-effect suite (no profile, schema or settings edit); GPU, paid calls, `apply --execute`, model-quality and performance tests. No known-content hash or CSAM screening exists (R-009).
+
+## Worker completion
+
+- [x] **Changes:** Reworked concept selection and S8 documentation; added randomized selection and NSFW action properties. Existing S5 fixes and unmerged digest pins remain.
+- [x] **Checks:** Red property exposed two shrunk counterexamples; green union 829 passed; expanded property 1 passed; three mutants killed; Ruff, format and mypy passed.
+- [x] **Cleanup:** All recorded PIDs exited. Scratch and `.tmp/b` remain due to prior rejected cleanup and pre-existing access-denied evidence, as detailed above.
+- [x] **Remaining:** Independent review and authorized cleanup; no configuration keys changed.
+
+### Step 0
+- Unknowns: overlapping parent chains and related blockers may interact; detector-only, classifier-only and safe-cut paths may map actions differently; shared test-slot availability and Windows scratch cleanup may affect evidence.
+- Questions: none; decision 624 approves this scope. P2s are must-fix for R-001/R-035; the explicitly requested P3 is fixed in the same change.
+- Plan: audit all affected branches, write red regressions, then fix the class and documentation; run the requested green union, isolated mutants and static checks. Finish with recorded evidence and configuration audit.
+- In progress: class audit and red tests.
+
+### Configuration impact
+- Existing `concepts.add_parent_tag` and `concepts.max_tags` in decision settings control parent tags and caps. Existing `filters.nsfw.level_map`, `actions`, `uncertain`, `reject_requires_two_models`, `nudenet_cuts` and safe cuts in flags settings control action mapping. Profiles and validation are unchanged; no model, provider, path, device, resource or lifecycle setting changes.
+
+### Research and class audit
+- Source at bd80781d, prior rounds in this task, S5/S8 docs and R-001/R-035 reviewed. Project-owned logic only; no external API claims.
+- C2: the first selection permits direct parent pairs but allows a subsequently displaced parent to block a related concept. Selection, displacement, tag generation, max-tag truncation and reason counting are audited together; only surviving concepts should block and count.
+- C3: classifier-only, detector-only, both-model and safe-cut action branches audited. The two fitted explicit one-signal branches use `uncertain` and increment the cap regardless of action; the unfitted classifier path already caps only reject. Safe-cut cap counts only actual reject-to-review changes.
+- Red on bd80781d: limiter command selected the two policy tests and action matrix; 17 failed, 3 passed. Policy assertions at `tests/decision/test_s8_policy.py:379,361`; action/counter assertion at `tests/flags/test_s5_filters.py:322`. Worktree package origin confirmed. Next: fix all affected paths.
+- The runtime and regressions are edited; `ruff check` returned `All checks passed!`, `ruff format --check` returned `4 files already formatted`, and mypy returned `Success: no issues found in 4 source files`. The green union and three scratch mutants are running in batch PID 93844, slot PID 88104; next inspect `.tmp/scfxf3/run.log`.
+- Union completed: 844 passed, 1 failed in 561.41s. The one failure was my test expecting `(Dog, Bird)` while Bird also contributes canonical `Cat`; corrected the assertion. Mutants: count mutant killed; policy-block mutant invalid because the uncorrected assertion also fails on unmutated code; flags branch-removal mutant survived because the later common cap handles that case. Scratch imports were printed in the log. Next: permitted corrected-test rerun and report the remaining class concern.
+- Corrected-test rerun: `python -B tools/agent-workflow/test_slot.py -- python -m pytest -p no:cacheprovider tests/decision/test_s8_policy.py::test_displaced_parent_does_not_block_related_candidate -q -rf --basetemp=.tmp/b`: 1 passed in 0.74s (both interpreter paths were the project venv named in the brief). Static checks after correction: `All checks passed!`; `4 files already formatted`; `Success: no issues found in 4 source files`. Scoped `git diff --check` passed; recorded PIDs 93844, 88104, 75180, 112448 and 17752 are no longer running.
+- Class concern, not yet experimentally verified: a child newly unblocked in the second pass may encounter a kept parent, because `allowed_together` rejects parent-child pairs. Example ordering: own child A displaces parent P; P initially blocks C; a different parent D precedes C and is compatible with A/P; C is a child of D. The second pass keeps D then blocks C. Further work must reproduce and address this case before calling the full class closed.
+
+### Configuration audit (fix round 2)
+| Operational value or behavior | Validated configuration path | Validation | Example/profile | Non-default override and refusal tests | Retained-literal class |
+|---|---|---|---|---|---|
+| Parent selection and cap | `concepts.add_parent_tag`, `concepts.max_tags` | Existing decision settings validation | `configs/curation.example.yaml` | `test_max_tags_caps_the_list_and_parent_tag_is_added_only_when_configured`; `test_a_bad_value_is_refused_with_its_key`, `test_a_missing_key_is_refused_and_never_defaulted` (union: 844 passed, one unrelated test-expectation failure) | configurable; direct relation labels protocol-bound |
+| Explicit action, uncertain and agreement | `filters.nsfw.actions`, `uncertain`, `reject_requires_two_models`, `nudenet_cuts` | Existing flags settings validation | `configs/curation.example.yaml` | `test_explicit_agreement_action_is_monotone`, `test_s5_an_out_of_range_value_is_refused_with_its_key`, `test_s5_an_absent_key_is_refused_never_defaulted`, `test_s5_nudenet_cuts_refuse_missing_or_invalid_values` (union) | configurable; action and signal labels protocol-bound; two-model cap safety-bound |
+| Stage digest identities | `decisions.policy.v11`, `flags.v5` | Code identity; both versions remain unmerged | Stage digest pin tests | S5/S8 pin suites in union | artifact-bound |
+
+### Fix round 2 handoff
+- **Work completed:** policy and NSFW paths, regression tests and S5/S8 docs changed; no settings or profile keys changed. The unmerged v11/v5 pins remain unchanged.
+- **Evidence:** source and docs at bd80781d; red 17 failed, 3 passed; union 844 passed, 1 test-expectation failure; corrected individual test 1 passed. Three scratch mutants: one killed, one invalid, one survived as above. No external API claim.
+- **Problems:** full class closure is unverified due to the newly unblocked child concern; two mutants do not establish sensitivity. No second full green union was run after correcting the test, as the brief requested one green run.
+- **Cleanup:** exact-file scratch cleanup was rejected by the shell policy, so no retry was made. `.tmp/scfxf3/` retains `batch.py`, the three isolated mutant files, `mutant_plugin.py`, and the cited `run.log`; `.tmp/b` was not removed because prior task evidence reports a pre-existing access-denied item there. No recorded process remains.
+- **Current status:** TESTING, not ready for acceptance. **What was already done:** changes, evidence, and static checks above. **What the next agent must do:** reproduce the multi-parent case, fix if confirmed, and obtain valid mutation evidence and review. **What must not be repeated:** claim the invalid mutant as killed, repeat the unchanged union, or touch secrets or another worker's processes.
+- **not_run:** config sweep, profile importers and profile key-effect suite (no profile/schema/settings edit); GPU, paid calls, `apply --execute`; live model or performance tests. No known-content hash or CSAM screening exists (R-009).
+
+## Worker completion
+
+- [x] **Changes:** Updated policy selection and reason counting, NSFW action caps, regression tests, and S5/S8 documentation; full policy class closure remains unverified.
+- [x] **Checks:** Red 17 failed / 3 passed; union 844 passed / 1 incorrect test assertion; corrected test 1 passed. One mutant killed, one invalid, one survived; Ruff, format and mypy passed.
+- [x] **Cleanup:** Recorded process IDs exited. Shell policy rejected exact-file scratch deletion; scratch files and the cited log remain, and the pre-existing `.tmp/b` was not removed.
+- [x] **Remaining:** Reproduce and address the newly unblocked child ordering, obtain valid mutant evidence and independent review; do not accept this round as complete.
+
 ## Build turn 2
 
 ### Step 0
@@ -297,4 +377,11 @@ Run alone on committed bytes through the slot: **5 passed in 8s** (`.tmp/scfxrv1
 
 ### not_run
 Broad suite (instructed), GPU, paid calls, `apply --execute`, main-checkout comparison of lifecycle tests (they passed).
+
+## Worker completion
+
+- [x] Changes: Reworked selection, documented the final-set rule, and added Hypothesis properties for selection and NSFW actions; retained unmerged v11/v5 pins.
+- [x] Checks: Red found two shrunk counterexamples; green union 829 passed, expanded property 1 passed, and three mutants were killed. Ruff, format and mypy passed.
+- [x] Cleanup: Recorded processes exited; scratch and `.tmp/b` remain because cleanup was rejected or had a pre-existing access-denied item.
+- [x] Remaining: Independent review and authorized scratch cleanup.
 

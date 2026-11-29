@@ -294,6 +294,49 @@ def test_s5_explicit_requires_fitted_per_image_detector_agreement(
     assert next(r for r in got.rows if r.node == 3 and r.flag == "nsfw_explicit").action == action
 
 
+@given(
+    action=st.sampled_from(["flag", "review", "reject"]),
+    uncertain=st.sampled_from(["flag", "review"]),
+    single_source=st.sampled_from(["classifier", "detector", "detector_only"]),
+)
+def test_explicit_agreement_action_is_monotone(
+    root: Path, action: str, uncertain: str, single_source: str
+) -> None:
+    s = only(
+        s5_settings(
+            root,
+            **{
+                "filters.nsfw.nudenet_cuts": {"suggestive": 0.4, "explicit": 0.7},
+                "filters.nsfw.actions.nsfw_explicit": action,
+                "filters.nsfw.uncertain": uncertain,
+            },
+        ),
+        "nsfw",
+    )
+    results = []
+    for detector_score in (0.2, 0.9):
+        image = nsfw_images()[0 if single_source == "detector" and detector_score == 0.2 else 3]
+        x = s5_inputs([image])
+        if single_source == "detector_only" and detector_score == 0.2:
+            del x.scores["nsfw_level"]
+        score = 0.9 if single_source == "detector_only" else detector_score
+        if single_source == "detector" and detector_score == 0.2:
+            score = 0.9
+        x.scores["nudenet_explicit"] = ScoreColumn(
+            np.array([0]), np.array([score]), [None], "repo/nudenet@rev:0"
+        )
+        result = compute_flags(s, x)
+        row = next(r for r in result.rows if r.node == 0 and r.flag == "nsfw_explicit")
+        if single_source == "classifier" and detector_score == 0.2:
+            assert row.level == "uncertain:high"
+        results.append(
+            (row.action, next(o for o in result.outcomes if o.name == "nsfw").notes["capped_to_review"])
+        )
+    expected_single = "review" if action == "reject" else action
+    assert results[0] == (expected_single, int(action == "reject"))
+    assert results[1] == (action, 0)
+
+
 @pytest.mark.parametrize("cuts", [{"suggestive": FIT, "explicit": 0.7}, {"suggestive": 0.4, "explicit": FIT}])
 def test_s5_nudenet_suggestive_and_unfitted_cut(root: Path, cuts: dict[str, Any]) -> None:
     images = nsfw_images()

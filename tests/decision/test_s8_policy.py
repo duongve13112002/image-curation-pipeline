@@ -356,7 +356,28 @@ def test_tree_direct_child_displaces_own_parent() -> None:
         asked=frozenset({ask("candidate", DOG)}),
         answers={ask("candidate", DOG): ok(0.9)},
     )
-    assert decide(facts(r), policy(relations=relations)).tags == ("Dog",)
+    result = decide(facts(r), policy(relations=relations))
+    assert result.tags == ("Dog",)
+    assert "MULTI_CONCEPT" not in result.reasons
+
+
+def test_displaced_parent_does_not_block_related_candidate() -> None:
+    from curation.concepts.tree.relations import Decision as TreeDecision
+    from curation.decision.bind import TreeRelations
+    from curation.decision.inputs import SourceRelations
+
+    decisions = {(0, 1): TreeDecision("parent", "user"), (0, 2): TreeDecision("related", "user")}
+    relations = TreeRelations({"a": SourceRelations(decisions, 4, "d")})
+    r = route(
+        "present",
+        own=1,
+        candidates=(CandidateFact("a", 0, 0.95, "topk"), CandidateFact("a", 2, 0.9, "topk")),
+        asked=frozenset({ask("candidate", ("a", 0)), ask("candidate", ("a", 2))}),
+        answers={ask("candidate", ("a", 0)): ok(0.95), ask("candidate", ("a", 2)): ok(0.9)},
+    )
+    result = decide(facts(r), policy(relations=relations))
+    assert result.tags == ("Dog", "Bird", "Cat")
+    assert "MULTI_CONCEPT" in result.reasons
 
 
 def test_tree_does_not_infer_a_grandparent_relation() -> None:

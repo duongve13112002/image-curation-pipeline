@@ -231,16 +231,20 @@ def _nsfw(f: FilterSettings, x: Inputs) -> tuple[list[FlagRow], dict[str, int]]:
         if target != "nsfw_explicit" and explicit:
             target = "nsfw_explicit"
             if f.reject_requires_two_models:
-                assert f.uncertain is not None
-                notes["capped_to_review"] += 1
-                rows.append(FlagRow(node, target, f.name, f"uncertain:{label}", f.uncertain, value))
+                action = f.actions[target]
+                if action == "reject":
+                    action = "review"
+                    notes["capped_to_review"] += 1
+                rows.append(FlagRow(node, target, f.name, f"uncertain:{label}", action, value))
                 continue
         elif target == "none" and suggestive:
             target = "nsfw_suggestive"
         if fitted and target == "nsfw_explicit" and not explicit and f.reject_requires_two_models:
-            assert f.uncertain is not None
-            notes["capped_to_review"] += 1
-            rows.append(FlagRow(node, target, f.name, f"uncertain:{label}", f.uncertain, value))
+            action = f.actions[target]
+            if action == "reject":
+                action = "review"
+                notes["capped_to_review"] += 1
+            rows.append(FlagRow(node, target, f.name, f"uncertain:{label}", action, value))
             continue
         # The fitted cut on the summed safe probability only promotes (T-NSFWFIT2): a `none` or `review` row becomes
         # `nsfw_suggestive`; a row the map already made suggestive or explicit is left alone, and the action never falls
@@ -285,9 +289,8 @@ def _nsfw(f: FilterSettings, x: Inputs) -> tuple[list[FlagRow], dict[str, int]]:
             suggestive = "suggestive" in nude and nude["suggestive"][node] >= cuts["suggestive"]
             if explicit:
                 action = f.actions["nsfw_explicit"]
-                if f.reject_requires_two_models:
-                    assert f.uncertain is not None
-                    action = f.uncertain
+                if f.reject_requires_two_models and action == "reject":
+                    action = "review"
                     notes["capped_to_review"] += 1
                 rows.append(
                     FlagRow(node, "nsfw_explicit", f.name, "nudenet:explicit", action, nude["explicit"][node])
