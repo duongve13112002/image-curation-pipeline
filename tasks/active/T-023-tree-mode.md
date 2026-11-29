@@ -479,3 +479,104 @@ The export's schema paths, JSON Schema keywords and key names are protocol-bound
 - **P3-2** `src/curation/ground_truth/silver.py:273`: `sorted(backend.accepted_image_formats)` raises `TypeError` for a text-only `teacher` whose backend omitted the formats (now loader-admissible in an all-text profile); before, the key was always required. Impact: unclear error text in a nonsensical config (silver judging needs images). Expected: a named `VlmConfigError`.
 
 **Noticed, not done:** `test_evidence_hash_scopes` and `test_json_depth` absent in this checkout (already reported). **Cleanup:** my `.tmp/r2` removed; `.tmp/b`, `.tmp/t023c1`, `.tmp/codex-run` are the implementer's, left for the PM. No process left running.
+
+## P3-2 fix (agy)
+
+### Step 0 (user-approved scope: T-023 implementation, decisions 605, 613; continuing without stopping)
+
+1. **Unknowns and failure modes:**
+   - Error class choice: `GroundTruthConfigError` (`src/curation/ground_truth/errors.py:10`, subclass of `GroundTruthError`) vs `VlmConfigError` (`src/curation/vlm/errors.py:10`, subclass of `VlmError`). Source-verified `src/curation/ground_truth/silver_cli.py:106` catches `(ProfileError, GroundTruthError, StorageError, VlmError)` and prints `refused: <exc>` with exit 2; `T-023-tree-mode.md:479` specifies `VlmConfigError`, matching `vlm/client.py:152,708`.
+   - `tests/ground_truth/test_silver.py:236` has `"image_none": {"image": None}` in `ANSWER_SETTINGS` (with `accepted_image_formats=("jpeg", "png")`); refusing `spec.image is None` inside `Teacher.from_vlm` would break that existing test and make `silver.py:254-255` dead code, whereas refusing `backend.accepted_image_formats is None` targets the exact P3-2 crash site while leaving image-backend fingerprints and `"image_none"` untouched.
+   - Tool execution: `run_command` is denied by `agy_guard` for this role (`command is not on the role allowlist`); the backend/PM runs `tests/ground_truth/test_silver.py` after the turn, so pytest and live 3-way mutant runs are `not_run` here.
+2. **Questions:** none blocking.
+3. **Plan:**
+   - Class audit across `src/curation` for `accepted_image_formats`, `image_resample`, `max_image_pixels`.
+   - Refuse `backend.accepted_image_formats is None` in `Teacher.from_vlm` (`src/curation/ground_truth/silver.py`) with `VlmConfigError` naming role and backend, before any request or table write.
+   - Add refusal test + passing control in `tests/ground_truth/test_silver.py`.
+   - Finish line: `silver.py` refuses text-only teacher backend with `VlmConfigError` naming role and backend; image-backend fingerprint unchanged; class audit and `Configuration audit` recorded; PM test run passes.
+
+### Class audit (`src/curation`, outside image path)
+
+Read-only source audit of `accepted_image_formats`, `image_resample`, and `max_image_pixels` across `src/curation`:
+
+| Site | Field & operation | Reachable by image-less backend? | Verdict |
+| --- | --- | --- | --- |
+| `src/curation/ground_truth/silver.py:273` | `sorted(backend.accepted_image_formats)` in `Teacher.from_vlm` | Yes (`accepted_image_formats` is `None` for text-only backend) | **Defect (P3-2)**: fix with `VlmConfigError` before `_digest` |
+| `src/curation/ground_truth/silver.py:258-259` | `settings.image_resample`, `settings.max_image_pixels` in `_digest` dict | No (guarded by `None if spec.image is None else ...`; scalar JSON values) | Safe, no change |
+| `src/curation/vlm/settings.py:199-205,491-499` | `VlmSettings.from_config`, `_backend` | Yes (`None` when `needs_images` is false; `_image_formats` validates non-empty list/tuple when present) | Safe, no change |
+| `src/curation/vlm/settings.py:589-594` | `role.image.format not in accepted` in `_role_formats_accepted` | No (`if role.image is None: continue`, and checks `if accepted is None`) | Safe, no change |
+| `src/curation/vlm/client.py:150-160` | `for name in backend.accepted_image_formats` in `_check_role` | No (`if role.image is not None` and explicit `if backend.accepted_image_formats is None` refusal) | Safe, no change |
+| `src/curation/vlm/client.py:600-606,618-619` | `image_resample`, `sorted(backend.accepted_image_formats or ())` in `_hash_doc` | No (`role.image is not None` guard + `or ()`) | Safe, no change |
+| `src/curation/vlm/client.py:706-714` | `sorted(raw_accepted)`, `image_resample`, `max_image_pixels` in `_prepare_data` | No (`role.image is not None` path + explicit `None` refusal) | Safe, no change |
+| `src/curation/vlm/stage.py:428-430` | `sorted(b.accepted_image_formats)` in `backend_identity` | Yes, guarded (`if b.accepted_image_formats is not None else None`) | Safe, no change |
+| `src/curation/vlm/stage.py:446-447,484-485,563` | `image_resample`, `max_image_pixels` in `request_identity`, `_stage_hash`, `ask_key_of` | Yes, scalar JSON values only (no `sorted`/`len`/`in`/iteration) | Safe, no change |
+| `src/curation/aesthetic/vlm.py:249-250` | `image_resample`, `max_image_pixels` in `role_identity` | Yes, scalar JSON values only (already tracked as P3-1 Limit) | Safe, no change |
+| `src/curation/concepts/context.py:239` | `vlm.get("image_resample")` in `_hash_view` | No (reads raw profile dict; `check_role` refuses `role.image is None`) | Safe, no change |
+| `src/curation/decode/settings.py:232` | `max_image_pixels=_int(integrity, "integrity", "max_image_pixels", 1)` | No (`spec.py:472-473` keeps `integrity.max_image_pixels` required for S0 modes) | Safe, no change |
+
+### Research required before code
+
+None: pure project-owned code fix; external libraries are unchanged, and callers (`silver_cli.py`, `vlm/settings.py`, `vlm/errors.py`, `ground_truth/errors.py`) are source-verified directly in the workspace.
+
+### Configuration impact
+
+None: no profile key, schema, default, or digest-pinned input is added or changed. Only a missing-`accepted_image_formats` error path in `Teacher.from_vlm` (`src/curation/ground_truth/silver.py`) is converted from `TypeError` to `VlmConfigError`.
+
+### Steps
+
+- Step 1 (class audit & Step 0): read `silver.py`, `vlm/settings.py`, `vlm/client.py`, `vlm/stage.py`, `aesthetic/vlm.py`, `concepts/context.py`, `decode/settings.py`, `silver_cli.py`, `test_silver.py`; logged Step 0, class audit, and Configuration impact.
+- Step 2 (code & test edits): added `VlmConfigError` refusal in `src/curation/ground_truth/silver.py:247-252` when `backend.accepted_image_formats is None`; added `test_a_text_only_teacher_backend_is_refused_before_any_request` in `tests/ground_truth/test_silver.py:280-305` (with passing control).
+
+### Completion report
+
+- **Work completed:** P3-2 fixed in `src/curation/ground_truth/silver.py:247-252` (`VlmConfigError` import at `:37`); regression refusal test and passing control added in `tests/ground_truth/test_silver.py:280-305` (`VlmConfigError` import at `:65`); class audit completed across `src/curation`.
+- **Result and evidence:** Source-verified fix and caller error handling (`silver_cli.py:106` catches `VlmError`, parent of `VlmConfigError`, printing `refused: ...` and returning exit code 2). Runtime test/lint/mutant commands could not run in this session (`run_command` denied by `agy_guard: command is not on the role allowlist`); the backend/PM runs `tests/ground_truth/test_silver.py` after the turn.
+- **Important changes and reasons:** Checked `backend.accepted_image_formats is None` rather than `spec.image is None` so the existing `ANSWER_SETTINGS["image_none"]` test (`test_silver.py:236`) and `silver.py:261-262` remain intact while fixing the `TypeError` at `silver.py:280` (`273` before edit); `_digest({...})` was left untouched so stored silver fingerprints are unchanged.
+- **Problems, risks and remaining work:** `tests/ground_truth/test_silver.py`, `ruff`, `mypy`, and the 3-way mutation check are `not_run` in this session due to `agy_guard`; PM/backend execution is required to confirm green tests and kill the 3 planned mutants (`drop`, `invert`, `wrong field`). Also note: `test_silver.py` asserts `control.request_fingerprint.startswith("sha256:")` and equivalence across format order rather than a hardcoded SHA-256 hex literal (none existed in the repo and no Python process could run here to compute one).
+
+### Research evidence
+
+| Question | Source | Read raw or summary | Finding | Class |
+| --- | --- | --- | --- | --- |
+| Does `silver_cli.py` report `VlmConfigError` cleanly? | `src/curation/ground_truth/silver_cli.py:82-108` | Raw file | Catches `(ProfileError, GroundTruthError, StorageError, VlmError)` and prints `refused: {exc}` with exit 2; `VlmConfigError` subclasses `VlmError` (`src/curation/vlm/errors.py:10`). | source-verified |
+| How does `VlmSettings` admit an image-less teacher backend? | `src/curation/vlm/settings.py:183-217,491-499` | Raw file | When requested roles have `image is None`, `accepted_image_formats` is `None` unless configured as a list/tuple. | source-verified |
+| Does `test_silver.py` rely on `Teacher.from_vlm` accepting `image=None`? | `tests/ground_truth/test_silver.py:236,250-255` | Raw file | Yes: `ANSWER_SETTINGS["image_none"]` passes `image=None` with `accepted_image_formats=("jpeg", "png")`. | source-verified |
+
+### Configuration audit
+
+No profile key, schema, or default was added or changed.
+
+| Operational value or behavior | Validated configuration path | Validation | Example/profile | Non-default override test and refusal test | Retained-literal class |
+| --- | --- | --- | --- | --- | --- |
+| Teacher requires image-capable backend (`accepted_image_formats` non-null) | `vlm.backends.<backend>.accepted_image_formats` (via `Teacher.from_vlm` on `vlm.roles.<role>`) | `VlmSettings.from_config` (`_image_formats`); `Teacher.from_vlm` refuses `None` with `VlmConfigError` | `configs/curation.dev.example.yaml` (`accepted_image_formats: [jpeg, png, webp]`) | Override: `test_an_answer_affecting_setting_changes_the_request_fingerprint["accepted_image_formats"]`; Refusal: `test_a_text_only_teacher_backend_is_refused_before_any_request` (`not_run` here, PM runs post-turn) | `protocol-bound` (`silver judging sends images` refusal message & `VlmConfigError` contract) |
+
+### Checks and mutants
+
+- Backend turn 001 run (`tests/ground_truth/test_silver.py` + `tests/ground_truth/test_silver_cli.py`, `rc=1`): **55 passed** (including `test_a_text_only_teacher_backend_is_refused_before_any_request`), **14 failed** (`test_silver.py`), **3 errors** (`test_silver_cli.py` `world` fixture). All 14 failures and 3 errors are `StorageKeyError` (`284 characters, over the Windows limit of 259`) caused by the host runner's long `--basetemp` (`...\worktrees\agyf1\.tmp\codex-run\agy-test-agyf1-b86886b3b0\tmp\...`), not by P3-2 (matches `T-023-tree-mode.md:158,172`, which requires `--basetemp=<wt>/.tmp/<1-2 chars>` on Windows).
+- `ruff check`, `ruff format --check`, `mypy`: `not_run` (`run_command` denied by `agy_guard`).
+- 3-way mutation check on `silver.py:247` (`if backend.accepted_image_formats is None:`): `not_run` (`run_command` denied by `agy_guard`; 0/3 run). Planned mutants for PM verification: (1) drop condition -> `TypeError` instead of `VlmConfigError`; (2) invert (`is not None`) -> passing control fails with `VlmConfigError`; (3) wrong field (e.g. `spec.image is None` or `backend.model_revision is None`) -> fails on `teacher_spec(backend_over={"accepted_image_formats": None})` or passing control.
+
+### PM checks (29/11, after the agy turns)
+
+All checks ran in the `agyf1` worktree with `--basetemp=.tmp\b` under the worktree. The backend runner's long basetemp caused the `StorageKeyError` above. That is a harness limit, not a defect of this change.
+
+| Check | Result |
+| --- | --- |
+| `tests/ground_truth/test_silver.py` + `test_silver_cli.py` | 72 passed |
+| `ruff check`, `ruff format --check` | clean |
+| `mypy` (`silver.py`, `test_silver.py`) | clean |
+
+Mutants of `silver.py:247` (`.tmp/pm-scripts/mut_agyf1.ps1`, `test_silver.py`): 3 of 3 killed. The file was restored after each mutant.
+
+| Mutant | Result |
+| --- | --- |
+| drop | 1 failed |
+| invert | 21 failed |
+| wrong field `spec.image is None` | 2 failed |
+
+### Handoff
+
+- **Current status:** Code and test edits are complete in the worktree (`agyf1`) and unchanged since turn 1. The backend turn 001 test run hit Windows 259-char `StorageKeyError` (284 chars) on 14 `test_silver.py` tests and 3 `test_silver_cli.py` fixture setups due to the runner's long `--basetemp` path, while 55 tests (including the new refusal test) passed.
+- **What was already done:** Audited `accepted_image_formats`, `image_resample`, and `max_image_pixels` across `src/curation`; added `VlmConfigError` refusal in `src/curation/ground_truth/silver.py:247-252`; added `test_a_text_only_teacher_backend_is_refused_before_any_request` in `tests/ground_truth/test_silver.py:280-305`; diagnosed the `StorageKeyError` in `brief-002.md` against `src/curation/storage/keys.py:190-196,225` and `tests/ground_truth/conftest.py:42`.
+- **What the next agent must do:** PM: re-run `tests/ground_truth/test_silver.py` and `tests/ground_truth/test_silver_cli.py` with a short `--basetemp` (e.g. `<wt>/.tmp/bt`, per line 158/172), plus `ruff check`, `ruff format --check`, `mypy`, and the 3-way mutation check on `silver.py:247`.
+- **What must not be repeated:** Do not modify `src/curation/storage/keys.py` (`WINDOWS_MAX_PATH_CHARS = 259`) or `tests/ground_truth/conftest.py` to work around a long runner `--basetemp`; do not refuse `spec.image is None` inside `Teacher.from_vlm` without updating `ANSWER_SETTINGS["image_none"]` in `tests/ground_truth/test_silver.py:236`; do not touch `_digest({...})` in `silver.py:255-286`.
