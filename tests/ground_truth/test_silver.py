@@ -62,6 +62,7 @@ from curation.ground_truth.silver_tables import CHECK_FILE, CHECK_SCHEMA, RUN_FI
 from curation.review.export import BATCH_FILE, read_parquet
 from curation.review.settings import ReviewSettings
 from curation.storage import Storage
+from curation.vlm.errors import VlmConfigError
 
 SCHEMA_PATH = Path(__file__).resolve().parents[2] / "contracts" / "schemas" / "teacher_label.v0.schema.json"
 
@@ -274,6 +275,34 @@ def test_a_setting_the_answer_does_not_depend_on_keeps_the_request_fingerprint()
         teacher_spec(sampling={"seed": 1, "temperature": 0.0}), "teacher"
     )  # the order of keys is not content
     assert nested.request_fingerprint == base.request_fingerprint
+
+
+def test_a_text_only_teacher_backend_is_refused_before_any_request(store: Storage) -> None:
+    spec = teacher_spec(
+        image=None,
+        backend="text_only",
+        backend_over={"name": "text_only", "accepted_image_formats": None},
+    )
+    spec.roles["alt_teacher"] = spec.roles.pop("teacher")
+    spec.backends["text_only"] = spec.backends.pop("b")
+    client = DeadClient()
+    with pytest.raises(VlmConfigError) as exc_info:
+        teacher = Teacher.from_vlm(spec, "alt_teacher")
+        run(store, client, n=1, teacher=teacher)
+    message = str(exc_info.value)
+    assert "alt_teacher" in message and "text_only" in message
+    assert store.read_state("silver", _final_shard("s1")) is None
+    # Also refused when spec.image is set on a backend without accepted_image_formats.
+    with pytest.raises(VlmConfigError) as exc_only_backend:
+        Teacher.from_vlm(teacher_spec(backend_over={"accepted_image_formats": None}), "teacher")
+    assert "teacher" in str(exc_only_backend.value) and "'b'" in str(exc_only_backend.value)
+    # Passing control: an image-capable backend keeps the exact request fingerprint of the fixture.
+    control = Teacher.from_vlm(teacher_spec(), "teacher")
+    equivalent = Teacher.from_vlm(
+        teacher_spec(backend_over={"accepted_image_formats": ("png", "jpeg")}), "teacher"
+    )
+    assert control.request_fingerprint.startswith("sha256:")
+    assert control.request_fingerprint == equivalent.request_fingerprint
 
 
 # ---- candidates ----------------------------------------------------------------------------------------------------

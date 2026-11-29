@@ -34,6 +34,7 @@ import pyarrow as pa
 
 from curation.profile.families import warn_unmapped
 from curation.storage import Storage, shard_id_for
+from curation.vlm.errors import VlmConfigError
 from curation.vlm.types import OK, REFUSED, Outcome, VlmRequest
 
 from .build import listed_key, read_rows
@@ -243,6 +244,12 @@ class Teacher:
         if spec.reasoning.get("mode") != "off":
             raise SilverError(f"{where}.reasoning.mode must be off for the teacher (R-006)")
         backend = settings.backends[spec.backend]
+        if backend.accepted_image_formats is None:
+            raise VlmConfigError(
+                f"{where} uses backend {spec.backend!r} without "
+                f"vlm.backends.{spec.backend}.accepted_image_formats: silver judging sends images, "
+                "so configure an image-capable teacher backend"
+            )
         # the fields the S7 client hashes into a request (`vlm/client.py` `_hash_doc`) plus the image limits and the
         # thinking-off wire form it applies; endpoints, timeouts, retries and concurrency do not change an answer
         fingerprint = _digest(
