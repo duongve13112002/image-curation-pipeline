@@ -381,12 +381,17 @@ def test_displaced_parent_does_not_block_related_candidate() -> None:
 
 
 def test_concept_cycle_hidden_by_same_returns() -> None:
+    import os
     import subprocess
     import sys
 
+    root = Path(__file__).resolve().parents[2]
+    env = os.environ.copy()
+    paths = [str(root / "src"), str(root / "tests" / "decision")]
+    if env.get("PYTHONPATH"):
+        paths.append(env["PYTHONPATH"])
+    env["PYTHONPATH"] = os.pathsep.join(paths)
     code = """
-import sys
-sys.path.insert(0, 'tests/decision')
 from test_s8_policy import facts, ok, route, ask, policy
 from curation.concepts.tree.relations import Decision
 from curation.decision import decide
@@ -413,7 +418,9 @@ else:
     raise AssertionError('cyclic provider must fail clearly')
 """
     try:
-        completed = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=10)
+        completed = subprocess.run(
+            [sys.executable, "-c", code], cwd=root, env=env, capture_output=True, text=True, timeout=10
+        )
     except subprocess.TimeoutExpired:
         pytest.fail("concept cycle did not terminate within 10 seconds")
     assert completed.returncode == 0, completed.stderr

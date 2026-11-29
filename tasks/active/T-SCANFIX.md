@@ -1,5 +1,17 @@
 # Agent Task and Configuration Audit Template
 
+## Post-merge fix
+
+### Step 0
+- Unknowns: subprocess imports depend on inherited paths and working directory; the shared test slot may delay verification. No questions: the brief specifies the correction.
+- Plan: give the child an explicit checkout-root working directory and import environment, audit related tests, then run the policy test from a different directory with `PYTHONPATH` removed and run static checks. In progress: test fix. The failure blocks the requested test suite and is a must-fix (R-001/R-015, decision 613).
+- Configuration impact: none; test-only change, no runtime, profile, schema or settings changes. Research: `pyproject.toml` declares pytest `pythonpath = ["src"]`; the child does not inherit pytest's in-process `sys.path`. Scoped search of all `tests/decision`, `tests/flags` and `tests/concepts` Python files found this one subprocess invocation and no other new subprocess test.
+- Fix: derive checkout root from `__file__`, set the child `cwd`, and prepend checkout `src` and `tests/decision` to its copied environment's `PYTHONPATH`, preserving any existing value. The ten-second subprocess timeout is unchanged.
+- Unit verification: 94 passed in 4.51s through `python -B tools/agent-workflow/test_slot.py -- python -B .tmp/scfxpost/run.py` (both interpreters the brief's project venv). The temporary wrapper asserted that `PYTHONPATH` was absent, changed cwd to `tests/decision`, and invoked pytest via `runpy` with `test_s8_policy.py -p no:cacheprovider -q -rf --basetemp=<checkout>/.tmp/b`; it was removed after the run. The limiter ran from the checkout root. Package import origin was separately asserted at checkout `src/curation/__init__.py` before clearing the environment. Recorded pytest PID 78340 and limiter PID 66316 exited.
+- Static checks: Ruff `All checks passed!`; `ruff format --check` `1 file already formatted`; mypy `Success: no issues found in 1 source file`; scoped `git diff --check` passed. Git status: modified task file and `tests/decision/test_s8_policy.py`; no commit.
+- **Configuration audit:** no runtime/configuration change or retained runtime literals. **not_run:** config sweep, profile importers, profile key-effect and digest pins (test-only scope); GPU, paid calls and `apply --execute` (prohibited). Existing previous-turn `.tmp/b` and scratch cleanup limitation remains; this turn's wrapper was deleted.
+- **Current status:** REVIEWING. **What was already done:** fix, scoped subprocess audit, 94-pass environment-independent run and static checks. **What the next agent must do:** review and integrate. **What must not be repeated:** assume pytest's in-process `sys.path` is inherited by subprocesses or access denied scratch targets.
+
 ## Review 3 (Claude, delta)
 
 - P1 `src/curation/decision/policy.py:447-459`: `_compose` does not terminate on `cycle_same`: source `a`, four concepts, user-decided 0 parent 1, 1 parent 2, 2 parent 0, and 3 `same` as each of 0/1/2; own 0, confirmed candidates 1/2. Reviewer probe timed out at 30 seconds (exit 124), with parents 0->[2], 1->[0], 2->[1]. `find_contradictions` skips intra-same-class edges in the class-level cycle graph and reports `same_conflict`; `RelationGraph._gives_constraint` retains user-decided labels in that conflict, so a concept-level cycle survives. The plain cycle without `same` is flagged and does not hang. The property generator lacked `same` and source mixes.
@@ -428,8 +440,8 @@ Broad suite (instructed), GPU, paid calls, `apply --execute`, main-checkout comp
 
 ## Worker completion
 
-- [x] Changes: Suppressed effective concept-level parent cycles, added a bounded selection guard, expanded properties and regressions, and updated S3/S8 documentation.
-- [x] Checks: Red timed out at test line 407 on 234eedda; green union 1,712 passed; three scratch mutants killed; Ruff, format, mypy and scoped diff check passed.
-- [x] Cleanup: All recorded process IDs exited. Scratch and `.tmp/b` remain because prior cleanup was rejected and an access-denied item pre-existed.
-- [x] Remaining: Independent delta review and authorized scratch cleanup; no profile or schema changes.
+- [x] Changes: Made the cycle test's child process use explicit checkout-root paths and working directory; no other new test subprocesses found.
+- [x] Checks: With `PYTHONPATH` absent and pytest cwd at `tests/decision`, 94 policy tests passed through the limiter. Ruff, format, mypy and scoped diff check passed.
+- [x] Cleanup: Both recorded processes exited; this turn's temporary wrapper was deleted. Earlier scratch and `.tmp/b` limits remain documented.
+- [x] Remaining: Independent review and integration; conditional config/pin suites were not needed for a test-only change.
 
