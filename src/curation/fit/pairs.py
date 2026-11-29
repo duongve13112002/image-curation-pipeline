@@ -121,7 +121,7 @@ def production_concept_label(keywords: Sequence[str], truth: ImageTruth, *, own:
         return None
     if truth.outcome == "no_match":
         return False
-    if truth.outcome == "keep" or "no_match" in truth.forbidden or set(keywords) <= truth.present:
+    if set(keywords) <= truth.present:
         return True
     return None
 

@@ -25,12 +25,14 @@ from curation.vlm.chunk_sets import (
 from .cal_settings import CalSettings
 from .errors import FitInputError
 from .inputs import (
+    STATUS_OK,
     ScenarioRows,
     _read_files,
     content_splits,
     embedding_identity,
     files_by_occurrence,
     one_build,
+    production_representatives,
 )
 from .label_exclusions import VlmLabelExclusions
 from .pairs import (
@@ -347,6 +349,13 @@ def load_cal_inputs(
     one_build({sid: loaded[sid].scenario for sid in live})
     files = {sid: _read_files(store, sid) for sid in live}
     content_splits([ScenarioRows(sid, kinds[sid], loaded[sid].labels, files[sid]) for sid in live])
+    representatives = (
+        production_representatives(
+            [ScenarioRows(sid, kinds[sid], loaded[sid].labels, files[sid]) for sid in live]
+        )
+        if production
+        else {}
+    )
     truth: dict[str, dict[str, ImageTruth]] = {}
     info: dict[str, Any] = {
         "scenarios": {sid: kinds[sid] for sid in scenario_ids},
@@ -360,6 +369,27 @@ def load_cal_inputs(
         truth[sid], counts = truth_of(
             sid, loaded[sid].labels, files[sid], **({"production": True} if production else {})
         )
+        if production:
+            by_occ = files_by_occurrence(files[sid])
+            excluded = 0
+            for row in loaded[sid].labels:
+                occ = row["occurrence_id"]
+                key = (occ["source_id"], occ["relative_path"])
+                file = by_occ.get(key)
+                if (
+                    file is not None
+                    and file.get("status") == STATUS_OK
+                    and file.get("content_id") is not None
+                ):
+                    if representatives.get(file["content_id"]) != key:
+                        excluded += 1
+            truth[sid] = {
+                content: item
+                for content, item in truth[sid].items()
+                if representatives.get(content, (None, None))[0] == sid
+            }
+            if excluded:
+                counts["duplicate_excluded"] = excluded
         info["calibration"]["truth"][sid] = counts
     data = CalData(info=info)
     data.folders = {(sid, content): item.folder for sid in live for content, item in truth[sid].items()}

@@ -157,6 +157,33 @@ def test_production_router_pairs_use_only_explicit_own_concept(
     assert [(pair.ordinal, pair.label) for pair in pairs] == ([] if expected is None else [(0, expected)])
 
 
+@pytest.mark.parametrize("tags", [[], ["cat"]])
+@pytest.mark.parametrize("kind", ["router", "vlm"])
+def test_production_keep_without_own_tags_is_excluded(tags: list[str], kind: str) -> None:
+    label = {**_label("a", tags), "expected_outcome": "keep", "forbidden_outcomes": []}
+    truth, _ = truth_of("s", [label], [_file("a", "c1")], production=True)
+    pairs, _ = router_pairs(
+        "s",
+        truth,
+        concept_rows(),
+        [score_row("c1")],
+        [],
+        features=["rank_fraction", "z", "margin", "proto_cos", "is_own"],
+        keyword_features=["rank_fraction", "z", "is_own"],
+        top_k=2,
+        n_keyword_texts=8,
+    )
+    rows, _ = vlm_rows(
+        [_kcall("own", "c1")],
+        {"s": truth},
+        {("s", 0): ("dog",)},
+        ROLES,
+        GROUPS,
+        folders_of={("s", 0): "dogs"},
+    )
+    assert not (pairs if kind == "router" else rows)
+
+
 def test_production_router_excludes_unknown_keyword() -> None:
     label = {**_label("a", [], unknown=["dog"]), "expected_outcome": "keep", "forbidden_outcomes": []}
     truth, _ = truth_of("s", [label], [_file("a", "c1")], production=True)
@@ -202,7 +229,7 @@ def test_production_contradictory_truth_is_never_labelled() -> None:
 
 @pytest.mark.parametrize(
     ("outcome", "forbidden", "expected"),
-    [("reject", ["no_match"], True), ("reject", ["keep"], None), (None, ["no_match"], None)],
+    [("reject", ["no_match"], None), ("reject", ["keep"], None), (None, ["no_match"], None)],
 )
 def test_production_forbidden_outcomes_are_explicit(
     outcome: str | None, forbidden: list[str], expected: bool | None

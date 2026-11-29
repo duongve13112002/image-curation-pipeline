@@ -1,5 +1,62 @@
 # T-022P Production-origin fit — Step 0 design
 
+## Review 3 (Claude, delta)
+
+PASS, static review; probes `not_run` because the slot was busy. P3: technical fit counts duplicate kept occurrences twice, contrary to user decision 628. P3: `production_concept_label` treats `keep` as own-concept positive even when only other tags were labelled, contrary to decision 625. P3 accepted limit: the loader checks flat provenance digests, not the triples; this is within the unsigned-record limit of decision 621.
+
+## Fix round 2
+
+### Step 0
+
+- **Unknowns:** Representative selection across duplicate occurrences and scenarios; every label input's use of content identity; calibration-path fixtures and dev digest stability.
+- **Questions:** None blocking; decision 628 requires retaining occurrence labels but fitting only the content representative, and decision 625 requires explicit own-keyword evidence.
+- **Plan:** (1) In progress: audit input joins and add red-first synthetic tests. (2) Apply the two label-path fixes and decision note. (3) Run one background red/green/mutant script, static checks and the configuration audit.
+- **Finish line:** Duplicate kept content contributes once; unsupported own-concept pairs are excluded in router, VLM and calibration; requested checks and dev overlay hash are recorded.
+
+### Configuration impact
+
+No new profile, model, provider, path, resource, concurrency, device, inference, timeout or lifecycle setting is introduced. Existing production manifest labels, decoded content identity, split and fit result counts are protocol inputs; audit their overrides and refusal/exclusion tests. Retained literals are protocol-bound or test-only; the contract is unchanged.
+
+### Research evidence and class audit
+
+The v1 contract describes `expected_outcome` and `expected_tags` separately and states that tags can be empty; it does not define `keep` or an empty tag list as implicit folder-keyword support. `truth_of` keys calibration truth by `content_id` and drops conflicting labels; `folder_items` keys each folder's scores by content and `dup_data` uses content sets, while `gold_images` currently appends each qualifying occurrence. Production does not use external silver or benchmark label sources. Folder-level metadata and cross-scenario identity are being audited for duplicate effects before the fix.
+
+**Progress 1:** The red tests and one red/green/mutant background script are started through the shared limiter; the worktree import origin is verified. Audit: `load_inputs` invokes `gold_images` separately per scenario; `folder_items` uses content-keyed ranks within each folder, but the same content can still appear in multiple folders; `load_cal_inputs` builds truth per scenario and concatenates router rows, so the same content can recur across sources. Production-only cross-source handling and folder representation need explicit coverage; dev construction scenarios intentionally replicate rows and must preserve their existing behavior. The duplicated production label class is a must-fix under decision 628; unsupported own-concept positives are a must-fix under decision 625.
+
+**Progress 2:** Red at `a9fe01b8`: `test_gold_images_counts_kept_duplicate_content_once` failed at `test_fit_inputs.py:36` (`2 != 1`); `test_production_keep_without_own_tags_is_excluded` failed at `test_fit_cal_fits.py:169` for both empty and other tags. The calibration test initially failed on a missing candidate in its S3 double, not the target assertion; the fixture was corrected and its permitted focused red rerun also separates router and VLM assertions. Added tests for stable cross-source identity and production folder-health exclusion. The corrected rerun is queued separately; this is a deviation from one background invocation, limited to the brief's allowed corrected-test rerun.
+
+**Progress 3:** The corrected red run failed as intended: router and VLM cases at `test_fit_cal_fits.py:174` (empty and `cat` tags) and calibration at `test_fit_keyword_labels.py:432` (one unsupported positive). Implemented deterministic production representatives across technical, folder-health and calibration inputs and explicit own-keyword positives; updated decision 628. Ruff `All checks passed!`; format `6 files already formatted`; mypy `Success: no issues found in 6 source files`. Source inspection found four additional outside-suite importers of the newly affected `cal_inputs.py` (`tests/vlm/test_t032_d1_bind.py`, `test_vlmcal_fix1.py`, `test_vlmcal_fix2.py`, `test_vlmfitext.py`) after the background script had started; its fixed green argument list omitted them, so their execution remains outstanding unless included in a subsequent check.
+
+**Progress 4:** The green batch reached 76% at the first scheduled log check. The same background script will run the three scratch-copy mutants when the batch exits; no runtime or test file has changed during the batch.
+
+**Progress 5:** Unit/synthetic green batch: `2453 passed, 4 skipped in 697.73s`; M1 duplicate-content guard, M2 unsupported-positive guard and M3 supported-positive guard were killed (each scratch import origin and failure is in `.tmp/pfitf/run4.log`). The corrected red fixture run is in `.tmp/pfitf/redfix4.log`. Both owned processes exited and waited for their children. Round-2 scratch copies, runners and mypy cache were removed with link-safe targeted cleanup; cited logs remain. The four outside-suite `cal_inputs.py` importers remain `not_run` because the sole green command omitted them; no second green run was authorized. The dev overlay SHA-256 remains `1b74e25198989c328486f9abde6a1e88f48994636cfbb4556882501134a491e5`.
+
+### Configuration audit — round 2
+
+| Behavior | Validated input | Validation and example | Override and refusal/exclusion evidence | Literal class |
+|---|---|---|---|---|
+| Technical fit occurrence selection | Manifest labels and decoded content IDs; no profile key | Stable decoded source/path representative; `contracts/production-provenance.md` | `test_gold_images_counts_kept_duplicate_content_once`, `test_production_technical_fit_does_not_promote_nonrepresentative_keep` passed; M1 killed | protocol-bound |
+| Folder-health and calibration representative | Production scenario identity and decoded content IDs | Shared representative map; conflicting truth remains excluded | `test_production_representatives_use_one_stable_occurrence_across_sources`, `test_production_folder_health_excludes_nonrepresentative_content`, `test_production_calibration_excludes_cross_source_duplicate` passed | protocol-bound |
+| Own-concept labels | Manifest outcome, known and expected tags | Explicit own keywords, or explicit `no_match` negative; contract unchanged | `test_production_keep_without_own_tags_is_excluded`, `test_production_calibration_excludes_keep_without_own_tags`, `test_production_supported_tags_label_the_own_concept` passed; M2 and M3 killed | protocol-bound |
+
+No new model, provider, profile, threshold, endpoint, path, resource, worker or lifecycle choice is introduced. All new source literals are existing protocol fields or evidence count names; tests contain test-only values. Config sweep and profile importer sweep are not triggered because no contract, schema, example or profile changed. The accepted unsigned-evidence limit and initial recheck limit remain unchanged. The audit is incomplete for the four outside-suite importers named in progress 3, which were omitted from the required green command.
+
+### Completion report — round 2
+
+- **Work completed:** Production technical and folder-health inputs and calibration use stable decoded-content representatives; own-concept positives require explicit own keywords. Scenario labels remain unchanged; decision 628 is recorded in `docs/implementation-notes.md`.
+- **Result and evidence:** The green command in `.tmp/pfitf/run4.log` ran `tests/fit`, `tests/ground_truth`, outside direct importers selected before the additional audit and `tests/dedup/test_crop_off_path_pins.py` through `test_slot.py`: `2453 passed, 4 skipped`; 3/3 mutants killed. The corrected red run used the same limiter and is in `.tmp/pfitf/redfix4.log`. All evidence is synthetic unit/integration.
+- **Static checks:** Ruff `All checks passed!`; `ruff format --check` `6 files already formatted`; mypy `Success: no issues found in 6 source files`.
+- **Problems and remaining:** The four `cal_inputs.py` outside-suite importers in progress 3 are `not_run`; the one-green-run constraint precludes a further green invocation in this task. Unsigned evidence, unverified triples at load, no immediate pre-overlay source recheck and free-text labeller attestation remain accepted limits. No GPU, paid call, network, user data or apply execution. No commit.
+
+### Handoff — round 2
+
+- **Current status:** TESTING; requested importer coverage remains incomplete.
+- **What was already done:** Red tests, representative and label fixes, green batch, three mutants, static checks and dev overlay digest are recorded above.
+- **What the next agent must do:** Run the four omitted outside-suite importers under the limiter and review the delta, then close the audit only with that evidence.
+- **What must not be repeated:** Do not infer positive own-concept labels from `keep`, count nonrepresentative duplicates as negatives, or rerun unchanged green suites.
+
+Accepted limit: the profile loader validates flat provenance digests, not the new triples; the evidence record is unsigned and does not prevent deliberate forgery (decision 621).
+
 ## Review 1 (Claude)
 
 Scope: `git diff 66017e0c..bc456d3c -- src contracts configs docs tests` (committed bytes, branch `pfit`). Read-only; no Git write; `cal_inputs.py` composition left to the parallel worker. R-IDs: R-001, R-004, R-006, R-007, R-031, R-040; decisions 619, 621, 625, 613.
@@ -159,10 +216,10 @@ No model, endpoint, device, resource, worker, inference, timeout or lifecycle se
 
 ## Worker completion
 
-- [x] Changes: Turn 3 changed only this task record; the prior round's scoped implementation and tests remain in the Git diff.
-- [x] Checks: Supplementary batch `2735 passed`; previous batch `1 failed, 2338 passed, 4 skipped`, corrected fixture `1 passed`, four mutants killed. Changed tests: Ruff `All checks passed!`; format `6 files already formatted`; mypy `Success: no issues found in 6 source files`.
-- [x] Cleanup: All owned processes completed. The mypy cache and runner files were removed; prior guard-refused M1/M2/M3/M6 scratch and cited logs remain. No commit.
-- [x] Remaining: Independent review and owner cleanup of guard-refused scratch; excluded test files remain `not_run`, with individual-name enumeration blocked by the shell guard. No GPU, paid call or user data.
+- [x] Changes: Round 2 adds stable production content representatives and explicit own-keyword selection, tests, decision 628 and the task audit.
+- [x] Checks: Green `2453 passed, 4 skipped`; three mutants killed. Ruff `All checks passed!`; format `6 files already formatted`; mypy `Success: no issues found in 6 source files`; dev overlay hash unchanged.
+- [x] Cleanup: All owned processes completed; round-2 scratch copies, runners and mypy cache removed; cited logs and prior guard-refused scratch remain. No commit.
+- [x] Remaining: `tests/vlm/test_t032_d1_bind.py`, `test_vlmcal_fix1.py`, `test_vlmcal_fix2.py` and `test_vlmfitext.py` are `not_run`; the audit is incomplete and independent review remains. No GPU, paid call or user data.
 
 ## Turn 8: merge check
 

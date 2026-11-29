@@ -414,6 +414,88 @@ def _loaded(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
+def test_production_calibration_excludes_keep_without_own_tags(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from test_fit_cal_fits import concept_rows, score_row
+
+    from curation.fit import cal_inputs
+
+    _loaded(monkeypatch)
+    label = {
+        **_gold("dogs/1.jpg"),
+        "known_present_tags": [],
+        "expected_tags": ["cat"],
+        "expected_outcome": "keep",
+        "forbidden_outcomes": [],
+    }
+    scenario = SimpleNamespace(
+        scenario={"kind": "gold_baseline", "skipped_reason": None, "gold_fingerprint": "g"}, labels=[label]
+    )
+    monkeypatch.setattr(cal_inputs, "_scenarios", lambda *args: {"s": scenario})
+    monkeypatch.setattr(
+        cal_inputs, "_s3_tables", lambda *args: (concept_rows(), [score_row("c1")], [], 2, "emb")
+    )
+    data = cal_inputs.load_cal_inputs(
+        None, _Config(), Path("."), ["s"], cal_settings(vlm=False), router=True, vlm=False, production=True
+    )
+    assert not data.pairs
+
+
+def test_production_calibration_excludes_cross_source_duplicate(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from test_fit_cal_fits import concept_rows, score_row
+
+    from curation.fit import cal_inputs
+
+    _loaded(monkeypatch)
+
+    def scenario(sid: str) -> Any:
+        label = {
+            **_gold("dogs/1.jpg"),
+            "occurrence_id": {"source_id": sid, "relative_path": "dogs/1.jpg"},
+            "known_present_tags": ["dog"],
+            "expected_tags": ["dog"],
+            "expected_outcome": "keep",
+            "forbidden_outcomes": [],
+        }
+        return SimpleNamespace(
+            scenario={"kind": "gold_baseline", "skipped_reason": None, "gold_fingerprint": "g"},
+            labels=[label],
+        )
+
+    monkeypatch.setattr(cal_inputs, "_scenarios", lambda *args: {"s": scenario("s"), "a": scenario("a")})
+    monkeypatch.setattr(
+        cal_inputs,
+        "_read_files",
+        lambda store, sid: [
+            {
+                "source_id": sid,
+                "relative_path": "dogs/1.jpg",
+                "folder": "dogs",
+                "content_id": "c1",
+                "status": "ok",
+            }
+        ],
+    )
+    monkeypatch.setattr(
+        cal_inputs, "_s3_tables", lambda *args: (concept_rows(), [score_row("c1")], [], 2, "emb")
+    )
+    data = cal_inputs.load_cal_inputs(
+        None,
+        _Config(),
+        Path("."),
+        ["s", "a"],
+        cal_settings(vlm=False),
+        router=True,
+        vlm=False,
+        production=True,
+    )
+    assert [row.scenario for row in data.pairs or []] == ["a"]
+    assert data.info["calibration"]["truth"]["s"]["duplicate_excluded"] == 1
+
+
 def _kw_labels(model: str = "sonnet", source: str = "s") -> Any:
     from curation.ground_truth.keyword_agent_labels import KeywordLabels
 

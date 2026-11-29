@@ -8,6 +8,8 @@ Decisions, deviations, assumptions, tradeoffs, rejected alternatives and risks, 
 
 **Decision 625 (user, option A):** Production router and VLM calibration use only explicitly labelled occurrence/concept pairs from the manifest; unlabelled and unknown pairs do not become construction negatives. Insufficient evidence leaves the existing sentinel in place. Silver and benchmark inputs do not establish production origin.
 
+**Decision 628 (user):** A byte-duplicate occurrence retains its `keep` label in the production scenario table; fit inputs use one deterministic representative per content and exclude other occurrences without turning them into negatives.
+
 ## 2026-11-29 T-R031GAP: S5 and S7 freshness
 
 - Eager S8 validates the committed S5 flags and representative election using S5's current-input predicate. S7 records the routing identity on its extent and chunks; S8 and fit refuse an absent or mismatched identity (R-031, R-001, R-002).
