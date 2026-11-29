@@ -56,6 +56,12 @@ None: only documentation citations and test ordering change; no runtime configur
 - What the next agent must do: PM runs setup check and setup-project tests with the necessary access, then reviews and integrates.
 - What must not be repeated: do not retry denied filesystem or PID operations in this sandbox, change runtime code without proving a product defect, or track ignored evidence.
 
+## PM verification and review
+
+- PM: `tools/agent-workflow/tests/test_setup_project.py` 12 passed in worktree `cifx` (no `runs/` there, as on CI), 30/11 01:5x.
+- Review 1 (Claude Sonnet, high, `318c7dea..04be94a9`): PASS, no P0-P3. The wrapped `acknowledge` keeps the named scenario (body ended before the third press is read, caught at the seal, `EXIT_FORCED`); no deadlock (bounded by `WAIT_S`); `_force` with a live body stays covered by `test_r6_2` and `tests/cli/test_curate_fix7.py:164-186`; no other test exposed. Doc: 65 lines compared, 0 unexplained text changes, no link into `runs/` left. Probes: `tests/cli/test_curate_fix6.py` 10 passed, 1 skipped (Windows only).
+- Merged into main as `23a3bade`. Status: DONE pending the CI rerun on main.
+
 ## Worker completion
 - [x] Changes: Test ordering, 21 documentation citations and this task report; no commit.
 - [x] Checks: CLI suite 267 passed, 1 skipped; 30/30 repeats; both mutants detected; Ruff, format and mypy passed. Setup checks deferred to PM due denied path.
