@@ -98,14 +98,14 @@ An unclassified runtime literal, ignored configured field, hidden material defau
 ## Evidence and scoped completion
 
 - Requirements: R-001, R-004, R-029, R-040. Source: decision rows in `tasks/DECISIONS_INDEX.md`, `evidence/final-config/proposal.md`, `tasks/active/T-PLANAUDIT-1129.md`, `tasks/active/T-VLMLOCAL.md:150`; all read raw at e54ab3fa. These are project records (documented).
-- Pointer `D:/Project_github/image-curation-pipeline/data/t-vlmlocal-haiku/work/exports/latest.json` content:
+- Pointer `data/t-vlmlocal-haiku/work/exports/latest.json` content:
 
 ```json
 {"attempt_id": "09efe1e945a54d50b6ce1fbb28b3cbf1", "files": {"exports/vl-hk-route-1/folder_src/manifest.parquet": {"sha256": "ca5379bf5f6a6275336ceb782a5ec01e04654a55a7a1bfbacd9e4e73f86a53f7", "size": 107655}, "exports/vl-hk-route-1/free_src/manifest.parquet": {"sha256": "af788797ada5f99fbc7c766a77a3f986135d497f55b605c4269db565b6a00d10", "size": 3610}, "exports/vl-hk-route-1/report.json": {"sha256": "c1fca1cd951a8a903251e953196076ab10eacb645d40667026194fef7e015f1a", "size": 9482}}, "format": "parquet", "input_digest": "sha256:31ac7c56c9275a27bae597930a0aa3ec77f02f4210d20aaffc18ea768725ff09", "layout": "exports_latest.v1", "manifests": {"folder_src": "exports/vl-hk-route-1/folder_src/manifest.parquet", "free_src": "exports/vl-hk-route-1/free_src/manifest.parquet"}, "report": "exports/vl-hk-route-1/report.json", "run_id": "vl-hk-route-1", "shard": "all", "stage": "export", "stage_hash": "sha256:bb69c8d39f4bc54960a7030039e8c65ec70a89427c16eed31ac026d74148f606"}
 ```
 
-- `D:/Project_github/image-curation-pipeline/data/t-vlmlocal-haiku/work/exports/vl-hk-route-1/folder_src/manifest.parquet`: 1126 rows; `relative_path`, `remove`, `tags` all present.
-- `D:/Project_github/image-curation-pipeline/data/t-vlmlocal-haiku/work/exports/vl-hk-route-1/free_src/manifest.parquet`: 1 row; all three columns present. Total 1127, difference from recorded 1127: 0.
+- `data/t-vlmlocal-haiku/work/exports/vl-hk-route-1/folder_src/manifest.parquet`: 1126 rows; `relative_path`, `remove`, `tags` all present.
+- `data/t-vlmlocal-haiku/work/exports/vl-hk-route-1/free_src/manifest.parquet`: 1 row; all three columns present. Total 1127, difference from recorded 1127: 0.
 - Guide already names `data_root/exports/latest.json` and its manifest in the outputs table; no smoke root added.
 - Validation: project Python `-B .tmp/t-runguide3/manifest_read.py` exited 0; first attempt failed because the script name `inspect.py` shadowed Python's standard module, corrected by renaming. `git diff --check -- docs/run-guide.md` exited 0. Added/touched link paths and anchors checked against existing files and headings.
 - `doc_budgets.py` absent; `tools/agent-workflow/doc_budgets.json` lists no budget for either changed file.
