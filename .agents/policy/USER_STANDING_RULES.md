@@ -41,3 +41,4 @@ S42 | Shared machine: max 3 agents per PM (Claude, Codex, Gemini together), one 
 S43 | Use the server to capacity: no serial requests or stage barriers; decode once; back off only on overload; no accuracy loss; prove equal to serial | decision 296 | remembered only
 S44 | Models: never add, drop, switch or turn off a pipeline model, or pick its tier, without asking the user | decision 306 | remembered only
 S45 | Numbers or nothing: every claim, decision, report and worker brief has measured numbers with source (record path, command output); no assumption shown as settled; else `unmeasured` + a planned measurement | decision 424 | remembered only
+S46 | Next-task list: one live file `.tmp/pm-state/next-tasks.md` holds every next task with owner and a deadline from `Get-Date`; update it at every wake and task change and give the user the tasks and deadlines | decision 649 | remembered only
