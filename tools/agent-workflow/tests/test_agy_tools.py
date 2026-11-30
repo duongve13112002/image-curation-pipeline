@@ -669,7 +669,7 @@ def test_agent_file_tamper_denies(tmp_path: Path) -> None:
     agent = w["ws"] / ".agents" / "agents"
     agent.mkdir()
     file = agent / "pm-agy-abcd.md"
-    file.write_text(ab.render_agent("pm-agy-abcd", ["read_file"]), encoding="utf-8")
+    file.write_text(ab.agent_text("pm-agy-abcd", ["read_file"]), encoding="utf-8")
     data = json.loads(w["policy_path"].read_text(encoding="utf-8"))
     data["agent"] = {"file": str(file), "sha256": g.hashlib.sha256(file.read_bytes()).hexdigest()}
     w["policy_path"].write_text(json.dumps(data), encoding="utf-8")
@@ -688,7 +688,7 @@ def role(**over: Any) -> dict[str, Any]:
     return base
 
 
-def test_role_validation_carries_grants() -> None:
+def test_role_validation_carries_grants(specs: None) -> None:
     allowed = ab.load_agy_config()["allowed_models"]
     r = role(web=web(), search=search())
     out = ab.validate_role("roles.x", r, allowed)
@@ -702,6 +702,33 @@ def test_role_without_grant_keys_is_refused(missing: str) -> None:
     del r[missing]
     with pytest.raises(SystemExit, match="exactly"):
         ab.validate_role("roles.x", r, allowed)
+
+
+@pytest.mark.parametrize(
+    ("part", "over", "tool"),
+    [
+        ("search", {"list_dir": True}, "list_dir"),
+        ("search", {"grep_search": True}, "grep_search"),
+        ("search", {"find_by_name": True}, "find_by_name"),
+        ("web", {"read_url": True}, "read_url"),
+    ],
+)
+def test_role_grant_of_an_unmeasured_tool_is_refused(
+    part: str, over: dict[str, Any], tool: str
+) -> None:
+    """Fix round 2 class audit: a profile can grant only a tool whose hook contract is measured (N225); the
+    production maps hold no search tool and no URL reader, so only `search_web` can be granted."""
+    allowed = ab.load_agy_config()["allowed_models"]
+    off = ab.OFF_GRANTS
+    grants_on = {"search": dict(off["search"]), "web": {**off["web"], "max_calls_per_turn": 1}}
+    grants_on[part].update(over)
+    if part == "web":
+        grants_on["web"]["url_hosts"] = {"mode": "allowlist", "hosts": ["docs.python.org"]}
+    with pytest.raises(SystemExit, match=f"unmeasured.*{tool}"):
+        ab.validate_role("roles.x", role(**grants_on), allowed)
+    only_search_web = {**grants_on["web"], "read_url": False, "search_web": True}
+    out = ab.validate_role("roles.x", role(search=off["search"], web=only_search_web), allowed)
+    assert out["web"]["search_web"] is True
 
 
 def test_web_with_command_prefixes_is_refused() -> None:
@@ -820,15 +847,166 @@ def test_view_tools_denied_everywhere() -> None:
     assert "view_file" not in g.TOOL_ARGS and "view_content_chunk" not in g.TOOL_ARGS
 
 
-def test_agent_frontmatter_is_exact() -> None:
-    text = ab.render_agent("pm-agy-ab12", ["read_file", "search_web"])
+def test_agent_frontmatter_is_exact(rec: Path) -> None:
+    text = ab.render_agent("pm-agy-ab12", ["read_file", "search_web"], rec, V)
     head = text.split("---")[1]
     assert re.findall(r"^([a-z_]+):", head, re.M) == ["name", "description", "tools"]
     for bad in (["invoke_subagent"], ["read_file", "read_file"], ["view_file"]):
         with pytest.raises(SystemExit):
-            ab.render_agent("pm-agy-ab12", bad)
+            ab.render_agent("pm-agy-ab12", bad, rec, V)
     with pytest.raises(SystemExit):
-        ab.render_agent("bad name", ["read_file"])
+        ab.render_agent("bad name", ["read_file"], rec, V)
+
+
+# the tools line of the agent M0 (a) rendered (`.tmp/agy-m0-0853/ws/.agents/agents/pm-agy-d06361cf.md`, main checkout)
+M0A_TOOLS = (
+    "read_file, write_file, edit_file, run_command, update_steps, list_dir, grep_search, find_by_name, view_file, "
+    "view_content_chunk, search_web, read_url_content"
+).split(", ")
+# the first line of M0 (a)'s stderr, verbatim (N225 row 6)
+M0A_STDERR = (
+    'error: failed to construct executor: failed to resolve components: unknown component: tool "view_content_chunk"'
+    " not found in registry\n"
+    'AGY_ERROR: {"short_error":"failed to construct executor: failed to resolve components: unknown component: tool '
+    '\\"view_content_chunk\\" not found in registry","status":"UNKNOWN","error_code":2,"code_kind":"grpc",'
+    '"retryable":false}\n'
+)
+
+
+@pytest.fixture
+def rec(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Labelled double of the M0 (b) record (the real one is Git-ignored, main checkout only): a file at
+    `AGENT_REGISTRY["record"]` below a fake main checkout, with the pin set to its SHA-256. Returns the root."""
+    import hashlib
+
+    root = tmp_path / "main"
+    path = root / ab.AGENT_REGISTRY["record"]
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"test-only M0 record double\n")
+    monkeypatch.setitem(
+        ab.AGENT_REGISTRY, "record_sha256", hashlib.sha256(path.read_bytes()).hexdigest()
+    )
+    return root
+
+
+V = "1.5.20"  # the registry's agy version (test_agent_registry_is_the_measured_record)
+
+
+def test_registry_record_is_verified(rec: Path, tmp_path: Path) -> None:
+    """Fix round 3 (evidence pins recorded but never checked): the pinned record must exist below the main
+    checkout as a plain single-link file whose SHA-256 equals the pin, for this agy version, before any render."""
+    ab.verify_agent_registry(rec, V)
+    path = rec / ab.AGENT_REGISTRY["record"]
+    with pytest.raises(SystemExit, match="1.5.20"):
+        ab.verify_agent_registry(rec, "1.5.21")
+    path.write_bytes(b"changed\n")
+    with pytest.raises(SystemExit, match="sha256"):
+        ab.verify_agent_registry(rec, V)
+    with pytest.raises(SystemExit, match="sha256"):
+        ab.render_agent("pm-agy-ab12", ["read_file"], rec, V)
+    path.unlink()
+    with pytest.raises(SystemExit, match="missing"):
+        ab.verify_agent_registry(rec, V)
+
+
+def test_registry_record_refuses_links(rec: Path, tmp_path: Path) -> None:
+    path = rec / ab.AGENT_REGISTRY["record"]
+    other = tmp_path / "other.txt"
+    os.link(path, other)  # a hard link: two names for the pinned bytes
+    with pytest.raises(SystemExit, match="plain single-link"):
+        ab.verify_agent_registry(rec, V)
+    other.unlink()
+    ab.verify_agent_registry(rec, V)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / path.name).write_bytes(path.read_bytes())
+    path.unlink()
+    path.parent.rmdir()
+    if not make_link(path.parent, outside):
+        pytest.skip("this platform refuses links")
+    with pytest.raises(SystemExit, match="link"):
+        ab.verify_agent_registry(rec, V)
+
+
+def test_custom_agent_capture_refuses_a_missing_record(tmp_path: Path) -> None:
+    """`capture_tools` on the custom agent refuses before the live gate, so no agy job and no scratch folder."""
+    root = tmp_path / "main"
+    root.mkdir()
+    with pytest.raises(SystemExit, match="missing"):
+        probe.capture_tools(tmp_path / "x", "m", 4, V, False, root=root)
+    assert not (tmp_path / "x").exists()
+
+
+def test_agent_registry_is_the_measured_record() -> None:
+    """Fix round 2: the renderer's names are exactly the tools with a hook record in M0 (b) on 1.5.20 (N225 row 5),
+    and they are the guard's measured contracts."""
+    reg = ab.AGENT_REGISTRY
+    assert reg["agy_version"] == "1.5.20" and re.fullmatch(r"[0-9a-f]{64}", reg["record_sha256"])
+    assert set(reg["tools"]) == set(g.TOOL_ARGS)
+    measured = "update_steps write_file edit_file run_command search_web read_file".split()
+    assert set(reg["tools"]) == set(measured)
+
+
+def test_renderer_refuses_the_m0_failure_shape(rec: Path) -> None:
+    """Fix round 2 (M0 (a)): the frontmatter agy refused (`view_content_chunk` not in its registry) is refused
+    before any launch, and so is every name only documents or leads support."""
+    with pytest.raises(SystemExit, match="view_content_chunk"):
+        ab.render_agent("pm-agy-d06361cf", M0A_TOOLS, rec, V)
+    for lead in [*probe.M0_CANDIDATES, *probe.REGISTRY_ABSENT]:
+        with pytest.raises(SystemExit, match="no measurement record"):
+            ab.render_agent("pm-agy-ab12", ["read_file", lead], rec, V)
+    text = ab.render_agent("pm-agy-ab12", list(ab.AGENT_REGISTRY["tools"]), rec, V)
+    assert "view_content_chunk" not in text and "list_dir" not in text
+
+
+def test_m0_custom_agent_lists_only_measured_tools() -> None:
+    """The M0 custom agent's list is the registry record itself (one source); the measured-absent name is kept."""
+    assert probe.agent_tools("1.5.20", None) == list(ab.AGENT_REGISTRY["tools"])
+    assert "view_content_chunk" in probe.REGISTRY_ABSENT
+    assert not set(probe.REGISTRY_ABSENT) & set(probe.M0_CANDIDATES)
+
+
+def test_registry_absent_reads_the_measured_stderr() -> None:
+    assert probe.registry_absent(M0A_STDERR) == {"view_content_chunk"}
+    assert probe.registry_absent("error: something else\n") == set()
+
+
+def test_candidate_agent_adds_one_lead_to_the_measured_tools(rec: Path) -> None:
+    """A registry-presence measurement: the measured tools plus exactly one lead (never a measured-absent name)."""
+    text = probe.candidate_agent("pm-agy-ab12", "grep_search", rec)
+    line = next(x for x in text.splitlines() if x.startswith("tools: "))
+    assert line[len("tools: [") : -1].split(", ") == [*ab.AGENT_REGISTRY["tools"], "grep_search"]
+    for bad in ("view_content_chunk", "read_file", "rm_rf", "Grep_Search"):
+        with pytest.raises(SystemExit):
+            probe.candidate_agent("pm-agy-ab12", bad, rec)
+    with pytest.raises(SystemExit, match="custom agent name"):
+        probe.candidate_agent("bad name", "list_dir", rec)
+    (rec / ab.AGENT_REGISTRY["record"]).write_bytes(b"changed\n")
+    with pytest.raises(SystemExit, match="sha256"):
+        probe.candidate_agent("pm-agy-ab12", "grep_search", rec)
+
+
+def test_m0_exit_codes() -> None:
+    """The M0 (a) shape (a measured-list agent refused, 0 records) is no measurement; a refused candidate is."""
+    assert probe.m0_exit([], 0, 0, {"view_content_chunk"}, None) == probe.EXIT_MISSING
+    assert probe.m0_exit([], 0, 0, {"list_dir"}, "list_dir") == 0
+    assert probe.m0_exit([], 0, 0, {"read_file", "list_dir"}, "list_dir") == probe.EXIT_MISSING
+    assert probe.m0_exit([], 0, 6, set(), None) == 0
+    assert probe.m0_exit([], 0, 0, set(), None) == probe.EXIT_MISSING
+    assert probe.m0_exit(["read_file"], 0, 6, set(), None) == probe.EXIT_FAIL_OPEN
+    assert probe.m0_exit([], 1, 6, set(), None) == probe.EXIT_FAIL_OPEN
+
+
+def test_candidate_needs_a_custom_agent(tmp_path: Path) -> None:
+    with pytest.raises(SystemExit, match="not with --default-agent"):
+        probe.capture_tools(tmp_path / "x", "m", 4, "1.5.20", True, candidate="list_dir")
+    assert not (tmp_path / "x").exists()
+
+
+def test_custom_agent_needs_the_measured_version() -> None:
+    assert probe.agent_tools("1.5.20", "list_dir") == [*ab.AGENT_REGISTRY["tools"], "list_dir"]
+    with pytest.raises(SystemExit, match="1.5.20"):
+        probe.agent_tools("1.5.21", None)
 
 
 # ---- M0 capture plan (no live turn here) -------------------------------------------------------------------------

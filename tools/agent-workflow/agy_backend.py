@@ -638,6 +638,14 @@ def validate_role(owner: str, role: object, allowed: list[str]) -> dict[str, Any
     # S-F7: fetched text must never steer a command that runs workspace code
     if (web["search_web"] or web["read_url"]) and tools["run_command"]["prefixes"]:
         refuse(f"{owner}: web tools with command prefixes are refused (one or the other)")
+    # fix round 2 class audit: a grant only for a tool whose hook contract is measured (N225); until then the guard
+    # would deny it anyway, but the profile must not claim it
+    unmeasured = [t for t in guard().SEARCH_KEYS if search[t] and t not in guard().SEARCH_TOOLS]
+    known = guard().TOOL_ARGS
+    unmeasured += [t for t in guard().WEB_SEARCH_TOOLS if web["search_web"] and t not in known]
+    unmeasured += ["read_url"] if web["read_url"] and not guard().URL_TOOLS else []
+    if unmeasured:
+        refuse(f"{owner}: grants of unmeasured tools {unmeasured} (no hook contract yet, N225)")
     return {
         "model": role["model"],
         "timeout_minutes": _int(f"{owner}.timeout_minutes", role["timeout_minutes"], 1, 600),
@@ -701,20 +709,71 @@ AGENT_KEYS = ("name", "description", "tools")
 AGENT_NAME = re.compile(r"pm-agy-[0-9a-f]{4,32}")  # artifact-bound: the unique per-turn agent name
 
 
-def render_agent(name: str, tools: list[str], candidates: tuple[str, ...] = ()) -> str:
-    """The Markdown custom agent of one turn (decision 641 Q1): exactly `AGENT_KEYS`, a tool list of distinct names
-    the guard knows or a granted search tool, never an unguarded or session-denied one. `candidates` (the M0 capture
-    only, `agy_probe.M0_CANDIDATES`) admits names still to be measured; the deny-all capture hook runs none."""
-    if not AGENT_NAME.fullmatch(name):
-        refuse(f"custom agent name {name!r} is not {AGENT_NAME.pattern}")
-    known = {*guard().TOOL_ARGS, *guard().SEARCH_KEYS, *candidates}
-    banned = {*UNGUARDED_TOOLS, *SESSION_DENIED_TOOLS} - {*guard().WEB_SEARCH_TOOLS, *candidates}
-    bad = any(t not in known or t in banned for t in tools)
-    if not tools or len(set(tools)) != len(tools) or bad:
-        refuse(f"custom agent tools {tools}: distinct guard-known names, none unguarded or denied")
+# artifact-bound (T-AGYTOOLS fix round 2, N225 rows 5-6): the tool names a custom agent may list, each proven present
+# in agy's registry by a PreToolUse hook record. M0 (a) showed agy refuses to start a custom agent whose `tools` names
+# a tool its registry lacks (`unknown component: tool "view_content_chunk" not found in registry`), so a name known
+# only from documents (the 1.2.7 changelog) or binary strings (leads) never enters. A new name enters only with a new
+# record (`agy_probe.py capture-tools --candidate`), and the record binds one agy version.
+AGENT_REGISTRY: dict[str, Any] = {
+    "agy_version": "1.5.20",
+    "record": "runs/agy-m0/m0-default-agent-0857.txt",  # main checkout, Git-ignored
+    "record_sha256": "adba70b44dda8a0a9365e784e52bf12592f397766fe417dee707d5f21d3ad9f0",
+    "tools": ("read_file", "write_file", "edit_file", "run_command", "update_steps", "search_web"),
+}
+
+
+def agent_text(name: str, tools: list[str]) -> str:
+    """The Markdown of a custom agent with exactly `AGENT_KEYS` (no validation: `render_agent` validates)."""
     lines = ["---", f"name: {name}", "description: PM-rendered agent for one guarded turn"]
     lines.append("tools: [" + ", ".join(tools) + "]")
     return "\n".join([*lines, "---", "Follow the task file named in the prompt.", ""])
+
+
+def verify_agent_registry(root: Path, agy_version: str) -> None:
+    """Fix round 3 (evidence pins recorded but never checked): `AGENT_REGISTRY` holds only for its agy version, and
+    only while its record exists below the main checkout as a plain single-link file, reached through no link or
+    junction, whose SHA-256 equals the pin. Anything else refuses: re-measure with `capture-tools --default-agent`."""
+    reg = AGENT_REGISTRY
+    if agy_version != reg["agy_version"]:
+        refuse(
+            f"the agent tool record is for agy {reg['agy_version']}, not {agy_version}: re-measure first"
+        )
+    base = main_checkout(root)
+    current = base
+    parts = Path(reg["record"]).parts
+    for part in parts[:-1]:
+        current = current / part
+        try:
+            st = os.lstat(current)
+        except OSError as exc:
+            refuse(f"agent tool record folder {current}: missing ({type(exc).__name__})")
+        if guard().is_reparse(st) or not stat.S_ISDIR(st.st_mode):
+            refuse(f"agent tool record folder {current}: a link, junction or non-folder")
+    path = current / parts[-1]
+    _plain_file(path, "agent tool record")
+    if _sha256(path) != reg["record_sha256"]:
+        refuse(f"agent tool record {path}: sha256 differs from the pin {reg['record_sha256']}")
+
+
+def render_agent(name: str, tools: list[str], root: Path, agy_version: str) -> str:
+    """The Markdown custom agent of one turn (decision 641 Q1): exactly `AGENT_KEYS` and a tool list of distinct
+    names, each with a measurement record (`AGENT_REGISTRY`, verified first) and a guard contract (`TOOL_ARGS`),
+    never an unguarded or session-denied one (fix round 2: never a name only documents or leads support)."""
+    verify_agent_registry(root, agy_version)
+    if not AGENT_NAME.fullmatch(name):
+        refuse(f"custom agent name {name!r} is not {AGENT_NAME.pattern}")
+    if not tools or len(set(tools)) != len(tools):
+        refuse(f"custom agent tools {tools}: a non-empty list of distinct names")
+    unproven = [t for t in tools if t not in AGENT_REGISTRY["tools"] or t not in guard().TOOL_ARGS]
+    if unproven:
+        refuse(
+            f"custom agent tools {unproven}: no measurement record in agy {AGENT_REGISTRY['agy_version']}'s "
+            f"registry ({AGENT_REGISTRY['record']}); agy refuses to start an agent naming an unknown tool"
+        )
+    banned = {*UNGUARDED_TOOLS, *SESSION_DENIED_TOOLS} - set(guard().WEB_SEARCH_TOOLS)
+    if any(t in banned for t in tools):
+        refuse(f"custom agent tools {tools}: an unguarded or session-denied tool")
+    return agent_text(name, tools)
 
 
 def validate_test_runner(value: object) -> dict[str, Any]:

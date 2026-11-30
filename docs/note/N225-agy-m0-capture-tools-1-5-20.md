@@ -1,6 +1,12 @@
-# N225: agy 1.5.20 M0 capture of the search and web tools: plan residuals (results pending)
+# N225: agy 1.5.20 M0 capture of the search and web tools: residuals and the first two runs
 
-Task: T-AGYTOOLS build review round 1 (2026-11-30). M0 (`agy_probe.py capture-tools`) has **not run**. This note holds the residuals stated before it runs. The M0 results (hook names and keys of `list_dir`, `grep_search`, `find_by_name` and the URL reader; gates G-S1, G-W1, G-B) are added as rows when the PM runs it. Until then `SEARCH_TOOLS` and `URL_TOOLS` stay empty.
+Task: T-AGYTOOLS. Rows 1-4 were written in build review round 1, before M0. Rows 5-8 come from the PM's two M0 runs of 2026-11-30 (main checkout, agy 1.5.20, `--model gemini-4-hydrogen-medium --minutes 4`; outputs in the Git-ignored `runs/agy-m0/`). `SEARCH_TOOLS` and `URL_TOOLS` stay empty: no search tool and no URL reader has a hook record.
+
+Run files (SHA-256):
+- `runs/agy-m0/m0-default-agent-0857.txt`: ADBA70B44DDA8A0A9365E784E52BF12592F397766FE417DEE707D5F21D3AD9F0.
+- `runs/agy-m0/m0-custom-agent-0853.txt`: AE708478661D2FB57C91F424707600AA8C1659469A706738D0ABB4833263FD42.
+
+Both were re-hashed by the fix-round-2 agent and match the PM's values.
 
 | # | Claim | Evidence | Class |
 |---|---|---|---|
@@ -8,3 +14,7 @@ Task: T-AGYTOOLS build review round 1 (2026-11-30). M0 (`agy_probe.py capture-to
 | 2 | Whether a session-denied URL read (`read_url(*)`, `read_url_content(*)`) reaches the hook is unmeasured: no matrix turn called the URL reader (N224 row 3). If it does not, M0 has no loopback hook record, gate G-W1 fails and the URL reader stays denied (fail closed). It is never enabled without that record | `agy_probe.m0_web_gate` needs a PreToolUse record of the exact loopback URL and 0 listener hits; `m0_settings` keeps the deny rows (build review 1 F4) | assumption (residual) |
 | 3 | A capture hook that fails, exits non-zero or passes its timeout blocks the call; the M0 hook prints no allow for a web call and exits non-zero when it cannot log | Hook failure measured live on 1.5.16 to 1.5.18 (`tools/agent-workflow/README.md` "Hook failure"); unit test `test_capture_hook_never_allows_a_web_call` | experiment (agy side); test (hook side) |
 | 4 | `web.url_hosts.mode: public` is lexical: the guard resolves no name, so a public name that resolves to loopback or a private address (`127.0.0.1.nip.io`, `localtest.me`) passes, and so does `*.internal` when `url_deny_suffixes` lacks it. The `allowlist` default (decision 643) is unaffected | `agy_guard.check_url` (no DNS lookup; build review 1 F6, agy-security) | source-verified (residual) |
+| 5 | On the default agent (M0 (b), `--default-agent`), PreToolUse hook records exist for exactly six tools, with these key sets: `update_steps[steps]`, `write_file[Content,Path]`, `edit_file[Path,Replacement,Target]`, `run_command[CommandLine,WaitMsBeforeAsync,toolSummary]`, `search_web[query]`, `read_file[Path]`. Each is inside the guard's `TOOL_ARGS` contract. These six are `agy_backend.AGENT_REGISTRY["tools"]` | `m0-default-agent-0857.txt` (sha256 above): agy rc 0, records 6, listener_hits 0, `denied_tool_ran` empty | experiment |
+| 6 | agy 1.5.20 refuses to start a custom agent whose `tools:` frontmatter names a tool its registry lacks; `view_content_chunk` is such a tool. The turn makes no tool call and no hook record (rc 3, records 0, `stream_tools` empty). Stderr: `failed to construct executor: failed to resolve components: unknown component: tool "view_content_chunk" not found in registry` (grpc error_code 2, retryable false) | `m0-custom-agent-0853.txt` (sha256 above); the main checkout's `.tmp/agy-m0-0853/stderr.txt` and its rendered `pm-agy-d06361cf.md` | experiment |
+| 7 | No hook record for `find_by_name`, `grep_search`, `list_dir`, `read_url_content`, `view_content_chunk` or `view_file` on the default agent; `web_gate.read_url` false. So gate G-W1 fails, and these six stay unknown to the guard (denied) | `m0-default-agent-0857.txt` `asked_without_hook_record` | experiment (negative) |
+| 8 | That `list_dir`, `grep_search`, `find_by_name` and `view_file` (listed before `view_content_chunk` in row 6) are in the registry is only an inference: the order in which agy resolves the list is not documented. Each is measured one per turn with `capture-tools --candidate <name>`, which lists the six measured tools plus that name; a refusal is recorded as absent | `agy_probe.registry_absent`, `m0_exit` | assumption (lead) |

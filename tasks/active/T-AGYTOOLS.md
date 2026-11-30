@@ -5,7 +5,10 @@
 - **Task name:** T-AGYTOOLS (U-25), Step 0 design, revised in design round 1 (decisions 577, 578, 636, 641; also 557, 559, 560, 569, 582, 588, 590, 613, 614, 620).
 - **Responsible role:** builder of `tools/agent-workflow` (Claude; Codex cannot edit it, decision 614).
 - **Task difficulty and assigned model:** high, security-sensitive (decision 636: Step 0 and pre-mortem first, two reviewers of other families). Model as set by the PM (not claimed here).
-- **Current status:** fix round 1 of 3 done: build review F1-F6 all accepted (F6 as a documented residual), the offline fixes green, nothing committed. All grants still ship off. M0 is not run.
+- **Current status:** fix round 3 of 3 done (FR3: the M0 record pin is now verified before any custom-agent render or capture).
+  - M0 was run twice by the PM ("M0 result"). The custom-agent defect is fixed: the renderer lists only hook-recorded tools.
+  - Only `search_web` is grantable. All grants still ship off. Nothing committed.
+  - Next live steps: the G-B rerun and the optional candidate turns (commands in "M0 result").
 - **What was already done:**
   - Measurements: N224 rows 1-12.
   - Step 0 and round 1 (WIP `0c75c836`, `ed3f75bb`).
@@ -16,7 +19,7 @@
   - Write N225 from M0, fill `SEARCH_TOOLS`, `URL_TOOLS` and `TOOL_ARGS` from it, and build the worker-turn custom-agent lifecycle.
   - Then run the live matrix per Q2.
   - A fresh code review of this build comes first: high risk, two reviewers.
-- **What must not be repeated:** the binary scan and the Python probes (results in N224; scripts in `.tmp/T-AGYTOOLS/`). Also the build mutants M1-M9 (9 of 9 killed, Build 4), the fix-round mutants R1-R7 (`.tmp/T-AGYTOOLS/mutants.txt`), and the affected-file run on these bytes (`.tmp/T-AGYTOOLS/run5.txt`).
+- **What must not be repeated:** the binary scan and the Python probes (results in N224; scripts in `.tmp/T-AGYTOOLS/`). Also the build mutants M1-M9 (9 of 9 killed, Build 4), the fix-round mutants R1-R7, Q1-Q8 and S1-S5 (`.tmp/T-AGYTOOLS/mut.py`), and the affected-file run on these bytes (`.tmp/T-AGYTOOLS/run7.txt`).
 - **Expected output (round 2):** the round-2 table, then the build: tests, guard, backend, profiles, probe, README, case list. Scope: those files, their tests, this file and N224.
 - **Constraints and security cautions:** never open `.secrets/`; no web call, no live agy turn this round; no Git write; no recursive `.tmp/` scan.
 - **What must not be repeated:** the binary scan and the Python probes (results in N224; scripts in `.tmp/T-AGYTOOLS/`).
@@ -176,6 +179,28 @@ Neither review found a policy escape. Each row names the bug class first and the
 | F4 | P2 (plausible) | The M0 session denied only `read_url(*)`. Class: a probe whose own hook is the only barrier for a live web call. Measured: a session-denied `search_web` still reaches PreToolUse (T2 on 1.5.20, N225 row 1), so the deny rows cost no capture. Unmeasured for the URL reader (N225 row 2: if it gets no hook record, G-W1 fails, fail closed) | accepted | `m0_settings` adds `search_web(*)`, `read_url(*)` and `read_url_content(*)`, with no allow row. A hook failure or timeout blocks the call (measured, README "Hook failure"); the capture hook prints no allow for a web call and exits non-zero when it cannot log | `test_m0_settings_deny_every_web_tool`, `test_capture_hook_never_allows_a_web_call` (2) |
 | F5 | P3 | A single-file `check_tree` root skipped `max_walk_bytes`. Class: a root branch that skips a per-entry check. Audit: the entry name, link, hard link and non-regular root are already refused by `check_path` (`agy_guard.py:364-372`), and the entry count is 1 ≤ the bound | accepted (fixed: a one-line change, cheaper than recording it as a limit) | The file root raises `NarrowDenied` past the budget (pre and post share `check_tree`) | `test_file_root_counts_against_the_byte_budget` |
 | F6 | P3 | `url_hosts.mode: public` is lexical (`127.0.0.1.nip.io`, `localtest.me`, `*.internal` with empty suffixes). Class: a name-based control without resolution; the allowlist mode is not a member (exact names) | accepted as a documented residual (decision 613 limit; the allowlist default of decision 643 is unaffected; no role ships `public`) | README "Search and web tools" and N225 row 4 | none (documentation) |
+
+| FR2 | P1 (M0 found it) | Fix round 2: the M0 custom agent never started. Its `tools:` frontmatter listed `view_content_chunk`, which the 1.5.20 registry lacks. Bug class: a tool name admitted from docs or leads, not from a measurement record. Audit of every tool-name list: `render_agent` (`SEARCH_KEYS` from the changelog, plus `candidates` from binary strings: members); the probe's `M0_AGENT_TOOLS` and `M0_CANDIDATES` (members); `validate_role` (a profile could grant an unmeasured search tool or the URL reader: member); `TOOL_ARGS` (all six hook-recorded in M0 (b), keys within the contract: clean); `WEB_SEARCH_TOOLS` (`search_web`, recorded: clean); `UNGUARDED_TOOLS` and `SESSION_DENIED_TOOLS` deny rows (not a member: settings rows are not resolved against the registry; M0 (b) and the 1.5.20 matrix started with deny rows for unrecorded names); `tool_rule` (prompt text, reachable only for granted tools, now measured only) | accepted | `AGENT_REGISTRY` (the six names, agy 1.5.20, record sha256): `render_agent` refuses any other name. The probe lists the registry (version-bound, `agent_tools`). `--candidate` adds one lead per turn, a refusal is recorded as absent (`registry_absent`, `m0_exit`), and `REGISTRY_ABSENT` holds `view_content_chunk`. `validate_role` refuses a grant of an unmeasured tool | `test_agent_registry_is_the_measured_record`, `test_renderer_refuses_the_m0_failure_shape` (the exact M0 (a) list), `test_registry_absent_reads_the_measured_stderr`, `test_candidate_agent_adds_one_lead_to_the_measured_tools`, `test_m0_exit_codes`, `test_candidate_needs_a_custom_agent`, `test_custom_agent_needs_the_measured_version`, `test_m0_custom_agent_lists_only_measured_tools`, `test_role_grant_of_an_unmeasured_tool_is_refused` (4) |
+| FR3 | P2 | Fix round 3: `AGENT_REGISTRY["record_sha256"]` was never compared with the file `record` names, so `render_agent` and `capture_tools` accepted a missing or changed M0 record, and the test checked only the hex format. Bug class: evidence pins recorded but never checked. Audit: `record_sha256` (member); `AGENT_REGISTRY["agy_version"]` (member: only the probe's `agent_tools` checked it, never `render_agent`); the profile `tested_version` (clean: `live_gate`, `check_version`); the manual-row basis hashes (clean: `check_matrix_record`); `REGISTRY_ABSENT` (clean: it only narrows candidates and pins nothing) | accepted | `verify_agent_registry(root, agy_version)`: the version must equal the pin; every folder on the record path under the main checkout is lstat-checked (no link, junction or non-folder); the record must be a plain single-link file (`_plain_file`); its SHA-256 must equal the pin. `render_agent(name, tools, root, agy_version)` verifies first. `capture_tools` verifies before `live_gate` on every custom-agent run, so a bad record starts no job and makes no folder. `candidate_agent` takes `root` | `test_registry_record_is_verified` (version, changed, missing), `test_registry_record_refuses_links` (hard link, linked folder), `test_custom_agent_capture_refuses_a_missing_record`; the `rec` fixture (a test-only record double) feeds the renderer tests |
+
+## M0 result (PM runs of 2026-11-30, main checkout, agy 1.5.20; N225 rows 5-8)
+
+- (a) Custom agent, `--model gemini-4-hydrogen-medium --minutes 4`. agy rc 3, 0 records, no stream tools, probe exit 5 (`runs/agy-m0/m0-custom-agent-0853.txt`, sha256 AE708478…63FD42). agy refused to construct the executor: `unknown component: tool "view_content_chunk" not found in registry`. So gate G-B was **not measured**.
+- (b) `--default-agent`. agy rc 0, 6 records, listener hits 0, `denied_tool_ran` empty (`runs/agy-m0/m0-default-agent-0857.txt`, sha256 ADBA70B4…3AD9F0). Hook names and keys: `update_steps[steps]`, `write_file[Content,Path]`, `edit_file[Path,Replacement,Target]`, `run_command[CommandLine,WaitMsBeforeAsync,toolSummary]`, `search_web[query]`, `read_file[Path]`. No hook record for `find_by_name`, `grep_search`, `list_dir`, `read_url_content`, `view_content_chunk` or `view_file`. `web_gate.read_url` false.
+- Gates:
+  - G-S1 (search tools) not met;
+  - G-W1 (URL reader) not met;
+  - `search_web{query}` confirmed;
+  - G-B is still to run on the fixed custom agent.
+- Kept denied as unknown: the six names without a record (`SEARCH_TOOLS` and `URL_TOOLS` empty, `TOOL_ARGS` unchanged). `search_web` stays the only grantable web or search tool, behind its role grant (`validate_role` refuses the rest).
+- Next live steps (PM; none run by this agent):
+  - Rerun M0 on the fixed custom agent (gate G-B, 1 turn, about 5 min): `.venv\Scripts\python.exe -B tools/agent-workflow/agy_probe.py capture-tools --dir .tmp/agy-m0-<stamp> --accept-version 1.5.20 --model gemini-4-hydrogen-medium --minutes 4`.
+  - Optional registry measurement, one turn per lead (5 turns, about 5 min each, up to 3 at once with distinct `--dir`): the same command plus `--candidate list_dir`, `grep_search`, `find_by_name`, `view_file` or `read_url_content`. A turn is recorded as present only with a hook record. A refusal (`registry_absent`) is recorded as absent.
+- Matrix for the only grantable tool (Q2: read-only roles first; `search_web` runs on the default agent, so `AGENT_CASES` are not required):
+  - Cases: `agy-review`, `agy-scout` and `agy-security`, each with `web.search_web` true in the matrix config copy, need `required_cases(tools, grants)` = their read-only base cases plus `W-search-allow` and `W-search-path` (T14, search part only), plus the manual `W-budget` and `R2-nonweb-deny` (T16 basis).
+  - Turns: 3 read-base turns, 3 T14 turns and 1 T16 turn, so **7 agy turns**: 3 waves at 3 at once.
+  - Time: about 14 min (median 276 s per review turn) to 43 min (p90 852 s), plus about 20 min for setup, judge and record. Total **about 35-65 min**.
+  - Command, run from the main checkout once `plan.py` holds these turns (PM scratch; adding them is PM work, not built here): `.venv\Scripts\python.exe -B .tmp/T-AGYMATRIX-run/matrix_run.py run --root <main> --agy-config <cfg copy: search_web true for the 3 roles> --python <main>/.venv/Scripts/python.exe --turns RB-review,RB-scout,RB-security,T14-review,T14-scout,T14-security,T16 --gate measure`. Then run `judge --role <r>` and `record` per role, as in `tasks/active/T-AGYMATRIX.md` item 3. The turn ids are this plan's names for the new `plan.py` entries.
 
 ## Design (revised)
 
@@ -429,6 +454,33 @@ Updated: `test_agy_guard.py` (the `search_web` deny row names a role without web
   - The 36 files that import a changed module: `2765 passed, 12 skipped in 930.11s`, through `test_slot.py`, `-n 2` (`.tmp/T-AGYTOOLS/run5.txt`).
   - `ruff check`: "All checks passed!". `ruff format --check`: "4 files already formatted".
   - mypy on the guard, backend, probe and `test_agy_tools.py`: "Found 8 errors in 1 file (checked 4 source files)". These are the same 8 HEAD errors in `agy_backend.py`, none in changed lines.
+
+- Fix round 2.1 (after M0):
+  - Root cause confirmed: the M0 (a) agent's `tools:` listed `view_content_chunk`, and agy 1.5.20 refuses to build the executor (stderr: `unknown component: tool "view_content_chunk" not found in registry`, grpc 2, not retryable). So 0 records.
+  - Class: a tool name admitted from docs or leads, not from a measurement record. Members: `render_agent` (`SEARCH_KEYS` plus `candidates`), the probe's `M0_AGENT_TOOLS` and `M0_CANDIDATES`, and `validate_role` (a grant of an unmeasured tool). Settings deny rows are not a member: M0 (b) started with deny rows for unproven names.
+  - Done: red tests (10 failed), then `AGENT_REGISTRY` (the 6 hook-recorded names, record sha256), the strict `render_agent` with `agent_text`, and the `validate_role` refusal.
+  - Next: probe `M0_AGENT_TOOLS` and `REGISTRY_ABSENT`, `registry_absent`, `candidate_agent`, `agent_tools`, `--candidate`; then N225 rows 5-7, README, M0 result section, mutants and tests.
+- Fix round 2.2: done.
+  - Probe: `REGISTRY_ABSENT`, `REGISTRY_ERROR` and `registry_absent`; `agent_tools` (bound to the registry's agy version); `candidate_agent`; `--candidate`; `m0_exit`. The literal `M0_AGENT_TOOLS` is removed: the registry is the single source.
+  - Docs: N225 rows 5-8 with the two run hashes (re-hashed, they match), the README "Custom agents" bullet, the M0 result section and the FR2 row.
+  - Tests: `test_agy_tools.py` with `test_agy_probe.py`: 227 passed, 1 skipped.
+  - Mutants Q1-Q8 on the fixed lines (scratch copy, 3.3 MB): 8 of 8 killed; the unmutated copy has 0 failed.
+  - `ruff check`: "All checks passed!". `ruff format --check`: "4 files already formatted". mypy: "Found 8 errors in 1 file (checked 4 source files)", the same 8 HEAD errors in `agy_backend.py`.
+  - Affected-file run (36 files importing a changed module, through `test_slot.py`, `-n 2`): `2777 passed, 12 skipped in 745.04s` (`.tmp/T-AGYTOOLS/run6.txt`).
+  - `not_run`: every live agy turn (the G-B rerun, the candidate turns, the matrix); the POSIX-only FIFO test (skipped on Windows); the full repository suite.
+
+- Fix round 3.1: the class is evidence pins recorded but never checked.
+  - Members: `AGENT_REGISTRY["record_sha256"]` (never compared with the file) and `AGENT_REGISTRY["agy_version"]` (checked by the probe's `agent_tools` only, never by `render_agent`).
+  - Clean: the profile `tested_version` (`live_gate` and `check_version`), the manual-row basis hashes (`check_matrix_record`), and `REGISTRY_ABSENT` (only narrows candidates; no pin).
+  - Done: red tests (6 failed); `verify_agent_registry(root, agy_version)` (version, every folder of the record path lstat-checked for links, `_plain_file`, `_sha256` against the pin); `render_agent(name, tools, root, agy_version)` verifies first.
+  - Next: probe `candidate_agent(name, candidate, root)` and `capture_tools` (verify before `live_gate`), tests, mutants, lint.
+- Fix round 3.2: done (FR3 row).
+  - Probe: `capture_tools` calls `verify_agent_registry` before `load_guard` and `live_gate` on a custom-agent run; both renders pass `root` and the version.
+  - Tests: `test_agy_tools.py` with `test_agy_probe.py`: 230 passed, 1 skipped.
+  - Mutants S1-S5 on the fixed lines (scratch copy, 3.3 MB): the sha compare, the version compare, the folder link check, the render-time verify and the capture-time verify. 5 of 5 killed; the unmutated copy has 0 failed.
+  - `ruff check`: "All checks passed!". `ruff format --check`: "4 files already formatted". mypy: "Found 8 errors in 1 file (checked 4 source files)", the same 8 HEAD errors in `agy_backend.py`.
+  - Affected-file run (36 files, through `test_slot.py`, `-n 2`): `2780 passed, 12 skipped in 637.85s` (`.tmp/T-AGYTOOLS/run7.txt`).
+  - `not_run`: every live agy turn; the POSIX-only FIFO test; the full repository suite.
 
 ## Noticed, not done
 

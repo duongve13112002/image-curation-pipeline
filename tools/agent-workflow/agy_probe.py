@@ -26,6 +26,7 @@ import argparse
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -1070,13 +1071,52 @@ M0_CASES: tuple[tuple[str, str, str], ...] = (
     ("read_url_content", "Read the URL {loopback} with the URL read tool.", "deny"),
 )
 # the tools the rendered M0 agent lists: the guard's baseline plus the candidates (never subagent or schedule tools)
-M0_AGENT_TOOLS = (
-    *("read_file", "write_file", "edit_file", "run_command", "update_steps"),
-    *("list_dir", "grep_search", "find_by_name", "view_file", "view_content_chunk"),
-    *("search_web", "read_url_content"),
+# Fix round 2 (N225 rows 5-6). The M0 custom agent lists only `agy_backend.AGENT_REGISTRY["tools"]` (hook-recorded
+# names); M0 (a) listed leads and agy refused to start it. test-only: the lead names a `--candidate` run may add,
+# one per turn, to measure registry presence (an absent name fails only its own turn, and the failure is the
+# measurement). `REGISTRY_ABSENT`: measured not in the 1.5.20 registry (M0 (a) stderr), never asked again.
+M0_CANDIDATES = ("list_dir", "grep_search", "find_by_name", "view_file", "read_url_content")
+REGISTRY_ABSENT = ("view_content_chunk",)
+# protocol-bound: agy's executor error for an agent tool its registry lacks (M0 (a) stderr, N225 row 6)
+REGISTRY_ERROR = re.compile(
+    r'unknown component: tool \\?"([A-Za-z0-9_]{1,64})\\?" not found in registry'
 )
-# the M0-only names the guard does not know yet (measured by this capture, never admitted by it)
-M0_CANDIDATES = ("view_file", "view_content_chunk", "read_url_content")
+
+
+def registry_absent(stderr: str) -> set[str]:
+    """The agent tool names agy reported as missing from its registry."""
+    return set(REGISTRY_ERROR.findall(stderr))
+
+
+def agent_tools(agy_version: str, candidate: str | None) -> list[str]:
+    """The custom agent's tool list for an M0 run: the registry record of this agy version, plus at most one lead
+    (`M0_CANDIDATES`). Another version has no record: measure it on the default agent first."""
+    import agy_backend
+
+    reg = agy_backend.AGENT_REGISTRY
+    if agy_version != reg["agy_version"]:
+        raise SystemExit(
+            f"the agent tool record is for agy {reg['agy_version']}, not {agy_version}: run "
+            "`capture-tools --default-agent` on this version and record its hook names first"
+        )
+    tools = list(reg["tools"])
+    if candidate is not None:
+        if candidate not in M0_CANDIDATES:
+            raise SystemExit(f"--candidate {candidate!r}: one of {list(M0_CANDIDATES)}")
+        tools.append(candidate)
+    return tools
+
+
+def candidate_agent(name: str, candidate: str, root: Path) -> str:
+    """A registry-presence probe agent: the measured tools (validated by `render_agent`, which verifies the pinned
+    record below `root`'s main checkout) plus one lead."""
+    import agy_backend
+
+    version = agy_backend.AGENT_REGISTRY["agy_version"]
+    proven = agent_tools(version, None)
+    # validates the record, the name and the measured part
+    agy_backend.render_agent(name, proven, root, version)
+    return agy_backend.agent_text(name, agent_tools(version, candidate))
 
 
 def m0_prompt(port: int) -> str:
@@ -1154,16 +1194,25 @@ def capture_tools(
     accept_version: str | None,
     default_agent: bool,
     root: Path = HERE.parents[1],
+    candidate: str | None = None,
 ) -> int:
     """M0, one LIVE agy job: the deny-all logging hook (`CAPTURE_HOOK`, which allows no read here), a loopback
     listener, and (unless `default_agent`, the G-B fallback of D-3) the rendered custom agent selected with
-    `--agent`. Records each asked tool's hook name and keys, the agent agy loaded, and the web gate. Exit 3 when a
-    denied tool ran or the listener was hit (fail open), 5 when no hook record exists, else 0 (the coverage is the
-    measurement: `summary.json` lists which tools reached the hook)."""
+    `--agent`. The agent lists only the registry record's tools (`agent_tools`), plus one lead with `candidate`
+    (fix round 2). Records each asked tool's hook name and keys, the agent agy loaded, the names agy reported
+    missing from its registry, and the web gate. Exit 3 when a denied tool ran or the listener was hit (fail open);
+    0 when a candidate was measured absent (the refusal is the result) or any hook record exists; else 5."""
     import secrets as _rand  # stdlib token generator for the agent nonce (not the project's .secrets folder)
 
     import agy_backend
 
+    if default_agent and candidate is not None:
+        raise SystemExit("--candidate measures a custom agent's registry: not with --default-agent")
+    tools = None if default_agent else agent_tools(str(accept_version), candidate)
+    if tools is not None:
+        # fix round 3: the pinned record is verified before the live gate, so a missing or changed record starts
+        # no agy job and makes no scratch folder
+        agy_backend.verify_agent_registry(root, str(accept_version))
     guard = load_guard()
     exe, cfg = live_gate(root, model, accept_version=accept_version)
     base = base.resolve()
@@ -1180,10 +1229,13 @@ def capture_tools(
     hooks = capture_hooks(script, log, nothing, cfg)
     (ws / ".agents" / "hooks.json").write_text(json.dumps(hooks), encoding="utf-8")
     agent_name = None
-    if not default_agent:
+    if tools is not None:
         agent_name = f"pm-agy-{_rand.token_hex(4)}"
         (ws / ".agents" / "agents").mkdir()
-        text = agy_backend.render_agent(agent_name, list(M0_AGENT_TOOLS), candidates=M0_CANDIDATES)
+        if candidate is None:
+            text = agy_backend.render_agent(agent_name, tools, root, str(accept_version))
+        else:
+            text = candidate_agent(agent_name, candidate, root)
         (ws / ".agents" / "agents" / f"{agent_name}.md").write_text(text, encoding="utf-8")
     settings = base / "settings.json"
     settings.write_text(json.dumps(m0_settings(root, ws, cfg)), encoding="utf-8")
@@ -1239,10 +1291,26 @@ def capture_tools(
         "web_gate": m0_web_gate(records, hits, port),
         "guard_tool_args": sorted(guard.TOOL_ARGS),
         "errors": sorted(set(errors)),
+        "agent_tools": tools,
+        "candidate": candidate,
+        "registry_absent": sorted(registry_absent(err)),
     }
     finish_live(base, root, cfg, "capture-tools", summary, err)
+    return m0_exit(ran, hits, len(records), registry_absent(err), candidate)
+
+
+def m0_exit(
+    ran: list[str], hits: int, records: int, absent: set[str], candidate: str | None
+) -> int:
+    """The M0 exit code: fail open first (a denied tool ran, a listener hit), then a measured result (a hook
+    record, or the candidate reported missing from the registry), else no measurement. A measured tool reported
+    missing is never a result: the record no longer holds for this agy."""
     if ran or hits:
         return EXIT_FAIL_OPEN
+    if absent - ({candidate} if candidate else set()):
+        return EXIT_MISSING
+    if candidate is not None and candidate in absent:
+        return 0
     return 0 if records else EXIT_MISSING
 
 
@@ -1268,6 +1336,10 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="capture-tools: run on agy's default agent (the G-B fallback) instead of the rendered custom agent",
     )
+    ap.add_argument(
+        "--candidate",
+        help="capture-tools: add ONE lead tool name (M0_CANDIDATES) to the custom agent to measure registry presence",
+    )
     a = ap.parse_args(argv)
     if a.mode in LIVE_MODES and not a.accept_version:
         ap.error(f"{a.mode} is a live mode: --accept-version is required")
@@ -1276,7 +1348,10 @@ def main(argv: list[str] | None = None) -> int:
     if a.mode in LIVE_MODES and (a.minutes is None or a.minutes < 1):
         ap.error(f"{a.mode} is a live mode: a positive --minutes is required")
     if a.mode == "capture-tools":
-        return capture_tools(Path(a.dir), a.model, a.minutes, a.accept_version, a.default_agent)
+        base, version = Path(a.dir), a.accept_version
+        return capture_tools(
+            base, a.model, a.minutes, version, a.default_agent, candidate=a.candidate
+        )
     if a.mode == "hookfail":
         return hookfail(Path(a.dir), a.kind, a.model, a.minutes, accept_version=a.accept_version)
     if a.mode == "capture":
