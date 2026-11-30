@@ -12,7 +12,7 @@
     "docs/agents/README.md": 6000,
     "tools/agent-workflow/CODEX_JOBS.md": 3000,
     ".agents/policy/USER_STANDING_RULES.md": 6500,
-    ".agents/policy/AGENT_PEER_RULES.md": 3900
+    ".agents/policy/AGENT_PEER_RULES.md": 3400
   },
   "pm_note": 15000,
   "memory": {
