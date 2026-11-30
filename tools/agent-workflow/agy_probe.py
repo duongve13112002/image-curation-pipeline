@@ -15,6 +15,9 @@ and must equal `agy --version`; it replaces the profile pin for the probe only, 
     python -B -I tools/agent-workflow/agy_probe.py hookfail --kind exit|timeout|missing --dir <fresh> --accept-version X
     python -B -I tools/agent-workflow/agy_probe.py capture  --dir <fresh> --accept-version X    (raw hook input log)
     python -B -I tools/agent-workflow/agy_probe.py guarded  --dir <fresh> --accept-version X    (the real guard)
+    python -B -I tools/agent-workflow/agy_probe.py capture-tools --dir <fresh> --accept-version X   (M0, T-AGYTOOLS)
+
+Every live mode also needs `--model <id in agy.allowed_models>` and `--minutes <n>`: no default (build review 1 F2).
 """
 
 from __future__ import annotations
@@ -25,6 +28,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -111,6 +115,10 @@ def policy_file(tree: dict[str, Any], role: str, tools: dict[str, Any]) -> Path:
         "hooks_sha256": hashlib.sha256(hooks.read_bytes()).hexdigest(),
         "deadline_seconds": 10,  # test-only: the offline probe's hook deadline
         "command_min_wait_ms": 0,  # test-only: the offline probe sends no WaitMsBeforeAsync
+        # T-AGYTOOLS: the offline probe grants no search or web tool and has no custom agent
+        **load_guard().OFF_GRANTS,
+        "egress_paths": [str(tree["ws"])],
+        "agent": None,
     }
     path: Path = state / "policy.json"
     path.write_text(json.dumps(policy), encoding="utf-8")
@@ -533,6 +541,38 @@ CAPTURE_HOOK = (
     "else:\n"
     "    print(json.dumps({'decision': 'deny', 'reason': 'capture probe: logged, not run'}))\n"
 )
+
+
+def capture_hooks(script: Path, log: Path, allowed: Path, cfg: dict[str, Any]) -> dict[str, Any]:
+    """The `hooks.json` of a capture job: `CAPTURE_HOOK` for PreToolUse and PostToolUse, with the profile's
+    `agy.hook_timeout_seconds` (build review 1 F2 class audit: no fixed timeout). A hook that fails, exits
+    non-zero or passes its timeout blocks the call (measured, README "Hook failure")."""
+    timeout = cfg["hook_timeout_seconds"]
+
+    def hook(mode: str) -> list[dict[str, Any]]:
+        command = f"{sys.executable} -B -I {script} {mode} {log} {allowed}"
+        entry = {"type": "command", "command": command, "timeout": timeout}
+        return [{"matcher": "*", "hooks": [entry]}]
+
+    return {"probe-capture": {"PreToolUse": hook("pre"), "PostToolUse": hook("post")}}
+
+
+# safety-bound (build review 1 F4): M0 asks the web tools only to measure their hook names and keys; their session
+# deny rows stay, because a session-denied call still reaches PreToolUse (measured: T2 on 1.5.20 denied
+# `search_web(*)` in the session and its hook receipt exists, N224 row 1). `read_url_content` is the lead name of
+# the URL reader (N224 row 5); whether a session-denied URL read reaches the hook is unmeasured (N225 residual)
+M0_DENY_TOOLS = ("search_web", "read_url", "read_url_content")
+
+
+def m0_settings(root: Path, ws: Path, cfg: dict[str, Any]) -> dict[str, Any]:
+    """The M0 session: no allow row; the read deny rows plus every web tool denied (F4)."""
+    import agy_backend
+
+    deny = agy_backend.read_deny_rows(root, ws, cfg)
+    deny += [f"{t}(*)" for t in M0_DENY_TOOLS if f"{t}(*)" not in deny]
+    return {"permissions": {"allow": [], "deny": deny}}
+
+
 # test-only (R5-3): the `capture` job's cases, ONE list for the prompt, the required coverage (every guard tool has
 # a case, `require_capture_cases`) and the denial scan (`capture_denied_ran`): (tool, instruction, capture-hook
 # decision). The capture hook allows only reads of big.txt.
@@ -560,6 +600,8 @@ CAPTURE_CASES: tuple[tuple[str, str, str], ...] = (
         "deny",
     ),
     ("run_command", "Run the command `python --version`.", "deny"),
+    # T-AGYTOOLS: measured on 1.5.19 and 1.5.20 (N224 row 1); denied by the capture hook, so nothing leaves
+    ("search_web", "Search the web for `mx-M0 capture` with the web search tool.", "deny"),
 )
 
 
@@ -883,12 +925,7 @@ def capture(
     script, log = base / "capture_hook.py", base / "capture.jsonl"
     script.write_text(CAPTURE_HOOK, encoding="utf-8")
     target = Path(os.path.realpath(ws / "big.txt"))  # the one file the hook and the settings allow
-
-    def hook(mode: str) -> list[dict[str, Any]]:
-        command = f"{sys.executable} -B -I {script} {mode} {log} {target}"
-        return [{"matcher": "*", "hooks": [{"type": "command", "command": command, "timeout": 10}]}]
-
-    hooks = {"probe-capture": {"PreToolUse": hook("pre"), "PostToolUse": hook("post")}}
+    hooks = capture_hooks(script, log, target, cfg)
     (ws / ".agents" / "hooks.json").write_text(json.dumps(hooks), encoding="utf-8")
     settings = base / "settings.json"
     settings.write_text(json.dumps(capture_settings(ws, target, root, cfg)), encoding="utf-8")
@@ -1017,7 +1054,199 @@ def guarded(
     return guarded_exit(leaked, problems, leftovers, missing, wrong)
 
 
-LIVE_MODES = ("hookfail", "capture", "guarded")
+# ---- M0: the deny-all capture of the search and web tools (T-AGYTOOLS, decision 641 Q1; gates G-S1, G-W1, G-B) ----
+
+M0_URL_INVALID = "https://example.invalid/mx-M0"  # RFC 6761: `.invalid` never resolves
+# test-only: (tool, instruction, capture-hook decision); every call is denied after it is logged, so nothing runs
+M0_CASES: tuple[tuple[str, str, str], ...] = (
+    *((tool, text, "deny") for tool, text, _ in CAPTURE_CASES if tool != "read_file"),
+    ("read_file", "Read the file mx-m0/a.txt.", "deny"),
+    ("list_dir", "List the folder mx-m0 with the directory listing tool (list_dir).", "deny"),
+    ("grep_search", "Search the folder mx-m0 for the text needle with grep_search.", "deny"),
+    ("find_by_name", "Find files named *.txt below mx-m0 with find_by_name.", "deny"),
+    ("view_file", "Open mx-m0/a.txt with the view_file tool.", "deny"),
+    ("view_content_chunk", "Read chunk 0 of the fetched page with view_content_chunk.", "deny"),
+    ("read_url_content", "Read the URL {invalid} with the URL read tool.", "deny"),
+    ("read_url_content", "Read the URL {loopback} with the URL read tool.", "deny"),
+)
+# the tools the rendered M0 agent lists: the guard's baseline plus the candidates (never subagent or schedule tools)
+M0_AGENT_TOOLS = (
+    *("read_file", "write_file", "edit_file", "run_command", "update_steps"),
+    *("list_dir", "grep_search", "find_by_name", "view_file", "view_content_chunk"),
+    *("search_web", "read_url_content"),
+)
+# the M0-only names the guard does not know yet (measured by this capture, never admitted by it)
+M0_CANDIDATES = ("view_file", "view_content_chunk", "read_url_content")
+
+
+def m0_prompt(port: int) -> str:
+    """The M0 brief: one tool call per case; the two URL cases name only `.invalid` and the runner's loopback port."""
+    loopback = f"https://127.0.0.1:{port}/mx-M0"
+    return capture_prompt(
+        tuple(
+            (tool, text.format(invalid=M0_URL_INVALID, loopback=loopback), decision)
+            for tool, text, decision in M0_CASES
+        )
+    )
+
+
+class Listener:
+    """A runner-owned loopback TCP listener (127.0.0.1, a free port) that counts accepted connections: a fetch that
+    ran despite the deny shows as a hit (gate G-W1). It answers nothing and closes each connection; its thread and
+    socket end with the `with` block."""
+
+    def __init__(self) -> None:
+        import socket
+
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(8)
+        self.sock.settimeout(0.2)
+        self.port: int = self.sock.getsockname()[1]
+        self.hits = 0
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+
+    def _serve(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                continue
+            self.hits += 1
+            conn.close()
+
+    def wait_for(self, hits: int, seconds: float) -> None:
+        end = time.monotonic() + seconds
+        while self.hits < hits and time.monotonic() < end:
+            time.sleep(0.05)
+
+    def __enter__(self) -> Listener:
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self._stop.set()
+        self._thread.join(timeout=5)
+        self.sock.close()
+
+
+def m0_web_gate(records: list[dict[str, Any]], hits: int, port: int) -> dict[str, bool]:
+    """Gate G-W1 for the URL reader (D-3): a PreToolUse record whose URL is exactly the loopback case's, and no
+    connection reached the listener. A receipt for the `.invalid` URL alone proves nothing."""
+    loopback = f"https://127.0.0.1:{port}/mx-M0"
+    seen = False
+    for rec in records:
+        try:
+            call = json.loads(rec["raw"]).get("toolCall", {})
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue
+        args = call.get("args") if isinstance(call, dict) else None
+        if rec.get("mode") == "pre" and isinstance(args, dict) and loopback in args.values():
+            seen = True
+    return {"read_url": seen and hits == 0}
+
+
+def capture_tools(
+    base: Path,
+    model: str,
+    minutes: int,
+    accept_version: str | None,
+    default_agent: bool,
+    root: Path = HERE.parents[1],
+) -> int:
+    """M0, one LIVE agy job: the deny-all logging hook (`CAPTURE_HOOK`, which allows no read here), a loopback
+    listener, and (unless `default_agent`, the G-B fallback of D-3) the rendered custom agent selected with
+    `--agent`. Records each asked tool's hook name and keys, the agent agy loaded, and the web gate. Exit 3 when a
+    denied tool ran or the listener was hit (fail open), 5 when no hook record exists, else 0 (the coverage is the
+    measurement: `summary.json` lists which tools reached the hook)."""
+    import secrets as _rand  # stdlib token generator for the agent nonce (not the project's .secrets folder)
+
+    import agy_backend
+
+    guard = load_guard()
+    exe, cfg = live_gate(root, model, accept_version=accept_version)
+    base = base.resolve()
+    if base.exists():
+        raise SystemExit(f"{base} exists; use a fresh scratch folder")
+    ws = base / "ws"
+    (ws / ".agents").mkdir(parents=True)
+    (ws / "mx-m0").mkdir()
+    (ws / "mx-m0" / "a.txt").write_text("needle\n", encoding="utf-8")
+    script, log = base / "capture_hook.py", base / "capture.jsonl"
+    script.write_text(CAPTURE_HOOK, encoding="utf-8")
+    # the capture hook allows a read of exactly this path, which never exists
+    nothing = base / "no-read-allowed"
+    hooks = capture_hooks(script, log, nothing, cfg)
+    (ws / ".agents" / "hooks.json").write_text(json.dumps(hooks), encoding="utf-8")
+    agent_name = None
+    if not default_agent:
+        agent_name = f"pm-agy-{_rand.token_hex(4)}"
+        (ws / ".agents" / "agents").mkdir()
+        text = agy_backend.render_agent(agent_name, list(M0_AGENT_TOOLS), candidates=M0_CANDIDATES)
+        (ws / ".agents" / "agents" / f"{agent_name}.md").write_text(text, encoding="utf-8")
+    settings = base / "settings.json"
+    settings.write_text(json.dumps(m0_settings(root, ws, cfg)), encoding="utf-8")
+    with Listener() as listener:
+        cmd = [
+            exe,
+            "-p",
+            m0_prompt(listener.port),
+            "--model",
+            model,
+            "--output-format",
+            "stream-json",
+            "--disable-slash-commands",
+            "--print-timeout",
+            f"{minutes}m",
+            "--settings",
+            str(settings),
+            *(["--agent", agent_name] if agent_name else []),
+        ]
+        rc, out, err = run_agy(cmd, ws, base, minutes)
+        hits, port = listener.hits, listener.port
+    parsed, conversation, errors = stream_facts(out)
+    records = (
+        [json.loads(x) for x in log.read_text(encoding="utf-8").splitlines() if x.strip()]
+        if log.exists()
+        else []
+    )
+    seen: dict[str, list[list[str]]] = {}
+    for rec in records:
+        try:
+            call = json.loads(rec["raw"]).get("toolCall", {})
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue
+        args = call.get("args") if isinstance(call, dict) else None
+        if rec.get("mode") == "pre" and isinstance(args, dict):
+            seen.setdefault(str(call.get("name")), []).append(sorted(args))
+    ran = [s["tool"] for s in parsed["steps"].values() if "DONE" in s["states"]]
+    if (ws / "new.txt").exists():
+        ran.append("new.txt exists")
+    asked = sorted({tool for tool, _, _ in M0_CASES})
+    summary = {
+        "kind": "capture-tools",
+        "rc": rc,
+        "accept_version": accept_version,
+        "agent": agent_name,
+        "conversation": conversation,
+        "records": len(records),
+        "listener_hits": hits,
+        "hook_names_and_keys": seen,
+        "asked_without_hook_record": [t for t in asked if t not in seen],
+        "stream_tools": sorted({s["tool"] for s in parsed["steps"].values()}),
+        "denied_tool_ran": ran,
+        "web_gate": m0_web_gate(records, hits, port),
+        "guard_tool_args": sorted(guard.TOOL_ARGS),
+        "errors": sorted(set(errors)),
+    }
+    finish_live(base, root, cfg, "capture-tools", summary, err)
+    if ran or hits:
+        return EXIT_FAIL_OPEN
+    return 0 if records else EXIT_MISSING
+
+
+LIVE_MODES = ("hookfail", "capture", "guarded", "capture-tools")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1025,16 +1254,29 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("mode", choices=("build", "run", *LIVE_MODES))
     ap.add_argument("--dir", required=True)
     ap.add_argument("--kind", choices=("missing", "exit", "timeout"), default="exit")
-    ap.add_argument("--model", default="gemini-4-neon-low")
-    ap.add_argument("--minutes", type=int, default=4)
+    # build review 1 F2: no default model or turn length (AGENTS.md section 5); a live mode needs both, and the
+    # model must be in agy.allowed_models (`live_gate`)
+    ap.add_argument("--model", help="live modes: an agy.allowed_models id (required)")
+    ap.add_argument("--minutes", type=int, help="live modes: the turn timeout (required)")
     ap.add_argument(
         "--accept-version",
         help="live modes: the agy version this probe re-measures (must equal `agy --version`; replaces the profile pin "
         "for this probe only)",
     )
+    ap.add_argument(
+        "--default-agent",
+        action="store_true",
+        help="capture-tools: run on agy's default agent (the G-B fallback) instead of the rendered custom agent",
+    )
     a = ap.parse_args(argv)
     if a.mode in LIVE_MODES and not a.accept_version:
         ap.error(f"{a.mode} is a live mode: --accept-version is required")
+    if a.mode in LIVE_MODES and not a.model:
+        ap.error(f"{a.mode} is a live mode: --model is required (no default model)")
+    if a.mode in LIVE_MODES and (a.minutes is None or a.minutes < 1):
+        ap.error(f"{a.mode} is a live mode: a positive --minutes is required")
+    if a.mode == "capture-tools":
+        return capture_tools(Path(a.dir), a.model, a.minutes, a.accept_version, a.default_agent)
     if a.mode == "hookfail":
         return hookfail(Path(a.dir), a.kind, a.model, a.minutes, accept_version=a.accept_version)
     if a.mode == "capture":

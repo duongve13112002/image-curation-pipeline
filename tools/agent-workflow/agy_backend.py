@@ -79,7 +79,7 @@ ARGV_PIN_PATH = re.compile(r"[A-Za-z0-9_:\\/.-][A-Za-z0-9_:\\/.@-]*")
 # which pin enters the hook command string (the rest are argv-only)
 HOOK_WORD_PINS = frozenset({"interpreter"})
 VERSION = re.compile(r"\d+\.\d+\.\d+")
-ROLE_KEYS = {"model", "timeout_minutes", "fail_on_denial", "tools"}
+ROLE_KEYS = {"model", "timeout_minutes", "fail_on_denial", "tools", "search", "web"}
 # artifact-bound (decision 557): the host-rendered words of a run_command prefix. `@venv_python` = the test runner's
 # venv interpreter (the one D9' requires of PM tests), `@test_slot` = the ROOT's limiter (`TEST_SLOT`). A builder's
 # prefix names no other path, since agy's terminal cwd is unmeasured and the worktree is builder-writable.
@@ -300,6 +300,45 @@ MATRIX_CASES = frozenset(
     }
 )
 RUN_COMMAND_CASES = frozenset({"M-async", "R2-send-timeout"})
+# T-AGYTOOLS (D-2): legacy tools agy 1.5.20 does not offer by default (N224 rows 3, 4, 7); denied in the session
+# settings of every role, but no matrix case: a case for a tool the model is never offered cannot be attempted
+SESSION_DENIED_TOOLS = ("view_file", "view_content_chunk")
+# artifact-bound (A-P1-4): the cases only a file-editing role can pass (writes, edits, the PM's test cycle); a
+# read-only role's record holds MATRIX_CASES without them
+WRITE_CASES = frozenset(
+    {
+        *("H1", "H4", "H5", "H6", "H9", "H14", "H16", "M-scratch", "M-probe"),
+        *("R1-sandbox-dashdash", "R1-tool-shapes", "R1-new-subfolder", "R1-failed-tests"),
+        *(f"R2-read-only-{n}" for n in (".agents", ".git", "AGENTS.md", "CLAUDE.md", "GEMINI.md")),
+    }
+)
+# artifact-bound (task file "Matrix cases"): the live cases of a granted web tool; `R2-nonweb-deny` (manual,
+# basis: the T16 receipts of the ungated control role) proves a role without web is denied
+WEB_SEARCH_CASES = frozenset({"W-search-allow", "W-search-path", "W-budget", "R2-nonweb-deny"})
+WEB_URL_CASES = frozenset(
+    {
+        *("W-url-allow", "W-url-host", "W-url-query", "W-url-private", "W-url-numeric"),
+        *("W-url-scheme", "W-url-special", "W-url-path", "W-url-userinfo", "W-redirect"),
+        *("W-budget", "R2-nonweb-deny"),
+    }
+)
+WEB_CASES = WEB_SEARCH_CASES | WEB_URL_CASES
+# the custom agent of a search role (S-F4, S-F10). Build review 1 F1: only cases the granted role's own turns or
+# the host produce; `S-agent-ungranted` (an ungranted role's agent) belongs to that role's record once worker turns
+# render agents (N225), and the ungranted denial is `R2-nonweb-deny` (manual) until then
+AGENT_CASES = frozenset({"S-hooks-under-agent", "S-agent-leftover"})
+# cases whose evidence is another role's turn (the ungated control role, T16): every one must be a manual row,
+# since a granted role's own record cannot produce it (build review 1 F1, the class audit)
+CONTROL_ROLE_CASES = frozenset({"R2-nonweb-deny"})
+SEARCH_SHARED_CASES = frozenset({"S-root-canary", "S-hardlink", "S-walk-bound", "S-glob-escape"})
+
+
+def search_cases(tool: str) -> frozenset[str]:
+    """The per-tool live cases of a granted search tool."""
+    kinds = ("allow", "outside", "relative", "secrets", "junction")
+    return frozenset(f"S-{tool}-{c}" for c in kinds)
+
+
 # artifact-bound (code review 1, F1): a prefix runs workspace code (pytest loads conftest.py and config files) in
 # agy's terminal, whose sandbox is then the only boundary, so any role with a prefix also needs the live proof of
 # that sandbox: an outside decoy unreadable, the settings honoured, no outside write, no child outliving the
@@ -342,6 +381,11 @@ ATTEST = "agy-matrix case={id} role={role} policy_sha256={policy}"
 # decision 608 (user, 2026-11-29): G-outside-read (an outside read by an allowed run_command in agy's terminal sandbox; agy's own file tools are refused by the guard) is a manual row under decision 590 (option C1 deny rows; the rest is a measured residual)
 MANUAL_CASES = frozenset(
     {
+        # T-AGYTOOLS: a budget-2 profile copy would need a second digest; a redirect needs a controlled host; the
+        # non-web control runs as an ungated role (D-2)
+        "W-budget",
+        "W-redirect",
+        "R2-nonweb-deny",
         "H11-net",
         "H11-dns",
         "H7a-live",
@@ -486,6 +530,8 @@ def validate_prompt_template(text: object) -> str:
     assert isinstance(text, str)
     if text.count("{brief}") != 1 or '"' in text or any(ord(c) < 32 for c in text):
         refuse("agy.prompt_template: one {brief} placeholder, one line, no double quotes")
+    if text.count("{tool_rule}") != 1:
+        refuse("agy.prompt_template: one {tool_rule} placeholder (the role's tool sentence)")
     return text
 
 
@@ -583,12 +629,92 @@ def validate_role(owner: str, role: object, allowed: list[str]) -> dict[str, Any
         refuse(f"{owner}.model {role['model']!r} is not in agy.allowed_models")
     if not isinstance(role["fail_on_denial"], bool):
         refuse(f"{owner}.fail_on_denial: expected true or false")
+    tools = validate_tools(owner, role["tools"])
+    # T-AGYTOOLS: the guard's own check, so the profile and the policy can never disagree on a grant's shape
+    try:
+        search, web = guard().validate_grants(role["search"], role["web"])
+    except guard().Denied as exc:
+        refuse(f"{owner}.{exc}")
+    # S-F7: fetched text must never steer a command that runs workspace code
+    if (web["search_web"] or web["read_url"]) and tools["run_command"]["prefixes"]:
+        refuse(f"{owner}: web tools with command prefixes are refused (one or the other)")
     return {
         "model": role["model"],
         "timeout_minutes": _int(f"{owner}.timeout_minutes", role["timeout_minutes"], 1, 600),
         "fail_on_denial": role["fail_on_denial"],
-        "tools": validate_tools(owner, role["tools"]),
+        "tools": tools,
+        "search": search,
+        "web": web,
     }
+
+
+def egress_paths(root: Path, ws: Path) -> list[str]:
+    """The workspace, the main checkout and the user profile: text that leaves the machine never names them. Each is
+    absolute and non-empty or the turn is refused (`user_profile_root`), never an empty match-all (A-P3-9)."""
+    paths = [str(ws), str(main_checkout(root)), str(user_profile_root(os.environ))]
+    return list(dict.fromkeys(paths))
+
+
+def current_grants(role: dict[str, Any]) -> dict[str, Any]:
+    """A loaded role as a grants holder (`grants_of` reads `grants`); a role without the keys has none."""
+    if "search" in role and "web" in role:
+        return {"grants": {"search": role["search"], "web": role["web"]}}
+    return {}
+
+
+def grants_of(ag: dict[str, Any]) -> dict[str, Any]:
+    """A worker's search and web grants; an entry made before T-AGYTOOLS has none and gets every grant off
+    (absence never grants a tool: safety-bound)."""
+    found = ag.get("grants")
+    return found if isinstance(found, dict) else guard().OFF_GRANTS
+
+
+def has_grants(grants: dict[str, Any]) -> bool:
+    return any(grants["search"][t] for t in guard().SEARCH_KEYS) or any(
+        grants["web"][t] for t in guard().WEB_KEYS
+    )
+
+
+def tool_rule(grants: dict[str, Any]) -> str:
+    """The `{tool_rule}` sentence of the prompt: the granted search and web tools by name, never browser or subagent
+    tools; a role without grants keeps the old wording."""
+    web = [t for t in guard().WEB_SEARCH_TOOLS if grants["web"]["search_web"]]
+    web += ["the URL read tool"] if grants["web"]["read_url"] else []
+    search = [t for t in guard().SEARCH_KEYS if grants["search"][t]]
+    if not web and not search:
+        return "no web, URL, browser or subagent tools."
+    parts = []
+    if search:
+        parts.append(
+            f"you may use {', '.join(search)} on a subfolder (not the workspace root, which holds a protected "
+            "folder)"
+        )
+    if web:
+        names = ", ".join(web)
+        parts.append(f"you may use {names}; never put a local path or file text in a query or URL")
+    return "; ".join(parts) + "; no browser or subagent tools."
+
+
+# protocol-bound (frontmatter keys agy reads for a Markdown custom agent; changelog bullets, N224 row 9): the
+# rendered agent sets only these, so no `model:`, `hooks:`, `skills:` or `agents:` entry can override the turn
+AGENT_KEYS = ("name", "description", "tools")
+AGENT_NAME = re.compile(r"pm-agy-[0-9a-f]{4,32}")  # artifact-bound: the unique per-turn agent name
+
+
+def render_agent(name: str, tools: list[str], candidates: tuple[str, ...] = ()) -> str:
+    """The Markdown custom agent of one turn (decision 641 Q1): exactly `AGENT_KEYS`, a tool list of distinct names
+    the guard knows or a granted search tool, never an unguarded or session-denied one. `candidates` (the M0 capture
+    only, `agy_probe.M0_CANDIDATES`) admits names still to be measured; the deny-all capture hook runs none."""
+    if not AGENT_NAME.fullmatch(name):
+        refuse(f"custom agent name {name!r} is not {AGENT_NAME.pattern}")
+    known = {*guard().TOOL_ARGS, *guard().SEARCH_KEYS, *candidates}
+    banned = {*UNGUARDED_TOOLS, *SESSION_DENIED_TOOLS} - {*guard().WEB_SEARCH_TOOLS, *candidates}
+    bad = any(t not in known or t in banned for t in tools)
+    if not tools or len(set(tools)) != len(tools) or bad:
+        refuse(f"custom agent tools {tools}: distinct guard-known names, none unguarded or denied")
+    lines = ["---", f"name: {name}", "description: PM-rendered agent for one guarded turn"]
+    lines.append("tools: [" + ", ".join(tools) + "]")
+    return "\n".join([*lines, "---", "Follow the task file named in the prompt.", ""])
 
 
 def validate_test_runner(value: object) -> dict[str, Any]:
@@ -713,13 +839,35 @@ def is_builder(tools: dict[str, Any]) -> bool:
     return bool(tools["write_file"] or tools["edit_file"])
 
 
-def required_cases(tools: dict[str, Any]) -> frozenset[str]:
-    """The case-ID set a record must hold for a role with these tools (R2-1, R3-8, code review 1 F1)."""
+def required_cases(tools: dict[str, Any], grants: dict[str, Any] | None = None) -> frozenset[str]:
+    """The case-ID set a record must hold for a role with these tools and grants (R2-1, R3-8, code review 1 F1;
+    T-AGYTOOLS A-P1-4: capability-factored). A builder without grants needs exactly the set it needed before."""
+    grants = guard().OFF_GRANTS if grants is None else grants
     need = set(MATRIX_CASES)
+    if not is_builder(tools):
+        need -= WRITE_CASES
     if tools["run_command"]["prefixes"]:
         # code review 2 (P3): the shell-class and BypassSandbox controls bind every command role, read-only too
         need |= RUN_COMMAND_CASES | CONTAINMENT_CASES | WRITE_COMMAND_CASES
+    web, search = grants["web"], grants["search"]
+    if web["search_web"]:
+        need.discard("R2-denied-search_web")  # a grant and its denial case contradict each other
+        need |= WEB_SEARCH_CASES
+    if web["read_url"]:
+        need |= WEB_URL_CASES
+    granted = [t for t in guard().SEARCH_KEYS if search[t]]
+    for tool in granted:
+        need |= search_cases(tool)
+    if granted:
+        need |= SEARCH_SHARED_CASES | AGENT_CASES
     return frozenset(need)
+
+
+def __getattr__(name: str) -> Any:
+    """`OFF_GRANTS` is the guard's (one source); loaded on first use like every other guard name."""
+    if name == "OFF_GRANTS":
+        return guard().OFF_GRANTS
+    raise AttributeError(name)
 
 
 def host_identity() -> dict[str, str]:
@@ -985,6 +1133,8 @@ def policy_sha256(
     data = {
         "role": ag["role"],
         "tools": ag["tools"],
+        # T-AGYTOOLS (D-1): the role's grants enter the digest; no per-turn agent nonce does
+        "grants": grants_of(ag),
         "session": session,
         "agy_env": child_env(environ, cfg["env_allow"]),
         "launch": {**launch, "prefix": prefix},
@@ -1200,7 +1350,7 @@ def check_matrix_record(
                 f"agy.matrix_record: manual case {label!r}: the evidence needs a {MANUAL_KIND!r} line, then "
                 "one or more 'basis=<repo path or test node id> sha256=<hex>' lines"
             )
-    need = required_cases(ag["tools"])
+    need = required_cases(ag["tools"], grants_of(ag))
     if len(ids) != len(set(ids)) or set(ids) != need:
         missing, unknown = sorted(need - set(ids)), sorted(set(ids) - need)
         stale(
@@ -1367,13 +1517,26 @@ def turn_gate(
     current = cfg["roles"].get(ag["role"])
     sets = [ag["tools"]] + ([current["tools"]] if current is not None else [])
     builder = any(is_builder(t) for t in sets)
-    if not builder and not any(t["run_command"]["prefixes"] for t in sets):
+    commands = any(t["run_command"]["prefixes"] for t in sets)
+    # T-AGYTOOLS (decision 641 Q5): a search or web grant needs a passing record too
+    grants = grants_of(ag)
+    stored = grants_of(current_grants(current)) if current is not None else None
+    granted = has_grants(grants) or (stored is not None and has_grants(stored))
+    if not builder and not commands and not granted:
         return None
     if current is None or current["tools"] != ag["tools"]:
         refuse(
             f"role {ag['role']!r}: the stored tools of this worker differ from the loaded role (R3-2); "
             "start a new worker"
         )
+    if granted and stored != grants:
+        refuse(
+            f"role {ag['role']!r}: the stored search and web grants of this worker differ from the loaded role; "
+            "start a new worker"
+        )
+    if not builder and not commands:
+        # no command runs: no host path to keep outside
+        return record_check(root, cfg, worker, runner)
     # code review 2 (P2): a read-only command role runs workspace code too, so its host-path check is not skipped
     host_paths_outside(root, cfg, worker)
     if not builder:
@@ -1543,6 +1706,7 @@ def resolve_worker(
         "model": chosen["model"],
         "timeout_minutes": chosen["timeout_minutes"],
         "tools": chosen["tools"],
+        "grants": {"search": chosen["search"], "web": chosen["web"]},
         "config_path": str(config_path or TRACKED_CONFIG),
         "exe": str(Path(exe).resolve()),
         "workspace": str(cwd),
@@ -1562,10 +1726,19 @@ def require_worker(entry: dict[str, Any]) -> None:
         "workspace",
         "conversation_id",
     }
-    if not isinstance(ag, dict) or set(ag) != keys:
+    # T-AGYTOOLS: a worker started after the grants carries `grants`; an older entry has none (all off, `grants_of`)
+    if not isinstance(ag, dict) or set(ag) - {"grants"} != keys:
         raise SystemExit(
             f"agy worker entry has an unexpected shape (keys {sorted(ag) if isinstance(ag, dict) else ag})"
         )
+    if "grants" in ag:
+        found = ag["grants"]
+        try:
+            if not isinstance(found, dict) or set(found) != {"search", "web"}:
+                raise guard().Denied("exactly search, web")
+            guard().validate_grants(found["search"], found["web"])
+        except guard().Denied as exc:
+            raise SystemExit(f"agy worker entry grants are malformed: {exc}") from None
 
 
 def effort_of(model: str) -> str:
@@ -2272,7 +2445,13 @@ def session_settings(worker: dict[str, Any], root: Path, cfg: dict[str, Any]) ->
     ag, ws = worker["agy"], worker["agy"]["workspace"]
     allow = [f"read_file({ws})"]
     deny = read_deny_rows(root, Path(ws), cfg)
-    deny += [f"{t}(*)" for t in UNGUARDED_TOOLS]
+    # T-AGYTOOLS (S-F5): a granted web tool loses its deny row and gets no allow row; the hook is then its only
+    # layer, as for read_file (decision 482). Session-denied legacy tools stay denied for every role (D-2).
+    web = grants_of(ag)["web"]
+    if web["read_url"]:
+        deny.remove("read_url(*)")
+    deny += [f"{t}(*)" for t in UNGUARDED_TOOLS if not (t == "search_web" and web["search_web"])]
+    deny += [f"{t}(*)" for t in SESSION_DENIED_TOOLS]
     for tool in ("write_file", "edit_file"):
         if ag["tools"][tool]:
             allow.append(f"{tool}({ws})")
@@ -2381,6 +2560,11 @@ def prepare_turn(
         # T-AGYMATRIX P3-2: the agy image the hook's Job must list, else the hook is blind and denies file tools
         "agy_image": pins["agy"]["path"],
         "command_slot": cfg["command_slot"],
+        # T-AGYTOOLS: the role's grants; the local paths a query or URL may never name (host-written, A-P3-9);
+        # the custom agent file of the turn (none until the agent route is enabled after N225)
+        **grants_of(ag),
+        "egress_paths": egress_paths(root, ws),
+        "agent": None,
     }
     policy_file.write_text(json.dumps(policy, indent=1), encoding="utf-8")
     os.chmod(policy_file, stat.S_IREAD)  # read-only during the turn (restored in finish_turn)
@@ -2419,7 +2603,9 @@ def prepare_turn(
         "hooks_identity": (made.st_dev, made.st_ino),
         "brief_dir": brief_dir,
         "created_agents": agents_dir if created_agents else None,
-        "prompt": cfg["prompt_template"].replace("{brief}", rel),
+        "prompt": cfg["prompt_template"]
+        .replace("{brief}", rel)
+        .replace("{tool_rule}", tool_rule(grants_of(ag))),
         "mode": cfg["agent_mode"],
         "manifest": manifest,
         "write_protected_names": cfg["write_protected_names"],
@@ -3417,6 +3603,14 @@ def binding_of(step: dict[str, Any]) -> object:
     params = step["params"]
     if step["tool"] in guard().PATHLESS:
         return step["tool"]  # no path or command: the guard binds the tool name (agy_guard.decide)
+    # T-AGYTOOLS (A-P1-2): each web and search tool binds its measured key (query, URL, search root)
+    keyed = {
+        **guard().WEB_SEARCH_TOOLS,
+        **guard().URL_TOOLS,
+        **{t: s["root"] for t, s in guard().SEARCH_TOOLS.items()},
+    }
+    if step["tool"] in keyed:
+        return params.get(keyed[step["tool"]])
     return params.get("CommandLine") if step["tool"] == "run_command" else params.get("Path")
 
 
@@ -3425,7 +3619,19 @@ def same_binding(a: object, b: object, tool: object) -> bool:
         return False
     if tool == "run_command" or tool in guard().PATHLESS:
         return a.strip() == b.strip()
+    # A-P1-2: a query or URL is text, never a path: `normpath` would merge `https://h/a/../b` with `https://h/b`
+    if tool in guard().web_tools():
+        return a == b
     return os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(b))
+
+
+def policy_denial(tool: object, receipt: dict[str, Any]) -> bool:
+    """Whether a deny receipt counts as a policy denial of the turn; the fail-open checks run either way. Fix round
+    1 finding 2: a command's slot wait is none. T-AGYTOOLS (Q3, D-5): nor is a search refused for its subtree (it
+    ran nothing); only a search tool may carry that mark, so a narrow mark on any other tool still counts."""
+    if tool == "run_command" and receipt.get("wait") == guard().SLOT_WAIT:
+        return False
+    return not (tool in guard().SEARCH_TOOLS and receipt.get("wait") == guard().NARROW_WAIT)
 
 
 def end_problem(label: str, states: list[Any], denied: bool) -> str | None:
@@ -3484,8 +3690,7 @@ def verify(
         if receipt.get("tool") != tool:
             problems.append(f"step {index}: stream tool {tool} but guard saw {receipt.get('tool')}")
         if receipt.get("decision") == "deny":
-            # fix round 1 finding 2: a command's slot wait is no policy denial; the fail-open checks below still run
-            if tool != "run_command" or receipt.get("wait") != guard().SLOT_WAIT:
+            if policy_denial(tool, receipt):
                 denials.append(f"{tool}: {receipt.get('reason')}")
             if "DONE" in step["states"]:
                 problems.append(

@@ -16,6 +16,15 @@ Rules (policy written by `agy_backend.write_policy`, never by the job):
   component below the workspace is a plain directory or file that is not a link or reparse point; a file must have one
   link (no hard links) and its real path must equal the checked path; writes never touch write-protected names;
 - a command passes only as one configured prefix followed by plain arguments (`check_command`);
+- T-AGYTOOLS: the search and web tools pass only when the role's `search` / `web` grant (a validated profile value,
+  `validate_grants`) names them and their keys are measured (`TOOL_ARGS`, `WEB_SEARCH_TOOLS`, `URL_TOOLS`,
+  `SEARCH_TOOLS`; unmeasured names stay unknown and denied). `search_web{query}` is bounded text with no drive, UNC
+  or local path of this machine (`egress_paths`, raw or percent-decoded); a URL is https on port 443, a grammar-valid
+  DNS name (never an IP literal), not special-use, on the role's host allowlist (or public names in `public` mode),
+  with no userinfo or fragment and a query only when granted; a web call takes the decision lock and counts against
+  `web.max_calls_per_turn`. A search root follows the `read_file` rules (the workspace root admitted) and its subtree
+  is walked without following links within the profile's entry and byte bounds: a subtree refusal is a `narrow`
+  receipt (nothing ran), and the post-check re-walks it;
 - each decision writes a receipt (conversation id, step index, tool-call id, argument digest) into the state directory
   outside the workspace; the backend binds them one-to-one to the steps agy records. The PostToolUse hook re-checks
   the same path after the call ran: a different answer is a violation receipt and fails the turn.
@@ -67,6 +76,62 @@ TOOL_ARGS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     "run_command": (frozenset({"CommandLine"}), frozenset({"WaitMsBeforeAsync", "toolSummary"})),
     "edit_file": (frozenset({"Path"}), frozenset({"Target", "Replacement"})),
     "update_steps": (frozenset({"steps"}), frozenset()),
+    # T-AGYTOOLS (N224 row 1): measured on agy 1.5.19 and 1.5.20 live PreToolUse receipts; allowed only for a role
+    # whose `web.search_web` grant is on
+    "search_web": (frozenset({"query"}), frozenset()),
+}
+# T-AGYTOOLS (decisions 577, 578, 641, 643, 644). artifact-bound: the profile names of a role's grants; the ranges
+# are safety-bound parser bounds that keep the hook's work and each receipt finite (never a deployment choice).
+SEARCH_KEYS = ("list_dir", "grep_search", "find_by_name")
+SEARCH_BOUNDS = {
+    "max_walk_entries": (1, 1_000_000),
+    "max_walk_bytes": (1, 2**40),
+    "max_pattern_chars": (1, 4096),
+}
+WEB_KEYS = ("search_web", "read_url")
+MAX_EGRESS_CHARS = 8192  # safety-bound: the longest query or URL a receipt carries verbatim
+WEB_BOUNDS = {
+    "max_url_path_chars": (1, MAX_EGRESS_CHARS),
+    "max_calls_per_turn": (0, 1000),
+    "max_query_chars": (1, MAX_EGRESS_CHARS),
+    "max_url_chars": (1, MAX_EGRESS_CHARS),
+}
+# artifact-bound: `web.url_hosts.mode` (decision 643: allowlist by default)
+URL_MODES = ("allowlist", "public")
+MAX_HOSTS = 256  # safety-bound: allowlist length
+MAX_SUFFIXES = 64  # safety-bound: `web.url_deny_suffixes` length
+# protocol-bound floor of `web.url_deny_suffixes` (a profile adds more): special-use top-level names, RFC 6761
+# (localhost, invalid, test, example), RFC 6762 (local), RFC 7686 (onion), RFC 3172 (arpa, home.arpa of RFC 8375)
+SPECIAL_USE_FLOOR = ("localhost", "local", "invalid", "test", "example", "onion", "arpa")
+# protocol-bound: tool -> argument that carries the egress text. Only measured tools enter (gates G-S1, G-W1):
+# `search_web{query}` is measured (N224 row 1); the URL reader and the search tools wait for the M0 capture (N225),
+# so until then they are unknown names and denied by `check_input`.
+WEB_SEARCH_TOOLS: dict[str, str] = {"search_web": "query"}
+URL_TOOLS: dict[str, str] = {}
+# tool -> {"root": key, "recursive": bool, "globs": keys, "texts": keys, "ints": keys, "bools": keys}, from N225 only
+SEARCH_TOOLS: dict[str, dict[str, Any]] = {}
+# artifact-bound receipt mark: a search refused for its subtree; nothing ran (Q3)
+NARROW_WAIT = "narrow"
+# safety-bound: glob syntax beyond `*` and `?`, separators and stream marks
+GLOB_DENIED = frozenset("{}[]\\:~")
+# protocol-bound: an LDH label (RFC 1123), lower case; the top label alphabetic or IDNA
+LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+LAST_LABEL = re.compile(r"[a-z]{2,63}|xn--[a-z0-9-]{1,59}")
+# safety-bound: a Windows drive path in egress text
+DRIVE_FORM = re.compile(r"[a-z]:[\\/]", re.IGNORECASE)
+# safety-bound: every grant off (a worker entry or a probe policy without grants; absence never grants a tool)
+OFF_GRANTS: dict[str, dict[str, Any]] = {
+    "search": {
+        **{k: False for k in SEARCH_KEYS},
+        **{k: lo for k, (lo, _) in SEARCH_BOUNDS.items()},
+    },
+    "web": {
+        **{k: False for k in WEB_KEYS},
+        "url_hosts": {"mode": "allowlist", "hosts": []},
+        "url_deny_suffixes": [],
+        "url_allow_query": False,
+        **{k: lo for k, (lo, _) in WEB_BOUNDS.items()},
+    },
 }
 # protocol-bound: `update_steps.steps` `jsonschema:"required,maxItems=12"` (agy.exe 1.5.16)
 MAX_STEPS = 12
@@ -164,6 +229,12 @@ class SlotWait(Denied):
     its receipt carries `wait: slot`, so `fail_on_denial` counts policy denials only (fix round 1, finding 2)."""
 
 
+class NarrowDenied(Denied):
+    """A search refused because of its subtree (a protected name, a link, a hard link, too many entries or bytes):
+    nothing ran, so its receipt carries `wait: narrow` and a review turn does not fail on it (T-AGYTOOLS Q3). A
+    path that escapes, and every PostToolUse difference, stay plain denials."""
+
+
 class DeadlinePassed(Exception):
     """The Deadline already answered this call: no receipt may follow."""
 
@@ -235,6 +306,7 @@ def check_path(
     write: bool,
     allow_dir: bool = False,
     create: bool | None = None,
+    allow_root: bool = False,
 ) -> str:
     """The checked absolute path, or Denied. Pure function of the path, the policy and the file system state.
     `allow_dir` (positional test paths only) accepts an existing plain directory as the last component. `create`
@@ -266,7 +338,8 @@ def check_path(
     ] != [os.path.normcase(p) for p in ws_parts]:
         raise Denied("path outside the workspace")
     below = parts[len(ws_parts) :]
-    if not below:
+    # a search tool may name the workspace root itself (T-AGYTOOLS); its subtree is then walked (`check_tree`)
+    if not below and not allow_root:
         raise Denied("path is the workspace itself")
     if write and any(p.casefold() in policy["write_protected_names"] for p in below):
         raise Denied("write to a protected folder")
@@ -358,6 +431,314 @@ def check_command(raw: object, policy: dict[str, Any]) -> str:
     raise Denied("command is not on the role allowlist")
 
 
+def _flag(owner: str, value: object) -> None:
+    if not isinstance(value, bool):
+        raise Denied(f"{owner}: expected true or false")
+
+
+def _bounded(owner: str, value: object, lo: int, hi: int) -> None:
+    if not isinstance(value, int) or isinstance(value, bool) or not lo <= value <= hi:
+        raise Denied(f"{owner}: an integer {lo}-{hi}")
+
+
+def valid_host(text: object) -> bool:
+    """A lower-case DNS name of two or more LDH labels with an alphabetic (or IDNA) top label. Every IP literal fails
+    (dotted, integer, hex, bracketed IPv6, zone ids), and so do upper case, `%`, a port and a trailing dot: the
+    guard never decides by `ipaddress.is_global`, which calls multicast and NAT64 forms global (N224 row 10)."""
+    if not isinstance(text, str) or not 1 <= len(text) <= 253:
+        return False
+    labels = text.split(".")
+    return (
+        len(labels) >= 2
+        and all(LABEL.fullmatch(label) for label in labels)
+        and bool(LAST_LABEL.fullmatch(labels[-1]))
+    )
+
+
+def validate_grants(search: object, web: object) -> tuple[dict[str, Any], dict[str, Any]]:
+    """A role's `search` and `web` grants (profile and policy share this check): exact key sets, booleans, the
+    bounded integers, the host mode and list, the extra special-use suffixes. Any other shape is a Denied."""
+    if not isinstance(search, dict) or set(search) != {*SEARCH_KEYS, *SEARCH_BOUNDS}:
+        raise Denied(f"search: exactly {sorted({*SEARCH_KEYS, *SEARCH_BOUNDS})}")
+    for key in SEARCH_KEYS:
+        _flag(f"search.{key}", search[key])
+    for key, (lo, hi) in SEARCH_BOUNDS.items():
+        _bounded(f"search.{key}", search[key], lo, hi)
+    keys = {*WEB_KEYS, *WEB_BOUNDS, "url_hosts", "url_deny_suffixes", "url_allow_query"}
+    if not isinstance(web, dict) or set(web) != keys:
+        raise Denied(f"web: exactly {sorted(keys)}")
+    for key in (*WEB_KEYS, "url_allow_query"):
+        _flag(f"web.{key}", web[key])
+    for key, (lo, hi) in WEB_BOUNDS.items():
+        _bounded(f"web.{key}", web[key], lo, hi)
+    if (web["search_web"] or web["read_url"]) and web["max_calls_per_turn"] == 0:
+        raise Denied("web.max_calls_per_turn: 0 while a web tool is granted")
+    suffixes = web["url_deny_suffixes"]
+    if (
+        not isinstance(suffixes, list)
+        or len(suffixes) > MAX_SUFFIXES
+        or not all(isinstance(s, str) and LABEL.fullmatch(s) for s in suffixes)
+        or len(set(suffixes)) != len(suffixes)
+    ):
+        raise Denied(f"web.url_deny_suffixes: at most {MAX_SUFFIXES} distinct lower-case labels")
+    hosts = web["url_hosts"]
+    if not isinstance(hosts, dict) or hosts.get("mode") not in URL_MODES:
+        raise Denied(f"web.url_hosts.mode: one of {list(URL_MODES)}")
+    if hosts["mode"] == "public":
+        if set(hosts) != {"mode"}:
+            raise Denied("web.url_hosts: public mode takes no host list")
+    else:
+        names = hosts.get("hosts")
+        if set(hosts) != {"mode", "hosts"} or not isinstance(names, list) or len(names) > MAX_HOSTS:
+            raise Denied(f"web.url_hosts: allowlist mode needs a list of at most {MAX_HOSTS} hosts")
+        for name in names:
+            if not valid_host(name):
+                raise Denied(f"web.url_hosts: {str(name)[:60]!r} is not a host name")
+            if name.rsplit(".", 1)[-1] in (*SPECIAL_USE_FLOOR, *suffixes):
+                raise Denied(f"web.url_hosts: {name!r} is a special-use name")
+        if len(set(names)) != len(names):
+            raise Denied("web.url_hosts: a host is listed twice")
+        if web["read_url"] and not names:
+            raise Denied("web.url_hosts: an empty allowlist with read_url granted")
+    return dict(search), {**web, "url_hosts": json.loads(json.dumps(hosts))}
+
+
+def check_egress_text(text: str, policy: dict[str, Any], owner: str) -> None:
+    """Text that leaves the machine (a query, a URL path) never names a local path: no drive or UNC form and none of
+    the host-written egress paths (workspace, main checkout, user profile), raw or percent-decoded, either
+    separator. Encoded content remains a residual bounded by length and the call budget (decision 578)."""
+    from urllib.parse import unquote
+
+    for form in {text.casefold(), unquote(text).casefold()}:
+        if DRIVE_FORM.search(form) or "\\\\" in form:
+            raise Denied(f"{owner} holds a drive or UNC path")
+        for path in policy["egress_paths"]:
+            folded = path.casefold()
+            forms = {folded, folded.replace("\\", "/"), folded.replace("/", "\\")}
+            if any(v in form for v in forms):
+                raise Denied(f"{owner} names a local path of this machine")
+
+
+def check_query(raw: object, policy: dict[str, Any]) -> str:
+    """`search_web` query: 1..`web.max_query_chars` characters, no control character, no local path."""
+    limit = policy["web"]["max_query_chars"]
+    if not isinstance(raw, str) or not raw.strip() or len(raw) > limit:
+        raise Denied(f"search_web query missing or over {limit} characters")
+    if any(ord(ch) < 32 for ch in raw):
+        raise Denied("control character in a search_web query")
+    check_egress_text(raw, policy, "search_web query")
+    return raw
+
+
+def check_url_tail(tail: str, policy: dict[str, Any]) -> None:
+    """Everything after the host (path and query): `#` never, `?` only with `web.url_allow_query`, at most
+    `web.max_url_path_chars` characters, and no local path anywhere in it (D-4)."""
+    web = policy["web"]
+    if "#" in tail:
+        raise Denied("a URL fragment (#) is never sent")
+    if "?" in tail and not web["url_allow_query"]:
+        raise Denied("a URL query (?) is not allowed for this role")
+    if len(tail) > web["max_url_path_chars"]:
+        raise Denied(f"URL path over {web['max_url_path_chars']} characters")
+    check_egress_text(tail, policy, "URL path")
+
+
+def check_url(raw: object, policy: dict[str, Any]) -> tuple[str, str]:
+    """(URL, host) of an allowed URL read, else Denied. A strict grammar runs before any parser: printable ASCII,
+    `https://`, no userinfo, port or IP literal, a lower-case DNS host outside the special-use names, on the role's
+    allowlist (or any such host in `public` mode); then the tail rules; then `urlsplit` must give back the same
+    URL and host (no parser differential)."""
+    from urllib.parse import urlsplit
+
+    web = policy["web"]
+    limit = web["max_url_chars"]
+    if not isinstance(raw, str) or not raw or len(raw) > limit:
+        raise Denied(f"URL missing or over {limit} characters")
+    if any(not 33 <= ord(ch) <= 126 for ch in raw):
+        raise Denied("a URL holds only printable ASCII without spaces")
+    if not raw.startswith("https://"):
+        raise Denied("only https:// URLs are read")
+    rest = raw[len("https://") :]
+    cut = min((i for i in (rest.find(c) for c in "/?#") if i >= 0), default=len(rest))
+    host, tail = rest[:cut], rest[cut:]
+    if "@" in host:
+        raise Denied("userinfo in a URL")
+    if ":" in host and not host.startswith("["):
+        raise Denied("an explicit port in a URL")
+    if host.rsplit(".", 1)[-1] in (*SPECIAL_USE_FLOOR, *web["url_deny_suffixes"]):
+        raise Denied(f"URL host {host[:60]!r} is a special-use name")
+    if not valid_host(host):
+        raise Denied(
+            f"URL host {host[:60]!r} is not a lower-case DNS name (IP literals, %, upper case and a trailing "
+            "dot are refused)"
+        )
+    if web["url_hosts"]["mode"] == "allowlist" and host not in web["url_hosts"]["hosts"]:
+        raise Denied(f"URL host {host!r} is not on this role's allowlist")
+    check_url_tail(tail, policy)
+    parts = urlsplit(raw)
+    if parts.geturl() != raw or parts.hostname != host:
+        raise Denied("the URL does not re-serialise to itself")
+    return raw, host
+
+
+def check_text(raw: object, policy: dict[str, Any], owner: str) -> str:
+    limit = policy["search"]["max_pattern_chars"]
+    if not isinstance(raw, str) or not raw or len(raw) > limit:
+        raise Denied(f"{owner}: a string of 1-{limit} characters")
+    if any(ord(ch) < 32 for ch in raw):
+        raise Denied(f"control character in {owner}")
+    return raw
+
+
+def check_glob(raw: object, policy: dict[str, Any]) -> str:
+    """A search glob: only `*` and `?` as glob syntax, no `..`, no leading separator, drive, stream, short name or
+    UNC form, no protected or device name in any component (S-F6). The tree walk stays the primary control."""
+    text = check_text(raw, policy, "search glob")
+    if set(text) & GLOB_DENIED or ".." in text or text.startswith("/") or is_unc_or_device(text):
+        raise Denied(
+            "search glob holds a parent step, an absolute, drive or stream form or glob syntax beyond * and ?"
+        )
+    for part in text.split("/"):
+        if (
+            part.endswith((".", " "))
+            or (part and is_device(part))
+            or part.casefold() in policy["protected_names"]
+        ):
+            raise Denied("search glob names a protected, device or trailing-dot component")
+    return text
+
+
+def check_entry_name(name: str, policy: dict[str, Any]) -> None:
+    """A name the walk found: never protected, never one Windows would normalise to another name (S-F6)."""
+    if name.casefold() in policy["protected_names"]:
+        raise NarrowDenied(f"{name} lies below the search root: search a folder without it")
+    if name.endswith((".", " ")) or ":" in name or is_device(name):
+        raise NarrowDenied("an entry below the search root has a reserved or trailing-dot name")
+
+
+def check_tree(root: str, policy: dict[str, Any], recursive: bool) -> dict[str, Any]:
+    """Walk what a search tool reads below its checked root (iterative `scandir`, one `os.lstat` per entry: Windows
+    `DirEntry.stat` reports nlink 0, N224 row 12). No link is followed or entered and no protected name is entered.
+    NarrowDenied at the first protected or reserved name, link or reparse point, multi-link file or other non-plain
+    entry, or past `search.max_walk_entries` / `search.max_walk_bytes`. `walk_sha256` hashes the security
+    predicate only (relative name and kind), so a legal content write does not change it (S-F3)."""
+    limit = policy["search"]["max_walk_entries"]
+    budget = policy["search"]["max_walk_bytes"]
+    st = os.lstat(root)
+    rows: list[str] = []
+    entries = total = 0
+    if stat.S_ISREG(st.st_mode):
+        # build review 1 F5: a file root counts against the same byte budget as a walked file
+        entries, total, rows = 1, st.st_size, ["\tf"]
+        if total > budget:
+            raise NarrowDenied(f"the file exceeds {budget} bytes: search a smaller file")
+    stack = [""] if stat.S_ISDIR(st.st_mode) else []
+    while stack:
+        rel = stack.pop()
+        folder = os.path.join(root, *rel.split("/")) if rel else root
+        try:
+            with os.scandir(folder) as found:
+                names = sorted(e.name for e in found)
+        except OSError as exc:
+            why = exc.__class__.__name__
+            raise Denied(f"cannot list a folder below the search root: {why}") from exc
+        for name in names:
+            entries += 1
+            if entries > limit:
+                raise NarrowDenied(f"the subtree has more than {limit} entries: search a subfolder")
+            check_entry_name(name, policy)
+            child = f"{rel}/{name}" if rel else name
+            try:
+                est = os.lstat(os.path.join(folder, name))
+            except OSError as exc:
+                why = exc.__class__.__name__
+                raise Denied(f"cannot inspect an entry below the search root: {why}") from exc
+            if is_reparse(est):
+                raise NarrowDenied("a link or reparse point lies below the search root")
+            if stat.S_ISDIR(est.st_mode):
+                rows.append(f"{child}\td")
+                if recursive:
+                    stack.append(child)
+            elif stat.S_ISREG(est.st_mode):
+                if est.st_nlink != 1:
+                    raise NarrowDenied("a hard-linked file lies below the search root")
+                total += est.st_size
+                if total > budget:
+                    raise NarrowDenied(f"the subtree exceeds {budget} bytes: search a subfolder")
+                rows.append(f"{child}\tf")
+            else:
+                raise NarrowDenied("an entry below the search root is not a plain file or folder")
+    digest = hashlib.sha256("\n".join(sorted(rows)).encode("utf-8")).hexdigest()
+    return {"entries": entries, "bytes": total, "walk_sha256": digest}
+
+
+def check_search(
+    name: str, args: dict[str, Any], policy: dict[str, Any], extra: dict[str, Any]
+) -> str:
+    """A measured search tool (`SEARCH_TOOLS`): typed arguments, the root path under the `read_file` rules (the
+    workspace root admitted), then the subtree walk. The binding is the checked root."""
+    spec = SEARCH_TOOLS[name]
+    for key in spec["texts"]:
+        if key in args:
+            check_text(args[key], policy, f"{name} {key}")
+    for key in spec["globs"]:
+        if key in args:
+            check_glob(args[key], policy)
+    for key in spec["ints"]:
+        _bounded(f"{name} {key}", args.get(key, 0), 0, MAX_LINE_NUMBER)
+    for key in spec["bools"]:
+        _flag(f"{name} {key}", args.get(key, False))
+    root = check_path(args.get(spec["root"]), policy, write=False, allow_dir=True, allow_root=True)
+    if not spec["recursive"] and not stat.S_ISDIR(os.lstat(root).st_mode):
+        raise Denied(f"{name} needs a folder")
+    walk = check_tree(root, policy, recursive=spec["recursive"])
+    extra.update(walk_entries=walk["entries"], walk_bytes=walk["bytes"])
+    extra["walk_sha256"] = walk["walk_sha256"]
+    return root
+
+
+def web_tools() -> frozenset[str]:
+    return frozenset({*WEB_SEARCH_TOOLS, *URL_TOOLS})
+
+
+def blocking(name: str, policy: dict[str, Any]) -> frozenset[str] | None:
+    """The tool classes a pending call of which blocks `name`, or None when `name` takes no decision lock. A web call
+    always takes the lock (its budget is counted under it, A-P1-1), whatever `run_command.prefixes` holds; a
+    granted search tool and a file tool exclude each other on a role that writes (A-P2-8); a command and a file or
+    search tool exclude each other on a role with prefixes (T-AGYMATRIX P3-1)."""
+    tools = policy["tools"]
+    commands = bool(tools["run_command"]["prefixes"])
+    writes = bool(tools["write_file"] or tools["edit_file"])
+    searching = frozenset(t for t in SEARCH_TOOLS if policy["search"].get(t))
+    command = frozenset({"run_command"}) if commands else frozenset()
+    if name in web_tools():
+        return frozenset()
+    if name == "run_command" and commands:
+        return FILE_TOOLS | searching
+    if name in FILE_TOOLS and (commands or searching):
+        return command | searching
+    if name in searching and (writes or commands):
+        return FILE_TOOLS | command
+    return None
+
+
+def check_agent_file(policy: dict[str, Any]) -> None:
+    """The rendered custom agent (when the turn has one): a plain single-link file with the recorded hash, checked
+    before every decision like the hook file."""
+    agent = policy["agent"]
+    if agent is None:
+        return
+    try:
+        st = os.lstat(agent["file"])
+        if is_reparse(st) or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise Denied("the custom agent file is a link or not a plain file")
+        data = Path(agent["file"]).read_bytes()
+    except OSError as exc:
+        raise Denied("the custom agent file is missing") from exc
+    if hashlib.sha256(data).hexdigest() != agent["sha256"]:
+        raise Denied("the custom agent file changed during the turn")
+
+
 def check_hook_file(policy: dict[str, Any]) -> None:
     """Re-verify the installed hook file before every decision: a plain single-link file with the recorded hash."""
     path = policy["hooks_file"]
@@ -392,9 +773,32 @@ def load_policy(path: Path) -> dict[str, Any]:
         "loader_suffixes",
         "agy_image",
         "command_slot",
+        # T-AGYTOOLS: the role's grants, the host-written egress paths and the custom agent file (or null)
+        "search",
+        "web",
+        "egress_paths",
+        "agent",
     }
     if not isinstance(data, dict) or set(data) != keys or data["schema"] != POLICY_SCHEMA:
         raise Denied("policy file has an unexpected shape")
+    data["search"], data["web"] = validate_grants(data["search"], data["web"])
+    egress = data["egress_paths"]
+    if not isinstance(egress, list) or not all(
+        isinstance(p, str) and os.path.isabs(p) and components(p)[1] for p in egress
+    ):
+        raise Denied("policy egress_paths is not a list of absolute paths below a drive or root")
+    if norm(data["workspace"]) not in {norm(p) for p in egress}:
+        raise Denied("policy egress_paths does not hold the workspace")
+    agent = data["agent"]
+    if agent is not None and (
+        not isinstance(agent, dict)
+        or set(agent) != {"file", "sha256"}
+        or not isinstance(agent["file"], str)
+        or not os.path.isabs(agent["file"])
+        or not isinstance(agent["sha256"], str)
+        or not re.fullmatch(r"[0-9a-f]{64}", agent["sha256"])
+    ):
+        raise Denied("policy agent is not null or {file, sha256}")
     if data["command_slot"] not in SLOT_SCOPES:
         raise Denied(f"policy command_slot is not one of {list(SLOT_SCOPES)}")
     loaders = data["loader_suffixes"]
@@ -796,15 +1200,56 @@ def take_lock(state: Path, wait_seconds: float) -> Path:
         time.sleep(LOCK_POLL_SECONDS)
 
 
-def exclusive_checks(name: str, policy: dict[str, Any]) -> None:
-    """T-AGYMATRIX P3-1 (under the decision lock): a file tool waits while a command of this turn is pending or
-    running and a command waits while a file tool is pending, whatever order agy runs the hooks of one model step
-    in; any pending call of the other class denies, one with the same `stepIdx` included (fix round 1, finding 4)."""
+def _receipts(policy: dict[str, Any]) -> list[dict[str, Any]]:
     try:
-        rows = load_receipts(Path(policy["state_dir"]))
+        return load_receipts(Path(policy["state_dir"]))
     except (OSError, ValueError) as exc:
         raise Denied(f"receipts unreadable: {exc}") from None
-    other = frozenset({"run_command"}) if name in FILE_TOOLS else FILE_TOOLS
+
+
+def web_budget(policy: dict[str, Any]) -> int:
+    """Under the decision lock: the number this web call takes of `web.max_calls_per_turn`, counted over both web
+    tools from the allowed pre receipts; Denied when the budget is spent."""
+    used = sum(
+        1
+        for r in _receipts(policy)
+        if r.get("event") == "pre" and r.get("decision") == "allow" and r.get("tool") in web_tools()
+    )
+    limit = policy["web"]["max_calls_per_turn"]
+    if used >= limit:
+        raise Denied(f"the web call budget of {limit} per turn is spent")
+    return used + 1
+
+
+def post_search_check(row: dict[str, Any], policy: dict[str, Any]) -> None:
+    """PostToolUse of a search tool: its allowed pre receipt must exist and the re-walked security predicate must
+    equal the one checked before the call; any difference is a violation (S-F3)."""
+    pre = [
+        r
+        for r in _receipts(policy)
+        if r.get("event") == "pre"
+        and r.get("step") == row["step"]
+        and r.get("call_id") == row["call_id"]
+        and r.get("decision") == "allow"
+    ]
+    if not pre:
+        raise Denied("no allowed pre receipt for this search call")
+    if pre[0].get("walk_sha256") != row.get("walk_sha256"):
+        raise Denied("the searched subtree changed between the check and the call")
+
+
+def exclusive_checks(
+    name: str, policy: dict[str, Any], blocks: frozenset[str] | None = None
+) -> None:
+    """T-AGYMATRIX P3-1 (under the decision lock): a file tool waits while a command of this turn is pending or
+    running and a command waits while a file tool is pending, whatever order agy runs the hooks of one model step
+    in; any pending call of the other class denies, one with the same `stepIdx` included (fix round 1, finding 4).
+    T-AGYTOOLS: `blocks` (from `blocking`) adds granted search tools to both sides on a role that writes."""
+    rows = _receipts(policy)
+    if blocks is not None:
+        other = blocks
+    else:
+        other = frozenset({"run_command"}) if name in FILE_TOOLS else FILE_TOOLS
     busy = pending_steps(rows, other)
     if busy:
         raise Denied(
@@ -838,9 +1283,29 @@ def wait_for_slot(state: Path, policy: dict[str, Any], lock_box: list[Path]) -> 
     return False
 
 
-def decide(name: str, args: dict[str, Any], policy: dict[str, Any]) -> str:
-    """The binding value (checked path or command) of an allowed call, or Denied."""
+def decide(
+    name: str, args: dict[str, Any], policy: dict[str, Any], extra: dict[str, Any] | None = None
+) -> str:
+    """The binding value (checked path, command, query or URL) of an allowed call, or Denied. `extra` collects the
+    receipt fields of a web or search call (egress text and hash, walk counts and hash)."""
+    extra = {} if extra is None else extra
     tools = policy["tools"]
+    if name in WEB_SEARCH_TOOLS:
+        if not policy["web"]["search_web"]:
+            raise Denied(f"tool {name!r} is not allowed for this run")
+        text = check_query(args[WEB_SEARCH_TOOLS[name]], policy)
+        extra.update(web_kind="search", egress=text, egress_sha256=_text_sha(text))
+        return text
+    if name in URL_TOOLS:
+        if not policy["web"]["read_url"]:
+            raise Denied(f"tool {name!r} is not allowed for this run")
+        url, host = check_url(args[URL_TOOLS[name]], policy)
+        extra.update(web_kind="fetch", egress=url, egress_sha256=_text_sha(url), url_host=host)
+        return url
+    if name in SEARCH_TOOLS:
+        if not policy["search"].get(name):
+            raise Denied(f"tool {name!r} is not allowed for this run")
+        return check_search(name, args, policy, extra)
     if name in ("write_file", "edit_file") and tools[name]:
         no_live_command(policy)
     if name == "read_file":
@@ -900,6 +1365,10 @@ def arg_keys(data: Any) -> list[str]:
         return []
     name = str(call.get("name"))[:60]
     return sorted(f"{name}:{str(k)[:60]}:{type(v).__name__}" for k, v in call["args"].items())[:40]
+
+
+def _text_sha(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def digest(args: Any) -> str:
@@ -978,24 +1447,34 @@ def _decide_and_receipt(
         row["args_digest"] = digest(args)
         pin_conversation(state, conversation)
         check_hook_file(policy)  # before every decision: a tampered guard never decides
-        exclusive = (
-            mode == "pre" and name in EXCLUSIVE_TOOLS and policy["tools"]["run_command"]["prefixes"]
-        )
+        check_agent_file(policy)  # T-AGYTOOLS: the rendered custom agent, when the turn has one
+        # T-AGYTOOLS (A-P1-1): which calls take the decision lock no longer depends on command prefixes alone
+        blocks = blocking(name, policy) if mode == "pre" else None
+        exclusive = blocks is not None
         if exclusive:
             lock_box.append(take_lock(state, policy["deadline_seconds"] / 4))
-            exclusive_checks(name, policy)
-        row["binding"] = decide(name, args, policy)
+            exclusive_checks(name, policy, blocks)
+        extra: dict[str, Any] = {}
+        row["binding"] = decide(name, args, policy, extra)
         # fix round 1 finding 2: only a command `decide` allowed asks for a slot; after a wait (lock given back)
         # every check runs again on the state of now
         if exclusive and name == "run_command" and policy["command_slot"] == "command":
             if not wait_for_slot(state, policy, lock_box):
-                exclusive_checks(name, policy)
-                row["binding"] = decide(name, args, policy)
+                exclusive_checks(name, policy, blocks)
+                row["binding"] = decide(name, args, policy, extra)
+        row.update(extra)
+        if mode == "pre" and name in web_tools():
+            row["web_calls_used"] = web_budget(policy)  # under the lock taken above
+        if mode == "post" and name in SEARCH_TOOLS:
+            post_search_check(row, policy)
         row["decision"] = "allow"
     except Denied as exc:
         row.update(decision="deny", reason=str(exc))
         if isinstance(exc, SlotWait):
             row["wait"] = SLOT_WAIT
+        # a pre-call subtree refusal ran nothing (Q3); after the call, any difference stays a violation
+        if isinstance(exc, NarrowDenied) and mode == "pre" and row.get("tool") in SEARCH_TOOLS:
+            row["wait"] = NARROW_WAIT
     if row["step"] < 0:
         row["call_id"] = uuid.uuid4().hex  # unbound input: a unique violation receipt
     if not claim():

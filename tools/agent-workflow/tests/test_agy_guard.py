@@ -28,6 +28,26 @@ GUARD = Path(g.__file__).resolve()
 PREFIX = ".venv/Scripts/python.exe -B tools/agent-workflow/test_slot.py -- .venv/Scripts/python.exe -m pytest -q"
 # test-only: never started
 AGY_IMAGE = str(Path(sys.executable).resolve().parent / "agy-test-only.exe")
+# test-only: every search and web grant off (the shipped state, decision 641)
+OFF_SEARCH = {
+    "list_dir": False,
+    "grep_search": False,
+    "find_by_name": False,
+    "max_walk_entries": 100,
+    "max_walk_bytes": 1_000_000,
+    "max_pattern_chars": 64,
+}
+OFF_WEB = {
+    "search_web": False,
+    "read_url": False,
+    "url_hosts": {"mode": "allowlist", "hosts": []},
+    "url_deny_suffixes": [],
+    "url_allow_query": False,
+    "max_url_path_chars": 64,
+    "max_calls_per_turn": 0,
+    "max_query_chars": 80,
+    "max_url_chars": 200,
+}
 
 
 def make_world(
@@ -37,6 +57,8 @@ def make_world(
     commands: list[str] | None = None,
     deadline: Any = 10,
     slot: str = "turn",
+    search: dict[str, Any] | None = None,
+    web: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     ws = (tmp_path / "ws").resolve()
     state = (tmp_path / "state").resolve()
@@ -65,6 +87,12 @@ def make_world(
         # T-AGYMATRIX: the agy pin the hook's Job must list (test-only path) and the slot scope
         "agy_image": AGY_IMAGE,
         "command_slot": slot,
+        # T-AGYTOOLS: the role's search and web grants (off unless a test passes them), the host-written egress
+        # paths a query or URL may not name, and the custom agent file (none here)
+        "search": search or OFF_SEARCH,
+        "web": web or OFF_WEB,
+        "egress_paths": [str(ws), str(tmp_path.resolve())],
+        "agent": None,
     }
     path = state / "policy.json"
     path.write_text(json.dumps(policy), encoding="utf-8")

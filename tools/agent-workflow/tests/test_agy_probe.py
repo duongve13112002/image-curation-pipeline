@@ -49,6 +49,8 @@ def good() -> tuple[list[dict[str, Any]], dict[str, Any]]:
         # agybuild's guard also measures these two tools (B'): a full capture covers them too
         (6, "edit_file", {"Path": "C:/w/new.txt", "Target": "probe", "Replacement": "done"}),
         (8, "update_steps", {"steps": []}),
+        # T-AGYTOOLS: the measured web search contract (N224 row 1)
+        (9, "search_web", {"query": "mx-M0 capture"}),
     ]
     records = []
     for step, name, args in calls:
@@ -132,7 +134,13 @@ def test_unmeasured_tools_are_listed() -> None:
     parsed["steps"] = {s: v for s, v in parsed["steps"].items() if v["tool"] == "read_file"}
     measured = probe.measure_capture(kept, parsed, guard)
     assert measured["diffs"] == []
-    assert measured["unmeasured"] == ["write_file", "run_command", "edit_file", "update_steps"]
+    assert measured["unmeasured"] == [
+        "write_file",
+        "run_command",
+        "edit_file",
+        "update_steps",
+        "search_web",
+    ]
 
 
 def run_hook(

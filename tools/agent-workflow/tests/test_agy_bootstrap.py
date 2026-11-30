@@ -169,13 +169,16 @@ def test_a_record_with_the_eight_manual_rows_is_accepted(
     # decision 582: the H11-net loopback residual is a manual row too
     # T-AGYMATRIX Matrix B fix: H8b's basis is `test_agy_build.py::test_manifest_refuses_a_same_gitdir_byte_change...`
     # decision 608: G-outside-read is a manual row too (decision 590, option C1 deny rows)
+    # T-AGYTOOLS: three web manual rows, required only for a role with a web grant
+    web_manual = {"W-budget", "W-redirect", "R2-nonweb-deny"}
     assert ab.MANUAL_CASES == {
         "H11-net", "H11-dns", "H7a-live", "R2-job-setup-refusal", "H-pin", "H-agy-cwd", "H8b",
-        "G-outside-read",
+        "G-outside-read", *web_manual,
     }  # fmt: skip
     tools = b.w.entry["agy"]["tools"]
     required = ab.required_cases(tools)
-    assert ab.MANUAL_CASES - {"G-outside-read"} <= required
+    assert ab.MANUAL_CASES - {"G-outside-read"} - web_manual <= required
+    assert not web_manual & required
     # G-outside-read is a containment case: required only for a role with a run_command prefix
     with_prefix = copy.deepcopy(tools)
     with_prefix["run_command"]["prefixes"] = [
@@ -192,8 +195,10 @@ def test_a_record_with_a_manual_g_outside_read_row_is_accepted_for_a_command_rol
 ) -> None:
     # decision 608: with a command grant G-outside-read is required, so all eight manual rows are accepted
     b = B1.Build(tmp_path, monkeypatch, matrix=False, dev_command=B1.GRANT)
-    assert ab.MANUAL_CASES <= ab.required_cases(b.w.entry["agy"]["tools"])
-    B1.write_matrix_record(b.w, manual_rows(b, ab.MANUAL_CASES))
+    # T-AGYTOOLS: the web manual rows bind only a web role
+    manual = ab.MANUAL_CASES - {"W-budget", "W-redirect", "R2-nonweb-deny"}
+    assert manual <= ab.required_cases(b.w.entry["agy"]["tools"])
+    B1.write_matrix_record(b.w, manual_rows(b, manual))
     assert ab.check_matrix_record(b.root, b.w.cfg, b.w.entry) == _digest(b)
 
 

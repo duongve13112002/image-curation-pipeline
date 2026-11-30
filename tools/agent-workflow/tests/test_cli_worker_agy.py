@@ -33,6 +33,12 @@ def write_config(path: Path, mutate: Any = None) -> Path:
     data = copy.deepcopy(TRACKED)
     if mutate:
         mutate(data)
+    # T-AGYTOOLS: a test role written without grants gets the tracked all-off grants (its tests are not about them;
+    # the missing-key refusal is tested in test_agy_tools.py)
+    off = {k: TRACKED["roles"]["agy-docs-check"][k] for k in ("search", "web")}
+    for role in data["roles"].values():
+        if isinstance(role, dict) and "search" not in role and "web" not in role:
+            role.update(copy.deepcopy(off))
     path.write_text(json.dumps(data), encoding="utf-8")
     return path
 
