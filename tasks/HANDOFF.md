@@ -33,7 +33,7 @@ State of `main` at `979de359` (30/11 01:55), plus docs-only commits to `9771faba
 The checklist with owners is in [run-guide "Gate 3 checklist"](../docs/run-guide.md#production-server-run-proposal). In short:
 
 1. Deploy placeholders and server benchmarks (gap H).
-2. Labelled crawl data and the production-fit code (gap B). The code is built on branch `pfit` (T-022P, task file `tasks/active/T-022P-production-fit.md` on that branch), review 6 PASS, and it merges without conflict; it is not merged because fix round 4 went beyond the three counted rounds, so it waits for your agreement. Until then the loader on `main` refuses `origin: production`.
+2. Labelled crawl data and the production-fit code (gap B). The production-fit code (T-022P, `tasks/active/T-022P-production-fit.md`) is merged (f2050cd4, decision 629; post-merge groups fit, ground_truth, profile, vlm, review, decision: 6871 passed, 15 skipped); the labelled crawl is still yours.
 3. S7 collection and calibration on your backend (gaps C, D).
 4. The timed full run.
 5. Your go for `apply --execute`.
@@ -45,5 +45,4 @@ Still open from the plan, each needing your data, scope or approval: T-014 real-
 - The worktrees and branches of finished workers were removed (30/11: `scan`, `pfitg2`, `pfitg5`, `cifx`, `e2edoc`). Linked worktrees that remain:
   - the agy matrix's PM-made decoy and turn worktrees (`mxt*`, `mxtr`, `mxtp`, `mxh0`, `mxcmp`, `mxsib`) and the matrix runner `agymatrix`, kept for the next matrix rerun;
   - `d3x` (T-D3X part 2, tip `32322eac` of 26/11, not merged, recorded in STATUS);
-  - `pfit` (T-022P, unmerged, see above) and `pfagy` (validator branch, tip `22bc0058`, already contained in `pfit`; its worktree holds a sandbox-owned `.tmp/b`, so purge refuses it).
-- Left for the user to delete by hand, because purge refuses them by design: `.tmp/T-AGYVER4/B` (test decoy `.secrets` folder), `.tmp/worktrees/scfx` and `.tmp/worktrees/pfagy/.tmp/b` (sandbox-owned), `.tmp/b-full` (a stopped suite's base temp holding a fixture folder named `models`); the other items of U-31 in [T-UNFINISHED-1129](active/T-UNFINISHED-1129.md).
+- The leftovers purge refused (`.tmp/T-AGYVER4/B`, `.tmp/worktrees/scfx`, `.tmp/worktrees/pfagy/.tmp/b`, part of `.tmp/b-full`) were deleted by the user on 30/11 (decision 633); the PM then removed the `pfagy` worktree and the rest of `.tmp/b-full`.

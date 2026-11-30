@@ -109,3 +109,14 @@ Progress 30/11 (worktree already at main `faaac322`; `git merge --ff-only` is bl
 **Left pending (31):** unmerged branches `scfx`/`pfit`: 619, 621, 624, 625, 626, 627, 628 (decision 620 also: its Gemini-model check is not finished). Work not done or user-owned: 412 (needs measured prevalence), 462 (Gate 3), 473 and 488 (arm closure not recorded), 477 and 503 (bake-off not run), 508 (H-1 and H-2 briefs not opened), 577 and 578 (agy search and web tools not built), 367 and 373 (no consolidated record or inventory). Cannot prove from tracked files: 382, 406 (conflicts with `AGENTS.md` section 13), 444, 447, 479 (user-side action), 589, 597, 611 (only Neon live-probed), 614, 322 and 449 (standing rules with no file that applies them), 564 (moot after decision 617 closed T-KWHOLD, not stated).
 
 Noticed, not done: the lint has no "superseded" marker form; the decision-439 precedent was reused. The table row U-10 above still says "105 rows"; the numbers here replace it.
+
+## User answers 30/11 06:2x
+
+- U-04 (T-022P): merge (decision 629).
+- U-13: the Gate 3 `data_root` is an ordinary filesystem path; no staging copy (decision 630, `docs/run-guide.md`).
+- U-12: S6 does not read the committed tree; accepted limit (decision 631).
+- U-14, U-17: R-032 and R-030 amended (decision 632, `tasks/REQUIREMENTS.md`).
+- U-31: leftovers deleted by the user, the rest by the PM (decision 633).
+- U-20, U-21, U-22: not deferred; the PM does all of them, Step 0 first (decision 635).
+- U-08 (the nine inferred superseded rows 459, 476, 478, 499, 514, 559, 575, 588, 607): confirmed superseded (decision 634).
+- agy matrix worktrees (`mx*`, `agymatrix`): the user asked why the PM did not act; clarification asked; open.
