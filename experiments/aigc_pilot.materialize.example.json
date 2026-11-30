@@ -1,0 +1,22 @@
+{
+  "input_root": "data/datasets/t021p",
+  "output_root": "data/t021p/materialized",
+  "provenance_file": "provenance.json",
+  "max_member_bytes": 100000000,
+  "max_image_bytes": 5000000000,
+  "max_archive_members": 2000,
+  "max_parquet_rows": 1000,
+  "max_pixels": 100000000,
+  "parquet_batch_rows": 8,
+  "workers": 2,
+  "seed": 42,
+  "dev_fraction": 0.2,
+  "test_fraction": 0.2,
+  "heldout_family": "dalle3",
+  "sources": [
+    {"file": "part-000001.zip", "kind": "zip", "family": "diffusion", "source_id": "diffusion"},
+    {"file": "part-000002.zip", "kind": "zip", "family": "diffusion", "source_id": "diffusion"},
+    {"file": "train-00000-of-00067.parquet", "kind": "parquet", "family": "dalle3", "source_id": "dalle3"},
+    {"file": "train-00001-of-00067.parquet", "kind": "parquet", "family": "dalle3", "source_id": "dalle3"}
+  ]
+}

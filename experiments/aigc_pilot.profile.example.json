@@ -1,0 +1,27 @@
+{
+  "models": [
+    {
+      "name": "siglip2",
+      "identity": "google/siglip2-so400m-patch14-384@e8e487298228002f3d8a82e0cd5c8ea9c567f57f:34b59800a51e01b9",
+      "pipeline_profile": "experiments/aigc_pilot.siglip.example.yaml"
+    },
+    {
+      "name": "qwen3vl2b",
+      "identity": "Qwen/Qwen3-VL-Embedding-2B@9f2f7e710d6d81056aa5c0a4f04764fec6bb7bda:fd5aeefb1c647db7",
+      "pipeline_profile": "experiments/aigc_pilot.qwen.example.yaml"
+    }
+  ],
+  "download_budget_bytes": 2500000000,
+  "seed": 42,
+  "heldout_family": "dalle3",
+  "dev_fraction": 0.2,
+  "test_fraction": 0.2,
+  "dev_fpr_budget": 0.05,
+  "confidence": 0.95,
+  "max_fpr": 0.05,
+  "min_recall": 0.8,
+  "l2": 0.1,
+  "max_iter": 100,
+  "tolerance": 1e-8,
+  "output_dir": "runs/t021p"
+}

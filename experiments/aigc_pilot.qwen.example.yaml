@@ -1,0 +1,30 @@
+schema_version: 1
+extends: ../configs/curation.dev.qwen3vl.example.yaml
+status: ready
+purpose: smoke
+
+input:
+  sources:
+    - {id: diffusion, root: data/t021p/materialized/images/diffusion, mode: free_style, concept_csv: null, info_root: null}
+    - {id: dalle3, root: data/t021p/materialized/images/dalle3, mode: free_style, concept_csv: null, info_root: null}
+    - {id: voc, root: data/datasets/voc2012/gold, mode: free_style, concept_csv: null, info_root: null}
+    - {id: gold, root: dataset/real_dataset, mode: free_style, concept_csv: null, info_root: null}
+
+storage:
+  data_root: data/t021p/qwen
+  posix: {replace_retries: {max: 5, backoff_s: 0.05}}
+  scratch: {tier: node_local, path: .tmp/curate-scratch, max_gb: 20, claim_stale_s: 600, claim_poll_s: 5}
+  read: {parallel_reads: 4, prefetch_shards: 2, range_read_mb: 8}
+  write: {shard_target_mb: 64, parallel_writes: 4, orphan_min_age_s: 3600}
+
+# Values below and above are the unmeasured dev smoke settings in curation.dev.smoke.yaml.
+paths: {thumb_long_side: 256, thumb_jpeg_quality: 85}
+features: {working_size_long_side: 512}
+model_store: {download: {enabled: false}}
+gpu_pass:
+  heads:
+    iqa: {enabled: false}
+    nsfw_level: {enabled: false}
+    watermark_p: {enabled: false}
+    text_area_ratio: {enabled: false}
+    nudenet: {enabled: false}

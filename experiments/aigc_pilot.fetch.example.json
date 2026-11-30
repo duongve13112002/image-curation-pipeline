@@ -1,0 +1,24 @@
+{
+  "destination": "data/datasets/t021p",
+  "budget_bytes": 2500000000,
+  "timeout_seconds": 60,
+  "chunk_bytes": 4194304,
+  "datasets": [
+    {
+      "repo_id": "poloclub/diffusiondb",
+      "licence": "cc0-1.0",
+      "files": {
+        "diffusiondb-large-part-1/part-000001.zip": 527750267,
+        "diffusiondb-large-part-1/part-000002.zip": 511878673
+      }
+    },
+    {
+      "repo_id": "OpenDatasets/dalle-3-dataset",
+      "licence": "cc0-1.0",
+      "files": {
+        "data/train-00000-of-00067.parquet": 513914389,
+        "data/train-00001-of-00067.parquet": 445430025
+      }
+    }
+  ]
+}
