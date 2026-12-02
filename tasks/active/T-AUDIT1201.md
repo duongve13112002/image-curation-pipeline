@@ -474,7 +474,7 @@ Not checked:
 #### av14
 
 **Not checked:** PF-020’s vectorization claims; PF-016’s frame, timer and herd claims; PF-017’s other subclaims; PF-018’s interruption and scale claims; PF-019’s overlap and multi-node claims; PF-021’s speedups and output equivalence; PF-022’s target-hardware and object-store concerns. No GPU, network, object-store or multi-node experiment was run. Cleanup of `.tmp/b/av14` was blocked by the workspace write guard and was not retried.
-**Not checked:** The reported speedups, memory savings, 100,000-row equivalence, and GPU precision claims. S6 currently batches calibrator predictions in [run.py:1068](D:/Project_github/image-curation-pipeline/.tmp/worktrees/av2/src/curation/router/run.py:1068); this experiment does not establish the finding’s claimed S6 speedup. The pytest scratch directory remains under `.tmp/b/av14b`.
+**Not checked:** The reported speedups, memory savings, 100,000-row equivalence, and GPU precision claims. S6 currently batches calibrator predictions in `src/curation/router/run.py:1068`; this experiment does not establish the finding’s claimed S6 speedup. The pytest scratch directory remains under `.tmp/b/av14b`.
 
 #### av15
 
