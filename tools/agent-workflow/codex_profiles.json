@@ -12,7 +12,7 @@
     "check_timeout_seconds": 60,
     "env_allow": [],
     "disabled_features": ["apps", "computer_use", "multi_agent", "plugins", "remote_plugin", "skill_mcp_dependency_install", "memories"],
-    "tested_codex_version": "0.167.0",
+    "tested_codex_version": "0.173.0",
     "hooks": {
       "policy_dir": ".tmp/pm-state/codex-hooks",
       "guard_config": "tools/agent-workflow/guard_config.json",
