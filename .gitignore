@@ -34,3 +34,5 @@ dataset/*
 data/
 # T-KWHOLD read-once confirmation registry (runtime state, never committed)
 .kwhold-confirm-reservations/
+# The user's external audit reports (decision 671; Vietnamese input, never committed)
+audit/
