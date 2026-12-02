@@ -889,7 +889,7 @@ def rec(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return root
 
 
-V = "1.5.20"  # the registry's agy version (test_agent_registry_is_the_measured_record)
+V = "1.5.20"  # the registry's agy version (T-AGYGUARD522 turn 2: 1.5.22 measured equal, not adopted) (test_agent_registry_is_the_measured_record)
 
 
 def test_registry_record_is_verified(rec: Path, tmp_path: Path) -> None:
@@ -897,7 +897,7 @@ def test_registry_record_is_verified(rec: Path, tmp_path: Path) -> None:
     checkout as a plain single-link file whose SHA-256 equals the pin, for this agy version, before any render."""
     ab.verify_agent_registry(rec, V)
     path = rec / ab.AGENT_REGISTRY["record"]
-    with pytest.raises(SystemExit, match="1.5.20"):
+    with pytest.raises(SystemExit, match=V):
         ab.verify_agent_registry(rec, "1.5.21")
     path.write_bytes(b"changed\n")
     with pytest.raises(SystemExit, match="sha256"):
@@ -941,7 +941,7 @@ def test_agent_registry_is_the_measured_record() -> None:
     """Fix round 2: the renderer's names are exactly the tools with a hook record in M0 (b) on 1.5.20 (N225 row 5),
     and they are the guard's measured contracts."""
     reg = ab.AGENT_REGISTRY
-    assert reg["agy_version"] == "1.5.20" and re.fullmatch(r"[0-9a-f]{64}", reg["record_sha256"])
+    assert reg["agy_version"] == V and re.fullmatch(r"[0-9a-f]{64}", reg["record_sha256"])
     assert set(reg["tools"]) == set(g.TOOL_ARGS)
     measured = "update_steps write_file edit_file run_command search_web read_file".split()
     assert set(reg["tools"]) == set(measured)
@@ -961,7 +961,7 @@ def test_renderer_refuses_the_m0_failure_shape(rec: Path) -> None:
 
 def test_m0_custom_agent_lists_only_measured_tools() -> None:
     """The M0 custom agent's list is the registry record itself (one source); the measured-absent name is kept."""
-    assert probe.agent_tools("1.5.20", None) == list(ab.AGENT_REGISTRY["tools"])
+    assert probe.agent_tools(V, None) == list(ab.AGENT_REGISTRY["tools"])
     assert "view_content_chunk" in probe.REGISTRY_ABSENT
     assert not set(probe.REGISTRY_ABSENT) & set(probe.M0_CANDIDATES)
 
@@ -999,13 +999,13 @@ def test_m0_exit_codes() -> None:
 
 def test_candidate_needs_a_custom_agent(tmp_path: Path) -> None:
     with pytest.raises(SystemExit, match="not with --default-agent"):
-        probe.capture_tools(tmp_path / "x", "m", 4, "1.5.20", True, candidate="list_dir")
+        probe.capture_tools(tmp_path / "x", "m", 4, V, True, candidate="list_dir")
     assert not (tmp_path / "x").exists()
 
 
 def test_custom_agent_needs_the_measured_version() -> None:
-    assert probe.agent_tools("1.5.20", "list_dir") == [*ab.AGENT_REGISTRY["tools"], "list_dir"]
-    with pytest.raises(SystemExit, match="1.5.20"):
+    assert probe.agent_tools(V, "list_dir") == [*ab.AGENT_REGISTRY["tools"], "list_dir"]
+    with pytest.raises(SystemExit, match=V):
         probe.agent_tools("1.5.21", None)
 
 
@@ -1045,7 +1045,7 @@ def test_live_modes_need_an_explicit_model_and_minutes(
     """Build review 1 F2: no default model or turn length; the refusal comes before any gate or live job."""
     given = {"--model": "gemini-4-hydrogen-medium", "--minutes": "4"}
     del given[missing]
-    argv = [mode, "--dir", str(tmp_path / "x"), "--accept-version", "1.5.20"]
+    argv = [mode, "--dir", str(tmp_path / "x"), "--accept-version", V]
     with pytest.raises(SystemExit) as raised:
         probe.main([*argv, *(x for kv in given.items() for x in kv)])
     assert raised.value.code == 2 and missing in capsys.readouterr().err

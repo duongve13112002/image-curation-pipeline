@@ -714,6 +714,9 @@ AGENT_NAME = re.compile(r"pm-agy-[0-9a-f]{4,32}")  # artifact-bound: the unique 
 # a tool its registry lacks (`unknown component: tool "view_content_chunk" not found in registry`), so a name known
 # only from documents (the 1.2.7 changelog) or binary strings (leads) never enters. A new name enters only with a new
 # record (`agy_probe.py capture-tools --candidate`), and the record binds one agy version.
+# T-AGYGUARD522 turn 2: bound to the 1.5.20 gate. agy 1.5.22 was re-measured equal (`capture-tools --default-agent`,
+# `runs/agy-m0/m0-default-agent-1522.txt`, sha256 c739a9ab...6fca, kept as evidence) but is not adopted: a reported
+# containment regression is unmeasured here (tasks/active/T-AGYGUARD522.md "Open: containment").
 AGENT_REGISTRY: dict[str, Any] = {
     "agy_version": "1.5.20",
     "record": "runs/agy-m0/m0-default-agent-0857.txt",  # main checkout, Git-ignored
@@ -2624,6 +2627,9 @@ def prepare_turn(
         **grants_of(ag),
         "egress_paths": egress_paths(root, ws),
         "agent": None,
+        # T-AGYGUARD522: the measured hook input contract the guard applies (the worker gate already proved the
+        # installed agy equals this version); a version without a guard row refuses every call
+        "agy_version": cfg["tested_version"],
     }
     policy_file.write_text(json.dumps(policy, indent=1), encoding="utf-8")
     os.chmod(policy_file, stat.S_IREAD)  # read-only during the turn (restored in finish_turn)

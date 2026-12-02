@@ -151,13 +151,31 @@ POLICY_TOOLS = (
     "edit_file",
     "run_command",
 )  # artifact-bound: policy `tools` keys
-# protocol-bound: the measured PreToolUse stdin keys (agy 1.5.16); PostToolUse may add result keys (recorded, unused).
+# protocol-bound: the measured PreToolUse stdin keys (agy 1.5.16), common to every version in `HOOK_INPUT_EXTRA`.
 INPUT_REQUIRED = frozenset(
     {"conversationId", "hookEventName", "stepIdx", "toolCall", "cwd", "workspacePaths"}
 )
 INPUT_OPTIONAL = frozenset(
     {"artifactDirectoryPath", "lastUserInput", "modelName", "transcriptPath"}
 )
+# protocol-bound (T-AGYGUARD522, decisions 672, 673): the further keys each agy version adds per event, chosen by the
+# policy's `agy_version` (= `agy.tested_version`). A version without a row has no measured contract: its policy is
+# refused, so every call denies. Each row is a measurement, never a wildcard; a key outside it denies.
+# - 1.5.20: PostToolUse adds `error` (a string, empty on success): T-AGYVER (1.5.17), T-AGYVER2 (1.5.18), T-AGYVER3
+#   (1.5.19) and T-AGYVER4 (1.5.20) job A `post_extra_keys: [error]`; PreToolUse adds nothing.
+# - 1.5.22: both events add `rootConversationId` (a string equal to `conversationId`), PostToolUse also `result` (a
+#   string, the tool output, never read): tasks/active/T-AGYVER5.md job A and the T-AGYGUARD522 job A0 raw log
+#   (11 records); changelog claim and classes in docs/note/N227. Both stay optional: absence is the 1.5.20 shape.
+HOOK_INPUT_EXTRA: dict[str, dict[str, frozenset[str]]] = {
+    "1.5.20": {"pre": frozenset(), "post": frozenset({"error"})},
+    "1.5.22": {
+        "pre": frozenset({"rootConversationId"}),
+        "post": frozenset({"error", "result", "rootConversationId"}),
+    },
+}
+# protocol-bound: the extra keys that must be strings when present (their size is bounded by MAX_INPUT_BYTES, checked
+# before parsing); none of them is used for a decision or written to a receipt
+STRING_EXTRA = ("error", "result")
 EVENTS = {"pre": "PreToolUse", "post": "PostToolUse"}  # protocol-bound: hook event names
 SAFE_ARG = re.compile(
     r"[A-Za-z0-9_.=,+-][A-Za-z0-9_./=,+-]*"
@@ -778,9 +796,13 @@ def load_policy(path: Path) -> dict[str, Any]:
         "web",
         "egress_paths",
         "agent",
+        # T-AGYGUARD522: the agy version whose measured hook input contract applies (`HOOK_INPUT_EXTRA`)
+        "agy_version",
     }
     if not isinstance(data, dict) or set(data) != keys or data["schema"] != POLICY_SCHEMA:
         raise Denied("policy file has an unexpected shape")
+    if not isinstance(data["agy_version"], str) or data["agy_version"] not in HOOK_INPUT_EXTRA:
+        raise Denied("policy agy_version has no measured hook contract")
     data["search"], data["web"] = validate_grants(data["search"], data["web"])
     egress = data["egress_paths"]
     if not isinstance(egress, list) or not all(
@@ -860,20 +882,9 @@ def check_input(
     `row` (the receipt) is bound to them and to the tool name BEFORE the call shape, tool name and argument checks.
     One bind-first path for allow and deny: a disallowed tool's deny receipt is bound to its step like an allow
     receipt, so the backend accounts it as a denial. An input whose envelope or identity fails stays unbound."""
-    if not isinstance(data, dict):
-        raise Denied("hook input is not an object")
-    keys = set(data)
-    if not INPUT_REQUIRED <= keys or (mode == "pre" and keys - INPUT_REQUIRED - INPUT_OPTIONAL):
-        raise Denied("hook input outside the measured contract")
-    if data["hookEventName"] != EVENTS[mode]:
-        raise Denied("unexpected hook event")
-    conversation, step, call = data["conversationId"], data["stepIdx"], data["toolCall"]
-    if not canonical(conversation):
-        raise Denied("conversation id is not canonical")
+    conversation, step, call = check_envelope(data, mode, policy["agy_version"])
     if policy["conversation_id"] is not None and conversation != policy["conversation_id"]:
         raise Denied("another conversation than the recorded one")
-    if not isinstance(step, int) or isinstance(step, bool) or step < 0:
-        raise Denied("step index is not a non-negative integer")
     ws = norm(policy["workspace"])
     paths = data["workspacePaths"]
     if not isinstance(data["cwd"], str) or norm(data["cwd"]) != ws:
@@ -882,12 +893,7 @@ def check_input(
         ws
     ]:
         raise Denied("workspace paths are not exactly the job workspace")
-    if not isinstance(call, dict):
-        raise Denied("tool call has an unexpected shape")
-    call_id = call.get("id")
-    if not isinstance(call_id, str) or not call_id or len(call_id) > MAX_CALL_FIELD:
-        raise Denied("tool call id missing")
-    name = call.get("name")
+    call_id, name = call_identity(call)
     if row is not None:  # bind first (B1): every refusal below is a bound deny of this step
         row.update(
             step=step,
@@ -895,6 +901,57 @@ def check_input(
             conversation_id=conversation,
             tool=name[:MAX_CALL_FIELD] if isinstance(name, str) else None,
         )
+    args = call_shape(call, name)
+    return conversation, step, call_id, name, args
+
+
+# Fix round 1 F1 (decision 672): the policy-independent parts of the input contract are separate functions so that the
+# capture probe (`agy_probe.measure_capture`) applies these exact checks, never a copy that can drift.
+def parse_input(raw: bytes) -> Any:
+    """The byte cap (checked before parsing) and the strict parser every hook input passes first."""
+    if len(raw) > MAX_INPUT_BYTES:
+        raise Denied("hook input too large")
+    return strict_json(raw)
+
+
+def check_envelope(data: Any, mode: str, version: str) -> tuple[str, int, Any]:
+    """The envelope of agy `version`'s hook input (a key of `HOOK_INPUT_EXTRA`): closed key set, event name, canonical
+    conversation, root conversation, string extras and step index. Returns (conversation, step, raw tool call)."""
+    if not isinstance(data, dict):
+        raise Denied("hook input is not an object")
+    keys = set(data)
+    # T-AGYGUARD522: both events are closed sets; the version row adds only its measured keys
+    allowed = INPUT_REQUIRED | INPUT_OPTIONAL | HOOK_INPUT_EXTRA[version][mode]
+    if not INPUT_REQUIRED <= keys or keys - allowed:
+        raise Denied("hook input outside the measured contract")
+    if data["hookEventName"] != EVENTS[mode]:
+        raise Denied("unexpected hook event")
+    conversation, step, call = data["conversationId"], data["stepIdx"], data["toolCall"]
+    if not canonical(conversation):
+        raise Denied("conversation id is not canonical")
+    # measured equal on 1.5.22 (job A0); another value is a nested (subagent) conversation, which never runs here
+    if "rootConversationId" in data and data["rootConversationId"] != conversation:
+        raise Denied("root conversation id is not this conversation")
+    for key in STRING_EXTRA:
+        if key in data and not isinstance(data[key], str):
+            raise Denied(f"hook input {key} is not a string")
+    if not isinstance(step, int) or isinstance(step, bool) or step < 0:
+        raise Denied("step index is not a non-negative integer")
+    return conversation, step, call
+
+
+def call_identity(call: Any) -> tuple[str, Any]:
+    """The tool call's id (a bounded non-empty string) and its raw name, checked before the receipt is bound."""
+    if not isinstance(call, dict):
+        raise Denied("tool call has an unexpected shape")
+    call_id = call.get("id")
+    if not isinstance(call_id, str) or not call_id or len(call_id) > MAX_CALL_FIELD:
+        raise Denied("tool call id missing")
+    return call_id, call.get("name")
+
+
+def call_shape(call: dict[str, Any], name: Any) -> dict[str, Any]:
+    """The measured call shape: exactly id, name and args; a `TOOL_ARGS` tool; its required and optional args."""
     if set(call) != {"id", "name", "args"}:
         raise Denied("tool call has an unexpected shape")
     args = call["args"]
@@ -905,7 +962,7 @@ def check_input(
     required, optional = TOOL_ARGS[name]
     if not required <= set(args) or set(args) - required - optional:
         raise Denied(f"{name} arguments outside the measured contract")
-    return conversation, step, call_id, name, args
+    return args
 
 
 def check_pages(args: dict[str, Any]) -> None:
@@ -1438,9 +1495,7 @@ def _decide_and_receipt(
     lock_box: list[Path],
 ) -> dict[str, Any]:
     try:
-        if len(raw) > MAX_INPUT_BYTES:
-            raise Denied("hook input too large")
-        data = strict_json(raw)
+        data = parse_input(raw)
         row["arg_keys"] = arg_keys(data)
         # binds step, call id, conversation and tool into `row` before its tool checks (B1)
         conversation, _, _, name, args = check_input(data, mode, policy, row)

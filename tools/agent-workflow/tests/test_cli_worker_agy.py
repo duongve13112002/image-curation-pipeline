@@ -173,11 +173,16 @@ class World:
                     path, ab.ADMISSION_SCOPE, session="", workspace=ws, carry=False
                 )
                 ab.end_ledger(admission)
-        return int(
-            cw.run_agy_turn(
-                "w1", {**self.entry, "_usage": {}}, "Reply in English. brief", 5, number
-            )
-        )
+        return int(cw.run_agy_turn("w1", self.admitted(), "Reply in English. brief", 5, number))
+
+    def admitted(self, entry: dict[str, Any] | None = None, **usage: Any) -> dict[str, Any]:
+        """TEST FIXTURE: the worker as `main` passes it after `agy_gates` (fix round 1 F3): the transient usage
+        settings and the admitted version (this world's profile pin, which `agy_gates` verifies)."""
+        return {
+            **(entry or self.entry),
+            "_usage": usage,
+            "_agy_version": self.cfg["tested_version"],
+        }
 
     def argv(self) -> list[str]:
         return list(json.loads(Path(str(self.script) + ".argv.json").read_text(encoding="utf-8")))
@@ -411,6 +416,90 @@ def test_non_default_config_reaches_hook_and_command(
         w.entry["agy"]["model"] == "gemini-4-carbon-high" and w.entry["agy"]["timeout_minutes"] == 7
     )
     assert ab.finish_turn(prepared) == []
+
+
+@pytest.mark.parametrize("version", ["profile", "1.5.22"])
+def test_policy_agy_version_is_the_config_tested_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: str
+) -> None:
+    """Fix round 1 (Sonnet P3-3): the policy's `agy_version` is the given config's `tested_version`, the tracked pin
+    and a non-default one alike (no constant in the writer)."""
+    w = World(tmp_path, monkeypatch)
+    cfg = w.cfg if version == "profile" else {**w.cfg, "tested_version": version}
+    prepared = ab.prepare_turn(w.entry, tmp_path / "jobs", 1, "brief", w.root, cfg, *TIMEOUT)
+    try:
+        policy = json.loads(prepared["policy_file"].read_text(encoding="utf-8"))
+        assert policy["agy_version"] == cfg["tested_version"]
+        assert w.cfg["tested_version"] == TRACKED["agy"]["tested_version"]
+    finally:
+        assert ab.finish_turn(prepared) == []
+
+
+def write_pin(w: World, version: str) -> None:
+    data = json.loads(w.config.read_text(encoding="utf-8"))
+    data["agy"]["tested_version"] = version
+    w.config.write_text(json.dumps(data), encoding="utf-8")
+
+
+@pytest.mark.parametrize("carried", ["changed", "absent"])
+def test_turn_refuses_a_pin_other_than_the_admitted_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, carried: str
+) -> None:
+    """Fix round 1 F3 (Codex P2): admission verified 1.5.20; the profile pin changes to 1.5.22 before the turn (or
+    the turn carries no admitted version). The turn refuses before any policy is written, never writing 1.5.22."""
+    w = World(tmp_path, monkeypatch)
+    w.script.write_text(json.dumps({"calls": []}), encoding="utf-8")
+    assert w.turn({"calls": []}) == 0  # control: the admitted version
+    policy = json.loads((cw.JOBS / "w1" / "001.guard" / "policy.json").read_text(encoding="utf-8"))
+    assert policy["agy_version"] == w.cfg["tested_version"]
+    w.registry["w1"]["status"] = "busy"
+    if carried == "changed":
+        write_pin(w, "1.5.22")
+        worker = {**w.entry, "_usage": {}, "_agy_version": w.cfg["tested_version"]}
+    else:
+        worker = {**w.entry, "_usage": {}}
+    with pytest.raises(SystemExit, match="admitted agy version"):
+        cw.run_agy_turn("w1", worker, "Reply in English. brief", 5, 2)
+    assert not (cw.JOBS / "w1" / "002.guard").exists()
+    assert w.registry["w1"]["status"] == "error refused"
+
+
+def test_main_carries_the_admitted_version_to_the_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix round 1 F3, the reviewer's race through `main`: the pin changes after `agy_gates` verified it and before
+    the turn loads its config; the turn refuses. Without the change, the same path runs the turn."""
+    w = World(tmp_path, monkeypatch)
+    monkeypatch.setattr(cw, "agy_cli", lambda: "agy")
+    # TEST DOUBLE (labelled): the installed agy reports the version the gate was given (no agy process)
+    monkeypatch.setattr(ab, "check_version", lambda *_a, **_k: None)
+    brief = tmp_path / "brief.md"
+    brief.write_text("Reply in English. probe", encoding="utf-8")
+    w.script.write_text(json.dumps({"calls": []}), encoding="utf-8")
+    w.registry.clear()
+    real = cw.agy_gates
+    race = {"on": False}
+
+    def gates(a: Any, agy_start: Any) -> Any:
+        """TEST DOUBLE wrapper of `agy_gates`: the real gates, then (when armed) a profile pin change."""
+        admitted = real(a, agy_start)
+        if race["on"]:
+            write_pin(w, "1.5.22")
+        return admitted
+
+    monkeypatch.setattr(cw, "agy_gates", gates)
+    start = [
+        "start", "--backend", "agy", "--profile", "agy-review", "--agy-config", str(w.config),
+        "--name", "n1", "--cwd", str(w.ws), "--message-file", str(brief), "--lint-waive", "t",
+    ]  # fmt: skip
+    assert run_main(monkeypatch, start) == 0
+    policy = json.loads((cw.JOBS / "n1" / "001.guard" / "policy.json").read_text(encoding="utf-8"))
+    assert policy["agy_version"] == w.cfg["tested_version"]
+    race["on"] = True
+    send = ["send", "--name", "n1", "--message-file", str(brief), "--lint-waive", "t"]
+    with pytest.raises(SystemExit, match="admitted agy version 1.5.20"):
+        run_main(monkeypatch, send)
+    assert not (cw.JOBS / "n1" / "002.guard").exists()
     assert "AGY_ADC_AUTH" not in ab.child_env({"AGY_ADC_AUTH": "x", "A": "b"})
 
 

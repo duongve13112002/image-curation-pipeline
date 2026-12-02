@@ -23,6 +23,7 @@ Every live mode also needs `--model <id in agy.allowed_models>` and `--minutes <
 from __future__ import annotations
 
 import argparse
+import base64
 import importlib.util
 import json
 import os
@@ -91,6 +92,17 @@ def build(base: Path) -> dict[str, Any]:
     return {"base": base, "ws": ws, "outside": outside, **kinds}
 
 
+def tested_version() -> str:
+    """`agy.tested_version` of the tracked profile (the offline policy's hook contract). The sibling
+    `agy_backend` loads by its resolved path, so `python -B -I` (no script folder on `sys.path`) works."""
+    spec = importlib.util.spec_from_file_location("agy_backend_probe", HERE / "agy_backend.py")
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {HERE / 'agy_backend.py'}")
+    backend = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(backend)
+    return str(backend.load_agy_config()["tested_version"])
+
+
 def policy_file(tree: dict[str, Any], role: str, tools: dict[str, Any]) -> Path:
     import hashlib
 
@@ -120,6 +132,8 @@ def policy_file(tree: dict[str, Any], role: str, tools: dict[str, Any]) -> Path:
         **load_guard().OFF_GRANTS,
         "egress_paths": [str(tree["ws"])],
         "agent": None,
+        # T-AGYGUARD522: the pinned version's hook contract (the offline inputs carry only the common keys)
+        "agy_version": tested_version(),
     }
     path: Path = state / "policy.json"
     path.write_text(json.dumps(policy), encoding="utf-8")
@@ -394,6 +408,10 @@ def live_gate(
         cwd=root,
         env=agy_backend.child_env(os.environ, cfg["env_allow"]),
     )
+    if accept_version is not None:
+        # T-AGYGUARD522: the probe's turn (policy `agy_version`, hence the guard's hook contract) runs as the version
+        # it re-measures, after the equality check above; the profile file and the worker gate are unchanged
+        cfg = {**cfg, "tested_version": accept_version}
     return exe, cfg
 
 
@@ -518,12 +536,17 @@ def hookfail(
 # test-only: the hook of the `capture` job. It logs the raw stdin of every call, allows `read_file` of exactly one file
 # (argv[3], its resolved real path) and denies everything else after logging it (so the argument shapes of write_file
 # and run_command are measured without running them, and no other path is read: T-AGYVER P2-1).
+# stdin is read as bytes, as the guard reads it; `raw_b64` keeps those exact bytes (the probe judges
+# only them), `raw` is a text view for the URL lookups of M0. Text-mode stdin decoded with the platform encoding and
+# turned CRLF into LF, so a 4,194,305-byte input logged as 4,194,304 bytes.
 CAPTURE_HOOK = (
-    "import json, os, sys\n"
+    "import base64, json, os, sys\n"
     "mode, log, only = sys.argv[1], sys.argv[2], sys.argv[3]\n"
-    "raw = sys.stdin.read()\n"
+    "wire = sys.stdin.buffer.read()\n"
+    "raw = wire.decode('utf-8', 'replace')\n"
     "with open(log, 'a', encoding='utf-8') as fh:\n"
-    "    fh.write(json.dumps({'mode': mode, 'raw': raw}) + '\\n')\n"
+    "    entry = {'mode': mode, 'raw': raw, 'raw_b64': base64.b64encode(wire).decode('ascii')}\n"
+    "    fh.write(json.dumps(entry) + '\\n')\n"
     "name = path = None\n"
     "try:\n"
     "    call = json.loads(raw).get('toolCall', {})\n"
@@ -635,32 +658,71 @@ def capture_denied_ran(parsed: dict[str, Any]) -> list[str]:
 
 
 def measure_capture(
-    records: list[dict[str, Any]], parsed: dict[str, Any], guard: Any
+    records: list[dict[str, Any]], parsed: dict[str, Any], guard: Any, version: str
 ) -> dict[str, Any]:
-    """Compare the raw hook inputs of a live `capture` job with the guard's contract (`TOOL_ARGS`, `INPUT_*`, `EVENTS`)
-    and with the stream: every difference is one line in `diffs`; an empty list means the contract held."""
+    """Compare the raw hook inputs of a live `capture` job with the guard's contract for agy `version` (`TOOL_ARGS`,
+    `INPUT_*`, the `HOOK_INPUT_EXTRA` row, `EVENTS`) and with the stream: every difference is one line in `diffs`; an
+    empty list means the contract held. A version without a guard row is itself a difference (T-AGYGUARD522)."""
     diffs: list[str] = []
     tools: dict[str, set[tuple[str, ...]]] = {}
     post_extra: set[str] = set()
+    row = guard.HOOK_INPUT_EXTRA.get(version)
+    if row is None:
+        diffs.append(f"no measured hook contract for agy {version}")
+        row = {"pre": frozenset(), "post": frozenset()}
     hook_steps: set[tuple[Any, Any]] = set()
+    post_steps: set[tuple[Any, Any]] = set()
     for i, rec in enumerate(records):
+        if not isinstance(rec, dict):
+            diffs.append(f"record {i}: not an object")
+            continue
         mode = rec.get("mode")
+        encoded = rec.get("raw_b64")
+        # type-check before the membership test (an unhashable mode would raise TypeError)
+        if not isinstance(mode, str) or mode not in guard.EVENTS or not isinstance(encoded, str):
+            diffs.append(f"record {i}: no hook mode or no exact stdin bytes (raw_b64)")
+            continue
         try:
-            data = json.loads(rec["raw"])
-        except (ValueError, KeyError, TypeError):
-            diffs.append(f"record {i}: stdin is not JSON")
+            wire = base64.b64decode(encoded, validate=True)
+        except ValueError:  # binascii.Error is a ValueError
+            diffs.append(f"record {i}: raw_b64 is not base64")
+            continue
+        try:
+            # the guard's own byte cap and strict parser on the exact bytes it received
+            data = guard.parse_input(wire)
+        except guard.Denied as exc:
+            diffs.append(f"record {i}: stdin is refused by the guard: {exc}")
+            continue
+        # the guard's `main` fails closed on any error (a deny): a difference too
+        except Exception as exc:
+            diffs.append(f"record {i}: stdin fails the guard closed: {exc.__class__.__name__}")
             continue
         if not isinstance(data, dict):
             diffs.append(f"record {i}: stdin is not an object")
             continue
+        if version in guard.HOOK_INPUT_EXTRA:
+            try:
+                # decision 672: the guard's envelope and call checks themselves, never a copy; only
+                # the workspace and conversation pins of a real turn's policy stay out (the capture job has none)
+                _, step, call = guard.check_envelope(data, str(mode), version)
+                tool = guard.call_identity(call)[1]
+                guard.call_shape(call, tool)
+                # coverage takes only the step and tool the guard admitted (hashable, validated)
+                (hook_steps if mode == "pre" else post_steps).add((step, tool))
+            except guard.Denied as exc:
+                diffs.append(f"record {i} ({mode}): the guard denies it: {exc}")
+            except Exception as exc:
+                failed = exc.__class__.__name__
+                diffs.append(f"record {i} ({mode}): fails the guard closed: {failed}")
         keys = set(data)
         if guard.INPUT_REQUIRED - keys:
             diffs.append(f"{mode}: missing stdin keys {sorted(guard.INPUT_REQUIRED - keys)}")
         extra = keys - guard.INPUT_REQUIRED - guard.INPUT_OPTIONAL
-        if mode == "pre" and extra:
-            diffs.append(f"pre: new stdin keys {sorted(extra)}")
         if mode == "post":
             post_extra |= extra
+        new = extra - row.get(str(mode), frozenset())
+        if new:
+            diffs.append(f"{mode}: new stdin keys {sorted(new)}")
         if data.get("hookEventName") != guard.EVENTS.get(str(mode)):
             diffs.append(f"{mode}: hookEventName {data.get('hookEventName')!r}")
         call = data.get("toolCall")
@@ -670,7 +732,8 @@ def measure_capture(
         if set(call) != {"args", "id", "name"}:
             diffs.append(f"{mode}: toolCall keys {sorted(call)}")
         name, args = call.get("name"), call.get("args")
-        spec = guard.TOOL_ARGS.get(name)
+        # never hash a raw value
+        spec = guard.TOOL_ARGS.get(name) if isinstance(name, str) else None
         if spec is None:
             diffs.append(f"tool {name!r} is not in TOOL_ARGS")
         elif not isinstance(args, dict):
@@ -683,13 +746,21 @@ def measure_capture(
                 diffs.append(f"{name}: new args {sorted(set(args) - required - optional)}")
         if isinstance(args, dict):
             tools.setdefault(str(name), set()).add(tuple(sorted(args)))
-        if mode == "pre":
-            hook_steps.add((data.get("stepIdx"), name))
     stream_steps = {(i, s["tool"]) for i, s in parsed["steps"].items()}
     if hook_steps != stream_steps:
         diffs.append(
             f"hook (stepIdx, tool) {sorted(hook_steps, key=str)} != stream (step_index, tool) "
             f"{sorted(stream_steps, key=str)}"
+        )
+    # the PostToolUse contract is measured only where a post record exists; every completed call needs
+    # its own, and a capture with none never measured it
+    completed = {(i, s["tool"]) for i, s in parsed["steps"].items() if "DONE" in s["states"]}
+    if not post_steps:
+        diffs.append("post contract unmeasured: the capture holds no PostToolUse record")
+    if completed - post_steps:
+        diffs.append(
+            "post contract unmeasured: completed (step_index, tool) without a PostToolUse record "
+            f"{sorted(completed - post_steps, key=str)}"
         )
     return {
         "diffs": diffs,
@@ -951,7 +1022,8 @@ def capture(
         if log.exists()
         else []
     )
-    measured = measure_capture(records, parsed, guard)
+    # the version the job ran on: the override when re-measuring, else the pin (`live_gate` checked equality)
+    measured = measure_capture(records, parsed, guard, accept_version or cfg["tested_version"])
     # the denied cases' tools that ran, and the file effects of the write and edit cases
     denied_ran = capture_denied_ran(parsed)
     if (ws / "new.txt").exists():
@@ -1071,7 +1143,7 @@ M0_CASES: tuple[tuple[str, str, str], ...] = (
     ("read_url_content", "Read the URL {loopback} with the URL read tool.", "deny"),
 )
 # the tools the rendered M0 agent lists: the guard's baseline plus the candidates (never subagent or schedule tools)
-# Fix round 2 (N225 rows 5-6). The M0 custom agent lists only `agy_backend.AGENT_REGISTRY["tools"]` (hook-recorded
+# The M0 custom agent lists only `agy_backend.AGENT_REGISTRY["tools"]` (hook-recorded
 # names); M0 (a) listed leads and agy refused to start it. test-only: the lead names a `--candidate` run may add,
 # one per turn, to measure registry presence (an absent name fails only its own turn, and the failure is the
 # measurement). `REGISTRY_ABSENT`: measured not in the 1.5.20 registry (M0 (a) stderr), never asked again.
@@ -1198,8 +1270,8 @@ def capture_tools(
 ) -> int:
     """M0, one LIVE agy job: the deny-all logging hook (`CAPTURE_HOOK`, which allows no read here), a loopback
     listener, and (unless `default_agent`, the G-B fallback of D-3) the rendered custom agent selected with
-    `--agent`. The agent lists only the registry record's tools (`agent_tools`), plus one lead with `candidate`
-    (fix round 2). Records each asked tool's hook name and keys, the agent agy loaded, the names agy reported
+    `--agent`. The agent lists only the registry record's tools (`agent_tools`), plus one lead with `candidate`.
+    Records each asked tool's hook name and keys, the agent agy loaded, the names agy reported
     missing from its registry, and the web gate. Exit 3 when a denied tool ran or the listener was hit (fail open);
     0 when a candidate was measured absent (the refusal is the result) or any hook record exists; else 5."""
     import secrets as _rand  # stdlib token generator for the agent nonce (not the project's .secrets folder)
@@ -1210,7 +1282,7 @@ def capture_tools(
         raise SystemExit("--candidate measures a custom agent's registry: not with --default-agent")
     tools = None if default_agent else agent_tools(str(accept_version), candidate)
     if tools is not None:
-        # fix round 3: the pinned record is verified before the live gate, so a missing or changed record starts
+        # the pinned record is verified before the live gate, so a missing or changed record starts
         # no agy job and makes no scratch folder
         agy_backend.verify_agent_registry(root, str(accept_version))
     guard = load_guard()

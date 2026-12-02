@@ -250,7 +250,7 @@ def test_usage_query_of_an_agy_turn_is_contained(
     monkeypatch.setattr(cw.sibling("usage_snapshot"), "antigravity_snapshot", recorder)
     w.script.write_text(json.dumps({"calls": [], "response": "done"}), encoding="utf-8")
     usage = {"antigravity_command": "agy", "command_timeout_seconds": 7}
-    assert cw.run_agy_turn("w1", {**w.entry, "_usage": usage}, "Reply in English. brief", 5, 1) == 0
+    assert cw.run_agy_turn("w1", w.admitted(**usage), "Reply in English. brief", 5, 1) == 0
     assert len(runners) == 2 and all(getattr(r, "contained", False) for r in runners)
 
 

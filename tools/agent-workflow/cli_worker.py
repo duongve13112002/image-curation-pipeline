@@ -2052,6 +2052,14 @@ def _agy_turn(
             backend.query_runner(job_dir),
             check=matrix_gate_check(name, worker, backend),
         )
+        # fix round 1 F3: the policy's `agy_version` is this config's `tested_version`; it must be the version the
+        # admission (`agy_gates`) verified against `agy --version`, carried as `_agy_version`. A pin changed since,
+        # or a turn without an admitted version, is refused before any policy is written.
+        if worker.get("_agy_version") != cfg["tested_version"]:
+            raise SystemExit(
+                f"agy.tested_version {cfg['tested_version']} is not the admitted agy version "
+                f"{worker.get('_agy_version')}: the profile pin changed after the version check; send again"
+            )
         prepared = backend.prepare_turn(
             worker, job_dir, log_number, message, ROOT, cfg, timeout_minutes
         )
@@ -2267,7 +2275,8 @@ def _agy_turn(
         )
         return run_agy_turn(
             name,
-            {**fresh, "_usage": worker.get("_usage")},
+            # fix round 1 F3: the auto-fix turn reloads the profile and is bound to the same admitted version
+            {**fresh, "_usage": worker.get("_usage"), "_agy_version": worker.get("_agy_version")},
             follow,
             timeout_minutes,
             log_number + 1,
@@ -2904,12 +2913,16 @@ def main() -> int:
         if launcher_created is not None:
             w["launcher_created"] = launcher_created
         save(data)
+    admitted_version: dict[str, Any] = {}
     if agy_turn:
         try:
-            usage_settings = agy_gates(a, agy_start)
+            admitted = agy_gates(a, agy_start)
         except BaseException:
             mark_error(a.name, "error refused", w["session_id"])
             raise
+        if admitted is not None:
+            usage_settings = admitted["usage"]
+            admitted_version = {"_agy_version": admitted["agy_version"]}  # transient, never stored
     timeout = (
         a.timeout_minutes
         if a.timeout_minutes is not None
@@ -2917,7 +2930,7 @@ def main() -> int:
     )
     return run_turn(
         a.name,
-        {**w, "_usage": usage_settings},
+        {**w, "_usage": usage_settings, **admitted_version},
         message,
         resume=a.cmd == "send",
         timeout_minutes=timeout,
@@ -3033,8 +3046,9 @@ def agy_start_fields(ap: argparse.ArgumentParser, a: argparse.Namespace) -> dict
 
 def agy_gates(a: argparse.Namespace, agy_start: dict[str, Any] | None) -> dict[str, Any] | None:
     """Refusals of an agy start or send, run after `main` claimed the worker `busy` (review 11 F2; a refusal marks
-    it `error refused`): the stop file (decision 484), the tested CLI version, a clean workspace. Returns the
-    ledger settings (the tracked `usage` block), or None for other workers."""
+    it `error refused`): the stop file (decision 484), the tested CLI version, a clean workspace. Returns
+    {"usage": the ledger settings (the tracked `usage` block), "agy_version": the verified `tested_version`}, or None
+    for other workers."""
     backend = sibling("agy_backend")
     bootstrap = bool(getattr(a, "matrix_bootstrap", False))
     if agy_start is not None:
@@ -3113,10 +3127,13 @@ def agy_gates(a: argparse.Namespace, agy_start: dict[str, Any] | None) -> dict[s
     finally:
         backend.end_ledger(ledger)
     try:
-        return dict(sibling("codex_backend").load_usage_settings(None))
+        usage = dict(sibling("codex_backend").load_usage_settings(None))
     except SystemExit as exc:
         print(f"WARNING: no ledger for this turn ({exc})", file=sys.stderr)
-        return {}
+        usage = {}
+    # fix round 1 F3: the version `check_version` just verified, from this config snapshot; the turn binds its policy
+    # to it (`_agy_turn`), so a profile pin changed after this point is refused, never written unverified
+    return {"usage": usage, "agy_version": cfg["tested_version"]}
 
 
 def agy_clean_test_scratch(

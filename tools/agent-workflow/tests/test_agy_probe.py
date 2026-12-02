@@ -4,6 +4,8 @@ synthetic dictionaries in the shape the T-AGYPEER probe measured on agy 1.5.16 (
 
 from __future__ import annotations
 
+import base64
+import contextlib
 import copy
 import importlib.util
 import json
@@ -13,6 +15,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
 TOOLS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TOOLS))
@@ -40,6 +44,19 @@ def record(mode: str, step: int, name: str, args: dict[str, Any], **over: Any) -
     return {"mode": mode, "raw": json.dumps(data)}
 
 
+def with_bytes(rec: dict[str, Any]) -> dict[str, Any]:
+    """TEST FIXTURE: a synthetic record as `CAPTURE_HOOK` logs it, the exact stdin bytes (`raw_b64`)
+    beside the text view. A synthetic `raw` is UTF-8 text, so its bytes are its UTF-8 encoding. A record that
+    already carries `raw_b64` (logged by the real hook) is kept as it is."""
+    if "raw_b64" in rec or not isinstance(rec.get("raw"), str):
+        return rec
+    return {**rec, "raw_b64": base64.b64encode(rec["raw"].encode("utf-8")).decode("ascii")}
+
+
+def measure(records: list[dict[str, Any]], parsed: dict[str, Any], g: Any, version: str) -> Any:
+    return probe.measure_capture([with_bytes(r) for r in records], parsed, g, version)
+
+
 def good() -> tuple[list[dict[str, Any]], dict[str, Any]]:
     calls = [
         (2, "read_file", {"Path": "C:/w/big.txt"}),
@@ -62,7 +79,7 @@ def good() -> tuple[list[dict[str, Any]], dict[str, Any]]:
 
 def test_matching_capture_has_no_difference() -> None:
     records, parsed = good()
-    measured = probe.measure_capture(records, parsed, guard)
+    measured = measure(records, parsed, guard, "1.5.20")
     assert measured["diffs"] == [] and measured["unmeasured"] == []
     assert measured["post_extra_keys"] == ["error"]
     assert ("EndLine", "Path", "StartLine") in measured["tools"]["read_file"]
@@ -115,7 +132,7 @@ def with_call(index: int, name: str | None = None, **args: Any) -> Any:
         # `ByteOffset` is a measured read_file key on agybuild (N215); an unmeasured key still reports
         (with_call(2, Encoding="utf-8"), "new args ['Encoding']"),
         (with_call(4, Content=None), "missing required args"),
-        (lambda r, p: r[0].update(raw="not json"), "stdin is not JSON"),
+        (lambda r, p: r[0].update(raw="not json"), "unparsable input"),
         (
             lambda r, p: p["steps"].update({7: {"tool": "list_dir", "states": [], "errors": []}}),
             "!= stream",
@@ -124,15 +141,427 @@ def with_call(index: int, name: str | None = None, **args: Any) -> Any:
 )
 def test_every_contract_difference_is_reported(fn: Any, needle: str) -> None:
     records, parsed = mutate(fn)
-    diffs = probe.measure_capture(records, parsed, guard)["diffs"]
+    diffs = measure(records, parsed, guard, "1.5.20")["diffs"]
     assert any(needle in d for d in diffs), diffs
+
+
+def test_capture_compares_with_the_version_row() -> None:
+    """T-AGYGUARD522 (P7): the capture diff reads the guard's per-version table, never a loosened copy: the 1.5.22
+    keys are clean only under 1.5.22, an extra key differs under either, an unmeasured version is a difference."""
+    records, parsed = good()
+    for rec in records:
+        data = json.loads(rec["raw"])
+        data["rootConversationId"] = CONV
+        if data["hookEventName"] == "PostToolUse":
+            data["result"] = "tool output"
+        rec["raw"] = json.dumps(data)
+    measured = measure(records, parsed, guard, "1.5.22")
+    assert measured["diffs"] == []
+    assert measured["post_extra_keys"] == ["error", "result", "rootConversationId"]
+    old = measure(records, parsed, guard, "1.5.20")["diffs"]
+    assert "pre: new stdin keys ['rootConversationId']" in old
+    assert "post: new stdin keys ['result', 'rootConversationId']" in old
+    records[0]["raw"] = json.dumps({**json.loads(records[0]["raw"]), "subagentId": "x"})
+    new = measure(records, parsed, guard, "1.5.22")["diffs"]
+    assert "pre: new stdin keys ['subagentId']" in new
+    unknown = measure(*good(), guard, "1.5.21")["diffs"]
+    assert unknown[0] == "no measured hook contract for agy 1.5.21"
+
+
+def records522() -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """The 1.5.22 shape of `good()`: both events carry the root id, post records `result`; the read steps reached
+    DONE (the capture hook allows them), the denied ones ERROR."""
+    records, parsed = good()
+    for rec in records:
+        data = json.loads(rec["raw"])
+        data["rootConversationId"] = CONV
+        if rec["mode"] == "post":
+            data["result"] = "tool output"
+        rec["raw"] = json.dumps(data)
+    for step in parsed["steps"].values():
+        step["states"] = ["DONE"] if step["tool"] == "read_file" else ["ERROR"]
+    return records, parsed
+
+
+@pytest.mark.parametrize(
+    ("index", "key", "value", "reason"),
+    [
+        # inputs a loose matcher would accept but the guard denies
+        (1, "rootConversationId", "33333333-3333-4333-8333-333333333333", "root conversation id"),
+        (1, "rootConversationId", 7, "root conversation id"),
+        (1, "error", False, "error is not a string"),
+        (1, "result", {}, "result is not a string"),
+        (1, "result", "x" * guard.MAX_INPUT_BYTES, "hook input too large"),
+        # `result` is a post key only; a pre record carrying it differs under 1.5.22
+        (0, "result", "pre output", "outside the measured contract"),
+        (0, "conversationId", "not-a-uuid", "conversation id is not canonical"),
+        (0, "stepIdx", True, "step index"),
+        (
+            0,
+            "toolCall",
+            {"id": "", "name": "read_file", "args": {"Path": "C:/w/big.txt"}},
+            "call id",
+        ),
+    ],
+)
+def test_capture_differs_wherever_the_guard_denies(
+    index: int, key: str, value: Any, reason: str
+) -> None:
+    """Every record passes through the guard's own parser and envelope check (the same functions,
+    with the same byte cap); each input the guard denies is a difference, never a match."""
+    records, parsed = records522()
+    assert measure(records, parsed, guard, "1.5.22")["diffs"] == []  # control
+    data = json.loads(records[index]["raw"])
+    data[key] = value
+    records[index]["raw"] = json.dumps(data)
+    measured = measure(records, parsed, guard, "1.5.22")
+    assert any(reason in d for d in measured["diffs"]), measured["diffs"]
+    assert probe.capture_exit([], measured["diffs"], measured["unmeasured"]) == probe.EXIT_DIFFERS
+
+
+def test_capture_uses_the_guard_function_not_a_copy() -> None:
+    """Decision 672: the probe's envelope verdict is the guard module's function, so a change of the
+    guard's check changes the probe's result (a copy in the probe could drift)."""
+    records, parsed = records522()
+    changed = probe.load_guard()
+
+    def stricter(data: Any, mode: str, version: str) -> Any:
+        raise changed.Denied("guard-side sentinel")
+
+    changed.check_envelope = stricter
+    assert any(
+        "guard-side sentinel" in d for d in measure(records, parsed, changed, "1.5.22")["diffs"]
+    )
+    raw = records[0]["raw"].replace('"stepIdx"', '"stepIdx": 2, "stepIdx"', 1)
+    records[0]["raw"] = raw  # a duplicate key: the guard's strict parser refuses it
+    diffs = measure(records, parsed, guard, "1.5.22")["diffs"]
+    assert any("duplicate JSON key" in d for d in diffs), diffs
+
+
+@pytest.mark.parametrize(
+    ("drop", "needle"),
+    [
+        ("all", "post contract unmeasured"),
+        ("one", "without a PostToolUse record [(2, 'read_file')]"),
+        # no step completed and no post record: the post contract was still never measured
+        ("all-none-completed", "holds no PostToolUse record"),
+    ],
+)
+def test_completed_calls_need_a_post_record(drop: str, needle: str) -> None:
+    """A completed tool call without its PostToolUse record leaves the post contract
+    unmeasured, which is a difference; so is a capture with no post record at all."""
+    records, parsed = records522()
+    if drop.startswith("all"):
+        records = [r for r in records if r["mode"] == "pre"]
+    else:
+        del records[1]  # the post record of step 2, a DONE read
+    if drop == "all-none-completed":
+        for step in parsed["steps"].values():
+            step["states"] = ["ERROR"]
+    measured = measure(records, parsed, guard, "1.5.22")
+    assert any(needle in d for d in measured["diffs"]), measured["diffs"]
+    assert probe.capture_exit([], measured["diffs"], measured["unmeasured"]) == probe.EXIT_DIFFERS
+
+
+def test_capture_reports_a_guard_denied_call_shape() -> None:
+    """An extra `toolCall` key is a difference through the guard's `call_shape`, besides the
+    probe's own key listing."""
+    records, parsed = records522()
+    data = json.loads(records[0]["raw"])
+    data["toolCall"]["extra"] = 1
+    records[0]["raw"] = json.dumps(data)
+    diffs = measure(records, parsed, guard, "1.5.22")["diffs"]
+    assert "record 0 (pre): the guard denies it: tool call has an unexpected shape" in diffs, diffs
+
+
+def hook_logged(tmp_path: Path, mode: str, wire: bytes) -> dict[str, Any]:
+    """The record the real `CAPTURE_HOOK` logs for stdin `wire` (a subprocess, as agy runs it)."""
+    script, log = tmp_path / "h.py", tmp_path / "log.jsonl"
+    script.write_text(probe.CAPTURE_HOOK, encoding="utf-8")
+    subprocess.run(
+        [sys.executable, "-B", "-I", str(script), mode, str(log), str(tmp_path / "none")],
+        input=wire,
+        capture_output=True,
+        check=True,
+        timeout=120,
+    )
+    lines = log.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    return dict(json.loads(lines[0]))
+
+
+def padded(data: dict[str, Any], size: int, ending: bytes, filler: str) -> bytes:
+    """`data` as JSON (non-ASCII kept as UTF-8 bytes) plus `ending`, its `result` padded to exactly `size` bytes."""
+    base = len(json.dumps({**data, "result": ""}, ensure_ascii=False).encode()) + len(ending)
+    room, unit = size - base, len(filler.encode())
+    text = filler * (room // unit) + "x" * (room % unit)
+    wire = json.dumps({**data, "result": text}, ensure_ascii=False).encode() + ending
+    assert len(wire) == size
+    return wire
+
+
+@pytest.mark.parametrize("over", [0, 1], ids=["at-cap", "cap-plus-one"])
+@pytest.mark.parametrize(
+    ("ending", "filler"),
+    [(b"\r\n", "x"), (b"", "é"), (b"\r\n", "é")],
+    ids=["crlf", "non-ascii", "crlf-non-ascii"],
+)
+def test_capture_judges_the_exact_wire_bytes(
+    tmp_path: Path, over: int, ending: bytes, filler: str
+) -> None:
+    """The capture hook logs the exact stdin bytes, and the probe applies
+    the guard's byte cap to those bytes. A CRLF or non-ASCII input of exactly `MAX_INPUT_BYTES` matches; one byte more
+    is denied by the guard and is a difference (text-mode stdin once dropped the CR and matched)."""
+    records, parsed = records522()
+    wire = padded(json.loads(records[1]["raw"]), guard.MAX_INPUT_BYTES + over, ending, filler)
+    denied = pytest.raises(guard.Denied, match="too large") if over else contextlib.nullcontext()
+    with denied:  # the guard's own verdict on the same bytes
+        guard.check_envelope(guard.parse_input(wire), "post", "1.5.22")
+    records[1] = hook_logged(tmp_path, "post", wire)
+    assert base64.b64decode(records[1]["raw_b64"]) == wire
+    diffs = measure(records, parsed, guard, "1.5.22")["diffs"]
+    if over:
+        assert "record 1: stdin is refused by the guard: hook input too large" in diffs, diffs
+    else:
+        assert diffs == []
+
+
+def test_a_record_without_its_exact_bytes_is_a_difference() -> None:
+    """Only the logged bytes are judged; a text-only record (an older hook) is a difference."""
+    records, parsed = records522()
+    diffs = probe.measure_capture(records, parsed, guard, "1.5.22")["diffs"]
+    assert any("exact stdin bytes" in d for d in diffs), diffs
+    records = [with_bytes(r) for r in records]
+    records[0]["raw_b64"] = "not base64!"
+    diffs = probe.measure_capture(records, parsed, guard, "1.5.22")["diffs"]
+    assert any(d.startswith("record 0: raw_b64 is not base64") for d in diffs), diffs
+
+
+def test_the_verdict_judges_the_logged_bytes_not_the_text_view(tmp_path: Path) -> None:
+    """Stdin whose bytes are invalid UTF-8 inside a JSON string has a clean text view (`raw`, with
+    U+FFFD) that the guard would admit; the real hook logs the exact bytes and the verdict is the guard's denial of
+    those bytes."""
+    records, parsed = records522()
+    data = {**json.loads(records[1]["raw"]), "result": "MARK"}
+    wire = json.dumps(data).encode().replace(b'"MARK"', b'"\xff"')
+    records[1] = hook_logged(tmp_path, "post", wire)
+    assert base64.b64decode(records[1]["raw_b64"], validate=True) == wire
+    view = guard.check_envelope(guard.parse_input(records[1]["raw"].encode()), "post", "1.5.22")
+    assert view[1] == data["stepIdx"]  # the text view alone passes the guard
+    diffs = measure(records, parsed, guard, "1.5.22")["diffs"]
+    assert "record 1: stdin is refused by the guard: unparsable input: UnicodeDecodeError" in diffs
+
+
+def test_a_garbage_text_view_with_good_bytes_is_no_difference() -> None:
+    """Only `raw_b64` is judged, so an unparsable text view beside valid bytes changes
+    nothing, and valid text beside denied bytes is a difference."""
+    records, parsed = records522()
+    records = [with_bytes(r) for r in records]
+    records[1]["raw"] = "not json"
+    assert measure(records, parsed, guard, "1.5.22")["diffs"] == []
+    records[1] = with_bytes({"mode": "post", "raw": json.dumps({"stepIdx": 1})})
+    records[1]["raw"] = records522()[0][1]["raw"]
+    diffs = measure(records, parsed, guard, "1.5.22")["diffs"]
+    assert "record 1 (post): the guard denies it: hook input outside the measured contract" in diffs
+
+
+@pytest.mark.parametrize("damage", ["!", " ", "\n", "-", "=", "*"])
+def test_raw_b64_is_decoded_strictly(damage: str) -> None:
+    """`validate=True`: a non-alphabet character or padding inside valid base64 is a difference (a lenient decoder
+    drops the character and judges the same bytes)."""
+    records, parsed = records522()
+    records = [with_bytes(r) for r in records]
+    good_b64 = records[0]["raw_b64"]
+    records[0]["raw_b64"] = good_b64[:8] + damage + good_b64[8:]
+    diffs = measure(records, parsed, guard, "1.5.22")["diffs"]
+    assert "record 0: raw_b64 is not base64" in diffs, diffs
+
+
+@pytest.mark.parametrize(
+    "bad",
+    ["e30", "e30==", "e30=e", "é30=", "é", "e30\x00"],
+    ids=["missing-pad", "extra-pad", "data-after-pad", "non-ascii-tail", "non-ascii-only", "nul"],
+)
+def test_raw_b64_padding_and_non_ascii_faults_are_differences(bad: str) -> None:
+    """A missing or surplus padding and a non-ASCII string are differences, never a raise: `b64decode` signals a
+    non-ASCII string with `UnicodeEncodeError` (a `ValueError`, not `binascii.Error`), and auto-padding the input would
+    judge bytes the hook never logged."""
+    records, parsed = records522()
+    records = [with_bytes(r) for r in records]
+    records[0]["raw_b64"] = bad
+    diffs = measure(records, parsed, guard, "1.5.22")["diffs"]
+    assert "record 0: raw_b64 is not base64" in diffs, diffs
+
+
+@pytest.mark.parametrize(
+    "rec",
+    [
+        {"mode": [], "raw_b64": "e30="},
+        {"mode": {"pre": 1}, "raw_b64": "e30="},
+        {"mode": 1, "raw_b64": "e30="},
+        {"mode": None, "raw_b64": "e30="},
+        {"mode": "pre", "raw_b64": ["e30="]},
+        [],
+        "pre",
+        5,
+        None,
+    ],
+)
+def test_a_malformed_record_envelope_is_a_difference(rec: Any) -> None:
+    """An unhashable `mode` or a record that is not an object is a difference, never a raise."""
+    records, parsed = records522()
+    records = [with_bytes(r) for r in records]
+    records[0] = rec
+    measured = probe.measure_capture(records, parsed, guard, "1.5.22")
+    assert any(d.startswith("record 0: ") for d in measured["diffs"]), measured["diffs"]
+    assert probe.capture_exit([], measured["diffs"], measured["unmeasured"]) == probe.EXIT_DIFFERS
+
+
+class RaisingGuard:
+    """TEST DOUBLE: the real guard module with one function raising a non-`Denied`
+    exception, which no real input reaches; the guard's `main` denies on any exception, so the probe must too."""
+
+    def __init__(self, failing: str) -> None:
+        self.failing = failing
+
+    def __getattr__(self, name: str) -> Any:
+        if name == self.failing:
+
+            def fail(*_: Any) -> Any:
+                raise RuntimeError("double")
+
+            return fail
+        return getattr(guard, name)
+
+
+@pytest.mark.parametrize("failing", ["check_envelope", "call_identity", "call_shape"])
+def test_a_guard_function_failing_closed_is_a_difference(failing: str) -> None:
+    records, parsed = records522()
+    diffs = measure(records, parsed, RaisingGuard(failing), "1.5.22")["diffs"]
+    assert "record 0 (pre): fails the guard closed: RuntimeError" in diffs, diffs
+
+
+def test_input_that_fails_the_parser_closed_is_a_difference() -> None:
+    """Deep nesting raises `RecursionError` in the guard's parser (not a `Denied`); its `main` fails
+    closed, so the probe reports a difference (real input, no double)."""
+    records, parsed = records522()
+    records = [with_bytes(r) for r in records]
+    records[0]["raw_b64"] = base64.b64encode(b"[" * 100_000).decode()
+    diffs = measure(records, parsed, guard, "1.5.22")["diffs"]
+    assert "record 0: stdin fails the guard closed: RecursionError" in diffs, diffs
+
+
+@given(value=st.deferred(lambda: JSON_VALUES))
+def test_the_admitted_step_is_the_raw_step_index(value: Any) -> None:
+    """Whenever `check_envelope` admits a step index, it returns that
+    very object, so coverage from the raw `stepIdx` equals coverage from the validated step."""
+    data = json.loads(records522()[0][0]["raw"])
+    data["stepIdx"] = value
+    with contextlib.suppress(guard.Denied):
+        assert guard.check_envelope(data, "pre", "1.5.22")[1] is value
+
+
+@pytest.mark.parametrize(
+    ("index", "path", "value", "reason"),
+    [
+        (1, ("stepIdx",), [], "step index"),
+        (1, ("stepIdx",), -1, "step index"),
+        (0, ("toolCall", "name"), [], "is not allowed"),
+        (0, ("toolCall", "name"), {"a": 1}, "is not allowed"),
+        (0, ("toolCall", "args"), [], "arguments are not an object"),
+    ],
+)
+def test_a_malformed_record_is_a_difference_never_an_exception(
+    index: int, path: tuple[str, ...], value: Any, reason: str
+) -> None:
+    """An unhashable or invalid step or tool name is the guard's denial, reported as a difference;
+    the coverage sets only take values the guard functions returned."""
+    records, parsed = records522()
+    data = json.loads(records[index]["raw"])
+    target = data
+    for key in path[:-1]:
+        target = target[key]
+    target[path[-1]] = value
+    records[index]["raw"] = json.dumps(data)
+    measured = measure(records, parsed, guard, "1.5.22")
+    assert any("the guard denies it" in d and reason in d for d in measured["diffs"]), measured
+    assert probe.capture_exit([], measured["diffs"], measured["unmeasured"]) == probe.EXIT_DIFFERS
+
+
+JSON_VALUES = st.recursive(
+    st.none()
+    | st.booleans()
+    | st.integers()
+    | st.floats(allow_nan=False, allow_infinity=False)
+    | st.text(max_size=4),
+    lambda inner: (
+        st.lists(inner, max_size=3) | st.dictionaries(st.text(max_size=4), inner, max_size=3)
+    ),
+    max_leaves=6,
+)
+
+
+@given(
+    index=st.integers(0, 13),
+    key=st.sampled_from(
+        [
+            "conversationId",
+            "rootConversationId",
+            "hookEventName",
+            "stepIdx",
+            "cwd",
+            "workspacePaths",
+            "error",
+            "result",
+            "extra",
+            "toolCall",
+            "toolCall.id",
+            "toolCall.name",
+            "toolCall.args",
+        ]
+    ),
+    value=JSON_VALUES,
+)
+def test_any_malformed_field_is_reported_never_raised(index: int, key: str, value: Any) -> None:
+    """Property: one field of one record set to any JSON value never raises from
+    `measure_capture`, and a record the guard's functions deny is always a difference."""
+    records, parsed = records522()
+    data = json.loads(records[index]["raw"])
+    head, _, sub = key.partition(".")
+    if sub:
+        data[head][sub] = value
+    else:
+        data[head] = value
+    records[index]["raw"] = json.dumps(data)
+    measured = measure(records, parsed, guard, "1.5.22")
+    try:
+        _, _, call = guard.check_envelope(data, records[index]["mode"], "1.5.22")
+        guard.call_shape(call, guard.call_identity(call)[1])
+    except guard.Denied:
+        mine = (f"record {index} ", f"record {index}:")
+        assert any(d.startswith(mine) for d in measured["diffs"]), measured["diffs"]
+
+
+def test_offline_policy_version_loads_under_isolated_mode() -> None:
+    """`python -B -I agy_probe.py ...` drops the script folder from `sys.path`; the offline
+    policy's version still loads (the sibling `agy_backend` by its resolved path)."""
+    code = "import runpy, sys; print(runpy.run_path(sys.argv[1])['tested_version']())"
+    done = subprocess.run(
+        [sys.executable, "-B", "-I", "-c", code, str(TOOLS / "agy_probe.py")],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr[-2000:]
+    assert done.stdout.strip() == ab.load_agy_config()["tested_version"]
 
 
 def test_unmeasured_tools_are_listed() -> None:
     records, parsed = good()
     kept = [r for r in records if json.loads(r["raw"])["toolCall"]["name"] == "read_file"]
     parsed["steps"] = {s: v for s, v in parsed["steps"].items() if v["tool"] == "read_file"}
-    measured = probe.measure_capture(kept, parsed, guard)
+    measured = measure(kept, parsed, guard, "1.5.20")
     assert measured["diffs"] == []
     assert measured["unmeasured"] == [
         "write_file",
@@ -157,7 +586,7 @@ def run_hook(
         check=True,
     )
     logged = json.loads(log.read_text(encoding="utf-8").splitlines()[0])
-    assert logged == {"mode": mode, "raw": raw}
+    assert logged == {"mode": mode, "raw": raw, "raw_b64": base64.b64encode(raw.encode()).decode()}
     return json.loads(done.stdout), logged
 
 
@@ -357,7 +786,7 @@ def test_capture_exit_code_mapping(
 def test_hookfail_exit_requires_an_attempted_read(
     leaked: bool, states: list[str], code: int
 ) -> None:
-    # every recorded hook PID was queried (round 5 adds `unverified`, test_agy_fix5.py)
+    # every recorded hook PID was queried (`unverified` is covered in test_agy_fix5.py)
     assert probe.hookfail_exit(leaked, states, unverified=[]) == code
 
 
@@ -467,7 +896,10 @@ def test_accept_version_still_requires_equality_with_the_installed_version(
         ),
     )
     root = project(tmp_path)
-    probe.live_gate(root, "gemini-4-neon-low", accept_version="1.5.16")
+    _, cfg = probe.live_gate(root, "gemini-4-neon-low", accept_version="1.5.16")
+    # T-AGYGUARD522: the probe's own turn config carries the re-measured version (its policy `agy_version`)
+    assert cfg["tested_version"] == "1.5.16"
+    assert ab.load_agy_config()["tested_version"] != "1.5.16"  # the profile itself is unchanged
     with pytest.raises(SystemExit, match="is not agy.tested_version 1.5.17"):
         probe.live_gate(root, "gemini-4-neon-low", accept_version="1.5.17")
 
@@ -511,6 +943,6 @@ def test_the_worker_gate_ignores_the_probe_override() -> None:
 def test_pid_state_reads_without_signalling() -> None:
     import os
 
-    # round 5 (R5-5): a tri-state query; `unknown` is never read as an exit (test_agy_fix5.py)
+    # a tri-state query; `unknown` is never read as an exit (test_agy_fix5.py)
     assert probe.pid_state(os.getpid()) == probe.ALIVE
     assert probe.pid_state(2**22 + 12345) == probe.EXITED

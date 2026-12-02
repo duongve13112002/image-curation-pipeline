@@ -229,7 +229,7 @@ def test_usage_snapshot_on_an_agy_turn_runs_the_agy_pin_in_root_with_the_pinned_
     monkeypatch.setattr(cw.sibling("usage_snapshot"), "antigravity_snapshot", recorder)
     w.script.write_text(json.dumps({"calls": [], "response": "done"}), encoding="utf-8")
     usage = {"antigravity_command": "agy", "command_timeout_seconds": 7}
-    assert cw.run_agy_turn("w1", {**w.entry, "_usage": usage}, "Reply in English. brief", 5, 1) == 0
+    assert cw.run_agy_turn("w1", w.admitted(**usage), "Reply in English. brief", 5, 1) == 0
     pin = ab.load_pins(w.cfg, w.root, w.ws)[0]["agy"]["path"]
     assert len(calls) == 2
     for call in calls:
@@ -238,7 +238,7 @@ def test_usage_snapshot_on_an_agy_turn_runs_the_agy_pin_in_root_with_the_pinned_
         assert call["env"] == ab.child_env(os.environ, w.cfg["env_allow"], w.ws)
     # without a configured usage command nothing is started (unchanged)
     calls.clear()
-    assert cw.run_agy_turn("w1", {**w.entry, "_usage": {}}, "Reply in English. brief", 5, 2) == 0
+    assert cw.run_agy_turn("w1", w.admitted(), "Reply in English. brief", 5, 2) == 0
     assert [c["command"] for c in calls] == [None, None]
 
 

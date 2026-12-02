@@ -248,6 +248,8 @@ def guard_policy(ws: Path, **tools: Any) -> dict[str, Any]:
         "protected_names": [".secrets"],
         "write_protected_names": [n.casefold() for n in names],
         "tools": {**base, **tools},
+        # T-AGYGUARD522: the hook input contract `check_input` applies (the tracked pin)
+        "agy_version": TRACKED["agy"]["tested_version"],
     }
 
 
@@ -360,7 +362,7 @@ def test_denial_does_not_fail_dev_turn_violation_does(
     assert b.w.registry["w1"].get("last_denials")
     b2 = Build(tmp_path / "v", monkeypatch)
     b2.w.script.write_text(json.dumps({"calls": outside, "skip_hooks": True}), encoding="utf-8")
-    rc = cw.run_agy_turn("w1", {**b2.w.entry, "_usage": {}}, "Reply in English. brief", 5, 1)
+    rc = cw.run_agy_turn("w1", b2.w.admitted(), "Reply in English. brief", 5, 1)
     assert rc == 1 and "without a guard receipt" in b2.problems()
 
 

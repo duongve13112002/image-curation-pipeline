@@ -296,7 +296,7 @@ def test_async_minimum_follows_the_effective_send_timeout(
     """R2-4: a `send --timeout-minutes 90` turn writes a 90-minute async minimum, not the stored role value."""
     w = AW.World(tmp_path, monkeypatch)
     w.script.write_text(json.dumps({"calls": []}), encoding="utf-8")
-    cw.run_agy_turn("w1", {**w.entry, "_usage": {}}, "Reply in English. brief", 90, 1)
+    cw.run_agy_turn("w1", w.admitted(), "Reply in English. brief", 90, 1)
     policy = json.loads((cw.JOBS / "w1" / "001.guard" / "policy.json").read_text(encoding="utf-8"))
     assert policy["command_min_wait_ms"] == 90 * 60_000
 

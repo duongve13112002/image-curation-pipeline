@@ -100,3 +100,23 @@ No retained literal added; no code changed.
 - **What was already done:** jobs A, C, D, B on 1.5.22 (all purged); Codex hook probe; `tested_codex_version` raise; 971 offline tests; pins measure and verify.
 - **What the next agent must do:** PM decides whether to extend `agy_guard.INPUT_OPTIONAL` (pre) with `rootConversationId` (and review PostToolUse `result`) in a reviewed guard task, then re-run this recipe; check `agy.allowed_models` against the server model list (argon ids); remove `.tmp/T-AGYVER5/B` and `cxws` (probe decoys, refused by `purge_tmp.py`).
 - **What must not be repeated:** raising `tested_version` to 1.5.22 without a guard change and a new job B; re-running A, C, D on these same bytes.
+
+## AUTO PROGRESS [agyv5] 2026-12-02T22:18:12+07:00 (PreCompact, trigger=auto)
+Written by the worker's PreCompact hook (mechanical); the sections above stay authoritative.
+- git status (.):
+  - `## main...origin/main`
+  - `M docs/note/README.md`
+  - `M tasks/DECISIONS_INDEX.md`
+  - `M tools/agent-workflow/README.md`
+  - `M tools/agent-workflow/agy_backend.py`
+  - `M tools/agent-workflow/agy_probe.py`
+  - `M tools/agent-workflow/agy_profiles.json`
+  - `M tools/agent-workflow/hooks/agy_guard.py`
+  - `M tools/agent-workflow/tests/test_agy_build.py`
+  - `M tools/agent-workflow/tests/test_agy_guard.py`
+  - `M tools/agent-workflow/tests/test_agy_probe.py`
+  - `M tools/agent-workflow/tests/test_agy_tools.py`
+  - `?? docs/note/N227-agy-1-5-22-hook-input-keys.md`
+  - `?? tasks/active/T-AGYGUARD522.md`
+- last changed files: `.tmp/T-AGYGUARD522/note_local.py`; `tools/agent-workflow/agy_profiles.json`; `tools/agent-workflow/tests/test_agy_tools.py`; `tools/agent-workflow/agy_backend.py`; `tasks/active/T-AGYGUARD522.md`; `tools/agent-workflow/tests/test_agy_probe.py`; `tools/agent-workflow/tests/test_agy_guard.py`; `tools/agent-workflow/tests/test_agy_build.py`; `tools/agent-workflow/README.md`; `.tmp/T-AGYGUARD522/pin_agy.py`
+- last assistant text: The local copy's '_comment' predates this task. I'm prepending the hold reason with an exact-string script, so the formatting is kept.

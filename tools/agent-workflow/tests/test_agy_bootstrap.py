@@ -64,7 +64,7 @@ def test_a_bootstrap_turn_runs_and_logs_every_gate_call(
     entry = {**b.w.entry, "matrix_bootstrap": True}
     b.w.registry["mx1"] = entry
     b.w.script.write_text(json.dumps({"calls": [], "response": "done"}), encoding="utf-8")
-    rc = cw.run_agy_turn("mx1", {**entry, "_usage": {}}, "Reply in English. brief", 5, 1)
+    rc = cw.run_agy_turn("mx1", b.w.admitted(entry), "Reply in English. brief", 5, 1)
     assert rc == 0, b.w.registry["mx1"].get("last_problems")
     rows = (cw.JOBS / "mx1" / ab.BOOTSTRAP_LOG).read_text(encoding="utf-8").splitlines()
     assert len(rows) == 1 and b.runs, "one gate call logged, the PM test set ran"
