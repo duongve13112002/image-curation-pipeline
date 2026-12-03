@@ -12,19 +12,24 @@ give k / n, its interval (`ground_truth.intervals`) and the decision under `fit.
 
 Per-level reliability (rows, present, rate, interval per calibrated level) is reported beside it.
 
-Read once: `<marker_dir>/cohort-reservation.json` is created exclusively before the CLI opens its input store,
-so a second run (or one after a crash) is refused even if the answers change. Scored uncorrected
+Read once: the S7 request identities are read without answer columns, and each is reserved by atomic
+create-if-absent before the answer loader runs. A local marker also binds the freeze. Scored uncorrected
 (decision 564): a row whose label a user verdict set is refused, and exclusions never touch `test` rows (`vlm_rows`).
 """
 
 from __future__ import annotations
 
 import argparse
+import atexit
+import copy
 import hashlib
 import json
 import math
+import os
 import re
+import socket
 import sys
+import uuid
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar
@@ -268,7 +273,7 @@ def verified_build(path: Path, expected_sha: str, scenarios: Sequence[str]) -> l
     import pyarrow.parquet as pq
 
     if not path.is_file():
-        raise ConfirmRefused(f"held-out label table {str(path)!r} is missing")
+        raise ConfirmRefused(f"held-out build label table {str(path)!r} is missing")
     data = path.read_bytes()
     if "sha256:" + hashlib.sha256(data).hexdigest() != expected_sha:
         raise ConfirmRefused("held-out build label-table digest does not match the freeze")
@@ -451,6 +456,26 @@ class Prepared:
 
 
 _ACTIVE_VERIFIED: ContextVar[object | None] = ContextVar("confirm_verified", default=None)
+_ACTIVE_SELECTION: ContextVar[dict[tuple[str, str | None], Any] | None] = ContextVar(
+    "confirmation_selection", default=None
+)
+_ACTIVE_RESERVATION: ContextVar[Path | None] = ContextVar("confirmation_reservation", default=None)
+_ACTIVE_SELECTION_SOURCES: ContextVar[dict[tuple[str, str | None], Any] | None] = ContextVar(
+    "confirmation_selection_sources", default=None
+)
+_ACTIVE_VERIFIED_TABLES: ContextVar[dict[tuple[str, str | None], list[bytes]] | None] = ContextVar(
+    "confirmation_verified_tables", default=None
+)
+_RESERVATION_OWNERS: dict[Path, Any] = {}
+
+
+def _release_reservation_locks() -> None:
+    for lock in list(_RESERVATION_OWNERS.values()):
+        lock.__exit__(None, None, None)
+    _RESERVATION_OWNERS.clear()
+
+
+atexit.register(_release_reservation_locks)
 
 
 def prepare(rows: Sequence[VlmRow], f: Freeze, *, _token: object = None) -> Prepared:
@@ -523,6 +548,8 @@ def confirm_once(
     store: Any = None,
     scenarios: Sequence[str] = (),
     cal: Any = None,
+    config: Any = None,
+    _guarded_answer_loader: bool = False,
 ) -> dict[str, Any]:
     """Verify provenance and reserve the cohort before loading or inspecting answers."""
     check_interval(f, method, confidence)
@@ -535,8 +562,80 @@ def confirm_once(
     entry = entries.get(f.calibration_key)
     if entry is None or (entry.method == "isotonic" and f.cut not in set(entry.y)):
         raise ConfirmRefused("frozen calibration key is absent or cut is not a level")
-    marker = reserve_cohort(f, run_id, item_ids)
-    loaded = rows() if callable(rows) else rows
+    request_sources: list[tuple[Any, str]] = []
+    opened_sources: list[Any] = []
+    selections: dict[tuple[str, str | None], Any] = {}
+    selection_sources: dict[tuple[str, str | None], Any] = {}
+    owned_claims: list[tuple[Any, str]] = []
+    try:
+        request_ids = confirmation_request_ids(
+            store,
+            cal,
+            config,
+            run_id,
+            f.project_root,
+            f.request_kind,
+            request_sources=request_sources,
+            opened_sources=opened_sources,
+            selections=selections,
+            selection_sources=selection_sources,
+        )
+        marker = reserve_cohort(
+            f,
+            run_id,
+            item_ids,
+            store.backend,
+            request_ids,
+            request_sources=request_sources,
+            owned_claims=owned_claims,
+        )
+    except BaseException:
+        for source in opened_sources:
+            source.close()
+        raise
+    selection_token = _ACTIVE_SELECTION.set(selections)
+    sources_token = _ACTIVE_SELECTION_SOURCES.set(selection_sources)
+    reservation_token = _ACTIVE_RESERVATION.set(marker if _guarded_answer_loader else None)
+    tables_token = _ACTIVE_VERIFIED_TABLES.set({})
+    try:
+        if not _guarded_answer_loader:
+            _mark_answer_read(marker)
+        loaded = rows() if callable(rows) else rows
+        if marker in _RESERVATION_OWNERS:
+            raise ConfirmRefused("confirmation answer loader did not use the guarded S7 reader")
+    except BaseException:
+        if marker in _RESERVATION_OWNERS:
+            try:
+                for backend, key in owned_claims:
+                    try:
+                        record = json.loads(backend.read(key))
+                        owner = _owner_record(marker)
+                        if all(
+                            record.get(field) == owner.get(field)
+                            for field in (
+                                "owner",
+                                "owner_host",
+                                "phase",
+                                "freeze_sha256",
+                                "heldout_build_sha256",
+                                "item_ids",
+                                "run_id",
+                            )
+                        ) and key in owner.get("claim_keys", []):
+                            backend.delete(key)
+                    except (OSError, ValueError, AttributeError):
+                        pass
+                marker.unlink(missing_ok=True)
+            finally:
+                _RESERVATION_OWNERS.pop(marker).__exit__(None, None, None)
+        raise
+    finally:
+        _ACTIVE_RESERVATION.reset(reservation_token)
+        _ACTIVE_SELECTION.reset(selection_token)
+        _ACTIVE_SELECTION_SOURCES.reset(sources_token)
+        _ACTIVE_VERIFIED_TABLES.reset(tables_token)
+        for source in opened_sources:
+            source.close()
     if any((r.source_id, r.content_id) not in allowed for r in loaded):
         raise ConfirmRefused("a scored row is not in the frozen held-out build")
     keys = [r.ask_key for r in loaded if r.kind == f.request_kind]
@@ -561,38 +660,351 @@ def check_interval(f: Freeze, method: str, confidence: float) -> None:
         raise ConfirmRefused("interval method and confidence do not match the freeze")
 
 
-def reserve_cohort(f: Freeze, run_id: str, item_ids: Sequence[str]) -> Path:
+def confirmation_request_ids(
+    store: Any,
+    cal: Any,
+    config: Any,
+    run_id: str,
+    project_root: Path,
+    kind: str,
+    *,
+    request_sources: list[tuple[Any, str]] | None = None,
+    opened_sources: list[Any] | None = None,
+    selections: dict[tuple[str, str | None], Any] | None = None,
+    selection_sources: dict[tuple[str, str | None], Any] | None = None,
+) -> list[str]:
+    """Read only request identities from the committed S7 tables, before loading answer columns."""
+    from curation.concepts.inputs import read_listed_table
+    from curation.storage import Storage
+    from curation.vlm.stage_tables import CALLS_FILE
+
+    from .cal_inputs import _open_run_store, _run_chunks
+
+    keys: set[str] = set()
+    for entry_id, entry_root, chunk_set in cal.vlm_runs:
+        if entry_root is not None and config is None:
+            raise ConfirmRefused("confirmation of another data root requires its profile")
+        source = (
+            store if entry_root is None else _open_run_store(store, config, project_root, entry_root, run_id)
+        )
+        if source is not store and opened_sources is not None:
+            opened_sources.append(source)
+        try:
+            chunks = _run_chunks(source, chunk_set)
+            if chunks.extent is None or not chunks.reached or not chunks.states:
+                raise ConfirmRefused(f"confirmation request metadata for {entry_id!r} is incomplete")
+            if selections is not None:
+                identity = (_reservation_root_identity(source.backend), chunk_set)
+                frozen = copy.deepcopy(chunks)
+                if identity in selections and selections[identity] != frozen:
+                    raise ConfirmRefused("confirmation S7 selection changed during projection")
+                selections[identity] = frozen
+                if selection_sources is not None:
+                    selection_sources[identity] = source
+            for state in chunks.states:
+                if isinstance(source, Storage):
+                    import io
+
+                    import pyarrow.parquet as pq
+
+                    from curation.concepts.inputs import file_key
+
+                    data = source.read_listed(state, file_key(state, CALLS_FILE))
+                    projected = pq.read_table(io.BytesIO(data), columns=["ask_key", "request_kind"])
+                else:
+                    projected = read_listed_table(source, state, CALLS_FILE, ["ask_key", "request_kind"])
+                for row in projected.to_pylist():
+                    if row["request_kind"] != kind:
+                        continue
+                    key = row.get("ask_key")
+                    if not isinstance(key, str) or not key:
+                        raise ConfirmRefused("confirmation request metadata has an empty ask_key")
+                    keys.add(key)
+                    if request_sources is not None:
+                        request_sources.append((source.backend, key))
+        finally:
+            if source is not store and opened_sources is None:
+                source.close()
+    if not keys:
+        raise ConfirmRefused("confirmation request metadata is empty")
+    return sorted(keys)
+
+
+def guard_confirmation_selection(store: Any, chunk_set: str | None, current: Any) -> bool:
+    """Refuse a reselected S7 state before any answer columns are decoded."""
+    selections = _ACTIVE_SELECTION.get()
+    if selections is None:
+        return False
+    key = (_reservation_root_identity(store.backend), chunk_set)
+    if key not in selections or selections[key] != current:
+        raise ConfirmRefused("confirmation S7 selection changed before answer read")
+    return True
+
+
+def confirmation_tables(store: Any, chunk_set: str | None) -> list[bytes]:
+    """Verify the entire selection and retain the exact bytes before any answer decode."""
+    from curation.concepts.inputs import file_key
+    from curation.vlm.stage_tables import CALLS_FILE
+
+    from .cal_inputs import _run_chunks
+
+    selections = _ACTIVE_SELECTION.get()
+    sources = _ACTIVE_SELECTION_SOURCES.get()
+    cached = _ACTIVE_VERIFIED_TABLES.get()
+    if selections is None or sources is None or cached is None:
+        raise ConfirmRefused("confirmation selection is unavailable")
+    if not cached:
+        verified: dict[tuple[str, str | None], list[bytes]] = {}
+        for identity, selected in selections.items():
+            source = sources[identity]
+            if _run_chunks(source, identity[1]) != selected:
+                raise ConfirmRefused("confirmation S7 selection changed before answer read")
+            verified[identity] = [
+                source.read_listed(state, file_key(state, CALLS_FILE)) for state in selected.states
+            ]
+        for identity, selected in selections.items():
+            source = sources[identity]
+            if _run_chunks(source, identity[1]) != selected:
+                raise ConfirmRefused("confirmation S7 selection changed before answer read")
+        cached.update(verified)
+        marker = _ACTIVE_RESERVATION.get()
+        if marker is not None and marker in _RESERVATION_OWNERS:
+            _mark_answer_read(marker)
+    key = (_reservation_root_identity(store.backend), chunk_set)
+    if key not in cached:
+        raise ConfirmRefused("confirmation S7 selection changed before answer read")
+    return cached[key]
+
+
+def check_confirmation_requests(request: str) -> None:
+    """Check request identities across the frozen cohort before the loader decodes answers."""
+    from .cal_inputs import _check_request
+
+    selections = _ACTIVE_SELECTION.get()
+    sources = _ACTIVE_SELECTION_SOURCES.get()
+    if selections is not None and sources is not None:
+        for root, chunk_set in selections:
+            source = sources[(root, chunk_set)]
+            _check_request(source, root, chunk_set, request)
+
+
+def _reservation_root_identity(backend: Any) -> str:
+    """Bind request identities to the actual configured storage namespace."""
+    from curation.storage.object_store import ObjectBackend
+    from curation.storage.posix import PosixBackend
+
+    if isinstance(backend, PosixBackend):
+        parts = ["posix", str(resolve(backend.root))]
+    elif isinstance(backend, ObjectBackend):
+        parts = ["object", backend.settings.endpoint_url, backend.bucket, backend.prefix]
+    else:
+        raise ConfirmRefused("unsupported confirmation reservation backend")
+    return hashlib.sha256(json.dumps(parts, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def _owner_record(path: Path) -> dict[str, Any]:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raise ConfirmRefused("confirmation reservation owner record is unavailable") from None
+    if not isinstance(value, dict):
+        raise ConfirmRefused("confirmation reservation owner record is invalid")
+    return value
+
+
+def _owner_directory(record: Mapping[str, Any], root: Path, claim_key: str) -> Path:
+    owner = record.get("owner")
+    host = record.get("owner_host")
+    if not isinstance(owner, str) or host != socket.gethostname():
+        claim_identity = record.get("claim_keys", claim_key) if claim_key == "cohort marker" else claim_key
+        raise ConfirmRefused(
+            f"confirmation reservation owner cannot be checked on this host: "
+            f"claim={claim_identity}, owner={owner}, host={host}, "
+            f"phase={Path(str(owner)) / 'answer-read'}"
+        )
+    path = resolve(Path(owner))
+    if not is_under(path, resolve(root)):
+        raise ConfirmRefused("confirmation reservation owner lies outside the project")
+    return path
+
+
+def _recover_reservation(
+    record: Mapping[str, Any], root: Path, remove: Callable[[], None], claim_key: str = "cohort marker"
+) -> None:
+    from curation.apply.errors import ApplyLocked
+    from curation.apply.lock import journal_lock
+
+    if not isinstance(record, dict) or record.get("phase") != "reserved":
+        raise ConfirmRefused("confirmation reservation record is invalid")
+    owner = _owner_directory(record, root, claim_key)
+    try:
+        with journal_lock(owner):
+            current = _owner_record(owner / "marker.json")
+            claim_keys = current.get("claim_keys")
+            if not isinstance(claim_keys, list) or not all(isinstance(key, str) for key in claim_keys):
+                raise ConfirmRefused("confirmation reservation owner record is invalid")
+            if any(
+                current.get(field) != record.get(field)
+                for field in (
+                    "owner",
+                    "owner_host",
+                    "phase",
+                    "freeze_sha256",
+                    "heldout_build_sha256",
+                    "item_ids",
+                    "run_id",
+                )
+            ) or (claim_key != "cohort marker" and claim_key not in claim_keys):
+                raise ConfirmRefused("confirmation reservation owner record changed")
+            phase = owner / "answer-read"
+            if (owner / "answer-read").exists():
+                if _owner_record(phase) != {
+                    "owner": str(owner),
+                    "owner_host": record.get("owner_host"),
+                    "phase": "answer-read",
+                }:
+                    raise ConfirmRefused("confirmation reservation phase record is invalid")
+                raise ConfirmRefused("a confirmation request was read already")
+            remove()
+    except ApplyLocked:
+        raise ConfirmRefused("a confirmation request was read already") from None
+
+
+def _mark_answer_read(marker: Path) -> None:
+    record = _owner_record(marker)
+    owner = record.get("owner")
+    if not isinstance(owner, str) or marker not in _RESERVATION_OWNERS:
+        raise ConfirmRefused("confirmation reservation owner is unavailable")
+    if record != _owner_record(Path(owner) / "marker.json") or record.get("phase") != "reserved":
+        raise ConfirmRefused("confirmation reservation owner record changed")
+    path = Path(owner) / "answer-read"
+    _publish_local(path, {"owner": owner, "owner_host": record.get("owner_host"), "phase": "answer-read"})
+    _RESERVATION_OWNERS.pop(marker).__exit__(None, None, None)
+
+
+def _publish_local(path: Path, record: Mapping[str, Any]) -> None:
+    from curation.storage.posix import fsync_dir, temp_name
+
+    temporary = path.with_name(temp_name(path.name))
+    try:
+        with temporary.open("xb") as stream:
+            stream.write(json.dumps(record, sort_keys=True).encode("utf-8"))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.link(temporary, path)
+        fsync_dir(path.parent)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def reserve_cohort(
+    f: Freeze,
+    run_id: str,
+    item_ids: Sequence[str],
+    backend: Any,
+    request_ids: Sequence[str],
+    *,
+    request_sources: Sequence[tuple[Any, str]] | None = None,
+    owned_claims: list[tuple[Any, str]] | None = None,
+) -> Path:
     """Reserve the freeze's sole cohort before opening any answers or labels."""
-    registry = _inside(
-        f.project_root, str(f.project_root / ".kwhold-confirm-reservations"), "reservation registry"
-    )
-    registry.mkdir(parents=True, exist_ok=True)
-    global_marker = registry / (f.heldout_build_sha256.removeprefix("sha256:") + ".json")
-    try:
-        with global_marker.open("x", encoding="utf-8") as fh:
-            json.dump(
-                {
-                    "freeze_sha256": f.freeze_sha256,
-                    "heldout_build_sha256": f.heldout_build_sha256,
-                    "item_ids": sorted(item_ids),
-                    "run_id": run_id,
-                },
-                fh,
-                sort_keys=True,
-            )
-    except FileExistsError:
-        raise ConfirmRefused(f"the frozen cohort was read already ({global_marker})") from None
-    f.marker_dir.mkdir(parents=True, exist_ok=True)
+    if not request_ids or any(not isinstance(key, str) or not key for key in request_ids):
+        raise ConfirmRefused("confirmation request identities must be nonempty")
+    sources = request_sources if request_sources is not None else [(backend, key) for key in request_ids]
+    if not sources:
+        raise ConfirmRefused("confirmation request sources are empty")
+    claims: dict[tuple[str, str], Any] = {}
+    for source_backend, request_id in sources:
+        claims[(_reservation_root_identity(source_backend), request_id)] = source_backend
+    keyed_claims = [
+        (
+            "registry/confirm-reservations/"
+            + hashlib.sha256(
+                json.dumps([root_identity, request_id], ensure_ascii=False).encode("utf-8")
+            ).hexdigest(),
+            source_backend,
+        )
+        for (root_identity, request_id), source_backend in sorted(claims.items())
+    ]
+    from curation.apply.lock import journal_lock
+    from curation.storage.posix import fsync_dir, make_dirs_durable
+
+    make_dirs_durable(f.marker_dir)
     marker = f.marker_dir / "cohort-reservation.json"
+    owner = f.marker_dir / ".owners" / uuid.uuid4().hex
+    make_dirs_durable(owner)
+    lock = journal_lock(owner)
+    lock.__enter__()
+    owner_data = {"owner": str(owner), "owner_host": socket.gethostname(), "phase": "reserved"}
+    marker_data = {
+        **owner_data,
+        "artifact_sha256": f.artifact_sha256,
+        "freeze_sha256": f.freeze_sha256,
+        "run_id": run_id,
+        "heldout_build_sha256": f.heldout_build_sha256,
+        "item_ids": sorted(item_ids),
+        "claim_keys": sorted(key for key, _ in keyed_claims),
+    }
     try:
-        with marker.open("x", encoding="utf-8") as fh:
-            json.dump(
-                {"artifact_sha256": f.artifact_sha256, "freeze_sha256": f.freeze_sha256, "run_id": run_id,
-                 "heldout_build_sha256": f.heldout_build_sha256, "item_ids": sorted(item_ids)},
-                fh, sort_keys=True,
-            )  # fmt: skip
-    except FileExistsError:
-        raise ConfirmRefused(f"the frozen cohort was read already ({marker})") from None
+        owner_marker = owner / "marker.json"
+        _publish_local(owner_marker, marker_data)
+        try:
+            os.link(owner_marker, marker)
+        except FileExistsError:
+            previous = _owner_record(marker)
+
+            def remove_marker() -> None:
+                if _owner_record(marker) == previous:
+                    marker.unlink()
+
+            _recover_reservation(previous, f.project_root, remove_marker)
+            os.link(owner_marker, marker)
+        fsync_dir(marker.parent)
+    except BaseException:
+        lock.__exit__(None, None, None)
+        raise
+    body = json.dumps(
+        {
+            "freeze_sha256": f.freeze_sha256,
+            "heldout_build_sha256": f.heldout_build_sha256,
+            "item_ids": sorted(item_ids),
+            "run_id": run_id,
+            **owner_data,
+        },
+        sort_keys=True,
+    ).encode("utf-8")
+    acquired: list[tuple[Any, str]] = []
+    try:
+        for key, source_backend in keyed_claims:
+            if not source_backend.create_if_absent(key, body):
+                previous_body = source_backend.read(key)
+                try:
+                    previous = json.loads(previous_body)
+                except ValueError:
+                    raise ConfirmRefused("confirmation reservation record is invalid") from None
+
+                def remove_claim(
+                    backend: Any = source_backend, claim_key: str = key, expected: bytes = previous_body
+                ) -> None:
+                    if backend.read(claim_key) == expected:
+                        backend.delete(claim_key)
+
+                _recover_reservation(previous, f.project_root, remove_claim, key)
+                if not source_backend.create_if_absent(key, body):
+                    raise ConfirmRefused("a confirmation request was read already")
+            acquired.append((source_backend, key))
+    except BaseException:
+        try:
+            for source_backend, key in acquired:
+                if source_backend.read(key) == body:
+                    source_backend.delete(key)
+            marker.unlink()
+        finally:
+            lock.__exit__(None, None, None)
+        raise
+    _RESERVATION_OWNERS[marker] = lock
+    if owned_claims is not None:
+        owned_claims.extend(acquired)
     return marker
 
 
@@ -656,7 +1068,7 @@ def main(argv: list[str] | None = None) -> int:
             raise ConfirmRefused(
                 "confirmation requires uncorrected labels: remove verdict and exclusion tables"
             )
-        store = Storage.open_read_only(StorageSettings.from_config(config), root)
+        store = Storage.open(StorageSettings.from_config(config), root, args.run_id)
         try:
             report = confirm_once(
                 lambda: (
@@ -672,6 +1084,8 @@ def main(argv: list[str] | None = None) -> int:
                 store=store,
                 scenarios=args.scenario,
                 cal=cal,
+                config=config,
+                _guarded_answer_loader=True,
             )
         finally:
             store.close()

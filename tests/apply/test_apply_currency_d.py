@@ -227,6 +227,7 @@ def test_every_write_call_of_the_view_is_refused_and_nothing_changes(world: tupl
         lambda: view.sweep_orphans("decisions", "s"),
         lambda: view.close("run-9"),
         lambda: view.backend.open_writer("exports/x.bin"),
+        lambda: view.backend.create_if_absent("exports/x.bin", b"data"),
         lambda: view.backend.delete("exports/latest.json"),
         lambda: view.backend.copy("exports/latest.json", "exports/copy.json"),
         lambda: view.backend.remove_empty_dir("exports"),

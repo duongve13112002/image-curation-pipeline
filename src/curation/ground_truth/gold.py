@@ -22,7 +22,7 @@ from curation.naturalorder import natural_key
 
 from .config import FolderModeSettings, ReferenceFolder
 from .errors import GoldChangedError, GoldError
-from .keywords import ConceptText, read_concept_text, split_keywords
+from .keywords import ConceptText, folder_keyword_parse, folder_keywords, read_concept_text, split_keywords
 
 _CHUNK = 1 << 20
 
@@ -62,6 +62,7 @@ class GoldFolder:
     folds: frozenset[str]  # keywords made comparable (normalisation and case folding)
     # images of the folder's reference subfolder(s) in natural order (decisions 273, 274): trusted examples, never rows
     references: tuple[GoldFile, ...] = ()
+    keyword_problems: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -190,10 +191,13 @@ def _read_folder(root: Path, name: str, fm: FolderModeSettings) -> GoldFolder:
                 keywords, source, description = parsed.keywords, "text_file", text.description
                 break
         elif choice == "folder_name":
-            keywords, source = (name,), "folder_name"  # the folder name is one unsplit keyword (R-013)
+            keywords, source = (
+                folder_keywords(name, fm.folder_name_format, fm.separator, fm.compare),
+                "folder_name",
+            )
             break
     if not keywords:
-        keywords = (name,)
+        keywords = folder_keywords(name, fm.folder_name_format, fm.separator, fm.compare)
     return GoldFolder(
         name=name,
         images=images,
@@ -206,6 +210,11 @@ def _read_folder(root: Path, name: str, fm: FolderModeSettings) -> GoldFolder:
         description=description,
         folds=frozenset(fm.compare.fold(k) for k in keywords),
         references=references,
+        keyword_problems=(
+            folder_keyword_parse(name, fm.folder_name_format, fm.separator, fm.compare).problems
+            if source == "folder_name"
+            else ()
+        ),
     )
 
 

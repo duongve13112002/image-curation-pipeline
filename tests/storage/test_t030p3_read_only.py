@@ -91,6 +91,7 @@ MUTATIONS: dict[str, Callable[[Storage], Any]] = {
         lambda key: write_bytes(s.backend, key, b"x"), ["w/a.bin", "w/b.bin"]
     ),
     "backend.open_writer": lambda s: s.backend.open_writer("review-probe/direct.bin"),
+    "backend.create_if_absent": lambda s: s.backend.create_if_absent("review-probe/new.bin", b"x"),
     "backend.delete": lambda s: s.backend.delete(OUTSIDE),
     "backend.copy": lambda s: s.backend.copy(OUTSIDE, "review-probe/copy.bin"),
     "backend.remove_empty_dir": lambda s: s.backend.remove_empty_dir(EMPTY_DIR),
@@ -104,6 +105,7 @@ OPERATIONS = {
     "remove_empty_dir": "remove",
     "backend.remove_empty_dir": "remove",
     "backend.copy": "copy to",
+    "backend.create_if_absent": "create",
 }
 
 

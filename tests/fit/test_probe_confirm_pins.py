@@ -43,9 +43,10 @@ PIN_CALIBRATOR_POSIX = "sha256:602fbad4f7b333bb1b8149b15e0e7dc99ddc535ac587a088f
 # T-KWREFIT re-pin (was 4034b272... and c03998f3...): the new fit-only key `fit.vlm_label_exclusions` moves the whole-profile
 # hash and the FIT stage view; the same profile with only that key removed gives the old values (.tmp/T-KWREFIT/pins.py)
 # T-AF-15: the S4 reservation changes the full profile and S4 stage-input identities (merged on top of T-AF-06).
-PIN_CONFIG_HASH = "sha256:38f37f9a59d6c216091b45d21aaf8146a1ea4baaf84caf0c25e495e4eb46c70a"
+# T-AF-19 (merged on top of T-AF-15): the confirmation reservation keys move both identities again.
+PIN_CONFIG_HASH = "sha256:7cde1a2d86bc81b56de5ce77a2aaba6af50fab77e58682ddbffc89005ab94977"
 # T-AF-06: disabled context generator inputs no longer belong to S3.
-PIN_STAGE_INPUTS = "sha256:00081d5f6de750e90578e2ac85cd0a6c23d122574e156a7bfd738ad678711500"
+PIN_STAGE_INPUTS = "sha256:e1ca302a3ccc3df16974ea4eb2b2a74733f97fb59add0e1dd343c6f8babda968"
 
 
 def _sha(data: bytes) -> str:

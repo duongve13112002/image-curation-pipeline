@@ -58,6 +58,9 @@ class _ReadOnlyBackend:
     def open_writer(self, key: str) -> AtomicWriter:
         _refuse(f"writing {key!r}")
 
+    def create_if_absent(self, key: str, data: bytes) -> bool:
+        _refuse(f"creating {key!r}")
+
     def copy(self, src: str, dst: str) -> None:
         _refuse(f"copying {src!r} to {dst!r}")
 

@@ -15,11 +15,20 @@ import re
 from typing import Any
 
 import pytest
-from gt_helpers import GOLD_SPEC, folded
+from gt_helpers import GOLD_SPEC, folded, gt_values, settings_of
 from gt_world import World, folder_of
 from PIL import Image
 
 HEX20 = re.compile(r"^[0-9a-f]{20}$")
+
+
+def test_folder_fallback_invalidates_previous_ground_truth_build(monkeypatch: pytest.MonkeyPatch) -> None:
+    from curation.ground_truth import config
+
+    settings = settings_of(gt_values())
+    current = settings.stage_hash("gold_baseline")
+    monkeypatch.setattr(config, "FORMAT_VERSION", "gt-1")
+    assert settings.stage_hash("gold_baseline") != current
 
 
 def description_of(folder: str) -> str:
@@ -248,7 +257,8 @@ def test_gt_no_text_file_rows(world: World) -> None:
         if row["label_certainty"] == "construction_only":
             continue
         assert row["known_present_tags"] == world.gold.keywords(folder)
-        assert row["expected_tags"] == ([folder] if folder in removed else world.gold.keywords(folder))
+        formatted = " ".join(folder.replace("_", " ").split())
+        assert row["expected_tags"] == ([formatted] if folder in removed else world.gold.keywords(folder))
         assert row["expected_outcome"] in ("keep", None)
 
 

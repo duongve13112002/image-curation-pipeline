@@ -24,7 +24,7 @@ BASELINE = (
 NORMALIZATIONS = ("NFC", "NFD", "NFKC", "NFKD")
 TRANSFORM_OPS = ("resize", "reencode", "crop")
 SENTINEL_DESIGN = "design_required"
-FORMAT_VERSION = "gt-1"  # artifact-bound: changes when the builder's output layout or rules change
+FORMAT_VERSION = "gt-2"  # artifact-bound: folder fallback and its recorded reason changed
 
 
 def _bad(path: str, message: str) -> GroundTruthConfigError:
@@ -385,6 +385,7 @@ class FolderModeSettings:
     csv_description_column: int
     csv_name_column_enabled: bool
     separator: str
+    folder_name_format: str
     compare: Compare
     precedence: tuple[str, ...]
     reference: ReferenceFolder
@@ -431,6 +432,9 @@ class FolderModeSettings:
                 csv["name_column_enabled"], f"{p}.concept_csv.name_column_enabled"
             ),
             separator=v_text(need(block, p, "keyword_separator"), f"{p}.keyword_separator"),
+            folder_name_format=v_enum("spaces", "verbatim")(
+                need(block, p, "folder_name_format"), f"{p}.folder_name_format"
+            ),
             compare=Compare(
                 v_enum(*NORMALIZATIONS)(
                     need(compare, f"{p}.keyword_compare", "unicode_normalization"),
@@ -655,6 +659,7 @@ def _folder_mode_key(fm: FolderModeSettings) -> dict[str, Any]:
             fm.csv_name_column_enabled,
         ],
         "separator": fm.separator,
+        "folder_name_format": fm.folder_name_format,
         "compare": [fm.compare.normalization, fm.compare.case_fold],
         "precedence": list(fm.precedence),
     }

@@ -596,6 +596,7 @@ def build_profile_spec() -> Obj:
                     order=enum("natural", "diverse"),
                 ),
                 keyword_separator=text(),
+                folder_name_format=enum("spaces", "verbatim"),
                 keyword_compare=obj(
                     unicode_normalization=enum("NFC", "NFD", "NFKC", "NFKD"),
                     case_fold=Bool(),

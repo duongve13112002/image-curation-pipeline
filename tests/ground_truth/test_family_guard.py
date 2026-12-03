@@ -38,7 +38,15 @@ def fresh_warnings() -> Iterator[None]:
 
 
 def judge(model: str, family: str | None, value: str = "visible") -> dict[str, Any]:
-    return {"agent": f"agent-{model}", "model": model, "family": family, "value": value}
+    return {
+        "agent": f"agent-{model}",
+        "model": model,
+        "family": family,
+        "value": value,
+        "effort": "low",
+        "prompt_id": "prompt",
+        "prompt_hash": "hash",
+    }
 
 
 def kw_row(*judges: dict[str, Any]) -> dict[str, Any]:
@@ -52,7 +60,10 @@ def kw_row(*judges: dict[str, Any]) -> dict[str, Any]:
 
 
 def keyword_labels(*rows: dict[str, Any], excluded: list[dict[str, Any]] | None = None) -> KeywordLabels:
-    return KeywordLabels("run-1", list(rows), excluded or [], {})
+    provenance = {"batch_id": "batch", "sheet_index": 0, "sheet_file": "sheet", "schema_id": "schema"}
+    return KeywordLabels(
+        "run-1", list(rows), [{**provenance, **r} for r in excluded or []], {"min_judges": 1}
+    )
 
 
 def agent_labels(*rows: dict[str, Any]) -> AgentLabels:

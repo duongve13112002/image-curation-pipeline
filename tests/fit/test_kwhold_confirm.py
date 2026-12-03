@@ -54,8 +54,21 @@ def prepare(rows: Any, f: Any) -> Any:
 
 
 def confirm_verified(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    from curation.storage.pool import Counters
+    from curation.storage.posix import PosixBackend
+    from curation.storage.settings import PosixSettings
+
     kwargs.setdefault("cal", UNCORRECTED)
-    return confirm_impl(*args, **kwargs)
+    f = args[1]
+    backend = PosixBackend(f.project_root / "test-reservations", PosixSettings(0, 0.0), Counters())
+    kwargs["store"] = SimpleNamespace(backend=backend)
+
+    def request_ids(*args: Any, **options: Any) -> list[str]:
+        options["request_sources"].append((backend, f.question_sha256))
+        return [f.question_sha256]
+
+    with patch("curation.fit.vlm_confirm.confirmation_request_ids", side_effect=request_ids):
+        return confirm_impl(*args, **kwargs)
 
 
 def artifact(root: Path, level: float = LEVEL) -> tuple[Path, str]:
@@ -597,7 +610,7 @@ def test_confirmation_refuses_corrections_before_loading_rows(
     monkeypatch.setattr("curation.profile.load.load_profile", lambda *a, **k: object())
     monkeypatch.setattr(CalSettings, "from_config", lambda *a, **k: SimpleNamespace(**settings))
     monkeypatch.setattr(StorageSettings, "from_config", lambda *a, **k: object())
-    monkeypatch.setattr(Storage, "open_read_only", lambda *a, **k: pytest.fail("rows could be loaded"))
+    monkeypatch.setattr(Storage, "open", lambda *a, **k: pytest.fail("rows could be loaded"))
     args = ["--profile", "p", "--project-root", str(tmp_path), "--freeze", "f", "--scenario", "s", "--run-id", "r", "--out", "out.parquet"]  # fmt: skip
     assert vlm_confirm.main(args) == 2
 
@@ -608,6 +621,9 @@ def test_second_cli_read_is_refused_before_loading_changed_rows(
     from curation.fit import cal_inputs, vlm_confirm
     from curation.fit.cal_settings import CalSettings
     from curation.storage import Storage, StorageSettings
+    from curation.storage.pool import Counters
+    from curation.storage.posix import PosixBackend
+    from curation.storage.settings import PosixSettings
 
     f = freeze(tmp_path, min_rows_at_cut=1)
     monkeypatch.setattr(vlm_confirm, "load_freeze", lambda *_: f)
@@ -621,10 +637,20 @@ def test_second_cli_read_is_refused_before_loading_changed_rows(
                                interval_method="wilson", confidence=0.95)  # fmt: skip
     monkeypatch.setattr(CalSettings, "from_config", lambda *a, **k: settings)
     monkeypatch.setattr(StorageSettings, "from_config", lambda *a, **k: object())
-    monkeypatch.setattr(Storage, "open_read_only", lambda *a, **k: SimpleNamespace(close=lambda: None))
-    monkeypatch.setattr(
-        cal_inputs, "load_cal_inputs", lambda *a, **k: SimpleNamespace(vlm=[row(1, 0.95, True)])
-    )
+    backend = PosixBackend(tmp_path / "test-reservations", PosixSettings(0, 0.0), Counters())
+    monkeypatch.setattr(Storage, "open", lambda *a, **k: SimpleNamespace(backend=backend, close=lambda: None))
+
+    def request_ids(*args: Any, **options: Any) -> list[str]:
+        options["request_sources"].append((backend, "a1"))
+        return ["a1"]
+
+    monkeypatch.setattr(vlm_confirm, "confirmation_request_ids", request_ids)
+
+    def load_guarded(*args: Any, **kwargs: Any) -> Any:
+        vlm_confirm._mark_answer_read(vlm_confirm._ACTIVE_RESERVATION.get())
+        return SimpleNamespace(vlm=[row(1, 0.95, True)])
+
+    monkeypatch.setattr(cal_inputs, "load_cal_inputs", load_guarded)
     args = ["--profile", "p", "--project-root", str(tmp_path), "--freeze", "f", "--scenario", "s", "--run-id", "r", "--out", "one.parquet"]  # fmt: skip
     assert vlm_confirm.main(args) == 0
     monkeypatch.setattr(cal_inputs, "load_cal_inputs", lambda *a, **k: pytest.fail("second read"))
@@ -686,7 +712,7 @@ def test_the_point_estimate_rule_decides_at_the_boundary(tmp_path: Path) -> None
     )  # 990/1000
     assert (
         confirm_once(
-            fresh(984, 11),
+            [replace(r, ask_key="b-" + r.ask_key) for r in fresh(984, 11)],
             freeze(tmp_path, marker_dir="b", heldout_build_sha256="sha256:" + "b" * 64),
             "wilson",
             0.95,
@@ -695,7 +721,7 @@ def test_the_point_estimate_rule_decides_at_the_boundary(tmp_path: Path) -> None
         == REJECTED
     )  # 989/1000
     lower = confirm_once(
-        fresh(985, 10, mid=6),
+        [replace(r, ask_key="c-" + r.ask_key) for r in fresh(985, 10, mid=6)],
         freeze(tmp_path, confirm="ci_lower", marker_dir="c", heldout_build_sha256="sha256:" + "c" * 64),
         "wilson",
         0.95,
@@ -716,7 +742,7 @@ def test_a_second_read_of_the_frozen_cohort_is_refused_even_after_rows_change(tm
         confirm_once(list(reversed(fresh(20, 0))), f, "wilson", 0.95, "r2")  # order-free digest
     with pytest.raises(ConfirmRefused, match="read already"):
         confirm_once(fresh(21, 0), f, "wilson", 0.95, "r3")
-    assert len(list((tmp_path / "markers").iterdir())) == 1
+    assert (tmp_path / "markers" / "cohort-reservation.json").is_file()
 
 
 def test_a_refusal_writes_no_marker(tmp_path: Path) -> None:
@@ -919,7 +945,7 @@ def test_foreign_installed_key_is_refused_before_answers_are_loaded(
     settings = SimpleNamespace(user_verdicts_file=None, vlm_label_exclusions_file=None, interval_method="wilson", confidence=0.95)  # fmt: skip
     monkeypatch.setattr(CalSettings, "from_config", lambda *a, **k: settings)
     monkeypatch.setattr(StorageSettings, "from_config", lambda *a, **k: object())
-    monkeypatch.setattr(Storage, "open_read_only", lambda *a, **k: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(Storage, "open", lambda *a, **k: SimpleNamespace(close=lambda: None))
     monkeypatch.setattr(vlm_confirm, "verified_build", lambda *a: [{"source_item_id": "old/a", "sha256": "a" * 64}])  # fmt: skip
     monkeypatch.setattr("curation.ground_truth.load_scenario", lambda *a: None)
     monkeypatch.setattr(cal_inputs, "load_cal_inputs", lambda *a, **k: pytest.fail("answers were loaded"))

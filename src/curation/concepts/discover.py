@@ -22,7 +22,14 @@ from curation.decode.listing import ORIGIN_DATASET, ORIGIN_INFO_TREE
 from curation.decode.settings import DecodeConfigError, info_root_of
 from curation.ground_truth.config import FolderModeSettings
 from curation.ground_truth.errors import GroundTruthConfigError
-from curation.ground_truth.keywords import BOM, Compare, read_concept_text, split_keywords
+from curation.ground_truth.keywords import (
+    BOM,
+    Compare,
+    folder_keyword_parse,
+    folder_keywords,
+    read_concept_text,
+    split_keywords,
+)
 from curation.naturalorder import natural_key
 from curation.profile.sentinels import Sentinel
 from curation.source_mode import ROOT_FOLDER, ROOT_LEVEL_IMAGES_RETIRED
@@ -153,6 +160,7 @@ class FolderRules:
                 fm.csv_name_column_enabled,
             ],
             "separator": fm.separator,
+            "folder_name_format": fm.folder_name_format,
             "compare": [fm.compare.normalization, fm.compare.case_fold],
             "precedence": list(fm.precedence),
             "csv_match": [list(self.csv_match.by), self.csv_match.normalization, self.csv_match.trim],
@@ -484,6 +492,10 @@ def attach_references(
     return tuple(out), tuple(notes)
 
 
+def _folder_keywords(name: str, settings: FolderModeSettings) -> tuple[str, ...]:
+    return folder_keywords(name, settings.folder_name_format, settings.separator, settings.compare)
+
+
 def discover(
     view: InputView,
     source: SourceInput,
@@ -578,7 +590,7 @@ def discover(
                 problems.append(
                     f"generated:{gen.status}"
                 )  # a failed answer: the folder name, with its reason
-                keywords, chosen = (leaf_of(folder),), "folder_name"
+                keywords, chosen = _folder_keywords(leaf_of(folder), fm), "folder_name"
                 break
             elif choice == "csv" and row is not None and fm.csv_name_column_enabled:
                 split = split_keywords(row.name, fm.separator, fm.compare)
@@ -588,11 +600,17 @@ def discover(
                     break
                 problems.append("csv:no_keyword")
             elif choice == "folder_name":
-                keywords, chosen = (leaf_of(folder),), "folder_name"
+                keywords, chosen = _folder_keywords(leaf_of(folder), fm), "folder_name"
                 break
         if not keywords:
             problems.append("no_source_gave_a_keyword")
-            keywords, chosen = (leaf_of(folder),), "folder_name"
+            keywords, chosen = _folder_keywords(leaf_of(folder), fm), "folder_name"
+        if chosen == "folder_name":
+            problems.extend(
+                folder_keyword_parse(
+                    leaf_of(folder), fm.folder_name_format, fm.separator, fm.compare
+                ).problems
+            )
         if (
             chosen == "folder_name"
             and row is not None

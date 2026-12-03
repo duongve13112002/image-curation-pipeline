@@ -30,7 +30,7 @@ GOLD_SPEC: dict[str, tuple[str | None, int]] = {
         6,
     ),  # "Chùa" duplicates "chùa": dropped; accents distinguish
     "Núi": ("núi\n", 5),  # "nui" without accent would be another keyword
-    "Ca_phê": (None, 4),  # no text file: the folder name is the one keyword
+    "Ca_phê": (None, 4),  # no text file: the formatted folder name is the keyword
     "Xe": ("xe\nxe cộ", 5),
     "Biển": ("biển|sóng\nbiển xanh", 6),
     "Cây": ("cây", 5),
@@ -70,7 +70,8 @@ def keywords_of(folder: str) -> list[str]:
     """The oracle: keywords of a synthetic folder as S3 reads them (line 1 split on '|', trimmed, folded dedupe)."""
     info = GOLD_SPEC[folder][0]
     if info is None:
-        return [folder]
+        formatted = " ".join(folder.replace("_", " ").split())
+        return [formatted or folder]
     seen: set[str] = set()
     out: list[str] = []
     for piece in info.split("\n")[0].split("|"):
@@ -173,6 +174,7 @@ def folder_mode_values() -> dict[str, Any]:
             "name_column_enabled": True,
         },
         "keyword_separator": "|",
+        "folder_name_format": "spaces",
         "keyword_compare": {"unicode_normalization": "NFC", "case_fold": True},
         "precedence": ["text_file", "csv", "folder_name"],
     }

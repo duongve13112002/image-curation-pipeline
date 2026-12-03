@@ -140,6 +140,7 @@ READ_RULES: tuple[ReadRule, ...] = (
     # the reference folder (decisions 273, 274): S0 lists its images apart, S3 attaches them, G reads them in gold
     ReadRule("input.folder_mode.reference_folder.**", ("S0", "S3", "G")),
     ReadRule("input.folder_mode.keyword_separator", ("S3", "G")),
+    ReadRule("input.folder_mode.folder_name_format", ("S3", "G")),
     # S0 compares folder names with the reference folder name after these rules
     ReadRule("input.folder_mode.keyword_compare.**", ("S0", "S3", "S8", "G")),
     ReadRule("input.folder_mode.csv_match.**", ("S3",)),

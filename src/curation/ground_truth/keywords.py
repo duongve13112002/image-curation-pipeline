@@ -60,6 +60,22 @@ def split_keywords(line: str, separator: str, compare: Compare) -> KeywordParse:
     return KeywordParse(tuple(keywords), tuple(problems))
 
 
+def folder_keywords(name: str, format_name: str, separator: str, compare: Compare) -> tuple[str, ...]:
+    """Apply the selected folder-name fallback without modifying text-file or CSV inputs."""
+    return folder_keyword_parse(name, format_name, separator, compare).keywords
+
+
+def folder_keyword_parse(name: str, format_name: str, separator: str, compare: Compare) -> KeywordParse:
+    """Preserve the original leaf when normalization would remove all keywords."""
+    if format_name == "verbatim":
+        return KeywordParse((name,), ())
+    formatted = " ".join(part for part in name.replace("_", " ").split(" ") if part)
+    parsed = split_keywords(formatted, separator, compare)
+    if not parsed.keywords:
+        return KeywordParse((name,), ("folder_name:empty_formatted_fallback",))
+    return KeywordParse(parsed.keywords, ())
+
+
 @dataclass(frozen=True)
 class ConceptText:
     """A decoded concept text file: line 1 (without its line ending) and the description (the rest)."""

@@ -18,7 +18,7 @@ from typing import Any
 from .config import BASELINE, DEFECT_LEVELS, Defect, ScenarioSettings
 from .errors import BuildError
 from .gold import GoldFile, GoldFolder, read_verified
-from .keywords import render_concept_text
+from .keywords import folder_keyword_parse, folder_keywords, render_concept_text
 from .plan import (
     CONSTRUCTION_ONLY,
     GOLD_EXACT,
@@ -116,8 +116,11 @@ def no_text_file(ctx: Ctx, s: ScenarioSettings, stream: Stream) -> Plan:
 
     def row_fn(folder: GoldFolder, img: GoldFile) -> Row:
         row = own_row(ctx, folder, img)
-        if folder.name in chosen:  # the concept falls back to the folder name as one keyword (R-013)
-            row = dataclasses.replace(row, expected=(folder.name,))
+        if folder.name in chosen:
+            fm = ctx.settings.folder_mode
+            row = dataclasses.replace(
+                row, expected=folder_keywords(folder.name, fm.folder_name_format, fm.separator, fm.compare)
+            )
         return row
 
     return plain_plan(
@@ -125,7 +128,21 @@ def no_text_file(ctx: Ctx, s: ScenarioSettings, stream: Stream) -> Plan:
         ctx.folders,
         row_fn=row_fn,
         drop_concept=chosen,
-        report={"folders_without_text_file": sorted(chosen)},
+        report={
+            "folders_without_text_file": sorted(chosen),
+            "folder_keyword_fallbacks": {
+                name: list(parsed.problems)
+                for name in sorted(chosen)
+                if (
+                    parsed := folder_keyword_parse(
+                        name,
+                        ctx.settings.folder_mode.folder_name_format,
+                        ctx.settings.folder_mode.separator,
+                        ctx.settings.folder_mode.compare,
+                    )
+                ).problems
+            },
+        },
         ops=[{"op": "remove_concept_file", "folder": n} for n in sorted(chosen)],
     )
 

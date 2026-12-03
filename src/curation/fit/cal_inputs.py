@@ -252,10 +252,23 @@ def _vlm_calls(
     rows: list[dict[str, Any]] = []
     hashes: dict[str, int] = {}
     run = _run_chunks(store, chunk_set)
+    from .vlm_confirm import confirmation_tables, guard_confirmation_selection
+
+    guarded = guard_confirmation_selection(store, chunk_set, run)
     states = run.states
-    for state in states:
+    verified = confirmation_tables(store, chunk_set) if guarded else []
+    for index, state in enumerate(states):
         hashes[state.stage_hash] = hashes.get(state.stage_hash, 0) + 1
-        rows += read_listed_table(store, state, CALLS_FILE).to_pylist()
+        if guarded:
+            import io
+
+            from curation.concepts.inputs import file_key
+            from curation.storage.tables import read_table
+
+            key = file_key(state, CALLS_FILE)
+            rows += read_table(io.BytesIO(verified[index]), name=key).to_pylist()
+        else:
+            rows += read_listed_table(store, state, CALLS_FILE).to_pylist()
     index = len(states)
     if index == 0 and chunk_set is not None:
         marker, _ = chunk_set_status(store, STAGE, chunk_set)
@@ -332,7 +345,11 @@ def _check_request(store: Any, run_id: str, chunk_set: str | None, request: str)
     identity would be keyed as this one's."""
     from curation.vlm.stage_calibration import PART_REQUEST
 
-    for index, state in enumerate(_run_chunks(store, chunk_set).states):
+    run = _run_chunks(store, chunk_set)
+    from .vlm_confirm import guard_confirmation_selection
+
+    guard_confirmation_selection(store, chunk_set, run)
+    for index, state in enumerate(run.states):
         got = (state.parts() or {}).get(PART_REQUEST)
         if got != request:
             raise FitInputError(
@@ -700,6 +717,9 @@ def load_cal_inputs(
         run_counts: dict[str, Any] = {}
 
         def read_runs() -> Iterator[tuple[str, list[dict[str, Any]]]]:
+            from .vlm_confirm import check_confirmation_requests
+
+            check_confirmation_requests(request)
             for entry_id, entry_root, entry_set in s.vlm_runs:
                 if entry_root is None:
                     calls = _vlm_calls(store, entry_id, entry_set)

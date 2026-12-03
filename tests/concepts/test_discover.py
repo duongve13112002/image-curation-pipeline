@@ -78,9 +78,9 @@ def test_multi_script_keywords_stay_verbatim_and_accents_distinguish() -> None:
     assert got["ru"].keyword_problems == ("text_file:duplicate_piece:кошка",)
 
 
-def test_a_folder_without_files_uses_its_name_as_one_unsplit_keyword() -> None:
+def test_a_folder_without_files_splits_its_formatted_name() -> None:
     (c,) = _discover({}, {"cats | dogs": 2}).concepts
-    assert (c.keywords, c.keywords_source, c.description) == (("cats | dogs",), "folder_name", "")
+    assert (c.keywords, c.keywords_source, c.description) == (("cats", "dogs"), "folder_name", "")
 
 
 def test_csv_matches_by_folder_path_then_by_a_unique_leaf_name() -> None:
@@ -221,14 +221,14 @@ def test_an_undecodable_csv_is_refused_with_its_name() -> None:
 
 
 def test_a_keyword_with_a_former_tag_separator_stays_one_keyword_verbatim() -> None:
-    """Decision 152: manifest tags are a list, so `,`, `;` and a folder name holding the keyword separator are data."""
+    """Decision 152: manifest tags are a list, so commas and semicolons remain data."""
     files = {"a/info.txt": b"one, two | a;b | fine", "b/info.txt": b"x,y"}
     disc = _discover(files, {"a": 1, "b": 1, "c": 1, "p|q;r": 1})
     by_folder = {c.folder: list(c.keywords) for c in disc.concepts}
     assert by_folder["a"] == ["one, two", "a;b", "fine"]
     assert by_folder["b"] == ["x,y"]
     assert by_folder["c"] == ["c"]
-    assert by_folder["p|q;r"] == ["p|q;r"]  # the folder-name fallback is one keyword and is never split
+    assert by_folder["p|q;r"] == ["p", "q;r"]  # decision 675 splits the formatted folder name
 
 
 def test_case_folding_still_applies_to_keywords_that_contain_a_semicolon() -> None:
@@ -276,6 +276,7 @@ def test_the_hash_view_changes_with_every_rule_that_changes_concepts() -> None:
     base = _rules().hash_view()
     for dotted, value in (
         ("input.folder_mode.keyword_separator", ";"),
+        ("input.folder_mode.folder_name_format", "verbatim"),
         ("input.folder_mode.keyword_compare.case_fold", False),
         ("input.folder_mode.precedence", ["csv", "text_file", "folder_name"]),
         ("input.folder_mode.csv_match.trim", False),

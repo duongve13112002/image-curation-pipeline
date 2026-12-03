@@ -21,7 +21,8 @@ input:                                   # R-011, R-013, docs/execution.md
     concept_text_file: {enabled: true, names: [infor.txt, info.txt], encoding: utf-8}   # decision 274: names in order of precedence (other .txt files are ignored); BOM tolerated; a rename with the same content recomputes nothing
     reference_folder: {enabled: true, name: reference, max_images: null, order: natural}   # decisions 273, 274: <concept>/reference/ holds trusted reference images (not a concept, not curated, not in the manifest); name compared after keyword_compare; max_images null = all, first k in natural file-name order; order diverse stays off until an experiment proves it
     concept_csv: {auto_name: mapping.csv, encoding: utf-8, header: true, folder_column: 1, name_column: 2, description_column: 3, name_column_enabled: true}   # the name column holds one or more keywords (keyword_separator)
-    keyword_separator: "|"               # decision 79: splits text-file line 1 and the CSV name column; trimmed pieces; refused when empty; a keyword may contain any other character (decision 152: manifest tags are a list); the folder-name fallback is never split
+    keyword_separator: "|"               # Splits text-file line 1, the CSV name column and formatted folder-name fallback.
+    folder_name_format: spaces           # spaces: replace underscores, collapse spaces and trim, then split; verbatim: retain the complete folder name (decision 675).
     keyword_compare: {unicode_normalization: NFC, case_fold: true}   # decision 83: keywords equal after NFC and case folding are one tag (accents still distinguish); normalization NFC | NFD | NFKC | NFKD
     csv_match: {by: [relative_folder_path, leaf_name], unicode_normalization: NFC, trim: true}   # leaf name only when unique
     precedence: [text_file, csv, folder_name]   # decision 307: images directly in a folder-mode source root are always free-style (no key: never a concept, never a tag)
@@ -427,7 +428,7 @@ concepts:
   add_parent_tag: false                  # decision 68
 
 dedup:
-  # S4 (docs/stages/S4-dedup.md). Exact blocked search below exact_below_occurrences, the approximate engine `method` above it, never all pairs (R-032).
+  # S4 (docs/stages/S4-dedup.md). Bounded exact blocked search below exact_below_occurrences; the approximate engine `method` above it (R-032, decision 632).
   candidate_search:
     vram_reservation_gb: deploy_required  # per-device S4 reservation; set to runtime.vram_budget_gb until measured
     method: faiss                        # the approximate engine (needs the `faiss` package; refused when absent)
@@ -878,7 +879,31 @@ ground_truth:                            # G, R-007; keys and validation: docs/s
   intervals: {method: wilson, confidence: 0.95}              # wilson | normal
   min_items_per_class: design_required   # from the confidence-interval width the experiment needs
   keyword_judging: {max_images_per_split: null, max_images_per_folder: null}   # T-022d (decision 182, PM decision pending user review): the gold images of multi-keyword folders the agents are asked about, in the seeded order of `ground_truth.seed`; the per-folder cap applies first, then the per-split cap to dev and test apart; null = no cap (all of them: the dev gold has 114 such images)
-  silver: {max_images: null, chunk_images: 16, families: {}}   # G step 3 (T-022a piece 2): max_images = how many images the teacher labels (null: every image of the scenarios named; a cloud teacher needs a cap inside its call budget, 2 calls per image); chunk_images = images per resumable shard (example value, not measured: a finished chunk is kept when a run is interrupted); families = {<model id>: <family name>}, models of one family never score each other's labels; an admin setting (decision 235): a model id with no entry is its own family and the run goes on with one warning naming the id (fit, silver-judge and keyword-judge warn once per id; score and route never do), so map every model of the profile whose labels must not reach a scorer of the same family (the dev example lists its own); keys may carry dots (R-007, decision 190)
+  silver: # G step 3: model-family mapping is an admin setting; an unmapped model warns and is its own family (decision 235).
+    max_images: null  # null: all images; a cloud teacher needs a cap inside its call budget
+    chunk_images: 16  # example images per resumable shard, not measured
+    families:
+      claude-haiku-5-5: claude
+      claude-sonnet-5-5: claude
+      sonnet: claude
+      gpt-6.2-sol: codex
+      gpt-6.1-sol: codex
+      Qwen3.5-4B: qwen
+      gemini-3.8-flash-high: gemini-3.8-flash-high
+      gemini-3.1-flash-lite: gemini-3.1-flash-lite
+      siglip2-so400m: siglip2-so400m
+      siglip2-so400m-text: siglip2-so400m-text
+      qwen3-vl-embedding-2b: qwen3-vl-embedding-2b
+      qwen3-vl-embedding-2b-text: qwen3-vl-embedding-2b-text
+      sscd-disc-mixup: sscd-disc-mixup
+      topiq-nr: topiq-nr
+      freepik-nsfw: freepik-nsfw
+      nudenet-320n: nudenet-320n
+      nudenet-640m: nudenet-640m
+      ppocrv6-tiny-det: ppocrv6-tiny-det
+      ppocrv6-small-det: ppocrv6-small-det
+      ppocrv6-medium-det: ppocrv6-medium-det
+      watermark-siglip2: watermark-siglip2
   # T-SYNTH (decision 222): downloaded benchmarks as a labelled source, imported by `python -m curation.ground_truth benchmark-import`; the folders are read only. Levels come from this profile only (neither benchmark grades severity). Kwentar: class folder -> blur level (`none` = negatives), the file-name suffix of the class (the rest of the name is the triplet, the split group) and the other fields its files are clean for. PITA: every row is watermarked, so it has positives only (a cross-check, never decisive); `max_images` caps the seeded sample written as files under data_root
   benchmarks:
     kwentar:

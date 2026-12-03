@@ -688,9 +688,8 @@ def test_labels_can_be_selected_by_the_family_of_their_judges(root: Path) -> Non
     got = read_keyword_labels(store, RUN)
     assert got.labels == [] and len(got.excluded) == 7  # the two families disagree on every keyword
     only_codex = keyword_labels_of_families(got, ["codex-family"], fam)
-    assert len(only_codex) == 7 and {r["value"] for r in only_codex} == {"not_visible"}
-    assert {j["family"] for r in only_codex for j in r["judges"]} == {"codex-family"}
-    assert {r["value"] for r in keyword_labels_of_families(got, ["claude-family"], fam)} == {"visible"}
+    assert only_codex == []  # decision 675: one retained family cannot meet the run minimum of two
+    assert keyword_labels_of_families(got, ["claude-family"], fam) == []
     assert keyword_labels_of_families(got, ["nobody"], fam) == []
 
 
@@ -851,7 +850,7 @@ def test_the_table_schemas_are_the_contracts() -> None:
     for name, table in (
         ("keyword_judgment.v0", JUDGMENT_SCHEMA),
         ("keyword_agent_label.v0", KEYWORD_LABELS_SCHEMA),
-        ("keyword_agent_excluded.v0", KEYWORD_EXCLUDED_SCHEMA),
+        ("keyword_agent_excluded.v1", KEYWORD_EXCLUDED_SCHEMA),
     ):
         loaded = json.loads(
             (REPO / "contracts" / "schemas" / f"{name}.schema.json").read_text(encoding="utf-8")

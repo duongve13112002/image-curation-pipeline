@@ -46,9 +46,7 @@ STAGE = "keyword_judge"  # protocol-bound: the stage name in storage keys and st
 LABELS_FILE = "keyword_agent_labels.parquet"  # protocol-bound: file names inside the shard
 EXCLUDED_FILE = "keyword_agent_excluded.parquet"
 RUN_FILE = "keyword_agent_run.json"
-FORMAT_VERSION = (
-    "keyword_agent_labels.v2"  # protocol-bound: a changed layout is a new version and recomputes the shard
-)
+FORMAT_VERSION = "keyword_agent_labels.v3"  # artifact-bound: excluded rows now retain provenance
 REASON_UNSURE = "unsure"  # protocol-bound: `keyword_agent_excluded.reason`
 REASON_DISAGREE = "judges_disagree"
 REASON_NOT_JUDGED = "not_judged"
@@ -69,14 +67,7 @@ JUDGE = pa.struct(
         ),  # what this judge said (equal to the label's value: judges agreed)
     ]
 )
-ANSWER = pa.struct(
-    [
-        pa.field("agent", _S, nullable=False),
-        pa.field("model", _S, nullable=False),
-        pa.field("family", _S, nullable=False),
-        pa.field("value", _S, nullable=False),
-    ]
-)
+ANSWER = JUDGE
 KEYWORD_LABELS_SCHEMA = pa.schema(
     [
         pa.field("source_id", _S, nullable=False),
@@ -106,6 +97,10 @@ KEYWORD_EXCLUDED_SCHEMA = pa.schema(
         pa.field("keyword", _S, nullable=False),
         pa.field("reason", _S, nullable=False),  # unsure | judges_disagree | not_judged
         pa.field("keyword_run_id", _S, nullable=False),
+        pa.field("batch_id", _S, nullable=False),
+        pa.field("sheet_index", pa.int32(), nullable=False),
+        pa.field("sheet_file", _S, nullable=False),
+        pa.field("schema_id", _S, nullable=False),
         pa.field("answers", pa.list_(ANSWER), nullable=False),
     ]
 )
@@ -352,13 +347,31 @@ def import_keyword_judgments(
             "keyword_index": k[2],
             "keyword": e["keyword"],
             "keyword_run_id": run_id,
+            "batch_id": e["batch_id"],
+            "sheet_index": e["sheet_index"],
+            "sheet_file": e["sheet_file"],
+            "schema_id": SCHEMA_ID,
         }
         if reason is not None:
             excluded.append(
                 {
                     **base,
                     "reason": reason,
-                    "answers": [{key: j[key] for key in ("agent", "model", "family", "value")} for j in js],
+                    "answers": [
+                        {
+                            key: j[key]
+                            for key in (
+                                "agent",
+                                "model",
+                                "family",
+                                "effort",
+                                "prompt_id",
+                                "prompt_hash",
+                                "value",
+                            )
+                        }
+                        for j in js
+                    ],
                 }
             )
             report.excluded[reason] = report.excluded.get(reason, 0) + 1
@@ -377,11 +390,7 @@ def import_keyword_judgments(
             {
                 **base,
                 "value": value,
-                "batch_id": e["batch_id"],
-                "sheet_index": e["sheet_index"],
-                "sheet_file": e["sheet_file"],
                 "judges": who,
-                "schema_id": SCHEMA_ID,
             }
         )
         report.labels_by_value[value] = report.labels_by_value.get(value, 0) + 1
@@ -484,19 +493,31 @@ def keyword_labels_of_families(
     """The label rows the judges of `families` alone would give (decision 190: a verifier of one family is measured only on the
     labels of another, so the selection is by the judge's family, never by a model name). `model_families` is
     `ground_truth.silver.families`: the family of every judge is recomputed from its model id and a stored family that differs
-    is refused (see `keyword_for_scorer`). A keyword counts when at least one judge of those families answered, they did not
+    is refused (see `keyword_for_scorer`). A keyword counts when the run's minimum number of selected families answered, they did not
     contradict one another and none said `unsure`, whatever the other families said: the stored per-judge values make the
     re-resolution possible. Rows carry only the judges of the selected families."""
     wanted = set(families)
+    minimum = labels.record.get("min_judges")
+    if isinstance(minimum, bool) or not isinstance(minimum, int) or minimum < 1:
+        raise SilverError(f"keyword run {labels.run_id!r} has no valid recorded min_judges")
     out: list[dict[str, Any]] = []
     for r in labels.labels:
         mine = [j for j in r["judges"] if _judge_family(j, model_families, labels.run_id) in wanted]
-        if mine:
+        if len({_judge_family(j, model_families, labels.run_id) for j in mine}) >= minimum:
             out.append({**r, "judges": mine})
     for r in labels.excluded:
         mine = [a for a in r["answers"] if _judge_family(a, model_families, labels.run_id) in wanted]
-        values = family_values(mine)
-        if mine and resolve(values, 1) is None:
+        values = [a["value"] for a in mine]
+        count = len({_judge_family(a, model_families, labels.run_id) for a in mine})
+        if count >= minimum and resolve(values, minimum) is None:
+            required = ("batch_id", "sheet_index", "sheet_file", "schema_id")
+            judge_fields = ("prompt_id", "prompt_hash")
+            if any(r.get(key) is None for key in required) or any(
+                a.get(key) is None for a in mine for key in judge_fields
+            ):
+                raise SilverError(
+                    f"keyword run {labels.run_id!r} lacks excluded-row provenance; reimport judgments"
+                )
             base = {k: v for k, v in r.items() if k not in ("reason", "answers")}
             out.append({**base, "value": values[0], "judges": mine})
     return out

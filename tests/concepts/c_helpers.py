@@ -234,6 +234,7 @@ FOLDER_MODE: dict[str, Any] = {
         "name_column_enabled": True,
     },
     "keyword_separator": "|",
+    "folder_name_format": "spaces",
     "keyword_compare": {"unicode_normalization": "NFC", "case_fold": True},
     "csv_match": {"by": ["relative_folder_path", "leaf_name"], "unicode_normalization": "NFC", "trim": True},
     "precedence": ["text_file", "csv", "folder_name"],

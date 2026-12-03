@@ -345,6 +345,22 @@ class ObjectBackend:
         validate_key(key)
         self._call("delete", lambda: self.client.delete_object(Bucket=self.bucket, Key=self._full(key)))
 
+    def create_if_absent(self, key: str, data: bytes) -> bool:
+        self._writable("create", key)
+        validate_key(key)
+        try:
+            self._call(
+                "conditional_put",
+                lambda: self.client.put_object(
+                    Bucket=self.bucket, Key=self._full(key), Body=data, IfNoneMatch="*"
+                ),
+            )
+        except ClientError as exc:
+            if _status(exc) == 412:
+                return False
+            raise
+        return True
+
     def remove_empty_dir(self, key: str) -> None:
         """An object store has no directories: nothing to remove."""
         self._writable("remove", key)

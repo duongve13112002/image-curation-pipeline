@@ -356,6 +356,25 @@ class PosixBackend:
         except FileNotFoundError:
             return
 
+    def create_if_absent(self, key: str, data: bytes) -> bool:
+        self._writable("create", key)
+        path = self._path(key)
+        make_dirs_durable(path.parent)
+        temporary = path.with_name(temp_name(""))
+        try:
+            with temporary.open("xb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            try:
+                os.link(temporary, path)
+            except FileExistsError:
+                return False
+        finally:
+            temporary.unlink(missing_ok=True)
+        fsync_dir(path.parent)
+        return True
+
     def open_writer(self, key: str, on_write: Callable[[int], None] | None = None) -> AtomicWriter:
         self._writable("write", key)
         validate_key(key)

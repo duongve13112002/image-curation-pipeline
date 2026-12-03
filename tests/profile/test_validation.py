@@ -57,6 +57,7 @@ OVERRIDES = [
     case("input.sources[0].mode", "free_style", "free_style"),
     case("input.sources[0].info_root", "dataset/info", "an info tree (T-REFINFO B2)"),
     case("input.folder_mode.keyword_separator", ";", "semicolon"),
+    case("input.folder_mode.folder_name_format", "verbatim", "verbatim"),
     case(
         "input.folder_mode.keyword_separator", ",", "comma (decision 152: no tag separator to collide with)"
     ),
@@ -328,6 +329,7 @@ REFUSALS = [
     case("input.sources[0].info_root", "../outside", "dotdot info root"),
     case("input.sources[0].info_root", 3, "not a location"),
     case("input.folder_mode.keyword_separator", "", "empty separator"),
+    case("input.folder_mode.folder_name_format", "unknown", "unknown folder format"),
     case("input.folder_mode.precedence", [], "empty precedence"),
     case("input.listing.decode_to_detect", 1, "int for bool"),
     case("paths.thumb_jpeg_quality", 101, "quality 101"),

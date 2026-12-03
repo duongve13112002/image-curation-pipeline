@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "keyword_agent_excluded.v1",
+  "title": "One row of keyword_agent_excluded.parquet",
+  "$comment": "One row of keyword_agent_excluded.parquet: a keyword question that gets no agent label, with the reason (unsure, judges_disagree, not_judged) and the answers given (T-022d). Derived from the Arrow schema in src/curation/ground_truth/; a test compares the two.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "source_id",
+    "relative_path",
+    "content_id",
+    "split",
+    "keyword_index",
+    "keyword",
+    "reason",
+    "keyword_run_id",
+    "batch_id",
+    "sheet_index",
+    "sheet_file",
+    "schema_id",
+    "answers"
+  ],
+  "properties": {
+    "source_id": {"type": "string"},
+    "relative_path": {"type": "string"},
+    "content_id": {"type": "string"},
+    "split": {"type": "string"},
+    "keyword_index": {"type": "integer"},
+    "keyword": {"type": "string"},
+    "reason": {"type": "string"},
+    "keyword_run_id": {"type": "string"},
+    "batch_id": {"type": "string"},
+    "sheet_index": {"type": "integer"},
+    "sheet_file": {"type": "string"},
+    "schema_id": {"type": "string"},
+    "answers": {
+      "type": "array",
+      "items": {
+        "type": ["object", "null"],
+        "additionalProperties": false,
+        "required": ["agent", "model", "family", "effort", "prompt_id", "prompt_hash", "value"],
+        "properties": {
+          "agent": {"type": "string"},
+          "model": {"type": "string"},
+          "family": {"type": "string"},
+          "effort": {"type": ["string", "null"]},
+          "prompt_id": {"type": "string"},
+          "prompt_hash": {"type": "string"},
+          "value": {"type": "string"}
+        }
+      }
+    }
+  }
+}

@@ -89,6 +89,7 @@
             "concept_csv",
             "reference_folder",
             "keyword_separator",
+            "folder_name_format",
             "keyword_compare",
             "csv_match",
             "precedence",
@@ -144,6 +145,7 @@
               }
             },
             "keyword_separator": {"type": "string", "minLength": 1},
+            "folder_name_format": {"enum": ["spaces", "verbatim"]},
             "keyword_compare": {
               "type": "object",
               "additionalProperties": false,
