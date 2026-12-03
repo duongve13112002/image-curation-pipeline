@@ -1538,6 +1538,10 @@ HASH_KEY_BITS = 64
     "dedup.candidate_search: hash_chunks within features.phash_bits; on compute gpu: index.gpu_layout present, k + 1 and nprobe within the FAISS GPU limit",
 )
 def _search_limits(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
+    reservation = g(v, "dedup.candidate_search.vram_reservation_gb")
+    budget = g(v, "runtime.vram_budget_gb")
+    if isinstance(reservation, int | float) and isinstance(budget, int | float) and reservation > budget:
+        _err(ctx, "cross", "dedup.candidate_search.vram_reservation_gb", "exceeds runtime.vram_budget_gb")
     bits, chunks = g(v, "features.phash_bits"), g(v, "dedup.candidate_search.hash_chunks")
     if isinstance(bits, int) and isinstance(chunks, int) and chunks > bits:
         _err(

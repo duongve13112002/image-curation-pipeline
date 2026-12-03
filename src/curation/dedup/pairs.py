@@ -60,7 +60,7 @@ def compute_block(
     budget = settings.block_rows * settings.block_rows  # the working-set unit of one block
     # Both directions: a per-query cap must see every neighbour of the query, so a pair is reached from each end and
     # stored once as (min, max). A query with more than `hash_k` neighbours keeps its nearest `hash_k` (ties: smaller
-    # node); a dropped pair is still stored when the embedding top-k holds it (its Hamming distance is computed below).
+    # occurrence-path rank); a dropped pair is still stored when the embedding top-k holds it (its Hamming distance is computed below).
     qa, qb, _, hash_saturated = mih.query_capped(
         nodes, settings.start_phash_hamming_max, budget=budget, cap=settings.hash_k
     )

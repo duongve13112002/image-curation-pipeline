@@ -7,8 +7,8 @@ absent the stage refuses instead of comparing all pairs.
 
 Ties: the exact engine breaks equal scores by the lower concept ordinal (a full lexicographic order, no partial sort),
 so a rerun gives the same neighbours. That is a requirement here and not a nicety: folders with the same keywords have
-identical text vectors. S4's `_merge_topk` is not used for this reason (it breaks ties with `argpartition`) and
-because `curation.dedup.search` imports `Corpus` and `DedupSettings` at module level."""
+identical text vectors. S4's `_merge_topk` uses occurrence paths rather than concept ordinals, and
+`curation.dedup.search` imports `Corpus` and `DedupSettings` at module level."""
 
 from __future__ import annotations
 

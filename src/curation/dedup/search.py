@@ -2,7 +2,7 @@
 
 `search(queries, k)` returns, for each query node, the `k` most similar nodes of the search space by cosine (inner
 product of centred unit vectors), best first, padded with score -inf and node -1 when the space is smaller. A query
-that is itself in the space finds itself first; the caller removes it.
+that is itself in the space may occur among equal-score candidates; ties use the smallest relative path.
 
 - `NumpyExact` and `TorchExact`: blocked matrix product with a running top-k, exact. Used only below
   `dedup.candidate_search.exact_below_occurrences`, where the n x n work is small; above it the stage never falls back
@@ -33,12 +33,29 @@ class Searcher(Protocol):
     def search(self, queries: I64, k: int) -> tuple[F32, I64]: ...
 
 
-def _merge_topk(best_s: F32, best_i: I64, scores: F32, ids: I64, k: int) -> tuple[F32, I64]:
+def _duplicate_canonicals(corpus: Corpus, nodes: I64, block_rows: int, ranks: I64) -> dict[int, int]:
+    """Map duplicate nodes to their lowest-path member using exact centred-descriptor bytes."""
+    groups: dict[tuple[str, tuple[int, ...], bytes], list[int]] = {}
+    for lo in range(0, len(nodes), block_rows):
+        part = nodes[lo : lo + block_rows]
+        for node, vector in zip(part, corpus.centered(part), strict=True):
+            identity = (vector.dtype.str, vector.shape, vector.tobytes())
+            groups.setdefault(identity, []).append(int(node))
+    return {
+        node: canonical
+        for group in groups.values()
+        if len(group) > 1
+        for canonical in [min(group, key=lambda n: ranks[n])]
+        for node in group
+    }
+
+
+def _merge_topk(best_s: F32, best_i: I64, scores: F32, ids: I64, k: int, ranks: I64) -> tuple[F32, I64]:
     """Keep the `k` best of the running result and one new block of candidates (numpy)."""
     all_s = np.concatenate([best_s, scores], axis=1)
     all_i = np.concatenate([best_i, np.broadcast_to(ids, (scores.shape[0], ids.shape[0]))], axis=1)
     kk = min(k, all_s.shape[1])
-    part = np.argpartition(-all_s, kk - 1, axis=1)[:, :kk]
+    part = np.lexsort((ranks[all_i], -all_s), axis=1)[:, :kk]
     return np.take_along_axis(all_s, part, axis=1), np.take_along_axis(all_i, part, axis=1)
 
 
@@ -59,15 +76,32 @@ class NumpyExact:
 
     def __init__(self, corpus: Corpus, space: I64, block_rows: int) -> None:
         self.corpus, self.space, self.block_rows = corpus, space, block_rows
+        self.ranks = _path_ranks(corpus)
 
     def search(self, queries: I64, k: int) -> tuple[F32, I64]:
         q = self.corpus.centered(queries)
         best_s = np.zeros((len(queries), 0), dtype=np.float32)
         best_i = np.zeros((len(queries), 0), dtype=np.int64)
+        duplicate = _duplicate_canonicals(self.corpus, self.space, self.block_rows, self.ranks)
+        canonical_scores: dict[int, F32] = {}
+        for lo in range(0, len(self.space), self.block_rows):
+            nodes = self.space[lo : lo + self.block_rows]
+            if any(duplicate.get(int(n)) == int(n) for n in nodes):
+                scores = q @ self.corpus.centered(nodes).T
+                canonical_scores.update(
+                    {
+                        int(n): scores[:, j].copy()
+                        for j, n in enumerate(nodes)
+                        if duplicate.get(int(n)) == int(n)
+                    }
+                )
         for lo in range(0, len(self.space), self.block_rows):
             nodes = self.space[lo : lo + self.block_rows]
             scores = q @ self.corpus.centered(nodes).T
-            best_s, best_i = _merge_topk(best_s, best_i, scores, nodes, k)
+            for j, node in enumerate(nodes):
+                if int(node) in duplicate:
+                    scores[:, j] = canonical_scores[duplicate[int(node)]]
+            best_s, best_i = _merge_topk(best_s, best_i, scores, nodes, k, self.ranks)
         return _finish(best_s, best_i, k)
 
 
@@ -79,22 +113,45 @@ class TorchExact:
 
         self.torch = torch
         self.corpus, self.space, self.block_rows, self.device = corpus, space, block_rows, device
+        self.ranks = _path_ranks(corpus)
         self.name = f"exact_torch_{device.split(':')[0]}"
 
     def search(self, queries: I64, k: int) -> tuple[F32, I64]:
         torch = self.torch
         q = torch.from_numpy(self.corpus.centered(queries)).to(self.device)
-        best_s = torch.empty((len(queries), 0), dtype=torch.float32, device=self.device)
-        best_i = torch.empty((len(queries), 0), dtype=torch.int64, device=self.device)
+        best_s = np.zeros((len(queries), 0), dtype=np.float32)
+        best_i = np.zeros((len(queries), 0), dtype=np.int64)
+        duplicate = _duplicate_canonicals(self.corpus, self.space, self.block_rows, self.ranks)
+        canonical_scores: dict[int, F32] = {}
+        for lo in range(0, len(self.space), self.block_rows):
+            nodes = self.space[lo : lo + self.block_rows]
+            if any(duplicate.get(int(n)) == int(n) for n in nodes):
+                block = torch.from_numpy(self.corpus.centered(nodes)).to(self.device)
+                scores = (q @ block.T).cpu().numpy()
+                canonical_scores.update(
+                    {
+                        int(n): scores[:, j].copy()
+                        for j, n in enumerate(nodes)
+                        if duplicate.get(int(n)) == int(n)
+                    }
+                )
         for lo in range(0, len(self.space), self.block_rows):
             nodes = self.space[lo : lo + self.block_rows]
             block = torch.from_numpy(self.corpus.centered(nodes)).to(self.device)
-            scores = q @ block.T
-            ids = torch.from_numpy(nodes).to(self.device).expand(len(queries), -1)
-            all_s, all_i = torch.cat([best_s, scores], dim=1), torch.cat([best_i, ids], dim=1)
-            best_s, pos = torch.topk(all_s, min(k, all_s.shape[1]), dim=1)
-            best_i = torch.gather(all_i, 1, pos)
-        return _finish(best_s.cpu().numpy(), best_i.cpu().numpy(), k)
+            scores = (q @ block.T).cpu().numpy()
+            for j, node in enumerate(nodes):
+                if int(node) in duplicate:
+                    scores[:, j] = canonical_scores[duplicate[int(node)]]
+            best_s, best_i = _merge_topk(best_s, best_i, scores, nodes, k, self.ranks)
+        return _finish(best_s, best_i, k)
+
+
+def _path_ranks(corpus: Corpus) -> I64:
+    paths = corpus.raw.min_path if corpus.raw.min_path is not None else corpus.raw.first_path
+    order = sorted(range(corpus.n), key=lambda i: (paths[i], corpus.content_ids[i]))
+    ranks = np.empty(corpus.n, dtype=np.int64)
+    ranks[order] = np.arange(corpus.n, dtype=np.int64)
+    return ranks
 
 
 # protocol-bound: faiss GPU inverted lists store 64-bit ids (`GpuClonerOptions.indicesOptions = INDICES_64_BIT`, v1.16.0, N156)
@@ -115,7 +172,7 @@ class FaissIndex:
     """An approximate index over the whole search space, built once per process (`index_factory`, trained on an evenly
     spaced sample of `train_rows` rows, filled block by block). On `compute: gpu` the filled CPU index is copied to the
     configured GPUs; every refusal that does not need the data (no GPU support, a bad device id, an index that does not
-    fit `runtime.vram_budget_gb`) happens before the first training or add. The one that cannot is a factory with no GPU
+    fit `dedup.candidate_search.vram_reservation_gb`) happens before the first training or add. The one that cannot is a factory with no GPU
     implementation: only the clone knows, and it runs last (`DedupConfigError` naming the factory, review F4)."""
 
     def __init__(self, corpus: Corpus, space: I64, settings: DedupSettings) -> None:
@@ -181,11 +238,11 @@ class FaissIndex:
         need = estimate_gpu_index_bytes(
             n_vectors, faiss.extract_index_ivf(index).code_size, len(ids), settings.gpu_layout
         )
-        if need > settings.vram_budget_gb * GIB:
+        if need > settings.vram_reservation_gb * GIB:
             raise DedupConfigError(
                 f"the estimated GPU index ({need / GIB:.2f} GiB per device for {n_vectors} vectors, layout "
                 f"{settings.gpu_layout}, {len(ids)} device(s); an estimate that excludes the library's scratch memory) "
-                f"exceeds runtime.vram_budget_gb ({settings.vram_budget_gb}): use shard with more GPUs, a compressed "
+                f"exceeds dedup.candidate_search.vram_reservation_gb ({settings.vram_reservation_gb}): use shard with more GPUs, a compressed "
                 "factory, or a larger budget"
             )
         return ids
@@ -193,6 +250,23 @@ class FaissIndex:
     def search(self, queries: I64, k: int) -> tuple[F32, I64]:
         scores, ids = self.index.search(self.corpus.centered(queries), k)
         nodes = np.where(ids >= 0, self.space[np.maximum(ids, 0)], NO_NODE)
+        ranks = _path_ranks(self.corpus)
+        for row in range(len(nodes)):
+            valid = np.flatnonzero(nodes[row] != NO_NODE)
+            if not len(valid):
+                continue
+            candidates = nodes[row, valid]
+            duplicate = _duplicate_canonicals(self.corpus, candidates, len(candidates), ranks)
+            if not duplicate:
+                continue
+            canonical_pos = {int(nodes[row, j]): j for j in valid}
+            for j in valid:
+                node = int(nodes[row, j])
+                if node in duplicate:
+                    scores[row, j] = scores[row, canonical_pos[duplicate[node]]]
+            order = np.lexsort((ranks[candidates], -scores[row, valid]))
+            scores[row, valid] = scores[row, valid[order]]
+            nodes[row, valid] = nodes[row, valid[order]]
         return scores.astype(np.float32), nodes.astype(np.int64)
 
 

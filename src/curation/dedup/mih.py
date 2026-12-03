@@ -13,7 +13,7 @@ as the exact search). The probe arrays of `len(ids) x masks` entries are cut to 
 so a query whose mask table alone exceeds `budget` holds that table, at most `MAX_PROBES` entries); the
 candidates of a sub-batch are cut to at most `budget` entries as well, except that one query is never split: a query
 answered alone holds at most one bucket run per table, so at most `n` entries, whatever its bucket sizes. With `cap`
-set, the answer keeps the `cap` nearest neighbours of every query (ties: the smaller node), so the output is at most
+set, the answer keeps the `cap` nearest neighbours of every query (ties: the supplied rank, otherwise node), so the output is at most
 `len(ids) * cap` pairs. The TIME of a query still grows with the sizes of the buckets it touches (a cap needs every
 candidate verified to know which are nearest); only memory and output are bounded.
 """
@@ -97,10 +97,10 @@ def probe_masks(width: int, radius: int) -> U64:
     return masks
 
 
-def _nearest(a: I64, b: I64, dist: I64, cap: int) -> tuple[I64, I64, I64, int]:
-    """Keep at most `cap` pairs per query `a`: the smallest distance first, ties to the smaller `b`. Also returns how
+def _nearest(a: I64, b: I64, dist: I64, cap: int, tie_ranks: I64 | None) -> tuple[I64, I64, I64, int]:
+    """Keep at most `cap` pairs per query `a`: the smallest distance first, then tie rank (or node). Also returns how
     many queries had more than `cap` pairs."""
-    order = np.lexsort((b, dist, a))  # last key first: by a, then distance, then b
+    order = np.lexsort((b if tie_ranks is None else tie_ranks[b], dist, a))
     a, b, dist = a[order], b[order], dist[order]
     first = np.flatnonzero(np.r_[True, a[1:] != a[:-1]])
     sizes = np.diff(np.r_[first, len(a)])
@@ -112,11 +112,14 @@ def _nearest(a: I64, b: I64, dist: I64, cap: int) -> tuple[I64, I64, I64, int]:
 class MultiIndexHash:
     """Tables over `codes` (n rows of bytes); `query` answers radius searches for a set of rows of the same codes."""
 
-    def __init__(self, codes: U8, chunks: int) -> None:
+    def __init__(self, codes: U8, chunks: int, *, tie_ranks: I64 | None = None) -> None:
         if codes.ndim != 2 or codes.dtype != np.uint8:
             raise ValueError("codes must be a 2-d uint8 array (one row of bytes per code)")
         self.codes = codes
         self.n = int(codes.shape[0])
+        if tie_ranks is not None and (len(tie_ranks) != self.n or len(np.unique(tie_ranks)) != self.n):
+            raise ValueError("tie_ranks must contain one unique rank per node")
+        self.tie_ranks = tie_ranks
         self.bits = int(codes.shape[1]) * 8
         self.bounds = chunk_bounds(self.bits, chunks)
         self.keys = np.zeros((len(self.bounds), self.n), dtype=np.uint64)
@@ -142,7 +145,7 @@ class MultiIndexHash:
         self, ids: I64, radius: int, *, budget: int, cap: int, only_greater: bool = False
     ) -> tuple[I64, I64, I64, int]:
         """Like `query`, but each query keeps only its `cap` nearest neighbours (smaller Hamming distance first, ties
-        to the smaller node). The last value counts the queries that had more than `cap` neighbours within the radius."""
+        by supplied rank or, without ranks, by node). The last value counts queries above the cap."""
         if cap < 1:
             raise ValueError("cap must be >= 1")
         return self._search(ids, radius, budget, only_greater, cap)
@@ -178,7 +181,7 @@ class MultiIndexHash:
                 stop = max(int(np.searchsorted(cum, base + budget, side="right")), start + 1)
                 a, b, dist = self._batch(part[start:stop], tables, radius, only_greater)
                 if cap is not None and a.size:
-                    a, b, dist, over = _nearest(a, b, dist, cap)
+                    a, b, dist, over = _nearest(a, b, dist, cap, self.tie_ranks)
                     saturated += over
                 out_a.append(a)
                 out_b.append(b)

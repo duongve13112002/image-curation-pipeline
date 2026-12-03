@@ -86,6 +86,7 @@ def pairs_hash(s: DedupSettings, *, approximate: bool) -> str:
         "start_sscd_cosine_min": s.start_sscd_cosine_min,
         "k": s.k,
         "hash_k": s.hash_k,
+        "hash_tie_rule": "relative_path.v1",  # artifact-bound: capped Hamming tie rule
         "engine": {
             "method": s.method,
             "factory": s.index_factory,
@@ -97,17 +98,25 @@ def pairs_hash(s: DedupSettings, *, approximate: bool) -> str:
     }
     if s.crop_enabled:
         keys["crop"] = _crop_pairs(s)
+    if not approximate:
+        keys["tie_rule"] = "relative_path.v1"  # artifact-bound: exact-neighbor tie rule
     libs = ("numpy", "pyarrow", "faiss") if approximate else ("numpy", "pyarrow")
     return _hash("dedup_pairs", keys, library_versions(*libs))
 
 
 def recall_hash(s: DedupSettings) -> str:
-    keys = {"pairs": pairs_hash(s, approximate=True), "queries": s.recall_queries, "seed": s.recall_seed}
+    keys = {
+        "pairs": pairs_hash(s, approximate=True),
+        "queries": s.recall_queries,
+        "seed": s.recall_seed,
+        "exact_tie_rule": "relative_path.v1",  # artifact-bound: exact recall reference tie rule
+    }
     return _hash("dedup_recall", keys, library_versions("numpy", "pyarrow"))
 
 
 def clusters_hash(s: DedupSettings) -> str:
     keys: dict[str, Any] = {
+        "guard_rule": "medoid_relative_path.v1",  # artifact-bound: deterministic medoid tie rule
         "phash_hamming_max": s.phash_hamming_max,
         "sscd_cosine_min": s.sscd_cosine_min,
         "max_cluster_size": s.max_cluster_size,

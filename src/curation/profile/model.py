@@ -954,12 +954,13 @@ def build_profile_spec() -> Obj:
                     *DEDUP_INDEX_METHODS
                 ),  # the approximate engine used above exact_below_occurrences
                 compute=enum(*GPU_COMPUTE),  # gpu: runtime.gpus; cpu: explicit choice, never a fallback
+                vram_reservation_gb=number(DEP, min=0, min_open=True),
                 k=integer(
                     FB, min=1
                 ),  # embedding channel: neighbours per query; the search asks k + 1 (the query itself), so the FAISS GPU limit of 2048 (N048) bounds k + 1 (cross-field rule on compute gpu)
                 hash_k=integer(
                     FB, min=1
-                ),  # hash channel: the nearest hash neighbours kept per query (ties: smaller node); more are counted as hash_saturated
+                ),  # hash channel: nearest hash neighbours per query, ties by occurrence path; excess counts as hash_saturated
                 exact_below_occurrences=integer(
                     FB, min=0
                 ),  # compared with the searchable distinct descriptors (nodes with a usable descriptor), not with files

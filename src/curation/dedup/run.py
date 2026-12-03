@@ -45,7 +45,7 @@ from .corpus import ABSENT, DEGENERATE, Corpus, InputProvider, StorageInputs
 from .errors import DedupError, DedupInputError, DedupStale
 from .mih import MultiIndexHash
 from .pairs import compute_block, recall_probe
-from .search import Searcher, is_approximate, make_searcher
+from .search import Searcher, _path_ranks, is_approximate, make_searcher
 from .settings import DedupSettings
 from .stagehash import center_hash, clusters_hash, pairs_hash, recall_hash
 from .tables import (
@@ -401,7 +401,7 @@ class _Run:
         space = corpus.ok_nodes
         searcher = self.factory(corpus, space, s) if len(space) else None
         if todo:
-            mih = MultiIndexHash(corpus.phash, s.hash_chunks)
+            mih = MultiIndexHash(corpus.phash, s.hash_chunks, tie_ranks=_path_ranks(corpus))
             self._run_blocks(todo, corpus, mih, searcher, shard, digest, stage_hash)
         if recall_todo and searcher is not None:
             queries, truth, found = recall_probe(corpus, space, searcher, s)

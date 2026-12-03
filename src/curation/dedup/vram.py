@@ -20,6 +20,7 @@ from curation import cancel
 from curation.gpu_pass import devices
 from curation.gpu_pass.devices import VramProbe, VramReading
 from curation.gpu_pass.errors import GpuPassError
+from curation.gpu_pass.wave_vram import current as wave_vram_owner
 from curation.teardown import OperationCutoff
 
 from .errors import DedupError
@@ -89,8 +90,10 @@ def vram_guard(
     the_probe = probe or devices.NvidiaSmiProbe(
         check.query_timeout_s, teardown_s=settings.gpu_pass.teardown_timeout_s
     )
+    owner = wave_vram_owner()
     try:
-        _, record.baseline = devices.device_baseline(gpu, the_probe, sleep=sleep, clock=clock)
+        baseline = owner.baseline if owner is not None else devices.device_baseline
+        _, record.baseline = baseline(gpu, the_probe, sleep=sleep, clock=clock)
     except GpuPassError as problem:
         raise DedupError(f"before the GPU search: {problem}") from problem
     primary: BaseException | None = None
@@ -100,7 +103,7 @@ def vram_guard(
         primary = exc
         raise
     finally:
-        if check.after_must_match_baseline:
+        if check.after_must_match_baseline and owner is None:
             gc.collect()  # a searcher in a reference cycle would otherwise still hold its device memory
             try:
                 # T-GPUSTART (decision 520): the VRAM return window is the GPU exit key, never the CPU clock

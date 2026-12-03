@@ -57,6 +57,8 @@ class RawInputs:
     )  # content ids that have a main-model embedding, one row each
     sem_vectors: F16 | None = None  # (len(sem_ids), width), the stored L2-normalised embedding
     sem_model_id: str | None = None
+    # The smallest path among all occurrences, independent of input listing order.
+    min_path: list[str] | None = None
 
 
 class InputProvider(Protocol):
@@ -137,6 +139,7 @@ class StorageInputs:
         count = np.zeros(n, dtype=np.int64)
         first_source = [""] * n
         first_path = [""] * n
+        min_path = [""] * n
         for source in s.source_ids:
             for file_row in read_current_rows(self.store, source, "files"):
                 node = node_of.get(file_row["content_id"]) if file_row["content_id"] is not None else None
@@ -144,6 +147,9 @@ class StorageInputs:
                     continue
                 if count[node] == 0:
                     first_source[node], first_path[node] = source, file_row["relative_path"]
+                    min_path[node] = file_row["relative_path"]
+                else:
+                    min_path[node] = min(min_path[node], file_row["relative_path"])
                 count[node] += 1
         desc_pos: dict[str, tuple[int, int]] = {}
         desc_ids: list[str] = []
@@ -200,6 +206,7 @@ class StorageInputs:
             n_occurrences=count,
             first_source=first_source,
             first_path=first_path,
+            min_path=min_path,
             thumb_shard=thumb_shard,
             thumb_offset=thumb_offset,
             desc_ids=desc_ids,
@@ -268,6 +275,12 @@ class Corpus:
     """Nodes in `RawInputs` order; `apply_mean` fixes the centering and marks degenerate descriptors."""
 
     def __init__(self, raw: RawInputs) -> None:
+        if raw.min_path is None and (raw.n_occurrences > 1).any():
+            raise DedupInputError(
+                "minimum occurrence paths are required for content with multiple occurrences"
+            )
+        if raw.min_path is not None and len(raw.min_path) != len(raw.content_ids):
+            raise DedupInputError("minimum occurrence paths must match the number of content IDs")
         self.raw = raw
         self.n = len(raw.content_ids)
         self.content_ids = raw.content_ids

@@ -38,6 +38,7 @@ class DedupSettings:
     # candidate search
     method: str
     compute: str
+    vram_reservation_gb: float
     k: int
     hash_k: int  # per-query cap on hash-channel neighbours (the embedding channel's bound is `k`)
     exact_below_occurrences: int
@@ -136,6 +137,7 @@ class DedupSettings:
             phash_bits=phash_bits,
             method=str(method),
             compute=str(compute),
+            vram_reservation_gb=_positive(search, where, "vram_reservation_gb"),
             k=_int(search, where, "k", 1),
             hash_k=_int(search, where, "hash_k", 1),
             exact_below_occurrences=_int(search, where, "exact_below_occurrences", 0),
@@ -173,6 +175,10 @@ class DedupSettings:
 
     def _check(self) -> None:
         """Cross-field rules the loader also enforces; repeated here because a caller can build the values directly."""
+        if self.vram_reservation_gb > self.gpu_pass.vram_budget_gb:
+            raise DedupConfigError(
+                "dedup.candidate_search.vram_reservation_gb exceeds runtime.vram_budget_gb"
+            )
         if self.start_phash_hamming_max > self.phash_bits:
             raise DedupConfigError(
                 f"dedup.near_dup.start.phash_hamming_max exceeds features.phash_bits ({self.phash_bits})"

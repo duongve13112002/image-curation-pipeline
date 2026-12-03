@@ -28,6 +28,7 @@ def dd_values(root: Path, **overrides: Any) -> dict[str, Any]:
     values["features"] = {"phash_bits": 144}
     values["dedup"] = {
         "candidate_search": {
+            "vram_reservation_gb": 1.0,
             "method": "faiss",
             "compute": "cpu",
             "k": 4,
@@ -143,6 +144,7 @@ def make_raw(
         n_occurrences=np.array([i[3] for i in items], dtype=np.int64),
         first_source=["main"] * len(items),
         first_path=[f"folder/{cid.split(':')[-1]}.jpg" for cid in ids],
+        min_path=[f"folder/{cid.split(':')[-1]}.jpg" for cid in ids],
         thumb_shard=[f"shard/{n}.tar" for n in range(len(items))],
         thumb_offset=[512 * n for n in range(len(items))],
         desc_ids=[i[0] for i in with_vec],

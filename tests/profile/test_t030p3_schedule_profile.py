@@ -38,11 +38,12 @@ PINNED = {
 # are removed (no other value moved). T-KWREFIT added `fit.vlm_label_exclusions` in the example (all four inherit it; was
 # 39cb0283..., c5f1cac2..., 3813344d..., e18b914c...; with only that key removed the old values come back,
 # `.tmp/T-KWREFIT/pins2.py`).
+# T-AF-15: the explicit S4 reservation changes each full profile identity (decision 681).
 WITH_CLOCKS = {
-    "configs/curation.example.yaml": "sha256:64b34ad6f0e32b4b926910af50af5daf463fa2dadb8edd57865331440ef93203",
-    "configs/curation.dev.example.yaml": "sha256:f7cf4b066c36df426697604ff9a01a70ecf745db642706a29b418ae20c5f75e5",
-    "configs/curation.server.proposal.yaml": "sha256:7146a752dcdccdd0577922942017e7e7427aa32a5f0f1a7aaf75a7c2c794f294",
-    "configs/curation.dev.e2elarge.yaml": "sha256:ec5e6b029af05a1430f207960effe61751e0758e8f02ad28c80a5beb225fd21f",
+    "configs/curation.example.yaml": "sha256:3abe421faa879ff94549b5287e724550087fddab7916d6278d27a6e03e8f07bf",
+    "configs/curation.dev.example.yaml": "sha256:a54e9455455d18e0e7b4db4eea50511ccc149e5b2eaeeaac903aef2480b7e29c",
+    "configs/curation.server.proposal.yaml": "sha256:d57e5a4d08112a907dee8617921134318e9c469ccbe29795145f815162fb672e",
+    "configs/curation.dev.e2elarge.yaml": "sha256:4efbcc8e841294367bbbdc8f28092093a36739081c4cace9cd6db032a7799846",
 }
 GPU_LIFECYCLE = (("gpu_pass",), ("concepts", "run"))  # T-GPUSTART: blocks holding the two new keys each
 # T-032: the keys added after 4abaf2a; with the probe off none of them reaches a hash
@@ -98,6 +99,8 @@ def test_a_shipped_profile_is_eager_and_keeps_its_hash(name: str) -> None:
     assert config.get(SCHEDULE_PATH) == "eager"
     assert config.config_hash() == WITH_CLOCKS[name]
     legacy = thaw(hashed_values(config.values))
+    # Decision 681 added this after the legacy pins.
+    del legacy["dedup"]["candidate_search"]["vram_reservation_gb"]
     del legacy["runtime"]["teardown_timeout_s"], legacy["storage"]["map_timeout_s"]
     for block in GPU_LIFECYCLE:
         node = legacy

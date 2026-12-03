@@ -18,13 +18,13 @@ from curation.dedup import run_dedup, stagehash
 from curation.dedup.tables import CENTER_STAGE, CLUSTERS_STAGE, PAIRS_STAGE
 from dd_helpers import MemoryInputs, committed, corpus_with_groups, fresh_store, make_raw, settings_of
 
-# artifact-bound: captured from the tree before T-CROP; see the module docstring
+# artifact-bound: S4 pair and recall identities remeasured for path-ranked exact and Hamming ties (T-AF-15).
 PIN_HASHES = {
     "center": "sha256:6a7869a75b4d633be9d712c50bfa31b70eea3b6ad2e5c313119029176409cb1d",
-    "pairs_exact": "sha256:5ad5b4e40c03bf78a1da4f16ed176185acd2995892b6a923b93f7dcd1eed4d02",
-    "pairs_ann": "sha256:f9e84c36936a02e03d86b0b15fbe266e7f7b24daac37d7d73802ec040d6d83b9",
-    "recall": "sha256:6c3bf1dd3c03d5f17a7775b681487d00e00d3da3729a93d28e1a1ba562b40007",
-    "clusters": "sha256:125a9b6dfdacddbd5b7be93ad983840a98c52eb8f96052ec38f15b3703116b47",
+    "pairs_exact": "sha256:bc05142696559143ff55ed45dbbc5cf7bc048847ffd1a696183a940fef3d8968",
+    "pairs_ann": "sha256:f2d7a381ca7ba69007fd98b654e39c78be4f9509ebb60fd69f3bc4f8eff2888a",
+    "recall": "sha256:550c286a9c58c2a7cd75ce7dd40fe1a21169389e91adfdaf705f1037ef59af88",
+    "clusters": "sha256:67f89fcf8fb1c669fa905ec4e02bc66f3246e0b749d05099c0a67c57c70c6527",
 }
 PIN_TABLES = {
     "nodes": "853e7975543d15716edba44df46489d05414e32cafdb4ac9e54afb83764b32e9:5a345033004939bb9b96817d8c8808c1e612b99f292d1e21b79d0d0b32932377",

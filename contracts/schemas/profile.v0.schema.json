@@ -1084,6 +1084,7 @@
           "required": [
             "method",
             "compute",
+            "vram_reservation_gb",
             "k",
             "hash_k",
             "exact_below_occurrences",
@@ -1096,6 +1097,7 @@
           "properties": {
             "method": {"enum": ["faiss"]},
             "compute": {"enum": ["gpu", "cpu"]},
+            "vram_reservation_gb": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"enum": ["deploy_required"]}]},
             "k": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["fit_from_bench"]}]},
             "hash_k": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["fit_from_bench"]}]},
             "exact_below_occurrences": {"anyOf": [{"type": "integer", "minimum": 0}, {"enum": ["fit_from_bench"]}]},

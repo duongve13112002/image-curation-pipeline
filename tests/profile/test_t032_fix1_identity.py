@@ -46,7 +46,8 @@ E2E_STAGE = "sha256:f76c753ba3ff117d9a5632543a238bc1e7dce6d2d6cca3461c69f90f77bb
 # `reads.UNHASHED_CLOCKS`, so they move the whole-profile hash only; E2E_STAGE is unchanged
 # T-KWREFIT re-pin (was e18b914c...): the new key `fit.vlm_label_exclusions` moves the whole-profile hash only (removing it
 # gives the old value, `.tmp/T-KWREFIT/pins2.py`); E2E_STAGE is unchanged
-E2E_CONFIG = "sha256:ec5e6b029af05a1430f207960effe61751e0758e8f02ad28c80a5beb225fd21f"
+# T-AF-15: the explicit S4 reservation changes the full profile identity, not the S8 stage identity.
+E2E_CONFIG = "sha256:4efbcc8e841294367bbbdc8f28092093a36739081c4cace9cd6db032a7799846"
 
 
 def _load(name: str) -> Config:

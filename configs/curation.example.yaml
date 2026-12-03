@@ -429,6 +429,7 @@ concepts:
 dedup:
   # S4 (docs/stages/S4-dedup.md). Exact blocked search below exact_below_occurrences, the approximate engine `method` above it, never all pairs (R-032).
   candidate_search:
+    vram_reservation_gb: deploy_required  # per-device S4 reservation; set to runtime.vram_budget_gb until measured
     method: faiss                        # the approximate engine (needs the `faiss` package; refused when absent)
     compute: gpu                         # gpu (runtime.gpus) or cpu; cpu is an explicit choice, never a fallback. This template is for the GPU server (Linux x86_64, `faiss-gpu`, requirements-gpu.txt); a CPU-only environment (requirements-cpu.txt, or Windows, which has no faiss GPU wheel) sets cpu, and gpu on a CPU build is refused before any index work. One key for both engines: on cpu the exact search below exact_below_occurrences is numpy, not torch
     k: fit_from_bench                    # embedding channel: neighbours per query (the GPU index is asked for k + 1)
@@ -436,7 +437,7 @@ dedup:
     exact_below_occurrences: fit_from_bench
     block_rows: fit_from_bench           # query rows per block = shard of the pairs phase
     hash_chunks: fit_from_bench          # multi-index hashing substrings (exact for any value, N134)
-    index: {factory: design_required, nprobe: fit_from_bench, train_rows: fit_from_bench, gpu_layout: replicate}   # FAISS index_factory string, probes, training rows; gpu_layout (needed when compute is gpu, ignored on cpu): replicate = a full copy per GPU, shard = the vectors split over the GPUs; refused when the estimated index per GPU exceeds runtime.vram_budget_gb
+    index: {factory: design_required, nprobe: fit_from_bench, train_rows: fit_from_bench, gpu_layout: replicate}   # FAISS index_factory string, probes, training rows; gpu_layout (needed when compute is gpu, ignored on cpu): replicate = a full copy per GPU, shard = the vectors split over the GPUs; refused when the estimated index per GPU exceeds the S4 reservation
     recall_probe: {queries: 256, seed: 0}   # sampled queries re-run exactly to measure the approximate recall; 0 queries = off (example values, not measured)
     max_resident_gb: deploy_required     # RAM for the fp16 descriptor matrix (1 GB per million); a larger corpus is refused
   near_dup: {phash_hamming_max: fit_from_audit, sscd_cosine_min: fit_from_audit, start: {phash_hamming_max: 16, sscd_cosine_min: 0.86}}   # `start` = N001 evidence AND the search envelope of S4; the fitted values (A7) must lie inside it

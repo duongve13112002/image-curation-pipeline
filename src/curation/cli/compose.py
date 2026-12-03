@@ -193,6 +193,9 @@ class Step:
     # T-GPUSTART fix round 1 (W1): a GPU step's settle bound after a stop, from its own keys (`settle_s`); None: the
     # CPU clock (`runtime.teardown_timeout_s`) bounds the step after a stop
     settle_s: float | None = None
+    gpu_reservation_gb: float | None = None
+    gpu_budget_gb: float | None = None
+    gpu_return_window_s: float | None = None
 
 
 @dataclass(frozen=True)
@@ -255,6 +258,9 @@ def run_steps(
     found = terminals if terminals is not None else []
     started = bodies if bodies is not None else []
     pending = list(steps)
+    for step in pending:
+        if (step.gpu_reservation_gb is None) != (step.gpu_budget_gb is None):
+            raise ValueError(f"{step.name}: GPU reservation and budget must both be provided")
     stopped = False
     while pending and not stopped:
         # skipping a step can block the steps that need it: repeat until nothing new is blocked
@@ -274,7 +280,20 @@ def run_steps(
                     Outcome(s.name, oc.FAILED, f"needs {s.needs}, which this chain does not have")
                 ]
             break
-        for group in [ready] if parallel else [[s] for s in ready]:
+        groups: list[list[Step]] = []
+        for step in ready:
+            if not parallel:
+                groups.append([step])
+                continue
+            for group in groups:
+                reserved = sum(s.gpu_reservation_gb or 0 for s in group)
+                budgets = [s.gpu_budget_gb for s in (*group, step) if s.gpu_budget_gb is not None]
+                if not budgets or reserved + (step.gpu_reservation_gb or 0) <= min(budgets):
+                    group.append(step)
+                    break
+            else:
+                groups.append([step])
+        for group in groups:
             # safe point (the command body's thread): the gap between two waves
             if cancel.requested() or _run_wave(group, by_name, clock, found, started, teardown_s):
                 stopped = True
@@ -346,6 +365,30 @@ def _stage_result(
         return _StageResult((outcome,), True, BaseException(outcome.detail))
 
 
+def _wave_stage_result(
+    step: Step, clock: dict[str, float], publish: Callable[[BaseException], None], owner: Any
+) -> _StageResult:
+    from curation.gpu_pass.wave_vram import bind
+
+    participant = step.gpu_reservation_gb is not None
+    with bind(owner if participant else None):
+        try:
+            result = _stage_result(step, clock, publish)
+        except BaseException as primary:
+            if participant:
+                try:
+                    owner.release()
+                except BaseException as secondary:
+                    primary.add_note(f"VRAM return check also failed: {detached_line(secondary)}")
+            raise
+        if participant:
+            try:
+                owner.release()
+            except Exception as exc:  # noqa: BLE001 - the return check is part of this wave
+                return _StageResult((*result.outcomes, oc.failed(step.name, exc)), True, result.exit_error)
+        return result
+
+
 def _run_wave(
     group: list[Step],
     by_name: dict[str, list[Outcome]],
@@ -359,6 +402,12 @@ def _run_wave(
     can be interrupted and no join decides anything. True when the run must stop: a stage ended with a terminal
     result (the cooperative `Cancelled` of a safe point, an interrupt it raised itself, a `SystemExit`); the other
     stages of the wave are then asked to stop at their safe points and are waited for all the same."""
+    from curation.gpu_pass.wave_vram import WaveVram
+
+    owner = WaveVram(
+        sum(s.gpu_reservation_gb is not None for s in group),
+        tuple(s.gpu_return_window_s for s in group if s.gpu_return_window_s is not None),
+    )
     candidates: dict[str, BaseException] = {}
     stage_times: dict[str, dict[str, float]] = {s.name: {} for s in group}
     terminal_at: float | None = None
@@ -380,7 +429,7 @@ def _run_wave(
             s,
             Body(
                 f"curate-stage-{s.name}",
-                partial(_stage_result, s, stage_times[s.name], partial(publish, s.name)),
+                partial(_wave_stage_result, s, stage_times[s.name], partial(publish, s.name), owner),
             ),
         )
         for s in group
@@ -393,13 +442,24 @@ def _run_wave(
             started.append(body)
         except Exception as exc:  # noqa: BLE001  the thread never ran: the step failed, nothing is unsettled
             by_name[s.name] = [oc.failed(s.name, exc)]
+            if s.gpu_reservation_gb is not None:
+                try:
+                    owner.release()
+                except Exception as check_exc:  # noqa: BLE001 - retain the return failure too
+                    by_name[s.name].append(oc.failed(s.name, check_exc))
     asked = False
 
     def step_cutoff(step: Step, stop_at: float) -> float | None:
         # W1: a GPU step settles within its own bound from the one anchor (+ one heartbeat for the resolve and the
         # render); any other step keeps stop + the CPU clock
         if step.settle_s is not None:
-            return stop_at + step.settle_s + cancel.POLL_S
+            windows = [s.gpu_return_window_s for s in group if s.gpu_return_window_s is not None]
+            extra = (
+                max(windows) - step.gpu_return_window_s
+                if windows and step.gpu_return_window_s is not None
+                else 0
+            )
+            return stop_at + step.settle_s + extra + cancel.POLL_S
         return None if teardown_s is None else stop_at + teardown_s
 
     # One owner wait (`cancel.wait_due`) on the condition that a stop, a terminal publication and a body end all
@@ -428,6 +488,23 @@ def _run_wave(
     if stop_at is not None and teardown_s is not None and time.monotonic() > stop_at + teardown_s:
         # W13: the wave waited for a bounded GPU settle past stop + C; the facts and the final close observe from here
         cancel.observe()
+    unsettled_gpu = [
+        s.name for s, body in records if not body.ended.is_set() and s.gpu_reservation_gb is not None
+    ]
+    cutoff_check: Outcome | None = None
+    if (
+        unsettled_gpu
+        and owner.result is not None
+        and owner.result[1]
+        and owner.gpu.vram_check.after_must_match_baseline
+    ):
+        try:
+            owner.finish()
+            cutoff_check = Outcome(
+                RUN_KEY, oc.FAILED, f"VRAM return checked while GPU stages unsettled: {unsettled_gpu}"
+            )
+        except Exception as exc:  # noqa: BLE001 - preserve cutoff evidence in the run report
+            cutoff_check = oc.failed(RUN_KEY, exc)
     stopped = False
     for step, body in records:
         if step.name in by_name:
@@ -453,6 +530,8 @@ def _run_wave(
             settled = settle_terminal(published, projected.exit_error)
         if settled is not None:
             terminals.append(settled)
+    if cutoff_check is not None:
+        by_name.setdefault(RUN_KEY, []).append(cutoff_check)
     return stopped
 
 
@@ -632,6 +711,7 @@ def _score(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], 
     from curation.concepts import ConceptsSettings
     from curation.decode import DecodeSettings
     from curation.dedup import DedupSettings
+    from curation.dedup.vram import _exit_s as s4_exit_s
     from curation.flags import FlagsSettings
     from curation.gpu_pass import GpuPassSettings
     from curation.profile.enums import SCHEDULE_LAZY
@@ -770,6 +850,11 @@ def _score(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], 
                     ct.STAGE_REF_SCORES,
                 ),
                 settle_s=s3_settle,
+                gpu_reservation_gb=concepts.text.vram_gb if concepts.run.compute == "gpu" else None,
+                gpu_budget_gb=gpu.vram_budget_gb if concepts.run.compute == "gpu" else None,
+                gpu_return_window_s=concepts.run.bounds(concepts.gpu.teardown_timeout_s).exit_s
+                if concepts.run.compute == "gpu"
+                else None,
             ),
             Step(
                 "S4 dedup",
@@ -777,6 +862,15 @@ def _score(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], 
                 ("S2 gpu_pass",),
                 (dt.CENTER_STAGE, dt.PAIRS_STAGE, dt.RECALL_STAGE, dt.CLUSTERS_STAGE),
                 settle_s=s4_settle,
+                gpu_reservation_gb=dedup.vram_reservation_gb if dedup.compute == "gpu" else None,
+                gpu_budget_gb=gpu.vram_budget_gb if dedup.compute == "gpu" else None,
+                gpu_return_window_s=(
+                    s4_exit_s(dedup.gpu_pass)
+                    if dedup.compute == "gpu"
+                    and dedup.gpu_pass.vram_check.before
+                    and dedup.gpu_pass.vram_check.after_must_match_baseline
+                    else None
+                ),
             ),
             *s5,
             *probe_steps,

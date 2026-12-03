@@ -109,6 +109,10 @@ def corpus_of(n: int) -> Corpus:
 
 
 def gpu_settings(root: Path, **extra: Any) -> DedupSettings:
+    if "dedup.candidate_search.vram_reservation_gb" not in extra:
+        extra["dedup.candidate_search.vram_reservation_gb"] = extra.get(
+            "runtime.vram_budget_gb", dd_values(root)["runtime"]["vram_budget_gb"]
+        )
     return settings_of(
         root,
         **{
@@ -266,7 +270,7 @@ def test_t011b_an_index_above_the_vram_budget_is_refused_before_any_training(
 ) -> None:
     fake = use_faiss(FakeFaiss(gpus=2))
     corpus = corpus_of(20)  # 20 x (128 MiB + 8) is about 2.5 GiB on each device when replicated
-    with pytest.raises(DedupConfigError, match=r"estimated GPU index .*runtime\.vram_budget_gb"):
+    with pytest.raises(DedupConfigError, match=r"estimated GPU index .*vram_reservation_gb"):
         make_searcher(corpus, corpus.ok_nodes, gpu_settings(root, **{"runtime.vram_budget_gb": 2.0}))
     assert "train" not in fake.log
 
@@ -297,7 +301,7 @@ def test_t011b_the_same_index_fits_when_sharded_over_two_devices_and_at_the_exac
     make_searcher(
         corpus, corpus.ok_nodes, gpu_settings(root, **{"runtime.vram_budget_gb": exact})
     )  # equal: allowed
-    with pytest.raises(DedupConfigError, match="vram_budget_gb"):
+    with pytest.raises(DedupConfigError, match="vram_reservation_gb"):
         make_searcher(corpus, corpus.ok_nodes, gpu_settings(root, **{"runtime.vram_budget_gb": exact * 0.99}))
 
 

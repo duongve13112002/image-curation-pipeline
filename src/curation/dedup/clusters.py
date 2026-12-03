@@ -20,6 +20,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from .corpus import Corpus
+from .search import _duplicate_canonicals, _path_ranks
 from .unionfind import UnionFind
 
 I64 = NDArray[np.int64]
@@ -139,20 +140,38 @@ def cluster_from_labels(
 
 def _approximate_medoid(corpus: Corpus, members: I64, block_rows: int) -> F32:
     """The descriptor of the member nearest the component's centroid (O(M d), never all pairs inside the component)."""
+    paths = corpus.raw.min_path if corpus.raw.min_path is not None else corpus.raw.first_path
+
+    def key(node: int) -> tuple[str, str]:
+        return paths[int(node)], corpus.content_ids[int(node)]
+
     total = np.zeros(corpus.vectors.shape[1], dtype=np.float64)
     for lo in range(0, len(members), block_rows):
         total += corpus.centered(members[lo : lo + block_rows]).astype(np.float64).sum(axis=0)
     norm = float(np.linalg.norm(total))
-    if norm == 0.0:  # the descriptors cancel out: no centroid direction, the first member stands in
-        first: F32 = corpus.centered(members[:1])[0]
+    if norm == 0.0:  # no centroid direction: the smallest path stands in
+        first: F32 = corpus.centered(np.array([min(members, key=key)], dtype=np.int64))[0]
         return first
     centroid = (total / norm).astype(np.float32)
+    duplicate = _duplicate_canonicals(corpus, members, block_rows, _path_ranks(corpus))
+    canonical_scores: dict[int, float] = {}
+    for lo in range(0, len(members), block_rows):
+        part = members[lo : lo + block_rows]
+        if any(duplicate.get(int(n)) == int(n) for n in part):
+            scores = corpus.centered(part) @ centroid
+            canonical_scores.update(
+                {int(n): float(scores[j]) for j, n in enumerate(part) if duplicate.get(int(n)) == int(n)}
+            )
     best, best_cos = members[0], -np.inf
     for lo in range(0, len(members), block_rows):
         part = members[lo : lo + block_rows]
         cos = corpus.centered(part) @ centroid
-        i = int(np.argmax(cos))
-        if cos[i] > best_cos:
+        for j, node in enumerate(part):
+            if int(node) in duplicate:
+                cos[j] = canonical_scores[duplicate[int(node)]]
+        high = cos.max()
+        i = min(np.flatnonzero(cos == high), key=lambda index: key(int(part[index])))
+        if cos[i] > best_cos or (cos[i] == best_cos and key(part[i]) < key(best)):
             best, best_cos = part[i], float(cos[i])
     medoid: F32 = corpus.centered(np.array([best], dtype=np.int64))[0]
     return medoid

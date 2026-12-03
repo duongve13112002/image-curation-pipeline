@@ -62,6 +62,7 @@ from curation.gpu_pass.run import (
     workers_alive_text,
     write_pass_timing,
 )
+from curation.gpu_pass.wave_vram import current as wave_vram_owner
 from curation.storage import Storage
 from curation.storage.adopt import AdoptRefused
 from curation.storage.pool import converted_failure
@@ -393,9 +394,11 @@ class _Scheduler:
             self.the_probe = self.the_probe or devices.NvidiaSmiProbe(
                 check.query_timeout_s, teardown_s=gpu.teardown_timeout_s
             )
-            configured, self.baseline = devices.device_baseline(
-                gpu, self.the_probe, sleep=ex.sleep, clock=ex.clock
-            )
+            owner = wave_vram_owner()
+            if owner is not None:
+                owner.add_window(self.bounds.exit_s)
+            baseline = owner.baseline if owner is not None else devices.device_baseline
+            configured, self.baseline = baseline(gpu, self.the_probe, sleep=ex.sleep, clock=ex.clock)
             self.configured = list(configured)
             # a probe an earlier read left owned is named by this pass's reads too, like S2 (review 1, R5): the
             # return check may be disabled, so the baseline is where the report gets the line
@@ -625,6 +628,7 @@ class _Scheduler:
             check = gpu.vram_check
             vram = (
                 run.compute == "gpu"
+                and wave_vram_owner() is None
                 and check.after_must_match_baseline
                 and bool(self.baseline)
                 and self.the_probe is not None
