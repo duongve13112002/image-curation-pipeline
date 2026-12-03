@@ -5,7 +5,7 @@
   "git_command": ["git"],
   "git_remote": "origin",
   "gitleaks_ignore_path": "tools/ci/gitleaks/.gitleaksignore",
-  "gitleaks_ignore_sha256": "9de23815710767847373a03e544d979ea1e66f12bfbe494846b3c5778fc85d07",
+  "gitleaks_ignore_sha256": "7db1248d1e3cc158235dc600c5dd4331821b0598360ea9f1c6b7171cad5b8efa",
   "gitleaks_pins": {
     "win32": {"path": ".tmp/tools/gitleaks/8.30.1/bin/gitleaks.exe", "version": "8.30.1", "sha256": "17157e2ee8b76fc8b1d8bee607a250e34b8a8023c8bc81822d4b5ee4d78fcb7c"},
     "linux": "pin_required"

@@ -29,3 +29,7 @@ f214e704a8a483144842079a65806dc23dfc8b00:tasks/active/T-NOREVIEW.md:generic-api-
 2dc018eda4ebcf10eceb368f1b37311e58a97869:experiments/aesthetic/test_vlm_adapters.py:generic-api-key:32
 # SHA-256 pin of a parquet fixture whose file name contains "key" (T-AF-11 re-pin)
 93d1380c76d6cf7ff3d4164dfec6f1d18929db3c:tests/fit/test_noise_other_pins.py:generic-api-key:92
+# dummy sixteen-hex-digit attempt token of the model fetch race tests (T-AF-04)
+517dd2a771f361328f0549c8f34aea80e5192788:tests/gpu_pass/test_audit_fetch_race.py:generic-api-key:38
+# the same dummy attempt token in the second fetch race test (T-AF-04)
+517dd2a771f361328f0549c8f34aea80e5192788:tests/gpu_pass/test_audit_fetch_race.py:generic-api-key:75
