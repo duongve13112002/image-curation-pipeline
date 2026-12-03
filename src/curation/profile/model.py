@@ -101,8 +101,8 @@ def obj(
     )
 
 
-def text(*sentinels: str, nullable: bool = False) -> Str:
-    return Str(sentinels=sentinels, nullable=nullable)
+def text(*sentinels: str, nullable: bool = False, fit_input: bool = False) -> Str:
+    return Str(sentinels=sentinels, nullable=nullable, fit_input=fit_input)
 
 
 class _ReviewFolder(Str):
@@ -120,8 +120,14 @@ class _ReviewFolder(Str):
         return folder
 
 
-def integer(*sentinels: str, min: int | None = None, max: int | None = None, nullable: bool = False) -> Int:
-    return Int(sentinels=sentinels, min=min, max=max, nullable=nullable)
+def integer(
+    *sentinels: str,
+    min: int | None = None,
+    max: int | None = None,
+    nullable: bool = False,
+    fit_input: bool = False,
+) -> Int:
+    return Int(sentinels=sentinels, min=min, max=max, nullable=nullable, fit_input=fit_input)
 
 
 def number(
@@ -130,17 +136,22 @@ def number(
     max: float | None = None,
     min_open: bool = False,
     max_open: bool = False,
+    fit_input: bool = False,
 ) -> Num:
-    return Num(sentinels=sentinels, min=min, max=max, min_open=min_open, max_open=max_open)
+    return Num(
+        sentinels=sentinels, min=min, max=max, min_open=min_open, max_open=max_open, fit_input=fit_input
+    )
 
 
-def fraction(*sentinels: str, lo_open: bool = False, hi_open: bool = False) -> Num:
+def fraction(*sentinels: str, lo_open: bool = False, hi_open: bool = False, fit_input: bool = False) -> Num:
     """A share in [0, 1]; an open end leaves its bound out ((0, 1] with `lo_open`, [0, 1) with `hi_open`)."""
-    return number(*sentinels, min=0, max=1, min_open=lo_open, max_open=hi_open)
+    return number(*sentinels, min=0, max=1, min_open=lo_open, max_open=hi_open, fit_input=fit_input)
 
 
-def enum(*values: str, sentinels: tuple[str, ...] = (), nullable: bool = False) -> Enum:
-    return Enum(values=values, sentinels=sentinels, nullable=nullable)
+def enum(
+    *values: str, sentinels: tuple[str, ...] = (), nullable: bool = False, fit_input: bool = False
+) -> Enum:
+    return Enum(values=values, sentinels=sentinels, nullable=nullable, fit_input=fit_input)
 
 
 def names(item: Spec, min_items: int = 1) -> ListOf:
@@ -654,7 +665,7 @@ def build_profile_spec() -> Obj:
                 poll_s=number(DES, min=0, min_open=True),  # pause between two looks at a busy GPU
                 query_timeout_s=number(DES, min=0, min_open=True),  # bound of one nvidia-smi call
             ),
-            cpu_workers=Union(options=(enum("auto"), integer(min=1)), sentinels=(FB,)),
+            cpu_workers=Union(options=(enum("auto", fit_input=True), integer(min=1)), sentinels=(FB,)),
             parallel_stages=Bool(),
             resume=Bool(),
             shard_size=integer(FB, min=1),
@@ -719,7 +730,7 @@ def build_profile_spec() -> Obj:
             decode_fallbacks=ListOf(item=enum("vips", "opencv"), unique=True),
             animated_formats=names(enum("gif", "apng", "webp")),
             other_multi_frame=text(),
-            min_side_px=integer(FG, min=1),
+            min_side_px=integer(FG, min=1, fit_input=True),
             # per-file decode deadline in seconds: a resource bound, not a fitted threshold
             decode_time_limit_s=number(min=0, min_open=True),
             # seconds a spawned decode worker may take to report ready before it is killed (a resource bound)
@@ -763,9 +774,9 @@ def build_profile_spec() -> Obj:
         ),
         embedding=obj(
             # `chosen` and `copy_descriptor.model` are keys of `models`; `candidates` are the bake-off names (A4)
-            main_model=obj(candidates=names(text()), chosen=text(FG)),
+            main_model=obj(candidates=names(text()), chosen=text(FG, fit_input=True)),
             concept_queries=names(enum(*CONCEPT_QUERY_KINDS)),
-            query_pooling=enum("max", "mean", sentinels=(FG,)),
+            query_pooling=enum("max", "mean", sentinels=(FG,), fit_input=True),
             # T-020a: system prompt of the query side for an instruction-aware text tower (qwen3vl_embedding_text);
             # null = the model's default prompt (`models.<text>.input.system_prompt`), i.e. the raw concept text
             query_instruction=text(nullable=True),
@@ -1117,7 +1128,7 @@ def build_profile_spec() -> Obj:
             # T-CANDKEYS (decision 242): S8's retag evidence cut, a precision cut fitted on the candidate population; a
             # `fit_from_gt` sentinel until fitted (S8 then sends every candidate that needs score evidence to review)
             candidate_strong_p_min=fraction(FG),
-            precision_target=fraction(FG, lo_open=True),
+            precision_target=fraction(FG, lo_open=True, fit_input=True),
             keyword_present_p_min=fraction(FG),
             # T-032 (decision 461), use A per S3 health class: a single-keyword own concept is `absent` when the text
             # probability is at or below `p_own_max` AND the calibrated probe probability at or below `p_probe_max` (two

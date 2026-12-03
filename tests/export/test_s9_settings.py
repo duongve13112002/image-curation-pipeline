@@ -1,9 +1,9 @@
-"""`ExportSettings`: every `export.*` key read, a non-default override test and a refusal test per key, the stage hash
-covering exactly the export block."""
+"""`ExportSettings`: every `export.*` key read, a non-default override test and a refusal test per key."""
 
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -25,7 +25,7 @@ def test_example_profile_block_is_read() -> None:
     assert s.extra_columns == ("outcome", "reasons", "content_id", "run_id", "config_hash")
     assert s.remove_outcomes == {"reject", "duplicate", "non_image", "invalid"}
     assert (s.remove_no_match, s.remove_unresolved_review, s.remove_flags) == (False, False, frozenset())
-    assert s == export_settings()  # the helper block equals the example profile's
+    assert s == replace(export_settings(), config_hash=s.config_hash)  # same block and purpose
 
 
 @pytest.mark.parametrize(

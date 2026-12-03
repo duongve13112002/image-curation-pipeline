@@ -17,14 +17,14 @@ from typing import Any
 
 from .. import fspath
 from . import paths as P
-from .config import Config, FrozenDict, SourceFile
+from .config import Config, FrozenDict, SourceFile, canonical_bytes
 from .enums import FIT_WRITTEN_SENTINELS
 from .model import PROFILE_SPEC
 from .paths import schema_dir
 from .problems import ChainFile, Ctx, Problem, ProfileError
+from .reads import UNHASHED_CLOCKS
 from .rules import run_rules
-from .sentinels import Sentinel
-from .spec import INVALID
+from .spec import INVALID, Enum, ListOf, MapOf, Obj, Spec, Tagged, Union
 from .yamlio import Entry, MapNode, Mark, Node, Scalar, YamlProblem, parse_yaml
 
 LOG = logging.getLogger(
@@ -72,6 +72,11 @@ def _read_chain(start: Path, root: Path, problems: list[Problem]) -> list[_File]
     while current is not None:
         resolved = fspath.resolve(current)
         name = _display(current, root)
+        if not P.is_under(resolved, root):
+            problems.append(
+                Problem("parent", "", "profile resolves outside the project root", Mark(name, 1, 1))
+            )
+            break
         if resolved in seen:
             problems.append(
                 Problem("parent_cycle", "", f"the parent chain loops back to {name}", Mark(name, 1, 1))
@@ -217,20 +222,99 @@ def inherited_values(chain: list[_File], root: Path) -> dict[str, Any] | None:
     return flat_values(checked) if isinstance(checked, dict) else None
 
 
-def root_fit_sentinels(chain: list[_File], root: Path) -> dict[str, str] | None:
-    """T-RESID: {dotted key: sentinel name} of the fit-written sentinels (`FIT_WRITTEN_SENTINELS`) the chain root holds, or None
-    for a one-file profile (it is its own root, so a value it types was never a sentinel there). The root is validated alone,
-    only to read its values, like `inherited_values`."""
-    if len(chain) < 2:
-        return None
-    checked: Any = PROFILE_SPEC.check(chain[0].node, "", Ctx(schema_dir=schema_dir(root)))
-    if not isinstance(checked, dict):
-        return None
-    return {
-        k: x.name
-        for k, x in flat_values(checked).items()
-        if isinstance(x, Sentinel) and x.name in FIT_WRITTEN_SENTINELS
-    }
+def fit_capable_fields(values: Any) -> tuple[dict[str, str], dict[str, Any]]:
+    """Profile fields whose schema accepts a fit sentinel, including caller-named entries."""
+    found: dict[str, str] = {}
+    actual: dict[str, Any] = {}
+
+    def visit(spec: Spec, values: Any, path: str) -> None:
+        if isinstance(spec, Union) and any(
+            isinstance(option, Enum) and option.fit_input and values in option.values
+            for option in spec.options
+        ):
+            return
+        if (
+            not spec.fit_input
+            and values is not None
+            and (names := set(spec.sentinels) & set(FIT_WRITTEN_SENTINELS))
+        ):
+            found.setdefault(path, sorted(names)[0])
+            actual.setdefault(path, values)
+            return
+        if isinstance(spec, Obj) and isinstance(values, Mapping):
+            for key, child in spec.fields.items():
+                if key in values:
+                    visit(child, values[key], f"{path}.{key}" if path else key)
+        elif isinstance(spec, MapOf) and isinstance(values, Mapping):
+            for key, value in values.items():
+                visit(spec.value, value, f"{path}.{key}" if path else key)
+        elif isinstance(spec, ListOf) and isinstance(values, list | tuple):
+            for i, value in enumerate(values):
+                visit(spec.item, value, f"{path}[{i}]")
+        elif isinstance(spec, Tagged) and isinstance(values, Mapping):
+            variant = spec.variants.get(values.get(spec.tag))
+            if variant is not None:
+                visit(variant, values, path)
+        elif isinstance(spec, Union):
+            for option in spec.options:
+                visit(option, values, path)
+
+    visit(PROFILE_SPEC, values, "")
+    return found, actual
+
+
+PRODUCTION_FIT_OPERATIONAL_KEYS = frozenset(
+    (
+        *UNHASHED_CLOCKS,
+        "runtime.cpu_workers",
+        "decision.run.workers",
+        "integrity.worker_start_timeout_s",
+        "runtime.vram_check.poll_s",
+        "storage.scratch.claim_poll_s",
+        "storage.read.parallel_reads",
+        "storage.read.prefetch_shards",
+        "gpu_pass.cpu_processes",
+        "gpu_pass.decode_threads",
+        "gpu_pass.prefetch_batches",
+        "gpu_pass.worker_stop_s",
+        "concepts.run.cpu_processes",
+        "concepts.run.parent_threads",
+        "concepts.run.overlap",
+        "concepts.run.worker_stop_s",
+        "concepts.probe.cpu_processes",
+        "vlm.stage.prefetch_requests",
+        "review.run.workers",
+        "review.run.read_ahead_batches",
+    )
+)
+
+
+def production_fit_key_class(path: str) -> str:
+    """Classify every input leaf; unproved execution choices remain result-bound."""
+    if path in PRODUCTION_FIT_OPERATIONAL_KEYS:
+        return "operational"
+    return "result"
+
+
+def production_fit_profile_hash(values: Mapping[str, Any]) -> str:
+    """Bind a fit to profile inputs while excluding fitted outputs and their evidence metadata."""
+    names, _ = fit_capable_fields(values)
+
+    def inputs(node: Any, path: str) -> Any:
+        if path in names:
+            return {"$fit_output": True}  # protocol-bound marker, independent of its fitted value
+        if isinstance(node, Mapping):
+            return {
+                key: inputs(value, f"{path}.{key}" if path else str(key))
+                for key, value in node.items()
+                if (path or key != "fitted")
+                and production_fit_key_class(f"{path}.{key}" if path else str(key)) != "operational"
+            }
+        if isinstance(node, (list, tuple)):
+            return [inputs(value, f"{path}[{index}]") for index, value in enumerate(node)]
+        return node
+
+    return "sha256:" + hashlib.sha256(canonical_bytes(inputs(values, ""))).hexdigest()
 
 
 def chain_facts(chain: list[_File]) -> tuple[ChainFile, ...]:
@@ -276,10 +360,10 @@ def load_profile(path: str | Path, *, project_root: str | Path, mode: str | None
         profile_mode=mode,
         inherited=inherited_values(chain, root),
         fitted_chain=chain_facts(chain),
-        root_fit_sentinels=root_fit_sentinels(chain, root),
     )
     values: Any = PROFILE_SPEC.check(merged, "", ctx)
     if isinstance(values, dict):
+        ctx.fit_capable_names, ctx.fit_capable_values = fit_capable_fields(values)
         run_rules(values, ctx, root)
     if ctx.problems:
         raise ProfileError(ctx.problems)

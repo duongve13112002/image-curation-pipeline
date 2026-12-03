@@ -28,7 +28,6 @@ from .enums import (
     DEDUP_FITTED_PREFIXES,
     EMBEDDING_FITTED_PREFIXES,
     EMBEDDING_TEXT_PAIRS,
-    FIT_START_INPUTS,
     GPU_PROMPTED_ADAPTERS,
     GPU_VECTOR_ADAPTERS,
     ONNX_ADAPTERS,
@@ -787,12 +786,36 @@ FIT_OVERLAY_MARKER = "# --- below this line: written by `python -m curation.fit`
 
 
 def _value_at(v: dict[str, Any], dotted: str) -> tuple[bool, Any]:
-    cur: Any = v
-    for part in dotted.split("."):
-        if not isinstance(cur, dict) or part not in cur:
-            return False, None
-        cur = cur[part]
-    return True, cur
+    def find(node: Any, remaining: str) -> list[Any]:
+        if not remaining:
+            return [node]
+        matches: list[Any] = []
+        if isinstance(node, Mapping):
+            for key, value in node.items():
+                if not isinstance(key, str) or not remaining.startswith(key):
+                    continue
+                tail = remaining[len(key) :]
+                if tail and not tail.startswith((".", "[")):
+                    continue
+                matches.extend(find(value, tail[1:] if tail.startswith(".") else tail))
+                if len(matches) > 1:
+                    break
+        elif isinstance(node, list) and remaining.startswith("["):
+            end = remaining.find("]")
+            index = remaining[1:end] if end > 1 else ""
+            if (
+                index.isascii()
+                and index.isdecimal()
+                and len(index) <= len(str(len(node)))
+                and int(index) < len(node)
+            ):
+                tail = remaining[end + 1 :]
+                if not tail or tail.startswith((".", "[")):
+                    matches.extend(find(node[int(index)], tail[1:] if tail.startswith(".") else tail))
+        return matches
+
+    found = find(v, dotted)
+    return (True, found[0]) if len(found) == 1 else (False, None)
 
 
 def record_value_problems(
@@ -878,6 +901,7 @@ def _fitted_record_problems(
     inherited: Mapping[str, Any] | None = None,
     adopted_only: bool = False,
     report_file: Path | None = None,
+    require_profile_binding: bool = False,
 ) -> list[str]:
     """The record of a fit run against this profile: same origin, and every value it adopted is in the profile
     unchanged and listed in `fitted.keys` (so a hand-edited value, a relabelled origin or a key dropped from the list
@@ -906,7 +930,53 @@ def _fitted_record_problems(
         if exists:
             present[key] = got
     problems.extend(record_value_problems(values, present, keys, all_keys, inherited))
+    if origin == "dev" and adopted_only:
+        info = record.get("info")
+        fingerprints = info.get("gold_fingerprints") if isinstance(info, dict) else None
+        fit_hash = record.get("config_hash")
+        try:
+            if report_file is None:
+                raise OSError("report path is missing")
+            report_lines = report_file.read_text(encoding="utf-8").splitlines()
+            profile_line = next((line for line in report_lines if line.startswith("- Profile hash: ")), "")
+            gold_line = next(
+                (line for line in report_lines if line.startswith("- Gold fingerprint(s): ")), ""
+            )
+            if (
+                not isinstance(fit_hash, str)
+                or not re.fullmatch(r"sha256:[0-9a-f]{64}", fit_hash)
+                or (f"`{fit_hash}`" not in profile_line)
+            ):
+                problems.append("dev evidence report does not match the fit record profile hash")
+            if not (
+                isinstance(fingerprints, list)
+                and fingerprints
+                and all(
+                    isinstance(d, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", d) and f"`{d}`" in gold_line
+                    for d in fingerprints
+                )
+                and set(fingerprints) == set(re.findall(r"sha256:[0-9a-f]{64}", gold_line))
+            ):
+                problems.append("dev evidence report does not match the fit record gold provenance")
+        except (OSError, UnicodeDecodeError) as exc:
+            problems.append(f"dev evidence report cannot be read: {exc}")
     if origin == "production":
+        from .load import production_fit_profile_hash
+
+        profile_hash = record.get("production_profile_hash")
+        overlay_hash = record.get("production_overlay_hash")
+        if (
+            not isinstance(profile_hash, str)
+            or not re.fullmatch(r"sha256:[0-9a-f]{64}", profile_hash)
+            or not isinstance(overlay_hash, str)
+            or not re.fullmatch(r"sha256:[0-9a-f]{64}", overlay_hash)
+            or production_fit_profile_hash(v)
+            not in ((profile_hash,) if require_profile_binding else (profile_hash, overlay_hash))
+        ):
+            problems.append(
+                "production fit record profile hash is missing or does not match the profile inputs; "
+                "clear the generated region below the fit overlay marker and rerun the production fit"
+            )
         info = record.get("info")
         digests = info.get("production_provenance_digests") if isinstance(info, dict) else None
         if not (
@@ -921,10 +991,24 @@ def _fitted_record_problems(
             if report_file is None:
                 raise OSError("report path is missing")
             with report_file.open("rb") as handle:
-                actual = "sha256:" + hashlib.file_digest(handle, "sha256").hexdigest()
+                report_bytes = handle.read()
+            actual = "sha256:" + hashlib.sha256(report_bytes).hexdigest()
             if not isinstance(expected, str) or expected != actual:
                 problems.append("production evidence report SHA-256 does not match its fit record")
-        except OSError as exc:
+            else:
+                report_lines = report_bytes.decode("utf-8").splitlines()
+                binding = "- Production profile input hash: " + str(record.get("production_profile_hash"))
+                overlay_binding = "- Production overlay input hash: " + str(
+                    record.get("production_overlay_hash")
+                )
+                digest_line = "- Production provenance digests: " + ", ".join(digests or [])
+                if (
+                    binding not in report_lines
+                    or overlay_binding not in report_lines
+                    or digest_line not in report_lines
+                ):
+                    problems.append("production report does not bind its profile hash and provenance digests")
+        except (OSError, UnicodeDecodeError, TypeError) as exc:
             problems.append(f"production evidence report cannot be hashed: {exc}")
     if adopted_only or origin == "production":
         problems.extend(_status_problems(record, [k for k in keys if isinstance(k, str)]))
@@ -1071,11 +1155,9 @@ def _dedup_binding_problem(v: dict[str, Any], record: dict[str, Any], dependent:
 
 
 def _fitted_key_problem(v: dict[str, Any], dotted: str) -> str | None:
-    cur: Any = v
-    for part in dotted.split("."):
-        if not isinstance(cur, dict) or part not in cur:
-            return "names no key of this profile"
-        cur = cur[part]
+    exists, cur = _value_at(v, dotted)
+    if not exists:
+        return "names no key of this profile"
     if cur is INVALID:
         return None  # the schema check reports it
     if isinstance(cur, Sentinel):
@@ -1169,32 +1251,35 @@ def _fitted(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
 
 @rule(
     "fit_value_provenance",
-    "a purpose-production profile types no value for a key its chain root holds as a fit-written sentinel (fit_from_gt, fit_from_audit) unless the key is listed in `fitted.keys` (so its fit record is checked) or is an operating point; the fit's start inputs (enums.FIT_START_INPUTS) are the user's and stay typeable (T-RESID, T-DEVPROV Q3, R-004)",
+    "a production profile binds each concrete fit-written value to a checked fit record or a recorded operating point; schema-marked fit inputs are user choices (R-004)",
 )
 def _fit_value_provenance(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
-    named = ctx.root_fit_sentinels
+    named = ctx.fit_capable_names
     if not named or v.get("purpose") != "production":
         return
     block, fit = v.get("fitted"), v.get("fit")
     listed = block.get("keys") if isinstance(block, dict) else None
-    points = fit.get("operating_points") if isinstance(fit, dict) else None
     bound = {k for k in listed if isinstance(k, str)} if isinstance(listed, list) else set()
+    points = fit.get("operating_points") if isinstance(fit, dict) else None
     for entry in points if isinstance(points, list) else []:
         keys = entry.get("keys") if isinstance(entry, dict) else None
         if isinstance(keys, list):
             bound.update(k for k in keys if isinstance(k, str))
     for key, sentinel in sorted(named.items()):
-        if key in bound or key in FIT_START_INPUTS:
+        if key in bound:
             continue
-        exists, got = _value_at(v, key)
+        exists, got = (
+            (key in ctx.fit_capable_values, ctx.fit_capable_values.get(key))
+            if ctx.fit_capable_values is not None
+            else _value_at(v, key)
+        )
         if exists and got is not INVALID and not isinstance(got, Sentinel):
             _err(
                 ctx,
                 "cross",
                 key,
-                f"a purpose-production profile types {got!r} for a key the root profile leaves to the fit ({sentinel}): "
-                "bind it with `fitted` (a fit record checked by the loader) or name it in `fit.operating_points`, never "
-                "copy a fitted value by hand (R-004)",
+                f"the profile types {got!r} for a fit-capable key ({sentinel}): "
+                "bind it with `fitted` to a checked fit record (R-004)",
             )
 
 
@@ -1385,19 +1470,20 @@ def _evidence_problems(
     all_keys: list[Any] | None = None,
     inherited: Mapping[str, Any] | None = None,
     adopted_only: bool = False,
+    require_profile_binding: bool = False,
 ) -> list[str]:
     """Problems of one cited evidence report: it exists, and its fit record agrees with the profile for `keys`."""
     if not (isinstance(rel, str) and not P.has_parent_segment(rel) and not P.looks_absolute(rel)):
         return []  # the schema check reports it
+    if not fspath.is_under(fspath.resolve(root / rel), fspath.resolve(root)):
+        return [f"the evidence report {rel!r} resolves outside the project root"]
     if not (root / rel).is_file():
         return [f"the evidence report {rel!r} does not exist (R-004)"]
-    if origin == "production" and not fspath.is_under(fspath.resolve(root / rel), fspath.resolve(root)):
-        return [f"the production evidence report {rel!r} resolves outside the project root"]
     record_file = (root / rel).with_name(FIT_RECORD)
-    if origin == "production" and not fspath.is_under(fspath.resolve(record_file), fspath.resolve(root)):
-        return [f"the production fit record beside {rel!r} resolves outside the project root"]
+    if not fspath.is_under(fspath.resolve(record_file), fspath.resolve(root)):
+        return [f"the fit record beside {rel!r} resolves outside the project root"]
     return _fitted_record_problems(
-        v, origin, keys, record_file, all_keys, inherited, adopted_only, root / rel
+        v, origin, keys, record_file, all_keys, inherited, adopted_only, root / rel, require_profile_binding
     )
 
 
@@ -1436,6 +1522,7 @@ def _fitted_records(
             keys,
             ctx.inherited,
             adopted_only,
+            ctx.profile_mode is not None,
         ):
             _err(ctx, "cross", f"fitted.records[{i}].evidence", problem)
 

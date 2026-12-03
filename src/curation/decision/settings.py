@@ -69,7 +69,7 @@ class DecisionSettings:
     chunk_set: str | None  # vlm.stage.chunk_set: the S7 chunk set S8 reads (None: the unnamed `vlm/N` layout)
     verdict_schema: str
     config_hash: str  # of the whole profile (written to every decision)
-    stage_hash: str  # of the keys S8 reads and of the policy version
+    stage_hash: str  # S8 inputs and policy version; production also binds the full profile hash
     # T-032 (decision 461): `decision.probe` (uses B and C); None while `concepts.probe.enabled` is false or every cut
     # holds its sentinel. Fitted cuts enter `stage_hash_input("S8")` through their read rule, with the probe salt
     probe: DecisionProbe | None = None
@@ -147,6 +147,9 @@ class DecisionSettings:
         # keys do not show, so the probe salt joins the hash only then; an off or inert probe keeps the hash bytes of
         # `e1300ca5` (its keys leave the S8 view through `profile.config.hashed_values`)
         salt = POLICY_SALT if probe is None else POLICY_SALT + b"\0" + PROBE_POLICY_SALT
+        if values.get("purpose") == "production":
+            # Production decisions must never resume a shard written under another full profile.
+            salt += b"\0production-profile\0" + config_hash.encode("utf-8")
         stage_hash = "sha256:" + hashlib.sha256(salt + b"\0" + stage_input).hexdigest()
         return cls(
             probe=probe,

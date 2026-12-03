@@ -247,7 +247,7 @@ def test_a_sentinel_is_rejected_by_the_schema_where_a_key_does_not_list_it(ready
 def test_every_override_the_loader_accepts_is_valid_for_the_schema(
     root: Path, ready: dict[str, Any], path: str, value: Any
 ) -> None:
-    _prepare_override(ready, path, value)
+    _prepare_override(ready, path, value, root)
     set_path(ready, path, value)
     assert problems_of(root, ready) == []
     errors = [e.message for e in validator("profile.v0").iter_errors(ready)]
@@ -315,20 +315,25 @@ def root_factory(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, dict[s
 # --- decision and manifest rows ----------------------------------------------------------------------------
 
 DECISION = {
-    "source_id": "dataset",
-    "relative_path": "Áo bà ba/1.jpg",
+    "occurrence_id": {"source_id": "dataset", "relative_path": "Áo bà ba/1.jpg"},
     "run_id": "run-1",
+    "content_id": None,
+    "cluster_id": None,
     "outcome": "keep",
     "tags": ["Áo bà ba"],
     "flags": ["blur"],
     "reasons": ["LOW_QUALITY"],
+    "model_ids": [],
+    "generated_tags": [],
     "config_hash": "sha256:" + "a" * 64,
+    "stage_hash": "sha256:" + "b" * 64,
 }
 MANIFEST = {
     "relative_path": "Áo bà ba/1.jpg",
     "remove": False,
     "tags": ["Áo bà ba", "Nón lá"],
     "uncertain": False,  # T-NOREVIEW: always written
+    "generated_tags": [],
 }
 
 
@@ -341,15 +346,15 @@ def test_decision_rows_validate() -> None:
         ("reasons", ["NOPE"]),
         ("config_hash", "md5:abc"),
         ("tags", "a,b"),
-        ("source_id", ""),
-        ("relative_path", ""),
+        ("occurrence_id", {"source_id": "", "relative_path": "a.jpg"}),
+        ("occurrence_id", {"source_id": "dataset", "relative_path": ""}),
     ]:
         assert not check.is_valid({**DECISION, key: bad}), key
     assert not check.is_valid({**DECISION, "extra": 1})
     assert not check.is_valid({k: v for k, v in DECISION.items() if k != "reasons"})
 
 
-def test_manifest_rows_validate_with_the_three_required_columns_and_the_optional_ones() -> None:
+def test_manifest_rows_validate_with_required_and_optional_columns() -> None:
     check = validator("manifest.v0")
     assert check.is_valid(MANIFEST)
     assert check.is_valid(

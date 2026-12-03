@@ -273,10 +273,7 @@ def test_a_production_profile_that_copies_a_fitted_value_by_hand_is_refused(
         name="copied.yaml",
     )
     text = refusal(project, copied)
-    assert (
-        "filters.min_side.flag_below" in text
-        and "types 200 for a key the root profile leaves to the fit" in text
-    )
+    assert "filters.min_side.flag_below" in text and "types 200 for a fit-capable key (fit_from_gt)" in text
 
 
 def test_origin_production_requires_bound_production_evidence(project: Path, unfitted: Path) -> None:

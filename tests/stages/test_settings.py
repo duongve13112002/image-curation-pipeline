@@ -302,6 +302,7 @@ def test_example_profile_values_and_refused_sentinels(tmp_path: Path) -> None:
     ).as_posix()  # outside the project: apply roots may not sit inside an input root
     text = (REPO / "configs" / "curation.example.yaml").read_text(encoding="utf-8")
     for old, new in (
+        ("purpose: production", "purpose: smoke"),
         ("thumb_long_side: fit_from_bench", "thumb_long_side: 640"),
         ("thumb_jpeg_quality: fit_from_bench", "thumb_jpeg_quality: 95"),
         ("working_size_long_side: fit_from_gt", "working_size_long_side: 512"),

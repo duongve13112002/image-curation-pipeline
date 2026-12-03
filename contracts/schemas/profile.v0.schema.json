@@ -284,7 +284,10 @@
           }
         },
         "cpu_workers": {
-          "anyOf": [{"anyOf": [{"enum": ["auto"]}, {"type": "integer", "minimum": 1}]}, {"enum": ["fit_from_bench"]}]
+          "anyOf": [
+            {"anyOf": [{"enum": ["auto"], "x-fit-input": true}, {"type": "integer", "minimum": 1}]},
+            {"enum": ["fit_from_bench"]}
+          ]
         },
         "parallel_stages": {"type": "boolean"},
         "resume": {"type": "boolean"},
@@ -490,7 +493,7 @@
         "decode_fallbacks": {"type": "array", "items": {"enum": ["vips", "opencv"]}, "uniqueItems": true},
         "animated_formats": {"type": "array", "items": {"enum": ["gif", "apng", "webp"]}, "minItems": 1, "uniqueItems": true},
         "other_multi_frame": {"type": "string", "minLength": 1},
-        "min_side_px": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["fit_from_gt"]}]},
+        "min_side_px": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["fit_from_gt"]}], "x-fit-input": true},
         "decode_time_limit_s": {"type": "number", "exclusiveMinimum": 0},
         "worker_start_timeout_s": {"type": "number", "exclusiveMinimum": 0},
         "max_file_bytes": {"type": "integer", "minimum": 1}
@@ -701,7 +704,7 @@
           "required": ["candidates", "chosen"],
           "properties": {
             "candidates": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "uniqueItems": true},
-            "chosen": {"anyOf": [{"type": "string", "minLength": 1}, {"enum": ["fit_from_gt"]}]}
+            "chosen": {"anyOf": [{"type": "string", "minLength": 1}, {"enum": ["fit_from_gt"]}], "x-fit-input": true}
           }
         },
         "concept_queries": {
@@ -710,7 +713,7 @@
           "minItems": 1,
           "uniqueItems": true
         },
-        "query_pooling": {"anyOf": [{"enum": ["max", "mean"]}, {"enum": ["fit_from_gt"]}]},
+        "query_pooling": {"anyOf": [{"enum": ["max", "mean"]}, {"enum": ["fit_from_gt"]}], "x-fit-input": true},
         "query_instruction": {"anyOf": [{"type": "string", "minLength": 1}, {"type": "null"}]},
         "bakeoff": {
           "type": "object",
@@ -1520,7 +1523,10 @@
         "candidate_p_min": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]},
         "candidate_recall_target": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
         "candidate_strong_p_min": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]},
-        "precision_target": {"anyOf": [{"type": "number", "exclusiveMinimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]},
+        "precision_target": {
+          "anyOf": [{"type": "number", "exclusiveMinimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}],
+          "x-fit-input": true
+        },
         "keyword_present_p_min": {"anyOf": [{"type": "number", "minimum": 0, "maximum": 1}, {"enum": ["fit_from_gt"]}]},
         "probe": {
           "type": "object",
@@ -3327,7 +3333,7 @@
     },
     {
       "id": "fit_value_provenance",
-      "rule": "a purpose-production profile types no value for a key its chain root holds as a fit-written sentinel (fit_from_gt, fit_from_audit) unless the key is listed in `fitted.keys` (so its fit record is checked) or is an operating point; the fit's start inputs (enums.FIT_START_INPUTS) are the user's and stay typeable (T-RESID, T-DEVPROV Q3, R-004)"
+      "rule": "a production profile binds each concrete fit-written value to a checked fit record or a recorded operating point; schema-marked fit inputs are user choices (R-004)"
     },
     {
       "id": "dedup_search_limits",

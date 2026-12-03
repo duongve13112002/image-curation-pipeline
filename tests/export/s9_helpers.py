@@ -36,11 +36,11 @@ def export_values(**changes: Any) -> dict[str, Any]:
         for part in head:
             cur = cur[part]
         cur[last] = value
-    return {"export": block}
+    return {"purpose": "production", "export": block}
 
 
 def export_settings(**changes: Any) -> ExportSettings:
-    return ExportSettings.from_values(export_values(**changes))
+    return ExportSettings.from_values(export_values(**changes), config_hash="sha256:cfg")
 
 
 def decision_row(

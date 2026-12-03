@@ -14,7 +14,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from .problems import Ctx, PathUse
-from .sentinels import SENTINEL_NAMES, Sentinel
+from .sentinels import FIT_SENTINELS, SENTINEL_NAMES, Sentinel
 from .yamlio import (
     NULL_TEXTS,
     MapNode,
@@ -72,11 +72,14 @@ class Spec:
     sentinels: tuple[str, ...] = ()
     nullable: bool = False
     doc: str = ""
+    fit_input: bool = False
 
     def __post_init__(self) -> None:
         unknown = set(self.sentinels) - set(SENTINEL_NAMES)
         if unknown:
             raise ValueError(f"unknown sentinel names {sorted(unknown)}")
+        if self.fit_input and not set(self.sentinels) & FIT_SENTINELS and not isinstance(self, Enum):
+            raise ValueError("a fit input must permit a fit sentinel")
 
     # -- validation -------------------------------------------------------------------------------
     def check(self, node: Node, path: str, ctx: Ctx) -> Any:
@@ -144,7 +147,10 @@ class Spec:
             alts.append({"type": "null"})
         if self.sentinels:
             alts.append({"enum": list(self.sentinels)})
-        return body if len(alts) == 1 else {"anyOf": alts}
+        result = body if len(alts) == 1 else {"anyOf": alts}
+        if self.fit_input:
+            result["x-fit-input"] = True
+        return result
 
 
 @dataclass(frozen=True, kw_only=True)

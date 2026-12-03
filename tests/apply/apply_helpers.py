@@ -107,6 +107,7 @@ def write_inputs(root: Path) -> None:
 def apply_values(root: Path, **changes: Any) -> dict[str, Any]:
     """Every key `ApplySettings` reads, with dotted `changes` (`apply.mode="move"`)."""
     values: dict[str, Any] = {
+        "purpose": "smoke",
         "apply": {
             "mode": "copy",
             "output_root": str(root / "out"),
@@ -184,7 +185,8 @@ def make_world(
     assert run_decisions(store, s8, w, run_id="r1").status == "done"
     summary = run_export(
         store,
-        export_settings or ExportSettings.from_values({"export": export or export_block()}),
+        export_settings
+        or ExportSettings.from_values({"purpose": "smoke", "export": export or export_block()}),
         s8,
         w,
         run_id="r1",

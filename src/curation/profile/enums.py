@@ -192,15 +192,6 @@ VLM_CUT_KEYS: tuple[str, ...] = (
 )
 # protocol-bound: a fit record's `info` member {artifact name: canonical-body sha256 it wrote or froze}
 CALIBRATOR_ARTIFACTS = "calibrator_artifacts"
-# protocol-bound (T-RESID, PM decision pending user review): the keys the chain root holds as a fit-written sentinel but
-# that the fit mode only READS, never adopts (grep of `src/curation/fit/` finds no result that adopts them): the user's
-# start choices. A production profile may type them; every other fit-written key needs `fitted` or an operating point
-# (rules.py `fit_value_provenance`).
-FIT_START_INPUTS: tuple[str, ...] = (
-    "integrity.min_side_px",
-    "embedding.main_model.chosen",
-    "router.precision_target",
-)
 # protocol-bound: adapters whose `input` block carries `max_pixels` and `system_prompt` (required there, refused elsewhere)
 GPU_PROMPTED_ADAPTERS: tuple[str, ...] = ("qwen3vl_embedding_vision", "qwen3vl_embedding_text")
 # protocol-bound (T-008c): the onnxruntime execution providers the adapter `onnx_detector` can request; the profile

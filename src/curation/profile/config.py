@@ -273,6 +273,25 @@ class Config:
                     _mark(self.origins.get(SCHEDULE_PATH)),
                 )
             )
+        fitted = self.values.get("fitted")
+        if isinstance(fitted, Mapping) and fitted.get("origin") == "production":
+            from .rules import _evidence_problems
+
+            values = thaw(self.values)
+            block = values["fitted"]
+            keys = block.get("keys", [])
+            for index, record in enumerate(block.get("records", [])):
+                for message in _evidence_problems(
+                    values,
+                    "production",
+                    record.get("keys", []),
+                    project_root,
+                    record.get("evidence"),
+                    keys,
+                    require_profile_binding=True,
+                ):
+                    if "profile hash" in message:
+                        problems.append(Problem("cross", f"fitted.records[{index}].evidence", message))
         for ref in reads.refusals(self.values, mode):
             hint = SENTINEL_HINTS[ref.sentinel]
             note = f" [{ref.pending}]" if ref.pending else ""
@@ -301,7 +320,13 @@ class Config:
             if (
                 isinstance(out, Mapping)
                 and out.get("format") != "none"
-                and stages & reads.readers(f"vlm.roles.{name}.output.schema_id", self.values)
+                and (
+                    (mode == reads.TREE_MODE and name == reads.get_path(self.values, "concepts.tree.role"))
+                    or (
+                        mode != reads.TREE_MODE
+                        and stages & reads.readers(f"vlm.roles.{name}.output.schema_id", self.values)
+                    )
+                )
             ):
                 refs.append(f"vlm.roles.{name}.output.schema_id")
         problems: list[Problem] = []

@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -127,6 +128,8 @@ def render_markdown(
     info: Mapping[str, Any],
     overlay: str,
     bulk: str,
+    production_profile_hash: str | None = None,
+    production_overlay_hash: str | None = None,
 ) -> str:
     silver = info.get("silver")
     labelled = info.get("label_sources")  # T-SYNTH: present only when the profile has `fit.label_sources`
@@ -158,6 +161,10 @@ def render_markdown(
             "Fits on attested production-origin labels; fitted on `dev`, confirmed on `test`; origin `production`."
         )
         out.append("- Production provenance digests: " + ", ".join(info["production_provenance_digests"]))
+        if production_profile_hash is not None:
+            out.append("- Production profile input hash: " + production_profile_hash)
+        if production_overlay_hash is not None:
+            out.append("- Production overlay input hash: " + production_overlay_hash)
     if isinstance(
         silver, Mapping
     ):  # T-022a piece 2: who wrote the labels, and why that teacher counts (R-007)
@@ -357,9 +364,29 @@ def write_report(
     overlay: str,
     bulk: str,
     origin: str = ORIGIN,
+    production_profile_hash: str | None = None,
+    production_overlay_hash: str | None = None,
 ) -> list[Path]:
     """Write the evidence files into `directory` and the bulky tables into `bulk_directory`; returns the paths
     written (the markdown report first). `overlay` and `bulk` are the project-relative texts the report prints."""
+    if origin == "production":
+        digests = info.get("production_provenance_digests")
+        hashes = (production_profile_hash, production_overlay_hash)
+        if not all(
+            isinstance(value, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", value) for value in hashes
+        ):
+            raise FitConfigError("production fit evidence requires profile and overlay input hashes")
+        if not (
+            isinstance(digests, list)
+            and digests
+            and all(
+                isinstance(value, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", value) for value in digests
+            )
+            and digests == sorted(set(digests))
+        ):
+            raise FitConfigError(
+                "production fit evidence requires sorted unique production provenance digests"
+            )
     written: list[Path] = []
     # only the leftovers of a crashed write go before the new files exist; the record of a rerun is never deleted, it is
     # replaced (T-FLAKE-FIT round 2: a reader, a copy or a crash between a delete and the write saw no record)
@@ -376,6 +403,8 @@ def write_report(
         info=info,
         overlay=overlay,
         bulk=bulk,
+        production_profile_hash=production_profile_hash,
+        production_overlay_hash=production_overlay_hash,
     ).encode("utf-8")
     adopted: dict[str, Any] = {}
     for r in results:
@@ -404,6 +433,8 @@ def write_report(
         "results": [r.to_json() for r in results],
     }
     if origin == "production":
+        summary["production_profile_hash"] = production_profile_hash
+        summary["production_overlay_hash"] = production_overlay_hash
         summary["report_sha256"] = "sha256:" + hashlib.sha256(md_bytes).hexdigest()
     if (
         dedup_model is not None

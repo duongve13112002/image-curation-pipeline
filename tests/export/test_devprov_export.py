@@ -4,15 +4,21 @@ manifest's schema metadata; a profile without the block gives the same settings 
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from s8_helpers import settings, world
+import pyarrow as pa
+import pytest
+from s8_helpers import STAGE_INPUT, settings, world
+from s8_helpers import values as decision_values
 from s9_helpers import export_values
 
-from curation.decision import run_decisions
-from curation.export import ExportSettings, read_manifest, run_export
-from curation.export.settings import PROVENANCE_KEY
+from curation.decision import DecisionSettings, run_decisions
+from curation.decision.run import replay_decisions
+from curation.export import ExportConfigError, ExportSettings, read_manifest, run_export
+from curation.export.errors import ExportPublishError
+from curation.export.settings import PROVENANCE_KEY, PURPOSE_KEY
 from stage_helpers import open_store
 
 S8 = settings()
@@ -47,13 +53,17 @@ def test_provenance_is_bound_only_when_production_use_is_declared() -> None:
 
 
 def _run(
-    root: Path, fitted: dict[str, Any] | None, fmt: str
+    root: Path, fitted: dict[str, Any] | None, fmt: str, purpose: str | None = None
 ) -> tuple[dict[str, Any], dict[bytes, bytes], list[str]]:
     store, w = open_store(root), world()
     w.vlm = [dict(r, warnings=[]) for r in w.vlm]
     assert run_decisions(store, S8, w, run_id="r1").status == "done"
     values = _values(fitted, format=fmt)
-    summary = run_export(store, ExportSettings.from_values(values), S8, w, run_id="r1")
+    if purpose is not None:
+        values["purpose"] = purpose
+    summary = run_export(
+        store, ExportSettings.from_values(values, config_hash=S8.config_hash), S8, w, run_id="r1"
+    )
     assert summary.status == "done", summary.text()
     ext = "parquet" if fmt == "parquet" else "arrow"
     table = read_manifest(root / "data" / f"exports/r1/a/manifest.{ext}")
@@ -76,3 +86,82 @@ def test_the_arrow_manifest_carries_it_too(root: Path) -> None:
 def test_without_the_block_the_report_and_manifest_have_no_such_key(root: Path) -> None:
     report, meta, _ = _run(root, None, "parquet")
     assert PROVENANCE_KEY not in report and PROVENANCE_KEY.encode() not in meta
+
+
+def test_smoke_purpose_is_bound_to_the_manifest_and_report(root: Path) -> None:
+    report, meta, _ = _run(root, None, "parquet", purpose="smoke")
+    assert report[PURPOSE_KEY] == "smoke"
+    assert meta[PURPOSE_KEY.encode()] == b"smoke"
+    smoke = _values(None)
+    smoke["purpose"] = "smoke"
+    production = {**smoke, "purpose": "production"}
+    assert ExportSettings.from_values(smoke).stage_hash != ExportSettings.from_values(production).stage_hash
+
+
+def test_production_export_refuses_smoke_profile_decisions(root: Path) -> None:
+    store, inputs = open_store(root), world()
+    assert run_decisions(store, S8, inputs, run_id="smoke").status == "done"
+    production = _values(None)
+    production["purpose"] = "production"
+    production_hash = "sha256:" + "a" * 64
+    prod_settings = ExportSettings.from_values(production, config_hash=production_hash)
+    with pytest.raises(ExportConfigError, match="same profile"):
+        run_export(store, prod_settings, S8, inputs, run_id="production")
+    different_profile = replace(S8, config_hash=production_hash)
+    with pytest.raises(ExportPublishError, match="different profile"):
+        run_export(store, prod_settings, different_profile, inputs, run_id="production")
+
+
+def test_production_export_refuses_mixed_profile_rows_in_one_shard(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, inputs = open_store(root), world()
+    inputs.vlm = [dict(row, warnings=[]) for row in inputs.vlm]
+    assert run_decisions(store, S8, inputs, run_id="smoke").status == "done"
+    original = store.read_table
+
+    def mixed(state: Any, key: str) -> pa.Table:
+        table = original(state, key)
+        if key.endswith("decisions.parquet"):
+            foreign = table.slice(0, 1).set_column(
+                table.schema.get_field_index("config_hash"),
+                table.schema.field("config_hash"),
+                pa.array(["sha256:" + "f" * 64]),
+            )
+            table = pa.concat_tables([table, foreign])
+        return table
+
+    monkeypatch.setattr(store, "read_table", mixed)
+    production = _values(None)
+    production["purpose"] = "production"
+    settings = ExportSettings.from_values(production, config_hash=S8.config_hash)
+    with pytest.raises(ExportPublishError, match="different profile"):
+        run_export(store, settings, S8, inputs, run_id="production")
+
+
+def test_export_refuses_missing_purpose(root: Path) -> None:
+    values = _values(None)
+    del values["purpose"]
+    with pytest.raises(ExportConfigError, match="effective profile purpose"):
+        run_export(open_store(root), ExportSettings.from_values(values), S8, world(), run_id="r1")
+
+
+def test_production_decision_identity_changes_with_profile_hash() -> None:
+    production = {**decision_values(), "purpose": "production"}
+    first = DecisionSettings.from_values(production, config_hash="sha256:first", stage_input=STAGE_INPUT)
+    second = DecisionSettings.from_values(production, config_hash="sha256:second", stage_input=STAGE_INPUT)
+    assert first.stage_hash != second.stage_hash
+
+
+def test_decision_rows_match_with_serial_and_parallel_workers() -> None:
+    inputs = world()
+    serial = replay_decisions(replace(S8, workers=1), inputs, {"base": None})["base"]
+    parallel = replay_decisions(replace(S8, workers=2), inputs, {"base": None})["base"]
+
+    def encoded(table: pa.Table) -> bytes:
+        sink = pa.BufferOutputStream()
+        with pa.ipc.new_stream(sink, table.schema) as writer:
+            writer.write_table(table)
+        return sink.getvalue().to_pybytes()
+
+    assert encoded(serial) == encoded(parallel)

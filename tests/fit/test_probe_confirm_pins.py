@@ -21,6 +21,7 @@ from test_probe_fit import world
 
 import curation.fit.probe as fit_probe_module
 from curation.profile import Config, FrozenDict, load_profile, thaw
+from curation.profile.reads import stage_view
 
 REPO = Path(__file__).resolve().parents[2]
 E2E = "configs/curation.dev.e2elarge.yaml"
@@ -42,7 +43,8 @@ PIN_CALIBRATOR_POSIX = "sha256:602fbad4f7b333bb1b8149b15e0e7dc99ddc535ac587a088f
 # T-KWREFIT re-pin (was 4034b272... and c03998f3...): the new fit-only key `fit.vlm_label_exclusions` moves the whole-profile
 # hash and the FIT stage view; the same profile with only that key removed gives the old values (.tmp/T-KWREFIT/pins.py)
 PIN_CONFIG_HASH = "sha256:272a3a6b47438a1f9f61dfdd105323af7478218f277d6deb540b7aac7babea91"
-PIN_STAGE_INPUTS = "sha256:44bc019e558ef2ceb8394e06b9eb6e63c31e3b49874d63756897bd0206219595"
+# T-AF-06: disabled context generator inputs no longer belong to S3.
+PIN_STAGE_INPUTS = "sha256:caf2bc84639636c66004823adf23fb10dd6edf73105256a41fbc415963137af7"
 
 
 def _sha(data: bytes) -> str:
@@ -137,4 +139,7 @@ def test_legacy_precision_fit_bytes_are_pinned(tmp_path: Path, monkeypatch: pyte
 
 def test_probe_on_profile_identity_is_pinned() -> None:
     config = probe_on()
+    assert "input.folder_mode.create_context.max_calls" not in stage_view(config.values, "S3")
+    enabled = _with(config, input__folder_mode__create_context__enabled=True)
+    assert "input.folder_mode.create_context.max_calls" in stage_view(enabled.values, "S3")
     assert (config.config_hash(), stage_inputs_digest(config)) == (PIN_CONFIG_HASH, PIN_STAGE_INPUTS)

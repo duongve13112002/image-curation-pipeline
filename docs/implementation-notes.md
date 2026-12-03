@@ -2,6 +2,12 @@
 
 Decisions, deviations, assumptions, tradeoffs, rejected alternatives and risks, with links (AGENTS.md section 9). A proposal here is never an approval.
 
+## T-AF-06: production fit evidence (R-004, R-030, R-031)
+
+Effective production profiles require evidence for schema-declared fit-written fields, including fields in named maps and lists, irrespective of inheritance depth. Smoke children of production templates remain smoke. Benchmark and pilot producers do not yet write the machine-readable record checked by the loader (`docs/run-guide.md`, server benchmarks); producer integration remains open.
+
+The schema's `fit_input` marker (exported as `x-fit-input`) declares user choices and the automatic worker strategy; the loader and fit overlay derive their inventory from the same declaration. This replaces the separate hand-maintained exception list. `embedding.query_pooling` is a provisional user choice between the two supported retrieval forms, not an adopted fit result.
+
 ## T-AF-01: mixed-version custody (R-030, R-031)
 
 Old readers refuse extended v3 claims, and new readers refuse the earlier v3 format without gate identity. V1/v2 claims whose gate is outside the reader's legacy lookup are refused until the writer exits. These cases fail closed, so all processes should use the new version before sharing a data root. `test_claim_decode_rejects_wrong_field_count` covers field counts and `test_legacy_writer_gate_is_read_in_its_original_directory` covers the legacy gate; cross-version reader interoperability is not covered by these tests. The gate carries the holder PID and a per-gate token copied into the claim; `test_parent_gate_accepts_real_child_claim` covers a distinct worker PID and `test_v3_forged_gate_and_changed_identity_are_refused` covers mismatched identities. A self-reported canonical absolute `writer-fences` root can name any live matching gate on the node: a claim copying that gate's holder PID and token is admitted. The token detects mismatches, not forgery by someone who can write both records; the data root is the trust boundary.

@@ -20,11 +20,13 @@ from curation.profile.model import PROFILE_SPEC
 from curation.profile.spec import ListOf, MapOf, Obj, Spec
 from profile_helpers import (
     DEV_EXAMPLE,
+    EXAMPLE,
     del_path,
     get_path,
     has_problem,
     load_data,
     problems_of,
+    read_yaml,
     set_path,
     text_of,
     write_profile,
@@ -718,7 +720,15 @@ def _apply(data: dict[str, Any], path: str, value: Any) -> None:
         set_path(data, path, value)
 
 
-def _prepare_override(data: dict[str, Any], path: str, value: Any) -> None:
+def _prepare_override(data: dict[str, Any], path: str, value: Any, root: Path) -> None:
+    if path == "purpose" and value == "production":
+        from test_t_resid_hand_copy import _unfitted_example_values
+
+        original = copy.deepcopy(data)
+        _unfitted_example_values(data, read_yaml(root, EXAMPLE))
+        for point in data["fit"].get("operating_points", []):
+            for key in point["keys"]:
+                set_path(data, key, get_path(original, key))
     if path == "vlm.roles.scorer.mode":
         set_path(
             data, "vlm.roles.scorer.max_tokens", 1
@@ -739,7 +749,7 @@ def _prepare_override(data: dict[str, Any], path: str, value: Any) -> None:
 def test_a_non_default_value_is_accepted_and_reaches_the_config(
     root: Path, ready: dict[str, Any], path: str, value: Any
 ) -> None:
-    _prepare_override(ready, path, value)
+    _prepare_override(ready, path, value, root)
     set_path(ready, path, value)
     config = load_data(root, ready)
     got = get_path(thaw(config.values), path)

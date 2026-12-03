@@ -72,9 +72,9 @@ class Ctx:
     # the files of the chain, root-most first (T-DEVPROV); filled by the loader, None = unknown, which refuses a
     # `fitted.production_use` block because the chain cannot be checked
     fitted_chain: tuple[ChainFile, ...] | None = None
-    # {dotted key: sentinel name} of the fit-written sentinels the chain root holds (T-RESID); filled by the loader, None =
-    # unknown (a one-file profile has no root apart from itself), which skips the hand-copy rule
-    root_fit_sentinels: dict[str, str] | None = None
+    # Schema-derived fit-capable fields and their effective values; None means no validated profile was supplied.
+    fit_capable_names: dict[str, str] | None = None
+    fit_capable_values: dict[str, Any] | None = None
 
     def error(self, code: str, path: str, mark: Mark | None, message: str) -> None:
         self.problems.append(Problem(code, path, message, mark))

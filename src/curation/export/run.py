@@ -4,7 +4,7 @@ image; this stage writes tables and two small JSON documents.
 
 Storage (T-013 Q1 and Q2, decision 167):
 - One global shard (`export`, `all`) committed with `shard_writer`: `<source_id>/manifest.<parquet|arrow>` per configured
-  source and `report.json`. That commit is the resume truth: its stage hash is the `export` block (settings.py), its input
+  source and `report.json`. That commit is the resume truth: its stage hash includes export settings and purpose, its input
   digest binds every `decisions` shard read (id, attempt, stage hash, input digest, file checksums).
 - Then the committed files are published by byte copy (`Storage.open_writer`, atomic per file) to
   `exports/<run_id>/<source_id>/manifest.<ext>` and `exports/<run_id>/report.json`, each checked against the size and
@@ -37,7 +37,7 @@ from .adopted import REPORT_KEY, StageStates, provenance
 from .errors import ExportConfigError, ExportPublishError
 from .manifest import build_manifest
 from .report import build_report, report_bytes, report_text, source_report, warnings_of
-from .settings import PROVENANCE_KEY, ExportSettings
+from .settings import PROVENANCE_KEY, PURPOSE_KEY, ExportSettings
 
 # protocol-bound: stage, shard, file and key names (contracts/README.md#manifest-s9) and the pointer's layout name
 STAGE, SHARD = "export", "all"
@@ -128,6 +128,12 @@ def _build(
     loaded = store.map_reads(load, list(shards))
     by_source: dict[str, list[tuple[str, pa.Table]]] = {s.id: [] for s in dsettings.sources}
     for (ref, st), (dec, _c, _q) in zip(shards, loaded, strict=True):
+        if settings.purpose == "production" and any(
+            value != dsettings.config_hash for value in dec["config_hash"].to_pylist()
+        ):
+            raise ExportPublishError(
+                "production export refuses decisions from a different profile; rerun decide with this profile"
+            )
         if ref.source_id not in by_source:
             raise ExportPublishError(
                 f"decisions shard {st.shard} names source {ref.source_id!r}, not in input.sources"
@@ -141,9 +147,15 @@ def _build(
         manifest = build_manifest(
             s.id, [t for _, t in parts], settings, where=[k for k, _ in parts], scores=scores
         )
-        if settings.provenance is not None:  # schema metadata only: no column changes (T-DEVPROV)
+        if settings.provenance is not None or settings.purpose is not None:
             manifest = manifest.replace_schema_metadata(
-                {**(manifest.schema.metadata or {}), PROVENANCE_KEY.encode(): settings.provenance.encode()}
+                {
+                    **(manifest.schema.metadata or {}),
+                    **(
+                        {PROVENANCE_KEY.encode(): settings.provenance.encode()} if settings.provenance else {}
+                    ),
+                    **({PURPOSE_KEY.encode(): settings.purpose.encode()} if settings.purpose else {}),
+                }
             )
         cols = ("occurrence_id", "outcome", "reasons", "tags")
         decisions = (
@@ -172,6 +184,8 @@ def _build(
         adopted=adopted,
         provenance=settings.provenance,
     )
+    if settings.purpose is not None:
+        report[PURPOSE_KEY] = settings.purpose
     with store.shard_writer(STAGE, SHARD, settings.stage_hash, digest) as w:
         for sid, table in manifests.items():
             name = f"{validate_component(sid, what='source id')}/{settings.manifest_file}"
@@ -305,6 +319,12 @@ def run_export(
     decisions shards are current); a missing or stale shard makes S9 `not_run` with the reason, and nothing is written.
     `adopted` is given only when the profile lists stages in `runtime.adopt_stale_config`: the states of those stages'
     current shards, counted into the report key `adopted_stale_config` and bound into the input digest."""
+    if settings.purpose is None:
+        raise ExportConfigError("export requires the effective profile purpose")
+    if settings.purpose == "production" and (
+        settings.config_hash is None or settings.config_hash != dsettings.config_hash
+    ):
+        raise ExportConfigError("production export requires decision settings from the same profile")
     validate_component(run_id, what="run id")
     try:
         shards = committed_shards(store, dsettings, inputs)

@@ -1,7 +1,7 @@
 """Validated settings of stage S9 (docs/stages/S9-export.md). Every value comes from the `export` block of the profile; a
 missing, mistyped, unknown or sentinel value is refused with its dotted key (AGENTS.md section 5).
 
-The S9 stage hash covers the whole `export` block and the code version, nothing else (T-013 Q1, decision 167): the
+The S9 stage hash covers the `export` block, effective purpose, code version and applicable provenance: the
 decisions S9 reads are bound by the input digest, and through their own stage hash and input digest by
 every profile key and table S8 read. A storage, runtime or model key therefore never rebuilds the manifest."""
 
@@ -44,6 +44,7 @@ CODE_VERSION = b"export.v4"
 # protocol-bound: the key of the report and of the manifest's Parquet / Arrow schema metadata that names dev-tested values
 # (T-DEVPROV, decision 355); present only when the profile declares `fitted.production_use`
 PROVENANCE_KEY = "fitted_provenance"
+PURPOSE_KEY = "profile_purpose"  # protocol-bound: effective profile purpose in export artifacts
 _KEYS = frozenset({"format", "untagged_folder", "extra_columns", "remove"})
 _REMOVE_KEYS = frozenset({"outcomes", "no_match", "unresolved_review", "flags"})
 
@@ -64,6 +65,8 @@ class ExportSettings:
     # T-AESSCORE (decision 379): the `aesthetic_score` ranking column; None when the block is absent or disabled (the stage
     # hash, report and manifest bytes are then those of a profile without it)
     aesthetic: AestheticSettings | None = None
+    purpose: str | None = None
+    config_hash: str | None = None
 
     @property
     def manifest_file(self) -> str:
@@ -76,6 +79,8 @@ class ExportSettings:
         vector_settings: Mapping[str, Any] | None = None,
         model_ref: str | None = None,
         vlm_identity: Mapping[str, Any] | None = None,
+        *,
+        config_hash: str | None = None,
     ) -> ExportSettings:
         block = _block(values, "export", "export")
         _no_unknown(block, "export", _KEYS)
@@ -99,6 +104,11 @@ class ExportSettings:
         unresolved = _bool(remove, "export.remove", "unresolved_review")
         provenance = _provenance(values)
         bound = CODE_VERSION + b"\0" + canonical_bytes(block)
+        purpose = values.get("purpose")
+        if purpose is not None:
+            if purpose not in ("production", "smoke"):
+                raise ExportConfigError("purpose must be production or smoke")
+            bound += b"\0" + canonical_bytes({PURPOSE_KEY: purpose})
         if provenance is not None:  # bound only when present, so a profile without it keeps its stage hash
             bound += b"\0" + provenance.encode("utf-8")
         try:
@@ -119,6 +129,8 @@ class ExportSettings:
             stage_hash=stage_hash,
             provenance=provenance,
             aesthetic=aesthetic,
+            purpose=purpose,
+            config_hash=config_hash,
         )
 
     @classmethod
@@ -128,6 +140,20 @@ class ExportSettings:
         from curation.profile import thaw
 
         values = thaw(config.values)
+        fitted = values.get("fitted")
+        if (
+            values.get("purpose") == "production"
+            and isinstance(fitted, Mapping)
+            and fitted.get("origin") == "production"
+        ):
+            if project_root is None:
+                raise ExportConfigError(
+                    "production fitted export requires the project root for profile binding"
+                )
+            if any(
+                "profile hash" in problem.message for problem in config.check_mode("decide", project_root)
+            ):
+                raise ExportConfigError("production export evidence profile hash does not match the profile")
         block = values.get("aesthetic")
         enabled = isinstance(block, Mapping) and block.get("enabled") is True
         head = enabled and block.get("source") == "head"
@@ -144,6 +170,7 @@ class ExportSettings:
             identity_of(config, role, project_root)
             if isinstance(role, str) and role and project_root
             else None,
+            config_hash=config.config_hash(),
         )
 
 

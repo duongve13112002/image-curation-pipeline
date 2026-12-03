@@ -144,7 +144,12 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("input.folder_mode.keyword_compare.**", ("S0", "S3", "S8", "G")),
     ReadRule("input.folder_mode.csv_match.**", ("S3",)),
     ReadRule("input.folder_mode.precedence", ("S3", "G")),
-    ReadRule("input.folder_mode.create_context.**", ("S3",)),  # T-CTXGEN, decision 326
+    ReadRule("input.folder_mode.create_context.enabled", ("S3",)),
+    ReadRule(
+        "input.folder_mode.create_context.**",
+        ("S3",),
+        when=("input.folder_mode.create_context.enabled", True),
+    ),
     ReadRule("input.listing.**", ("S0",)),
     # paths, runtime
     ReadRule("paths.models_dir", ("S2", "S3")),
@@ -300,7 +305,11 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("vlm.roles.keyword_scorer.prompt_id", ("S8",)),
     ReadRule("vlm.roles.teacher.**", (ROLE_STAGE["teacher"],)),
     ReadRule("vlm.roles.relation_labeler.**", (ROLE_STAGE["relation_labeler"],)),
-    ReadRule("vlm.roles.context_writer.**", (ROLE_STAGE["context_writer"],)),
+    ReadRule(
+        "vlm.roles.context_writer.**",
+        (ROLE_STAGE["context_writer"],),
+        when=("input.folder_mode.create_context.enabled", True),
+    ),
     # review, decision, export, apply, ground truth
     ReadRule(
         "review.verdict_schema", ("RX", "RV", "S8")
@@ -435,7 +444,10 @@ def _bound_stages(norm_path: str, values: Mapping[str, Any]) -> set[str]:
     stages = {
         ROLE_STAGE[r]
         for r, body in roles.items()
-        if r in ROLE_STAGE and isinstance(body, Mapping) and role_backend_name(body) == name
+        if r in ROLE_STAGE
+        and isinstance(body, Mapping)
+        and role_backend_name(body) == name
+        and (r != "context_writer" or get_path(values, "input.folder_mode.create_context.enabled") is True)
     }
     own = aesthetic_role(values)  # the `aesthetic_vlm` stage reads the backend of its own role (S9)
     body = roles.get(own) if own is not None else None
@@ -534,11 +546,29 @@ def refusals(values: Mapping[str, Any], mode: str) -> list[Refusal]:
     for path, leaf in iter_leaves(values):
         if not isinstance(leaf, Sentinel):
             continue
+        tree_reader = False
+        if mode == TREE_MODE:
+            if path.startswith("input.folder_mode.create_context."):
+                continue
+            tree_role = get_path(values, "concepts.tree.role")
+            if isinstance(tree_role, str):
+                parts = normalize(path).split(".")
+                if len(parts) >= 3 and parts[:2] == ["vlm", "roles"] and parts[2] != tree_role:
+                    continue
+                if len(parts) >= 3 and parts[:2] == ["vlm", "roles"] and parts[2] == tree_role:
+                    tree_reader = True
+                if len(parts) >= 3 and parts[:2] in (["vlm", "backends"], ["vlm", "budget_calls"]):
+                    role = get_path(values, f"vlm.roles.{tree_role}")
+                    if isinstance(role, Mapping) and role_backend_name(role) != parts[2]:
+                        continue
+                    tree_reader = isinstance(role, Mapping)
         hit = [
             (rule, tuple(sorted(_stages_of(rule, path, values) & mode_stages)))
             for rule in matching_rules(path, values)
         ]
         hit = [(rule, st) for rule, st in hit if st]
+        if tree_reader:
+            hit.append((ReadRule(path, ("S3",)), ("S3",)))
         if not hit:
             continue
         if mode == "fit" and leaf.name in FIT_SENTINELS:

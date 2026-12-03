@@ -24,6 +24,8 @@ from curation.ground_truth.hooks import load_defect_rows
 from curation.ground_truth.keyword_agent_labels import read_keyword_labels
 from curation.ground_truth.silver import read_silver
 from curation.ground_truth.silver_agent_labels import read_agent_labels
+from curation.profile.config import Config
+from curation.profile.load import load_profile, production_fit_profile_hash
 from curation.profile.rules import FIT_RECORD_MAX_BYTES
 from curation.storage import Storage
 from curation.storage.keys import shard_id_for
@@ -455,21 +457,26 @@ def run_fit(
     production: bool = False,
 ) -> RunReport:
     production_digests: tuple[str, ...] = ()
+    production_overlay_hash: str | None = None
     if production:
         try:
             overlay.resolve().relative_to(project_root.resolve())
         except ValueError:
             raise FitError("production overlay resolves outside the project root") from None
         profile_values = getattr(config, "values", {})
-        if (
-            isinstance(profile_values, Mapping)
-            and profile_values
-            and profile_values.get("purpose") != "production"
-        ):
+        if not isinstance(profile_values, Mapping) or profile_values.get("purpose") != "production":
             raise FitError("production fit requires a production profile")
+        if isinstance(config, Config) and any(
+            "profile hash" in problem.message for problem in config.check_mode("fit", project_root)
+        ):
+            raise FitError("production fit evidence profile hash does not match the fit profile")
         fitted = profile_values.get("fitted") if isinstance(profile_values, Mapping) else None
         if isinstance(fitted, Mapping) and fitted.get("origin") != "production":
             raise FitError("production fit profile cannot inherit dev-fitted values")
+        target = load_profile(overlay, project_root=project_root)
+        if target.get("purpose") != "production":
+            raise FitError("production fit requires a production overlay")
+        production_overlay_hash = production_fit_profile_hash(target.values)
         check_production_evidence_target(project_root, settings.evidence_root, run_id)
         check_production_label_sources(
             silver_run=silver_run,
@@ -701,7 +708,15 @@ def run_fit(
             info=info,
             overlay=overlay_rel,
             bulk=bulk.relative_to(root).as_posix(),
-            **({"origin": "production"} if production else {}),
+            **(
+                {
+                    "origin": "production",
+                    "production_profile_hash": production_fit_profile_hash(config.values),
+                    "production_overlay_hash": production_overlay_hash,
+                }
+                if production
+                else {}
+            ),
         )
         values = write_overlay(
             overlay,

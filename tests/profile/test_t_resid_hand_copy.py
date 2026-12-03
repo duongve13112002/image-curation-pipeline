@@ -4,18 +4,29 @@ and a child built by `ready_data`."""
 
 from __future__ import annotations
 
+import copy
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from curation.profile import ProfileError, load_profile
-from curation.profile.enums import FIT_START_INPUTS
-from profile_helpers import ready_data, set_path, write_profile
+from profile_helpers import EXAMPLE, get_path, read_yaml, ready_data, set_path, write_profile
 
 FITTED_KEY = "filters.aspect.flag_above"
 TYPED = 3.0
-MESSAGE = r"types 3\.0 for a key the root profile leaves to the fit \(fit_from_gt\)"
+MESSAGE = r"types 3\.0 for a fit-capable key \(fit_from_gt\)"
+
+
+def _unfitted_example_values(data: dict[str, Any], example: dict[str, Any]) -> None:
+    """Keep unrelated example fit outputs unfitted in production test profiles."""
+    for name, value in example.items():
+        if name not in data:
+            continue
+        if isinstance(value, dict) and isinstance(data[name], dict):
+            _unfitted_example_values(data[name], value)
+        elif value in ("fit_from_gt", "fit_from_audit"):
+            data[name] = value
 
 
 def child_of_root(
@@ -28,6 +39,11 @@ def child_of_root(
 ) -> dict[str, Any]:
     """A root file holding `key` as a fit-written sentinel, and a child (purpose `purpose`) that types a value for it."""
     base = ready_data(root)
+    original = copy.deepcopy(base)
+    _unfitted_example_values(base, read_yaml(root, EXAMPLE))
+    for point in base["fit"].get("operating_points", []):
+        for point_key in point["keys"]:
+            set_path(base, point_key, get_path(original, point_key))
     set_path(base, key, sentinel)
     write_profile(root, base, "base.yaml")
     child: dict[str, Any] = {
@@ -52,9 +68,7 @@ def test_a_typed_value_over_a_root_sentinel_is_refused_in_a_production_profile(r
 
 def test_the_audit_sentinel_is_refused_too(root: Path) -> None:
     key = "dedup.near_dup.phash_hamming_max"
-    with pytest.raises(
-        ProfileError, match=r"types 6 for a key the root profile leaves to the fit \(fit_from_audit\)"
-    ):
+    with pytest.raises(ProfileError, match=r"types 6 for a fit-capable key \(fit_from_audit\)"):
         load(root, child_of_root(root, sentinel="fit_from_audit", key=key, value=6))
 
 
@@ -77,10 +91,11 @@ def test_a_bench_sentinel_is_not_a_fit_written_one(root: Path) -> None:
     assert load(root, child).get(FITTED_KEY) == TYPED
 
 
-def test_a_one_file_profile_has_no_root_apart_from_itself(root: Path) -> None:
+def test_a_one_file_production_profile_requires_fit_provenance(root: Path) -> None:
     data = ready_data(root)
     data["purpose"] = "production"
-    assert load(root, data, "single.yaml").get(FITTED_KEY) is not None
+    with pytest.raises(ProfileError, match="fit"):
+        load(root, data, "single.yaml")
 
 
 def test_a_fitted_key_list_binds_the_value_to_its_record(root: Path) -> None:
@@ -93,7 +108,7 @@ def test_a_fitted_key_list_binds_the_value_to_its_record(root: Path) -> None:
     }
     with pytest.raises(ProfileError) as caught:
         load(root, child)
-    assert not any("leaves to the fit" in p.message for p in caught.value.problems)
+    assert not any(p.path == FITTED_KEY and "fit-capable key" in p.message for p in caught.value.problems)
     assert any(p.path.startswith("fitted.") for p in caught.value.problems)
 
 
@@ -101,14 +116,22 @@ def test_an_operating_point_may_be_typed(root: Path) -> None:
     key = "concepts.health.min_coherence"
     child = child_of_root(root, key=key)
     child["fit"] = {
-        "operating_points": [{"keys": [key], "decision": 245, "source": "evidence/fit/x/fit_evidence.md"}]
+        "operating_points": [
+            {
+                "keys": [key, "concepts.health.coherence_rank_fraction"],
+                "decision": 245,
+                "source": "evidence/fit/x/fit_evidence.md",
+            }
+        ]
     }
     set_path(child, key, 0.9)
     config = load(root, child)
     assert config.get(key) == 0.9
 
 
-@pytest.mark.parametrize("key", FIT_START_INPUTS)
+@pytest.mark.parametrize(
+    "key", ("integrity.min_side_px", "embedding.main_model.chosen", "router.precision_target")
+)
 def test_the_start_inputs_stay_typeable(root: Path, key: str) -> None:
     """Non-default override for the exemption: each start input typed in a production child loads."""
     child = child_of_root(root, key=key)

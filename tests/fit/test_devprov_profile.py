@@ -178,6 +178,41 @@ def test_the_mirror_server_profile_loads_and_keeps_the_dev_origin(project: Path,
     assert {p.code for p in info.value.problems} <= {"status", "sentinel"}
 
 
+def test_decision_355_server_accepts_bound_dev_provenance(project: Path, devconfigs: Path) -> None:
+    config = load_profile(f"configs/{SERVER}", project_root=project)
+    block = thaw(config.values)["fitted"]
+    assert block["production_use"]["source_overlay"] == f"configs/{DEV}"
+    assert block["origin"] == "dev" and config.get("purpose") == "production"
+    assert config.config_hash().startswith("sha256:")
+    shutil.copy(devconfigs / DEV, devconfigs / "decision355-alt.yaml")
+    alternate = variant(
+        devconfigs, "decision355-server.yaml", (f"configs/{DEV}", "configs/decision355-alt.yaml")
+    )
+    assert load_profile(alternate, project_root=project).config_hash() != config.config_hash()
+
+
+@pytest.mark.parametrize(
+    "corruption", ["missing_provenance", "foreign_profile_hash", "extra_report_provenance"]
+)
+def test_decision_355_server_refuses_unbound_dev_evidence(
+    project: Path, devconfigs: Path, corruption: str
+) -> None:
+    record_path = project / REC / "t022b-A-fit-1" / "fit_result.json"
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    if corruption == "missing_provenance":
+        record["info"]["gold_fingerprints"] = []
+    elif corruption == "foreign_profile_hash":
+        record["config_hash"] = "sha256:" + "f" * 64
+    else:
+        report = record_path.with_name("fit_evidence.md")
+        text = report.read_text(encoding="utf-8")
+        text = text.replace("- Gold fingerprint(s): ", "- Gold fingerprint(s): `sha256:" + "e" * 64 + "`, ")
+        report.write_text(text, encoding="utf-8")
+    record_path.write_text(json.dumps(record), encoding="utf-8")
+    text = refusal(project, f"configs/{SERVER}")
+    assert "dev evidence report does not match the fit record" in text
+
+
 def real_deploy(project: Path) -> dict[str, Any]:
     values: dict[str, Any] = thaw(
         load_profile("configs/curation.server.deploy.example.yaml", project_root=project).values

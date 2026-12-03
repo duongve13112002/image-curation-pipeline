@@ -104,7 +104,7 @@ def vlm_block(root: Path, **changes: Any) -> dict[str, Any]:
 
 def vlm_settings(block: dict[str, Any], identity: dict[str, Any] | None = None) -> ExportSettings:
     return ExportSettings.from_values(
-        {"export": export_block(), "aesthetic": block}, None, None, identity or IDENT
+        {"purpose": "smoke", "export": export_block(), "aesthetic": block}, None, None, identity or IDENT
     )
 
 
@@ -209,7 +209,9 @@ def test_run_export_head_source_writes_the_column(root: Path) -> None:
         with store.shard_writer("gpu_pass", ref.shard_id, "sha256:s2", "d1") as writer:
             writer.write_parquet("embedding.parquet", table)
     block = {"enabled": True, "source": "head", "head": {"path": "h.parquet", "sha256": sha}}
-    on = ExportSettings.from_values({"export": export_block(), "aesthetic": block}, ACTIVE, MODEL_REF)
+    on = ExportSettings.from_values(
+        {"purpose": "smoke", "export": export_block(), "aesthetic": block}, ACTIVE, MODEL_REF
+    )
     assert run_export(store, on, S8, w, run_id="r1").status == "done"
     column = _column(_manifest(root))
     assert column["cats/1.jpg"] == pytest.approx(

@@ -448,7 +448,8 @@ def fit_written_sections(path: Path, project_root: Path) -> frozenset[str]:
     in the profile at the root of the `extends` chain. Derived from that profile, never listed here, so a new fitted key
     adds its section without an edit."""
     root = load_profile(_extends_root(path), project_root=project_root)
-    return frozenset(s.path.split(".")[0] for s in root.sentinels if s.name in FIT_WRITTEN_SENTINELS)
+    sections = {s.path.split(".")[0] for s in root.sentinels if s.name in FIT_WRITTEN_SENTINELS}
+    return frozenset(sections)
 
 
 def _dotted(node: Any, prefix: str) -> list[str]:
