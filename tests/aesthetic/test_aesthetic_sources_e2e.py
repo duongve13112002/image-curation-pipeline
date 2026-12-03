@@ -11,6 +11,7 @@ import hashlib
 import json
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -29,12 +30,17 @@ from curation.aesthetic import vlm as V
 from curation.aesthetic.settings import VlmRef
 from curation.aesthetic.vlm_stage import decision_items, run_aesthetic_vlm
 from curation.decision import run_decisions
+from curation.decision.inputs import ShardRef
 from curation.decision.run import committed_shards
+from curation.decode.digest import projected_digest
 from curation.export import ExportSettings, run_export
 from curation.export.errors import ExportConfigError
+from curation.gpu_pass import GpuPassSettings, stage_hash_of
+from curation.gpu_pass.plan import input_digest_of
 from curation.vlm.errors import BudgetExhausted
 from curation.vlm.stage_answers import Answer
 from curation.vlm.types import Outcome, StructuredAnswer, VlmRequest, VlmResult
+from gp_helpers import gp_values
 from stage_helpers import open_store
 
 REPO = Path(__file__).resolve().parents[2]
@@ -170,8 +176,42 @@ def expected_score(conf: dict[str, float]) -> float:
     return sum(conf[k] / total * s for k, s in zip("ABCD", LETTER_SCORES, strict=True))
 
 
-def _decided(root: Path) -> tuple[Any, Any, list[Any]]:
+def _decided(root: Path, *, with_decode: bool = False) -> tuple[Any, Any, list[Any]]:
     store, w = open_store(root), world()
+    paths = ("cats/1.jpg", "cats/2.jpg", "dogs/1.jpg", "dogs/2.jpg", "dogs/3.jpg", "free/1.jpg", "free/2.jpg")
+    ids = {
+        f"c{i}": "sha256:" + hashlib.sha256(b"img:" + path.encode()).hexdigest()
+        for i, path in enumerate(paths, 1)
+    }
+
+    def replace_ids(value: Any) -> Any:
+        if isinstance(value, str):
+            return ids.get(value, value)
+        if isinstance(value, list):
+            return [replace_ids(v) for v in value]
+        if isinstance(value, dict):
+            return {replace_ids(k): replace_ids(v) for k, v in value.items()}
+        return value
+
+    for data in w.data.values():
+        data.files = replace_ids(data.files)
+        data.features = replace_ids(data.features)
+    w.cluster_rows = replace_ids(w.cluster_rows)
+    w.flag_rows = replace_ids(w.flag_rows)
+    w.vlm = replace_ids(w.vlm)
+    w.routing_tables = [
+        pa.Table.from_pylist(replace_ids(t.to_pylist()), schema=t.schema) for t in w.routing_tables
+    ]
+    if with_decode:
+        refs = []
+        for ref in w.refs:
+            with store.shard_writer("decode", ref.shard_id, "decode-hash", "decode-input") as writer:
+                writer.write_parquet(
+                    "features.parquet", pa.table({"content_id": [], "thumb_shard": [], "thumb_offset": []})
+                )
+            state = store.read_state("decode", ref.shard_id)
+            refs.append(ShardRef(ref.source_id, ref.shard_id, state.attempt_id))
+        w.refs = refs
     w.vlm = [
         dict(r, warnings=[]) for r in w.vlm
     ]  # the double's `vlm_calls` rows carry the real table's warnings column
@@ -201,19 +241,28 @@ def _stage(store: Any, settings: ExportSettings, shards: list[Any], client: Doub
 
 # ---- end to end: the head source ---------------------------------------------------------------------------------------
 def test_run_export_head_source_writes_the_column(root: Path) -> None:
-    store, w, shards = _decided(root)
+    store, w, shards = _decided(root, with_decode=True)
     head_file = root / "h.parquet"
     sha = write_head(head_file, weights=[1.0, 2.0, 3.0], bias=0.25, binding=binding_of(ACTIVE))
     ids = [i.content_id for i in decision_items(store, shards)]
     vectors = {cid: np.array([i + 1.0, 0.0, 1.0], np.float32) for i, cid in enumerate(ids)}
     table = vectors_table(ids, np.stack([vectors[c] for c in ids]))
+    gpu_settings = GpuPassSettings.from_values(gp_values(root))
     for ref, _ in shards:  # the S2 shard of every decode shard (the double writes every id into each)
-        with store.shard_writer("gpu_pass", ref.shard_id, "sha256:s2", "d1") as writer:
+        decode = store.read_state("decode", ref.shard_id)
+        projection = projected_digest(
+            store, decode, "features.parquet", ("content_id", "thumb_shard", "thumb_offset"), thumbnails=True
+        )
+        with store.shard_writer(
+            "gpu_pass", ref.shard_id, stage_hash_of(gpu_settings), input_digest_of(ref.shard_id, projection)
+        ) as writer:
             writer.write_parquet("embedding.parquet", table)
     block = {"enabled": True, "source": "head", "head": {"path": "h.parquet", "sha256": sha}}
     on = ExportSettings.from_values(
         {"purpose": "smoke", "export": export_block(), "aesthetic": block}, ACTIVE, MODEL_REF
     )
+    assert on.aesthetic is not None
+    on = replace(on, aesthetic=replace(on.aesthetic, gpu_settings=gpu_settings))
     assert run_export(store, on, S8, w, run_id="r1").status == "done"
     column = _column(_manifest(root))
     assert column["cats/1.jpg"] == pytest.approx(
@@ -257,7 +306,7 @@ def test_run_export_vlm_source_budget_stop_resume_and_nulls(root: Path) -> None:
     assert (
         column["cats/1.jpg"]
         == column["cats/3.jpg"]
-        == pytest.approx(expected_score(answers[V.ask_key(ref, "c1")]))
+        == pytest.approx(expected_score(answers[V.ask_key(ref, V_ID("cats/1.jpg", store, shards))]))
     )
     assert (
         column["dogs/2.jpg"] is None and column["notes.txt"] is None
@@ -295,7 +344,7 @@ def test_stage_marks_unreadable_images_and_stores_nothing_for_them(root: Path) -
     def read(source: str, rel: str) -> bytes:
         if rel == "cats/2.jpg":
             raise OSError("mount gone")
-        return b"x"
+        return b"img:" + rel.encode()
 
     summary = run_aesthetic_vlm(
         store,

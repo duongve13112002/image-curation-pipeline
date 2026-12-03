@@ -3,7 +3,7 @@ column of the S9 manifest. Ranking only: the value never reaches S8 (no reject, 
 
 `enabled: false` (or no block at all) returns None: nothing is bound into any stage hash, so every table and manifest byte
 equals that of a profile without the block (decision 373). `source` is a profile choice: `head` (a linear head over the S2
-embedding, this package) or `vlm` (not built yet: refused with its reason, never silently replaced by `head`)."""
+embedding, this package) or `vlm` (a separately committed rating request and fitted score mapping)."""
 
 from __future__ import annotations
 
@@ -52,6 +52,7 @@ class AestheticSettings:
     ]  # the S2 vector values of the ACTIVE profile (what the head must be bound to)
     model_ref: str  # the `model_id` column S2 writes for the main embedding (repository, revision, weight-file digest)
     vlm: VlmRef | None = None  # set exactly when source is `vlm`
+    gpu_settings: Any = None  # active S2 settings, used only to validate committed embeddings
 
     @property
     def bound(self) -> bytes:

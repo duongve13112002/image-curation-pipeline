@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -163,7 +163,7 @@ class ExportSettings:
             raise ExportConfigError("aesthetic.source 'vlm' needs the project root to read the VLM role")
         # the S2 vector values (head) or the role and backend identity (vlm) are read from the profile only when the
         # column is on with that source: the off path touches nothing new
-        return cls.from_values(
+        result = cls.from_values(
             values,
             active_vector_settings(config) if head else None,
             model_ref_of(config) if head else None,
@@ -172,6 +172,13 @@ class ExportSettings:
             else None,
             config_hash=config.config_hash(),
         )
+        if head and result.aesthetic is not None:
+            from curation.gpu_pass import GpuPassSettings
+
+            result = replace(
+                result, aesthetic=replace(result.aesthetic, gpu_settings=GpuPassSettings.from_config(config))
+            )
+        return result
 
 
 def _provenance(values: Mapping[str, Any]) -> str | None:

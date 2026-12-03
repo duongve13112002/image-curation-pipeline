@@ -22,7 +22,12 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from curation.decision.inputs import ShardRef
-from curation.storage import ShardState, Storage
+from curation.decode import IndexStale
+from curation.decode.digest import projected_digest
+from curation.gpu_pass.adopt import adoption_of
+from curation.gpu_pass.plan import input_digest_of
+from curation.gpu_pass.stagehash import stage_hash_of
+from curation.storage import ShardState, Storage, StorageError, is_current
 
 from .settings import AestheticConfigError, AestheticSettings
 
@@ -166,13 +171,39 @@ def _embedding_key(state: ShardState) -> str:
     return key
 
 
-def embedding_states(store: Storage, shards: Sequence[tuple[ShardRef, ShardState]]) -> list[ShardState]:
+def embedding_states(
+    store: Storage, shards: Sequence[tuple[ShardRef, ShardState]], gpu_settings: Any = None
+) -> list[ShardState]:
     """The committed S2 state of every decode shard S9 reads (the GPU-pass shard reuses the decode shard id)."""
     out: list[ShardState] = []
+    if gpu_settings is None:
+        raise AestheticConfigError(
+            "active gpu_pass settings are required to validate embeddings; load the profile"
+        )
+    expected_hash, adoption = stage_hash_of(gpu_settings), adoption_of(gpu_settings)
     for ref, _ in shards:
+        decode = store.read_state("decode", ref.shard_id)
+        if decode is None or decode.attempt_id != ref.attempt_id:
+            raise AestheticConfigError(f"decode shard {ref.shard_id} changed; rerun upstream stages")
+        try:
+            projection = projected_digest(
+                store,
+                decode,
+                "features.parquet",
+                ("content_id", "thumb_shard", "thumb_offset"),
+                thumbnails=True,
+            )
+        except (IndexStale, StorageError) as exc:
+            raise AestheticConfigError(
+                f"cannot validate decode shard {ref.shard_id}; check storage and rerun upstream stages: {exc}"
+            ) from exc
         state = store.read_state(GPU_PASS_STAGE, ref.shard_id)
         if state is None:
             raise AestheticConfigError(f"decode shard {ref.shard_id} has no gpu_pass embedding: run S2 first")
+        if not is_current(state, expected_hash, adoption) or state.input_digest != input_digest_of(
+            ref.shard_id, projection
+        ):
+            raise AestheticConfigError(f"gpu_pass embedding for shard {ref.shard_id} is stale; rerun S2")
         out.append(state)
     return out
 

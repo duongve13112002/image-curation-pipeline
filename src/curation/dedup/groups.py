@@ -28,6 +28,7 @@ from .corpus import OK, Corpus, StorageInputs
 from .errors import DedupStale
 from .run import ids_digest, key_of
 from .settings import DedupSettings
+from .stagehash import center_hash
 from .tables import CENTER_STAGE, CENTERING_FILE
 
 GroupCosines = Callable[[Sequence[str]], dict[str, float]]
@@ -40,8 +41,13 @@ def group_cosine_reader(store: Storage, settings: DedupSettings) -> GroupCosines
     center = store.read_state(CENTER_STAGE, shard_id_for(CENTER_STAGE, "corpus"))
     if center is None:
         raise DedupStale("no committed dedup_center: run stage S4 first")
+    inputs = StorageInputs(store, settings)
+    if center.input_digest != inputs.digest() or center.stage_hash != center_hash(settings):
+        raise DedupStale("dedup_center belongs to different inputs or settings; run stage S4 again")
     row = store.read_table(center, key_of(center, CENTERING_FILE)).to_pylist()[0]
-    corpus = Corpus(StorageInputs(store, settings).load(int(settings.max_resident_gb * 2**30)))
+    corpus = Corpus(inputs.load(int(settings.max_resident_gb * 2**30)))
+    if center.input_digest != inputs.digest():
+        raise DedupStale("dedup inputs changed while loading; run stage S4 again")
     if corpus.n != int(row["nodes"]) or ids_digest(corpus.content_ids) != str(row["ids_digest"]):
         raise DedupStale(
             "the corpus differs from the committed dedup_center (node count or content id order); run stage S4 again"

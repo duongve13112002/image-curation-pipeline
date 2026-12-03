@@ -31,7 +31,9 @@ def digest_inputs(
     (state listing only, no table read)."""
     if settings.vlm is not None:
         return vlm_source.digest_parts(settings.vlm.scores_sha256, vlm_source.answer_states(store))
-    return head_source.digest_parts(settings.head_sha256, head_source.embedding_states(store, shards))
+    return head_source.digest_parts(
+        settings.head_sha256, head_source.embedding_states(store, shards, settings.gpu_settings)
+    )
 
 
 def column_scores(
@@ -47,5 +49,5 @@ def column_scores(
     if not isinstance(loaded, head_source.LoadedHead):
         raise AestheticConfigError("the head source needs its head file")
     return head_source.read_scores(
-        store, head_source.embedding_states(store, shards), loaded, settings.model_ref
+        store, head_source.embedding_states(store, shards, settings.gpu_settings), loaded, settings.model_ref
     )

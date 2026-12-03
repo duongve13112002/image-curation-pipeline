@@ -12,6 +12,7 @@ S8 `decisions` (the rows S9 exports), each read once from its first occurrence i
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -20,7 +21,7 @@ import pyarrow.compute as pc
 
 from curation import cancel
 from curation.decision.tables import DECISIONS_FILE
-from curation.storage import ShardState, Storage
+from curation.storage import ObjectNotFound, ShardState, Storage
 from curation.vlm.stage import BACKEND_DOWN, _DownWatch, connection_failure, result_of
 from curation.vlm.stage_settings import COMMIT_ANSWERS_KEY, PREFETCH_REQUESTS_KEY
 from curation.vlm.types import MODE_STRUCTURED, VlmRequest
@@ -113,9 +114,13 @@ def _requests(
     for item in items:
         try:
             image = read_image(item.source_id, item.relative_path)
-        except OSError:  # a transient or missing mount: not stored, asked again by the next run
+        except (OSError, ObjectNotFound):  # not stored, asked again by the next run
             unreadable.append(item.content_id)
             continue
+        if "sha256:" + hashlib.sha256(image).hexdigest() != item.content_id:
+            raise AestheticConfigError(
+                f"original content changed for {item.source_id!r}: {item.relative_path!r}"
+            )
         # safe point (`curation.cancel`, decision 471, as S7's feeder): a recorded stop admits no further request into
         # the dispatcher; the loop's `finally` stores what is in flight and `Cancelled` leaves the stage
         cancel.check(f"{STAGE} request")
@@ -124,6 +129,9 @@ def _requests(
             role=ref.role,
             prompt_text=assets.prompt.structured if structured else assets.prompt.first_token,
             image=image,
+            image_path=getattr(read_image, "image_path", lambda _s, _r: None)(
+                item.source_id, item.relative_path
+            ),
             answer_letters=assets.prompt.letters,
             fallback_prompt_text=None if structured else assets.prompt.structured,
         )
@@ -258,6 +266,16 @@ def storage_reader(store: Storage, config: Mapping[str, Any] | Any) -> Callable[
         data: bytes = views[source_id].read(relative_path)
         return data
 
+    def image_path(source_id: str, relative_path: str) -> str | None:
+        if store.settings.backend != "posix":
+            return None
+        root = (store.project_root / roots[source_id]).resolve()
+        path = (root / relative_path).resolve()
+        if not path.is_relative_to(root):
+            raise AestheticConfigError("original image path escapes its input root")
+        return str(path)
+
+    setattr(read, "image_path", image_path)  # noqa: B010 -- callable's optional transport capability
     return read
 
 
