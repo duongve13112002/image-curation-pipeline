@@ -265,14 +265,14 @@ def test_the_ece_is_a_share_and_the_brier_score_is_bounded(points: list[tuple[fl
 
 
 # ---- the collection file and the artifact identity ------------------------------------------------------------------
-def _key(group: str = "own") -> tuple[str, str, str, str | None, str, int | None, str, str]:
+def _key(group: str = "own") -> tuple[str, str, str, str | None, str, int | None, str, str, str]:
     return calibration_key_of(ROLES["scorer"], "score_first_token", "prov", "model-a", group)
 
 
 def _doc(entry: dict[str, object]) -> dict[str, object]:
     return finalize(
         {
-            "schema": "vlm_calibration.v1",
+            "schema": "vlm_calibration.v2",
             "identity": {"fit_id": "", "evidence_report": ""},
             "entries": [{"key": dict(zip(_names(), _key(), strict=True)), **entry}],
         },

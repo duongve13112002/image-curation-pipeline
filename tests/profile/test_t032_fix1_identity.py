@@ -25,6 +25,17 @@ ADJUDICATE = {
     "vlm__stage__calibration_sha256": READY_VALUES["vlm.stage.calibration_sha256"],
 }
 
+
+class _NoState:
+    """LABELLED test double: a store with no committed state. T-AF-09 (F-055): composing the S8 reader asks whether a
+    concept-tree pairs shard is committed, so `None` no longer stands in for the store."""
+
+    def read_state(self, stage: str, shard: str) -> None:
+        return None
+
+
+_NO_STATE = _NoState()
+
 # sha256 of `stage_hash_input("S8")` of the probe-free baseline. First measured at e1300ca5 (`.tmp/f1/ids.py`); since the
 # merge of main `6e04c563`, these are main's own values, because T-VLMCAL (decision 513) put `vlm.stage.calibration_use` and
 # `calibration_sha256` into the S8 identity. Measured on main's bytes and on the merged tree with the same probe
@@ -156,7 +167,7 @@ def test_the_s8_reader_gets_the_profile_probe_identity(
     seen: dict[str, Any] = {}
     monkeypatch.setattr(decision_mod, "StorageDecisionInputs", lambda *a, **k: seen.update(k))
     ds, concepts = DecisionSettings.from_config(config), ConceptsSettings.from_config(config)
-    decision_inputs(None, config, ds, concepts, rep_stage_hash="sha256:rep")
+    decision_inputs(_NO_STATE, config, ds, concepts, rep_stage_hash="sha256:rep")
     expected = probe_identity(RouterSettings.from_config(config))
     assert seen["routing_probe"] == expected and (expected is None) is not enabled
 
@@ -184,5 +195,5 @@ def test_eager_decide_reads_no_router_value_that_s6_or_the_fit_owns(
     seen: dict[str, Any] = {}
     monkeypatch.setattr(decision_mod, "StorageDecisionInputs", lambda *a, **k: seen.update(k))
     ds, concepts = DecisionSettings.from_config(config), ConceptsSettings.from_config(config)
-    decision_inputs(None, config, ds, concepts, rep_stage_hash="sha256:rep")
+    decision_inputs(_NO_STATE, config, ds, concepts, rep_stage_hash="sha256:rep")
     assert (seen["routing_probe"] is None) is not enabled

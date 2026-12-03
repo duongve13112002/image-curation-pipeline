@@ -1,4 +1,4 @@
-"""The calibration file (`vlm_calibration.v1`) and the two prompts of S7: exact keys, refusal on any mismatch, no 0.5, and the
+"""The calibration file (`vlm_calibration.v2`) and the two prompts of S7: exact keys, refusal on any mismatch, no 0.5, and the
 concept text put in verbatim (R-032: no rule on content)."""
 
 from __future__ import annotations
@@ -28,6 +28,7 @@ def key(**over: Any) -> tuple[Any, ...]:
         "prompt_id": "p",
         "image_max_side": None,
         "image_source": "original",
+        "request_identity": "sha256:" + "1" * 64,
         "request_kind": "own",
     }
     base.update(over)
@@ -36,7 +37,7 @@ def key(**over: Any) -> tuple[Any, ...]:
 
 def doc_of(*entries: dict[str, Any]) -> dict[str, Any]:
     doc: dict[str, Any] = {
-        "schema": "vlm_calibration.v1",
+        "schema": "vlm_calibration.v2",
         "identity": {"fit_id": "f", "evidence_report": "r"},
         "entries": list(entries),
     }
@@ -55,6 +56,7 @@ def entry(method: str = "platt", **over: Any) -> dict[str, Any]:
                 "prompt_id",
                 "image_max_side",
                 "image_source",
+                "request_identity",
                 "request_kind",
             ),
             key(**over),
@@ -120,7 +122,7 @@ def mutated(path: str, value: Any) -> dict[str, Any]:
 @pytest.mark.parametrize(
     "doc",
     [
-        mutated("schema", "vlm_calibration.v2"),
+        mutated("schema", "vlm_calibration.v3"),
         mutated("schema", "vlm_calibration.v0"),  # retired: no request kind in its key
         mutated("entries.0.key.request_kind", ""),
         mutated("entries.0.key.request_kind", 3),
@@ -153,7 +155,7 @@ def test_s7s_a_v0_file_or_a_key_without_a_request_kind_is_refused_naming_the_fix
     for e in old["entries"]:
         e["key"].pop("request_kind")
     old["sha256"] = body_sha256(old)
-    with pytest.raises(CalibrationError, match=r"collect-artifact.*vlm_calibration\.v1"):
+    with pytest.raises(CalibrationError, match=r"collect-artifact.*vlm_calibration\.v2"):
         parse_calibration(old)
     keyless = doc_of(entry("platt"))
     keyless["entries"][0]["key"].pop("request_kind")  # a v1 file with a v0 key shape

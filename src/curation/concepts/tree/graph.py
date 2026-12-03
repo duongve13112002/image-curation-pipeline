@@ -102,22 +102,27 @@ def find_contradictions(labels: Mapping[Pair, str], n_concepts: int) -> list[Con
         members[int(klass[concept])].append(concept)
     out: list[Contradiction] = []
 
+    same_in_class: dict[int, list[Pair]] = defaultdict(list)
     inside: dict[int, list[Pair]] = defaultdict(list)  # same_conflict, by class
     between: dict[Pair, dict[str, list[Pair]]] = defaultdict(lambda: defaultdict(list))
     for (a, b), rel in sorted(labels.items()):
-        if rel == SAME:
-            continue
         ca, cb = int(klass[a]), int(klass[b])
+        if rel == SAME:
+            same_in_class[ca].append((a, b))
+            continue
         if ca == cb:
             inside[ca].append((a, b))
             continue
         lo, hi = (ca, cb) if ca < cb else (cb, ca)
         between[(lo, hi)][rel if ca < cb else invert(rel)].append((a, b))
     for c, pairs in sorted(inside.items()):
-        out.append(Contradiction(SAME_CONFLICT, tuple(sorted(members[c])), tuple(pairs)))
+        all_pairs = sorted([*pairs, *same_in_class[c]])
+        out.append(Contradiction(SAME_CONFLICT, tuple(sorted(members[c])), tuple(all_pairs)))
     for (lo, hi), by_label in sorted(between.items()):
         if len(by_label) > 1:
-            pairs = sorted(p for group in by_label.values() for p in group)
+            pairs = sorted(
+                [*(p for group in by_label.values() for p in group), *same_in_class[lo], *same_in_class[hi]]
+            )
             out.append(Contradiction(LABEL_CONFLICT, tuple(sorted(members[lo] + members[hi])), tuple(pairs)))
 
     adjacency: dict[int, list[int]] = defaultdict(list)  # broader class -> narrower class
@@ -139,7 +144,8 @@ def find_contradictions(labels: Mapping[Pair, str], n_concepts: int) -> list[Con
             on_cycle[component_of[broad]].append(pair)
     for i, component in enumerate(cyclic):
         concepts = tuple(sorted(c for k in component for c in members[k]))
-        out.append(Contradiction(CYCLE, concepts, tuple(sorted(on_cycle[i]))))
+        cycle_pairs = sorted([*on_cycle[i], *(p for k in component for p in same_in_class[k])])
+        out.append(Contradiction(CYCLE, concepts, tuple(cycle_pairs)))
     out.sort(key=lambda c: (c.kind, c.pairs[0] if c.pairs else (-1, -1), c.concepts))
     return out
 

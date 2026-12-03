@@ -308,7 +308,8 @@ def test_the_shared_composition_hands_the_reader_what_decide_hands_it(
 
     monkeypatch.setattr("curation.decision.StorageDecisionInputs", reader)
     # the S7 stage hash is built against the store's project root
-    sentinel = SimpleNamespace(project_root=root.resolve())
+    # T-AF-09 (F-055): composing asks whether a concept-tree pairs shard is committed (test double: none is)
+    sentinel = SimpleNamespace(project_root=root.resolve(), read_state=lambda stage, shard: None)
     assert decision_inputs(sentinel, config, ds, concepts) == "reader"
     store, rest, kwargs = seen[0]
     assert store is sentinel and rest == (["a", "f"], concepts)
@@ -326,6 +327,8 @@ def test_the_shared_composition_hands_the_reader_what_decide_hands_it(
         # T-032 fix round 1 (RV2-3): the profile's probe identity, None while its probe is off
         "routing_probe": None,
         "vlm_binding": vlm_binding_of(config),
+        # T-AF-09 (F-055): no committed concept-tree pairs shard, so S8 reads no relations
+        "relations": None,
     }
     assert adopted_states(sentinel, config, concepts) is None  # the profile lists no adopted stage
     assert decision_inputs(sentinel, config, ds, concepts, "given-hash") == "reader"

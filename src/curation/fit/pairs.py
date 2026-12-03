@@ -589,6 +589,7 @@ class RoleIdentity:
     # fix round 1 (F4): every mode S7 expects the role's answers to carry (`vlm.answer_modes.expected_modes_of`, as S7's
     # start check under `adjudicate`); the fit adopts a file only when each has its own fitted entry
     answer_modes: tuple[str, ...]
+    request_identity: str
 
 
 POP_GOLD, POP_CONSTRUCTION, POP_OWN_WRONG_FOLDER, POP_USER_VERDICT = (
@@ -644,6 +645,7 @@ def calibration_key_of(
         role.prompt_id,
         role.image_max_side,
         IMAGE_SOURCE_ORIGINAL,
+        role.request_identity,
         group,
     )
 

@@ -831,7 +831,7 @@ def test_property_merging_runs_is_idempotent_and_keeps_one_row_per_question(
             "dev",
             "scorer",
             k,
-            ("m", "m", "m", "m", "m", 0, "m", "m"),
+            ("m", "m", "m", "m", "m", 0, "m", "m", "m"),
             0.5,
             label,
             words=("w",),

@@ -15,8 +15,14 @@ from curation.fit.pairs import KEYWORD_SCORER, SCORER, RoleIdentity, calibration
 from curation.vlm.stage_calibration import load_calibration, parse_calibration
 from fit_helpers import fit_open_store
 
-KEY = ("score_first_token", "openai_compatible", "m", None, "p", None, "original", "own")
+REQUEST_ID = "sha256:" + "1" * 64
+KEY = ("score_first_token", "openai_compatible", "m", None, "p", None, "original", REQUEST_ID, "own")
 GROUPS = {"own": "own", "candidate": "candidate", "keyword": "keyword"}  # vlm.stage.calibration_kinds
+
+
+@pytest.fixture(autouse=True)
+def _request_identity_double(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("curation.fit.collect.request_identity", lambda _: REQUEST_ID)
 
 
 def _vlm(*, mode: str = "score_first_token", logprobs: str = "supported") -> Any:
@@ -53,7 +59,7 @@ def test_a_collection_file_needs_a_key_and_the_original_image_source() -> None:
     with pytest.raises(FitError, match="at least one"):
         collect_document([])
     with pytest.raises(FitError, match="image source"):
-        collect_document([(*KEY[:6], "crop", KEY[7])])
+        collect_document([(*KEY[:6], "crop", *KEY[7:])])
 
 
 def test_write_collect_file_writes_one_key_per_request_kind_and_refuses_the_fitted_name_and_bad_names(
@@ -63,7 +69,7 @@ def test_write_collect_file_writes_one_key_per_request_kind_and_refuses_the_fitt
     try:
         keys = write_collect_file(store, _vlm(), "vlm_collect.json", "vlm_fitted.json", GROUPS)
         assert KEY in keys and load_calibration(store, "vlm_collect.json").collect
-        role = RoleIdentity("p", None, None, "score_first_token", ("score_first_token",))
+        role = RoleIdentity("p", None, None, "score_first_token", ("score_first_token",), REQUEST_ID)
         expected = [
             calibration_key_of(role, "score_first_token", "openai_compatible", "m", g)
             for g in ("own", "candidate", "keyword")

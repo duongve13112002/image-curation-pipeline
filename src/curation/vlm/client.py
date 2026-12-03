@@ -614,6 +614,8 @@ class VlmClient:
             # value is never read under another; the structured limit changes what a structured request asks for
             "logprobs": backend.logprobs,
             "structured_max_tokens": backend.structured_max_tokens,
+            "thinking_off_wire": backend.thinking_off_wire,
+            "sampling_fields": sorted(backend.sampling_fields),
         }
         if role.image is not None:
             backend_doc["accepted_image_formats"] = sorted(backend.accepted_image_formats or ())

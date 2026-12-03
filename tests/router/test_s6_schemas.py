@@ -1,4 +1,4 @@
-"""The two artifact schemas under contracts/schemas (`router_calibrator.v0`, `vlm_calibration.v1`) are valid JSON Schema and
+"""The two artifact schemas under contracts/schemas (`router_calibrator.v0`, `vlm_calibration.v2`) are valid JSON Schema and
 agree with the loaders: what a loader accepts the schema accepts, and a document the schema rejects is also refused by the
 loader. The documents are hand-made DOUBLES of what the fit mode will write."""
 
@@ -43,11 +43,12 @@ def vlm_doc() -> dict[str, Any]:
         "prompt_id": "p",
         "image_max_side": None,
         "image_source": "original",
+        "request_identity": "sha256:" + "1" * 64,
         "request_kind": "own",
     }
     return resign(
         {
-            "schema": "vlm_calibration.v1",
+            "schema": "vlm_calibration.v2",
             "identity": {"fit_id": "f", "evidence_report": "r"},
             "entries": [
                 {"key": key, "method": "platt", "a": 4.0, "b": -2.0},
@@ -141,7 +142,7 @@ def test_s6_a_gbm_head_with_a_bad_tree_fails_the_schema() -> None:
 def test_s6_a_vlm_calibration_the_loader_accepts_validates_against_its_schema() -> None:
     doc = vlm_doc()
     parse_calibration(doc)
-    assert list(schema("vlm_calibration.v1").iter_errors(doc)) == []
+    assert list(schema("vlm_calibration.v2").iter_errors(doc)) == []
 
 
 @pytest.mark.parametrize(
@@ -153,6 +154,7 @@ def test_s6_a_vlm_calibration_the_loader_accepts_validates_against_its_schema() 
         lambda d: d["entries"][0].update(method="histogram"),
         lambda d: d["entries"][0].pop("a"),
         lambda d: d["entries"][0]["key"].pop("image_source"),
+        lambda d: d["entries"][0]["key"].pop("request_identity"),
         lambda d: d["entries"][0]["key"].pop("request_kind"),  # T-VLMKINDS: the 8th key field
         lambda d: d["entries"][0]["key"].update(request_kind=""),
         lambda d: d.update(schema="vlm_calibration.v0"),  # retired id
@@ -165,6 +167,6 @@ def test_s6_a_vlm_calibration_the_loader_accepts_validates_against_its_schema() 
 def test_s6_a_malformed_vlm_calibration_fails_the_schema_and_the_loader(edit: Any) -> None:
     doc = vlm_doc()
     edit(doc)
-    assert list(schema("vlm_calibration.v1").iter_errors(doc)) != []
+    assert list(schema("vlm_calibration.v2").iter_errors(doc)) != []
     with pytest.raises(CalibrationError):
         parse_calibration(doc)

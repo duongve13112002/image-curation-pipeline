@@ -24,6 +24,7 @@ from curation.storage.keys import same_key
 from curation.vlm.answer_modes import expected_modes_of
 from curation.vlm.errors import VlmConfigError
 from curation.vlm.settings import VlmSettings
+from curation.vlm.stage import request_identity
 from curation.vlm.stage_calibration import CalibrationError, load_calibration
 from curation.vlm.stage_settings import calibration_kinds_of
 
@@ -74,7 +75,14 @@ def write_collect_file(
         role = vlm.roles[KEYWORD_SCORER if kind == KIND_KEYWORD else SCORER]
         backend = vlm.backends[role.backend]
         modes = expected_modes_of(role, backend)
-        identity = RoleIdentity(role.prompt_id, backend.model_revision, vlm.image_max_side, role.mode, modes)
+        identity = RoleIdentity(
+            role.prompt_id,
+            backend.model_revision,
+            vlm.image_max_side,
+            role.mode,
+            modes,
+            request_identity(vlm),
+        )
         # the mode the answers will carry (`vlm/answer_modes.py`), the one S7's start check looks for
         mode = modes[0]
         keys.append(calibration_key_of(identity, mode, backend.provider, backend.model_id, kind_groups[kind]))

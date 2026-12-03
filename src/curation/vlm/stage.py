@@ -436,6 +436,7 @@ def backend_identity(b: Any) -> dict[str, Any]:
         ),  # decides which bytes the image is sent as
         "extra_body": b.extra_body,
         "thinking_off_wire": b.thinking_off_wire,
+        "sampling_fields": sorted(b.sampling_fields),
         "capability_probe": b.capability_probe,
         "logprobs": b.logprobs,  # T-LOGPROBFB: decides the scoring mode, so an answer of one value is not another's
         "structured_max_tokens": b.structured_max_tokens,  # the limit of every structured request
@@ -529,6 +530,7 @@ def calibration_key(
         role.prompt_id,
         settings.vlm.image_max_side,
         IMAGE_SOURCE_ORIGINAL,
+        request_identity(settings.vlm),
         settings.group_of(kind),
     )
 
@@ -1235,7 +1237,8 @@ class _Run:
                 raise AssertionError(
                     f"chunk {chunk.index} has rows with no result and the stage did not stop"
                 )
-            if chunk.touched:  # reached: its unasked rows are retryable, a resume asks only those
+            # Replace an earlier routing, but leave never-reached empty shards absent.
+            if chunk.touched or self._store.read_state(STAGE, chunk.shard) is not None:
                 self._write(chunk, reason)
 
     def _outcome(self, index: int, out: Outcome, recent: _DownWatch, d: Dispatch) -> None:

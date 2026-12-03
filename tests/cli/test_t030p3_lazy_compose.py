@@ -22,6 +22,14 @@ from curation.router.run import CurrentRoutingReader, RoutingReader
 LAZY = {"gpu_pass.schedule.mode": "lazy"}
 
 
+class _NoState:
+    """LABELLED test double: a store with no committed state. T-AF-09 (F-055): composing the S8 reader asks whether a
+    concept-tree pairs shard is committed, so a bare `object()` no longer stands in for the store."""
+
+    def read_state(self, stage: str, shard: str) -> None:
+        return None
+
+
 @pytest.fixture
 def lazy(root: Path) -> Path:
     return write_ready(root, LAZY, "lazy.yaml")
@@ -114,7 +122,10 @@ def test_r4_r5_route_hands_s6_the_election_hook_and_s7_the_routing_check_only_un
         return calls.args_of("router")[2], readers[0]
 
     s6, s7 = built(ready)
-    assert s6._election is None and isinstance(s7, RoutingReader)
+    # T-AF-09 (F-062): eager S6 also checks S5 freshness before reading `dedup_rep`, through a plain function (no
+    # chain hook); S7 keeps the plain routing reader
+    assert s6._election is not None and not hasattr(s6._election, "__self__")
+    assert isinstance(s7, RoutingReader)
     s6, s7 = built(lazy)
     assert s6._election is not None and s6._election.__self__.__class__ is chain.Hooks
     assert isinstance(s7, CurrentRoutingReader) and s7._inputs is s6
@@ -126,7 +137,7 @@ def test_r6_r7_the_decision_reader_of_decide_review_and_apply_gets_the_hook_only
     def reader(profile: Path) -> Any:
         config = load_profile(profile, project_root=root)
         ds, concepts = compose._decision_parts(config)
-        return compose.decision_inputs(object(), config, ds, concepts)
+        return compose.decision_inputs(_NoState(), config, ds, concepts)
 
     eager = reader(ready)
     assert eager._lazy is None and isinstance(eager._routing, RoutingReader)
@@ -192,7 +203,7 @@ def test_p3r1_1_the_b2_harness_composes_the_readers_of_route_and_decide_with_a_b
     cr = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = cr
     spec.loader.exec_module(cr)
-    store = object()
+    store: Any = _NoState()
     for profile, lazy_mode in ((ready, False), (lazy, True)):
         config = load_profile(profile, project_root=root)
         ds, concepts = compose.decision_parts(config)

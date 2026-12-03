@@ -1,6 +1,6 @@
-"""The calibration of the S7 verifier probability: a fitted artifact (`vlm_calibration.v1`, contracts/schemas) that maps the
+"""The calibration of the S7 verifier probability: a fitted artifact (`vlm_calibration.v2`, contracts/schemas) that maps the
 raw `P_present` of one answer to a calibrated probability, per (scoring mode, provider, model id, model revision,
-prompt id, `vlm.image_max_side`, image source, request kind group). A calibration never transfers between modes, models,
+prompt id, `vlm.image_max_side`, image source, request identity and request kind group). A calibration never transfers between modes, models,
 prompts, image sizes or request kinds (VLM_VERIFIER_RULES 3, 6 and 7; docs/stages/S7-vlm.md; T-VLMKINDS: own, candidate
 and keyword requests have different answer populations, so a map fitted on one degrades another), so the key is exact
 and a missing entry is `None`, never a neighbour's. The `fit` mode (T-022b) writes the file; nothing here fits anything
@@ -9,6 +9,7 @@ or thresholds at 0.5."""
 from __future__ import annotations
 
 import hashlib
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -26,9 +27,10 @@ from curation.storage import Storage
 
 from .errors import VlmConfigError
 
-SCHEMA_ID = "vlm_calibration.v1"  # protocol-bound: the artifact format id
+SCHEMA_ID = "vlm_calibration.v2"  # protocol-bound: the artifact format id
 RETIRED_SCHEMA_IDS = (
     "vlm_calibration.v0",
+    "vlm_calibration.v1",
 )  # protocol-bound: the format before the request kind entered the key (T-VLMKINDS)
 IMAGE_SOURCE_ORIGINAL = (
     "original"  # protocol-bound: S7 sends the original image, prepared by `vlm.image_max_side`
@@ -43,10 +45,11 @@ KEY_FIELDS = (
     "prompt_id",
     "image_max_side",
     "image_source",
+    "request_identity",
     "request_kind",  # the calibration group of the request kind (`vlm.stage.calibration_kinds`), not the raw kind
 )
 
-Key = tuple[str, str, str, str | None, str, int | None, str, str]
+Key = tuple[str, str, str, str | None, str, int | None, str, str, str]
 
 
 class CalibrationError(VlmConfigError):
@@ -161,9 +164,9 @@ def parse_calibration(doc: dict[str, Any]) -> Calibration:
     where = "vlm calibration"
     if doc.get("schema") in RETIRED_SCHEMA_IDS:
         raise CalibrationError(
-            f"{where}: schema {doc.get('schema')!r} has no request kind in its key (T-VLMKINDS); it is refused, never "
-            f"read as one kind: write the file again (`python -m curation.fit collect-artifact` for a collection file, "
-            f"the fit mode for a fitted one) so it has the schema {SCHEMA_ID!r}"
+            f"{where}: schema {doc.get('schema')!r} lacks request_identity (and v0 lacks request_kind); "
+            f"rerun `python -m curation.fit collect-artifact` for collection or refit the fitted artifact "
+            f"to produce {SCHEMA_ID!r}"
         )
     if doc.get("schema") != SCHEMA_ID:
         raise CalibrationError(f"{where}: schema must be {SCHEMA_ID!r}, got {doc.get('schema')!r}")
@@ -195,7 +198,14 @@ def _entry(raw: Any, where: str) -> Entry:
         raise CalibrationError(f"{where}: must hold key and method")
     key_raw = raw["key"]
     if not isinstance(key_raw, dict) or set(key_raw) != set(KEY_FIELDS):
-        raise CalibrationError(f"{where}: key must hold exactly {list(KEY_FIELDS)!r}")
+        raise CalibrationError(f"{where}: key must hold exactly {list(KEY_FIELDS)!r}; refit the calibration")
+    if (
+        not isinstance(key_raw["request_identity"], str)
+        or re.fullmatch(DIGEST_PATTERN, key_raw["request_identity"]) is None
+    ):
+        raise CalibrationError(
+            f"{where}: key.request_identity must be a sha256 digest; refit the calibration"
+        )
     side = key_raw["image_max_side"]
     if side is not None and (isinstance(side, bool) or not isinstance(side, int) or side < 1):
         raise CalibrationError(f"{where}: key.image_max_side must be null or a positive integer")
@@ -213,6 +223,7 @@ def _entry(raw: Any, where: str) -> Entry:
         key_raw["prompt_id"],
         side,
         key_raw["image_source"],
+        key_raw["request_identity"],
         key_raw["request_kind"],
     )
     method = raw["method"]

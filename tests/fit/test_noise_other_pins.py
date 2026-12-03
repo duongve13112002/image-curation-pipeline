@@ -76,6 +76,7 @@ def test_soft_and_vlm_fit_report_match_prechange_bytes(project):
     # target) moves fit_result.json and fit_evidence.md, and adds the table `vlm_isotonic_blocks`; every curve is byte-equal.
     # Fix round 1: a gap holds its neighbours' pooled level, which moves the isotonic `cv_brier` (K-fold hold-outs fall in
     # gaps) in fit_result.json and fit_evidence.md (was 2b373b69... and 50986f5a...); every table and curve is byte-equal
+    # T-AF-11: the v2 request digest changes key-bearing tables and their report summaries; curves stay byte-identical.
     assert {p.name: report_hash(p) for p in written} == {
         "curve_soft.blur.parquet": "f302373180bb8c62ccf1fe4cfb8ebdc8df326bc007f1b6d7a6b9118687fb1b26",
         "curve_soft.compression.parquet": "f302373180bb8c62ccf1fe4cfb8ebdc8df326bc007f1b6d7a6b9118687fb1b26",
@@ -85,10 +86,10 @@ def test_soft_and_vlm_fit_report_match_prechange_bytes(project):
         "curve_vlm.candidate_present.parquet": "234a3fc4c1ef12fe4914cf5da99766013a7478970058f66c4da874376bdba974",
         "curve_vlm.keyword.parquet": "bae0a9b5d709c5de9fd6fd72ecf9a4c9913cf0603dcc702321ac07741843f5b3",
         "curve_vlm.present.parquet": "ebb6f48cb2f4458d775fe53da84e01ecdcb026862616eb49423ccbfd9bfeb190",
-        "fit_evidence.md": "09566ebf3d6be763677fd0b293c0b67dc70f72f054d3c8200e1beafe343f8470",
-        "fit_result.json": "ca29cbb487ec0e105782e263e814370440d8361be2e544c115d38d2d58c5c235",
-        "reliability_vlm_test.parquet": "743e63af42d58db050aa51b67fd68d59126fa4892ada987142a1c2e0987e46c3",
-        "vlm_calibration_keys.parquet": "94822f0b2359b1b9c7dbaa260cdce5f2a55ab2f839b9794fb9281117a2f4374f",
-        "vlm_isotonic_blocks.parquet": "d85ed60619ac0954389211d4b38e72ea27aaef070b7bf22ab9c454e1473ca852",
+        "fit_evidence.md": "77c9280780eab1f4a340a412267ecd5c9e67baa6be706dc938c47a17f05aacc8",
+        "fit_result.json": "98c7a87c3b68646de84d86eac143d621ce287baed93ad9b3723ebfee96a7f98b",
+        "reliability_vlm_test.parquet": "bf7feb226af6eb117e1661f7d5ebb5f67de6e4afdf6651e676e1da4b85b9cb8a",
+        "vlm_calibration_keys.parquet": "ceda18d3eec0b6fc932afbe2540fc8f1a1c6363fae38266fa74073007d799e1d",
+        "vlm_isotonic_blocks.parquet": "834feda0e2a42da9d28c4129b5cd2c8df9d16b57ae31e4b8f69ac49fb3a787ef",
         "vlm_kind_balance.parquet": "4d4ccab28eb84c2e05f024d3bf562fb1bf45b303c6bf5a3f9b57f03411c316c8",
     }

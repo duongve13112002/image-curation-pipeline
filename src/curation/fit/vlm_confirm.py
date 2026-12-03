@@ -51,7 +51,7 @@ from .result import TEST, meets, metric
 CONFIRMED, REJECTED, INSUFFICIENT = "confirmed", "rejected", "insufficient"  # protocol-bound: report statuses
 RULES = ("point_estimate", "ci_lower")  # protocol-bound: `fit.confirm`
 KINDS = ("own", "candidate", "keyword")  # protocol-bound: `vlm_calls.request_kind`
-SCHEMA = "vlm_calibration.v1"  # artifact-bound: the only calibration schema the fit writes
+SCHEMA = "vlm_calibration.v2"  # artifact-bound: the only calibration schema the fit writes
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")  # protocol-bound: a body digest
 FREEZE_KEYS = (
     "artifact",
@@ -154,13 +154,17 @@ def freeze_of(raw: Any, project_root: Path) -> Freeze:
         raise ConfirmRefused(f"freeze min_rows_at_cut: expected an integer >= 1, got {floor!r}")
     key = raw["calibration_key"]
     if not isinstance(key, Mapping) or set(key) != set(KEY_FIELDS):
-        raise ConfirmRefused(f"freeze calibration_key: expected exactly {list(KEY_FIELDS)}")
+        raise ConfirmRefused(
+            f"freeze calibration_key: expected exactly {list(KEY_FIELDS)}; old keys lack request_identity: refit"
+        )
     if any(
         not isinstance(key[k], str) or not key[k]
         for k in KEY_FIELDS
         if k not in ("model_revision", "image_max_side")
     ):
         raise ConfirmRefused("freeze calibration_key: expected non-empty text fields")
+    if DIGEST.fullmatch(key["request_identity"]) is None:
+        raise ConfirmRefused("freeze calibration_key: invalid request_identity digest; refit")
     if key["model_revision"] is not None and (
         not isinstance(key["model_revision"], str) or not key["model_revision"]
     ):
@@ -415,7 +419,9 @@ def frozen_entries(f: Freeze) -> dict[tuple[Any, ...], Entry]:
         raise ConfirmRefused(f"the frozen artifact {str(f.artifact)!r} is missing")
     doc = json.loads(f.artifact.read_text(encoding="utf-8"))
     if not isinstance(doc, dict) or doc.get("schema") != SCHEMA:
-        raise ConfirmRefused(f"{str(f.artifact)!r} is not a {SCHEMA} file")
+        raise ConfirmRefused(
+            f"{str(f.artifact)!r} is not a {SCHEMA} file; old calibration lacks request_identity: refit it"
+        )
     if doc.get("sha256") != f.artifact_sha256 or body_sha256(doc) != f.artifact_sha256:
         raise ConfirmRefused(
             f"{str(f.artifact)!r}: body digest {body_sha256(doc)} (member {doc.get('sha256')}) is not the frozen "

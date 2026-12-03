@@ -467,7 +467,7 @@ def assert_base_calibration_schema(cal: Mapping[str, Any]) -> None:
     assert cal["values"] == {"vlm.stage.calibration_artifact": VLM_ARTIFACT}
     assert list(cal["artifacts"]) == [VLM_ARTIFACT]
     artifact = cal["artifacts"][VLM_ARTIFACT]
-    assert artifact["schema"] == "vlm_calibration.v1" and set(artifact["identity"]) == {
+    assert artifact["schema"] == "vlm_calibration.v2" and set(artifact["identity"]) == {
         "fit_id",
         "evidence_report",
     }

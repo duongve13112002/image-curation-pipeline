@@ -1,7 +1,7 @@
 """Helpers of the S7 stage tests (test-only code, never imported by the package).
 
 LABELLED DOUBLES and synthetic tables: the routing tables are built with the stage's own row type, the calibration file is a
-hand-made identity map (`vlm_calibration.v1` isotonic from [0, 1] to [0, 1], so the calibrated probability equals the raw
+hand-made identity map (`vlm_calibration.v2` isotonic from [0, 1] to [0, 1], so the calibrated probability equals the raw
 `P_present` and a test sets it through the double server's letter probabilities), the inputs are in memory, and the backend is
 the loopback double of `doubles.py`. Nothing here is a fit and no number is a recommendation."""
 
@@ -20,7 +20,7 @@ from curation.router.tables import RoutingRow, routing_table
 from curation.storage import Storage
 from curation.storage.base import write_bytes
 from curation.storage.keys import shard_id_for
-from curation.vlm.stage import ConceptInfo
+from curation.vlm.stage import ConceptInfo, request_identity
 from curation.vlm.stage_calibration import IMAGE_SOURCE_ORIGINAL, USE_COLLECT, VlmBinding
 from curation.vlm.stage_prompts import ConceptText
 from curation.vlm.stage_settings import REQUEST_KINDS, ROLE_OF_KIND, StageSettings
@@ -100,6 +100,7 @@ def s7s_calibration_doc(
                 "prompt_id": r.prompt_id,
                 "image_max_side": settings.vlm.image_max_side,
                 "image_source": IMAGE_SOURCE_ORIGINAL,
+                "request_identity": request_identity(settings.vlm),
                 "request_kind": settings.group_of(kind),
             }
             if json.dumps(key, sort_keys=True) in seen:  # two kinds of one group and role share one entry
@@ -107,7 +108,7 @@ def s7s_calibration_doc(
             seen.add(json.dumps(key, sort_keys=True))
             entries.append({"key": key, "method": "isotonic", "x": [0.0, 1.0], "y": [0.0, 1.0]})
     doc: dict[str, Any] = {
-        "schema": "vlm_calibration.v1",
+        "schema": "vlm_calibration.v2",
         "identity": {"fit_id": "fit-test", "evidence_report": "reports/test.md"},
         "entries": entries,
     }

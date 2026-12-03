@@ -703,6 +703,7 @@ def load_cal_inputs(
                 settings.image_max_side,
                 role.mode,
                 expected_modes_of(role, backend),
+                request_identity(settings),
             )
         # fix round 1 (F2): the key takes revision and image size from this profile, so every run's chunks must have been
         # asked under this profile's request identity (S7 records it per chunk); never relabel another identity's answers

@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "vlm_calibration.v2",
+  "title": "S7 fitted calibration bound to request identity",
+  "$comment": "The request_identity is the S7 request digest of the profile used for collection and fitting; v0 and v1 must be refitted. The sha256 is the canonical-body digest excluding sha256.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "identity", "entries", "sha256"],
+  "properties": {
+    "schema": {"const": "vlm_calibration.v2"},
+    "identity": {
+      "type": "object", "additionalProperties": false,
+      "required": ["fit_id", "evidence_report"],
+      "properties": {"fit_id": {"type": "string", "minLength": 1}, "evidence_report": {"type": "string", "minLength": 1}}
+    },
+    "entries": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/entry"}},
+    "sha256": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}
+  },
+  "$defs": {
+    "key": {
+      "type": "object", "additionalProperties": false,
+      "required": ["scoring_mode", "provider", "model_id", "model_revision", "prompt_id", "image_max_side", "image_source", "request_identity", "request_kind"],
+      "properties": {
+        "scoring_mode": {"type": "string", "minLength": 1},
+        "provider": {"type": "string", "minLength": 1},
+        "model_id": {"type": "string", "minLength": 1},
+        "model_revision": {"type": ["string", "null"], "minLength": 1},
+        "prompt_id": {"type": "string", "minLength": 1},
+        "image_max_side": {"type": ["integer", "null"], "minimum": 1},
+        "image_source": {"type": "string", "minLength": 1},
+        "request_identity": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+        "request_kind": {"type": "string", "minLength": 1}
+      }
+    },
+    "entry": {"oneOf": [
+      {"type": "object", "additionalProperties": false, "required": ["key", "method", "a", "b"], "properties": {"key": {"$ref": "#/$defs/key"}, "method": {"const": "platt"}, "a": {"type": "number"}, "b": {"type": "number"}}},
+      {"type": "object", "additionalProperties": false, "required": ["key", "method", "x", "y"], "properties": {"key": {"$ref": "#/$defs/key"}, "method": {"const": "isotonic"}, "x": {"type": "array", "minItems": 2, "items": {"type": "number", "minimum": 0, "maximum": 1}}, "y": {"type": "array", "minItems": 2, "items": {"type": "number", "minimum": 0, "maximum": 1}}}}
+    ]}
+  }
+}

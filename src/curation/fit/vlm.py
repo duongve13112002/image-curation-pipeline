@@ -1,4 +1,4 @@
-"""The S7 and S8 fit (T-022b, T-VLMKINDS): the `vlm_calibration.v1` artifact per answer mode and request kind,
+"""The S7 and S8 fit (T-022b, T-VLMKINDS): the `vlm_calibration.v2` artifact per answer mode and request kind,
 `vlm.keyword_verification.{form, p_min}` and the per-kind `decision.vlm_*` limits, from the raw answers of the collection
 runs listed in `fit.vlm_runs` (pairs.py `vlm_rows`, `merge_runs`).
 

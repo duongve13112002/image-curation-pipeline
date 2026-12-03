@@ -160,17 +160,17 @@ def test_probe_a_file_without_either_mode_is_refused_and_names_both(
     assert d.count == 0
 
 
-# ---- the ask_key is not changed by the fix -------------------------------------------------------------------------------
+# ---- ask keys bind backend-supported sampling fields ---------------------------------------------------------------
 
-# Pinned from the code at 3eb4f45 (before the fix) by `.tmp/f2/pin.py`: the stored ask_key of the two uncertain clusters.
+# T-AF-11: remeasured because backend-supported sampling fields enter each answer identity.
 PINNED_ASK_KEYS = {
     "unsupported": (
-        "sha256:23fa9d5be0b0ba13615dc8c0f5fbb6a473d2414f819ae7a332a18ef38709d405",
-        "sha256:8b5ee33127830cf6c95a33947014a6c924c47ac1b2bef75395fca3ee2872dbc5",
+        "sha256:049132232e03c77b7b6041a86c668582dd55f3e4406114a54ef71b5feb1df7c6",
+        "sha256:7c81a3ec9ecf48c565fe8c146f6014c616c9a924672ebaf1b01e887e312f8c99",
     ),
     "supported": (
-        "sha256:5b6a6d5ac88e8736d675f9ca87e1ab109035bc013d0d0d2843740ffbdc3ccbaf",
-        "sha256:933975e2a68ad5f682a1d99611d88addc0cc01c37809d454f3fad4a3f76bd70f",
+        "sha256:2baa5e2c7f192474808704071014ca7ae7b6230de0ba51911621eaaf3066fe28",
+        "sha256:4865d9ee1f7138bb7db2dc5dd19cc8fd7cc254febe7f63d0cbbfeeb9069a25cf",
     ),
 }
 

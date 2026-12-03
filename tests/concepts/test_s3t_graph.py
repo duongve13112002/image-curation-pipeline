@@ -57,7 +57,7 @@ def test_the_orientation_of_a_child_label_is_read_from_the_lower_ordinal() -> No
 def test_a_non_same_label_inside_a_same_class_is_a_conflict() -> None:
     labels = {(0, 1): "same", (1, 2): "same", (0, 2): "sibling"}
     (c,) = find_contradictions(labels, 3)
-    assert c.kind == SAME_CONFLICT and c.pairs == ((0, 2),) and c.concepts == (0, 1, 2)
+    assert c.kind == SAME_CONFLICT and c.pairs == ((0, 1), (0, 2), (1, 2)) and c.concepts == (0, 1, 2)
 
 
 def test_a_parent_label_inside_a_same_class_is_a_same_conflict_and_nothing_else() -> None:
@@ -65,7 +65,7 @@ def test_a_parent_label_inside_a_same_class_is_a_same_conflict_and_nothing_else(
     # inside one merged concept
     labels = {(0, 1): "same", (1, 2): "same", (0, 2): "parent"}
     (c,) = find_contradictions(labels, 3)
-    assert c.kind == SAME_CONFLICT and c.pairs == ((0, 2),) and c.concepts == (0, 1, 2)
+    assert c.kind == SAME_CONFLICT and c.pairs == ((0, 1), (0, 2), (1, 2)) and c.concepts == (0, 1, 2)
 
 
 def _same_classes(labels: Labels, n: int) -> list[int]:
@@ -108,9 +108,10 @@ def test_a_parent_child_pair_never_sits_unreported_inside_one_merged_concept(
     klass = _same_classes(labels, n)
     conflicts = {p for c in find_contradictions(labels, n) if c.kind == SAME_CONFLICT for p in c.pairs}
     inside = {p for p, rel in labels.items() if rel != "same" and klass[p[0]] == klass[p[1]]}
-    # every parent/child (indeed every non-same) pair inside one merged concept is a same_conflict, and nothing else is
-    assert conflicts == inside
-    assert all(labels[p] != "same" for p in conflicts)
+    # every non-same pair inside one merged concept AND every `same` edge in a conflicting class is reported (F-054)
+    conflict_classes = {klass[p[0]] for p in inside}
+    expected_same = {p for p, rel in labels.items() if rel == "same" and klass[p[0]] in conflict_classes}
+    assert conflicts == inside | expected_same
 
 
 def test_two_class_level_edges_that_disagree_are_a_conflict() -> None:
@@ -118,6 +119,7 @@ def test_two_class_level_edges_that_disagree_are_a_conflict() -> None:
     found = kinds(labels, 3)
     assert LABEL_CONFLICT in found and found[LABEL_CONFLICT] == [(0, 1, 2)]
     assert contradicted_pairs(find_contradictions(labels, 3)) == {
+        (0, 1): (LABEL_CONFLICT,),
         (0, 2): (LABEL_CONFLICT,),
         (1, 2): (LABEL_CONFLICT,),
     }
@@ -127,7 +129,41 @@ def test_a_cycle_that_only_appears_after_collapsing_same_is_found() -> None:
     labels = {(0, 1): "same", (0, 2): "parent", (1, 2): "child"}  # class {0,1} > 2 and 2 > class {0,1}
     found = kinds(labels, 3)
     assert CYCLE in found or LABEL_CONFLICT in found
-    assert contradicted_pairs(find_contradictions(labels, 3)).keys() == {(0, 2), (1, 2)}
+    assert contradicted_pairs(find_contradictions(labels, 3)).keys() == {(0, 1), (0, 2), (1, 2)}
+
+
+def test_contradictions_include_same_edges_of_all_contradiction_kinds_and_skip_unrelated_same() -> None:
+    # Unrelated `same` edge (4, 5) must NOT leak into any contradiction kind (F-054 regression).
+    same_conflict_labels: Labels = {(0, 1): "same", (0, 2): "same", (1, 2): "sibling", (4, 5): "same"}
+    assert contradicted_pairs(find_contradictions(same_conflict_labels, 6)) == {
+        (0, 1): (SAME_CONFLICT,),
+        (0, 2): (SAME_CONFLICT,),
+        (1, 2): (SAME_CONFLICT,),
+    }
+
+    # LABEL_CONFLICT across merged {0, 1} + edge (1, 2) includes (0, 1) and excludes {4, 5}.
+    label_conflict_labels: Labels = {(0, 1): "same", (0, 2): "parent", (1, 2): "sibling", (4, 5): "same"}
+    assert contradicted_pairs(find_contradictions(label_conflict_labels, 6)) == {
+        (0, 1): (LABEL_CONFLICT,),
+        (0, 2): (LABEL_CONFLICT,),
+        (1, 2): (LABEL_CONFLICT,),
+    }
+
+    # Cycle across two collapsed `same` classes {0, 1} and {2, 3} includes both `same` edges, not {4, 5}.
+    cycle_labels: Labels = {
+        (0, 1): "same",
+        (2, 3): "same",
+        (0, 2): "parent",
+        (1, 3): "child",
+        (4, 5): "same",
+    }
+    by_pair = contradicted_pairs(find_contradictions(cycle_labels, 6))
+    assert (0, 1) in by_pair and (2, 3) in by_pair
+    assert (4, 5) not in by_pair
+    assert any(
+        c.kind == CYCLE and (0, 1) in c.pairs and (2, 3) in c.pairs
+        for c in find_contradictions(cycle_labels, 6)
+    )
 
 
 def test_symmetric_labels_never_conflict_on_their_own() -> None:

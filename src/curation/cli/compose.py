@@ -84,6 +84,8 @@ class Runners:
     lazy_flags: Callable[..., Any] | None = None
     # T-023 `tree` mode: (store, tree inputs, *, run_id) -> TreeReport
     concept_tree: Callable[..., Any] | None = None
+    # F-055: concept-tree verdict import (store, tree inputs, src, run_id) -> tree ImportReport
+    tree_import: Callable[..., Any] | None = None
 
 
 def lazy_hooks(store: Any, config: Any) -> Any:
@@ -143,6 +145,7 @@ def run_tree_stage(store: Any, inputs: Any, *, run_id: str) -> Any:
 def default_runners() -> Runners:
     from curation.concepts import run_concepts
     from curation.concepts.context import export_concept_context
+    from curation.concepts.tree import import_verdicts as tree_import
     from curation.decision import run_decisions
     from curation.decode import run_decode_pass
     from curation.dedup import run_dedup
@@ -174,6 +177,7 @@ def default_runners() -> Runners:
         gpu_pass_late=run_late_pass,
         lazy_flags=run_lazy_flags,
         concept_tree=run_tree_stage,
+        tree_import=tree_import,
     )
 
 
@@ -936,12 +940,26 @@ def s7_inputs_of(
     from curation.vlm.stage import StorageStageInputs
 
     # `relations` stays None: S6 does not read the concept tree yet (the `tree` mode writes it, T-023)
-    # lazy schedule (T-030 Part 3): S6 reads the election only when the chain is current through it, and S7 the
-    # routing only when it is what S6 would compute now; None under eager, whose readers are unchanged
+    # F-062: both lazy and eager check S5 freshness before reading `dedup_rep` (eager `rep_hash` covers only
+    # `representative_order` and `source_modes`, not `filters.*`, S4, or S2); S7 reads current routing under lazy.
     hooks = lazy_hooks(store, config)
-    inputs = StorageInputs(
-        store, concepts, rep_stage_hash, election=None if hooks is None else hooks.election
-    )
+    election: Callable[[], Any]
+    if hooks is not None:
+        election = hooks.election
+    else:
+        from curation.dedup import DedupSettings, current_clusters
+        from curation.flags import FlagsSettings
+        from curation.flags.run import eager_s5_current
+
+        flags_settings = FlagsSettings.from_config(config)
+        dedup_settings = DedupSettings.from_config(config)
+
+        def election() -> Any:
+            return eager_s5_current(
+                store, flags_settings, s4=lambda: current_clusters(store, dedup_settings)
+            )[1]
+
+    inputs = StorageInputs(store, concepts, rep_stage_hash, election=election)
     attach_probe(store, config, concepts, inputs)
     # S7 reads the router index through one reader: it refuses an index built for other sources and pins the attempt
     # T-032: and one made with other probe settings or another calibrator file than the profile's, on-to-off included
@@ -977,6 +995,69 @@ def _rep_stage_hash(config: Any) -> str:
     from curation.flags import FlagsSettings, rep_hash
 
     return rep_hash(FlagsSettings.from_config(config))
+
+
+def _read_tree_verdicts(store: Any, tree_inputs: Any, src: Any) -> tuple[Any | None, Any]:
+    """Read and validate committed concept-tree verdicts once so S8 merges and hashes one captured state."""
+    from curation.concepts.inputs import read_listed_table
+    from curation.concepts.tree.plan import verdicts_shard_id, verdicts_stage_hash
+    from curation.concepts.tree.relations import FILE_VERDICTS, STAGE_VERDICTS, VERDICTS_SCHEMA
+
+    state = store.read_state(STAGE_VERDICTS, verdicts_shard_id(src.source_id))
+    if state is None:
+        return None, VERDICTS_SCHEMA.empty_table()
+    table = read_listed_table(store, state, FILE_VERDICTS)
+    if state.stage_hash != verdicts_stage_hash(tree_inputs):
+        return None, VERDICTS_SCHEMA.empty_table()
+    table = table.cast(VERDICTS_SCHEMA)
+    if any(d != src.digest for d in set(table["inputs_digest"].to_pylist())):
+        return None, VERDICTS_SCHEMA.empty_table()
+    if table.num_rows == 0:
+        return None, table
+    return state, table
+
+
+def _tree_relations(store: Any, config: Any, concepts: Any) -> Callable[[str], Any] | None:
+    """Provide the committed concept tree relations to S8 (`StorageDecisionInputs.relations`), or None when no
+    folder-mode source has a committed concept-tree pairs shard (decision 136: unconstrained with `RELATIONS_ABSENT`)."""
+    if not concepts.sources:
+        return None
+    from curation.concepts.errors import ConceptsConfigError, ConceptsError, ConceptsStale
+    from curation.concepts.tree import TreeInputs, TreeSettings, merge_decisions, open_tree, read_relations
+    from curation.concepts.tree.plan import pairs_shard_id
+    from curation.concepts.tree.relations import STAGE_PAIRS
+    from curation.decision import DecisionInputError, DecisionNotRun, SourceRelations
+    from curation.decision.inputs import digest_parts
+    from curation.vlm.errors import VlmConfigError
+    from curation.vlm.settings import VlmSettings
+
+    if not any(store.read_state(STAGE_PAIRS, pairs_shard_id(s.id)) is not None for s in concepts.sources):
+        return None
+    try:
+        tree = TreeSettings.from_config(config)
+        tree_inputs = TreeInputs.build(
+            concepts, tree, VlmSettings.from_config(config, store.project_root, (tree.role,))
+        )
+    except (ConceptsConfigError, VlmConfigError) as exc:
+        raise DecisionInputError(f"S3 concept tree settings cannot be built: {exc}") from exc
+
+    def source_relations(source_id: str) -> SourceRelations:
+        try:
+            chain = open_tree(store, tree_inputs, source_id)
+        except (ConceptsStale, ConceptsError) as exc:
+            raise DecisionNotRun(f"S3 concept tree is not current for source {source_id!r}: {exc}") from exc
+        v_state, verdicts = _read_tree_verdicts(store, tree_inputs, chain.src)
+        decisions = merge_decisions(read_relations(store, chain), [verdicts])
+        digest = digest_parts(
+            "tree.relations.v1",
+            chain.src.digest,
+            chain.pairs.attempt_id,
+            *(b.attempt_id for b in chain.blocks),
+            "no verdicts" if v_state is None else v_state.attempt_id,
+        )
+        return SourceRelations(decisions=decisions, n_concepts=chain.src.n_concepts, digest=digest)
+
+    return source_relations
 
 
 def decision_inputs(
@@ -1030,6 +1111,7 @@ def decision_inputs(
         store,
         [s.id for s in ds.sources],
         concepts,
+        relations=_tree_relations(store, config, concepts),
         chunk_set=ds.chunk_set,
         rep_stage_hash=rep,
         lazy=None if hooks is None else hooks.decided,
@@ -1121,6 +1203,92 @@ def _decide(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any],
     return steps
 
 
+def _parquet_rows(store: Any, keys: Sequence[str], *, fallback: int) -> int:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    if keys and all(store.stat(k) is not None for k in keys):
+        return sum(int(pq.read_metadata(pa.BufferReader(store.backend.read(k))).num_rows) for k in keys)
+    return fallback
+
+
+def _import_tree_verdicts(
+    store: Any,
+    config: Any,
+    root: Path,
+    concepts: Any,
+    run_id: str,
+    tree_import: Callable[..., Any] | None,
+) -> list[tuple[str, Any]]:
+    """Import concept-tree verdict files for folder-mode sources that hold pending verdict files or stored verdicts."""
+    if not concepts.sources:
+        return []
+    from curation.concepts.tree import TreeInputs, TreeSettings, locate
+    from curation.concepts.tree import import_verdicts as default_tree_import
+    from curation.concepts.tree.plan import verdicts_shard_id
+    from curation.concepts.tree.relations import STAGE_VERDICTS
+    from curation.concepts.tree.review import review_prefix
+    from curation.review_paths import VERDICT_FILE
+    from curation.vlm.settings import VlmSettings
+
+    needed: list[Any] = []
+    for source in concepts.sources:
+        prefix = review_prefix(run_id, source.id)
+        has_files = any(
+            folder == prefix and VERDICT_FILE.fullmatch(name) is not None
+            for page in store.list_pages(prefix)
+            for item in page.items
+            for folder, _, name in (item.key.rpartition("/"),)
+        )
+        has_state = store.read_state(STAGE_VERDICTS, verdicts_shard_id(source.id)) is not None
+        if has_files or has_state:
+            needed.append(source)
+    if not needed:
+        return []
+    tree = TreeSettings.from_config(config)
+    tree_inputs = TreeInputs.build(concepts, tree, VlmSettings.from_config(config, root, (tree.role,)))
+    importer = default_tree_import if tree_import is None else tree_import
+    out: list[tuple[str, Any]] = []
+    for source in needed:
+        src = locate(store, tree_inputs, source)
+        out.append((source.id, importer(store, tree_inputs, src, run_id)))
+    return out
+
+
+def _merge_tree_imports(store: Any, report: Any, tree_reports: list[tuple[str, Any]]) -> Any:
+    from curation.review import ImportReport
+
+    files = list(report.files)
+    notes = list(report.notes)
+    committed = bool(report.committed)
+    n_new = int(report.n_new)
+    n_unsure = int(report.n_unsure)
+    n_rows = int(report.n_rows)
+    for sid, tr in tree_reports:
+        committed = committed or bool(tr.committed)
+        files.extend(tr.files)
+        n_new += int(tr.n_new)
+        n_unsure += int(tr.n_unsure)
+        n_rows += _parquet_rows(store, tr.files, fallback=int(tr.n_new))
+        notes.append(
+            f"concept-tree ({sid}): {len(tr.files)} verdict file(s), {tr.n_new} new or changed, "
+            f"{tr.n_unsure} unsure"
+        )
+        notes.extend(tr.notes)
+    return ImportReport(
+        committed=committed,
+        files=files,
+        n_rows=n_rows,
+        n_new=n_new,
+        n_unsure=n_unsure,
+        notes=notes,
+        audit_files=list(report.audit_files),
+        audit_rows=int(report.audit_rows),
+        audit_new=int(report.audit_new),
+        audit_committed=bool(report.audit_committed),
+    )
+
+
 def _review(which: str) -> Callable[[Any, Path, str, Runners], Callable[[Any], list[Step]]]:
     def chain(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], list[Step]]:
         from curation.review import ReviewSettings
@@ -1147,7 +1315,11 @@ def _review(which: str) -> Callable[[Any, Path, str, Runners], Callable[[Any], l
                         return [
                             oc.from_review_export(r.review_export(store, ds, rs, inputs, run_id, **extra))
                         ]
-                    return [oc.from_review_import(r.review_import(store, ds, rs, inputs, run_id))]
+                    report = r.review_import(store, ds, rs, inputs, run_id)
+                    tree_reports = _import_tree_verdicts(store, config, root, concepts, run_id, r.tree_import)
+                    if tree_reports:
+                        report = _merge_tree_imports(store, report, tree_reports)
+                    return [oc.from_review_import(report)]
                 except (
                     DecisionNotRun
                 ) as exc:  # the stage's own "run `decide` first": a `not_run`, not a failure

@@ -17,7 +17,7 @@ import pytest
 from curation.fit.errors import FitInputError
 from curation.fit.pairs import POP_CONSTRUCTION, POP_OWN_WRONG_FOLDER, VlmRow, merge_runs
 
-KEY = ("score_first_token", "prov", "m", "r", "p", 1024, "original", "g")
+KEY = ("score_first_token", "prov", "m", "r", "p", 1024, "original", "sha256:" + "1" * 64, "g")
 
 
 def row(kind: str, ask_key: str, *, content: str = "c1", **over: Any) -> VlmRow:

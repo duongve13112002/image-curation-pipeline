@@ -32,7 +32,17 @@ from curation.fit.vlm_confirm import (
 from curation.router.artifact import body_sha256
 from curation.vlm.stage_calibration import KEY_FIELDS
 
-KEY = ("structured_answer", "anthropic", "m", None, "keyword_visibility_abcd_v0", 1024, "original", "keyword")
+KEY = (
+    "structured_answer",
+    "anthropic",
+    "m",
+    None,
+    "keyword_visibility_abcd_v0",
+    1024,
+    "original",
+    "sha256:" + "1" * 64,
+    "keyword",
+)
 LEVEL = 91 / 93
 UNCORRECTED = SimpleNamespace(user_verdicts_file=None, vlm_label_exclusions_file=None)
 
@@ -73,9 +83,9 @@ def confirm_verified(*args: Any, **kwargs: Any) -> dict[str, Any]:
 
 def artifact(root: Path, level: float = LEVEL) -> tuple[Path, str]:
     names = ("scoring_mode", "provider", "model_id", "model_revision", "prompt_id", "image_max_side", "image_source",
-             "request_kind")  # fmt: skip
+             "request_identity", "request_kind")  # fmt: skip
     doc: dict[str, Any] = {
-        "schema": "vlm_calibration.v1",
+        "schema": "vlm_calibration.v2",
         "identity": {"fit_id": "f", "evidence_report": "e.md"},
         "entries": [
             {"key": dict(zip(names, KEY, strict=True)), "method": "isotonic",
@@ -351,7 +361,8 @@ def test_each_exclusion_sentinel_refuses_before_build_read(tmp_path: Path, sourc
         (4, "other-prompt"),
         (5, 512),
         (6, "thumbnail"),
-        (7, "own"),
+        (7, "sha256:" + "2" * 64),
+        (8, "own"),
     ],
 )
 def test_calibration_key_fields_override_and_refuse_mismatch(tmp_path: Path, index: int, value: Any) -> None:
@@ -849,10 +860,8 @@ def test_the_shipped_freeze_file_holds_the_frozen_values() -> None:
     from curation.fit.vlm_confirm import load_freeze
 
     repo = Path(__file__).resolve().parents[2]
-    f = load_freeze(repo / "experiments" / "e2elarge" / "kwhold.freeze.yaml", repo)
-    assert f.cut == 91 / 93 and f.precision_min == 0.99 and f.confirm == "point_estimate"
-    assert f.min_rows_at_cut == 1000 and f.request_kind == "keyword"
-    assert f.artifact_sha256 == "sha256:d38d2a563ef1f2bc6f303859ffd5b680f99cbb7c459615423d4d34fc982630bc"
+    with pytest.raises(ConfirmRefused, match="request_identity.*refit"):
+        load_freeze(repo / "experiments" / "e2elarge" / "kwhold.freeze.yaml", repo)
 
 
 def test_unbuilt_frozen_cohort_is_refused_before_any_input_is_opened(
@@ -880,6 +889,8 @@ def test_the_tracked_freeze_with_unfrozen_questions_is_refused_before_any_answer
         (repo / "experiments" / "e2elarge" / "kwhold.freeze.yaml").read_text(encoding="utf-8")
     )
     raw["question_count"] = raw["question_sha256"] = "fit_from_collection"
+    # Test double: the historical freeze has no v2 key; the old artifact itself is never upgraded.
+    raw["calibration_key"]["request_identity"] = KEY[-2]
     copy = tmp_path / "freeze.yaml"
     copy.write_text(json.dumps(raw), encoding="utf-8")
     f = vlm_confirm.load_freeze(copy, repo)

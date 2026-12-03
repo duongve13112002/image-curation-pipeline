@@ -43,7 +43,8 @@ def test_a_an_own_call_keyed_like_the_c_cal_entries_is_bound_ok_with_a_probabili
     base = _base(root)
     doc = _doc(base, [0.0, 0.1])
     own = [e for e in doc["entries"] if e["key"]["request_kind"] == "own"]
-    assert own and all(set(e["key"]) == C_CAL_KEY_FIELDS for e in doc["entries"])
+    # The synthetic v2 map adds request identity; the historical c-cal remains v1 and needs refitting.
+    assert own and all(set(e["key"]) == C_CAL_KEY_FIELDS | {"request_identity"} for e in doc["entries"])
     s = s7s_bind(base, doc)
     store = _store(root)
     try:

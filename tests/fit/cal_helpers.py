@@ -219,8 +219,12 @@ def router_world(seed: int = 5, *, per_split: int = 1, same_test: bool = True) -
 
 
 ROLES = {
-    SCORER: RoleIdentity("p-scorer", "rev-1", 1024, "score_first_token", ("score_first_token",)),
-    KEYWORD_SCORER: RoleIdentity("p-keyword", "rev-1", 1024, "score_first_token", ("score_first_token",)),
+    SCORER: RoleIdentity(
+        "p-scorer", "rev-1", 1024, "score_first_token", ("score_first_token",), "sha256:" + "1" * 64
+    ),
+    KEYWORD_SCORER: RoleIdentity(
+        "p-keyword", "rev-1", 1024, "score_first_token", ("score_first_token",), "sha256:" + "1" * 64
+    ),
 }
 
 

@@ -55,9 +55,12 @@ def test_artifact_names_compare_up_to_case_and_every_fit_reserves_the_collection
         check_names([_result("router.calibrator", s.vlm_collection_artifact.upper())], s)
 
 
-def test_collect_artifact_never_replaces_a_foreign_file_or_a_case_variant(project: Path) -> None:
+def test_collect_artifact_never_replaces_a_foreign_file_or_a_case_variant(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """G2: an existing router head is never overwritten; a case-only variant of fit.vlm_artifact is refused; an existing
     collection file is rewritten (a role or backend change)."""
+    monkeypatch.setattr("curation.fit.collect.request_identity", lambda _: "sha256:" + "1" * 64)
     store = fit_open_store(project, "fix1-g2")
     try:
         head = b'{"schema": "router_calibrator.v0"}'
