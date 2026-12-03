@@ -1,7 +1,7 @@
 """Stage-hash components of S0/S1 (T-ADOPTSTALE, decision 265): which part of `decode`'s stage hash a kept shard may differ in.
 
-`config` holds the row-policy keys: they change the status of a row (too small, too large, refused), never the layout of
-a stored column. Every other key of `DecodeSettings.hash_view()` defines a stored column (the perceptual hash width, the
+`config` holds the adoptable row-policy keys. The minimum-side threshold is identity because its result is a stored fact.
+Every other key of `DecodeSettings.hash_view()` defines a stored column (the perceptual hash width, the
 working size, the thumbnail geometry and encoding: S4 compares hashes across shards, S2 reads the thumbnails), so it is
 a `format.<key>` component and a difference is refused. Library versions and the code version are identity too.
 
@@ -24,7 +24,6 @@ CONFIG_KEYS = frozenset(
         "integrity.max_image_pixels",
         "integrity.animated_formats",
         "integrity.other_multi_frame",
-        "integrity.min_side_px",
         "integrity.decode_time_limit_s",
         "integrity.max_file_bytes",
     }

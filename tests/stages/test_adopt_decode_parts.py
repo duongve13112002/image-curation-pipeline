@@ -44,7 +44,8 @@ def test_every_integrity_key_of_the_view_is_declared_config_except_the_fallback_
     view = set(_settings(tmp_path).hash_view())
     assert CONFIG_KEYS <= view  # a renamed key must not silently fall out of the config set
     assert {k for k in view if k.startswith("integrity.")} == set(CONFIG_KEYS) | {
-        "integrity.decode_fallbacks"
+        "integrity.decode_fallbacks",
+        "integrity.min_side_px",
     }
 
 
@@ -89,7 +90,6 @@ def test_a_fallback_toggle_that_moves_the_library_list_is_refused_naming_the_key
         {"max_image_pixels": 123_456},
         {"animated_formats": frozenset({"gif"})},
         {"other_multi_frame": "first_frame"},
-        {"min_side_px": 3},
         {"decode_time_limit_s": 99.5},
         {"max_file_bytes": 7_777},
     ],
@@ -108,6 +108,7 @@ def test_a_row_policy_key_is_config_only(tmp_path: Path, changes: dict[str, Any]
     ("field", "value", "component"),
     [
         ("phash_bits", 7, "format.features.phash_bits"),
+        ("min_side_px", 3, "format.integrity.min_side_px"),
         ("working_size_long_side", 333, "format.features.working_size_long_side"),
         ("thumb_long_side", 33, "format.paths.thumb_long_side"),
         ("thumb_jpeg_quality", 33, "format.paths.thumb_jpeg_quality"),
@@ -150,7 +151,7 @@ def test_library_versions_and_the_code_version_are_identity(
 def test_adoption_is_none_unless_listed_and_decides_by_component(tmp_path: Path) -> None:
     base = _settings(tmp_path)
     assert adoption_of(base, decode_run.meta_document(base)) is None
-    listed = dataclasses.replace(base, adopt_stale_config=("decode",), min_side_px=5)
+    listed = dataclasses.replace(base, adopt_stale_config=("decode",), max_file_bytes=5)
     adoption = adoption_of(listed, decode_run.meta_document(listed))
     assert adoption is not None
 

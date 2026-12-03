@@ -14,6 +14,7 @@ from functools import partial
 from typing import Any
 
 from curation import cancel
+from curation.profile.paths import resolve_location
 from curation.storage import ReadOnlyView, StageAdoption, Storage, StorageError, adopt_preflight
 from curation.storage.adopt import AdoptRefused
 from curation.storage.completion import StopClock
@@ -49,6 +50,7 @@ from .pool import DecodeBackend, DecodePool, PoolError
 from .settings import (
     DecodeConfigError,
     DecodeSettings,
+    SourceSpec,
     check_info_roots,
     check_source_roots,
     ensure_decoders_available,
@@ -178,6 +180,14 @@ def stage_hash_of(settings: DecodeSettings) -> str:
     return "sha256:" + hashlib.sha256(body).hexdigest()
 
 
+def _root_identity(store: Storage, spec: SourceSpec, place: str) -> str:
+    location = spec.info_root if place == INFO_REFERENCE_ENTRY else spec.root
+    assert location is not None
+    return (
+        str(resolve_location(store.project_root, location)) if store.settings.backend == "posix" else location
+    )
+
+
 def _preflight(
     store: Storage, settings: DecodeSettings
 ) -> tuple[PassReport, dict[str, ReadOnlyView], StageAdoption | None, dict[str, tuple[str, ...]]]:
@@ -213,7 +223,10 @@ def _preflight(
             for place in places[spec.id]:
                 entries = list_source(views[view_key(spec.id, place)], spec, settings, place)
                 items += [
-                    (p.shard_id, p.digest) for p in plan_shards(spec.id, entries, settings.shard_size, place)
+                    (p.shard_id, p.digest)
+                    for p in plan_shards(
+                        spec.id, entries, settings.shard_size, place, _root_identity(store, spec, place)
+                    )
                 ]
         summary = adopt_preflight(store, STAGE, items, stage_hash, adoption)
         report.adopted = {**summary.as_dict()}
@@ -338,7 +351,9 @@ def _run_pass(store: Storage, settings: DecodeSettings, *, pool: DecodeBackend |
             spec = settings.sources[spec_index]
             nested = NestedSkips()
             entries = list_source(views[view_key(spec.id, place)], spec, settings, place, nested)
-            for plan in plan_shards(source_id, entries, settings.shard_size, place):
+            for plan in plan_shards(
+                source_id, entries, settings.shard_size, place, _root_identity(store, spec, place)
+            ):
                 while not stop.is_set():
                     try:
                         plans.put(plan, timeout=QUEUE_POLL_S)

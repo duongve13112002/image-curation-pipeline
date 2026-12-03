@@ -60,7 +60,7 @@ def test_a_row_policy_change_keeps_every_shard_and_a_new_file_makes_one_new_shar
     h.write_tree(
         inp, {"d/00.png": h.png(30, size=(50, 30))}
     )  # lists last: a third shard, the first two keep their digest
-    changed = settings(root, inp, adopt=["decode"], integrity__min_side_px=21)
+    changed = settings(root, inp, adopt=["decode"], integrity__decode_time_limit_s=45)
     assert run_mod.stage_hash_of(changed) != first.stage_hash
     second = h.run_inline(store, changed)
 
@@ -129,7 +129,7 @@ def test_an_identity_change_refuses_before_any_write(
     first = h.run_inline(store, settings(root, inp))
     before = states(store, first)
     index_before = read_index(store, "main")
-    extra: dict[str, Any] = {"integrity__min_side_px": 21}
+    extra: dict[str, Any] = {"integrity__decode_time_limit_s": 45}
     if what == "thumb":
         extra["paths__thumb_long_side"] = 80
     if what == "working":
@@ -216,7 +216,7 @@ def test_one_identity_stale_source_refuses_the_whole_stage_and_keeps_the_config_
         first = h.run_inline(store, h.settings_of(main_only))  # main under the base config
         other = h.run_inline(store, h.settings_of(second_only))  # second under another thumbnail size
         before = {**states(store, first), **states(store, other)}
-        final = h.override(both(integrity__min_side_px=21), ADOPT, ["decode"])
+        final = h.override(both(integrity__decode_time_limit_s=45), ADOPT, ["decode"])
         with pytest.raises(AdoptRefused, match="paths.thumb_long_side"):
             h.run_inline(store, h.settings_of(final))
         assert {**states(store, first), **states(store, other)} == before

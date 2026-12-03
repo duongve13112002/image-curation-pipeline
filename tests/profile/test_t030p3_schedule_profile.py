@@ -20,10 +20,10 @@ from profile_helpers import REPO, del_path, has_problem, load_data, problems_of,
 
 # measured at 4abaf2a with `python -B -m curation.profile <file> --project-root .` (tasks/active/T-030.md, design D4)
 PINNED = {
-    "configs/curation.example.yaml": "sha256:109ff3f203c9d5745346ca3171f267a14e97930badcc8654a9f702fcbc870f87",
-    "configs/curation.dev.example.yaml": "sha256:cb6d04abaa828e5519856848045e310fb47e6829d6a48a47b28d41cc8ebe0b76",
-    "configs/curation.server.proposal.yaml": "sha256:1e7bef2aba5b89fcf1209252ff8c6af1805222fec692ea574434b9675068c1ec",
-    "configs/curation.dev.e2elarge.yaml": "sha256:b5151259ee7689bec5f50a201bca61b3d05ec4093ce3435fd57a152736a8cdee",
+    "configs/curation.example.yaml": "sha256:c135d809b9a6a575859813896a8d1289392b3114b2d00e75f3855e2d68be5760",
+    "configs/curation.dev.example.yaml": "sha256:e24f2727c99bca297185f2755b87852953952cdd6e0fe2dc918191c534126dcb",
+    "configs/curation.server.proposal.yaml": "sha256:6137ba13445cda8b73ce83e8f1c3f6ad9423322c7286f4fc6f6157f50eb8c975",
+    "configs/curation.dev.e2elarge.yaml": "sha256:29b3b90d4cac7045ddb46ac70bdea934106573667f91cfff99b1c810e9d9485d",
 }
 
 
@@ -40,12 +40,12 @@ PINNED = {
 # `.tmp/T-KWREFIT/pins2.py`).
 # T-AF-15: the explicit S4 reservation changes each full profile identity (decision 681).
 # T-AF-02: `storage.claim_lease_s` is an operational clock (`reads.UNHASHED_CLOCKS`): it moves these whole-profile
-# hashes only, never a stage hash.
+# hashes only, never a stage hash. T-AF-08 (merged on top): representative priority and doubt actions move all four.
 WITH_CLOCKS = {
-    "configs/curation.example.yaml": "sha256:2a941067d8f801d2ba2cb88a4fe95a443167ee574f35e234c5db8d043a9b308a",
-    "configs/curation.dev.example.yaml": "sha256:f642e19475994a5efaa75900f32a2a5a40f3047e82393f6bc8673a0e6743f123",
-    "configs/curation.server.proposal.yaml": "sha256:2319d10cbfdd75434367ca00dfea6d1ec4cf582af6dd4141bb98a2b9a5bad886",
-    "configs/curation.dev.e2elarge.yaml": "sha256:9644524cdb7f2d6fd03348f49f56e6c3ece343455fde80b0c2d9a843366e204a",
+    "configs/curation.example.yaml": "sha256:4365ea74eff4edfdfc504fd67e1610740d069bec3c1c8f8f96d5d7197ec78792",
+    "configs/curation.dev.example.yaml": "sha256:4f554a3dec124b9dbad942ce469992935e328fff4973ab027d35dda8984034eb",
+    "configs/curation.server.proposal.yaml": "sha256:50af760dc9a9ba90b6888d869977ad646b75796438f9fc5c7ac78182b642d904",
+    "configs/curation.dev.e2elarge.yaml": "sha256:9cc318a2773a756712f63ff10ac2473defd74253eed9706a7c41962a57dc376b",
 }
 GPU_LIFECYCLE = (("gpu_pass",), ("concepts", "run"))  # T-GPUSTART: blocks holding the two new keys each
 # T-032: the keys added after 4abaf2a; with the probe off none of them reaches a hash

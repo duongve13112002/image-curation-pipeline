@@ -46,10 +46,11 @@ PIN_CALIBRATOR_POSIX = "sha256:602fbad4f7b333bb1b8149b15e0e7dc99ddc535ac587a088f
 # T-AF-19 (merged on top of T-AF-15): the confirmation reservation keys move both identities again.
 # T-AF-02 (merged on top of T-AF-10): `storage.claim_lease_s` (an unhashed operational clock) moves the whole-profile
 # hash only; PIN_STAGE_INPUTS did not move.
-PIN_CONFIG_HASH = "sha256:af087cc6cec109625dfa2b3745164a63258ef435106d2bcca3927739efa1ba05"
+# T-AF-08 (merged on top of T-AF-02): the example doubt action and representative priority move both identities.
+PIN_CONFIG_HASH = "sha256:8996d31df61da8763098ab75101d7e52a39aa34bca3166bc5a3d09650029cf77"
 # T-AF-06: disabled context generator inputs no longer belong to S3.
 PIN_STAGE_INPUTS = (
-    "sha256:8f779d2d27b9f60d680e3569406f8146312e7485c271379bdc7e48a08d1cf0e9"  # S8 workers excluded
+    "sha256:f462e5e02799690aaa44473b243588e81ae610887529820e15db1ad2f2f0c24e"  # T-AF-08 doubt action
 )
 
 

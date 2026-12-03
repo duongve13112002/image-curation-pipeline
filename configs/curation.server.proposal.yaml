@@ -128,7 +128,7 @@ review:
 decision:
   recall_target: 0.98                    # R-036 (user decision)
   review_budget_fraction: 0.05           # R-036 (user decision)
-  uncertain_action: {filter: keep_flagged, single_signal_reject: review, uncertain_concept: keep_flagged, unrouted: keep_flagged, folder_unhealthy: keep_flagged}   # decisions 214, 291 (user): doubt is kept with `uncertain`; one signal never rejects
+  uncertain_action: {filter: keep_flagged, single_signal_reject: keep_flagged, uncertain_concept: keep_flagged, unrouted: keep_flagged, folder_unhealthy: keep_flagged}   # decisions 214, 291 (user): doubt is kept with `uncertain`; one signal never rejects
   vlm_present_p_min: fit_from_gt         # gap D: no own-kind cut confirmed (present precision 0.952 test, target 0.99); a calibration on your backend is needed (decision 52)
   vlm_absent_p_max: fit_from_gt          # gap D
   vlm_candidate_present_p_min: fit_from_gt   # gap C

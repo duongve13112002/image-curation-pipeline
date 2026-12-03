@@ -29,18 +29,19 @@ ADJUDICATE = {
 # merge of main `6e04c563`, these are main's own values, because T-VLMCAL (decision 513) put `vlm.stage.calibration_use` and
 # `calibration_sha256` into the S8 identity. Measured on main's bytes and on the merged tree with the same probe
 # (tasks/active/T-032.md, "D1 build, step 2"): equal, so a probe-off profile adds nothing to main's S8 input.
-# T-AF-10: each input changes because decision.run.workers leaves the S8 view.
+# T-AF-10: each input changes because decision.run.workers leaves the S8 view; T-AF-08 (merged on top): the
+# single-signal doubt action now defaults to keep_flagged.
 S8_INPUT = {
-    "configs/curation.example.yaml": "sha256:35088cb28400945447b29f64ed4fb5f8935b426e58b5069f0a50626aa220e751",
-    "configs/curation.dev.example.yaml": "sha256:e636f8b84793596d31f47be763ccdf99cfe61d8e56a038fe0a249cad92eae584",
-    "configs/curation.server.proposal.yaml": "sha256:20b4ea0cb9361124a3a6bc2a774a668f93a6cf38681b13c084d6519be786ee62",
-    "configs/curation.dev.e2elarge.yaml": "sha256:7b3aeb5efaa39655a9a482711b8ba961b867c5879aa58afca4b2204a45097e17",
+    "configs/curation.example.yaml": "sha256:123f3ba5cf9e1171902e39fbe2d4554d7826929dedd14effd6a03e4c8bc67ea5",
+    "configs/curation.dev.example.yaml": "sha256:d4d6180ea329ae46f7ba9073eec9b169e350c0a4143adba3408ad7e67fee9f40",
+    "configs/curation.server.proposal.yaml": "sha256:69aa236c5a5e26cb12defe8eccb7c4e0de572a3b335e6d612d023600a6d6eb66",
+    "configs/curation.dev.e2elarge.yaml": "sha256:3c88bcb46e2475826bb9ebc0cfda4079c37f90abf6e6db88b566f58fcc01dc20",
 }
 E2E = "configs/curation.dev.e2elarge.yaml"  # the shipped profile whose S8 settings load (no S8 sentinel)
 # main 6e04c563, POLICY_SALT v9
-E2E_STAGE_V9 = "sha256:fb5b130550cac27025de4eefbf96765e300665d6dbd55dd23561468b08f83ee3"  # changed S8 input
+E2E_STAGE_V9 = "sha256:438546270f11bfcaf530ebbd87c259e2f38e75b811f76b6ed926f575bcbd1090"  # changed S8 input
 # T-KWFIX: POLICY_SALT v10 (the present cuts' `at_or_above` rule); the S8 input bytes are unchanged (`S8_INPUT`)
-E2E_STAGE = "sha256:edf73a872168f9b8651529de040edffa50357447313573b2b1b5567b2a441221"  # v12 and S8 input
+E2E_STAGE = "sha256:d5d8d5ca404935329e45e4099962f6093d1259a2146a37eecee270c9cb5ba5cc"  # v12 and S8 input
 # T-KWFIX: the whole-profile hash moved with the fit-only key `fit.calibration.isotonic_min_block_rows` (was
 # sha256:e809b17f..., main 6e04c563); E2E_STAGE, the S8 identity, is unchanged. The merge of main a804c232 into
 # T-GPUSTART re-measured it (was sha256:2316a344... on main): the four GPU worker lifecycle keys are in
@@ -49,7 +50,8 @@ E2E_STAGE = "sha256:edf73a872168f9b8651529de040edffa50357447313573b2b1b5567b2a44
 # gives the old value, `.tmp/T-KWREFIT/pins2.py`); E2E_STAGE is unchanged
 # T-AF-15 and T-AF-19 (merged): the S4 and confirmation reservation keys change the full profile identity, not S8's.
 # T-AF-02 (merged): the operational key `storage.claim_lease_s` (`reads.UNHASHED_CLOCKS`) moves the whole-profile hash only.
-E2E_CONFIG = "sha256:9644524cdb7f2d6fd03348f49f56e6c3ece343455fde80b0c2d9a843366e204a"
+# T-AF-08 (merged on top of T-AF-02): changed example profile values.
+E2E_CONFIG = "sha256:9cc318a2773a756712f63ff10ac2473defd74253eed9706a7c41962a57dc376b"
 
 
 def _load(name: str) -> Config:

@@ -448,7 +448,7 @@ dedup:
   possible_dup_action: flag              # flag | review, never reject (one signal only, R-001)
   max_cluster_size: fit_from_audit       # chaining guard: cap on distinct content ids of one near-edge component
   medoid_cosine_min: fit_from_audit      # chaining guard: members below this cosine to the approximate medoid are split off
-  representative_order: [folder_mode_first, not_rejected, resolution, iqa, file_bytes]
+  representative_order: [not_rejected, folder_mode_first, resolution, iqa, file_bytes]
 
 filters:                                 # each filter maps levels to actions: flag | review | reject (contracts/README.md#enums)
   min_side:    {enabled: true, flag_below: fit_from_gt, start: 256, actions: {low_quality: flag}}   # N005; the shorter side in pixels
@@ -651,7 +651,7 @@ review:                                  # R-034, decision 72: batches reviewed 
   truth: {min_agent_judges: 1}            # T-025 (decisions 401, 402): `ground_truth review-truth` keeps a user keep/reject on an item judged by at least this many agent families; evaluation only, no fit reads it (example value, PM decision pending user review)
   cross_family_check_fraction: fit_from_pilot
   cross_family_seed: 0                   # decides which batches the cross-family check samples (example value; recorded in the batch index)
-  # T-NOREVIEW (decision 291): of the images S8 kept in doubt (`decision.uncertain_action: keep_flagged`), at most this many per run go to review to watch quality, stratified by reason code (null: no cap). A review budget, not a fitted threshold (PM decision pending user review)
+  # T-NOREVIEW (decision 291): of the images S8 kept in doubt (`decision.uncertain_action: keep_flagged`), at most this many per run go to review to watch quality, stratified by reason code. A finite review budget, not a fitted threshold (PM decision pending user review)
   monitor_sample_max: 500
   monitor_sample_seed: 0                 # decides which kept-in-doubt images the monitoring sample takes (example value)
   # T-024: the removal audit (PM decision pending user review): of the images the export profile REMOVES, `review-export` sends at most `per_reason_max` per removal reason (reason code, `outcome:<o>` without one, `flag:<f>` for `export.remove.flags`) to the judge, which says whether the removal is correct. MEASUREMENT ONLY: the verdicts go to `audit_reviews`, no stage reads them, no image is restored or removed by them
@@ -719,8 +719,8 @@ review:                                  # R-034, decision 72: batches reviewed 
 decision:
   recall_target: 0.98                    # R-036 (user decision)
   review_budget_fraction: 0.05           # R-036; the share of occurrences in doubt (review plus kept `uncertain`); above it the run reports and the operating point is refitted
-  # T-NOREVIEW (decision 291): per doubt kind, `review` (the old rule) or `keep_flagged` (kept with the `uncertain` flag and its reason codes; only the monitoring sample `review.monitor_sample_max` goes to review). `unprocessed` and `too_large` always go to review. `single_signal_reject` stays `review`: a lone reject signal such as explicit NSFW is a safety path (R-009, R-035, decision 214; PM decision pending user review)
-  uncertain_action: {filter: keep_flagged, single_signal_reject: review, uncertain_concept: keep_flagged, unrouted: keep_flagged, folder_unhealthy: keep_flagged}
+  # T-NOREVIEW (decision 291): per doubt kind, `review` or `keep_flagged` (kept with `uncertain` and reason codes; only the monitoring sample goes to review). `unprocessed` and `too_large` always go to review.
+  uncertain_action: {filter: keep_flagged, single_signal_reject: keep_flagged, uncertain_concept: keep_flagged, unrouted: keep_flagged, folder_unhealthy: keep_flagged}
   # decision 375 (R-001): a review `reject` removes an image only when this many independent judges (distinct agent families, or the user) rejected it and none kept it; fewer keeps the image with `uncertain` and `UNCONFIRMED_REJECT` and queues it for another judge. Integer >= 2: a lower value is refused (safety floor). Example value, not a measured threshold
   reject_min_judges: 2
   # decision 387 (R-007): true = the user's own review `reject` (the gold annotator) is final and removes the image alone, even against an agent `keep`; the floor above then binds agent judges only. A user's `keep` still keeps the image against any number of agent rejects, and a user `unsure` is not a reject. false = decision 375 for the user too (the user counts as one judge). Required, no default

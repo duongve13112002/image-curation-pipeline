@@ -179,7 +179,11 @@ def shard_id_of(source_id: str, entries: tuple[Entry, ...], place: str = IMAGE_E
 
 
 def plan_shards(
-    source_id: str, entries: Iterable[Entry], shard_size: int, place: str = IMAGE_ENTRY
+    source_id: str,
+    entries: Iterable[Entry],
+    shard_size: int,
+    place: str = IMAGE_ENTRY,
+    root_identity: str = "",
 ) -> Iterator[ShardPlan]:
     """Cut a stream of entries into consecutive shards of `shard_size` (the last may be shorter). Every entry lands in
     exactly one shard and the cut depends only on the order and the size."""
@@ -190,15 +194,16 @@ def plan_shards(
     for entry in entries:
         batch.append(entry)
         if len(batch) == shard_size:
-            yield _plan(source_id, batch, position, place)
+            yield _plan(source_id, batch, position, place, root_identity)
             batch = []
             position += 1
     if batch:
-        yield _plan(source_id, batch, position, place)
+        yield _plan(source_id, batch, position, place, root_identity)
 
 
-def _plan(source_id: str, batch: list[Entry], position: int, place: str) -> ShardPlan:
+def _plan(source_id: str, batch: list[Entry], position: int, place: str, root_identity: str) -> ShardPlan:
     members = tuple(batch)
-    return ShardPlan(
-        source_id, shard_id_of(source_id, members, place), members, input_digest(members), position, place
-    )
+    digest = input_digest(members)
+    if root_identity:
+        digest = "sha256:" + hashlib.sha256((root_identity + "\0" + digest).encode("utf-8")).hexdigest()
+    return ShardPlan(source_id, shard_id_of(source_id, members, place), members, digest, position, place)

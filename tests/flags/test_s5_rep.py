@@ -134,7 +134,7 @@ def test_s5_rep_the_decision_307_code_version_changes_both_stage_hashes(
     from curation.flags import run as flags_run
 
     s = s5_settings(root)
-    assert flags_run.CODE_VERSION == "flags.v5"  # T-SCANFIX reads the second detector and its cuts
+    assert flags_run.CODE_VERSION == "flags.v6"  # suggestive rejection now requires detector agreement
     now = (flags_run.rep_hash(s), flags_run.flags_hash(s))
     monkeypatch.setattr(flags_run, "CODE_VERSION", "flags.v4")
     old = (flags_run.rep_hash(s), flags_run.flags_hash(s))

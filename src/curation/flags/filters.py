@@ -226,6 +226,7 @@ def _nsfw(f: FilterSettings, x: Inputs) -> tuple[list[FlagRow], dict[str, int]]:
             )
         label = labels[max(range(len(probs)), key=lambda i: (probs[i], -i))]  # first label of the largest p
         target = level_map[label]
+        classifier_target = target
         explicit = fitted and "explicit" in nude and nude["explicit"][node] >= cuts["explicit"]
         suggestive = fitted and "suggestive" in nude and nude["suggestive"][node] >= cuts["suggestive"]
         if target != "nsfw_explicit" and explicit:
@@ -273,7 +274,12 @@ def _nsfw(f: FilterSettings, x: Inputs) -> tuple[list[FlagRow], dict[str, int]]:
             rows.append(FlagRow(node, "nsfw_suggestive", f.name, f"uncertain:{label}", f.uncertain, value))
             continue
         action = f.actions[target]
-        if target == "nsfw_explicit" and action == "reject" and f.reject_requires_two_models and not explicit:
+        agreement = (
+            classifier_target == "nsfw_explicit" and explicit
+            if target == "nsfw_explicit"
+            else classifier_target == "nsfw_suggestive" and suggestive
+        )
+        if action == "reject" and f.reject_requires_two_models and not agreement:
             action = "review"  # one model never rejects alone (R-001)
             notes["capped_to_review"] += 1
         rows.append(FlagRow(node, target, f.name, label, action, value))
@@ -296,13 +302,17 @@ def _nsfw(f: FilterSettings, x: Inputs) -> tuple[list[FlagRow], dict[str, int]]:
                     FlagRow(node, "nsfw_explicit", f.name, "nudenet:explicit", action, nude["explicit"][node])
                 )
             elif suggestive:
+                action = f.actions["nsfw_suggestive"]
+                if f.reject_requires_two_models and action == "reject":
+                    action = "review"
+                    notes["capped_to_review"] += 1
                 rows.append(
                     FlagRow(
                         node,
                         "nsfw_suggestive",
                         f.name,
                         "nudenet:suggestive",
-                        f.actions["nsfw_suggestive"],
+                        action,
                         nude["suggestive"][node],
                     )
                 )

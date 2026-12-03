@@ -273,6 +273,7 @@ def test_killed_shard_leaves_nothing_finished_and_a_rerun_completes(root: Path, 
                 "main",
                 list_source(store.input_view(str(inp)), settings.sources[0], settings),
                 settings.shard_size,
+                root_identity=str(inp.resolve()),
             )
         )
         from curation.decode import stage_hash_of

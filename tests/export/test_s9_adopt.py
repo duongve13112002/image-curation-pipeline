@@ -59,7 +59,8 @@ def mixed(root: Path) -> tuple[Storage, Any, Any, Any, Any]:
     a = decode_settings(root, inp, adopt=["decode"])
     h.run_inline(store, a)
     h.write_tree(inp, {"d/00.png": h.png(30, size=(50, 30))})  # lists last: a third shard
-    b = decode_settings(root, inp, adopt=["decode"], integrity__min_side_px=21)
+    # an adoptable row-policy key (`decode.adopt.CONFIG_KEYS`); since T-AF-08 (F-047) `integrity.min_side_px` is identity
+    b = decode_settings(root, inp, adopt=["decode"], integrity__max_file_bytes=4_000_000)
     report = h.run_inline(store, b)
     assert report.adopted["kept_stale"] == 2 and report.adopted["ran_new"] == 1
     return store, w, a, b, inp
