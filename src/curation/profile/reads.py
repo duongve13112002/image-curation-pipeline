@@ -664,7 +664,11 @@ UNHASHED_CLOCKS = (
 
 def stage_view(values: Mapping[str, Any], stage: str) -> dict[str, Any]:
     """The keys a stage reads, as {path: value}: exactly what `docs/execution.md#stage-hash` hashes."""
-    return {path: leaf for path, leaf in _hash_leaves(values) if stage in readers(path, values)}
+    return {
+        path: leaf
+        for path, leaf in _hash_leaves(values)
+        if stage in readers(path, values) and not (stage == "S8" and path == "decision.run.workers")
+    }
 
 
 def stage_views(values: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
@@ -672,5 +676,7 @@ def stage_views(values: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {stage: {} for stage in ALL_STAGES}
     for path, leaf in _hash_leaves(values):
         for stage in readers(path, values):
+            if stage == "S8" and path == "decision.run.workers":
+                continue
             out.setdefault(stage, {})[path] = leaf
     return out

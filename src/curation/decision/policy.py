@@ -659,10 +659,14 @@ def _apply_one(d: Decision, v: Verdict | None, p: Policy, panel: Sequence[Verdic
         return d, "none"
     resolved = tuple(x for x in d.flags if x != UNCERTAIN_FLAG)
     if v.verdict == "keep":
+        if not v.tags and d.tags:
+            return d, "stale"
         mapped = [p.book.spelling(t) for t in v.tags]
         if any(m is None for m in mapped):
             return d, "stale"
         tags = p.book.distinct([m for m in mapped if m is not None])
+        if p.max_tags is not None:
+            tags = tags[: p.max_tags]
         # T-CTXGEN, decision 330 Q3 (fix round 1, F3): a verdict says whether the image shows a tag, not where its
         # keyword text came from. A held tag keeps its mark; a tag the decision did not hold (a `review` decision holds
         # none) is generated when every concept of the run holding its keyword is generated

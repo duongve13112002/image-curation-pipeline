@@ -46,7 +46,9 @@ PIN_CALIBRATOR_POSIX = "sha256:602fbad4f7b333bb1b8149b15e0e7dc99ddc535ac587a088f
 # T-AF-19 (merged on top of T-AF-15): the confirmation reservation keys move both identities again.
 PIN_CONFIG_HASH = "sha256:7cde1a2d86bc81b56de5ce77a2aaba6af50fab77e58682ddbffc89005ab94977"
 # T-AF-06: disabled context generator inputs no longer belong to S3.
-PIN_STAGE_INPUTS = "sha256:e1ca302a3ccc3df16974ea4eb2b2a74733f97fb59add0e1dd343c6f8babda968"
+PIN_STAGE_INPUTS = (
+    "sha256:8f779d2d27b9f60d680e3569406f8146312e7485c271379bdc7e48a08d1cf0e9"  # S8 workers excluded
+)
 
 
 def _sha(data: bytes) -> str:

@@ -21,7 +21,7 @@ from .errors import DecisionConfigError
 
 # protocol-bound: S8 stage hash; v9 = decision 397 (user-only reject reason); v10 = T-KWFIX, the own and candidate present
 # cuts count a value one rounding error below the cut at the cut (`cuts.at_or_above`)
-POLICY_SALT = b"decisions.policy.v11"
+POLICY_SALT = b"decisions.policy.v12"
 # protocol-bound: S8 stage hash of a probe-on profile; v1 = a stored review verdict wins over every probe use (T-032 step 7)
 PROBE_POLICY_SALT = b"decisions.probe.v1"
 
@@ -69,7 +69,7 @@ class DecisionSettings:
     chunk_set: str | None  # vlm.stage.chunk_set: the S7 chunk set S8 reads (None: the unnamed `vlm/N` layout)
     verdict_schema: str
     config_hash: str  # of the whole profile (written to every decision)
-    stage_hash: str  # S8 inputs and policy version; production also binds the full profile hash
+    stage_hash: str  # S8 result inputs and policy version
     # T-032 (decision 461): `decision.probe` (uses B and C); None while `concepts.probe.enabled` is false or every cut
     # holds its sentinel. Fitted cuts enter `stage_hash_input("S8")` through their read rule, with the probe salt
     probe: DecisionProbe | None = None
@@ -148,8 +148,8 @@ class DecisionSettings:
         # `e1300ca5` (its keys leave the S8 view through `profile.config.hashed_values`)
         salt = POLICY_SALT if probe is None else POLICY_SALT + b"\0" + PROBE_POLICY_SALT
         if values.get("purpose") == "production":
-            # Production decisions must never resume a shard written under another full profile.
-            salt += b"\0production-profile\0" + config_hash.encode("utf-8")
+            # Production decisions must not reuse smoke or development shards.
+            salt += b"\0production-profile"
         stage_hash = "sha256:" + hashlib.sha256(salt + b"\0" + stage_input).hexdigest()
         return cls(
             probe=probe,

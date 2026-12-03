@@ -283,7 +283,8 @@ def test_numeric_stage_hash_matches_94a11e0() -> None:
     # v10 (T-KWFIX): the present cuts count a value one rounding error below the cut at the cut (`cuts.at_or_above`);
     # was v9 `sha256:04a3776bce66020ade36c0a8acb04260309009407c53f1dcc90b0e90272967b2`, so a v9 decision never resumes
     # v11 (T-SCANFIX): a confirmed direct child displaces its parent.
-    assert settings().stage_hash == "sha256:63883cef1a7a82e80ff31f7b71925193dda2cf0faf21f5d785aa1408c9a574a0"
+    # v12: reviewed keeps enforce the tag limit and reject stale empty tags.
+    assert settings().stage_hash == "sha256:96fe4c4ad45096c64c74559982fe8acffed55e8f29d9e4db78230931927801b3"
 
 
 def test_unfitted_router_absent_cut_loads() -> None:

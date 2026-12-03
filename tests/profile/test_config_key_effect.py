@@ -179,6 +179,8 @@ def test_changing_a_key_changes_its_owner_stage_input_and_no_other_stage(variant
             if path in reads.UNHASHED_CLOCKS or _left_out_of_hashes(variant, changed, path)
             else reads.readers(path, variant.values)
         )
+        if path == "decision.run.workers":
+            owners.discard("S8")  # worker count controls scheduling, not S8 results
         after = changed.stage_hash_inputs()
         for stage in STAGES:
             moved = after[stage] != baseline[stage]

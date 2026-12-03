@@ -146,11 +146,15 @@ def test_export_refuses_missing_purpose(root: Path) -> None:
         run_export(open_store(root), ExportSettings.from_values(values), S8, world(), run_id="r1")
 
 
-def test_production_decision_identity_changes_with_profile_hash() -> None:
+def test_production_decision_identity_ignores_profile_hash() -> None:
     production = {**decision_values(), "purpose": "production"}
     first = DecisionSettings.from_values(production, config_hash="sha256:first", stage_input=STAGE_INPUT)
     second = DecisionSettings.from_values(production, config_hash="sha256:second", stage_input=STAGE_INPUT)
-    assert first.stage_hash != second.stage_hash
+    assert first.stage_hash == second.stage_hash
+    smoke = DecisionSettings.from_values(
+        {**production, "purpose": "smoke"}, config_hash="sha256:first", stage_input=STAGE_INPUT
+    )
+    assert first.stage_hash != smoke.stage_hash
 
 
 def test_decision_rows_match_with_serial_and_parallel_workers() -> None:
