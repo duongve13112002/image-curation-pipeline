@@ -91,7 +91,7 @@ class ReadRule:
     pattern: str
     stages: tuple[str, ...] = ()
     bound: bool = False
-    when: tuple[str, str] | None = None
+    when: tuple[str, str | bool] | None = None
     tolerant_in: tuple[str, ...] = ()
     pending: str = ""
     aesthetic: str = ""

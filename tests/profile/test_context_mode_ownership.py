@@ -12,7 +12,7 @@ from curation.profile.sentinels import Sentinel
 from profile_helpers import load_data, make_root, ready_data, set_path
 
 
-def test_disabled_context_unused_budget(tmp_path):
+def test_disabled_context_unused_budget(tmp_path: Path) -> None:
     root = make_root(tmp_path)
     data = ready_data(root)
     set_path(data, "input.folder_mode.create_context.enabled", False)
@@ -21,7 +21,7 @@ def test_disabled_context_unused_budget(tmp_path):
     load_data(root, data, mode="score")
 
 
-def test_enabled_context_requires_budget_and_shared_backend_keeps_other_owner(tmp_path):
+def test_enabled_context_requires_budget_and_shared_backend_keeps_other_owner(tmp_path: Path) -> None:
     root = make_root(tmp_path)
     data = ready_data(root)
     set_path(data, "input.folder_mode.create_context.enabled", True)
@@ -33,7 +33,7 @@ def test_enabled_context_requires_budget_and_shared_backend_keeps_other_owner(tm
     assert "S3" in reads.readers("vlm.backends.main.timeout_s", config.values)
 
 
-def test_mode_check_requires_context_budget_only_when_enabled(tmp_path):
+def test_mode_check_requires_context_budget_only_when_enabled(tmp_path: Path) -> None:
     root = make_root(tmp_path)
     data = ready_data(root)
     set_path(data, "input.folder_mode.create_context.enabled", False)
@@ -49,7 +49,7 @@ def test_mode_check_requires_context_budget_only_when_enabled(tmp_path):
     )
 
 
-def test_tree_mode_uses_only_its_configured_role_and_backend(tmp_path):
+def test_tree_mode_uses_only_its_configured_role_and_backend(tmp_path: Path) -> None:
     root = make_root(tmp_path)
     data = ready_data(root)
     set_path(data, "input.folder_mode.create_context.enabled", True)
@@ -63,7 +63,7 @@ def test_tree_mode_uses_only_its_configured_role_and_backend(tmp_path):
     assert "vlm.budget_calls.main" in refused
 
 
-def test_tree_mode_refuses_sentinels_for_a_different_configured_role(tmp_path):
+def test_tree_mode_refuses_sentinels_for_a_different_configured_role(tmp_path: Path) -> None:
     root = make_root(tmp_path)
     data = ready_data(root)
     set_path(data, "concepts.tree.role", "teacher")
@@ -75,7 +75,7 @@ def test_tree_mode_refuses_sentinels_for_a_different_configured_role(tmp_path):
     assert "vlm.budget_calls.cloud_gemini" in refused
 
 
-def test_tree_mode_checks_only_the_selected_role_schema(tmp_path):
+def test_tree_mode_checks_only_the_selected_role_schema(tmp_path: Path) -> None:
     root = make_root(tmp_path)
     data = ready_data(root)
     set_path(data, "concepts.tree.role", "teacher")

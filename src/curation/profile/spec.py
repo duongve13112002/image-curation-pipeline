@@ -147,7 +147,7 @@ class Spec:
             alts.append({"type": "null"})
         if self.sentinels:
             alts.append({"enum": list(self.sentinels)})
-        result = body if len(alts) == 1 else {"anyOf": alts}
+        result: dict[str, Any] = body if len(alts) == 1 else {"anyOf": alts}
         if self.fit_input:
             result["x-fit-input"] = True
         return result

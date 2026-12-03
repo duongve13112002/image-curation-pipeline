@@ -252,7 +252,9 @@ def fit_capable_fields(values: Any) -> tuple[dict[str, str], dict[str, Any]]:
             for i, value in enumerate(values):
                 visit(spec.item, value, f"{path}[{i}]")
         elif isinstance(spec, Tagged) and isinstance(values, Mapping):
-            variant = spec.variants.get(values.get(spec.tag))
+            tag = values.get(spec.tag)
+            # variant keys are strings, so a non-string tag never matched; the isinstance check only types it
+            variant = spec.variants.get(tag) if isinstance(tag, str) else None
             if variant is not None:
                 visit(variant, values, path)
         elif isinstance(spec, Union):

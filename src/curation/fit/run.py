@@ -698,6 +698,16 @@ def run_fit(
         info = info_with_hashes(
             inputs.info, written
         )  # the record names the hash of each artifact this run wrote
+        # Production-only report fields; typed Any so the mixed str / optional values pass through `**`.
+        production_fields: dict[str, Any] = (
+            {
+                "origin": "production",
+                "production_profile_hash": production_fit_profile_hash(config.values),
+                "production_overlay_hash": production_overlay_hash,
+            }
+            if production
+            else {}
+        )
         files = write_report(
             evidence,
             bulk,
@@ -708,15 +718,7 @@ def run_fit(
             info=info,
             overlay=overlay_rel,
             bulk=bulk.relative_to(root).as_posix(),
-            **(
-                {
-                    "origin": "production",
-                    "production_profile_hash": production_fit_profile_hash(config.values),
-                    "production_overlay_hash": production_overlay_hash,
-                }
-                if production
-                else {}
-            ),
+            **production_fields,
         )
         values = write_overlay(
             overlay,

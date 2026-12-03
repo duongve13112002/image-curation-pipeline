@@ -5,13 +5,14 @@ import sys
 from pathlib import Path
 
 import jsonschema
+import pytest
 
 from curation.decision import DecisionSettings, run_decisions
 from curation.decision.run import shard_id
 from curation.decision.tables import DECISIONS_FILE, STAGE
 
 
-def test_published_schema_accepts_s8_decision_row(tmp_path_factory):
+def test_published_schema_accepts_s8_decision_row(tmp_path_factory: pytest.TempPathFactory) -> None:
     tests = Path(__file__).resolve().parents[1]
     sys.path[:0] = [str(tests / "decision"), str(tests / "stages")]
     from s8_helpers import STAGE_INPUT, values, world
@@ -26,6 +27,7 @@ def test_published_schema_accepts_s8_decision_row(tmp_path_factory):
     rows = []
     for ref in inputs.shards():
         state = store.read_state(STAGE, shard_id(ref))
+        assert state is not None  # every shard was just written by run_decisions
         key = next(f.key for f in state.files if f.key.endswith(DECISIONS_FILE))
         rows.extend(store.read_table(state, key).to_pylist())
     row = next(row for row in rows if row["outcome"] == "non_image")
