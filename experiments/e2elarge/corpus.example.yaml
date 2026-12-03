@@ -65,6 +65,7 @@ gold_copy:                           # the user's labelled subset as a copy, thr
     reference_folder: {enabled: true, name: reference, max_images: null, order: natural}
     concept_csv: {auto_name: mapping.csv, encoding: utf-8, header: true, folder_column: 1, name_column: 2, description_column: 3, name_column_enabled: true}
     keyword_separator: "|"
+    folder_name_format: spaces   # required since T-AF-19 (decision 675); as configs/curation.example.yaml
     keyword_compare: {unicode_normalization: NFC, case_fold: true}
     precedence: [text_file, csv, folder_name]
 
