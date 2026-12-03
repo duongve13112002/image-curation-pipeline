@@ -307,6 +307,7 @@ def test_s7_inputs_of_eager_checks_s5_filter_freshness_f062(root: Path) -> None:
     _write_images(root, ["alpha", "beta"])
     base_over: dict[str, Any] = {
         "gpu_pass.schedule.mode": "eager",
+        "concepts.run.compute": "cpu",
         "filters.blur.threshold": 0.05,
     }
     p1 = write_ready(root, base_over, name="eager1.yaml")
@@ -394,7 +395,11 @@ def test_decision_inputs_wires_committed_concept_tree_f003(root: Path) -> None:
     _write_images(root, ["animal", "dog"])
     profile = write_ready(
         root,
-        {"gpu_pass.schedule.mode": "eager", "router.calibrator.kind": "logistic"},
+        {
+            "gpu_pass.schedule.mode": "eager",
+            "concepts.run.compute": "cpu",
+            "router.calibrator.kind": "logistic",
+        },
         name="tree-f003.yaml",
     )
     config = load_profile(profile, project_root=root)
@@ -502,7 +507,9 @@ def test_decision_inputs_wires_committed_concept_tree_f003(root: Path) -> None:
 def test_review_import_wires_concept_tree_verdicts_f055(root: Path) -> None:
     """F-055: `review-import` imports `concept-tree` verdicts, stays idempotent, and rejects bad files."""
     _write_images(root, ["c0", "c1", "c2"])
-    profile = write_ready(root, {"gpu_pass.schedule.mode": "eager"}, name="tree-f055.yaml")
+    profile = write_ready(
+        root, {"gpu_pass.schedule.mode": "eager", "concepts.run.compute": "cpu"}, name="tree-f055.yaml"
+    )
     config = load_profile(profile, project_root=root)
     ds, cs = compose.decision_parts(config)
     run_id = "run-f055"
@@ -571,7 +578,11 @@ def test_review_import_wires_concept_tree_verdicts_f055(root: Path) -> None:
         # Regression 2: S8-only `review-import` run on a clean data_root skips tree import without tree shards.
         p_empty = write_ready(
             root,
-            {"gpu_pass.schedule.mode": "eager", "storage.data_root": "data-clean"},
+            {
+                "gpu_pass.schedule.mode": "eager",
+                "concepts.run.compute": "cpu",
+                "storage.data_root": "data-clean",
+            },
             name="empty.yaml",
         )
         res_clean = compose.run_mode(
@@ -604,7 +615,11 @@ def test_decision_inputs_verdict_commit_between_read_and_digest_f003(
     _write_images(root, ["animal", "dog"])
     profile = write_ready(
         root,
-        {"gpu_pass.schedule.mode": "eager", "router.calibrator.kind": "logistic"},
+        {
+            "gpu_pass.schedule.mode": "eager",
+            "concepts.run.compute": "cpu",
+            "router.calibrator.kind": "logistic",
+        },
         name="tree-verdict-race.yaml",
     )
     config = load_profile(profile, project_root=root)

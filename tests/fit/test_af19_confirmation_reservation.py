@@ -1,6 +1,7 @@
 """Decision 675: requests are reserved once across request kinds."""
 
 import json
+import os
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -22,6 +23,10 @@ from curation.storage.object_store import ObjectBackend
 from curation.storage.pool import Counters
 from curation.storage.posix import PosixBackend
 from curation.storage.settings import PosixSettings
+
+
+def child_env():
+    return {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[2] / "src")}
 
 
 def freeze(root):
@@ -127,6 +132,7 @@ ns['reserve_cohort'](ns['freeze'](root), 'crashed', ['item'], backend, ['request
     proc = subprocess.run(
         [sys.executable, "-B", "-X", "faulthandler", "-c", child, __file__, str(tmp_path), point],
         capture_output=True,
+        env=child_env(),
         timeout=25,
         check=False,
     )
@@ -153,6 +159,7 @@ os._exit(74)
     proc = subprocess.run(
         [sys.executable, "-B", "-X", "faulthandler", "-c", child, __file__, str(tmp_path)],
         capture_output=True,
+        env=child_env(),
         timeout=25,
         check=False,
     )
@@ -192,6 +199,7 @@ c.confirm_once(lambda: os._exit(73), ns['freeze'](root), 'wilson', .95, 'crashed
         proc = subprocess.run(
             [sys.executable, "-B", "-X", "faulthandler", "-c", child, __file__, str(tmp_path)],
             capture_output=True,
+            env=child_env(),
             timeout=25,
             check=False,
         )
@@ -391,6 +399,7 @@ os._exit(72)
     proc = subprocess.run(
         [sys.executable, "-B", "-X", "faulthandler", "-c", child, __file__, str(tmp_path), forgery],
         capture_output=True,
+        env=child_env(),
         timeout=25,
         check=False,
     )

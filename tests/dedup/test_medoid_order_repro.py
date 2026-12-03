@@ -61,7 +61,7 @@ def test_no_duplicate_scores_are_head_block_matmul(use_torch):
     corpus = make_corpus(rng.normal(size=(7, 384)), [str(i) for i in range(7)])
     queries, space, width = np.array([0, 1], np.int64), np.arange(2, 7, dtype=np.int64), 2
     if use_torch:
-        import torch
+        torch = pytest.importorskip("torch", reason="torch is an optional GPU-profile dependency")
 
         q = torch.from_numpy(corpus.centered(queries))
         raw = np.concatenate(
@@ -104,6 +104,8 @@ def test_medoid_identity_and_zero_centroid_permutations(seed, zero):
 @pytest.mark.parametrize("seed", range(12))
 @pytest.mark.parametrize("torch", [False, True])
 def test_identical_candidates_keep_path_order_across_blocks(seed, torch):
+    if torch:
+        pytest.importorskip("torch", reason="torch is an optional GPU-profile dependency")
     rng = np.random.default_rng(seed)
     query, same, other = rng.normal(size=(3, 384))
     names = ["query", "a.jpg", "z.jpg", "other"]

@@ -53,6 +53,8 @@ def test_custom_provider_with_multiple_occurrences_needs_minimum_paths():
 
 @pytest.mark.parametrize("engine", ["numpy", "torch"])
 def test_equal_neighbors_choose_paths_independent_of_input_order(engine):
+    if engine == "torch":
+        pytest.importorskip("torch", reason="torch is an optional GPU-profile dependency")
     names = ["z", "a", "m"]
     raw = RawInputs(
         names,

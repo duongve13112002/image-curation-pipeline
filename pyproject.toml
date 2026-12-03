@@ -61,9 +61,9 @@ module = ["boto3", "boto3.*", "botocore", "botocore.*", "moto", "moto.*", "pyarr
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]
-# The GPU libraries are installed only by requirements-gpu.txt; the adapters import them inside functions, so a machine
-# without them (CI) must still pass mypy. Where they are installed, their own types are used.
-module = ["torch", "torch.*", "transformers", "transformers.*", "timm", "timm.*", "pyiqa", "pyiqa.*", "onnxruntime", "onnxruntime.*"]  # onnxruntime (T-008c) ships no py.typed marker
+# The GPU libraries and optional huggingface_hub are absent from the CPU CI profile; their imports are optional.
+# Where they are installed, their own types are used.
+module = ["torch", "torch.*", "transformers", "transformers.*", "timm", "timm.*", "pyiqa", "pyiqa.*", "onnxruntime", "onnxruntime.*", "huggingface_hub", "huggingface_hub.*"]  # onnxruntime (T-008c) ships no py.typed marker
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]

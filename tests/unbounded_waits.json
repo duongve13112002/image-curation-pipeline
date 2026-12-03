@@ -18,6 +18,7 @@
  {"file": "src/curation/decode/generation.py", "function": "project", "call": "self.projections.get", "class": "protocol-bound", "why": "projection thread idle wait, retire() puts None (T-HANG B13)"},
  {"file": "src/curation/decode/pool.py", "function": "close", "call": "self._executor.shutdown", "class": "test-only", "why": "InlinePool is a labelled TEST DOUBLE of DecodePool, never on the run path (T-HANG G3 re-located)"},
  {"file": "src/curation/dedup/run.py", "function": "_run_blocks", "call": "future.result", "class": "protocol-bound", "why": "read after teardown.await_settled(future.done): the future is done (T-HANG G2)"},
+ {"file": "src/curation/embedding_eval/aigc_materialize.py", "function": "materialize", "call": "with ThreadPoolExecutor", "class": "defect", "why": "standalone materializer processes already-fetched local archives and filesystem output; worker I/O and executor shutdown have no stop bound"},
  {"file": "src/curation/external.py", "function": "_start", "call": "child.observed.wait", "class": "protocol-bound", "why": "detached thread; callers wait on Command.wait(deadline) (T-HANG B10)"},
  {"file": "src/curation/fit/cv.py", "function": "fit_router_folds", "call": "with ThreadPoolExecutor", "class": "defect", "why": "fit mode, local CPU, no stop path; not bounded by T-HANG (Q4, C2)"},
  {"file": "src/curation/fit/run.py", "function": "run_experiments", "call": "future.result", "class": "defect", "why": "fit mode, local CPU, no stop path; not bounded by T-HANG (Q4, C2)"},

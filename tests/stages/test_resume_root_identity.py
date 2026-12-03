@@ -12,8 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "stages"))
 import stage_helpers as h
 
 
-def test_changed_source_root_invalidates_decode(tmp_path: Path) -> None:
-    root = tmp_path / "p"
+def test_changed_source_root_invalidates_decode(root: Path) -> None:
     a, b = root / "a", root / "b"
     a.mkdir(parents=True)
     b.mkdir()
