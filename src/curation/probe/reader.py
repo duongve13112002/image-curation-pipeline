@@ -10,11 +10,12 @@ from types import MappingProxyType
 
 from curation.concepts.inputs import read_listed_table
 from curation.concepts.settings import ConceptsSettings
+from curation.dedup import current_clusters
 from curation.dedup.settings import DedupSettings
 from curation.storage import Storage
 
 from .errors import ProbeStale
-from .run import cluster_map, source_inputs
+from .run import source_inputs
 from .settings import ProbeSettings
 from .stage import SourceInputs, block_digest, blocks_of
 from .tables import FILE_SCORES, STAGE_BLOCK, STAGE_PLAN, block_shard_id, digest_of, plan_shard_id, stage_hash
@@ -39,7 +40,9 @@ class ProbeScores:
 
     def _src(self, source_id: str) -> SourceInputs:
         if self._clusters is None:
-            _, self._clusters = cluster_map(self._store, self._dedup)
+            with self._lock:
+                if self._clusters is None:
+                    self._clusters = current_clusters(self._store, self._dedup).attempt_id
         return source_inputs(self._store, self._concepts, source_id, self._clusters)
 
     def _blocks(self, source_id: str) -> list[tuple[str, str]]:

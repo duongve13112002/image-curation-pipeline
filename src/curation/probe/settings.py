@@ -27,6 +27,9 @@ PRIORITY_PROBE_DOUBT = "probe_doubt"
 PRIORITIES = (PRIORITY_P_OWN, PRIORITY_PROBE_DOUBT)
 # protocol-bound: the layout of the probe shards; a change re-runs every probe shard
 PROBE_LAYOUT = "probe.v1"
+# artifact-bound (T-AF-12, F-013): centroid deduplication revision in `_hard_view` (2 = each distinct content_id
+# counted once in S2 plan order); hashed only when `hard_count > 0` so disabled profiles keep their hashes.
+HARD_CENTROID_REVISION = 2
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,6 +126,7 @@ class ProbeSettings:
         s = self.hard_search
         return {
             "hard_negatives": {
+                "centroid_revision": HARD_CENTROID_REVISION,
                 "count": self.hard_count,
                 "neighbors": self.hard_neighbors,
                 "search": {

@@ -3328,6 +3328,10 @@
       "rule": "decision.vlm_candidate_absent_p_max is below decision.vlm_candidate_present_p_min when both are fitted (the candidate kind's bands must not overlap)"
     },
     {
+      "id": "probe_decision_bands",
+      "rule": "for each health class (healthy, unhealthy), decision.probe.doubt_p_max.<class> is below decision.probe.confirm_p_min.<class> when both are fitted (one probability cannot both flag and confirm an image)"
+    },
+    {
       "id": "hamming_within_bits",
       "rule": "dedup.near_dup hamming values do not exceed features.phash_bits; dedup.possible_dup_band stays below it"
     },

@@ -65,7 +65,22 @@ def parse_doc(doc: dict[str, Any], probe: ProbeSettings, *, model_id: str) -> Pr
             f"{where}: fitted on embedding model {doc['model_id']!r}, but S3 scored with {model_id!r}: refit (R-004)"
         )
     if doc["probe"] != probe.view():
-        raise ProbeCalibratorError(f"{where}: fitted for other concepts.probe settings than the profile's")
+        old_hard = doc["probe"].get("hard_negatives") if isinstance(doc["probe"], dict) else None
+        new_hard = probe.view().get("hard_negatives")
+        if (
+            isinstance(old_hard, dict)
+            and isinstance(new_hard, dict)
+            and old_hard.get("centroid_revision") != new_hard.get("centroid_revision")
+        ):
+            raise ProbeCalibratorError(
+                f"{where}: fitted with an older hard-negative centroid revision "
+                f"({old_hard.get('centroid_revision')!r} vs {new_hard.get('centroid_revision')!r}); "
+                "refit with `python -m curation.fit.probe` (R-004)"
+            )
+        raise ProbeCalibratorError(
+            f"{where}: fitted for other concepts.probe settings than the profile's; "
+            "refit with `python -m curation.fit.probe` (R-004)"
+        )
     return ProbeCalibrator(float(doc["a"]), float(doc["b"]), doc["sha256"])
 
 

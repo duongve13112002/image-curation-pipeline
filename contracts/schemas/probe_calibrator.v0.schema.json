@@ -28,10 +28,11 @@
         "seed": {"type": "integer", "minimum": 0},
         "hard_negatives": {
           "type": "object",
-          "$comment": "T-032X: present only when concepts.probe.hard_negatives.count > 0",
+          "$comment": "T-032X (T-AF-12 adds centroid_revision: 2): present only when concepts.probe.hard_negatives.count > 0",
           "additionalProperties": false,
-          "required": ["count", "neighbors", "search"],
+          "required": ["centroid_revision", "count", "neighbors", "search"],
           "properties": {
+            "centroid_revision": {"const": 2},
             "count": {"type": "integer", "minimum": 1},
             "neighbors": {"type": "integer", "minimum": 1},
             "search": {

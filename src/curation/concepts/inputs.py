@@ -104,8 +104,6 @@ def plan_s2(store: Storage, settings: ConceptsSettings, source_id: str) -> list[
             raise IndexStale(f"decode shard {job.shard_id} is not the attempt the index lists")
         files_digest = projected_digest(store, decode, "files.parquet", ("content_id", "folder", "status"))
         refs.append(ShardRef(job, state.attempt_id, files_digest))
-    if not refs:
-        raise ConceptsInputError(f"source {source_id!r} has no S2 shard")
     return refs
 
 

@@ -7,6 +7,7 @@ Test names stay short: the store keys must stay under the Windows path limit."""
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any, cast
 
 import numpy as np
@@ -42,9 +43,14 @@ def project(root: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
         probe=idle_probe(),
         sleep=lambda s: None,
     )
-    fixed = lambda store, dedup: ({}, "clusters-1")  # noqa: E731
+
+    def fixed(store: object, dedup: object) -> tuple[dict[str, Any], str]:
+        return {}, "clusters-1"
+
     monkeypatch.setattr(run_mod, "cluster_map", fixed)
-    monkeypatch.setattr(reader_mod, "cluster_map", fixed)  # the reader binds the name at import
+    monkeypatch.setattr(
+        reader_mod, "current_clusters", lambda store, dedup: SimpleNamespace(attempt_id="clusters-1")
+    )
     return p
 
 

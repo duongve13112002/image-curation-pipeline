@@ -91,6 +91,8 @@ def run_probe(
         raise ProbeConfigError("concepts.probe.enabled is false: the probe stage must not run")
     shash = stage_hash(concepts.main.identity(), probe.view())
     report = ProbeReport(stage_hash=shash)
+    if not concepts.sources:
+        return report
     cluster_of, clusters_attempt = cluster_map(store, dedup)
     srcs = [source_inputs(store, concepts, s.id, clusters_attempt) for s in concepts.sources]
     dim = int(concepts.main.output_dim or 0)

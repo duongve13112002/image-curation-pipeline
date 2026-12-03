@@ -105,25 +105,48 @@ def members_of(store: Storage, src: SourceInputs) -> dict[int, set[str]]:
 def centroids(
     store: Storage, src: SourceInputs, members: Mapping[int, set[str]], dim: int
 ) -> dict[int, np.ndarray]:
-    """Concept ordinal -> the unit mean of its members' unit S2 vectors (T-032X arm a), one streamed pass over the S2
-    shards: only one running sum per concept is held, never the source's vectors."""
+    """Concept ordinal -> the unit mean of its members' unit S2 vectors (T-032X arm a), streamed over the S2
+    shards: each distinct content counts once (in S2 plan order), and only one running sum per concept is held."""
     owners: dict[str, list[int]] = {}
     for o, cs in members.items():
         for c in cs:
             owners.setdefault(c, []).append(o)
+    if not src.refs or not owners:
+        return {}
 
-    def one(ref: ShardRef) -> dict[int, np.ndarray]:
+    def sum_shard(ref: ShardRef, allowed: set[str] | None) -> dict[int, np.ndarray]:
         cids, x = read_embeddings(store, ref, dim)
         part: dict[int, np.ndarray] = {}
         units = unit_rows(np.asarray(x, dtype=np.float64))
+        seen: set[str] = set()
         for i, c in enumerate(cids):
+            if c in seen or (allowed is not None and c not in allowed):
+                continue
+            seen.add(c)
             for o in owners.get(c, ()):
                 part[o] = part.get(o, np.zeros(dim)) + units[i]
         return part
 
-    # a content in two S2 shards would count twice; S2 shards partition the source's contents, so it cannot occur
+    if len(src.refs) == 1:
+        parts = store.map_reads(lambda r: sum_shard(r, None), list(src.refs))
+    else:
+        wanted = set(owners)
+        shard_cids = store.map_reads(
+            lambda r: _embedded_ids(store, r) & wanted,
+            list(src.refs),
+        )
+        first_shard: dict[str, int] = {}
+        for idx, cids in enumerate(shard_cids):
+            for c in cids:
+                first_shard.setdefault(c, idx)
+        assigned: list[set[str]] = [set() for _ in src.refs]
+        for c, idx in first_shard.items():
+            assigned[idx].add(c)
+        items = [(ref, allow) for ref, allow in zip(src.refs, assigned, strict=True) if allow]
+        parts = store.map_reads(lambda item: sum_shard(item[0], item[1]), items)
+
     sums: dict[int, np.ndarray] = {}
-    for part in store.map_reads(one, list(src.refs)):
+    for part in parts:
         for o, v in part.items():
             sums[o] = sums.get(o, np.zeros(dim)) + v
     return {o: v / n for o, v in sums.items() if (n := float(np.linalg.norm(v))) > 0}

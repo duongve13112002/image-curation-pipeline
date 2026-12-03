@@ -700,6 +700,31 @@ def _vlm_candidate_bands(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
 
 
 @rule(
+    "probe_decision_bands",
+    "for each health class (healthy, unhealthy), decision.probe.doubt_p_max.<class> is below "
+    "decision.probe.confirm_p_min.<class> when both are fitted (one probability cannot both flag and confirm an image)",
+)
+def _probe_decision_bands(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
+    for health in ("healthy", "unhealthy"):
+        lo = g(v, f"decision.probe.doubt_p_max.{health}")
+        hi = g(v, f"decision.probe.confirm_p_min.{health}")
+        if (
+            not isinstance(lo, bool)
+            and not isinstance(hi, bool)
+            and isinstance(lo, int | float)
+            and isinstance(hi, int | float)
+            and not lo < hi
+        ):
+            _err(
+                ctx,
+                "cross",
+                f"decision.probe.doubt_p_max.{health}",
+                f"{lo} is not below decision.probe.confirm_p_min.{health} ({hi}): "
+                "one probability cannot both flag and confirm an image",
+            )
+
+
+@rule(
     "hamming_within_bits",
     "dedup.near_dup hamming values do not exceed features.phash_bits; dedup.possible_dup_band stays below it",
 )
