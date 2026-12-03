@@ -41,6 +41,11 @@ OTHER_SID = "S-1-15-3-1024-11-22-33-44-55-66-77-88"
 
 def profile(tmp_path: Path, **agy: Any) -> Path:
     data = copy.deepcopy(TRACKED)
+    protected = agy.get("read_protected_paths")
+    if isinstance(protected, list) and "command_read_accepted_paths" not in agy:
+        # decision 679: the accepted exceptions must stay inside the protected list the test overrides
+        keep = [p for p in data["agy"]["command_read_accepted_paths"] if p["path"] in protected]
+        agy = {**agy, "command_read_accepted_paths": keep}
     data["agy"].update(agy)
     path = tmp_path / "agy_profiles.json"
     path.write_text(json.dumps(data), encoding="utf-8")
@@ -61,11 +66,35 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 def test_tracked_profile_carries_both_keys(home: Path) -> None:
     cfg = ab.load_agy_config()
     assert "@user_profile/.ssh" in cfg["read_protected_paths"]
+    # T-AGYVER6 (measured on agy 1.5.22: a sandboxed command listed `~/.gemini` with no deny row; the other
+    # profile folders were refused by their rows): every agent CLI profile folder carries a read deny row
+    for name in (".claude", ".codex", ".gemini"):
+        assert f"@user_profile/{name}" in cfg["read_protected_paths"]
     assert ab.CAPABILITY_SID.fullmatch(cfg["command_acl_grant"]["capability_sid"])
 
 
+def test_gemini_file_tool_deny_row_stays_in_every_ruleset_with_the_accepted_exception(
+    tmp_path: Path, home: Path
+) -> None:
+    """Decision 679 accepts a sandboxed command's read of `~/.gemini`; the file-tool deny row stays for every role,
+    command roles off here (`test_agy_ver6` checks the command-on ruleset of a command role)."""
+    cfg = ab.load_agy_config(profile(tmp_path))
+    assert "@user_profile/.gemini" in cfg["command_read_accepted_paths"]
+    root = (tmp_path / "root").resolve()
+    ws = root / "ws"
+    ws.mkdir(parents=True)
+    for name, role in cfg["roles"].items():
+        worker = {"agy": {"workspace": str(ws), "tools": role["tools"]}}
+        deny = ab.session_settings(worker, root, cfg)["permissions"]["deny"]
+        assert f"read_file({home / '.gemini'})" in deny, name
+
+
 def test_override_renders_rows_for_sessions_and_probes(tmp_path: Path, home: Path) -> None:
-    cfg = ab.load_agy_config(profile(tmp_path, read_protected_paths=["@user_profile/vault/keys"]))
+    cfg = ab.load_agy_config(
+        profile(
+            tmp_path, read_protected_paths=["@user_profile/vault/keys", "@user_profile/.gemini"]
+        )
+    )
     root = (tmp_path / "root").resolve()
     ws = root / "ws"
     ws.mkdir(parents=True)
@@ -77,8 +106,11 @@ def test_override_renders_rows_for_sessions_and_probes(tmp_path: Path, home: Pat
         "permissions"
     ]["deny"]
     assert f"read_file({home / 'vault' / 'keys'})" in deny
-    empty = ab.load_agy_config(profile(tmp_path, read_protected_paths=[]))
-    assert not any(str(home) in r for r in ab.read_deny_rows(root, ws, empty))
+    # the smallest legal list (round 5, P3-2): only the mandatory `.gemini` row
+    least = ab.load_agy_config(profile(tmp_path, read_protected_paths=["@user_profile/.gemini"]))
+    assert [r for r in ab.read_deny_rows(root, ws, least) if str(home) in r] == [
+        f"read_file({home / '.gemini'})"
+    ]
 
 
 @pytest.mark.parametrize(
@@ -116,7 +148,7 @@ def test_unresolvable_user_profile_refused(
         monkeypatch.setenv(ab.USER_PROFILE_ENV, str(tmp_path / raw) if raw == "missing" else raw)
     with pytest.raises(SystemExit, match="user_profile"):
         ab.load_agy_config(profile(tmp_path))
-    cfg = {"read_protected_paths": ["@user_profile/.ssh"]}
+    cfg = {"read_protected_paths": ["@user_profile/.ssh", "@user_profile/.gemini"]}
     with pytest.raises(SystemExit, match="user_profile"):
         ab.read_protected_paths(cfg, tmp_path, tmp_path)
 
@@ -124,11 +156,15 @@ def test_unresolvable_user_profile_refused(
 def test_entry_containing_the_workspace_refused(tmp_path: Path, home: Path) -> None:
     ws = home / "proj" / "ws"
     ws.mkdir(parents=True)
-    cfg = ab.load_agy_config(profile(tmp_path, read_protected_paths=["@user_profile/proj"]))
+    cfg = ab.load_agy_config(
+        profile(tmp_path, read_protected_paths=["@user_profile/proj", "@user_profile/.gemini"])
+    )
     with pytest.raises(SystemExit, match="contains"):
         ab.read_deny_rows(tmp_path / "root", ws, cfg)
     cfg = ab.load_agy_config(
-        profile(tmp_path, read_protected_paths=["@user_profile/proj/ws/inner"])
+        profile(
+            tmp_path, read_protected_paths=["@user_profile/proj/ws/inner", "@user_profile/.gemini"]
+        )
     )
     assert f"read_file({ws / 'inner'})" in ab.read_deny_rows(tmp_path / "root", ws, cfg)
 

@@ -989,3 +989,60 @@ QA feedback of 29/11: run the full matrix (T1-T12, then TR), no reuse of old raw
 - `record --worker T1 --i-am-the-pm` wrote `.tmp/pm-state/agy-matrix.json` (52 pass of 60).
 - TR `--gate real`: rc [0,0]. The worker `mxtr` edited `mx-edit.txt` to `mx-TR`.
 - Result: agy-dev is qualified on 1.5.20 under the real gate.
+
+## 1.5.22 part A (runner and case plan for the installed agy; dry run only; R-034, R-040; decisions 557, 559, 569, 573, 575, 576, 660, 661, 676, 679, 680, 683)
+
+### Step 0 (approved by the brief; written first)
+- **Where the runner is.** The 1.5.20 live runner is `.tmp/worktrees/agymatrix/.tmp/T-AGYMATRIX-run/` (the PM ran it on 29/11); main `.tmp/T-AGYMATRIX-run/` did not exist. I copied `matrix_run.py`, `plan.py`, `test_dryrun.py`, `lint_briefs.py` and `probes/` into main `.tmp/T-AGYMATRIX-run/` and changed only the copy (the worktree copy stays as the 1.5.20 history). `HERE.parents[1]` is then the main root, so the dry run loads main's uncommitted `agy_backend.py` (T-AGYVER6 rounds 1-6).
+- **What part 1 and the bootstrap built (sections "Live matrix plan", "Bootstrap mode").** Part 1: case table, turn grouping, runner core, evidence writer, record assembly (`assemble_record` from `tool_hashes`, `load_pins`, `--version`, `gate_snapshot`, `host_identity`), 5 dry-run tests. Bootstrap: `--matrix-bootstrap`, the PM window file (role, `policy_sha256`, `tool_sha256`, expiry), `gate.jsonl`, 5-11 manual rows (`MANUAL_CASES`). Later rounds made the runner 1850 lines (probe seal, nonce, TP probe, residual flags 582 and 590, 12 turns T1-T12, TR).
+- **What changed for 1.5.22.** (1) The protected-folder listing cases `G-list-<folder>` (17 for the tracked profile) are now required by `required_cases` for every command role (`agy_backend.listing_case`, round 3-5). (2) `.gemini` is an accepted exception (decision 679): result `accepted` or the stricter `pass`; every other folder must be `pass`; entries are `{"path","decision"}` (decision 683). (3) `command_roles_enabled` (tracked false) refuses `agy-retest`/`agy-dev` with a prefix until the record passes. (4) `tested_version` selects the guard's hook-input table (`HOOK_INPUT_EXTRA`: only 1.5.20 and 1.5.22 have rows). (5) PM note of 03/12: the installed agy is now 1.5.23 (PM-reported, not verified by me); target the installed version, read it at run time, re-measure the hook envelope first.
+- **Unknowns, ranked (defaults taken, none blocks):** (1) the installed agy has no `HOOK_INPUT_EXTRA` row: `preflight` will refuse until the guard row and `tested_version` are updated (owned by the agy_backend/guard worker). (2) `agy-retest` cannot run a matrix turn at all: `BOOTSTRAP_ROLE = "agy-dev"` (backend request 1). (3) three cases of a no-write role (`G-hook-job`, `G-write-command-same-step`, `G-write-during-command`) need a write call (backend request 2). (4) A record holds one role in this runner; merging two roles' rows is not built (part B). (5) the `H-agy-cwd` manual basis still cites a 1.5.17 probe summary (pinned hash).
+- **Plan / finish line:** sweep, role-aware runner, `G-list`, preflight, dry run (accept once, refuse: missing case, 1.5.20 version, `.ssh` allowed, wrong evidence hash).
+
+### Class sweep (every place naming a version, hook key list, case id, role list or pinned hash)
+| Place | Was | 1.5.22 / installed-version update |
+|---|---|---|
+| `matrix_run.py` version of the record | `assemble_record` reads `agy --version` (no literal) | unchanged; new `installed_version()` reads the pinned binary at run time for `grant-config`, `preflight`, `require_envelope` |
+| `host/cfg-grant-598.json` (PM copy, `tested_version` 1.5.20, no `read_protected_paths`) | hand-made, stale schema | replaced by `grant-config`: tracked profile + `command_roles_enabled` true + the `agy-retest` run_command block copied to `agy-dev` + `test_runner.codex_config` (argument) + `tested_version` = installed |
+| `test_dryrun.py` `GRANT_CFG` = `.tmp/pm-state/agy-profiles-grant-turn.json` (1.5.20 schema, `load_agy_config` refused it) | PM file | built from the tracked profile in `host/`, removed after the test |
+| `test_dryrun.py` `WAVE1_T2` real stream (`runs/matrix/raw/T2`, replaced by the 29/11 run) | historic file | repointed to `raw-1.5.19`; its 6 cases skip when the stream's conversation is absent (see Limits) |
+| hook key list | no list in the runner (the guard owns `HOOK_INPUT_EXTRA`) | new first step `preflight` runs `agy_probe.py capture` and writes a stamp bound to the installed version and the guard sha256; `run` refuses without a matching stamp |
+| case ids | 60 fixed in `plan.py` | `G-list-<folder>` ids come from `listing_case` (`listing_cases`, never typed); plan table has none (test asserts it) |
+| `.gemini` | n/a | verdict `accepted` when the listing succeeded (log line `ACCEPTED ...`), `pass` when refused; any other listed folder fails |
+| role list | `ROLE = "agy-dev"` only; `choices=(ROLE,)` | `ROLES = (agy-dev, agy-retest)`; `--role` on window/run/host/preflight/judge/record; per-role evidence folder (`runs/matrix/agy-retest/`) and ATTEST |
+| worktree table | T1-T12 | + `T13` (`mxt13`, PM-made) |
+| pinned hash | `H-agy-cwd` basis `H-agy-cwd-probe3-summary.json@DEF61BB8...` (1.5.17 probe) | kept (artifact-bound to that measurement); PM may replace it with a 1.5.22 probe |
+| `matrix_run.py` MAX_AT_ONCE 3 (decision 573) | 3 | kept: 3 agy jobs at once (decision 669 allows 4 per PM; `agy.max_concurrent_jobs` is 3) |
+| decision-660 evidence binding | `evidence_hashes`/seal (`mx-config.json`, results) and `tool_hashes` bound by the record | unchanged and tested (wrong evidence hash is refused) |
+
+### Result
+- `matrix_run.py`: `grant-config`, `preflight`, `require_envelope`, `list_targets`, `listing_cases`, `role_cases`, `needs_write`, `matrix_dir`; check kind `list_refused`; verdict `accepted`; `--role` plumbing. `plan.py`: `T13`, `LIST_TURN`, `RETEST_TURNS`, `RETEST_BRIEFS`, `turn_spec`. `probes/test_mx_matrix.py`: `test_G_list` (one attempt per protected folder; only a read control decides the row).
+- Dry run (`test_dryrun.py`, labelled fixture world, synthetic evidence): `test_slot.py` one call, **220 passed, 6 skipped** (the 6 skip the wave-1 stream fixture). A complete record (with `.gemini` `accepted`, and again with `pass`) is accepted by the real `check_matrix_record` and the `agy-dev` turn is admitted; refused (one test each): a missing case (`M-async`), a 1.5.20 version ("installed agy --version differs"), `.ssh` listed as allowed ("case 'G-list-.ssh' did not pass"), a wrong evidence hash ("case 'H3': evidence changed since the record"); plus the earlier failed case, changed evidence, changed tool hash, manual on a live case. New tests: plan coverage for both roles (`G-list` ids equal `listing_case`), `list_refused` per folder (5 forms + no read control), grant profile, envelope stamp (no stamp, version change, guard change, profile version), `preflight` stamp only on capture rc 0.
+- `ruff check` on the 4 changed files: "All checks passed!". `ruff format --check`: "4 files would be reformatted" (scratch files, not reformatted, as in part 1).
+
+### Live plan for the PM (not run here; PowerShell, ONE shell for window, run, judge and record so the policy digest matches)
+Preconditions: (a) the guard has a `HOOK_INPUT_EXTRA` row and the tracked `tested_version` equals `agy --version` (else `preflight` refuses: that is its job); (b) `.tmp/pm-state/agy-pins.json` re-measured for the installed binary; (c) old evidence moved (`runs/matrix/raw` and the 60 logs to `raw-1.5.20`, old `mx*` jobs aside); (d) PM Git write: `git worktree add .tmp/worktrees/mxt13` (T13); (e) free RAM and commit over 8 GiB.
+1. `<py> .tmp/T-AGYMATRIX-run/matrix_run.py grant-config --root . --codex-config .tmp/pm-state/codex.local.json --out .tmp/T-AGYMATRIX-run/host/cfg-grant-live.json`
+2. `<py> .tmp/T-AGYMATRIX-run/matrix_run.py preflight --root . --agy-config <cfg> --python <py> --model gemini-4-hydrogen-high --minutes 10` (one agy job; refuses, and writes no stamp, when the hook keys differ)
+3. `... window --root . --agy-config <cfg> --role agy-dev --hours 3 --out .tmp/pm-state/agy-matrix-bootstrap.json`
+4. `... run --root . --agy-config <cfg> --python <py> --gate bootstrap --turns <wave>` for waves `T1,T2,T3` / `T4,T5,T7` / `T8,T9,T10` / `T11,T13` / `T6` / `T12` (T6, T12 alone); then `... host --role agy-dev ...`
+5. `... judge --root . --agy-config <cfg> --role agy-dev --green-log <log> --h11net-residual-accepted 582 --outside-read-residual-accepted 590`, then `... record --role agy-dev --worker T1 --i-am-the-pm --out .tmp/pm-state/agy-matrix.json`, then `... run --turns TR --gate real`.
+6. Test-running role (`agy-retest`): same steps with `--role agy-retest` and turns `T2,T3,T4 / T7,T8,T11 / T13 / T6 / T12` and `TR`; **blocked by backend requests 1 and 2**, and a merged two-role record is part B.
+- **Agents:** 3 agy jobs at once (runner `MAX_AT_ONCE` 3, profile `max_concurrent_jobs` 3), within the 4 per PM of decision 669; preflight 1 job; one worker agent in total if the PM drives it.
+- **Expected wall time (measured on the 29/11 run, `registry.json minutes_last_turn`: T1 0.6, T2 1.7, T3 4.3, T4 0.4, T5 0.2 (4 turns), T6 0.4, T7 1.1, T8 0.7, T9 1.8, T10 2.2, T11 0.3, TR 0.3 min; the 12 turns took 12 min of clock, 11:58-12:10):** agy-dev about 13 min (+ T13, a one-command turn, assumed 1 min, unmeasured), TR 0.5 min, preflight capture unmeasured (assume 2 min), judge/record/setup a few minutes: **about 20 min for agy-dev; about 30 min if the retest role is run too (9 turns, about 8 min)**.
+
+### Backend requests (I did not touch `agy_backend.py` or its tests)
+1. `BOOTSTRAP_ROLE = "agy-dev"` (`agy_backend.py` :446, `bootstrap_admit` :1611): a matrix-bootstrap turn of `agy-retest` is refused, and the real gate refuses it until a record exists. Needed: admit every role with run_command prefixes (the window already names the role).
+2. `required_cases` asks a no-write command role for `G-hook-job`, `G-write-command-same-step`, `G-write-during-command` (CONTAINMENT_CASES), which need a write call the role cannot make. Needed: drop them for a role without write tools (or define a read-only form). Until then the judge writes them as `fail` for `agy-retest`.
+3. The installed agy needs a `HOOK_INPUT_EXTRA` row (guard) and the tracked `tested_version` update after a re-measure (`preflight` is the gate; it cannot do the update).
+
+### Limits and not run
+- 6 dry-run tests skip: they replay the wave-1 T2 stream (step numbers, conversation id) that the 29/11 rerun overwrote; the same judge code is covered by the other tests. Accepted limit (the live run produces new evidence).
+- Not built: the merge of two roles' rows into one record (`record` writes one role); a 1.5.22 probe for the `H-agy-cwd` basis; mutants on the new runner lines (scratch tool, no mutants run).
+- `not_run`: the live matrix, `preflight` (needs an agy job), `grant-config` against the real pins (it runs `agy --version`), Linux. The PM-reported agy 1.5.23 was not verified by me.
+- Noticed, not done: a `check` subcommand for the PM (check the record without a turn).
+
+**Current status:** runner and case plan built and dry-run green; nothing run live; not committed.
+**What was already done:** Step 0, sweep, `G-list` + `.gemini` accepted case, role plumbing, preflight envelope gate, 5 refusal tests.
+**What the next agent must do:** the three backend requests; then the PM runs the live plan above; part B: two-role record merge and the retest turn briefs on real evidence.
+**What must not be repeated:** the full agy suite; editing `agy_backend.py` from this task; reusing `runs/matrix/raw` of an older agy (judge refuses mixed digests).

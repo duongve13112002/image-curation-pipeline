@@ -2056,10 +2056,18 @@ def _agy_turn(
         # admission (`agy_gates`) verified against `agy --version`, carried as `_agy_version`. A pin changed since,
         # or a turn without an admitted version, is refused before any policy is written.
         if worker.get("_agy_version") != cfg["tested_version"]:
-            raise SystemExit(
+            # decision 687: an adopted version runs on the profile plus its verified record entry, else this refusal
+            message = (
                 f"agy.tested_version {cfg['tested_version']} is not the admitted agy version "
                 f"{worker.get('_agy_version')}: the profile pin changed after the version check; send again"
             )
+            carried = worker.get("_agy_version")
+            if not isinstance(carried, str):
+                raise SystemExit(message)
+            try:
+                cfg = backend.adopted_config(cfg, ROOT, worker, carried)
+            except SystemExit as exc:
+                raise SystemExit(f"{message} ({exc})") from None
         prepared = backend.prepare_turn(
             worker, job_dir, log_number, message, ROOT, cfg, timeout_minutes
         )
@@ -3044,6 +3052,69 @@ def agy_start_fields(ap: argparse.ArgumentParser, a: argparse.Namespace) -> dict
     return fields
 
 
+def run_adoption(
+    backend: Any, cfg: dict[str, Any], worker: dict[str, Any], name: str, runner: Any = None
+) -> None:
+    """Decision 687: run `agy_probe.py adopt` for the installed agy, contained and bounded by
+    `agy.adopt_timeout_seconds` (a timeout ends the whole process tree, agy included). Returns when the adoption
+    succeeded; a refusal, a failure or the timeout raises SystemExit, so the turn is refused. `runner` is a test seam
+    (default: the contained `query_runner`)."""
+    scratch = ROOT / ".tmp" / "agy-adopt" / f"{name}-{int(time.time())}"
+    argv = [
+        sys.executable,
+        "-B",
+        "-I",
+        str(Path(__file__).resolve().parent / "agy_probe.py"),
+        "adopt",
+        "--dir",
+        str(scratch),
+        "--workspace",
+        str(worker["agy"]["workspace"]),
+        "--config",
+        str(worker["agy"]["config_path"]),
+    ]
+    run = runner if runner is not None else backend.query_runner(JOBS)
+    print("agy version differs from the pin: adopting it (decision 687) ...", file=sys.stderr)
+    try:
+        done = run(argv, cwd=str(ROOT), env=dict(os.environ), timeout=cfg["adopt_timeout_seconds"])
+    except subprocess.TimeoutExpired:
+        raise SystemExit(
+            f"agy version adoption timed out after {cfg['adopt_timeout_seconds']} s "
+            "(agy.adopt_timeout_seconds): the turn is refused"
+        ) from None
+    tail = (done.stdout or "")[-1500:]
+    if done.returncode != 0:
+        raise SystemExit(f"agy version adoption refused (exit {done.returncode}):\n{tail}")
+    print(tail, file=sys.stderr)
+
+
+def agy_version_gate(
+    backend: Any,
+    cfg: dict[str, Any],
+    worker: dict[str, Any],
+    name: str,
+    env: dict[str, str],
+    adopt: Callable[..., None] = run_adoption,
+) -> dict[str, Any]:
+    """The version check of an agy turn (decision 687). Returns the config the turn runs on: `cfg` when the installed
+    agy is `agy.tested_version`, else `cfg` with the adopted version and its measured hook row (adopting first when the
+    record does not hold it for this binary). A version that cannot be adopted refuses the turn."""
+    runner = backend.query_runner(JOBS)
+    exe, timeout = worker["agy"]["exe"], cfg["version_timeout_seconds"]
+    try:
+        backend.check_version(exe, cfg["tested_version"], timeout, runner=runner, cwd=ROOT, env=env)
+        return cfg
+    except backend.VersionMismatch as mismatch:
+        installed = mismatch.installed
+        if installed is None:  # the query failed: nothing to adopt
+            raise
+    try:
+        return backend.adopted_config(cfg, ROOT, worker, installed)
+    except SystemExit:
+        adopt(backend, cfg, worker, name)
+    return backend.adopted_config(cfg, ROOT, worker, installed)
+
+
 def agy_gates(a: argparse.Namespace, agy_start: dict[str, Any] | None) -> dict[str, Any] | None:
     """Refusals of an agy start or send, run after `main` claimed the worker `busy` (review 11 F2; a refusal marks
     it `error refused`): the stop file (decision 484), the tested CLI version, a clean workspace. Returns
@@ -3080,11 +3151,16 @@ def agy_gates(a: argparse.Namespace, agy_start: dict[str, Any] | None) -> dict[s
             )
         # DR4-F1: no send after an unverified drain of the last turn or test step (a survivor may still write)
         backend.refuse_after_drain(worker, JOBS / a.name)
-    if bootstrap:
-        # process-free admission first: no agy process starts for a wrong name or role
-        backend.bootstrap_admit(a.name, worker["agy"]["role"])
-    backend.check_stop(ROOT)
     cfg = backend.load_agy_config(Path(worker["agy"]["config_path"]))
+    if bootstrap:
+        # process-free admission first: no agy process starts for a wrong name or role (the profile's role list is
+        # checked here too, decision 687 item f; `turn_gate` checks it again on every bootstrap turn)
+        backend.bootstrap_admit(a.name, worker["agy"]["role"], cfg["matrix_bootstrap_roles"])
+    backend.check_stop(ROOT)
+    # decision 687: an agy binary that changed since the pins were measured (an auto-update) is adopted before the
+    # pins load below (`preflight` refuses a stale pin); only the agy pin may be repaired this way
+    if backend.pins_drift(cfg, ROOT, Path(worker["agy"]["workspace"])) == ["agy"]:
+        run_adoption(backend, cfg, worker, a.name)
     # PM custody and workspace admission first (the pins included, every role), then the builder gate: platform,
     # test set on every turn (an entry from before F1 included) and a passing live matrix (F1, R2-1, R2-2). Only
     # then does anything start: the version query runs the agy pin in the root with the pinned env (D16, L6).
@@ -3115,15 +3191,9 @@ def agy_gates(a: argparse.Namespace, agy_start: dict[str, Any] | None) -> dict[s
             backend.query_runner(JOBS),
             check=matrix_gate_check(a.name, worker, backend),
         )
-        backend.check_version(
-            worker["agy"]["exe"],
-            cfg["tested_version"],
-            cfg["version_timeout_seconds"],
-            runner=backend.query_runner(JOBS),
-            cwd=ROOT,
-            # code review 2 (P3): the turn's pinned env, workspace PATH items dropped
-            env=backend.child_env(os.environ, cfg["env_allow"], Path(worker["agy"]["workspace"])),
-        )
+        # code review 2 (P3): the turn's pinned env, workspace PATH items dropped
+        env = backend.child_env(os.environ, cfg["env_allow"], Path(worker["agy"]["workspace"]))
+        cfg = agy_version_gate(backend, cfg, worker, a.name, env)
     finally:
         backend.end_ledger(ledger)
     try:

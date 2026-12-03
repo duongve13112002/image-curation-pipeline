@@ -225,7 +225,7 @@ def test_capture_uses_the_guard_function_not_a_copy() -> None:
     records, parsed = records522()
     changed = probe.load_guard()
 
-    def stricter(data: Any, mode: str, version: str) -> Any:
+    def stricter(data: Any, mode: str, version: str, row: Any = None) -> Any:
         raise changed.Denied("guard-side sentinel")
 
     changed.check_envelope = stricter

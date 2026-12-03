@@ -112,11 +112,14 @@ def test_every_bootstrap_condition_refuses(
     assert not log.exists(), "a refused gate call logs nothing"
 
 
-def test_only_the_dev_role_is_admitted() -> None:
-    ab.bootstrap_admit("mx1", "agy-dev")
-    for role in ("agy-retest", "agy-review"):
-        with pytest.raises(SystemExit, match="only role 'agy-dev'"):
-            ab.bootstrap_admit("mx1", role)
+def test_only_the_configured_roles_are_admitted() -> None:
+    """Round 7: the roles come from `agy.matrix_bootstrap_roles` (tracked: agy-dev, agy-retest)."""
+    allowed = ab.load_agy_config()["matrix_bootstrap_roles"]
+    for role in allowed:
+        ab.bootstrap_admit("mx1", role, allowed)
+    for role in ("agy-review", "agy-scout"):
+        with pytest.raises(SystemExit, match="only roles"):
+            ab.bootstrap_admit("mx1", role, allowed)
 
 
 @pytest.mark.parametrize(

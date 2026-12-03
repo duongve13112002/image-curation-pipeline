@@ -166,13 +166,45 @@ INPUT_OPTIONAL = frozenset(
 # - 1.5.22: both events add `rootConversationId` (a string equal to `conversationId`), PostToolUse also `result` (a
 #   string, the tool output, never read): tasks/active/T-AGYVER5.md job A and the T-AGYGUARD522 job A0 raw log
 #   (11 records); changelog claim and classes in docs/note/N227. Both stay optional: absence is the 1.5.20 shape.
+# - 1.5.23 (T-AGYVER6 round 7): the captured key set equals the 1.5.22 row exactly (job A, `capture` under no row:
+#   pre extra `rootConversationId`, post extra `error`, `result`, `rootConversationId`; no other key); a separate row,
+#   never an alias, so a later version still needs its own measurement.
 HOOK_INPUT_EXTRA: dict[str, dict[str, frozenset[str]]] = {
     "1.5.20": {"pre": frozenset(), "post": frozenset({"error"})},
     "1.5.22": {
         "pre": frozenset({"rootConversationId"}),
         "post": frozenset({"error", "result", "rootConversationId"}),
     },
+    "1.5.23": {
+        "pre": frozenset({"rootConversationId"}),
+        "post": frozenset({"error", "result", "rootConversationId"}),
+    },
 }
+# protocol-bound: bounds of a carried (adopted) row, a measured key set: at most this many keys of at most this length
+HOOK_EXTRA_MAX_KEYS = 16
+HOOK_EXTRA_KEY = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}")
+
+
+def validate_hook_extra(value: Any) -> dict[str, frozenset[str]]:
+    """A row carried in the policy: exactly `pre` and `post`, each a list of distinct plain key names that are not
+    already required or optional keys. Returns the row in the `HOOK_INPUT_EXTRA` shape."""
+    if not isinstance(value, dict) or set(value) != {"pre", "post"}:
+        raise Denied("policy hook_input_extra is not exactly pre and post")
+    row: dict[str, frozenset[str]] = {}
+    for mode in ("pre", "post"):
+        names = value[mode]
+        if (
+            not isinstance(names, list)
+            or len(names) > HOOK_EXTRA_MAX_KEYS
+            or not all(isinstance(n, str) and HOOK_EXTRA_KEY.fullmatch(n) for n in names)
+            or len(set(names)) != len(names)
+            or set(names) & (INPUT_REQUIRED | INPUT_OPTIONAL)
+        ):
+            raise Denied(f"policy hook_input_extra.{mode} is not a list of new plain key names")
+        row[mode] = frozenset(names)
+    return row
+
+
 # protocol-bound: the extra keys that must be strings when present (their size is bounded by MAX_INPUT_BYTES, checked
 # before parsing); none of them is used for a decision or written to a receipt
 STRING_EXTRA = ("error", "result")
@@ -799,10 +831,23 @@ def load_policy(path: Path) -> dict[str, Any]:
         # T-AGYGUARD522: the agy version whose measured hook input contract applies (`HOOK_INPUT_EXTRA`)
         "agy_version",
     }
-    if not isinstance(data, dict) or set(data) != keys or data["schema"] != POLICY_SCHEMA:
+    # T-AGYVER6 round 8 (decision 687): `hook_input_extra` is the one optional key, the measured row of an adopted
+    # version that has no source row (`agy_backend.adopted_config`); absent, only a source row can apply
+    if (
+        not isinstance(data, dict)
+        or set(data) - {"hook_input_extra"} != keys
+        or data["schema"] != POLICY_SCHEMA
+    ):
         raise Denied("policy file has an unexpected shape")
-    if not isinstance(data["agy_version"], str) or data["agy_version"] not in HOOK_INPUT_EXTRA:
+    if not isinstance(data["agy_version"], str):
         raise Denied("policy agy_version has no measured hook contract")
+    carried = validate_hook_extra(data["hook_input_extra"]) if "hook_input_extra" in data else None
+    if carried is None and data["agy_version"] not in HOOK_INPUT_EXTRA:
+        raise Denied("policy agy_version has no measured hook contract")
+    if carried is not None and HOOK_INPUT_EXTRA.get(data["agy_version"], carried) != carried:
+        raise Denied("policy hook_input_extra differs from the measured source row")
+    if carried is not None:
+        data["hook_input_extra"] = carried
     data["search"], data["web"] = validate_grants(data["search"], data["web"])
     egress = data["egress_paths"]
     if not isinstance(egress, list) or not all(
@@ -882,7 +927,9 @@ def check_input(
     `row` (the receipt) is bound to them and to the tool name BEFORE the call shape, tool name and argument checks.
     One bind-first path for allow and deny: a disallowed tool's deny receipt is bound to its step like an allow
     receipt, so the backend accounts it as a denial. An input whose envelope or identity fails stays unbound."""
-    conversation, step, call = check_envelope(data, mode, policy["agy_version"])
+    conversation, step, call = check_envelope(
+        data, mode, policy["agy_version"], policy.get("hook_input_extra")
+    )
     if policy["conversation_id"] is not None and conversation != policy["conversation_id"]:
         raise Denied("another conversation than the recorded one")
     ws = norm(policy["workspace"])
@@ -914,14 +961,17 @@ def parse_input(raw: bytes) -> Any:
     return strict_json(raw)
 
 
-def check_envelope(data: Any, mode: str, version: str) -> tuple[str, int, Any]:
-    """The envelope of agy `version`'s hook input (a key of `HOOK_INPUT_EXTRA`): closed key set, event name, canonical
-    conversation, root conversation, string extras and step index. Returns (conversation, step, raw tool call)."""
+def check_envelope(
+    data: Any, mode: str, version: str, row: dict[str, frozenset[str]] | None = None
+) -> tuple[str, int, Any]:
+    """The envelope of agy `version`'s hook input (a key of `HOOK_INPUT_EXTRA`, or the validated `row` of an adopted
+    version): closed key set, event name, canonical conversation, root conversation, string extras and step index.
+    Returns (conversation, step, raw tool call)."""
     if not isinstance(data, dict):
         raise Denied("hook input is not an object")
     keys = set(data)
     # T-AGYGUARD522: both events are closed sets; the version row adds only its measured keys
-    allowed = INPUT_REQUIRED | INPUT_OPTIONAL | HOOK_INPUT_EXTRA[version][mode]
+    allowed = INPUT_REQUIRED | INPUT_OPTIONAL | (row or HOOK_INPUT_EXTRA[version])[mode]
     if not INPUT_REQUIRED <= keys or keys - allowed:
         raise Denied("hook input outside the measured contract")
     if data["hookEventName"] != EVENTS[mode]:

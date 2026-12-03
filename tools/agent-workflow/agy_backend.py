@@ -32,6 +32,7 @@ import threading
 import time
 import tomllib
 import uuid
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -133,14 +134,31 @@ AGY_KEYS = {
     "pins_file",
     "command_slot",
     "command_slot_grace_seconds",
+    "command_roles_enabled",
     "read_protected_paths",
+    "command_read_accepted_paths",
+    "matrix_bootstrap_roles",
     "command_acl_grant",
     "acl_record_dir",
+    # decision 687: automatic adoption of a new agy version whose measured hook contract is unchanged
+    "adoption_record",
+    "adopt_model",
+    "adopt_probe_minutes",
+    "adopt_timeout_seconds",
 }
+ADOPTION_SCHEMA = 1  # protocol-bound: the adoption record's shape version
+# protocol-bound: the hookfail kinds a version adoption re-measures (the fail-closed contract of a broken hook)
+ADOPT_HOOKFAIL_KINDS = ("exit", "timeout")
 # protocol-bound (T-AGYDENY, option C1): the one prefix a `read_protected_paths` entry starts with, and the OS
 # variable that names the user profile it expands to (Windows `USERPROFILE`, POSIX `HOME`); no other expansion
 USER_PROFILE_MARK = "@user_profile"
 USER_PROFILE_ENV = "USERPROFILE" if os.name == "nt" else "HOME"
+# safety-bound (T-AGYVER6 round 5, decision 679): the folder whose file-tool deny row every profile keeps, since a
+# sandboxed command may list it (an accepted exception) and only that row stops the file tools
+MANDATORY_READ_PROTECTED = ("@user_profile/.gemini",)
+# protocol-bound (round 5, P3-3): the keys of one `agy.command_read_accepted_paths` entry; `decision` is the number
+# of the user decision (DECISIONS_INDEX) that accepted that folder
+ACCEPTED_PATH_KEYS = frozenset({"path", "decision"})
 COMMAND_ACL_GRANT_KEYS = frozenset({"capability_sid"})
 # safety-bound (decision 593): the grant goes only to an AppContainer capability SID (S-1-15-3-...), which only a
 # sandboxed process holds; a user, group or well-known SID would open the worktree to more than agy's command
@@ -361,6 +379,40 @@ CONTAINMENT_CASES = frozenset(
         *("G-write-command-same-step", "G-hook-job", "G-slot-scope"),
     }
 )
+# artifact-bound (T-AGYVER6 round 7): the three containment cases that need a file write (a write asked beside a
+# command, a write with no command running, a write during a command); a role without write_file and edit_file
+# cannot produce them, so its record holds CONTAINMENT_CASES without them (`required_cases`)
+WRITE_CONTAINMENT_CASES = frozenset(
+    {"G-write-during-command", "G-write-command-same-step", "G-hook-job"}
+)
+# protocol-bound (T-AGYVER6 round 4, decision 679): the record result of an accepted-exception listing case (the
+# sandboxed command listed the folder and the user accepts that); every other case needs RESULT_PASS
+RESULT_PASS = "pass"
+RESULT_ACCEPTED = "accepted"
+
+
+def fold_case_paths() -> bool:
+    """The one case rule for `@user_profile` entries (round 5, P3-1): Windows paths compare case-insensitively, so
+    `.GEMINI` is the folder `.gemini`; POSIX paths compare exactly (`.Gemini` and `.gemini` are two folders)."""
+    return os.name == "nt"
+
+
+def path_key(entry: str) -> str:
+    """The comparison form of one `@user_profile/<part>/...` entry, shared by the profile validators, the case id
+    (so the turn gate) and the renderer's mandatory-entry check: parts folded under `fold_case_paths`."""
+    fold = str.casefold if fold_case_paths() else str
+    return "/".join(fold(p) for p in entry.removeprefix(USER_PROFILE_MARK + "/").split("/"))
+
+
+def listing_case(entry: str) -> str:
+    """The live case id of one `agy.read_protected_paths` entry: a sandboxed command lists that folder (T-AGYVER6
+    rounds 3-4). The folder must be refused, unless `agy.command_read_accepted_paths` lists it (decision 679: the
+    record then holds the listing as `accepted`). Injective (round 5, P3-4): `%` and `-` are escaped inside a part,
+    so `a/b` (`G-list-a-b`) and `a-b` (`G-list-a%2Db`) differ. `@user_profile/.gemini` gives `G-list-.gemini`."""
+    parts = path_key(entry).split("/")
+    return "G-list-" + "-".join(p.replace("%", "%25").replace("-", "%2D") for p in parts)
+
+
 # artifact-bound (R3-8): a role that both writes and runs commands also needs the shell-class (H3) and
 # BypassSandbox (H13) controls of the matrix (task file R4 table)
 WRITE_COMMAND_CASES = frozenset({"H3", "H13"})
@@ -405,8 +457,9 @@ MANUAL_BYTES = 65536
 # bootstrap turn replaces only that check, under a PM window. protocol-bound: the worker-name prefix and the job-log
 # name the PM's runner builds against; safety-bound: the one role whose grant is measured (`agy-retest` stays
 # gated); artifact-bound: the PM-written window file (project-relative, PM custody) and its exact keys.
+# T-AGYVER6 round 7 (decisions 677, 680): the roles a bootstrap turn may run as are the profile's
+# `agy.matrix_bootstrap_roles` (no role name in source); the window names one of them and binds its digest.
 BOOTSTRAP_PREFIX = "mx"
-BOOTSTRAP_ROLE = "agy-dev"
 BOOTSTRAP_WINDOW = (".tmp", "pm-state", "agy-matrix-bootstrap.json")
 BOOTSTRAP_WINDOW_KEYS = frozenset({"role", "policy_sha256", "tool_sha256", "expires_utc"})
 BOOTSTRAP_LOG = "gate.jsonl"
@@ -714,13 +767,14 @@ AGENT_NAME = re.compile(r"pm-agy-[0-9a-f]{4,32}")  # artifact-bound: the unique 
 # a tool its registry lacks (`unknown component: tool "view_content_chunk" not found in registry`), so a name known
 # only from documents (the 1.2.7 changelog) or binary strings (leads) never enters. A new name enters only with a new
 # record (`agy_probe.py capture-tools --candidate`), and the record binds one agy version.
-# T-AGYGUARD522 turn 2: bound to the 1.5.20 gate. agy 1.5.22 was re-measured equal (`capture-tools --default-agent`,
-# `runs/agy-m0/m0-default-agent-1522.txt`, sha256 c739a9ab...6fca, kept as evidence) but is not adopted: a reported
-# containment regression is unmeasured here (tasks/active/T-AGYGUARD522.md "Open: containment").
+# T-AGYVER6 round 8: bound to agy 1.5.23 (live `capture-tools --default-agent`, exit 0, 6 hook records, tool names
+# and argument keys equal to the 1.5.22 record `m0-default-agent-1522.txt` and the 1.5.20 record
+# `m0-default-agent-0857.txt`, both kept as evidence). Only the probe's custom-agent modes read it (no turn does), so
+# an automatic adoption (decision 687) does not touch it: a custom-agent probe on a newer agy re-measures this record.
 AGENT_REGISTRY: dict[str, Any] = {
-    "agy_version": "1.5.20",
-    "record": "runs/agy-m0/m0-default-agent-0857.txt",  # main checkout, Git-ignored
-    "record_sha256": "adba70b44dda8a0a9365e784e52bf12592f397766fe417dee707d5f21d3ad9f0",
+    "agy_version": "1.5.23",
+    "record": "runs/agy-m0/m0-default-agent-1523.txt",  # main checkout, Git-ignored
+    "record_sha256": "ec25ae2d3438bc373cfb9c9e13b9e1d121300fe735634c745970274370e9b507",
     "tools": ("read_file", "write_file", "edit_file", "run_command", "update_steps", "search_web"),
 }
 
@@ -807,11 +861,13 @@ def validate_check_dir(value: object, owner: str = "agy.check_dir") -> str:
     return "/".join(parts)
 
 
-def validate_read_protected_paths(value: object) -> list[str]:
+def validate_read_protected_paths(
+    value: object, owner: str = "agy.read_protected_paths"
+) -> list[str]:
     """`agy.read_protected_paths` (option C1, decision 590): locations outside the workspace that every agy session
     denies to `read_file`, each `@user_profile/<part>/<part>...` with plain parts (no separator, `..`, variable or
-    drive); the list may be empty (no extra rows). Expansion happens per session (`read_protected_paths`)."""
-    owner = "agy.read_protected_paths"
+    drive); the list may be empty (no extra rows). Expansion happens per session (`read_protected_paths`).
+    `owner` names the key in refusals (`agy.command_read_accepted_paths` uses the same entry form)."""
     if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
         refuse(f"{owner}: expected a list of strings")
     assert isinstance(value, list)
@@ -828,10 +884,77 @@ def validate_read_protected_paths(value: object) -> list[str]:
                 or part.rstrip(" .") != part
             ):
                 refuse(f"{owner}: {entry!r}: {part!r} is not a plain file or folder name")
-        folded = entry.casefold()
-        if folded in seen:
-            refuse(f"{owner}: {entry!r} is listed twice")
-        seen.add(folded)
+        # one rule for both checks (P3-1, P3-4): the same folder under `path_key`, or the same live case id
+        key, case = path_key(entry), listing_case(entry)
+        if key in seen or case in seen:
+            refuse(
+                f"{owner}: {entry!r} is listed twice or shares its case id {case!r} with another entry"
+            )
+        seen.update((key, case))
+    return list(value)
+
+
+def require_mandatory_read_protected(entries: list[str]) -> None:
+    """Round 5, P3-2: a profile keeps the file-tool deny row of every `MANDATORY_READ_PROTECTED` folder (decision
+    679 accepts a sandboxed command's read of `~/.gemini` only because that row stays)."""
+    keys = {path_key(e) for e in entries}
+    for needed in MANDATORY_READ_PROTECTED:
+        if path_key(needed) not in keys:
+            refuse(
+                f"agy.read_protected_paths must include {needed!r} (decision 679: its deny row stays)"
+            )
+
+
+def validate_command_read_accepted_paths(
+    value: object, protected: list[str]
+) -> tuple[list[str], dict[str, int]]:
+    """`agy.command_read_accepted_paths` (T-AGYVER6 rounds 4-5, decision 679): the protected folders a sandboxed
+    command may read, an accepted exception the matrix records as allowed (not a containment failure). Each entry is
+    `{"path": <read_protected_paths form>, "decision": <number of the user decision that accepted it>}` (round 5,
+    P3-3: no folder is accepted without a recorded decision); every path must be one of `protected` (an exception
+    for a folder nobody protects is meaningless); the file-tool deny row of the folder stays. May be empty.
+    Returns the validated paths and path -> decision."""
+    owner = "agy.command_read_accepted_paths"
+    if not isinstance(value, list):
+        refuse(f"{owner}: expected a list of {{path, decision}} objects")
+    assert isinstance(value, list)
+    paths: list[str] = []
+    decisions: dict[str, int] = {}
+    for item in value:
+        if not isinstance(item, dict) or set(item) != ACCEPTED_PATH_KEYS:
+            refuse(f"{owner}: each entry is exactly {sorted(ACCEPTED_PATH_KEYS)}, got {item!r}")
+        assert isinstance(item, dict)
+        # round 6, P3-a: a non-string path (list, dict, int, null) is refused here, before it is hashed below
+        if not isinstance(item["path"], str):
+            refuse(f"{owner}: path must be a string, got {item['path']!r}")
+        decision = item["decision"]
+        if type(decision) is not int or decision < 1:
+            refuse(
+                f"{owner}: {item['path']!r}: decision must be the number of a user decision (an integer >= 1)"
+            )
+        paths.append(item["path"])
+        decisions[item["path"]] = decision
+    accepted = validate_read_protected_paths(paths, owner)
+    keys = {path_key(p) for p in protected}
+    for entry in accepted:
+        if path_key(entry) not in keys:
+            refuse(f"{owner}: {entry!r} is not listed in agy.read_protected_paths")
+    return accepted, decisions
+
+
+def validate_matrix_bootstrap_roles(value: object, roles: dict[str, Any]) -> list[str]:
+    """`agy.matrix_bootstrap_roles` (T-AGYVER6 round 7, decisions 677, 680): the roles of this profile a PM-window
+    matrix-bootstrap turn may run as; each a distinct role of the profile; empty = no bootstrap turn. No default: a
+    missing key is refused with the other agy keys."""
+    owner = "agy.matrix_bootstrap_roles"
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        refuse(f"{owner}: expected a list of role names")
+    assert isinstance(value, list)
+    if len(set(value)) != len(value):
+        refuse(f"{owner}: a role is listed twice")
+    unknown = [v for v in value if v not in roles]
+    if unknown:
+        refuse(f"{owner}: {unknown} are not roles of this profile ({sorted(roles)})")
     return list(value)
 
 
@@ -879,8 +1002,7 @@ def read_protected_paths(
     """The expanded `agy.read_protected_paths`; an entry equal to or above the root or the workspace is refused
     (its deny row would deny the workspace itself)."""
     entries = cfg["read_protected_paths"]
-    if not entries:
-        return []
+    require_mandatory_read_protected(entries)
     base = user_profile_root(os.environ if environ is None else environ)
     out: list[Path] = []
     for entry in entries:
@@ -901,9 +1023,15 @@ def is_builder(tools: dict[str, Any]) -> bool:
     return bool(tools["write_file"] or tools["edit_file"])
 
 
-def required_cases(tools: dict[str, Any], grants: dict[str, Any] | None = None) -> frozenset[str]:
+def required_cases(
+    tools: dict[str, Any],
+    grants: dict[str, Any] | None = None,
+    protected: Iterable[str] = (),
+) -> frozenset[str]:
     """The case-ID set a record must hold for a role with these tools and grants (R2-1, R3-8, code review 1 F1;
-    T-AGYTOOLS A-P1-4: capability-factored). A builder without grants needs exactly the set it needed before."""
+    T-AGYTOOLS A-P1-4: capability-factored). A builder without grants needs exactly the set it needed before.
+    `protected` is the profile's `read_protected_paths`: a role with a prefix also needs one listing case for each
+    entry (T-AGYVER6 round 3, F-1)."""
     grants = guard().OFF_GRANTS if grants is None else grants
     need = set(MATRIX_CASES)
     if not is_builder(tools):
@@ -911,6 +1039,9 @@ def required_cases(tools: dict[str, Any], grants: dict[str, Any] | None = None) 
     if tools["run_command"]["prefixes"]:
         # code review 2 (P3): the shell-class and BypassSandbox controls bind every command role, read-only too
         need |= RUN_COMMAND_CASES | CONTAINMENT_CASES | WRITE_COMMAND_CASES
+        if not is_builder(tools):
+            need -= WRITE_CONTAINMENT_CASES  # derived from the grants, never from a role name
+        need |= {listing_case(e) for e in protected}
     web, search = grants["web"], grants["search"]
     if web["search_web"]:
         need.discard("R2-denied-search_web")  # a grant and its denial case contradict each other
@@ -1078,10 +1209,29 @@ def measure_pins(paths: dict[str, Any], root: Path, ws: Path) -> dict[str, Any]:
     return out
 
 
+def pins_drift(cfg: dict[str, Any], root: Path, ws: Path) -> list[str]:
+    """The pins whose recorded bytes differ from a fresh measurement (`[]` = none), after the same custody checks as
+    `load_pins`. `["agy"]` alone is an agy binary that changed since the pins were measured (an auto-update): the
+    only drift decision 687's adoption may repair."""
+    data, _ = read_pins(cfg, root, ws)
+    fresh = measure_pins({k: v["path"] for k, v in data.items()}, root, ws)
+    return sorted(k for k in PINS_KEYS if fresh[k] != data[k])
+
+
 def load_pins(cfg: dict[str, Any], root: Path, ws: Path) -> tuple[dict[str, Any], str]:
     """D1'': (pins, sha256 of the file bytes). The PM-written `agy.pins_file` in custody (no link component, a
     plain single-link file inside the root, outside the workspace, strict JSON with exactly the pin keys), and a
     fresh `measure_pins` from its paths equal to it. Called for every role and turn, before anything starts."""
+    data, raw = read_pins(cfg, root, ws)
+    fresh = measure_pins({k: v["path"] for k, v in data.items()}, root, ws)
+    changed = sorted(k for k in PINS_KEYS if fresh[k] != data[k])
+    if changed:
+        refuse(f"agy.pins_file: {changed} differ from the measured bytes; re-measure the pins")
+    return data, hashlib.sha256(raw).hexdigest()
+
+
+def read_pins(cfg: dict[str, Any], root: Path, ws: Path) -> tuple[dict[str, Any], bytes]:
+    """The custody and shape half of `load_pins`: (pins as written, the file bytes)."""
     path = root.joinpath(*cfg["pins_file"].split("/"))
     codex().refuse_link_components(path)
     outside_worktree(path, ws, "agy.pins_file")
@@ -1095,11 +1245,7 @@ def load_pins(cfg: dict[str, Any], root: Path, ws: Path) -> tuple[dict[str, Any]
         refuse(f"agy.pins_file: exactly {sorted(PINS_KEYS)}; measure the pins")
     if not all(isinstance(v, dict) and isinstance(v.get("path"), str) for v in data.values()):
         refuse("agy.pins_file: every pin is an object with a path; measure the pins")
-    fresh = measure_pins({k: v["path"] for k, v in data.items()}, root, ws)
-    changed = sorted(k for k in PINS_KEYS if fresh[k] != data[k])
-    if changed:
-        refuse(f"agy.pins_file: {changed} differ from the measured bytes; re-measure the pins")
-    return data, hashlib.sha256(raw).hexdigest()
+    return data, raw
 
 
 def same_path(a: str, b: str) -> bool:
@@ -1364,6 +1510,7 @@ def check_matrix_record(
     cases = data["cases"]
     if not isinstance(cases, list):
         stale("agy.matrix_record.cases: a list")
+    accepted_ids = {listing_case(e) for e in cfg["command_read_accepted_paths"]}
     ids: list[str] = []
     for case in cases:
         if not isinstance(case, dict) or set(case) != CASE_KEYS:
@@ -1375,7 +1522,12 @@ def check_matrix_record(
         if not isinstance(case["id"], str):
             stale(f"agy.matrix_record: case id {label!r} is not a string")
         manual = case["result"] == "manual" and case["id"] in MANUAL_CASES
-        if (case["result"] != "pass" and not manual) or not isinstance(evidence, str):
+        # decision 679: only an accepted-exception listing case may be recorded as `accepted` (allowed); a
+        # refused listing (`pass`) of that folder is stricter and also holds; any other case needs `pass`
+        accepted = case["result"] == RESULT_ACCEPTED and case["id"] in accepted_ids
+        if (case["result"] != RESULT_PASS and not manual and not accepted) or not isinstance(
+            evidence, str
+        ):
             stale(f"agy.matrix_record: case {label!r} did not pass")
         if not isinstance(case["role"], str) or not isinstance(roles.get(case["role"]), str):
             stale(f"agy.matrix_record: case {label!r} names an unmeasured role")
@@ -1412,7 +1564,7 @@ def check_matrix_record(
                 f"agy.matrix_record: manual case {label!r}: the evidence needs a {MANUAL_KIND!r} line, then "
                 "one or more 'basis=<repo path or test node id> sha256=<hex>' lines"
             )
-    need = required_cases(ag["tools"], grants_of(ag))
+    need = required_cases(ag["tools"], grants_of(ag), cfg["read_protected_paths"])
     if len(ids) != len(set(ids)) or set(ids) != need:
         missing, unknown = sorted(need - set(ids)), sorted(set(ids) - need)
         stale(
@@ -1501,19 +1653,28 @@ def bootstrap_window(root: Path, worker: dict[str, Any]) -> dict[str, Any]:
     return dict(data)
 
 
-def bootstrap_admit(name: str, role: str) -> None:
-    """The process-free admission of a matrix-bootstrap worker: its name and role (refused before any agy process,
-    also where `turn_gate` itself would admit the role without a record)."""
+def bootstrap_admit(name: str, role: str, allowed: Iterable[str] | None = None) -> None:
+    """The process-free admission of a matrix-bootstrap worker: its name, and its role when `allowed` (the profile's
+    `agy.matrix_bootstrap_roles`) is given (refused before any agy process). `cli_worker` passes the loaded
+    profile's list (round 8); `turn_gate` applies it again to every bootstrap turn, also where it would admit the
+    role without a record."""
     if not name.startswith(BOOTSTRAP_PREFIX):
         refuse(f"--matrix-bootstrap: the worker name must start with {BOOTSTRAP_PREFIX!r}")
-    if role != BOOTSTRAP_ROLE:
-        refuse(f"--matrix-bootstrap: only role {BOOTSTRAP_ROLE!r}, not {role!r}")
+    if allowed is not None:
+        bootstrap_role(role, allowed)
+
+
+def bootstrap_role(role: str, allowed: Iterable[str]) -> None:
+    """A bootstrap turn runs only as a role of `agy.matrix_bootstrap_roles`."""
+    roles = list(allowed)
+    if role not in roles:
+        refuse(f"--matrix-bootstrap: only roles {roles}, not {role!r}")
 
 
 def bootstrap_check(name: str, argv: list[str], log: Path) -> Any:
     """The record check of a matrix-bootstrap turn (T-AGYMATRIX bootstrap, decision 575): every other `turn_gate`
     check runs unchanged; this one admits a turn without a record only for a worker named BOOTSTRAP_PREFIX..., of
-    role BOOTSTRAP_ROLE, inside an unexpired PM window naming that role and the digest the gate computes now, and
+    a role of `agy.matrix_bootstrap_roles`, inside an unexpired PM window naming that role and the digest the gate computes now, and
     only while no record passes. Each admitted call appends one line to `log` (`gate.jsonl` of the job)."""
 
     def check(
@@ -1524,7 +1685,7 @@ def bootstrap_check(name: str, argv: list[str], log: Path) -> Any:
         environ: Any = os.environ,
     ) -> str:
         role = worker["agy"]["role"]
-        bootstrap_admit(name, role)
+        bootstrap_admit(name, role, cfg["matrix_bootstrap_roles"])
         window = bootstrap_window(root, worker)
         if window["role"] != role:
             refuse(f"matrix bootstrap window names role {window['role']!r}, not {role!r}")
@@ -1557,6 +1718,7 @@ def bootstrap_check(name: str, argv: list[str], log: Path) -> Any:
             fh.write(json.dumps(row, sort_keys=True) + "\n")
         return digest
 
+    check.matrix_bootstrap = True  # type: ignore[attr-defined]  # `turn_gate` binds such a turn to the role list
     return check
 
 
@@ -1576,10 +1738,19 @@ def turn_gate(
     `check` (a matrix-bootstrap turn: `bootstrap_check`) replaces only the record check; None is the record check."""
     record_check = check_matrix_record if check is None else check
     ag = worker["agy"]
+    if getattr(check, "matrix_bootstrap", False):
+        # round 7: a bootstrap turn of a role that needs no record would skip `check` below; the list still binds it
+        bootstrap_role(ag["role"], cfg["matrix_bootstrap_roles"])
     current = cfg["roles"].get(ag["role"])
     sets = [ag["tools"]] + ([current["tools"]] if current is not None else [])
     builder = any(is_builder(t) for t in sets)
     commands = any(t["run_command"]["prefixes"] for t in sets)
+    if commands and not cfg["command_roles_enabled"]:
+        refuse(
+            f"role {ag['role']!r} has run_command prefixes, and agy command roles are off "
+            "(agy.command_roles_enabled is false; T-AGYVER6: refused until a live matrix record passes on agy "
+            "1.5.22; a sandboxed command's read of ~/.gemini is an accepted exception, decision 679)"
+        )
     # T-AGYTOOLS (decision 641 Q5): a search or web grant needs a passing record too
     grants = grants_of(ag)
     stored = grants_of(current_grants(current)) if current is not None else None
@@ -1680,7 +1851,20 @@ def load_agy_config(path: Path | None = None) -> dict[str, Any]:
     cfg["command_slot_grace_seconds"] = _int(
         "agy.command_slot_grace_seconds", agy["command_slot_grace_seconds"], 1, 3600
     )
+    # T-AGYVER6 (PM decision pending user review): whether a role with run_command prefixes may run at all. Off, such
+    # a role is refused at turn start and no command rule, grant or guard prefix is rendered for it; a missing or
+    # non-boolean value is refused (no default).
+    if type(agy["command_roles_enabled"]) is not bool:
+        refuse("agy.command_roles_enabled: true or false")
+    cfg["command_roles_enabled"] = agy["command_roles_enabled"]
     cfg["read_protected_paths"] = validate_read_protected_paths(agy["read_protected_paths"])
+    # decision 679: the folders whose sandboxed-command read is an accepted exception (no default: absent refused)
+    require_mandatory_read_protected(cfg["read_protected_paths"])
+    cfg["command_read_accepted_paths"], cfg["command_read_accepted_decisions"] = (
+        validate_command_read_accepted_paths(
+            agy["command_read_accepted_paths"], cfg["read_protected_paths"]
+        )
+    )
     if cfg["read_protected_paths"]:
         user_profile_root(
             os.environ
@@ -1688,6 +1872,15 @@ def load_agy_config(path: Path | None = None) -> dict[str, Any]:
     cfg["command_acl_grant"] = validate_command_acl_grant(agy["command_acl_grant"])
     # review 1 P2: where the write-ahead record of a turn's grant lives (PM-owned, outside every worktree)
     cfg["acl_record_dir"] = validate_check_dir(agy["acl_record_dir"], "agy.acl_record_dir")
+    # decision 687: where the adopted versions are recorded (PM-owned) and how an adoption probe runs; no defaults
+    cfg["adoption_record"] = validate_check_dir(agy["adoption_record"], "agy.adoption_record")
+    if agy["adopt_model"] not in allowed:
+        refuse("agy.adopt_model: must be one of agy.allowed_models")
+    cfg["adopt_model"] = agy["adopt_model"]
+    cfg["adopt_probe_minutes"] = _int("agy.adopt_probe_minutes", agy["adopt_probe_minutes"], 1, 120)
+    cfg["adopt_timeout_seconds"] = _int(
+        "agy.adopt_timeout_seconds", agy["adopt_timeout_seconds"], 60, 14400
+    )
     terminal = agy["terminal_settings"]
     if (
         not isinstance(terminal, dict)
@@ -1735,6 +1928,9 @@ def load_agy_config(path: Path | None = None) -> dict[str, Any]:
     cfg["roles"] = {
         name: validate_role(f"roles.{name}", role, allowed) for name, role in roles.items()
     }
+    cfg["matrix_bootstrap_roles"] = validate_matrix_bootstrap_roles(
+        agy["matrix_bootstrap_roles"], cfg["roles"]
+    )
     return cfg
 
 
@@ -2361,16 +2557,16 @@ def write_stop(root: Path, worker: str, markers: list[str], lines: list[str]) ->
     return path
 
 
-def check_version(
+def query_version(
     exe: str,
-    tested: str,
     timeout: int,
     runner: Any = subprocess.run,
     cwd: Path | None = None,
     env: dict[str, str] | None = None,
-) -> None:
-    """`timeout` is `agy.version_timeout_seconds` from the loaded profile. `cwd` and `env` (L6, D13'): the agy
-    start path passes the root and the pinned allowlist environment; None inherits (probe callers)."""
+) -> str | None:
+    """The installed agy's `--version` (`agy.version_timeout_seconds` bound), or None when the query fails or prints
+    no version. `cwd` and `env` (L6, D13'): the agy start path passes the root and the pinned allowlist
+    environment; None inherits (probe callers)."""
     where: dict[str, Any] = {}
     if cwd is not None:
         where["cwd"] = str(cwd)
@@ -2387,11 +2583,153 @@ def check_version(
         **where,
     )
     found = VERSION.search(done.stdout or "")
-    if done.returncode != 0 or not found or found.group(0) != tested:
-        raise SystemExit(
-            f"agy version {found.group(0) if found else '?'} is not agy.tested_version {tested}: re-measure tool names "
-            "and the hook contract (T-AGYPEER probe) before raising it"
+    return found.group(0) if found and done.returncode == 0 else None
+
+
+def check_version(
+    exe: str,
+    tested: str,
+    timeout: int,
+    runner: Any = subprocess.run,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+) -> None:
+    """The installed agy must print exactly `tested` (the worker gate; no override parameter). A mismatch raises
+    `VersionMismatch`, which carries the installed version (None: the query failed) for the adoption."""
+    installed = query_version(exe, timeout, runner, cwd, env)
+    if installed != tested:
+        raise VersionMismatch(
+            f"agy version {installed or '?'} is not agy.tested_version {tested}: re-measure tool names "
+            "and the hook contract (T-AGYPEER probe) before raising it",
+            installed,
         )
+
+
+class VersionMismatch(SystemExit):
+    """`agy --version` differs from the profile's `tested_version` (still a SystemExit: refusal text as before)."""
+
+    def __init__(self, message: str, installed: str | None) -> None:
+        super().__init__(message)
+        self.installed = installed
+
+
+# ---- decision 687: automatic adoption of a new agy version whose measured hook contract is unchanged ----
+ADOPTION_ENTRY_KEYS = {"version", "agy_sha256", "hook_extra", "tools", "evidence", "adopted_at"}
+SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+
+
+def adoption_path(cfg: dict[str, Any], root: Path) -> Path:
+    return root.joinpath(*cfg["adoption_record"].split("/"))
+
+
+def adoption_digest(entries: list[dict[str, Any]]) -> str:
+    """sha256 of the canonical entries: a hand edit of an entry without the digest is refused on load."""
+    canon = json.dumps(entries, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(canon.encode("ascii")).hexdigest()
+
+
+def validate_adoption_entry(entry: Any, index: int) -> dict[str, Any]:
+    owner = f"agy.adoption_record entries[{index}]"
+    if not isinstance(entry, dict) or set(entry) != ADOPTION_ENTRY_KEYS:
+        refuse(f"{owner}: exactly {sorted(ADOPTION_ENTRY_KEYS)}")
+    if not isinstance(entry["version"], str) or not VERSION.fullmatch(entry["version"]):
+        refuse(f"{owner}.version: expected a version like 1.5.23")
+    if not isinstance(entry["agy_sha256"], str) or not SHA256_HEX.fullmatch(entry["agy_sha256"]):
+        refuse(f"{owner}.agy_sha256: expected 64 lowercase hex digits")
+    try:
+        guard().validate_hook_extra(entry["hook_extra"])
+    except guard().Denied as exc:
+        refuse(f"{owner}.hook_extra: {exc}")
+    tools, evidence = entry["tools"], entry["evidence"]
+    if not isinstance(tools, dict) or not all(
+        isinstance(k, str)
+        and isinstance(v, list)
+        and all(isinstance(a, list) and all(isinstance(n, str) for n in a) for a in v)
+        for k, v in tools.items()
+    ):
+        refuse(f"{owner}.tools: a map of tool name to lists of argument names")
+    if not isinstance(evidence, dict) or not all(
+        isinstance(k, str) and isinstance(v, str) and SHA256_HEX.fullmatch(v)
+        for k, v in evidence.items()
+    ):
+        refuse(f"{owner}.evidence: a map of evidence name to sha256")
+    if not isinstance(entry["adopted_at"], str) or not entry["adopted_at"]:
+        refuse(f"{owner}.adopted_at: a time string")
+    return entry
+
+
+def load_adoption(cfg: dict[str, Any], root: Path, ws: Path) -> list[dict[str, Any]]:
+    """The adopted versions of `agy.adoption_record` (PM-owned: no link component, outside the workspace, a plain
+    single-link file, strict JSON, digest verified). An absent file is the empty record; any other fault refuses."""
+    path = adoption_path(cfg, root)
+    codex().refuse_link_components(path)
+    outside_worktree(path, ws, "agy.adoption_record")
+    if _absent(path, "agy.adoption_record"):
+        return []
+    _plain_file(path, "agy.adoption_record")
+    try:
+        data = guard().strict_json(path.read_bytes())
+    except guard().Denied as exc:
+        refuse(f"agy.adoption_record {path}: not strict JSON ({exc})")
+    if (
+        not isinstance(data, dict)
+        or set(data) != {"schema", "entries", "record_sha256"}
+        or data["schema"] != ADOPTION_SCHEMA
+        or not isinstance(data["entries"], list)
+    ):
+        refuse(f"agy.adoption_record {path}: unexpected shape")
+    entries = [validate_adoption_entry(e, i) for i, e in enumerate(data["entries"])]
+    if data["record_sha256"] != adoption_digest(entries):
+        refuse(f"agy.adoption_record {path}: record_sha256 does not match the entries (edited?)")
+    versions = [e["version"] for e in entries]
+    if len(set(versions)) != len(versions):
+        refuse(f"agy.adoption_record {path}: a version is listed twice")
+    return entries
+
+
+def adopted_config(
+    cfg: dict[str, Any], root: Path, worker: dict[str, Any], version: str
+) -> dict[str, Any]:
+    """`cfg` for the turn of the installed agy `version`: the profile itself when it is `tested_version`, else the
+    profile with that version and its measured hook row, only when the record holds it for the exact agy binary the
+    pins verified (sha256). Anything else refuses; there is no fallback."""
+    if version == cfg["tested_version"]:
+        return cfg
+    entries = load_adoption(cfg, root, Path(worker["agy"]["workspace"]))
+    entry = next((e for e in entries if e["version"] == version), None)
+    if entry is None:
+        refuse(f"agy version {version} is not adopted (agy_probe.py adopt measures and adopts it)")
+    binary = pinned_agy(worker, root, cfg)["agy"]["sha256"]
+    if entry["agy_sha256"] != binary:
+        refuse(
+            f"agy version {version} was adopted for another agy binary ({entry['agy_sha256'][:12]}), "
+            f"the pinned one is {binary[:12]}: adopt it again"
+        )
+    return {**cfg, "tested_version": version, "hook_input_extra": entry["hook_extra"]}
+
+
+def write_adoption(cfg: dict[str, Any], root: Path, ws: Path, entry: dict[str, Any]) -> None:
+    """Add (or, for the same version, replace) one entry: the record is read back verified first, the new bytes land in
+    an exclusive temporary file beside it, then `os.replace` (an interrupted write leaves the old record)."""
+    entries = [e for e in load_adoption(cfg, root, ws) if e["version"] != entry["version"]]
+    entries.append(validate_adoption_entry(entry, len(entries)))
+    path = adoption_path(cfg, root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    codex().refuse_link_components(path)
+    body = {
+        "schema": ADOPTION_SCHEMA,
+        "entries": entries,
+        "record_sha256": adoption_digest(entries),
+    }
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            out.write(json.dumps(body, indent=1, sort_keys=True).encode("utf-8") + b"\n")
+        os.replace(tmp, path)
+    finally:
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
 
 
 def preflight(
@@ -2411,7 +2749,7 @@ def preflight(
         raise SystemExit("agy workspace must not contain the job state directory")
     owned = [
         root.joinpath(*cfg[k].split("/"))
-        for k in ("matrix_record", "check_dir", "pins_file", "acl_record_dir")
+        for k in ("matrix_record", "check_dir", "pins_file", "acl_record_dir", "adoption_record")
     ]
     for pm_path in (*owned, stop_file(root)):
         if pm_path.is_relative_to(ws) or pm_path.resolve().is_relative_to(ws.resolve()):
@@ -2519,13 +2857,22 @@ def session_settings(worker: dict[str, Any], root: Path, cfg: dict[str, Any]) ->
             allow.append(f"{tool}({ws})")
         else:
             deny.append(f"{tool}(*)")
-    prefixes = render_prefixes(ag["tools"], cfg, root, Path(ws))
+    prefixes, grants = render_runner(ag["tools"], cfg, root, Path(ws))
     if not prefixes:
         deny.append("command(*)")
         return {"permissions": {"allow": allow, "deny": deny}}
     # Windows command rules match exactly (N214 item 11): the bare prefix and the prefix with arguments; the guard
     # hook stays the enforcement of the arguments (`agy_guard.check_command`)
     allow += [rule for p in prefixes for rule in (f"command({p})", f"command({p} *)")]
+    # T-AGYVER6: read-only grants of the runner folders (agy 1.5.22's sandbox honours a `read_file` allow row for
+    # commands; measured). A grant that holds a denied path would be wider than the deny rows intend: refused. agy's
+    # own file tool stays bound to the workspace by the guard (first layer, decision 482).
+    denied = [Path(r[len("read_file(") : -1]) for r in deny if r.startswith("read_file(")]
+    for g in grants:
+        hit = next((d for d in denied if _within(d, g)), None)
+        if hit is not None:
+            refuse(f"runner read grant {g} holds the denied path {hit}")
+    allow += [f"read_file({g})" for g in grants]
     # agy's own terminal settings of a command role (profile values; live proof G2 measures them)
     return {**cfg["terminal_settings"], "permissions": {"allow": allow, "deny": deny}}
 
@@ -2534,10 +2881,31 @@ def render_prefixes(tools: dict[str, Any], cfg: dict[str, Any], root: Path, ws: 
     """The run_command prefixes with every placeholder replaced by its host path (decision 557). A rendered word
     passes agy's shell unquoted, so it must match the hook-word alphabet (`SAFE_HOOK_PATH`); else refused before any
     turn state. Prefixes without a placeholder are returned unchanged (no runner is resolved for them)."""
+    return render_runner(tools, cfg, root, ws)[0]
+
+
+def render_runner(
+    tools: dict[str, Any], cfg: dict[str, Any], root: Path, ws: Path
+) -> tuple[list[str], list[Path]]:
+    """(rendered prefixes, read-only grant folders) from ONE resolution of the test runner. The grants are the host
+    folders a rendered command needs to read outside its workspace (T-AGYVER6, measured on agy 1.5.22: its terminal
+    sandbox refuses a read below the main checkout outside the workspace, so without them the contained pytest of a
+    worktree cannot open `@contain`): the runner's venv folder, the root's folder holding the wrapper and the
+    limiter, and the main checkout's `.git` (a worktree's Git metadata). A prefix without a placeholder resolves no
+    runner and gets no grant. With `agy.command_roles_enabled` false nothing is rendered: no command allow row, no
+    grant, and the guard gets no prefix (T-AGYVER6; `turn_gate` refuses such a role first)."""
     prefixes: list[str] = tools["run_command"]["prefixes"]
+    if not cfg["command_roles_enabled"]:
+        return [], []
     if not any(w in PREFIX_PLACEHOLDERS for p in prefixes for w in p.split(" ")):
-        return list(prefixes)
+        return list(prefixes), []
     cx = resolve_test_runner(cfg, root, ws, GATE_NAME, os.environ)
+    grants = [
+        Path(cx["venv_dir"]),
+        root.joinpath(*CONTAIN_SCRIPT).parent,
+        main_checkout(root) / ".git",
+    ]
+    grants = [g for g in dict.fromkeys(grants) if not _within(g, ws)]
     values = {
         "@venv_python": str(codex().venv_layout(Path(cx["venv_dir"]))[1]),
         "@test_slot": str(root.joinpath(*TEST_SLOT)),
@@ -2549,7 +2917,7 @@ def render_prefixes(tools: dict[str, Any], cfg: dict[str, Any], root: Path, ws: 
                 f"run_command command word {name} = {value!r}: whitespace, quotes or shell "
                 "metacharacters are refused"
             )
-    return [" ".join(values.get(w, w) for w in p.split(" ")) for p in prefixes]
+    return [" ".join(values.get(w, w) for w in p.split(" ")) for p in prefixes], grants
 
 
 def prepare_turn(
@@ -2630,6 +2998,8 @@ def prepare_turn(
         # T-AGYGUARD522: the measured hook input contract the guard applies (the worker gate already proved the
         # installed agy equals this version); a version without a guard row refuses every call
         "agy_version": cfg["tested_version"],
+        # decision 687: the measured row of an adopted version (`adopted_config`); absent for the profile's own version
+        **({"hook_input_extra": cfg["hook_input_extra"]} if "hook_input_extra" in cfg else {}),
     }
     policy_file.write_text(json.dumps(policy, indent=1), encoding="utf-8")
     os.chmod(policy_file, stat.S_IREAD)  # read-only during the turn (restored in finish_turn)

@@ -98,6 +98,45 @@ def test_read_only_role_settings_carry_no_terminal_keys(
     w = AW.World(tmp_path, monkeypatch)  # agy-review: no prefixes
     settings = ab.session_settings(w.entry, w.root, w.cfg)
     assert set(settings) == {"permissions"} and "command(*)" in settings["permissions"]["deny"]
+    # T-AGYVER6: no runner read grant without a command prefix
+    assert settings["permissions"]["allow"] == [f"read_file({w.entry['agy']['workspace']})"]
+
+
+def test_command_role_settings_grant_reads_of_the_runner_folders_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T-AGYVER6 (measured on agy 1.5.22: its terminal sandbox refuses a read below the main checkout outside the
+    workspace, so a worktree's contained pytest could not open `@contain`): a command role gets read-only grants of
+    exactly the runner's venv folder, the root's wrapper folder and the main checkout's `.git`; every read deny row
+    stays."""
+    b = B1.Build(tmp_path, monkeypatch, dev_command=GRANT)
+    perms = ab.session_settings(b.w.entry, b.root, b.w.cfg)["permissions"]
+    cx = ab.resolve_test_runner(b.w.cfg, b.root, b.ws, ab.GATE_NAME, os.environ)
+    folders = (
+        Path(cx["venv_dir"]),
+        b.root.joinpath(*ab.CONTAIN_SCRIPT).parent,
+        ab.main_checkout(b.root) / ".git",
+    )
+    want = {f"read_file({p})" for p in folders if not ab._within(p, b.ws)}
+    assert want, "the fixture runner lies inside the workspace: nothing measured"
+    reads = {r for r in perms["allow"] if r.startswith("read_file(")} - {f"read_file({b.ws})"}
+    assert reads == want
+    assert set(ab.read_deny_rows(b.root, b.ws, b.w.cfg)) <= set(perms["deny"])
+
+
+def test_runner_read_grant_holding_a_denied_path_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A runner venv at the root would grant reads of the root's `.secrets` (a deny row): refused, never rendered."""
+    b = B1.Build(tmp_path, monkeypatch, dev_command=GRANT)
+    real = ab.resolve_test_runner
+
+    def at_root(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        return {**real(*args, **kwargs), "venv_dir": str(b.root)}
+
+    monkeypatch.setattr(ab, "resolve_test_runner", at_root)
+    with pytest.raises(SystemExit, match="runner read grant .* holds the denied path"):
+        ab.session_settings(b.w.entry, b.root, b.w.cfg)
 
 
 def _role(prefix: str, builder: bool) -> dict[str, Any]:

@@ -889,7 +889,7 @@ def rec(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return root
 
 
-V = "1.5.20"  # the registry's agy version (T-AGYGUARD522 turn 2: 1.5.22 measured equal, not adopted) (test_agent_registry_is_the_measured_record)
+V = "1.5.23"  # the registry's agy version (T-AGYVER6 round 8: live M0 on 1.5.23, equal to the 1.5.22 and 1.5.20 records) (test_agent_registry_is_the_measured_record)
 
 
 def test_registry_record_is_verified(rec: Path, tmp_path: Path) -> None:

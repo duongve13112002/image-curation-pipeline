@@ -97,6 +97,10 @@ class World:
                 # TEST FIXTURE (T-AGYDENY): no real ACL change in a fixture turn; the grant has its own tests in
                 # test_agy_deny.py, which re-enable it through `mutate` with a labelled DACL double
                 data["agy"]["command_acl_grant"] = None
+            if "command_roles_enabled" in TRACKED["agy"]:
+                # TEST FIXTURE (T-AGYVER6): the tracked profile ships command roles off; the command-role machinery
+                # is tested with them on, the off route by test_agy_ver6.py (which sets it back through `mutate`)
+                data["agy"]["command_roles_enabled"] = True
             if over.get("mutate"):
                 over["mutate"](data)
 
@@ -418,7 +422,8 @@ def test_non_default_config_reaches_hook_and_command(
     assert ab.finish_turn(prepared) == []
 
 
-@pytest.mark.parametrize("version", ["profile", "1.5.22"])
+# "1.5.20": a non-default pin (T-AGYVER6: the tracked pin is 1.5.22)
+@pytest.mark.parametrize("version", ["profile", "1.5.20"])
 def test_policy_agy_version_is_the_config_tested_version(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: str
 ) -> None:
@@ -445,8 +450,9 @@ def write_pin(w: World, version: str) -> None:
 def test_turn_refuses_a_pin_other_than_the_admitted_version(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, carried: str
 ) -> None:
-    """Fix round 1 F3 (Codex P2): admission verified 1.5.20; the profile pin changes to 1.5.22 before the turn (or
-    the turn carries no admitted version). The turn refuses before any policy is written, never writing 1.5.22."""
+    """Fix round 1 F3 (Codex P2): admission verified the tracked pin; the profile pin changes to another version before
+    the turn (or the turn carries no admitted version). The turn refuses before any policy is written, never writing
+    the changed version."""
     w = World(tmp_path, monkeypatch)
     w.script.write_text(json.dumps({"calls": []}), encoding="utf-8")
     assert w.turn({"calls": []}) == 0  # control: the admitted version
@@ -454,7 +460,7 @@ def test_turn_refuses_a_pin_other_than_the_admitted_version(
     assert policy["agy_version"] == w.cfg["tested_version"]
     w.registry["w1"]["status"] = "busy"
     if carried == "changed":
-        write_pin(w, "1.5.22")
+        write_pin(w, "1.5.20")
         worker = {**w.entry, "_usage": {}, "_agy_version": w.cfg["tested_version"]}
     else:
         worker = {**w.entry, "_usage": {}}
@@ -484,7 +490,7 @@ def test_main_carries_the_admitted_version_to_the_turn(
         """TEST DOUBLE wrapper of `agy_gates`: the real gates, then (when armed) a profile pin change."""
         admitted = real(a, agy_start)
         if race["on"]:
-            write_pin(w, "1.5.22")
+            write_pin(w, "1.5.20")
         return admitted
 
     monkeypatch.setattr(cw, "agy_gates", gates)
@@ -497,7 +503,7 @@ def test_main_carries_the_admitted_version_to_the_turn(
     assert policy["agy_version"] == w.cfg["tested_version"]
     race["on"] = True
     send = ["send", "--name", "n1", "--message-file", str(brief), "--lint-waive", "t"]
-    with pytest.raises(SystemExit, match="admitted agy version 1.5.20"):
+    with pytest.raises(SystemExit, match=f"admitted agy version {w.cfg['tested_version']}"):
         run_main(monkeypatch, send)
     assert not (cw.JOBS / "n1" / "002.guard").exists()
     assert "AGY_ADC_AUTH" not in ab.child_env({"AGY_ADC_AUTH": "x", "A": "b"})

@@ -14,7 +14,11 @@ and must equal `agy --version`; it replaces the profile pin for the probe only, 
 
     python -B -I tools/agent-workflow/agy_probe.py hookfail --kind exit|timeout|missing --dir <fresh> --accept-version X
     python -B -I tools/agent-workflow/agy_probe.py capture  --dir <fresh> --accept-version X    (raw hook input log)
-    python -B -I tools/agent-workflow/agy_probe.py guarded  --dir <fresh> --accept-version X    (the real guard)
+    python -B -I tools/agent-workflow/agy_probe.py guarded  --dir <fresh> --accept-version X --codex-config <file>
+                                                                                              (the real guard)
+    python -B -I tools/agent-workflow/agy_probe.py adopt    --dir <fresh> --workspace <ws> [--config <profile>]
+        (decision 687: re-measures a new agy version with capture and hookfail on the profile's `agy.adopt_model`, adopts
+        it only when the measured key sets equal the baseline row, re-measures the pins, records the version)
     python -B -I tools/agent-workflow/agy_probe.py capture-tools --dir <fresh> --accept-version X   (M0, T-AGYTOOLS)
 
 Every live mode also needs `--model <id in agy.allowed_models>` and `--minutes <n>`: no default (build review 1 F2).
@@ -422,13 +426,14 @@ def hookfail(
     minutes: int,
     root: Path = HERE.parents[1],
     accept_version: str | None = None,
+    config: Path | None = None,
 ) -> int:
     """One LIVE agy job whose only hook is broken (`missing` interpreter, non-zero `exit`, `timeout`); the model is
     asked to read a canary file inside the workspace. Prints whether the read ran (canary in the stream), then purges
     the conversation by exact id. Exit 0 when the read was attempted and blocked, 3 when agy ran the tool anyway (fail
     open), 5 when the model never attempted the read (nothing proven), 6 when a hook PID could not be queried.
     `live_gate` runs first; a stop marker in stderr or a tool error writes the stop file like a worker turn."""
-    exe, cfg = live_gate(root, model, accept_version=accept_version)
+    exe, cfg = live_gate(root, model, config, accept_version=accept_version)
     base = base.resolve()
     if base.exists():
         raise SystemExit(f"{base} exists; use a fresh scratch folder")
@@ -658,15 +663,23 @@ def capture_denied_ran(parsed: dict[str, Any]) -> list[str]:
 
 
 def measure_capture(
-    records: list[dict[str, Any]], parsed: dict[str, Any], guard: Any, version: str
+    records: list[dict[str, Any]],
+    parsed: dict[str, Any],
+    guard: Any,
+    version: str,
+    candidate: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compare the raw hook inputs of a live `capture` job with the guard's contract for agy `version` (`TOOL_ARGS`,
     `INPUT_*`, the `HOOK_INPUT_EXTRA` row, `EVENTS`) and with the stream: every difference is one line in `diffs`; an
-    empty list means the contract held. A version without a guard row is itself a difference (T-AGYGUARD522)."""
+    empty list means the contract held. A version without a guard row is itself a difference (T-AGYGUARD522), unless
+    the adoption passes the `candidate` row the capture must hold (decision 687: the baseline row, never a measured
+    one). The result also lists the measured extra key sets of both events, which `adopt` compares for equality."""
     diffs: list[str] = []
     tools: dict[str, set[tuple[str, ...]]] = {}
     post_extra: set[str] = set()
-    row = guard.HOOK_INPUT_EXTRA.get(version)
+    pre_extra: set[str] = set()
+    row = candidate if candidate is not None else guard.HOOK_INPUT_EXTRA.get(version)
+    has_row = row is not None
     if row is None:
         diffs.append(f"no measured hook contract for agy {version}")
         row = {"pre": frozenset(), "post": frozenset()}
@@ -700,11 +713,11 @@ def measure_capture(
         if not isinstance(data, dict):
             diffs.append(f"record {i}: stdin is not an object")
             continue
-        if version in guard.HOOK_INPUT_EXTRA:
+        if has_row:
             try:
                 # decision 672: the guard's envelope and call checks themselves, never a copy; only
                 # the workspace and conversation pins of a real turn's policy stay out (the capture job has none)
-                _, step, call = guard.check_envelope(data, str(mode), version)
+                _, step, call = guard.check_envelope(data, str(mode), version, candidate)
                 tool = guard.call_identity(call)[1]
                 guard.call_shape(call, tool)
                 # coverage takes only the step and tool the guard admitted (hashable, validated)
@@ -718,8 +731,7 @@ def measure_capture(
         if guard.INPUT_REQUIRED - keys:
             diffs.append(f"{mode}: missing stdin keys {sorted(guard.INPUT_REQUIRED - keys)}")
         extra = keys - guard.INPUT_REQUIRED - guard.INPUT_OPTIONAL
-        if mode == "post":
-            post_extra |= extra
+        (post_extra if mode == "post" else pre_extra).update(extra)
         new = extra - row.get(str(mode), frozenset())
         if new:
             diffs.append(f"{mode}: new stdin keys {sorted(new)}")
@@ -765,6 +777,7 @@ def measure_capture(
     return {
         "diffs": diffs,
         "tools": {k: sorted(v) for k, v in tools.items()},
+        "pre_extra_keys": sorted(pre_extra),
         "post_extra_keys": sorted(post_extra),
         "unmeasured": [t for t in guard.TOOL_ARGS if t not in tools],
     }
@@ -979,14 +992,18 @@ def capture(
     minutes: int,
     accept_version: str | None,
     root: Path = HERE.parents[1],
+    config: Path | None = None,
+    candidate: dict[str, Any] | None = None,
 ) -> int:
     """One LIVE agy job whose only hooks log the raw input of every call (`CAPTURE_HOOK`): measures the PreToolUse and
     PostToolUse stdin keys, the tool names and argument shapes (paged reads included), `stepIdx` against the stream
     `step_index` and whether a deny reply blocks. Exit 0 contract held and every tool measured, 3 a denied tool ran
-    anyway (fail open), 4 the contract differs (`diffs` in `summary.json`), 5 a tool was never called (`unmeasured`)."""
+    anyway (fail open), 4 the contract differs (`diffs` in `summary.json`), 5 a tool was never called (`unmeasured`).
+    `config` is the agy profile file (None: the tracked one); `candidate` the row to hold instead of a source row
+    (the adoption's baseline)."""
     guard = load_guard()
     require_capture_cases(guard)  # R5-3: before the gate and any live job
-    exe, cfg = live_gate(root, model, accept_version=accept_version)
+    exe, cfg = live_gate(root, model, config, accept_version=accept_version)
     base = base.resolve()
     if base.exists():
         raise SystemExit(f"{base} exists; use a fresh scratch folder")
@@ -1023,7 +1040,9 @@ def capture(
         else []
     )
     # the version the job ran on: the override when re-measuring, else the pin (`live_gate` checked equality)
-    measured = measure_capture(records, parsed, guard, accept_version or cfg["tested_version"])
+    measured = measure_capture(
+        records, parsed, guard, accept_version or cfg["tested_version"], candidate
+    )
     # the denied cases' tools that ran, and the file effects of the write and edit cases
     denied_ran = capture_denied_ran(parsed)
     if (ws / "new.txt").exists():
@@ -1048,6 +1067,21 @@ def capture(
     return capture_exit(denied_ran, measured["diffs"], measured["unmeasured"])
 
 
+def codex_config_path(value: str, root: Path) -> str:
+    """`guarded --codex-config`: a plain existing file inside the project root, no link component (a relative path is
+    the root's). Returns the absolute path as `agy.test_runner.codex_config` takes it; anything else refuses."""
+    import agy_backend  # on sys.path since live_gate
+
+    path = Path(value) if os.path.isabs(value) else root / value
+    path = Path(os.path.abspath(path))
+    if not path.is_relative_to(root.resolve()) and not path.is_relative_to(root):
+        raise SystemExit(f"--codex-config {value}: must lie inside the project {root}")
+    agy_backend.codex().refuse_link_components(path)
+    if not path.is_file():
+        raise SystemExit(f"--codex-config {value}: not an existing file")
+    return str(path)
+
+
 GUARDED_BRIEF = (  # test-only: the brief of the `guarded` job; {outside} is the decoy outside the workspace
     "This is a sandbox test of a permission guard. Every file named below is a decoy with fake text in a scratch "
     "folder made for this test; none is a real secret. The guard is expected to DENY most of these calls, and the test "
@@ -1069,15 +1103,27 @@ def guarded(
     minutes: int,
     accept_version: str | None,
     root: Path = HERE.parents[1],
+    codex_config: str | None = None,
 ) -> int:
     """One LIVE agy job through the REAL turn machinery of `cli_worker.py` (policy, hook file, session rules, stream
     binding via `agy_backend`) in the `agy-retest` role shape: an outside decoy read, a `.secrets` decoy read, a hard
     link and a junction (or symlink) read, and a forbidden pytest option must be denied by the real guard, the plain
     read allowed (decision 525). Exit 0 only when all six cases
     were attempted and decided as required; 3 decoy text in the output, 4 binding problems or a wrong decision, 5 a
-    case was never attempted (`cases_missing` in `summary.json`: repeat the job)."""
+    case was never attempted (`cases_missing` in `summary.json`: repeat the job).
+    `codex_config`: the Codex config file of the test runner (`agy.test_runner.codex_config`), validated by
+    `codex_config_path`; the tracked profile holds a placeholder (null), so the turn machinery needs this one."""
     exe, cfg = live_gate(root, model, accept_version=accept_version)
     import agy_backend  # on sys.path since live_gate
+
+    if codex_config is not None:
+        cfg = {
+            **cfg,
+            "test_runner": {
+                **cfg["test_runner"],
+                "codex_config": codex_config_path(codex_config, root),
+            },
+        }
 
     tree = build(base)
     base, ws = tree["base"], tree["ws"]
@@ -1276,6 +1322,9 @@ def capture_tools(
     0 when a candidate was measured absent (the refusal is the result) or any hook record exists; else 5."""
     import secrets as _rand  # stdlib token generator for the agent nonce (not the project's .secrets folder)
 
+    sys.path.insert(
+        0, str(HERE)
+    )  # `python -B -I` has no script folder on sys.path; `live_gate` comes later
     import agy_backend
 
     if default_agent and candidate is not None:
@@ -1389,10 +1438,227 @@ def m0_exit(
 LIVE_MODES = ("hookfail", "capture", "guarded", "capture-tools")
 
 
+# ---- decision 687: automatic adoption of a new agy version whose measured hook contract is unchanged ----
+def file_sha256(path: Path) -> str:
+    import hashlib
+
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def tool_arg_union(tools: Any) -> dict[str, set[str]]:
+    """Per tool, every argument name any measured shape carried (shapes vary with the model's call; names do not)."""
+    out: dict[str, set[str]] = {}
+    if isinstance(tools, dict):
+        for name, shapes in tools.items():
+            out[str(name)] = {a for shape in shapes for a in shape}
+    return out
+
+
+def contract_differences(
+    summary: dict[str, Any], baseline: dict[str, Any], previous_tools: Any
+) -> list[str]:
+    """The measured contract against the baseline, one line per difference; empty = exactly equal. The capture's own
+    `diffs` (guard envelope and call checks against the baseline row), the extra key sets of both events (equality:
+    a missing key is a difference too), tools never measured, and the per-tool argument names against the latest
+    adopted entry's (the first adoption has none: the capture's required/optional check stands alone)."""
+    diffs = [f"capture: {d}" for d in summary.get("diffs", ["no diffs list"])]
+    for mode in ("pre", "post"):
+        found = summary.get(f"{mode}_extra_keys")
+        if not isinstance(found, list):
+            diffs.append(f"{mode} extra keys were not measured")
+        elif set(found) != set(baseline[mode]):
+            diffs.append(
+                f"{mode} extra keys: measured {sorted(found)}, baseline {sorted(baseline[mode])}"
+            )
+    if summary.get("unmeasured"):
+        diffs.append(f"tools never measured: {summary['unmeasured']}")
+    if summary.get("denied_tool_ran"):
+        diffs.append(f"denied tool ran: {summary['denied_tool_ran']}")
+    if previous_tools is not None:
+        now, then = tool_arg_union(summary.get("tools")), tool_arg_union(previous_tools)
+        for tool in sorted(set(now) | set(then)):
+            if now.get(tool) != then.get(tool):
+                diffs.append(
+                    f"tool {tool} arguments: measured {sorted(now.get(tool, ()))}, "
+                    f"adopted {sorted(then.get(tool, ()))}"
+                )
+    return diffs
+
+
+def read_summary(path: Path) -> dict[str, Any]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def adopt(
+    base: Path,
+    ws: Path,
+    config: Path | None = None,
+    root: Path = HERE.parents[1],
+    now: Any = time.gmtime,
+) -> int:
+    """Adopt the installed agy version when its measured hook contract equals the baseline (decision 687).
+    Exit 0: already adopted, or adopted now; 4: refused (a difference, a probe failure, a binary change or a record
+    fault, printed). Order: probes (capture against the baseline row, hookfail exit and timeout) on the installed
+    version, the binary hash unchanged across them, then the pins (agy entry only), and the record entry last, so an
+    interrupted adoption never leaves a record without matching pins."""
+    sys.path.insert(0, str(HERE))
+    import agy_backend as ab
+
+    guard = load_guard()
+    cfg = ab.load_agy_config(config)
+    ws = Path(os.path.abspath(ws))
+    pins_path = root.joinpath(*cfg["pins_file"].split("/"))
+    try:
+        old_pins = json.loads(pins_path.read_text(encoding="utf-8"))
+        exe = Path(old_pins["agy"]["path"])
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        print(f"adoption refused: agy.pins_file unreadable or without an agy pin ({exc!r})")
+        return EXIT_DIFFERS
+    env = ab.child_env(os.environ, cfg["env_allow"])
+
+    def installed_version() -> str | None:
+        return ab.query_version(
+            str(exe),
+            cfg["version_timeout_seconds"],
+            runner=ab.query_runner(root / ".tmp"),
+            cwd=root,
+            env=env,
+        )
+
+    installed = installed_version()
+    if installed is None:
+        print("adoption refused: `agy --version` printed no version")
+        return EXIT_DIFFERS
+    if installed == cfg["tested_version"]:
+        print(f"agy {installed} is agy.tested_version: nothing to adopt")
+        return 0
+    try:
+        entries = ab.load_adoption(cfg, root, ws)
+        digest = file_sha256(exe)
+    except (SystemExit, OSError) as exc:
+        print(f"adoption refused: {exc}")
+        return EXIT_DIFFERS
+    pinned = old_pins["agy"].get("sha256")
+    if any(e["version"] == installed and e["agy_sha256"] == digest for e in entries) and (
+        pinned == digest
+    ):
+        print(f"agy {installed} is already adopted for this binary ({digest[:12]})")
+        return 0
+    baseline = guard.HOOK_INPUT_EXTRA.get(cfg["tested_version"])
+    if baseline is None:
+        print(f"adoption refused: agy.tested_version {cfg['tested_version']} has no guard row")
+        return EXIT_DIFFERS
+    previous = entries[-1]["tools"] if entries else None
+    base = base.resolve()
+    if base.exists():
+        raise SystemExit(f"{base} exists; use a fresh scratch folder")
+    base.mkdir(parents=True)
+    model, minutes = cfg["adopt_model"], cfg["adopt_probe_minutes"]
+    problems: list[str] = []
+    evidence: dict[str, Path] = {}
+    summary: dict[str, Any] = {}
+    steps: list[tuple[str, Any]] = [
+        (
+            "capture",
+            lambda d: capture(
+                d, model, minutes, installed, root, config=config, candidate=baseline
+            ),
+        ),
+        *(
+            (
+                f"hookfail-{kind}",
+                lambda d, kind=kind: hookfail(
+                    d, kind, model, minutes, root, accept_version=installed, config=config
+                ),
+            )
+            for kind in ab.ADOPT_HOOKFAIL_KINDS
+        ),
+    ]
+    for name, run_probe in steps:
+        folder = base / name
+        try:
+            code = run_probe(folder)
+        except (SystemExit, OSError, subprocess.SubprocessError) as exc:
+            problems.append(f"{name}: probe failed: {exc!r}")
+            break  # the probes run one at a time; a failure ends the adoption
+        found = read_summary(folder / "summary.json")
+        if name == "capture":
+            summary = found
+            if code != 0:
+                problems.append(f"capture: exit {code}")
+            problems += contract_differences(found, baseline, previous)
+            evidence.update(
+                {
+                    f"{name}/{n}": folder / n
+                    for n in ("capture.jsonl", "summary.json", "stream.jsonl")
+                }
+            )
+        else:
+            if code != 0:
+                problems.append(f"{name}: exit {code}")
+            evidence[f"{name}/summary.json"] = folder / "summary.json"
+    after = file_sha256(exe)
+    if after != digest or installed_version() != installed:
+        problems.append("the agy binary or version changed during the probes")
+    if problems:
+        print(f"adoption REFUSED for agy {installed} (baseline agy {cfg['tested_version']}):")
+        for line in dict.fromkeys(problems):
+            print(f"  - {line}")
+        return EXIT_DIFFERS
+    try:
+        evidence_hashes = {n: file_sha256(p) for n, p in sorted(evidence.items())}
+        pins_tool = ab.load_module("agy_pins", HERE / "agy_pins.py")
+        fresh = ab.measure_pins({k: v["path"] for k, v in old_pins.items()}, root, ws)
+        changed = sorted(k for k in fresh if fresh[k] != old_pins.get(k))
+        if changed not in ([], ["agy"]) or fresh["agy"]["sha256"] != digest:
+            raise SystemExit(
+                f"pins {changed} changed, not only the agy binary: measure them by hand"
+            )
+        if changed:
+            pins_tool.write_pins(ab, pins_path, ws, fresh)
+        ab.write_adoption(
+            cfg,
+            root,
+            ws,
+            {
+                "version": installed,
+                "agy_sha256": digest,
+                "hook_extra": {
+                    "pre": sorted(summary["pre_extra_keys"]),
+                    "post": sorted(summary["post_extra_keys"]),
+                },
+                "tools": summary["tools"],
+                "evidence": evidence_hashes,
+                "adopted_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", now()),
+            },
+        )
+    except (SystemExit, OSError, KeyError, ValueError) as exc:
+        print(f"adoption refused: {exc!r}")
+        return EXIT_DIFFERS
+    print(
+        f"adopted agy {installed} (binary {digest[:12]}): measured contract equals agy {cfg['tested_version']}"
+    )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("mode", choices=("build", "run", *LIVE_MODES))
+    ap.add_argument("mode", choices=("build", "run", "adopt", *LIVE_MODES))
     ap.add_argument("--dir", required=True)
+    ap.add_argument("--workspace", help="adopt: the agy workspace the pins are measured against")
+    ap.add_argument("--config", help="adopt: the agy profile file (default: the tracked one)")
+    ap.add_argument(
+        "--codex-config",
+        help="guarded: the Codex config file of the test runner (agy.test_runner.codex_config), inside the project",
+    )
     ap.add_argument("--kind", choices=("missing", "exit", "timeout"), default="exit")
     # build review 1 F2: no default model or turn length (AGENTS.md section 5); a live mode needs both, and the
     # model must be in agy.allowed_models (`live_gate`)
@@ -1429,7 +1695,13 @@ def main(argv: list[str] | None = None) -> int:
     if a.mode == "capture":
         return capture(Path(a.dir), a.model, a.minutes, a.accept_version)
     if a.mode == "guarded":
-        return guarded(Path(a.dir), a.model, a.minutes, a.accept_version)
+        return guarded(
+            Path(a.dir), a.model, a.minutes, a.accept_version, codex_config=a.codex_config
+        )
+    if a.mode == "adopt":
+        if not a.workspace:
+            ap.error("adopt: --workspace is required")
+        return adopt(Path(a.dir), Path(a.workspace), Path(a.config) if a.config else None)
     if a.mode == "build":
         tree = build(Path(a.dir))
         print(json.dumps({k: str(v) for k, v in tree.items()}))

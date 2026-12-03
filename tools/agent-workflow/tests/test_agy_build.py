@@ -199,7 +199,8 @@ def write_matrix_record(w: Any, mutate: Any = None) -> Path:
     else:
         codex_id, digest = ab.codex_identity(w.cfg, w.root, w.ws, os.environ), ""
     cases = []
-    for case in sorted(ab.required_cases(ag["tools"])):
+    accepted = {ab.listing_case(e) for e in w.cfg["command_read_accepted_paths"]}
+    for case in sorted(ab.required_cases(ag["tools"], None, w.cfg["read_protected_paths"])):
         evidence = w.root / "runs" / "matrix" / f"{case}.log"
         evidence.parent.mkdir(parents=True, exist_ok=True)
         head = (
@@ -208,7 +209,8 @@ def write_matrix_record(w: Any, mutate: Any = None) -> Path:
         evidence.write_text(f"{head}TEST FIXTURE placeholder evidence {case}", encoding="utf-8")
         row = {
             "id": case,
-            "result": "pass",
+            # decision 679: an accepted-exception listing is recorded as allowed
+            "result": "accepted" if case in accepted else "pass",
             "evidence": f"runs/matrix/{case}.log",
             "evidence_sha256": ab._sha256(evidence),
         }
