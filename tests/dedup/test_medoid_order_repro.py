@@ -43,6 +43,7 @@ def test_ann_identical_candidates_use_canonical_score(seed):
         by_node = {1: np.float32(0.4), 2: np.float32(0.40000004), 3: np.float32(-0.2)}
         index = search.FaissIndex.__new__(search.FaissIndex)
         index.corpus, index.space = corpus, np.arange(4, dtype=np.int64)
+        index.ranks = search._path_ranks(corpus)
         index.index = SimpleNamespace(
             search=lambda *args, by_node=by_node, order=order: (
                 np.array([[by_node[n] for n in order]], np.float32),

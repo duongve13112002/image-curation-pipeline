@@ -214,6 +214,7 @@ class FaissIndex:
                     "factory), or a device ran out of memory; use another factory or compute: cpu"
                 ) from exc
         self.index: Any = index
+        self.ranks = _path_ranks(corpus)
 
     @staticmethod
     def _gpu_plan(faiss: Any, index: Any, n_vectors: int, settings: DedupSettings) -> list[int]:
@@ -250,7 +251,7 @@ class FaissIndex:
     def search(self, queries: I64, k: int) -> tuple[F32, I64]:
         scores, ids = self.index.search(self.corpus.centered(queries), k)
         nodes = np.where(ids >= 0, self.space[np.maximum(ids, 0)], NO_NODE)
-        ranks = _path_ranks(self.corpus)
+        ranks = self.ranks
         for row in range(len(nodes)):
             valid = np.flatnonzero(nodes[row] != NO_NODE)
             if not len(valid):
