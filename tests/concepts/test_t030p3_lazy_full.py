@@ -140,7 +140,8 @@ class LazyRun:
         di = self.decision_inputs()
         s8 = run_decisions(p.store, ds, di, run_id=rc.RUN)
         s9 = run_export(p.store, rc.export_settings(), ds, di, run_id=rc.RUN)
-        path = p.root / "data" / "exports" / rc.RUN / rc.SRC / "manifest.parquet"
+        assert s9.latest is not None
+        path = p.root / "data" / s9.latest["manifests"][rc.SRC]
         assert path.exists(), (s8, s9)
         return list(read_manifest(path).to_pylist())
 
@@ -671,7 +672,7 @@ def test_p3r1_1_arm_b_refuses_stale_s6_s8_and_s9_states_and_reads_only_the_confi
     assert checks["E4c"]["result"] == "fail" and verdict["decisions"] == "fail"
     published_report.write_bytes(report_bytes)
     assert report()[1]["decisions"] == "pass"
-    manifest = p.root / "data" / "exports" / rc.RUN / rc.SRC / "manifest.parquet"
+    manifest = p.root / "data" / latest["manifests"][rc.SRC]
     data = manifest.read_bytes()
     manifest.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))  # same size, one bit changed in place
     checks, verdict = report()

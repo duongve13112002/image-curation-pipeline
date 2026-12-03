@@ -148,7 +148,8 @@ def _chain(p: Project, *, baseline: bool = False) -> Chain:
     di = StorageDecisionInputs(p.store, [SRC], p.settings(), chunk_set=None, rep_stage_hash=rep_hash(fs))
     s8 = run_decisions(p.store, ds, di, run_id=RUN)
     s9 = run_export(p.store, export_settings(), ds, di, run_id=RUN)
-    manifest = read_manifest(p.root / "data" / "exports" / RUN / SRC / "manifest.parquet").to_pylist()
+    assert s9.latest is not None
+    manifest = read_manifest(p.root / "data" / s9.latest["manifests"][SRC]).to_pylist()
     routing = [r for t in tables for r in t.to_pylist()]
     return Chain(s3, s5, s6, queue, s8, s9, routing, manifest)
 

@@ -15,6 +15,7 @@ from s9_helpers import decision_row, decisions_table, export_settings
 
 from curation.decision import run_decisions
 from curation.export import LATEST_KEY, read_manifest, run_export
+from curation.export.errors import ExportPublishError
 from curation.export.report import SAFETY_STATEMENT, source_report
 from curation.export.run import STAGE
 from stage_helpers import open_store
@@ -54,15 +55,26 @@ def _latest(root: Path) -> dict[str, Any]:
     return doc
 
 
+def test_oversize_report_is_refused_before_shard_commit(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import curation.export.run as export_run
+
+    store, w = _decided(root)
+    monkeypatch.setattr(export_run, "MAX_EXPORT_REPORT_BYTES", 1)
+    with pytest.raises(ExportPublishError, match="report exceeds"):
+        run_export(store, export_settings(), S8, w, run_id="r1")
+    assert store.read_state("export", "all") is None
+
+
 def test_manifests_report_and_latest_for_folder_and_free_style_sources(root: Path) -> None:
     store, w = _decided(root)
     summary = run_export(store, export_settings(), S8, w, run_id="r1")
     assert summary.status == "done", summary.text()
     latest = _latest(root)
     assert latest["layout"] == "exports_latest.v1" and latest["run_id"] == "r1"
-    assert latest["manifests"] == {"a": "exports/r1/a/manifest.parquet", "f": "exports/r1/f/manifest.parquet"}
-    assert latest["report"] == "exports/r1/report.json"
-    a = read_manifest(_data(root) / "exports/r1/a/manifest.parquet")
+    prefix = f"exports/r1/{latest['attempt_id']}"
+    assert latest["manifests"] == {"a": f"{prefix}/a/manifest.parquet", "f": f"{prefix}/f/manifest.parquet"}
+    assert latest["report"] == f"{prefix}/report.json"
+    a = read_manifest(_data(root) / latest["manifests"]["a"])
     cols = (a[c].to_pylist() for c in ("relative_path", "remove", "tags", "outcome"))
     got = {p: (r, t, o) for p, r, t, o in zip(*cols, strict=True)}
     assert got == {
@@ -75,12 +87,12 @@ def test_manifests_report_and_latest_for_folder_and_free_style_sources(root: Pat
         "dogs/3.jpg": (True, [], "reject"),
     }
     assert a["content_id"].to_pylist()[got_index(a, "notes.txt")] is None
-    f = read_manifest(_data(root) / "exports/r1/f/manifest.parquet")
+    f = read_manifest(_data(root) / latest["manifests"]["f"])
     assert f["tags"].to_pylist() == [[], []] and f.schema.field("tags").type == pa.list_(pa.string())
     assert f["remove"].to_pylist() == [False, False]  # free/2 is `review`: kept by default (decision 65)
     for key, entry in latest["files"].items():
         assert (_data(root) / key).stat().st_size == entry["size"]
-    report = json.loads((_data(root) / "exports/r1/report.json").read_bytes())
+    report = json.loads((_data(root) / latest["report"]).read_bytes())
     # re-pinned by T-NOREVIEW: layout v2 adds the `uncertain` counts and fractions
     assert report["layout"] == "export_report.v2" and report["safety"] == SAFETY_STATEMENT
     ra = report["sources"]["a"]
@@ -124,7 +136,7 @@ def test_an_export_only_change_rebuilds_without_touching_s8_state(root: Path) ->
     summary = run_export(store, changed, S8, w, run_id="r2")
     assert summary.status == "done"
     assert _state_bytes(root, "decisions") == s8_state and w.shard_reads == reads  # no stage before S9 ran
-    a = read_manifest(_data(root) / "exports/r2/a/manifest.parquet")
+    a = read_manifest(_data(root) / _latest(root)["manifests"]["a"])
     assert a.column_names == ["relative_path", "remove", "tags", "uncertain", "generated_tags"]
     assert a["remove"].to_pylist()[got_index(a, "cats/2.jpg")] is True  # no_match now removed
     assert _latest(root)["run_id"] == "r2"
@@ -134,11 +146,12 @@ def test_a_partial_publish_is_republished_from_the_commit_without_rebuilding(roo
     store, w = _decided(root)
     run_export(store, export_settings(), S8, w, run_id="r1")
     state = _state_bytes(root, STAGE)
-    original = (_data(root) / "exports/r1/a/manifest.parquet").read_bytes()
-    (_data(root) / "exports/r1/a/manifest.parquet").unlink()  # killed after the commit, or deleted by hand
+    manifest_path = _data(root) / _latest(root)["manifests"]["a"]
+    original = manifest_path.read_bytes()
+    manifest_path.unlink()  # killed after the commit, or deleted by hand
     summary = run_export(store, export_settings(), S8, w, run_id="r3")
     assert summary.status == "republished" and summary.latest is not None and summary.latest["run_id"] == "r1"
-    assert (_data(root) / "exports/r1/a/manifest.parquet").read_bytes() == original
+    assert manifest_path.read_bytes() == original
     assert _state_bytes(root, STAGE) == state and not (_data(root) / "exports/r3").exists()
     # a lost or foreign `latest.json` is republished too
     (_data(root) / LATEST_KEY).write_bytes(b"{not json")
@@ -151,11 +164,15 @@ def test_a_partial_publish_is_republished_from_the_commit_without_rebuilding(roo
 
 
 @pytest.mark.parametrize("damage", ["truncated", "same_size_altered"])
-@pytest.mark.parametrize("name", ["exports/r1/a/manifest.parquet", "exports/r1/report.json"])
+@pytest.mark.parametrize("name", ["a", "report"])
 def test_a_damaged_published_file_is_republished_from_the_commit(root: Path, damage: str, name: str) -> None:
     store, w = _decided(root)
     run_export(store, export_settings(), S8, w, run_id="r1")
-    path, state = _data(root) / name, _state_bytes(root, STAGE)
+    latest = _latest(root)
+    path, state = (
+        _data(root) / (latest["report"] if name == "report" else latest["manifests"][name]),
+        _state_bytes(root, STAGE),
+    )
     original = path.read_bytes()
     if damage == "truncated":
         path.write_bytes(original[:-7])
@@ -191,7 +208,7 @@ def test_arrow_format_end_to_end(root: Path) -> None:
     store, w = _decided(root)
     s = export_settings(format="arrow")
     assert run_export(store, s, S8, w, run_id="r1").status == "done"
-    path = _data(root) / "exports/r1/a/manifest.arrow"
+    path = _data(root) / _latest(root)["manifests"]["a"]
     assert path.read_bytes()[:6] == b"ARROW1"
     assert read_manifest(path).num_rows == 7 and _latest(root)["format"] == "arrow"
 
@@ -199,7 +216,7 @@ def test_arrow_format_end_to_end(root: Path) -> None:
 def test_remove_flags_override_reaches_the_published_manifest(root: Path) -> None:
     store, w = _decided(root)
     run_export(store, export_settings(remove__flags=["blur"]), S8, w, run_id="r1")
-    f = read_manifest(_data(root) / "exports/r1/f/manifest.parquet")
+    f = read_manifest(_data(root) / _latest(root)["manifests"]["f"])
     assert f["remove"].to_pylist() == [True, False]  # free/1 is kept with the `blur` flag
 
 

@@ -28,7 +28,7 @@ from curation.decision import DecisionError, DecisionInputs, DecisionSettings
 from curation.decision.run import committed_shards
 from curation.export import LATEST_KEY, read_manifest
 from curation.export.adopted import StageStates
-from curation.export.errors import ExportConfigError, ManifestError
+from curation.export.errors import ExportConfigError, ExportPublishError, ManifestError
 from curation.export.run import (
     LATEST_LAYOUT,
     SHARD,
@@ -73,6 +73,10 @@ class ExportStore(Protocol):
     @property
     def backend(self) -> Any: ...
 
+    # `expected_latest` reads the report in `settings.read.range_read_mb` ranges through `backend.read_range`
+    @property
+    def settings(self) -> Any: ...
+
     def stat(self, key: str) -> ObjectInfo | None: ...
 
     def read_state(self, stage: str, shard: str) -> ShardState | None: ...
@@ -108,10 +112,10 @@ def check_current(
     if state is None:
         raise ApplyRefused(f"there is no committed S9 shard ({STAGE}/{SHARD}); {_REBUILD}")
     try:
-        want = expected_latest(
-            store, state
-        )  # the report is read through `read_listed`: checked against the state
-    except StorageError as exc:
+        # the report is read in bounded ranges and checked against the state; an oversize or corrupt legacy report
+        # raises ExportPublishError, which is refused like an unreadable shard
+        want = expected_latest(store, state)
+    except (StorageError, ExportPublishError) as exc:
         raise ApplyRefused(f"the committed S9 shard cannot be read back ({exc}); {_REBUILD}") from exc
     if latest != want:
         # binds attempt, stage hash, input digest, every manifest key and every published size and sha256 to the

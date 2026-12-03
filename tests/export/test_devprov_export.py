@@ -65,9 +65,9 @@ def _run(
         store, ExportSettings.from_values(values, config_hash=S8.config_hash), S8, w, run_id="r1"
     )
     assert summary.status == "done", summary.text()
-    ext = "parquet" if fmt == "parquet" else "arrow"
-    table = read_manifest(root / "data" / f"exports/r1/a/manifest.{ext}")
-    report = json.loads((root / "data" / "exports/r1/report.json").read_bytes())
+    assert summary.latest is not None
+    table = read_manifest(root / "data" / summary.latest["manifests"]["a"])
+    report = json.loads((root / "data" / summary.latest["report"]).read_bytes())
     return report, dict(table.schema.metadata or {}), table.column_names
 
 

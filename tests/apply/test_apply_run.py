@@ -264,7 +264,7 @@ def test_a_stale_or_altered_export_is_refused_and_nothing_is_written(root: Path,
         (root / "data" / LATEST_KEY).unlink()
         match = "no S9 export"
     elif case == "altered_manifest":
-        manifest = root / "data" / "exports" / "r1" / "a" / "manifest.parquet"
+        manifest = root / "data" / json.loads((root / "data" / LATEST_KEY).read_bytes())["manifests"]["a"]
         data = bytearray(manifest.read_bytes())
         data[-20] ^= 0xFF
         manifest.write_bytes(bytes(data))
@@ -293,7 +293,8 @@ def test_check_d_refuses_decisions_that_are_no_longer_current(root: Path) -> Non
 
 def test_a_named_manifest_must_be_the_published_one_and_selects_its_source(root: Path) -> None:
     w = make_world(root)
-    published = (root / "data" / "exports" / "r1" / "f" / "manifest.parquet").read_bytes()
+    key = json.loads((root / "data" / LATEST_KEY).read_bytes())["manifests"]["f"]
+    published = (root / "data" / key).read_bytes()
     result = run_apply(w.store, apply_settings(root), manifest_bytes=published)
     assert list(result.plan.current.manifests) == ["f"]
     with pytest.raises(ApplyRefused, match="not one of the manifests"):

@@ -180,7 +180,9 @@ def _decided(root: Path) -> tuple[Any, Any, list[Any]]:
 
 
 def _manifest(root: Path, source: str = "a", run: str = "r1") -> pa.Table:
-    return pq.read_table(root / "data" / "exports" / run / source / "manifest.parquet")
+    doc = json.loads((root / "data" / "exports" / "latest.json").read_bytes())
+    assert doc["run_id"] == run
+    return pq.read_table(root / "data" / doc["manifests"][source])
 
 
 def _column(table: pa.Table) -> dict[str, float | None]:

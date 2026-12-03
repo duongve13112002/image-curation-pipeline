@@ -7,7 +7,7 @@ Storage (T-013 Q1 and Q2, decision 167):
   source and `report.json`. That commit is the resume truth: its stage hash includes export settings and purpose, its input
   digest binds every `decisions` shard read (id, attempt, stage hash, input digest, file checksums).
 - Then the committed files are published by byte copy (`Storage.open_writer`, atomic per file) to
-  `exports/<run_id>/<source_id>/manifest.<ext>` and `exports/<run_id>/report.json`, each checked against the size and
+  `exports/<run_id>/<attempt_id>/<source_id>/manifest.<ext>` and `exports/<run_id>/<attempt_id>/report.json`, checked against the size and
   sha256 of its state entry, and `exports/latest.json` is written last (one atomic replace or PUT).
 - A rerun whose inputs and export block are unchanged writes nothing, even under a new run id; `latest.json` keeps naming
   the run that built the export. A committed shard whose publishing is missing, partial or altered (killed after the
@@ -19,6 +19,7 @@ import hashlib
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 import pyarrow as pa
@@ -30,8 +31,9 @@ from curation.decision.inputs import DecisionInputs, ShardRef, digest_parts
 from curation.decision.run import committed_shards
 from curation.decision.settings import DecisionSettings
 from curation.decision.tables import COUNTS_FILE, DECISIONS_FILE, QUEUE_FILE
-from curation.storage import ShardState, Storage
+from curation.storage import ShardState, Storage, StorageError
 from curation.storage.keys import validate_component
+from curation.storage.state import MAX_STATE_BYTES, state_key
 
 from .adopted import REPORT_KEY, StageStates, provenance
 from .errors import ExportConfigError, ExportPublishError
@@ -45,6 +47,8 @@ REPORT_FILE = "report.json"
 EXPORTS = "exports"
 LATEST_KEY = f"{EXPORTS}/latest.json"
 LATEST_LAYOUT = "exports_latest.v1"
+# protocol-bound: maximum JSON report accepted by the S9 report parser
+MAX_EXPORT_REPORT_BYTES = MAX_STATE_BYTES
 
 
 @dataclass(frozen=True, slots=True)
@@ -186,6 +190,9 @@ def _build(
     )
     if settings.purpose is not None:
         report[PURPOSE_KEY] = settings.purpose
+    encoded_report = report_bytes(report)
+    if len(encoded_report) > MAX_EXPORT_REPORT_BYTES:
+        raise ExportPublishError(f"export report exceeds {MAX_EXPORT_REPORT_BYTES} bytes")
     with store.shard_writer(STAGE, SHARD, settings.stage_hash, digest) as w:
         for sid, table in manifests.items():
             name = f"{validate_component(sid, what='source id')}/{settings.manifest_file}"
@@ -193,7 +200,7 @@ def _build(
                 w.write_parquet(name, table)
             else:
                 w.write_arrow(name, table)
-        w.write_bytes(REPORT_FILE, report_bytes(report))
+        w.write_bytes(REPORT_FILE, encoded_report)
     return w.result
 
 
@@ -212,8 +219,23 @@ def _relative(state: ShardState, key: str) -> str:
 
 
 def _report_of(store: Storage, state: ShardState) -> dict[str, Any]:
-    key = next(f.key for f in state.files if _relative(state, f.key) == REPORT_FILE)
-    loaded: dict[str, Any] = json.loads(store.read_listed(state, key))
+    entry = next(f for f in state.files if _relative(state, f.key) == REPORT_FILE)
+    if entry.size > MAX_EXPORT_REPORT_BYTES:
+        raise ExportPublishError(f"export report exceeds {MAX_EXPORT_REPORT_BYTES} bytes")
+    info = store.stat(entry.key)
+    if info is None or info.size != entry.size:
+        raise StorageError(f"{entry.key!r} does not match the size in its state file")
+    block = store.settings.read.range_read_mb * 1024 * 1024
+    data = bytearray()
+    for offset in range(0, entry.size, block):
+        length = min(block, entry.size - offset)
+        chunk = store.backend.read_range(entry.key, offset, length)
+        if len(chunk) != length:
+            raise StorageError(f"{entry.key!r} has a short read")
+        data.extend(chunk)
+    if hashlib.sha256(data).hexdigest() != entry.sha256:
+        raise StorageError(f"{entry.key!r} does not match the checksum in its state file")
+    loaded: dict[str, Any] = json.loads(data)
     return loaded
 
 
@@ -224,7 +246,7 @@ def _latest_doc(state: ShardState, report: Mapping[str, Any]) -> dict[str, Any]:
     report_key = ""
     for f in state.files:
         rel = _relative(state, f.key)
-        target = f"{EXPORTS}/{run}/{rel}"
+        target = f"{EXPORTS}/{run}/{state.attempt_id}/{rel}"
         files[target] = {"size": f.size, "sha256": f.sha256}
         if rel == REPORT_FILE:
             report_key = target
@@ -246,31 +268,37 @@ def _latest_doc(state: ShardState, report: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def expected_latest(store: Any, state: ShardState) -> dict[str, Any]:
-    """The `latest.json` document the committed S9 shard `state` publishes (its report read through `read_listed`, so
-    checked against the state). The apply script requires the published `latest.json` to equal it (T-013b F4), which
-    binds every published manifest key, size and sha256 to the committed file entries. `store` needs only `read_listed`
-    (a `Storage` or the apply script's read-only reader)."""
+    """The pointer derived from the committed S9 shard and its size- and checksum-verified report.
+    The apply script compares it with the published pointer to bind every key to the committed file entries."""
     return _latest_doc(state, _report_of(store, state))
 
 
 def _current_latest(store: Storage, state: ShardState, want: Mapping[str, Any]) -> Mapping[str, Any] | None:
     """The `latest.json` in force when it names exactly this commit and every published file it lists exists with the
     size and SHA-256 of its state entry; otherwise None (publishing is missing, partial, altered in place or of another
-    commit). Published files are small tables and one report, so reading them back costs little. This checks the
+    commit). File checksums are computed with bounded range reads. This checks the
     published view only; whether S9 must rebuild is decided by `resume_check` on the committed shard."""
-    if store.stat(LATEST_KEY) is None:
+    expected = (json.dumps(want, sort_keys=True, ensure_ascii=False, indent=1) + "\n").encode("utf-8")
+    info = store.stat(LATEST_KEY)
+    if info is None or info.size != len(expected):
         return None
-    try:
-        doc = json.loads(store.backend.read(LATEST_KEY))
-    except (ValueError, UnicodeDecodeError):
-        return None
-    if doc != want:
-        return None
+    block = store.settings.read.range_read_mb * 1024 * 1024
+    for offset in range(0, len(expected), block):
+        length = min(block, len(expected) - offset)
+        if store.backend.read_range(LATEST_KEY, offset, length) != expected[offset : offset + length]:
+            return None
     for key, entry in want["files"].items():
         info = store.stat(key)
         if info is None or info.size != entry["size"]:
             return None
-        if hashlib.sha256(store.backend.read(key)).hexdigest() != entry["sha256"]:
+        digest = hashlib.sha256()
+        for offset in range(0, entry["size"], block):
+            length = min(block, entry["size"] - offset)
+            data = store.backend.read_range(key, offset, length)
+            if len(data) != length:
+                return None
+            digest.update(data)
+        if digest.hexdigest() != entry["sha256"]:
             return None  # same size, other bytes: changed in place
     return want
 
@@ -278,16 +306,34 @@ def _current_latest(store: Storage, state: ShardState, want: Mapping[str, Any]) 
 def publish(store: Storage, state: ShardState) -> dict[str, Any]:
     """Copy the committed files of `state` to their `exports/` keys (each checked against its state entry), then write
     `latest.json` last. Returns the `latest.json` document."""
+    target = state_key(STAGE, SHARD)
+    with store.lease(), store.authority.claim("publish", target, state.attempt_id):
+        if store.read_state(STAGE, SHARD) != state:
+            raise ExportPublishError("cannot publish an obsolete export shard")
+        return _publish_claimed(store, state, target)
+
+
+def _publish_claimed(store: Storage, state: ShardState, claim_target: str) -> dict[str, Any]:
     report = _report_of(store, state)
     validate_component(str(report["built_by_run"]), what="run id")
     doc = _latest_doc(state, report)
 
     def copy(entry: Any) -> None:
-        target = f"{EXPORTS}/{doc['run_id']}/{_relative(state, entry.key)}"
-        data = store.read_listed(state, entry.key)  # checked against size and sha256 of the state file
+        target = f"{EXPORTS}/{doc['run_id']}/{state.attempt_id}/{_relative(state, entry.key)}"
         writer = store.open_writer(target)
+        writer.precondition = partial(store.authority.verify, claim_target)
         try:
-            writer.write(data)
+            digest = hashlib.sha256()
+            block = store.settings.read.range_read_mb * 1024 * 1024
+            for offset in range(0, entry.size, block):
+                length = min(block, entry.size - offset)
+                data = store.backend.read_range(entry.key, offset, length)
+                if len(data) != length:
+                    raise ExportPublishError(f"{entry.key} has a short read")
+                digest.update(data)
+                writer.write(data)
+            if digest.hexdigest() != entry.sha256:
+                raise ExportPublishError(f"{entry.key} does not match its checksum")
             result = writer.commit()
         except BaseException:
             writer.abort()
@@ -297,6 +343,7 @@ def publish(store: Storage, state: ShardState) -> dict[str, Any]:
 
     store.map_writes(copy, list(state.files))
     writer = store.open_writer(LATEST_KEY)
+    writer.precondition = partial(store.authority.verify, claim_target)
     try:
         writer.write((json.dumps(doc, sort_keys=True, ensure_ascii=False, indent=1) + "\n").encode("utf-8"))
         writer.commit()

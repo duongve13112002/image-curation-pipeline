@@ -121,7 +121,7 @@ def test_undo_never_follows_a_link_below_the_quarantine_root(root: Path, links: 
 # F4: latest.json checksums were trusted without binding them to the committed S9 state
 def test_an_altered_manifest_with_a_matching_altered_latest_json_is_refused(root: Path) -> None:
     w = make_world(root)
-    key = "exports/r1/a/manifest.parquet"
+    key = json.loads((root / "data" / LATEST_KEY).read_bytes())["manifests"]["a"]
     path = root / "data" / key
     table = read_manifest(path.read_bytes(), name=key)
     rows = table.to_pylist()
