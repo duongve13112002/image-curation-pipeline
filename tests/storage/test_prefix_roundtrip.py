@@ -9,7 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "storage"))
 from storage_helpers import settings_of, storage_values
 
 
-def test_shallow_prefix_round_trip(tmp_path):
+def test_shallow_prefix_round_trip(tmp_path: Path) -> None:
     store = Storage.open(settings_of(storage_values(tmp_path)), tmp_path, "audit")
     try:
         folder = tmp_path / "data" / "cat"

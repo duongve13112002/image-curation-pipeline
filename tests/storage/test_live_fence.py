@@ -9,7 +9,7 @@ from curation.storage.authority import CustodyRegistry
 from storage_helpers import settings_of, storage_values
 
 
-def test_live_claim_with_separate_scratch(tmp_path):
+def test_live_claim_with_separate_scratch(tmp_path: Path) -> None:
     settings = settings_of(storage_values(tmp_path))
     store = Storage.open(settings, tmp_path, "owner")
     try:

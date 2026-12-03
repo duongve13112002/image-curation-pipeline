@@ -202,7 +202,7 @@ def test_noncanonical_v3_root_is_unhealthy(tmp_path: Path) -> None:
 def test_v3_fence_root_resolution_failure_is_unhealthy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: type[Exception]
 ) -> None:
-    from curation.storage import authority
+    from curation import fspath
 
     store = Storage.open(settings_of(storage_values(tmp_path)), tmp_path, "resolution")
     try:
@@ -213,7 +213,7 @@ def test_v3_fence_root_resolution_failure_is_unhealthy(
                 def fail(_path: Path) -> Path:
                     raise error("invalid root")
 
-                patch.setattr(authority.fspath, "resolve", fail)
+                patch.setattr(fspath, "resolve", fail)
                 assert not store.authority._healthy(row)
     finally:
         store.close()
@@ -303,9 +303,10 @@ finally:
         text=True,
     )
     try:
-        assert proc.stdout is not None
+        stdout = proc.stdout
+        assert stdout is not None
         ready: queue.Queue[str] = queue.Queue()
-        threading.Thread(target=lambda: ready.put(proc.stdout.readline()), daemon=True).start()
+        threading.Thread(target=lambda: ready.put(stdout.readline()), daemon=True).start()
         child_pid = int(ready.get(timeout=30).strip())
         observer = CustodyRegistry(store.backend, "b" * 32, tmp_path, tmp_path / "other")
         row = next(row for _, row in observer.claims() if row.target == "scores/child")
