@@ -351,10 +351,12 @@ def _open_run_store(store: Any, config: Any, project_root: Path, data_root: str,
     import dataclasses
 
     from curation.storage import Storage, StorageError, StorageSettings
+    from curation.storage.keys import validate_component
 
     try:
         settings = dataclasses.replace(StorageSettings.from_config(config), data_root=data_root)
-        return Storage.open(settings, project_root, run_id)
+        validate_component(run_id, what="run id")
+        return Storage.open_read_only(settings, project_root)
     except (StorageError, OSError) as exc:
         raise FitInputError(f"fit.vlm_runs: the data root {data_root!r} cannot be opened: {exc}") from exc
 
@@ -371,8 +373,7 @@ def load_cal_inputs(
     keyword_labels: KeywordLabels | None = None,
     concept_labels: tuple[list[dict[str, Any]], dict[str, Any]] | None = None,
     production: bool = False,
-    run_id: str
-    | None = None,  # the fit's run id: names the probe record of another data root in `fit.vlm_runs`
+    run_id: str | None = None,  # the fit's run id, validated before opening another data root
 ) -> CalData:
     if production and (s.user_verdicts_file is not None or s.vlm_label_exclusions_file is not None):
         raise FitInputError(
@@ -713,7 +714,7 @@ def load_cal_inputs(
                         calls = _vlm_calls(other, entry_id, entry_set)
                         _check_request(other, entry_id, entry_set, request)
                     finally:
-                        other.close(run_id)
+                        other.close()
                 yield entry_id, calls
 
         collected = list(read_runs()) if production else read_runs()

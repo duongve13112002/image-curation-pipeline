@@ -67,10 +67,10 @@ def test_pair_cli_refuses_outside_pair_path_and_missing_scenario(monkeypatch, tm
     from curation.fit import cal_inputs
 
     config = SimpleNamespace(values={}, get=lambda key: 0)
-    store = SimpleNamespace(close=lambda run: None)
+    store = SimpleNamespace(close=lambda: None)
     monkeypatch.setattr(concept_judge_cli, "load_profile", lambda *a, **kw: config)
     monkeypatch.setattr(concept_judge_cli.StorageSettings, "from_config", lambda *a: None)
-    monkeypatch.setattr(concept_judge_cli.Storage, "open", lambda *a: store)
+    monkeypatch.setattr(concept_judge_cli.Storage, "open_read_only", lambda *a: store)
     assert (
         concept_judge_cli.run_command(
             "pair-export", tmp_path / "p", tmp_path, "r", scenarios=["s"], pairs="../outside", plan_only=True

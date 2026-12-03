@@ -1105,11 +1105,11 @@ def test_an_entry_with_another_data_root_is_read_there_under_its_own_chunk_set(
     from curation.fit import cal_inputs
 
     opened: list[tuple[str, str]] = []
-    closed: list[str] = []
+    closed: list[bool] = []
 
     def fake_open(store: Any, config: Any, root: Path, data_root: str, run_id: str) -> Any:
         opened.append((data_root, run_id))
-        return types.SimpleNamespace(close=closed.append)
+        return types.SimpleNamespace(close=lambda: closed.append(True))
 
     monkeypatch.setattr(cal_inputs, "_open_run_store", fake_open)
     by_set: dict[str | None, list[dict[str, Any]]] = {
@@ -1128,7 +1128,7 @@ def test_an_entry_with_another_data_root_is_read_there_under_its_own_chunk_set(
         ("main", "sc-main"),
         ("other", "sc-x"),
     ]  # a mutant that drops the set reads (other, None)
-    assert opened == [("other-root", "fit-run")] and closed == ["fit-run"]
+    assert opened == [("other-root", "fit-run")] and closed == [True]
     assert len(data.vlm) == 1  # the same question in both runs, counted once
     assert data.info["calibration"]["vlm_rows"]["runs"]["other"]["duplicate_of_an_earlier_run"] == 1
 

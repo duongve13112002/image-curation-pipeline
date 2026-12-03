@@ -123,7 +123,9 @@ class ReadOnlyView:
 
     def list_pages(self, prefix: str = "", *, shallow: bool = False) -> Iterator[Page]:
         """Pages in full-key order; `shallow` lists one folder level (`Page.prefixes` holds the sub-folders)."""
-        return self._backend.list_pages(prefix, shallow=shallow)
+        return self._backend.list_pages(
+            prefix[:-1] if len(prefix) > 1 and prefix.endswith("/") else prefix, shallow=shallow
+        )
 
     def open_reader(self, key: str) -> RangeReader:
         info = self._backend.stat(key)
@@ -843,6 +845,7 @@ class Storage:
                 self.counters,
                 retry_permission=False,  # the layer never replaces an input file: a permission error is real
                 key_check=validate_input_key_posix,
+                read_only=True,
             )
         else:
             if (
@@ -861,6 +864,7 @@ class Storage:
                 self.counters,
                 self.scratch,
                 key_check=validate_input_key_object,
+                read_only=True,
             )
         return ReadOnlyView(backend, block)
 
@@ -911,6 +915,7 @@ class Storage:
         bytes of the keys, on every backend). `shallow` lists one folder level: objects in `Page.items`, sub-folder
         prefixes in `Page.prefixes`; list each prefix to split a listing. A listing is not a snapshot: an entry
         created after its folder was read is missed, a removed one is skipped, none repeats."""
+        prefix = prefix[:-1] if len(prefix) > 1 and prefix.endswith("/") else prefix
         return self.backend.list_pages(validate_prefix(prefix), shallow=shallow)
 
     def stat(self, key: str) -> ObjectInfo | None:

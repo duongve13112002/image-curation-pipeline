@@ -44,7 +44,7 @@ def test_main_wires_cuts_search_and_grouping(tmp_path: Path, monkeypatch: pytest
     monkeypatch.setattr("curation.profile.load_profile", lambda *_a, **_k: profile)
     monkeypatch.setattr(aigc_driver, "validate_existing_store", lambda *_: object())
     monkeypatch.setattr(StorageSettings, "from_config", lambda *_: object())
-    monkeypatch.setattr(Storage, "open", lambda *_: SimpleNamespace(close=lambda *_: None))
+    monkeypatch.setattr(Storage, "open_read_only", lambda *_: SimpleNamespace(close=lambda: None))
     monkeypatch.setattr(aigc_s2, "require_fresh_s2", lambda *_: None)
     monkeypatch.setattr(aigc_s2, "collect_s2_vectors", lambda *_: pa.table({"x": [1]}))
     monkeypatch.setattr(aigc_driver, "augment_manifest", lambda *_: manifest)

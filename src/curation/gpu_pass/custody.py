@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import _thread
 import mmap
-import os
 import queue
 import time
 import uuid
@@ -14,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from curation import cancel, exit_record
-from curation.storage.authority import fence_directory
+from curation.storage.authority import fence_directory, new_gate_record
 from curation.storage.layer import scratch_directory
 from curation.storage.pool import converted_failure
 from curation.teardown import copy_diagnostic
@@ -107,7 +106,7 @@ class WorkerLane:
                     folder.mkdir(parents=True, exist_ok=True)
                     slot.check_open()  # no writer-fence file once the forced exit closed admission
                     with (folder / uuid.uuid4().hex).open("x+b") as gate:
-                        gate.write(bytes(1) + os.getpid().to_bytes(4, "little"))
+                        gate.write(new_gate_record())
                         gate.flush()
                         child.fence_path = gate.name
                         child.writer_fence = mmap.mmap(gate.fileno(), 1)

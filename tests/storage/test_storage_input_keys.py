@@ -143,7 +143,8 @@ def test_an_object_input_prefix_may_hold_odd_names_too(object_store: Storage) ->
 
 @pytest.mark.parametrize("key", BAD_ANYWHERE)
 def test_the_object_view_refuses_escaping_keys_in_every_call(object_store: Storage, key: str) -> None:
-    view, _, _ = object_view(object_store)
+    view, client, bucket = object_view(object_store)
+    client.put_object(Bucket=bucket, Key="pics/a/x.jpg", Body=b"image")
     for call in (
         lambda: view.read(key),
         lambda: view.stat(key),
@@ -152,7 +153,9 @@ def test_the_object_view_refuses_escaping_keys_in_every_call(object_store: Stora
     ):
         with pytest.raises(StorageKeyError):
             call()
-    if key:
+    if key == "a/":
+        assert [item.key for page in view.list_pages(key) for item in page.items] == ["a/x.jpg"]
+    elif key:
         with pytest.raises(StorageKeyError):
             list(view.list_pages(key))
 

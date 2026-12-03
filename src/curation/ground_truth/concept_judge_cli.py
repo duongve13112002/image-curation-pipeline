@@ -15,6 +15,7 @@ from curation.review.agent_settings import AgentSettings
 from curation.review.run import ReviewRunError
 from curation.review.settings import ReviewSettings
 from curation.storage import Storage, StorageError, StorageSettings
+from curation.storage.keys import validate_component
 
 from .concept_pairs import questions_and_membership, validate_against_build
 from .concept_review import export_pairs, import_pairs, run_pair_judge
@@ -32,7 +33,10 @@ def run_command(command: str, profile: Path, root: Path, run_id: str, **options:
         config = load_profile(
             profile, project_root=root, mode="keyword-judge" if command != "pair-export" else None
         )
-        store = Storage.open(StorageSettings.from_config(config), root, run_id)
+        storage = StorageSettings.from_config(config)
+        validate_component(run_id, what="run id")
+        plan_only = options.get("plan_only", False) and command != "pair-import"
+        store = Storage.open_read_only(storage, root) if plan_only else Storage.open(storage, root, run_id)
         if command == "pair-export":
             scenarios = options["scenarios"]
             table = pq.read_table(pin_path(root, options["pairs"]))
@@ -97,4 +101,7 @@ def run_command(command: str, profile: Path, root: Path, run_id: str, **options:
         return 2
     finally:
         if store is not None:
-            store.close(run_id)
+            if plan_only:
+                store.close()
+            else:
+                store.close(run_id)

@@ -44,11 +44,13 @@ def main(argv: list[str] | None = None) -> int:
         from curation.concepts import ConceptsSettings
         from curation.gpu_pass import GpuPassSettings
         from curation.storage import Storage, StorageSettings
+        from curation.storage.keys import validate_component
 
         from .export import export_arm
         from .snapshot import save_arm
 
-        store = Storage.open(StorageSettings.from_config(config), root, args.run_id)
+        validate_component(args.run_id, what="run id")
+        store = Storage.open_read_only(StorageSettings.from_config(config), root)
         try:
             arm = export_arm(
                 store,
@@ -59,7 +61,7 @@ def main(argv: list[str] | None = None) -> int:
                 profile_sha256=hashlib.sha256(args.profile.read_bytes()).hexdigest(),
             )
         finally:
-            store.close(args.run_id)
+            store.close()
         save_arm(arm, args.out)
         print(f"arm {arm.name}: {len(arm.paths)} images, {len(arm.folder_order)} concepts -> {args.out}")
         return 0

@@ -349,6 +349,7 @@ def main() -> None:
 
     from curation.profile import load_profile
     from curation.storage import Storage, StorageSettings
+    from curation.storage.keys import validate_component
 
     from .aigc_near import fitted_cuts, merge_groups
     from .aigc_s2 import collect_s2_vectors, require_fresh_s2
@@ -386,10 +387,11 @@ def main() -> None:
             unknown_prompts[row["family"]] = unknown_prompts.get(row["family"], 0) + 1
     for model in config.models:
         model_run_id = f"{args.run_id_prefix}-{model.name}"
+        validate_component(model_run_id, what="run id")
         model_profile = resolve_model_profile(root, model.pipeline_profile)
         pipeline = load_profile(model_profile, project_root=root)
         gpu = validate_existing_store(pipeline, root)
-        store = Storage.open(StorageSettings.from_config(pipeline), root, model_run_id)
+        store = Storage.open_read_only(StorageSettings.from_config(pipeline), root)
         try:
             require_fresh_s2(store, gpu, sources, model_run_id)
             features[model.name] = pa.concat_tables(
@@ -407,7 +409,7 @@ def main() -> None:
                 "unknown_prompt_rows_by_family": unknown_prompts,
             }
         finally:
-            store.close(model_run_id)
+            store.close()
     full_manifest = augment_manifest(manifest, features[config.models[0].name], negative_sources)
     results = run_models(
         root, config, full_manifest, features, grouped_manifests=grouped, near_evidence=near_evidence

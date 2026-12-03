@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import os
+import queue
 import subprocess
 import sys
 import threading
@@ -21,6 +23,305 @@ from curation.storage.errors import CommitError
 from curation.storage.pool import Unsettled
 from curation.storage.state import state_key
 from storage_helpers import settings_of, storage_values
+
+
+def test_claim_uses_issuer_fence_and_refuses_fenced_or_missing_gate(tmp_path: Path) -> None:
+    from curation.storage.authority import CustodyRegistry
+
+    store = Storage.open(settings_of(storage_values(tmp_path)), tmp_path, "issuer")
+    try:
+        owner = store.authority
+        observer = CustodyRegistry(store.backend, "b" * 32, tmp_path, tmp_path / "other")
+        with owner.claim("prepare", "scores/example", "attempt"):
+            observer.admit()
+            owner.gate[0] = 1
+            with pytest.raises(CommitError, match="unsettled writer"):
+                observer.admit()
+            owner.gate[0] = 0
+            row = next(observer.claims())[1]
+            assert not observer._healthy(replace(row, gate="c" * 32))
+    finally:
+        store.close()
+
+
+def test_live_fence_lookup_uses_issuer_scratch_on_both_backends(store: Storage, tmp_path: Path) -> None:
+    from curation.storage.authority import CustodyRegistry
+
+    observer = CustodyRegistry(store.backend, "b" * 32, store.project_root, tmp_path / "observer")
+    with store.authority.claim("prepare", "scores/example", "attempt"):
+        observer.admit()
+
+
+def test_claim_rejects_invalid_v3_fence_location() -> None:
+    row = Claim(
+        "node",
+        os.getpid(),
+        "a" * 32,
+        "prepare",
+        "target",
+        "attempt",
+        "b" * 32,
+        0,
+        version="3",
+        fence_root="relative/writer-fences",
+        gate_holder=os.getpid(),
+        gate_token="c" * 32,
+    )
+    with pytest.raises(CommitError, match="invalid writer custody record"):
+        Claim.decode(row.encode())
+
+
+def test_v3_claim_round_trips_a_fence_root_with_newlines(tmp_path: Path) -> None:
+    root = tmp_path / "line\nbreak" / "writer-fences"
+    row = Claim(
+        "node",
+        os.getpid(),
+        "a" * 32,
+        "prepare",
+        "target",
+        "attempt",
+        "b" * 32,
+        0,
+        version="3",
+        fence_root=str(root),
+        gate_holder=os.getpid(),
+        gate_token="c" * 32,
+    )
+    assert Claim.decode(row.encode()) == row
+
+
+@pytest.mark.parametrize("version", ["1", "2", "3"])
+def test_claim_decode_rejects_wrong_field_count(tmp_path: Path, version: str) -> None:
+    row = Claim(
+        "node",
+        os.getpid(),
+        "a" * 32,
+        "prepare",
+        "target",
+        "attempt",
+        "b" * 32,
+        0,
+        version=version,
+        fence_root=str(tmp_path / "writer-fences") if version == "3" else "",
+        gate_holder=os.getpid() if version == "3" else 0,
+        gate_token="c" * 32 if version == "3" else "",
+    )
+    raw = row.encode()
+    assert Claim.decode(raw) == row
+    with pytest.raises(CommitError):
+        Claim.decode(raw + b"\nextra")
+    with pytest.raises(CommitError):
+        Claim.decode(raw.rsplit(b"\n", 1)[0])
+
+
+@pytest.mark.parametrize("field,value", [(11, "0"), (11, str(2**32)), (12, "f" * 31), (12, "G" * 32)])
+def test_claim_decode_rejects_invalid_v3_identity(tmp_path: Path, field: int, value: str) -> None:
+    row = Claim(
+        "node",
+        os.getpid(),
+        "a" * 32,
+        "prepare",
+        "target",
+        "attempt",
+        "b" * 32,
+        0,
+        version="3",
+        fence_root=str(tmp_path / "writer-fences"),
+        gate_holder=os.getpid(),
+        gate_token="c" * 32,
+    )
+    fields = row.encode().split(b"\n")
+    fields[field] = value.encode()
+    with pytest.raises(CommitError, match="invalid writer custody record"):
+        Claim.decode(b"\n".join(fields))
+
+
+@pytest.mark.parametrize("shape", ["short", "long", "zero_holder"])
+def test_worker_rejects_invalid_fence_identity(tmp_path: Path, shape: str) -> None:
+    from curation.storage.authority import new_gate_record
+
+    settings = settings_of(storage_values(tmp_path))
+    parent = Storage.open(settings, tmp_path, "parent")
+    try:
+        gate = parent.authority.folder / ("f" * 32)
+        record = new_gate_record()
+        if shape == "short":
+            record = record[:5]
+        elif shape == "long":
+            record += b"x"
+        else:
+            record = record[:1] + bytes(4) + record[5:]
+        gate.write_bytes(record)
+        with pytest.raises(CommitError, match="invalid worker fence identity"):
+            Storage.open(
+                settings, tmp_path, "child", worker_session=parent.authority.session, worker_fence=str(gate)
+            )
+    finally:
+        parent.close()
+
+
+@pytest.mark.parametrize("location", [None, 12, [], "relative/writer-fences", "bad\x00/writer-fences"])
+def test_claim_decode_rejects_invalid_v3_roots(tmp_path: Path, location: object) -> None:
+    row = Claim(
+        "node",
+        os.getpid(),
+        "a" * 32,
+        "prepare",
+        "target",
+        "attempt",
+        "b" * 32,
+        0,
+        version="3",
+        fence_root=str(tmp_path / "writer-fences"),
+        gate_holder=os.getpid(),
+        gate_token="c" * 32,
+    )
+    fields = row.encode().split(b"\n")
+    fields[10] = json.dumps(location).encode()
+    raw = b"\n".join(fields)
+    with pytest.raises(CommitError):
+        Claim.decode(raw)
+
+
+def test_noncanonical_v3_root_is_unhealthy(tmp_path: Path) -> None:
+    store = Storage.open(settings_of(storage_values(tmp_path)), tmp_path, "noncanonical")
+    try:
+        owner = store.authority
+        with owner.claim("prepare", "scores/example", "attempt"):
+            row = next(owner.claims())[1]
+            root = owner.folder
+            noncanonical = str(root.parent / "extra" / ".." / root.name)
+            (root.parent / "extra").mkdir()
+            assert not owner._healthy(replace(row, fence_root=noncanonical))
+            assert not owner._healthy(replace(row, fence_root=str(root.parent / "wrong")))
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("error", [OSError, ValueError, RuntimeError])
+def test_v3_fence_root_resolution_failure_is_unhealthy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: type[Exception]
+) -> None:
+    from curation.storage import authority
+
+    store = Storage.open(settings_of(storage_values(tmp_path)), tmp_path, "resolution")
+    try:
+        with store.authority.claim("prepare", "scores/example", "attempt"):
+            row = next(store.authority.claims())[1]
+            with monkeypatch.context() as patch:
+
+                def fail(_path: Path) -> Path:
+                    raise error("invalid root")
+
+                patch.setattr(authority.fspath, "resolve", fail)
+                assert not store.authority._healthy(row)
+    finally:
+        store.close()
+
+
+def test_v3_forged_gate_and_changed_identity_are_refused(tmp_path: Path) -> None:
+    from curation.storage.authority import CustodyRegistry, new_gate_record
+
+    store = Storage.open(settings_of(storage_values(tmp_path)), tmp_path, "binding")
+    observer = CustodyRegistry(store.backend, "b" * 32, tmp_path, tmp_path / "other")
+    try:
+        with store.authority.claim("prepare", "scores/example", "attempt"):
+            row = next(observer.claims())[1]
+            assert observer._healthy(row)
+            foreign = tmp_path / "foreign" / "writer-fences"
+            foreign.mkdir(parents=True)
+            (foreign / row.gate).write_bytes(new_gate_record())
+            assert not observer._healthy(replace(row, fence_root=str(foreign)))
+            assert not observer._healthy(replace(row, gate_holder=row.gate_holder + 1))
+            assert not observer._healthy(replace(row, gate_token="f" * 32))
+            gate = store.authority.path
+            foreign_gate = foreign / row.gate
+            foreign_gate.write_bytes(bytes(5))
+            assert not observer._healthy(replace(row, fence_root=str(foreign)))
+            with gate.open("r+b") as stream:
+                stream.seek(5)
+                stream.write(bytes.fromhex("e" * 32))
+            with pytest.raises(CommitError, match="unsettled writer"):
+                observer.admit()
+    finally:
+        store.close()
+
+
+def test_v3_gate_holder_death_is_unhealthy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from curation.storage import authority
+    from curation.storage.base import write_bytes
+
+    store = Storage.open(settings_of(storage_values(tmp_path)), tmp_path, "holder")
+    try:
+        with store.authority.claim("prepare", "scores/example", "attempt"):
+            key, row = next(store.authority.claims())
+            child_claim = replace(row, pid=row.pid + 1)
+            write_bytes(store.backend, key, child_claim.encode())
+            monkeypatch.setattr(authority, "_gone", lambda pid: pid == row.gate_holder)
+            assert not store.authority._healthy(child_claim)
+            with pytest.raises(CommitError, match="unsettled writer"):
+                store.authority.admit()
+    finally:
+        store.close()
+
+
+def test_parent_gate_accepts_real_child_claim(tmp_path: Path) -> None:
+    from curation.storage.authority import CustodyRegistry
+
+    store = Storage.open(settings_of(storage_values(tmp_path)), tmp_path, "parent")
+    script = """
+import os, sys
+from pathlib import Path
+from curation.storage import Storage
+from storage_helpers import settings_of, storage_values
+root = Path(sys.argv[1])
+store = Storage.open(settings_of(storage_values(root)), root, 'child', worker_session=sys.argv[2], worker_fence=sys.argv[3])
+try:
+    with store.authority.claim('prepare', 'scores/child', 'attempt'):
+        print(os.getpid(), flush=True)
+        sys.stdin.readline()
+finally:
+    store.close()
+"""
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(str(p) for p in sys.path if p))
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-B",
+            "-X",
+            "faulthandler",
+            "-c",
+            script,
+            str(tmp_path),
+            store.authority.session,
+            str(store.authority.path),
+        ],
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert proc.stdout is not None
+        ready: queue.Queue[str] = queue.Queue()
+        threading.Thread(target=lambda: ready.put(proc.stdout.readline()), daemon=True).start()
+        child_pid = int(ready.get(timeout=30).strip())
+        observer = CustodyRegistry(store.backend, "b" * 32, tmp_path, tmp_path / "other")
+        row = next(row for _, row in observer.claims() if row.target == "scores/child")
+        assert row.pid == child_pid and row.pid != row.gate_holder
+        assert row.gate_holder == os.getpid() and observer._healthy(row)
+        assert proc.stdin is not None
+        proc.stdin.write("done\n")
+        proc.stdin.flush()
+        _, stderr = proc.communicate(timeout=30)
+        assert proc.returncode == 0, stderr
+    finally:
+        if proc.poll() is None:
+            if proc.stdin is not None:
+                proc.stdin.close()
+            proc.wait(30)
+        store.close()
 
 
 def test_held_manifest_refuses_all_new_admissions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

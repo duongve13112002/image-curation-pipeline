@@ -14,7 +14,7 @@ from typing import Any
 
 import pytest
 
-from curation.storage import Storage, StorageKeyError
+from curation.storage import ReadOnlyError, Storage, StorageKeyError
 from curation.storage.base import Page
 
 # A dot, a dash, a space and `_` sort before and after `/` (0x2F): a per-directory name sort gets this wrong.
@@ -101,6 +101,21 @@ def test_a_shallow_listing_gives_one_folder_level(store: Storage) -> None:
     inner = list(store.list_pages("tree/a", shallow=True))
     assert [i.key for p in inner for i in p.items] == ["tree/a/Bb", "tree/a/x"]
     assert [x for p in inner for x in p.prefixes] == ["tree/a/b/"]
+
+
+def test_returned_prefixes_round_trip_for_store_and_input_view(store: Storage) -> None:
+    build_tree(store, "tree", ["nested/leaf"])
+    root = store.settings.data_root
+    view = store.input_view(root)
+    with pytest.raises(ReadOnlyError):
+        view._backend.delete("tree/nested/leaf")
+    for reader in (store, view):
+        prefixes = [prefix for page in reader.list_pages("tree/", shallow=True) for prefix in page.prefixes]
+        assert prefixes == ["tree/nested/"]
+        assert keys_of(reader.list_pages(prefixes[0])) == ["tree/nested/leaf"]
+        for invalid in ("/", "tree//", "../", "tree/../"):
+            with pytest.raises(StorageKeyError):
+                list(reader.list_pages(invalid))
 
 
 def test_a_listing_split_by_prefix_reassembles_the_full_order(store: Storage) -> None:

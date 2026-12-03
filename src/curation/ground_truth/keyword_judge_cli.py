@@ -22,6 +22,7 @@ from curation.decision.errors import DecisionConfigError
 from curation.profile import ProfileError, load_profile, thaw
 from curation.review.run import ReviewRunError
 from curation.storage import Storage, StorageError, StorageSettings
+from curation.storage.keys import validate_component
 
 from .errors import GroundTruthError, SilverError
 from .hooks import load_scenario
@@ -41,7 +42,9 @@ def run_export_command(
     try:
         config = load_profile(profile, project_root=root)
         settings = KeywordJudgingSettings.from_config(config)
-        store = Storage.open(StorageSettings.from_config(config), root, run_id)
+        storage = StorageSettings.from_config(config)
+        validate_component(run_id, what="run id")
+        store = Storage.open_read_only(storage, root) if plan_only else Storage.open(storage, root, run_id)
     except (ProfileError, GroundTruthError, StorageError) as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 2
@@ -70,7 +73,10 @@ def run_export_command(
         print(f"refused: {exc}", file=sys.stderr)
         return 2
     finally:
-        store.close(run_id)
+        if plan_only:
+            store.close()
+        else:
+            store.close(run_id)
     print(
         f"keyword export {run_id}: {len(report.written)} batch file(s), {report.images} image(s) written, "
         f"{report.skipped_in_batch} already in a batch"
@@ -89,7 +95,9 @@ def run_judge_command(profile: Path, project_root: Path, run_id: str, plan_only:
         ags = AgentSettings.from_config(config, root, keyword=True)
         min_judges_of(thaw(config.values), ags)  # refuses judges of too few families before any call
         families = keyword_families(thaw(config.values))
-        store = Storage.open(StorageSettings.from_config(config), root, run_id)
+        storage = StorageSettings.from_config(config)
+        validate_component(run_id, what="run id")
+        store = Storage.open_read_only(storage, root) if plan_only else Storage.open(storage, root, run_id)
     except (ProfileError, DecisionConfigError, GroundTruthError, StorageError) as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 2
@@ -107,7 +115,10 @@ def run_judge_command(profile: Path, project_root: Path, run_id: str, plan_only:
         print(f"refused: {exc}", file=sys.stderr)
         return 2
     finally:
-        store.close(run_id)
+        if plan_only:
+            store.close()
+        else:
+            store.close(run_id)
     print(
         f"keyword judge {run_id}: answered {report.answered}, already answered {report.already_answered}, "
         f"not run {report.not_run}, failed {report.failed}; calls {report.calls}, on record {report.spent}"

@@ -15,6 +15,7 @@ from typing import Any
 
 from curation.profile import ProfileError, load_profile
 from curation.storage import Storage, StorageError, StorageSettings
+from curation.storage.keys import validate_component
 
 from .errors import GroundTruthError, SilverError, TeacherRejected
 from .hooks import load_scenario
@@ -65,7 +66,9 @@ def run_silver_command(
     try:
         config = load_profile(profile, project_root=root)
         settings = SilverSettings.from_config(config)
-        store = Storage.open(StorageSettings.from_config(config), root, run_id)
+        storage = StorageSettings.from_config(config)
+        validate_component(run_id, what="run id")
+        store = Storage.open_read_only(storage, root) if plan_only else Storage.open(storage, root, run_id)
     except (ProfileError, GroundTruthError, StorageError) as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 2
@@ -109,7 +112,10 @@ def run_silver_command(
     finally:
         if client is not None:
             client.close()
-        store.close(run_id)
+        if plan_only:
+            store.close()
+        else:
+            store.close(run_id)
     print(
         f"silver run {report.run_id}: accepted, {report.labels} labels, {report.review_items} order disagreements "
         f"to review, {report.chunks} chunks ({report.resumed_chunks} resumed); {len(report.review_files)} review file(s)"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import mmap
 import os
@@ -24,6 +25,12 @@ from .posix import PosixBackend
 from .state import MAX_STATE_BYTES
 
 DIRECTORY = "registry/custody"
+GATE_HEADER_BYTES = 5  # protocol-bound: fence byte and uint32 holder PID
+GATE_TOKEN_BYTES = 16  # protocol-bound: UUID bytes
+
+
+def new_gate_record() -> bytes:
+    return bytes(1) + os.getpid().to_bytes(4, "little") + uuid.uuid4().bytes
 
 
 def _node() -> str:
@@ -81,27 +88,39 @@ class Claim:
     deadline: float
     turn: int = 0
     version: str = "2"
+    fence_root: str = ""
+    gate_holder: int = 0
+    gate_token: str = ""
 
     def encode(self) -> bytes:
+        fields = (
+            self.version,
+            self.node,
+            str(self.pid),
+            self.session,
+            self.kind,
+            self.target,
+            self.attempt,
+            self.gate,
+            repr(self.deadline),
+            str(self.turn),
+        )
         return "\n".join(
-            (
-                self.version,
-                self.node,
-                str(self.pid),
-                self.session,
-                self.kind,
-                self.target,
-                self.attempt,
-                self.gate,
-                repr(self.deadline),
-                str(self.turn),
-            )
+            (*fields, json.dumps(self.fence_root), str(self.gate_holder), self.gate_token)
+            if self.version == "3"
+            else fields
         ).encode()
 
     @classmethod
     def decode(cls, raw: bytes) -> Claim:
         try:
-            version, node, pid, session, kind, target, attempt, gate, limit, ticket = raw.decode().split("\n")
+            fields = raw.decode().split("\n")
+            version, node, pid, session, kind, target, attempt, gate, limit, ticket = fields[:10]
+            if len(fields) != (13 if version == "3" else 10):
+                raise ValueError
+            fence_root = json.loads(fields[10]) if version == "3" else ""
+            holder = int(fields[11]) if version == "3" else 0
+            token = fields[12] if version == "3" else ""
             number = int(pid)
             deadline, turn = float(limit), int(ticket)
             if (
@@ -109,7 +128,18 @@ class Claim:
                 or deadline < 0
                 or turn < 0
                 or not ATTEMPT_ID.fullmatch(gate)
-                or version not in ("1", "2")
+                or version not in ("1", "2", "3")
+                or not isinstance(fence_root, str)
+                or (
+                    version == "3"
+                    and (
+                        "\x00" in fence_root
+                        or not Path(fence_root).is_absolute()
+                        or Path(fence_root).name != "writer-fences"
+                        or not 0 < holder < 2**32
+                        or not ATTEMPT_ID.fullmatch(token)
+                    )
+                )
                 or not 0 < number < 2**32
                 or not ATTEMPT_ID.fullmatch(session)
                 or kind not in ("worker", "prepare", "publish", "sweep")
@@ -119,7 +149,21 @@ class Claim:
                 raise ValueError
         except (ValueError, UnicodeError):
             raise CommitError("invalid writer custody record; data root admission refused") from None
-        return cls(node, number, session, kind, target, attempt, gate, deadline, turn, version)
+        return cls(
+            node,
+            number,
+            session,
+            kind,
+            target,
+            attempt,
+            gate,
+            deadline,
+            turn,
+            version,
+            fence_root,
+            holder,
+            token,
+        )
 
 
 def fence_directory(scratch: Path) -> Path:
@@ -150,6 +194,13 @@ class CustodyRegistry:
         if row.node != self.node or _gone(row.pid) or (row.deadline and time.monotonic() >= row.deadline):
             return False
         base = self.folder
+        if row.version == "3":
+            try:
+                base = fspath.resolve(Path(row.fence_root))
+            except (OSError, ValueError, RuntimeError):
+                return False
+            if base != Path(row.fence_root) or base.name != "writer-fences":
+                return False
         if row.version == "1":
             base = fspath.resolve(self.project / ".tmp" / "writer-fences")
             if not base.is_relative_to(self.project):
@@ -159,10 +210,21 @@ class CustodyRegistry:
             return False
         try:
             with gate.open("rb") as stream:
-                if os.fstat(stream.fileno()).st_size != 5:
+                size = GATE_HEADER_BYTES + (GATE_TOKEN_BYTES if row.version == "3" else 0)
+                if os.fstat(stream.fileno()).st_size != size:
                     return False
-                with mmap.mmap(stream.fileno(), 5, access=mmap.ACCESS_READ) as view:
-                    return view[0] == 0 and not _gone(int.from_bytes(view[1:], "little"))
+                with mmap.mmap(stream.fileno(), size, access=mmap.ACCESS_READ) as view:
+                    holder = int.from_bytes(view[1:GATE_HEADER_BYTES], "little")
+                    return (
+                        view[0] == 0
+                        and not _gone(holder)
+                        and (
+                            row.version != "3"
+                            or (
+                                holder == row.gate_holder and view[GATE_HEADER_BYTES:].hex() == row.gate_token
+                            )
+                        )
+                    )
         except OSError:
             return False
 
@@ -228,7 +290,7 @@ class WriteAuthority(CustodyRegistry):
             self.folder.mkdir(parents=True, exist_ok=True)
             path = self.folder / uuid.uuid4().hex
             with path.open("xb") as out:
-                out.write(bytes(1) + os.getpid().to_bytes(4, "little"))
+                out.write(new_gate_record())
             gate = str(path)
         self.path = fspath.resolve(Path(gate))
         if self.path.parent != self.folder or not ATTEMPT_ID.fullmatch(self.path.name):
@@ -236,6 +298,13 @@ class WriteAuthority(CustodyRegistry):
         self.worker_key: str | None = None
         self.gate_id = self.path.name
         with self.path.open("r+b") as src:
+            header = src.read(GATE_HEADER_BYTES + GATE_TOKEN_BYTES + 1)
+            if len(header) != GATE_HEADER_BYTES + GATE_TOKEN_BYTES:
+                raise CommitError("invalid worker fence identity")
+            self.gate_holder = int.from_bytes(header[1:GATE_HEADER_BYTES], "little")
+            self.gate_token = header[GATE_HEADER_BYTES:].hex()
+            if not 0 < self.gate_holder < 2**32:
+                raise CommitError("invalid worker fence identity")
             self.gate = mmap.mmap(src.fileno(), 1)
 
     def close(self) -> None:
@@ -258,7 +327,18 @@ class WriteAuthority(CustodyRegistry):
             self.check()
             self.worker_key = f"{DIRECTORY}/{uuid.uuid4().hex}"
             row = Claim(
-                self.node, os.getpid(), self.session, "worker", self.gate_id, self.session, self.gate_id, 0.0
+                self.node,
+                os.getpid(),
+                self.session,
+                "worker",
+                self.gate_id,
+                self.session,
+                self.gate_id,
+                0.0,
+                version="3",
+                fence_root=str(self.folder),
+                gate_holder=self.gate_holder,
+                gate_token=self.gate_token,
             )
             write_bytes(self.backend, self.worker_key, row.encode())
             self.check()
@@ -276,7 +356,20 @@ class WriteAuthority(CustodyRegistry):
         key = f"{DIRECTORY}/{uuid.uuid4().hex}"
         scope = borrow.get()
         limit = scope.deadline if scope is not None else 0.0
-        owner = Claim(self.node, os.getpid(), self.session, kind, target, attempt, self.gate_id, limit)
+        owner = Claim(
+            self.node,
+            os.getpid(),
+            self.session,
+            kind,
+            target,
+            attempt,
+            self.gate_id,
+            limit,
+            version="3",
+            fence_root=str(self.folder),
+            gate_holder=self.gate_holder,
+            gate_token=self.gate_token,
+        )
         admission = min(limit or math.inf, time.monotonic() + self.interval)
         write_bytes(self.backend, key, owner.encode())
         issued = False
