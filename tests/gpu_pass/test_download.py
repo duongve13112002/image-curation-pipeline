@@ -896,22 +896,22 @@ def test_a_part_that_changes_on_disk_behind_its_owner_is_never_installed(setup: 
         s.hub.plan.gate.set()  # a failing assertion must not leave the server thread blocked
 
 
-def test_a_file_that_changes_right_after_the_rename_is_removed_and_refused(
+def test_a_file_that_changes_right_after_publication_is_preserved_and_refused(
     setup: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     s = setup()
     spec, entry, dest, cfg = _one(s)
-    real_replace = os.replace
+    real_publish = os.rename if os.name == "nt" else os.link
 
-    def replace_then_corrupt(src: Any, dst: Any) -> None:
-        real_replace(src, dst)
+    def publish_then_corrupt(src: Any, dst: Any) -> None:
+        real_publish(src, dst)
         with open(dst, "r+b") as handle:  # TEST DOUBLE of a late writer holding the same file
             handle.write(b"\xff")
 
-    monkeypatch.setattr(os, "replace", replace_then_corrupt)
-    with pytest.raises(ArtifactError, match="changed after it was checked"):
+    monkeypatch.setattr(os, "rename" if os.name == "nt" else "link", publish_then_corrupt)
+    with pytest.raises(ArtifactError, match="destination changed after publication"):
         fetch_file(spec, entry, dest, cfg, None)
-    assert not dest.exists()
+    assert dest.exists()
 
 
 def test_a_stale_claim_is_taken_over_and_the_download_goes_on(setup: Any) -> None:

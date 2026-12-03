@@ -322,19 +322,18 @@ def _seize(claim: Path) -> Path | None:
 
 def _put_back(seized: Path, claim: Path) -> None:
     """Return a claim that turned out to be somebody else's live one. `os.link` fails when a newer claim exists, so
-    it never replaces one. If it fails the claim is dropped: its owner then works without the duplicate-work guard,
-    which at worst downloads the same verified bytes twice. A seized file that is already gone was moved on by
-    another seizer: there is nothing to put back and nothing to report."""
+    it never replaces one. If linking or the identity check fails, preserve the seized name as well. A seized file
+    that is already gone was moved on by another seizer: there is nothing to put back and nothing to report."""
     if not seized.exists():
         return
     try:
         os.link(seized, claim)
-    except OSError:
-        LOG.warning("a live claim of another owner could not be put back: %s", claim.name)
-    try:
+        if not os.path.samefile(seized, claim):
+            LOG.warning("a live claim changed during restoration: %s", claim.name)
+            return
         seized.unlink()
     except OSError:
-        pass
+        LOG.warning("a live claim of another owner could not be put back: %s", claim.name)
 
 
 def _release_claim(claim: Path, token: str, poll_s: float, sleep: Callable[[float], None]) -> None:
@@ -420,7 +419,7 @@ class _Heartbeat:
 
 
 def _adopt_dead_part(dest: Path, mine: Path, entry: ArtifactFile, dead_token: str | None) -> None:
-    """Rename the part named by the claim we took over (`<file>.part-<its token>`) to our own part name. Nothing else
+    """Move the part named by the claim we took over (`<file>.part-<its token>`) to our own part name. Nothing else
     is adopted: a part that no taken-over claim names may belong to a live owner."""
     if dead_token is None or not _OWNER_TOKEN.fullmatch(dead_token):
         return
@@ -431,10 +430,22 @@ def _adopt_dead_part(dest: Path, mine: Path, entry: ArtifactFile, dead_token: st
         return
     if size <= entry.size_bytes:
         try:
-            os.rename(dead, mine)  # `mine` has a fresh token name that nobody else creates
+            if os.name == "nt":
+                os.rename(dead, mine)
+            else:
+                os.link(dead, mine)
+                try:
+                    same = os.path.samefile(dead, mine)
+                except OSError as exc:
+                    raise ArtifactError(f"the adopted download part changed: {mine}") from exc
+                if not same:
+                    raise ArtifactError(f"the adopted download part changed: {mine}")
+                dead.unlink()
             return
+        except FileExistsError as exc:
+            raise ArtifactError(f"the download part already exists: {mine}") from exc
         except OSError:
-            pass
+            return  # preserve the old part when adoption is unsupported
     try:
         dead.unlink()  # too large, or not renamable: no use to anybody
     except OSError:
@@ -588,7 +599,13 @@ def _download(
 def _install(spec: ModelSpec, entry: ArtifactFile, mine: Path, dest: Path) -> None:
     """The one atomic step, then a second check of the installed file."""
     try:
-        os.replace(mine, dest)
+        if os.name == "nt":
+            os.rename(mine, dest)
+        else:
+            os.link(mine, dest)
+            if not os.path.samefile(mine, dest):
+                raise OSError("published destination changed")
+            mine.unlink()
     except OSError as exc:
         # our part vanished (an adopter took it) or the destination is busy: fine only if a verified file is there
         if inspect_file(spec.model_id, entry, dest, deep=True) is None:
@@ -597,14 +614,8 @@ def _install(spec: ModelSpec, entry: ArtifactFile, mine: Path, dest: Path) -> No
         raise ArtifactError(
             f"models.{spec.model_id}.files[{entry.path!r}]: the verified part could not be installed ({exc.__class__.__name__})"
         ) from exc
-    installed = dest.stat()
     problem = inspect_file(spec.model_id, entry, dest, deep=True)
     if problem is not None:
-        try:  # remove it only if it is still the file we installed, never a newer owner's verified one
-            if os.path.samestat(installed, dest.stat()):
-                dest.unlink()
-        except OSError:
-            pass
         raise ArtifactError(
-            f"{problem.line()}: the installed file changed after it was checked; it was removed, never kept"
+            f"{problem.line()}: the destination changed after publication; it was left untouched"
         )

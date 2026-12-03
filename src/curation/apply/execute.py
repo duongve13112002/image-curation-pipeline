@@ -38,6 +38,7 @@ from .journal import (
     UNDO,
     make_dirs,
     plan_dir,
+    plan_hex,
     read_records,
     record,
     write_json,
@@ -169,7 +170,7 @@ def _place(
                 raise _Outcome("failed", f"destination_changed_before_source_removal: {dst}")
         assert attempt.tomb is not None
         fsops.check_under(src, settings.source(op.source_id).root)
-        if not fsops.remove_verified(src, attempt.tomb, ref):
+        if not fsops.remove_verified(src, attempt.tomb, ref, attempt.capture):
             raise _conflict("source_changed")
         notes.append("source_removed")
     if op.content_id is None and "unverified" not in notes:
@@ -191,7 +192,9 @@ def _delete(op: Op, settings: ApplySettings, attempt: Attempt) -> tuple[str | No
     if fsops.is_read_only(op.source):
         raise _conflict("source_read_only")
     sha, size = fsops.hash_file(op.source)
-    if sha != op.content_id or not fsops.remove_verified(op.source, attempt.tomb, op.content_id):
+    if sha != op.content_id or not fsops.remove_verified(
+        op.source, attempt.tomb, op.content_id, attempt.capture
+    ):
         raise _conflict("source_changed")
     return sha, size, "deleted"
 
@@ -298,6 +301,30 @@ def run_apply(
     directory = plan_dir(settings.journal, plan.plan_id)
     result = ApplyResult(plan=plan, executed=execute, directory=directory)
     with journal_lock(settings.journal):
+        if execute:
+            for previous in settings.journal.iterdir():
+                try:
+                    plan_hex(previous.name)
+                except ApplyRefused:
+                    continue
+                if previous == directory:
+                    continue
+                try:
+                    fsops.check_under(previous, settings.journal)
+                    if not previous.is_dir():
+                        raise ApplyRefused(f"journal entry is not a directory: {previous}")
+                    for subdir in (INTENTS, SEGMENTS, UNDO, f"{UNDO}/{INTENTS}", f"{UNDO}/{SEGMENTS}"):
+                        fsops.check_under(previous / subdir, settings.journal)
+                    problems = reconcile(previous, INTENTS, SEGMENTS, _roots(settings))
+                    problems += reconcile(
+                        previous, f"{UNDO}/{INTENTS}", f"{UNDO}/{SEGMENTS}", _roots(settings)
+                    )
+                    problems += sweep(previous, SEGMENTS, _roots(settings))
+                    problems += sweep(previous, f"{UNDO}/{SEGMENTS}", _roots(settings))
+                    if problems:
+                        raise ApplyRefused(f"earlier journal {previous} has unresolved recovery: {problems}")
+                except (OSError, fsops.UnsafePath) as exc:
+                    raise ApplyRefused(f"cannot recover earlier journal {previous}: {exc}") from exc
         make_dirs(settings.journal, directory)
         write_table(directory / PLAN_FILE, plan.table())
         write_json(

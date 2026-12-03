@@ -160,7 +160,7 @@ def _restore_once(r: Restore, attempt: Attempt, settings: ApplySettings) -> tupl
     fsops.check_under(r.quarantined, settings.quarantine_root)
     if fsops.is_read_only(r.quarantined):
         return "done", "restored,quarantined_copy_read_only_kept"  # a READONLY file is never removed
-    if not fsops.remove_verified(r.quarantined, attempt.tomb, r.sha256):
+    if not fsops.remove_verified(r.quarantined, attempt.tomb, r.sha256, attempt.capture):
         return "done", "restored,quarantined_copy_changed_and_kept"
     return "done", "restored"
 

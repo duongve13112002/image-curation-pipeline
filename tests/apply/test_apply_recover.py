@@ -119,8 +119,9 @@ def test_remove_verified_removes_only_the_expected_bytes(root: Path) -> None:
     path, tomb = root / "f.jpg", root / ".op.tok.tomb"
     path.write_bytes(b"changed")
     other = "sha256:" + hashlib.sha256(b"original").hexdigest()
-    assert fsops.remove_verified(path, tomb, other) is False
+    capture = root / ".test.capture" / "entry"
+    assert fsops.remove_verified(path, tomb, other, capture) is False
     assert path.read_bytes() == b"changed" and not tomb.exists()
     same = "sha256:" + hashlib.sha256(b"changed").hexdigest()
-    assert fsops.remove_verified(path, tomb, same) is True
+    assert fsops.remove_verified(path, tomb, same, capture) is True
     assert not path.exists() and not tomb.exists()

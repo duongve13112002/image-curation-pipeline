@@ -210,10 +210,10 @@ def _select(
             raise ApplyRefused(
                 f"the given manifest is not one of the manifests {LATEST_KEY} publishes (stale or altered); {_REBUILD}"
             )
-        chosen = hits[:1]
-        if source_ids and chosen[0] not in source_ids:
+        chosen = list(dict.fromkeys(source_ids)) if source_ids else hits[:1]
+        if any(sid not in hits for sid in chosen):
             raise ApplyRefused(
-                f"the given manifest belongs to source {chosen[0]!r}, not to {list(source_ids)}"
+                f"the given manifest belongs to source(s) {hits!r}, not to {list(source_ids or ())}"
             )
     elif source_ids:
         missing = [s for s in source_ids if s not in manifests]

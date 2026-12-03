@@ -3,8 +3,8 @@
 Verified on the project interpreter (CPython 3.12.10, `.tmp/T-013b` experiment, task file "Research evidence"):
 `os.link` and, on Windows, `os.rename` raise `FileExistsError` when the destination exists; `os.replace` and
 `shutil.copy2` overwrite it silently, so neither is used onto a destination we do not own. A hard link cannot cross a
-volume (`EXDEV`, Windows error 17) and some file systems have none (FAT, exFAT, some network shares); the callers then
-copy, verify and only afterwards remove a source.
+volume (`EXDEV`, Windows error 17) and some file systems have none (FAT, exFAT, some network shares); cross-volume
+copies are verified before a source is removed, and publication refuses when no safe primitive is available.
 
 Every path handed to the operating system goes through `native`: on Windows the resolved absolute path gets the
 extended-length prefix so a deep tree is not limited to 260 characters whatever the system's long-path setting is.
@@ -146,12 +146,38 @@ def ensure_dir(directory: Path, root: Path) -> None:
         raise UnsafePath(f"{directory} resolves (links included) outside {root}")
 
 
-def remove_verified(path: Path, tomb: Path, expect: str) -> bool:
-    """Remove `path` only if its bytes still hash to `expect`. The file is first renamed to `tomb` (a name of this
+def remove_verified(path: Path, tomb: Path, expect: str, capture: Path | None = None) -> bool:
+    """Remove `path` only if its bytes still hash to `expect`. The file is first moved without replacement to `tomb` (a name of this
     attempt, journalled before, in the same directory), so a writer that recreates `path` meanwhile never loses its
     file, then hashed and deleted. On a mismatch it is renamed back without clobbering and False is returned; if
     `path` was recreated meanwhile the tomb stays (its name is in the intent journal) and `UnsafePath` is raised."""
-    os.rename(native(path), native(tomb))
+    if os.name == "nt":
+        if not publish(path, tomb):
+            raise FileExistsError(errno.EEXIST, "tomb already exists", str(tomb))
+    else:
+        if capture is None:
+            raise UnsafePath("a journalled private capture is required for POSIX source removal")
+        os.mkdir(native(capture.parent), 0o700)
+        outcome = hard_link(path, tomb)
+        if outcome == "exists":
+            raise FileExistsError(errno.EEXIST, "tomb already exists", str(tomb))
+        if outcome != "linked":
+            raise OSError(errno.ENOTSUP, "atomic no-replace publication requires hard links", str(tomb))
+        os.rename(native(path), native(capture))
+        if not same_file(capture, tomb):
+            try:
+                os.link(native(capture), native(path))
+            except FileExistsError:
+                pass
+            else:
+                if not same_file(capture, path):
+                    raise UnsafePath(
+                        f"source changed during restoration: source={path}; capture={capture}; tomb={tomb}"
+                    )
+                remove(capture)
+            raise UnsafePath(f"source changed during removal: source={path}; capture={capture}; tomb={tomb}")
+        remove(capture)
+        os.rmdir(native(capture.parent))
     sha, _ = hash_file(tomb)
     if sha == expect:
         remove(tomb)
@@ -205,9 +231,7 @@ def publish(part: Path, dst: Path) -> bool:
     (`part` is left for the caller, so the only copy of a tomb is never unlinked). Windows: one `os.rename`, which
     refuses an existing target (N168) and works on a READONLY file. POSIX: a hard link, then `part` is unlinked only
     if `dst` is the same file (a writer that replaced the new link meanwhile keeps its file and we keep ours). Known
-    limit: on a POSIX file system without hard links a crash between the `O_EXCL` placeholder and the replace leaves an
-    empty `dst` (a resume reports a conflict), and a writer that replaces the placeholder in that window is overwritten
-    (no portable no-clobber rename exists there)."""
+    limit: a POSIX file system without hard links refuses publication rather than risking a replacement."""
     if os.name == "nt":
         try:
             os.rename(native(part), native(dst))  # Windows never replaces an existing target here
@@ -222,10 +246,4 @@ def publish(part: Path, dst: Path) -> bool:
         return True
     if outcome == "exists":
         return False
-    try:
-        fd = os.open(native(dst), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-    except FileExistsError:
-        return False
-    os.close(fd)
-    os.replace(native(part), native(dst))  # replaces only the placeholder this call created
-    return True
+    raise OSError(errno.ENOTSUP, "atomic no-replace publication requires hard links", str(dst))

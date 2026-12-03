@@ -33,9 +33,7 @@ from .naming import collision_key, safe_name, too_long, with_suffix
 from .settings import ApplySettings
 
 # artifact-bound: bumped when the layout of the plan, the journal or the destination rule changes (in the plan id)
-CODE_VERSION = (
-    "apply.v3"  # v2: intent journal, attempt tokens (fix round 1); v3: outcome `leftovers` (round 2)
-)
+CODE_VERSION = "apply.v4"  # v4: portable quarantine names
 KINDS = ("copy", "move", "quarantine", "delete", "skip")  # protocol-bound: the operations of one row
 _SUFFIX_HEX = 8  # protocol-bound: Q2, the collision suffix length
 
@@ -238,7 +236,12 @@ def build_plan(settings: ApplySettings, current: CurrentExport) -> Plan:
                     row["kind"] = "quarantine"
                     if settings.remove_mode == "delete":
                         row["note"] = "unverified_quarantined_not_deleted"
-                    row["dests"] = [(settings.quarantine_root, [apply_run_id, sid, *parts])]
+                    mapped = [safe_name(p, settings.replacement) for p in (sid, *parts)]
+                    if any(p.problem is not None for p in mapped):
+                        row["kind"], row["note"] = "skip", "quarantine_name_unsafe"
+                        continue
+                    renamed += sum(p.replaced for p in mapped)
+                    row["dests"] = [(settings.quarantine_root, [apply_run_id, *(p.name for p in mapped)])]
             else:
                 fname = safe_name(parts[-1], settings.replacement)
                 if fname.problem is not None:
