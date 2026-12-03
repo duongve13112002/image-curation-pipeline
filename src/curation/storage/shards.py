@@ -21,6 +21,7 @@ from collections.abc import Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from ..teardown import is_interrupt
@@ -208,7 +209,10 @@ class ShardWriter:
             files=tuple(FileEntry(k, r.size, r.sha256) for k, r in sorted(results.items())),
             hash_parts=self.hash_parts,
         )
-        with store.backend.open_writer(state_key(self.stage, self.shard)) as writer:
+        target = state_key(self.stage, self.shard)
+        with store.backend.open_writer(target) as writer:
+            # F-068: the backend re-verifies this issuer's claims at the last step before the state is visible
+            writer.precondition = partial(store.authority.verify, target)
             writer.write(dumps(state))  # the commit point: one atomic replace or PUT
             store.authority.check()
             self._submitted = True

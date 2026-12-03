@@ -678,6 +678,7 @@ def build_profile_spec() -> Obj:
         ),
         storage=obj(
             map_timeout_s=number(DEP, min=0, min_open=True),
+            claim_lease_s=number(DEP, min=0, min_open=True),
             data_root=Str(kind="location_data", sentinels=(DEP,)),
             backend=enum(*posix_or_object),
             object=obj(

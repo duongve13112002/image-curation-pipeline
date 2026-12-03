@@ -48,7 +48,8 @@ E2E_STAGE = "sha256:edf73a872168f9b8651529de040edffa50357447313573b2b1b5567b2a44
 # T-KWREFIT re-pin (was e18b914c...): the new key `fit.vlm_label_exclusions` moves the whole-profile hash only (removing it
 # gives the old value, `.tmp/T-KWREFIT/pins2.py`); E2E_STAGE is unchanged
 # T-AF-15 and T-AF-19 (merged): the S4 and confirmation reservation keys change the full profile identity, not S8's.
-E2E_CONFIG = "sha256:0c51a10fda194e208b3061e14b4b87626154e27ea853977a42854b25aef04560"
+# T-AF-02 (merged): the operational key `storage.claim_lease_s` (`reads.UNHASHED_CLOCKS`) moves the whole-profile hash only.
+E2E_CONFIG = "sha256:9644524cdb7f2d6fd03348f49f56e6c3ece343455fde80b0c2d9a843366e204a"
 
 
 def _load(name: str) -> Config:

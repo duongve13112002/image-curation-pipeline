@@ -404,6 +404,11 @@ WAIT_KEYS: tuple[WaitKey, ...] = (
     ),
     WaitKey("storage.write.orphan_min_age_s", "none", "compared with a file's age (storage/shards.py)"),
     WaitKey(
+        "storage.claim_lease_s",
+        "none",
+        "compared with `time.time()` minus a writer claim's recorded creation time (storage/authority.py)",
+    ),
+    WaitKey(
         "integrity.decode_time_limit_s",
         "none",
         "added to `clock()` and compared; the wait itself is cut to 0.5 s (decode/pool.py)",

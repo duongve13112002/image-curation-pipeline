@@ -39,11 +39,13 @@ PINNED = {
 # 39cb0283..., c5f1cac2..., 3813344d..., e18b914c...; with only that key removed the old values come back,
 # `.tmp/T-KWREFIT/pins2.py`).
 # T-AF-15: the explicit S4 reservation changes each full profile identity (decision 681).
+# T-AF-02: `storage.claim_lease_s` is an operational clock (`reads.UNHASHED_CLOCKS`): it moves these whole-profile
+# hashes only, never a stage hash.
 WITH_CLOCKS = {
-    "configs/curation.example.yaml": "sha256:335d5aeb8f83c3eadf2fdb8ad6277af49d5f7287a712ecc97f372c54e311dc1e",
-    "configs/curation.dev.example.yaml": "sha256:8e7ccb2e644b4b34f993023ba5e4d3018e4a68c6559bb3104835cd255eb738d4",
-    "configs/curation.server.proposal.yaml": "sha256:fcdb5815c965be64091f2b5d6e1a01bb2dd0ecd8ce527554528dc21fcfc2adfb",
-    "configs/curation.dev.e2elarge.yaml": "sha256:0c51a10fda194e208b3061e14b4b87626154e27ea853977a42854b25aef04560",
+    "configs/curation.example.yaml": "sha256:2a941067d8f801d2ba2cb88a4fe95a443167ee574f35e234c5db8d043a9b308a",
+    "configs/curation.dev.example.yaml": "sha256:f642e19475994a5efaa75900f32a2a5a40f3047e82393f6bc8673a0e6743f123",
+    "configs/curation.server.proposal.yaml": "sha256:2319d10cbfdd75434367ca00dfea6d1ec4cf582af6dd4141bb98a2b9a5bad886",
+    "configs/curation.dev.e2elarge.yaml": "sha256:9644524cdb7f2d6fd03348f49f56e6c3ece343455fde80b0c2d9a843366e204a",
 }
 GPU_LIFECYCLE = (("gpu_pass",), ("concepts", "run"))  # T-GPUSTART: blocks holding the two new keys each
 # T-032: the keys added after 4abaf2a; with the probe off none of them reaches a hash
@@ -102,6 +104,7 @@ def test_a_shipped_profile_is_eager_and_keeps_its_hash(name: str) -> None:
     # Decision 681 added this after the legacy pins.
     del legacy["dedup"]["candidate_search"]["vram_reservation_gb"]
     del legacy["runtime"]["teardown_timeout_s"], legacy["storage"]["map_timeout_s"]
+    del legacy["storage"]["claim_lease_s"]
     for block in GPU_LIFECYCLE:
         node = legacy
         for part in block:

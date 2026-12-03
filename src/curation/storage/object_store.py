@@ -171,6 +171,9 @@ class _ObjectWriter(AtomicWriter):
     def _commit(self) -> None:
         try:
             path = self._staged.finish()
+            # No conditional put through `upload_file` (s3transfer `ALLOWED_UPLOAD_ARGS` has no If-Match or
+            # If-None-Match): this check narrows the window but cannot close it; see T-AF-02 limits.
+            self._verify()
             self._backend.upload_file(path, self.key)
         finally:
             self._staged.discard()

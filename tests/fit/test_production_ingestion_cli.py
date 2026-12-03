@@ -34,7 +34,7 @@ def test_manifest_to_calibration_overlay_resumes_after_interruption(
         "schema_version: 1\nextends: curation.dev.example.yaml\n"
         "input:\n  sources:\n  - {id: crawl, root: crawl, mode: folder, concept_csv: auto, info_root: null}\n"
         "runtime: {teardown_timeout_s: 5}\n"
-        "storage:\n  map_timeout_s: 30\n  posix: {replace_retries: {max: 6, backoff_s: 0.02}}\n"
+        "storage:\n  map_timeout_s: 30\n  claim_lease_s: 3600\n  posix: {replace_retries: {max: 6, backoff_s: 0.02}}\n"
         "  scratch: {tier: node_local, path: scratch, max_gb: 1, evict: lru, one_writer_per_file: true, claim_stale_s: 5, claim_poll_s: 1}\n"
         "  read: {parallel_reads: 4, prefetch_shards: 2, range_read_mb: 1, cache: scratch}\n"
         "  write: {commit: manifest_last, shard_target_mb: 64, key_prefix_spread: shard_id, parallel_writes: 4, orphan_min_age_s: 60}\n",

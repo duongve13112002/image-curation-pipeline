@@ -33,6 +33,7 @@ def storage_values(
         "backend": backend,
         "capabilities": "probed_at_start",
         "map_timeout_s": 30,
+        "claim_lease_s": 3600,
         "object": {
             "endpoint_url": endpoint,
             "region": "us-east-1",

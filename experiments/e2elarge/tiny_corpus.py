@@ -104,6 +104,7 @@ def tiny_values(root: Path, *, workers: int = 2, gold: bool = True) -> dict[str,
     values["parallel"] = {"workers": workers, "shard_size": 40}
     values["runtime"]["teardown_timeout_s"] = 5
     values["storage"]["map_timeout_s"] = 30
+    values["storage"]["claim_lease_s"] = 3600
     values["public_sets"] = [
         {
             "name": "seta",

@@ -7,6 +7,8 @@ import json
 import math
 import mmap
 import os
+import re
+import socket
 import sys
 import time
 import uuid
@@ -25,6 +27,9 @@ from .posix import PosixBackend
 from .state import MAX_STATE_BYTES
 
 DIRECTORY = "registry/custody"
+REVOKED = "registry/custody-revoked"  # one exclusive marker per recovered claim: the fencing record
+HOST_ID = re.compile(r"[0-9a-f]{64}")
+BOOT_ID_MAX = 128  # protocol-bound: longest boot identity a claim may record
 GATE_HEADER_BYTES = 5  # protocol-bound: fence byte and uint32 holder PID
 GATE_TOKEN_BYTES = 16  # protocol-bound: UUID bytes
 
@@ -33,21 +38,94 @@ def new_gate_record() -> bytes:
     return bytes(1) + os.getpid().to_bytes(4, "little") + uuid.uuid4().bytes
 
 
+def _read(name: str, reader: Callable[[], str]) -> str:
+    """Host identity inputs fail closed: a guessed or partial identity could make two hosts look alike, and the
+    recovery rules compare identities, so an unreadable input refuses the data root with the input named."""
+    try:
+        return reader()
+    except (OSError, UnicodeError) as exc:
+        raise CommitError(
+            f"cannot read {name} ({exc}); writer custody needs a stable host identity, data root refused"
+        ) from exc
+
+
+def _text(path: str) -> str:
+    return Path(path).read_text("ascii")
+
+
+def _pid_namespace() -> str:
+    return _read("/proc/self/ns/pid", lambda: os.readlink("/proc/self/ns/pid"))
+
+
+def _machine_id() -> str:
+    """The Linux machine id (`/etc/machine-id`, else the D-Bus copy), or "" when neither is readable. Without
+    it two machines with the same hostname in the root PID namespace share one host identity, so a reboot
+    of one would look like a prior boot of the other: a deployment must keep a machine id on shared stores."""
+    for path in ("/etc/machine-id", "/var/lib/dbus/machine-id"):
+        try:
+            found = _text(path).strip()
+        except (OSError, UnicodeError):
+            continue
+        if found:
+            return found
+    return ""
+
+
+def _linux_identity() -> str:
+    """Hostname, PID namespace (a container has its own PIDs) and the machine id when readable."""
+    parts = [socket.gethostname(), _pid_namespace()]
+    machine = _machine_id()
+    if machine:
+        parts.append(machine)
+    return "\n".join(parts)
+
+
 def _node() -> str:
+    if sys.platform == "win32":
+        identity = _read("the MachineGuid registry value", _machine_guid)
+    else:
+        identity = _read("/proc/sys/kernel/random/boot_id", lambda: _text("/proc/sys/kernel/random/boot_id"))
+        identity += _pid_namespace()
+    return hashlib.sha256(identity.encode()).hexdigest()
+
+
+def _host() -> str:
+    """Host identity without the boot: a PID is comparable only between processes that share it. Linux folds in
+    the hostname, the PID namespace and the machine id; Windows uses the machine GUID. The digest format is
+    unchanged (64 hex), so a claim written before this input set looks foreign and waits for the lease."""
+    if sys.platform == "win32":
+        identity = _read("the MachineGuid registry value", _machine_guid)
+    else:
+        identity = _linux_identity()
+    return hashlib.sha256(("host\n" + identity).encode()).hexdigest()
+
+
+def _boot() -> str:
+    """Identity of the current boot, or "" when the platform offers none (recovery then needs a dead PID or the
+    lease). Linux: the kernel boot id. Windows: the Prefetch `BootId` counter (read on the dev machine, not a
+    documented contract), so an unreadable value gives "" and never a guess."""
     if sys.platform == "win32":
         import winreg
 
-        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Cryptography") as key:
-            identity = str(winreg.QueryValueEx(key, "MachineGuid")[0])
-    else:
-        identity = Path("/proc/sys/kernel/random/boot_id").read_text("ascii") + os.readlink(
-            "/proc/self/ns/pid"
-        )
-    return hashlib.sha256(identity.encode()).hexdigest()
+        path = r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters"
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path) as key:
+                return str(winreg.QueryValueEx(key, "BootId")[0])
+        except (OSError, UnicodeError):
+            return ""
+    try:
+        return _text("/proc/sys/kernel/random/boot_id").strip()
+    except (OSError, UnicodeError):
+        return ""
 
 
 if sys.platform == "win32":
     import _winapi
+    import winreg
+
+    def _machine_guid() -> str:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Cryptography") as key:
+            return str(winreg.QueryValueEx(key, "MachineGuid")[0])
 
     def _gone(pid: int) -> bool:
         if not 0 < pid < 2**32:
@@ -91,9 +169,15 @@ class Claim:
     fence_root: str = ""
     gate_holder: int = 0
     gate_token: str = ""
+    # Version 4 (F-068): the owner's host and boot, the creation wall time (the lease counts from it) and the
+    # fencing epoch issued with the claim. Versions 1-3 carry none of it and stay legacy.
+    host: str = ""
+    boot: str = ""
+    created: float = 0.0
+    epoch: int = 0
 
     def encode(self) -> bytes:
-        fields = (
+        fields: tuple[str, ...] = (
             self.version,
             self.node,
             str(self.pid),
@@ -105,22 +189,25 @@ class Claim:
             repr(self.deadline),
             str(self.turn),
         )
-        return "\n".join(
-            (*fields, json.dumps(self.fence_root), str(self.gate_holder), self.gate_token)
-            if self.version == "3"
-            else fields
-        ).encode()
+        if self.version in ("3", "4"):
+            fields += (json.dumps(self.fence_root), str(self.gate_holder), self.gate_token)
+        if self.version == "4":
+            fields += (self.host, self.boot, repr(self.created), str(self.epoch))
+        return "\n".join(fields).encode()
 
     @classmethod
     def decode(cls, raw: bytes) -> Claim:
         try:
             fields = raw.decode().split("\n")
             version, node, pid, session, kind, target, attempt, gate, limit, ticket = fields[:10]
-            if len(fields) != (13 if version == "3" else 10):
+            if len(fields) != {"1": 10, "2": 10, "3": 13, "4": 17}.get(version):
                 raise ValueError
-            fence_root = json.loads(fields[10]) if version == "3" else ""
-            holder = int(fields[11]) if version == "3" else 0
-            token = fields[12] if version == "3" else ""
+            gated = version in ("3", "4")
+            fence_root = json.loads(fields[10]) if gated else ""
+            holder = int(fields[11]) if gated else 0
+            token = fields[12] if gated else ""
+            host, boot = (fields[13], fields[14]) if version == "4" else ("", "")
+            created, epoch = (float(fields[15]), int(fields[16])) if version == "4" else (0.0, 0)
             number = int(pid)
             deadline, turn = float(limit), int(ticket)
             if (
@@ -128,10 +215,19 @@ class Claim:
                 or deadline < 0
                 or turn < 0
                 or not ATTEMPT_ID.fullmatch(gate)
-                or version not in ("1", "2", "3")
                 or not isinstance(fence_root, str)
                 or (
-                    version == "3"
+                    version == "4"
+                    and (
+                        not HOST_ID.fullmatch(host)
+                        or len(boot) > BOOT_ID_MAX
+                        or not math.isfinite(created)
+                        or created <= 0
+                        or epoch < 1
+                    )
+                )
+                or (
+                    gated
                     and (
                         "\x00" in fence_root
                         or not Path(fence_root).is_absolute()
@@ -163,6 +259,10 @@ class Claim:
             fence_root,
             holder,
             token,
+            host,
+            boot,
+            created,
+            epoch,
         )
 
 
@@ -177,12 +277,88 @@ def fence_directory(scratch: Path) -> Path:
 class CustodyRegistry:
     """Admission inspects durable claims without opening a writer gate."""
 
-    def __init__(self, backend: StorageBackend, session: str, project: Path, scratch: Path) -> None:
+    def __init__(
+        self, backend: StorageBackend, session: str, project: Path, scratch: Path, *, lease: float
+    ) -> None:
+        if isinstance(lease, bool) or not isinstance(lease, (int, float)) or not 0 < lease < math.inf:
+            raise CommitError(
+                f"writer claim lease must be a positive finite number of seconds, got {lease!r}"
+            )
         self.backend = backend
         self.session = session
         self.node = _node()
+        self.host = _host()
+        self.boot = _boot()
+        self.lease = float(lease)
         self.project = fspath.resolve(project)
         self.folder = fence_directory(scratch)
+
+    def _recoverable(self, row: Claim) -> bool:
+        """Proven owner death, or the profile lease measured from the recorded creation time. A live owner on
+        this host and a boot known and equal on both sides is never recoverable, whatever the lease says."""
+        recoverable_dead = self.backend.name == "posix" or row.kind == "worker"
+        if row.version != "4":
+            # Legacy claims record no host, boot or creation time: only this node's dead PID proves anything.
+            return row.node == self.node and _gone(row.pid) and recoverable_dead
+        if row.host == self.host:
+            known = bool(row.boot) and bool(self.boot)
+            if (known and row.boot != self.boot) or _gone(row.pid):
+                return recoverable_dead or self._expired(row)
+            # A live PID proves the owner only when both boots are known and equal. With a boot unknown on either
+            # side the number may belong to another process after an unseen reboot, so only the lease frees it.
+            return False if known else self._expired(row)
+        return self._expired(row)
+
+    def _expired(self, row: Claim) -> bool:
+        return time.time() - row.created >= self.lease
+
+    def _floor(self) -> int:
+        """The highest fencing epoch on record (live claims and recovery markers); the next token is one above."""
+        highest = 0
+        for page in self.backend.list_pages(DIRECTORY):
+            for info in page.items:
+                try:
+                    highest = max(highest, Claim.decode(self.backend.read(info.key)).epoch)
+                except (CommitError, ObjectNotFound):
+                    continue
+        for page in self.backend.list_pages(REVOKED):
+            for info in page.items:
+                try:
+                    highest = max(highest, int(self.backend.read(info.key).split(b"\n", 1)[0]))
+                except (ValueError, ObjectNotFound):
+                    continue
+        return highest
+
+    def recover(self, key: str, row: Claim) -> bool:
+        """Revoke and remove a recoverable claim; True when this call won the revocation. The marker is an
+        exclusive create where the backend has one, so of two concurrent recoverers exactly one wins; both
+        then remove the claim, which is idempotent. Without the primitive (object store) both may win: the
+        residual is that two recoverers each carry a distinct, later epoch, and each still fences the old owner."""
+        marker = f"{REVOKED}/{key.removeprefix(DIRECTORY + '/')}"
+        payload = "\n".join(
+            (
+                str(self._floor() + 1),
+                self.session,
+                self.host,
+                str(os.getpid()),
+                repr(time.time()),
+                str(row.epoch),
+            )
+        ).encode()
+        create = getattr(self.backend, "create_exclusive", None)
+        if create is not None:
+            try:
+                won = bool(create(marker, payload))
+            except OSError as exc:  # e.g. a filesystem that refuses hard links: fail closed, never fall back
+                raise CommitError(
+                    f"cannot recover writer claim {key}: the exclusive revocation marker could not be created "
+                    f"({exc}); once all writers have stopped, manually remove this claim before retrying"
+                ) from exc
+        else:
+            write_bytes(self.backend, marker, payload)
+            won = True
+        self._release(key)
+        return won
 
     def _release(self, key: str) -> None:
         if os.name == "nt" and isinstance(self.backend, PosixBackend):
@@ -190,11 +366,27 @@ class CustodyRegistry:
         else:
             self.backend.delete(key)
 
+    def _unsettled(self, key: str, row: Claim) -> CommitError:
+        if row.version == "4" and row.host != self.host:
+            return CommitError(
+                f"unsettled writer claim {key} of another host (pid {row.pid}, {row.kind} {row.target}); "
+                f"recoverable once {self.lease:g} s have passed since its creation; data root refused"
+            )
+        if row.node != self.node and row.version in ("1", "2", "3"):
+            return CommitError(
+                f"unsettled legacy writer claim {key} has no verifiable host or creation time; "
+                "confirm all writers and pending operations have stopped, then manually remove this claim before retrying"
+            )
+        return CommitError(
+            f"unsettled writer pid {row.pid}, {row.kind} {row.target} ({key}); data root refused: wait for "
+            f"that process to exit, or once you have confirmed it has stopped, manually remove claim {key}"
+        )
+
     def _healthy(self, row: Claim) -> bool:
         if row.node != self.node or _gone(row.pid) or (row.deadline and time.monotonic() >= row.deadline):
             return False
         base = self.folder
-        if row.version == "3":
+        if row.version in ("3", "4"):
             try:
                 base = fspath.resolve(Path(row.fence_root))
             except (OSError, ValueError, RuntimeError):
@@ -210,7 +402,7 @@ class CustodyRegistry:
             return False
         try:
             with gate.open("rb") as stream:
-                size = GATE_HEADER_BYTES + (GATE_TOKEN_BYTES if row.version == "3" else 0)
+                size = GATE_HEADER_BYTES + (GATE_TOKEN_BYTES if row.version in ("3", "4") else 0)
                 if os.fstat(stream.fileno()).st_size != size:
                     return False
                 with mmap.mmap(stream.fileno(), size, access=mmap.ACCESS_READ) as view:
@@ -219,7 +411,7 @@ class CustodyRegistry:
                         view[0] == 0
                         and not _gone(holder)
                         and (
-                            row.version != "3"
+                            row.version not in ("3", "4")
                             or (
                                 holder == row.gate_holder and view[GATE_HEADER_BYTES:].hex() == row.gate_token
                             )
@@ -247,15 +439,11 @@ class CustodyRegistry:
                     row = Claim.decode(self.backend.read(info.key))
                 except ObjectNotFound:
                     continue
-                if (
-                    row.node == self.node
-                    and _gone(row.pid)
-                    and (self.backend.name == "posix" or row.kind == "worker")
-                ):
-                    # This unique transaction can never be taken over by another issuer. A recorded
-                    # local filesystem operation cannot still execute in an exited issuer.
+                if self._recoverable(row):
+                    # A dead local owner cannot still run a recorded filesystem operation; an owner past its
+                    # lease is fenced by the revocation marker, which its publication re-reads.
                     if reclaim:
-                        self._release(info.key)
+                        self.recover(info.key, row)
                     continue
                 if row.kind == "worker" and self._healthy(row):
                     continue
@@ -266,9 +454,7 @@ class CustodyRegistry:
             if not self._healthy(row) or (
                 row.session != self.session and self.backend.name == "object" and row.kind == "publish"
             ):
-                raise CommitError(
-                    f"unsettled writer pid {row.pid}, {row.kind} {row.target} ({key}); data root refused"
-                )
+                raise self._unsettled(key, row)
 
 
 class WriteAuthority(CustodyRegistry):
@@ -280,8 +466,11 @@ class WriteAuthority(CustodyRegistry):
         scratch: Path,
         interval: float,
         gate: str | None = None,
+        *,
+        lease: float,
     ) -> None:
-        super().__init__(backend, session, project, scratch)
+        super().__init__(backend, session, project, scratch, lease=lease)
+        self.held: dict[str, Claim] = {}  # claims this authority owns now, for the publication guard
         self.fenced = False
         self.abandoned = False
         self.interval = interval
@@ -326,27 +515,52 @@ class WriteAuthority(CustodyRegistry):
         if not self.owns_gate:
             self.check()
             self.worker_key = f"{DIRECTORY}/{uuid.uuid4().hex}"
-            row = Claim(
-                self.node,
-                os.getpid(),
-                self.session,
-                "worker",
-                self.gate_id,
-                self.session,
-                self.gate_id,
-                0.0,
-                version="3",
-                fence_root=str(self.folder),
-                gate_holder=self.gate_holder,
-                gate_token=self.gate_token,
-            )
+            row = self._new_claim("worker", self.gate_id, self.session, 0.0)
             write_bytes(self.backend, self.worker_key, row.encode())
             self.check()
+
+    def _new_claim(self, kind: str, target: str, attempt: str, limit: float) -> Claim:
+        return Claim(
+            self.node,
+            os.getpid(),
+            self.session,
+            kind,
+            target,
+            attempt,
+            self.gate_id,
+            limit,
+            version="4",
+            fence_root=str(self.folder),
+            gate_holder=self.gate_holder,
+            gate_token=self.gate_token,
+            host=self.host,
+            boot=self.boot,
+            created=time.time(),
+            epoch=self._floor() + 1,
+        )
 
     def check(self) -> None:
         check_publication()
         if self.fenced or (self.gate is not None and self.gate[0]):
             raise CommitError("writer admission was fenced")
+
+    def verify(self, target: str) -> None:
+        """The publication guard (F-068): run by the backend writer immediately before the object becomes visible.
+        Refuses when this issuer was fenced locally or any claim it holds on `target` was revoked or removed by a
+        recoverer. A conditional primitive on the claim object would close the remaining window; see T-AF-02."""
+        self.check()
+        for key, owned in tuple(self.held.items()):
+            if owned.target != target:
+                continue
+            name = key.removeprefix(DIRECTORY + "/")
+            if self.backend.stat(f"{REVOKED}/{name}") is not None:
+                raise CommitError(f"writer claim {key} was recovered by another writer; publication refused")
+            try:
+                current = Claim.decode(self.backend.read(key))
+            except ObjectNotFound:
+                raise CommitError(f"writer claim {key} was removed; publication refused") from None
+            if (current.epoch, current.session) != (owned.epoch, owned.session):
+                raise CommitError(f"writer claim {key} changed owner; publication refused")
 
     @contextmanager
     def claim(
@@ -356,22 +570,10 @@ class WriteAuthority(CustodyRegistry):
         key = f"{DIRECTORY}/{uuid.uuid4().hex}"
         scope = borrow.get()
         limit = scope.deadline if scope is not None else 0.0
-        owner = Claim(
-            self.node,
-            os.getpid(),
-            self.session,
-            kind,
-            target,
-            attempt,
-            self.gate_id,
-            limit,
-            version="3",
-            fence_root=str(self.folder),
-            gate_holder=self.gate_holder,
-            gate_token=self.gate_token,
-        )
+        owner = self._new_claim(kind, target, attempt, limit)
         admission = min(limit or math.inf, time.monotonic() + self.interval)
         write_bytes(self.backend, key, owner.encode())
+        self.held[key] = owner
         issued = False
         completed = False
         try:
@@ -390,7 +592,7 @@ class WriteAuthority(CustodyRegistry):
                     if other == key:
                         continue
                     if not self._healthy(row):
-                        raise CommitError(f"unsettled writer pid {row.pid} holds {row.kind} of {row.target}")
+                        raise self._unsettled(other, row)
                     if row.target != target:
                         continue
                     if kind == "sweep":
@@ -417,6 +619,7 @@ class WriteAuthority(CustodyRegistry):
                 and not self.fenced
             ):
                 completed = confirmed()
+            self.held.pop(key, None)
             scope = borrow.get()
             abandoned = (
                 self.abandoned

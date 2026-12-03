@@ -54,6 +54,7 @@ runtime:                                 # R-033: no fixed hardware
 
 storage:                                 # decision 60, docs/storage-backends.md
   map_timeout_s: deploy_required         # per unit (decision 468): an item or load from its start, a source step from its call, queued work from its admission, renewed by a same-pool worker start or end only while still live; a started unit's deadline is fixed
+  claim_lease_s: deploy_required         # F-068: another host may recover a writer claim this many wall-clock seconds after its creation; must exceed the longest claim life, clock skew and in-flight upload (no renewal)
   data_root: data                        # decision 56: inside the repository (Git-ignored) by default; any path or s3:// URI
   backend: posix                         # posix | object; capabilities probed at start
   object:

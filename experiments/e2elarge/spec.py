@@ -465,6 +465,6 @@ def spec_from_mapping(raw: Mapping[str, Any], base: Path) -> CorpusSpec:
         project_root, str(nf if nf.is_absolute() else (base / nf)), "layout.names_file", must_exist=True
     )
     identity = {k: v for k, v in values.items() if k != "runtime"}
-    identity["storage"] = {k: v for k, v in values["storage"].items() if k != "map_timeout_s"}
+    identity["storage"] = {k: v for k, v in values["storage"].items() if k not in ("map_timeout_s", "claim_lease_s")}
     digest = hashlib.sha256(json.dumps(identity, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     return CorpusSpec(values, project_root, out, roots, names, digest)

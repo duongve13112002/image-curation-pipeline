@@ -135,6 +135,7 @@ runtime:
   teardown_timeout_s: deploy_required
 storage:                             # the `storage` block of a profile; data_root and scratch.path are set per key store
   map_timeout_s: deploy_required
+  claim_lease_s: deploy_required
   backend: posix
   capabilities: probed_at_start
   posix: {replace_retries: {max: 3, backoff_s: 0.0}}

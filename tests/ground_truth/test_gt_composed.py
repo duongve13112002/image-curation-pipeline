@@ -25,10 +25,11 @@ ALL_STEPS = ["merged_folders", "wrong_folder", "split_folder", "near_duplicates"
 
 
 def concept_keywords(crawl: dict[str, bytes], folder: str) -> list[str]:
-    """What S3 reads for a crawl folder: line 1 of its info.txt split on '|' (oracle copy), else the folder name."""
+    """What S3 reads for a crawl folder: line 1 of its info.txt split on '|' (oracle copy), else the folder name
+    formatted as `folder_name_format: spaces` (gt_helpers) does since T-AF-19: underscores become spaces."""
     raw = crawl.get(f"{folder}/info.txt")
     if raw is None:
-        return [folder]
+        return [" ".join(part for part in folder.replace("_", " ").split(" ") if part)]
     seen: set[str] = set()
     out: list[str] = []
     for piece in raw.decode("utf-8").split("\n")[0].rstrip("\r").split("|"):

@@ -46,6 +46,13 @@ class AtomicWriter(io.RawIOBase):
         self._sha = hashlib.sha256()
         self._size = 0
         self._ended = False
+        # F-068: run by the backend as the last step before the object becomes visible (after the bytes are
+        # staged, immediately before the replace or upload). It raises to refuse a stale publication.
+        self.precondition: Callable[[], None] | None = None
+
+    def _verify(self) -> None:
+        if self.precondition is not None:
+            self.precondition()
 
     # -- file-like surface used by pyarrow and by callers
     def writable(self) -> bool:

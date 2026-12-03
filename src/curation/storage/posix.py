@@ -137,6 +137,7 @@ class _PosixWriter(AtomicWriter):
             self._file.flush()
             os.fsync(self._file.fileno())
             self._file.close()
+            self._verify()  # the narrowest window the platform allows: the next call is the replace
             replace_with_retries(
                 self._tmp, self._final, self._policy, self._counters, retry_permission=self._retry_permission
             )
@@ -386,6 +387,29 @@ class PosixBackend:
             on_write,
             self._retry_permission,
         )
+
+    def create_exclusive(self, key: str, data: bytes) -> bool:
+        """Create `key` only if it does not exist (hard link of a fsynced temporary, atomic on NTFS, ext4 and NFS).
+        Returns False when it already exists. This is the one conditional primitive the layer has; the object
+        backend has none through its upload path."""
+        self._writable("write", key)
+        validate_key(key)
+        final = self._path(key, reserve=TEMP_SUFFIX_CHARS)
+        make_dirs_durable(final.parent)
+        tmp = final.with_name(temp_name(final.name))
+        try:
+            with open(tmp, "xb") as out:
+                out.write(data)
+                out.flush()
+                os.fsync(out.fileno())
+            try:
+                os.link(tmp, final)
+            except FileExistsError:
+                return False
+            fsync_dir(final.parent)
+            return True
+        finally:
+            tmp.unlink(missing_ok=True)
 
     def copy(self, src: str, dst: str) -> None:
         """A local copy through a temporary name (the posix counterpart of a server-side copy)."""

@@ -26,7 +26,7 @@ def write_child(root: Path, over: dict[str, Any], name: str = "run.yaml") -> Pat
         "extends": "configs/curation.dev.smoke.yaml",
         "input": dict(SOURCES),
         "runtime": {"teardown_timeout_s": 5},
-        "storage": {"map_timeout_s": 30},
+        "storage": {"map_timeout_s": 30, "claim_lease_s": 3600},
         # T-GPUSTART: test-only lifecycle bounds (the shipped dev value is `deploy_required` until measured)
         "gpu_pass": {"worker_start_timeout_s": 30, "worker_exit_timeout_s": 30},
         "concepts": {"run": {"worker_start_timeout_s": 30, "worker_exit_timeout_s": 30}},

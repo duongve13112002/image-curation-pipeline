@@ -121,6 +121,7 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("status", ("CORE",)),
     ReadRule("runtime.teardown_timeout_s", ("CORE",)),
     ReadRule("storage.map_timeout_s", ("CORE",)),
+    ReadRule("storage.claim_lease_s", ("CORE",)),
     ReadRule("purpose", ("CORE",)),
     ReadRule("deployment.**", ("GUIDE",)),
     ReadRule("pvc.**", ("GUIDE",)),
@@ -655,6 +656,7 @@ def _hash_leaves(values: Mapping[str, Any]) -> Iterator[tuple[str, Any]]:
 UNHASHED_CLOCKS = (
     "runtime.teardown_timeout_s",
     "storage.map_timeout_s",
+    "storage.claim_lease_s",
     "gpu_pass.worker_start_timeout_s",
     "gpu_pass.worker_exit_timeout_s",
     "concepts.run.worker_start_timeout_s",

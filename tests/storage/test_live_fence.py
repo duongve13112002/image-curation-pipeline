@@ -14,7 +14,7 @@ def test_live_claim_with_separate_scratch(tmp_path: Path) -> None:
     store = Storage.open(settings, tmp_path, "owner")
     try:
         owner = store.authority
-        observer = CustodyRegistry(store.backend, "b" * 32, tmp_path, tmp_path / "other-scratch")
+        observer = CustodyRegistry(store.backend, "b" * 32, tmp_path, tmp_path / "other-scratch", lease=3600)
         with owner.claim("prepare", "registry/state/S2/shard.json", "a" * 32):
             observer.admit()
     finally:

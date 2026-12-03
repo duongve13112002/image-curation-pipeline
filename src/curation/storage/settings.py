@@ -140,6 +140,7 @@ class WriteSettings:
 @dataclass(frozen=True, slots=True)
 class StorageSettings:
     map_timeout_s: float
+    claim_lease_s: float  # wall-clock age from claim creation after which another host may recover it
     teardown_timeout_s: float
     data_root: str
     backend: str
@@ -189,6 +190,7 @@ class StorageSettings:
             map_timeout_s=local_interval(
                 storage.get("map_timeout_s"), "storage.map_timeout_s", StorageConfigError
             ),
+            claim_lease_s=_num(storage, p, "claim_lease_s", minimum=0, open_=True),
             data_root=str(_text(storage, p, "data_root")),
             backend=backend,
             capabilities="probed_at_start",

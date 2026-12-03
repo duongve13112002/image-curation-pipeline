@@ -155,12 +155,21 @@ class Storage:
         self._authority = authority
         if read_only:
             registry = CustodyRegistry(
-                backend, uuid.uuid4().hex, project_root, scratch_directory(project_root, settings)
+                backend,
+                uuid.uuid4().hex,
+                project_root,
+                scratch_directory(project_root, settings),
+                lease=settings.claim_lease_s,
             )
             registry.admit(reclaim=False)
         elif self._authority is None:
             self._authority = WriteAuthority(
-                backend, uuid.uuid4().hex, project_root, scratch.root, settings.map_timeout_s
+                backend,
+                uuid.uuid4().hex,
+                project_root,
+                scratch.root,
+                settings.map_timeout_s,
+                lease=settings.claim_lease_s,
             )
         writer_gate = self._authority.gate if self._authority is not None else None
         self.backend = backend
@@ -230,6 +239,7 @@ class Storage:
                 scratch.root,
                 settings.map_timeout_s,
                 worker_fence,
+                lease=settings.claim_lease_s,
             )
             authority.admit()
             authority.register_worker()

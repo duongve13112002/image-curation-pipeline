@@ -31,7 +31,7 @@ def test_claim_uses_issuer_fence_and_refuses_fenced_or_missing_gate(tmp_path: Pa
     store = Storage.open(settings_of(storage_values(tmp_path)), tmp_path, "issuer")
     try:
         owner = store.authority
-        observer = CustodyRegistry(store.backend, "b" * 32, tmp_path, tmp_path / "other")
+        observer = CustodyRegistry(store.backend, "b" * 32, tmp_path, tmp_path / "other", lease=3600)
         with owner.claim("prepare", "scores/example", "attempt"):
             observer.admit()
             owner.gate[0] = 1
@@ -47,7 +47,7 @@ def test_claim_uses_issuer_fence_and_refuses_fenced_or_missing_gate(tmp_path: Pa
 def test_live_fence_lookup_uses_issuer_scratch_on_both_backends(store: Storage, tmp_path: Path) -> None:
     from curation.storage.authority import CustodyRegistry
 
-    observer = CustodyRegistry(store.backend, "b" * 32, store.project_root, tmp_path / "observer")
+    observer = CustodyRegistry(store.backend, "b" * 32, store.project_root, tmp_path / "observer", lease=3600)
     with store.authority.claim("prepare", "scores/example", "attempt"):
         observer.admit()
 
@@ -223,7 +223,7 @@ def test_v3_forged_gate_and_changed_identity_are_refused(tmp_path: Path) -> None
     from curation.storage.authority import CustodyRegistry, new_gate_record
 
     store = Storage.open(settings_of(storage_values(tmp_path)), tmp_path, "binding")
-    observer = CustodyRegistry(store.backend, "b" * 32, tmp_path, tmp_path / "other")
+    observer = CustodyRegistry(store.backend, "b" * 32, tmp_path, tmp_path / "other", lease=3600)
     try:
         with store.authority.claim("prepare", "scores/example", "attempt"):
             row = next(observer.claims())[1]
@@ -308,7 +308,7 @@ finally:
         ready: queue.Queue[str] = queue.Queue()
         threading.Thread(target=lambda: ready.put(stdout.readline()), daemon=True).start()
         child_pid = int(ready.get(timeout=30).strip())
-        observer = CustodyRegistry(store.backend, "b" * 32, tmp_path, tmp_path / "other")
+        observer = CustodyRegistry(store.backend, "b" * 32, tmp_path, tmp_path / "other", lease=3600)
         row = next(row for _, row in observer.claims() if row.target == "scores/child")
         assert row.pid == child_pid and row.pid != row.gate_holder
         assert row.gate_holder == os.getpid() and observer._healthy(row)

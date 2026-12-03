@@ -44,7 +44,9 @@ PIN_CALIBRATOR_POSIX = "sha256:602fbad4f7b333bb1b8149b15e0e7dc99ddc535ac587a088f
 # hash and the FIT stage view; the same profile with only that key removed gives the old values (.tmp/T-KWREFIT/pins.py)
 # T-AF-15: the S4 reservation changes the full profile and S4 stage-input identities (merged on top of T-AF-06).
 # T-AF-19 (merged on top of T-AF-15): the confirmation reservation keys move both identities again.
-PIN_CONFIG_HASH = "sha256:7cde1a2d86bc81b56de5ce77a2aaba6af50fab77e58682ddbffc89005ab94977"
+# T-AF-02 (merged on top of T-AF-10): `storage.claim_lease_s` (an unhashed operational clock) moves the whole-profile
+# hash only; PIN_STAGE_INPUTS did not move.
+PIN_CONFIG_HASH = "sha256:af087cc6cec109625dfa2b3745164a63258ef435106d2bcca3927739efa1ba05"
 # T-AF-06: disabled context generator inputs no longer belong to S3.
 PIN_STAGE_INPUTS = (
     "sha256:8f779d2d27b9f60d680e3569406f8146312e7485c271379bdc7e48a08d1cf0e9"  # S8 workers excluded

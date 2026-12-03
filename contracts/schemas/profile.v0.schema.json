@@ -302,9 +302,21 @@
     "storage": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["map_timeout_s", "data_root", "backend", "object", "scratch", "read", "write", "posix", "capabilities"],
+      "required": [
+        "map_timeout_s",
+        "claim_lease_s",
+        "data_root",
+        "backend",
+        "object",
+        "scratch",
+        "read",
+        "write",
+        "posix",
+        "capabilities"
+      ],
       "properties": {
         "map_timeout_s": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"enum": ["deploy_required"]}]},
+        "claim_lease_s": {"anyOf": [{"type": "number", "exclusiveMinimum": 0}, {"enum": ["deploy_required"]}]},
         "data_root": {
           "anyOf": [
             {"type": "string", "minLength": 1, "x-curation-kind": "location_data"},

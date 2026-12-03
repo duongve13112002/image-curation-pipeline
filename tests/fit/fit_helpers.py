@@ -135,6 +135,7 @@ def fit_storage_values(root: Path) -> dict[str, Any]:
         "backend": "posix",
         "capabilities": "probed_at_start",
         "map_timeout_s": 30,
+        "claim_lease_s": 3600,
         "posix": {"replace_retries": {"max": 6, "backoff_s": 0.02}},  # item 8 values
         "scratch": {
             "tier": "node_local",

@@ -134,6 +134,9 @@ storage:
   # fixed deadline; a source step from its call; queued work from its admission, renewed by a same-pool worker start
   # or end only while still live), so the value is a whole-map measurement pending a per-unit one.
   map_timeout_s: 1.7
+  # F-068: wall-clock seconds from claim creation after which another host may recover a writer claim (PM decision
+  # pending user review: one dev value, no measurement). Same-host dead owners are recovered without waiting.
+  claim_lease_s: 3600
   data_root: data
   backend: posix
 

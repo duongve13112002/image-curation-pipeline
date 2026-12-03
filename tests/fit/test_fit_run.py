@@ -730,6 +730,7 @@ status: ready
 runtime: {{retry_limit: 1, teardown_timeout_s: 5}}
 storage:
   map_timeout_s: 30
+  claim_lease_s: 3600
   data_root: data
   backend: posix
   posix: {{replace_retries: {{max: 3, backoff_s: 0.0}}}}
