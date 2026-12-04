@@ -49,7 +49,7 @@ def test_review_note_and_concept_query_contract() -> None:
 
 
 def test_image_types_are_restricted() -> None:
-    import torch
+    torch = pytest.importorskip("torch")
 
     assert len(checked_images([Image.new("RGB", (2, 2)), torch.zeros((3, 2, 2), dtype=torch.uint8)])) == 2
     for image in ("https://example.invalid", np.zeros((3, 2, 2)), torch.zeros((3, 2, 2))):
@@ -58,7 +58,7 @@ def test_image_types_are_restricted() -> None:
 
 
 def test_text_double_preserves_eos() -> None:
-    import torch
+    torch = pytest.importorskip("torch")
 
     class TokenizerDouble:
         eos_token_id = 2
@@ -88,7 +88,7 @@ def test_text_double_preserves_eos() -> None:
 
 @pytest.mark.parametrize("stacked", [False, True])
 def test_vision_double_receives_uint8_and_returns_unit_vectors(stacked: bool) -> None:
-    import torch
+    torch = pytest.importorskip("torch")
 
     class ProcessorDouble:
         def __call__(self, images: Any) -> dict[str, Any]:
@@ -151,6 +151,8 @@ def test_artifact_metadata_is_required(key: str, value: Any) -> None:
 def test_backend_override_reaches_processor(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str, expected: bool
 ) -> None:
+    pytest.importorskip("torch")
+    pytest.importorskip("huggingface_hub")
     transformers = pytest.importorskip("transformers")
     from huggingface_hub import constants
     from transformers.utils import hub
@@ -293,6 +295,7 @@ def test_every_required_config_must_be_verified(tmp_path: Path, missing: str) ->
 
 
 def test_cache_refuses_nonempty_initializer_and_invalid_entries(tmp_path: Path) -> None:
+    pytest.importorskip("transformers")
     cache = tmp_path / "modules"
     root = cache / "transformers_modules"
     root.mkdir(parents=True)
@@ -308,6 +311,7 @@ def test_cache_refuses_nonempty_initializer_and_invalid_entries(tmp_path: Path) 
 
 
 def test_cache_refuses_link(tmp_path: Path) -> None:
+    pytest.importorskip("transformers")
     cache = tmp_path / "modules"
     cache.mkdir()
     target = tmp_path / "elsewhere"
@@ -321,6 +325,7 @@ def test_cache_refuses_link(tmp_path: Path) -> None:
 
 
 def test_cached_verified_bytes_are_preserved(tmp_path: Path) -> None:
+    pytest.importorskip("transformers")
     cache = tmp_path / "modules"
     source = tmp_path / "module.py"
     source.write_text("safe", encoding="utf-8")
@@ -332,6 +337,7 @@ def test_cached_verified_bytes_are_preserved(tmp_path: Path) -> None:
 
 
 def test_stale_imported_module_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("transformers")
     import sys
 
     source = tmp_path / "module.py"
@@ -392,6 +398,7 @@ def _worker_cache_probe(root: str, result: Any, barrier: Any) -> None:
 
 
 def test_two_spawned_workers_share_prepopulated_verified_modules(tmp_path: Path) -> None:
+    pytest.importorskip("transformers")
     import multiprocessing
 
     from curation.gpu_pass.adapters.mistral_embedding import populate_module_cache
@@ -436,6 +443,7 @@ def test_two_spawned_workers_share_prepopulated_verified_modules(tmp_path: Path)
 
 
 def test_prepopulated_cache_refuses_missing_or_modified_source(tmp_path: Path) -> None:
+    pytest.importorskip("transformers")
     from curation.gpu_pass.adapters.mistral_embedding import _verify_populated_cache, populate_module_cache
 
     model = tmp_path / "model"
@@ -465,6 +473,7 @@ def test_planted_cache_is_refused_before_transformers_copy(
 ) -> None:
     import os
 
+    pytest.importorskip("transformers")
     from transformers import dynamic_module_utils as dmu
 
     cache = tmp_path / "modules"
@@ -510,6 +519,8 @@ def test_modules_outside_home_refused(tmp_path: Path, monkeypatch: pytest.Monkey
 def test_import_time_offline_guards_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, guard: str
 ) -> None:
+    pytest.importorskip("huggingface_hub")
+    pytest.importorskip("transformers")
     from huggingface_hub import constants
     from transformers.utils import hub
 
@@ -644,9 +655,10 @@ def peak_rss_bytes() -> int:
 def test_cpu_live_mistral_smoke() -> None:
     import os
     import time
+    from importlib import import_module
     from uuid import uuid4
 
-    import torch
+    torch = pytest.importorskip("torch")
 
     import curation
     from curation.gpu_pass.adapters.mistral_embedding import (
@@ -662,7 +674,11 @@ def test_cpu_live_mistral_smoke() -> None:
     if not (root / "models/mistral-multimodal-embed-1b/model.safetensors").is_file():
         pytest.skip("local Mistral model directory is absent")
     import cv2
-    import torchvision  # type: ignore[import-untyped]
+
+    pytest.importorskip("torchvision")
+    pytest.importorskip("transformers")
+    pytest.importorskip("huggingface_hub")
+    torchvision = import_module("torchvision")
 
     assert cv2.__version__ and torchvision.__version__
     raw = entry()

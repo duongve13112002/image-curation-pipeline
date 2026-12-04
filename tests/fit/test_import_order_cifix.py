@@ -7,6 +7,15 @@ from pathlib import Path
 
 import pytest
 
+import curation
+
+
+def _child_env() -> dict[str, str]:
+    env = os.environ.copy()
+    src = str(Path(curation.__file__).resolve().parent.parent)
+    env["PYTHONPATH"] = os.pathsep.join(p for p in (src, env.get("PYTHONPATH", "")) if p)
+    return env
+
 
 @pytest.mark.parametrize(
     "module",
@@ -19,10 +28,8 @@ import pytest
         "curation.fit",
     ],
 )
-def test_fresh_import_order(module: str) -> None:
-    src = Path(__file__).resolve().parents[2] / "src"
-    env = os.environ.copy()
-    env["PYTHONPATH"] = os.pathsep.join((str(src), env.get("PYTHONPATH", "")))
+def test_fresh_import_order(module: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("PYTHONPATH", raising=False)
     script = (
         "import importlib; "
         f"importlib.import_module({module!r}); "
@@ -32,7 +39,7 @@ def test_fresh_import_order(module: str) -> None:
     )
     result = subprocess.run(
         [sys.executable, "-X", "faulthandler", "-c", script],
-        env=env,
+        env=_child_env(),
         capture_output=True,
         text=True,
         timeout=60,
@@ -41,7 +48,8 @@ def test_fresh_import_order(module: str) -> None:
     assert result.returncode == 0, result.stderr
 
 
-def test_lazy_public_api_discovery() -> None:
+def test_lazy_public_api_discovery(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("PYTHONPATH", raising=False)
     script = (
         "import curation.fit as fit; "
         "names = {'RunReport', 'run_experiments', 'run_fit'}; "
@@ -51,6 +59,7 @@ def test_lazy_public_api_discovery() -> None:
     )
     result = subprocess.run(
         [sys.executable, "-X", "faulthandler", "-c", script],
+        env=_child_env(),
         capture_output=True,
         text=True,
         timeout=60,

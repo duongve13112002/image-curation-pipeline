@@ -136,7 +136,10 @@ def test_g4_prefetcher_exit_is_bounded_by_its_teardown_budget() -> None:
     from curation.gpu_pass.shard import Prefetcher
 
     release = threading.Event()
-    prefetcher = Prefetcher([], [], 1, 1, 1, teardown_s=SECONDS)
+    settings = SimpleNamespace(teardown_timeout_s=SECONDS, max_image_pixels=100)  # labelled settings double
+    prefetcher = Prefetcher(
+        [], [], 1, 1, 1, teardown_s=settings.teardown_timeout_s, max_pixels=settings.max_image_pixels
+    )
     prefetcher._thread = threading.Thread(target=release.wait, daemon=True)  # TEST DOUBLE: a stuck chunk read
     start = time.monotonic()
     try:

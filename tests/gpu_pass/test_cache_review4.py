@@ -97,6 +97,7 @@ def test_worker_keeps_parent_cache_on_failure(tmp_path: Path, monkeypatch: pytes
 
 
 def test_foreign_transformers_parent_package_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("transformers")
     foreign = tmp_path / "foreign"
     foreign.mkdir()
     init = foreign / "__init__.py"

@@ -33,8 +33,9 @@ RUN_ID = "pin-run"
 # T-AF-18 (F-036 / RV1-02..04): `probe_fit.json` adds `origin`, `profile_config_hash`, `labels_sha256`,
 # `embedding_model` and canonical `sha256`; `probe_overlay.yaml` emits the anchor-free `fitted` provenance block
 # and evidence sha256 header. `PIN_CALIBRATOR_POSIX`, `PIN_CONFIG_HASH`, and `PIN_STAGE_INPUTS` did not move.
-PIN_FIT_JSON = "sha256:bb744663699b2311d9672723c119904e2c1aa9b15b9a524574ce0b6f31be584d"
-PIN_OVERLAY = "sha256:c4eeb947a42c12a0856ce6b92530ecbca59690e945905884612b15993cd67620"
+# Clipstral (890d6ed1) adds profile model entries; T-AF-18 binds the report to that profile hash.
+PIN_FIT_JSON = "sha256:ca20ea053ad5a3cf7b9b7aed619382cf2c69bb0a54b7cd5d21708ecaac56de02"
+PIN_OVERLAY = "sha256:3bd70dfb62c151766a8ff5fef3f51d8d964bb433d4dae79e02591c0610fc51d3"
 PIN_CALIBRATOR_POSIX = "sha256:602fbad4f7b333bb1b8149b15e0e7dc99ddc535ac587a088f67132b8b62b32ad"
 # re-measured after the merge of main `6e04c563`. The d000ed3a values were `04a9de4c...` and `e84a893b...`. The same
 # probe-on profile with main's identity changes undone (T-VLMCAL keys removed, decision 480 credential name restored)
@@ -50,10 +51,10 @@ PIN_CALIBRATOR_POSIX = "sha256:602fbad4f7b333bb1b8149b15e0e7dc99ddc535ac587a088f
 # T-AF-02 (merged on top of T-AF-10): `storage.claim_lease_s` (an unhashed operational clock) moves the whole-profile
 # hash only; PIN_STAGE_INPUTS did not move.
 # T-AF-08 (merged on top of T-AF-02): the example doubt action and representative priority move both identities.
-PIN_CONFIG_HASH = "sha256:8996d31df61da8763098ab75101d7e52a39aa34bca3166bc5a3d09650029cf77"
+PIN_CONFIG_HASH = "sha256:3f50b3257630d30e66036c8acdacc24d3ea0f136129c6d9a7736fee3f844dbd4"
 # T-AF-06: disabled context generator inputs no longer belong to S3.
 PIN_STAGE_INPUTS = (
-    "sha256:f462e5e02799690aaa44473b243588e81ae610887529820e15db1ad2f2f0c24e"  # T-AF-08 doubt action
+    "sha256:4e3346521385d970a7a0ef406bfc8ee0078a55d4d3f8962895813d59dd0c8dc3"  # T-AF-14 S2 pixel limit
 )
 
 
@@ -127,7 +128,7 @@ def run_legacy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, config: Config) 
 def posix_calibrator(data: bytes) -> bytes:
     """The calibrator bytes as written, with only the report path in posix form and the inner sha256 recomputed by the
     writer's own rule (`body_sha256`); the written body must verify first."""
-    from curation.probe.calibrator import body_sha256
+    from curation.router.artifact import body_sha256
 
     doc = json.loads(data)
     assert doc["sha256"] == body_sha256(doc)
