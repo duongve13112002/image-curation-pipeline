@@ -148,6 +148,13 @@ class Build:
             return subprocess.CompletedProcess(argv, 0, f"codex-cli {tested}\n", "")
 
         monkeypatch.setattr(ab, "CODEX_VERSION_RUNNER", version_double, raising=False)
+
+        def smoke_double(backend: Any, cfg: Any, worker: Any, name: str, why: str) -> None:
+            """TEST DOUBLE of `cli_worker.run_smoke` (T-AGYFIX): a fixture never starts the live smoke; it refuses
+            with the drift reason, as a failed smoke would."""
+            raise SystemExit(f"TEST DOUBLE smoke refused: {why}")
+
+        monkeypatch.setattr(cw, "run_smoke", smoke_double, raising=False)
         if hasattr(ab, "turn_gate"):  # absent on older bytes (red runs)
             # TEST SEAM: POSIX hosts run the doubles as if containment were verified (labelled; never live)
             monkeypatch.setattr(ab, "CONTAINED_PLATFORMS", (sys.platform,))

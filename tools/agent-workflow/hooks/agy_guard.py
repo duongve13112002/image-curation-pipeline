@@ -169,6 +169,10 @@ INPUT_OPTIONAL = frozenset(
 # - 1.5.23 (T-AGYVER6 round 7): the captured key set equals the 1.5.22 row exactly (job A, `capture` under no row:
 #   pre extra `rootConversationId`, post extra `error`, `result`, `rootConversationId`; no other key); a separate row,
 #   never an alias, so a later version still needs its own measurement.
+# - 1.5.24 (T-AGYFIX): the automatic adoption of 2026-12-04T06:29Z (decision 687, `.tmp/agy-adopt/clipr3-1796365620/`)
+#   measured `capture` against the 1.5.23 row with `diffs: []`, `unmeasured: []`, no denied tool run, and `hookfail`
+#   exit and timeout passing; the adoption entry's keys equal the 1.5.23 row exactly. A separate row, never an alias.
+#   PM decision pending user review; evidence copies with sha256: `runs/agy-adopt-1.5.24/` (fix round 1 F5).
 HOOK_INPUT_EXTRA: dict[str, dict[str, frozenset[str]]] = {
     "1.5.20": {"pre": frozenset(), "post": frozenset({"error"})},
     "1.5.22": {
@@ -176,6 +180,10 @@ HOOK_INPUT_EXTRA: dict[str, dict[str, frozenset[str]]] = {
         "post": frozenset({"error", "result", "rootConversationId"}),
     },
     "1.5.23": {
+        "pre": frozenset({"rootConversationId"}),
+        "post": frozenset({"error", "result", "rootConversationId"}),
+    },
+    "1.5.24": {
         "pre": frozenset({"rootConversationId"}),
         "post": frozenset({"error", "result", "rootConversationId"}),
     },

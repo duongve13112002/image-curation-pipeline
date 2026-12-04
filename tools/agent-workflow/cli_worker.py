@@ -3090,6 +3090,76 @@ def run_adoption(
     print(tail, file=sys.stderr)
 
 
+def run_smoke(
+    backend: Any,
+    cfg: dict[str, Any],
+    worker: dict[str, Any],
+    name: str,
+    why: str,
+    runner: Any = None,
+) -> None:
+    """T-AGYFIX: run `agy_probe.py smoke` for the worker's role (the live-matrix record drifted only by the agy
+    version, binary, pins or a bound tool file), contained and bounded by `agy.adopt_timeout_seconds`. Returns when
+    every smoke case passed; a failed case, a failure or the timeout raises SystemExit naming it, so the turn is
+    refused. `runner` is a test seam (default: the contained `query_runner`)."""
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    role = worker["agy"]["role"]
+    argv = [
+        sys.executable,
+        "-B",
+        "-I",
+        str(Path(__file__).resolve().parent / "agy_probe.py"),
+        "smoke",
+        "--dir",
+        str(ROOT / ".tmp" / "agy-smoke" / f"{name}-{stamp}"),
+        "--evidence",
+        str(ROOT / backend.EVIDENCE_DIR / "agy-smoke" / f"{role}-{name}-{stamp}"),
+        "--workspace",
+        str(worker["agy"]["workspace"]),
+        "--role",
+        role,
+        "--config",
+        str(worker["agy"]["config_path"]),
+    ]
+    run = runner if runner is not None else backend.query_runner(JOBS)
+    print(f"agy matrix record drifted ({why}): running the smoke (T-AGYFIX) ...", file=sys.stderr)
+    try:
+        done = run(argv, cwd=str(ROOT), env=dict(os.environ), timeout=cfg["adopt_timeout_seconds"])
+    except subprocess.TimeoutExpired:
+        raise SystemExit(
+            f"agy smoke timed out after {cfg['adopt_timeout_seconds']} s (agy.adopt_timeout_seconds): the turn is "
+            "refused"
+        ) from None
+    tail = (done.stdout or "")[-1500:]
+    if done.returncode != 0:
+        raise SystemExit(f"agy smoke refused (exit {done.returncode}):\n{tail}")
+    print(tail, file=sys.stderr)
+
+
+def agy_record_gate(
+    backend: Any,
+    cfg: dict[str, Any],
+    worker: dict[str, Any],
+    name: str,
+    check: Any,
+    smoke: Callable[..., None] | None = None,
+) -> None:
+    """`turn_gate`, and on a drifted record without a current smoke (`SmokeNeeded`, T-AGYFIX): the version gate first
+    (an unadopted version is adopted or refused, decision 687), the smoke, then `turn_gate` once more; its refusal
+    (a failed smoke case included) refuses the turn. A read-only role returns from `turn_gate` before any record
+    check, so a review turn never runs a smoke."""
+    try:
+        backend.turn_gate(ROOT, cfg, worker, backend.query_runner(JOBS), check=check)
+        return
+    except backend.SmokeNeeded as need:
+        why = str(need)
+    env = backend.child_env(os.environ, cfg["env_allow"], Path(worker["agy"]["workspace"]))
+    agy_version_gate(backend, cfg, worker, name, env)
+    # looked up at call time (None = `run_smoke`), so a labelled test double replaces it module-wide
+    (smoke or run_smoke)(backend, cfg, worker, name, why)
+    backend.turn_gate(ROOT, cfg, worker, backend.query_runner(JOBS), check=check)
+
+
 def agy_version_gate(
     backend: Any,
     cfg: dict[str, Any],
@@ -3186,13 +3256,8 @@ def agy_gates(a: argparse.Namespace, agy_start: dict[str, Any] | None) -> dict[s
     )
     try:
         # every version query runs contained (code review 1 F6); its capture files live under the jobs folder
-        backend.turn_gate(
-            ROOT,
-            cfg,
-            worker,
-            backend.query_runner(JOBS),
-            check=matrix_gate_check(a.name, worker, backend),
-        )
+        # T-AGYFIX: a record drifted only by a version bump or a tooling edit is re-bound by the smoke first
+        agy_record_gate(backend, cfg, worker, a.name, matrix_gate_check(a.name, worker, backend))
         # code review 2 (P3): the turn's pinned env, workspace PATH items dropped
         env = backend.child_env(os.environ, cfg["env_allow"], Path(worker["agy"]["workspace"]))
         cfg = agy_version_gate(backend, cfg, worker, a.name, env)

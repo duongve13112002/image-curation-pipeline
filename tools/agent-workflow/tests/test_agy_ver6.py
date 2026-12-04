@@ -49,7 +49,9 @@ def test_tracked_pin_matches_the_agent_registry_and_lists_no_unlisted_model() ->
     `capture-tools --default-agent`); the models `agy models` stopped listing on 1.5.22 (gemini-4-argon-*,
     measured twice) are not allowed."""
     cfg = ab.load_agy_config()
-    assert cfg["tested_version"] == "1.5.23"
+    # T-AGYFIX: raised to 1.5.24 on the automatic adoption's measured equality; the M0 record is still the 1.5.23
+    # measurement (custom-agent probe modes only; M0 on 1.5.24 is a PM run-guide step)
+    assert cfg["tested_version"] == "1.5.24"
     assert ab.AGENT_REGISTRY["agy_version"] == "1.5.23"  # rebound in round 8 (live M0 on 1.5.23)
     assert not [m for m in cfg["allowed_models"] if m.startswith("gemini-4-argon-")]
 

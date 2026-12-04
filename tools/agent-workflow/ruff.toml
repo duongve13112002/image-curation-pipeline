@@ -18,6 +18,7 @@ extend-ignore = ["E501"]
 known-first-party = [
     "agy_backend",
     "agy_contain",
+    "agy_matrix",
     "agy_pins",
     "agy_probe",
     "agy_purge",

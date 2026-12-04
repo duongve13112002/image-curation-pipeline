@@ -145,6 +145,8 @@ AGY_KEYS = {
     "adopt_model",
     "adopt_probe_minutes",
     "adopt_timeout_seconds",
+    # T-AGYFIX: the smoke that re-binds a drifted matrix record (version bump or tooling edit)
+    "smoke_record",
 }
 ADOPTION_SCHEMA = 1  # protocol-bound: the adoption record's shape version
 # protocol-bound: the hookfail kinds a version adoption re-measures (the fail-closed contract of a broken hook)
@@ -466,6 +468,9 @@ BOOTSTRAP_LOG = "gate.jsonl"
 # artifact-bound digest markers (R4-1, R4-5): the prefix's filesystem item, and every sibling worktree's `.secrets`
 FILESYSTEM_MARK = "<filesystem-table>"
 SIBLING_MARK = "<worktrees>/*/.secrets"
+# protocol-bound: the per-turn words of the hook command in the policy digest (T-AGYFIX fix round 1 F1)
+INTERPRETER_MARK = "<interpreter>"
+POLICY_MARK = "<policy-file>"
 # artifact-bound (T-AGYBUILD2 D1''): the executables the host starts before any sandbox, each pinned by the PM in
 # `agy.pins_file`: the interpreter of the limiter and the hook, the outer Codex, and agy
 PINS_KEYS = frozenset({"interpreter", "codex", "agy"})
@@ -1275,6 +1280,8 @@ def launch_form(cfg: dict[str, Any], root: Path, cx: dict[str, Any], wt: Path) -
     return {
         "prefix": sandbox_prefix(cx, wt),
         "interpreter": pins["interpreter"],
+        # T-AGYFIX: the Codex pin entry, so the policy digest binds the pins the test launch uses (not the agy pin)
+        "codex_pin": pins["codex"],
         "pins_sha256": digest,
         "codex": _codex_binding(cfg, root, cx),
     }
@@ -1338,6 +1345,10 @@ def policy_sha256(
     ]
     sandbox = {k: cx[k] for k in keys}
     sandbox["deny"] = [SIBLING_MARK if os.path.normcase(d) in siblings else d for d in cx["deny"]]
+    guard_static = static_guard_policy(worker, root, cfg, environ)
+    # the user profile entry of `egress_paths` is one marker, so the digest is the same for every host user
+    profile_root = str(user_profile_root(os.environ))
+    profile_mark = f"<{USER_PROFILE_MARK[1:]}>"
     data = {
         "role": ag["role"],
         "tools": ag["tools"],
@@ -1345,7 +1356,11 @@ def policy_sha256(
         "grants": grants_of(ag),
         "session": session,
         "agy_env": child_env(environ, cfg["env_allow"]),
-        "launch": {**launch, "prefix": prefix},
+        # T-AGYFIX: the interpreter and Codex pin entries, not the whole pins file hash: an agy auto-update rewrites
+        # only the agy pin, which the live-matrix record binds itself (`pins_sha256`, `agy_sha256`; a smoke may
+        # re-bind it), so the effective policy of the test launch stays the same digest. `recheck_launch` still
+        # compares the whole pins file hash before every test step.
+        "launch": {**{k: v for k, v in launch.items() if k != "pins_sha256"}, "prefix": prefix},
         "filesystem": rows,
         "sandbox": sandbox,
         "codex_env": {k: v for k, v in environ.items() if k.upper() in allowed},
@@ -1356,6 +1371,22 @@ def policy_sha256(
         },
         # T-AGYDENY (decision 593): the per-turn write grant is part of what a command may do
         "acl_grant": cfg["command_acl_grant"],
+        # T-AGYFIX fix round 1 F1: the hook declaration (matcher, events, flags, timeout; the interpreter is
+        # `launch.interpreter`) and the static guard-policy fields as the turn writes them, host inputs included
+        # (PATHEXT, egress paths). Fix round 2: `agy_backend.py` is frozen, so its source (`verify`, the smoke's
+        # frozen set and cases, formerly the `code` field) is bound by the file hash and no longer hashed here
+        "hooks": hooks_document(
+            INTERPRETER_MARK,
+            GUARD.relative_to(HERE).as_posix(),
+            POLICY_MARK,
+            cfg["hook_timeout_seconds"],
+        ),
+        "guard_policy": {
+            **guard_static,
+            "egress_paths": [
+                profile_mark if p == profile_root else p for p in guard_static["egress_paths"]
+            ],
+        },
     }
     flags = re.IGNORECASE if os.name == "nt" else 0
     subs: list[tuple[re.Pattern[str], str]] = []
@@ -1460,12 +1491,16 @@ def check_matrix_record(
     worker: dict[str, Any],
     runner: Any = subprocess.run,
     environ: Any = os.environ,
+    drift: list[str] | None = None,
 ) -> str:
     """Returns the effective-policy digest (R3-2). Refuse a file-editing agy turn unless the PM's live-matrix record (`agy.matrix_record`, F1, R2-1, R2-2) lies
     in PM custody (outside the workspace after resolving links; a plain single-link file) and binds the current tool
     files, the loaded profile, the installed agy binary and `--version`, this host, the Codex executable, config and
     role of the test sandbox, and the worker's role; and holds every required case exactly once, each passed with
-    an evidence file under `runs/` whose sha256 matches."""
+    an evidence file under `runs/` whose sha256 matches.
+    T-AGYFIX: with a `drift` list, a mismatch of the drift class only (a bound tool file outside SMOKE_FROZEN, the agy
+    version, the agy binary, the pins file) is appended to it instead of refused; every other check stays exact, and
+    the caller (`check_turn_record`) then needs a smoke that binds the current state."""
     ag = worker["agy"]
     ws = Path(ag["workspace"])
     path = root.joinpath(*cfg["matrix_record"].split("/"))
@@ -1486,15 +1521,30 @@ def check_matrix_record(
     if not isinstance(hashes, dict) or set(hashes) != set(current):
         stale(f"agy.matrix_record.tool_sha256: exactly {sorted(current)}")
     changed = sorted(k for k, h in current.items() if hashes[k] != h)
+    frozen = sorted(set(changed) & SMOKE_FROZEN)
+    if changed and (drift is None or frozen):
+        hint = (
+            f" ({frozen}: full matrix required, a smoke never re-binds them)"
+            if drift is not None
+            else ""
+        )
+        stale(f"agy.matrix_record: {changed} changed since the live matrix; rerun it{hint}")
+
+    def drifted(message: str) -> None:
+        if drift is None:
+            stale(message)
+        else:
+            drift.append(message)
+
     if changed:
-        stale(f"agy.matrix_record: {changed} changed since the live matrix; rerun it")
+        drifted(f"agy.matrix_record: bound files {changed} changed since the live matrix")
     pins_digest, version = matrix_environment(root, cfg, worker, runner, environ)
     if data["pins_sha256"] != pins_digest:
-        stale("agy.matrix_record: the pins file differs from the measured one; rerun the matrix")
+        drifted("agy.matrix_record: the pins file differs from the measured one; rerun the matrix")
     if data["agy_sha256"] != _sha256(Path(ag["exe"])):
-        stale("agy.matrix_record: the agy binary differs from the measured one")
+        drifted("agy.matrix_record: the agy binary differs from the measured one")
     if version != data["agy_version"]:
-        stale("agy.matrix_record: the installed agy --version differs from the recorded one")
+        drifted("agy.matrix_record: the installed agy --version differs from the recorded one")
     if data["host"] != host_identity():
         stale("agy.matrix_record: measured on another host or platform")
     codex_id, digest = gate_snapshot(cfg, root, worker, environ)
@@ -1586,6 +1636,213 @@ def _stale_if_missing(path: Path, owner: str) -> None:
     """A missing record or evidence file is "no passing record"; any other custody failure stays a refusal."""
     if not os.path.lexists(path):
         stale(f"{owner} {path}: missing")
+
+
+# ---- T-AGYFIX: the smoke that re-binds a drifted live-matrix record (agy version bump or tooling edit) ----
+# safety-bound: bound files a smoke never re-binds; a change to any needs the full live matrix (no subset of cases
+# covers them). The guard holds the deny table and the profile is the policy. T-AGYFIX fix round 2 (PM decision
+# pending user review): a hand-picked list of `agy_backend.py` functions kept missing members that change what a tool
+# may read or write (`build_command`, `session_settings`, the `verify` helpers, `prepare_turn`), so the whole backend
+# is frozen, with the modules that shape the test sandbox an agy `run_command` runs in: `codex_backend.py` (sandbox
+# prefix, permission overrides, protected roots, environment allowlist, link refusal), its loads `codex_hooks.py`
+# (the test sandbox's hook policy) and `fs_links.py` (link detection), and `test_slot.py` (the `@test_slot` launcher
+# of a prefixed command). An agy version, binary or pins change, or an edit elsewhere, stays smoke-rebindable
+SMOKE_FROZEN = frozenset(
+    {
+        "hooks/agy_guard.py",
+        "agy_profiles.json",
+        "agy_backend.py",
+        "codex_backend.py",
+        "codex_hooks.py",
+        "fs_links.py",
+        "test_slot.py",
+    }
+)
+# artifact-bound: the live smoke cases (`agy_probe.py smoke`): the hook envelope of the installed agy (capture), the
+# real guard through the real turn machinery (`guarded`), one write turn in the gated role's shape (`dev-write`)
+SMOKE_CASES = ("S-envelope", "S-guard", "S-dev-write")
+SMOKE_SCHEMA = 1  # protocol-bound: the smoke record's shape version
+SMOKE_BINDING_KEYS = (
+    "base_record_sha256",
+    "tool_sha256",
+    "agy_version",
+    "agy_sha256",
+    "pins_sha256",
+    "policy_sha256",
+)
+SMOKE_ENTRY_KEYS = frozenset({*SMOKE_BINDING_KEYS, "cases", "smoked_at"})
+SMOKE_CASE_KEYS = frozenset({"id", "result", "evidence", "evidence_sha256"})
+
+
+class SmokeNeeded(RecordStale):
+    """The live-matrix record passes except for drift a smoke may re-bind, and no smoke binds the current state:
+    `cli_worker` runs the smoke, then the gate once more."""
+
+
+class SmokeFailed(RecordStale):
+    """A smoke bound to the current state recorded a case that did not pass: refused, naming the case, until the
+    bound state changes or the PM reruns the smoke (a failing smoke is never re-run on every turn)."""
+
+
+def smoke_path(cfg: dict[str, Any], root: Path) -> Path:
+    return root.joinpath(*cfg["smoke_record"].split("/"))
+
+
+def smoke_binding(
+    root: Path, cfg: dict[str, Any], worker: dict[str, Any], runner: Any, environ: Any
+) -> dict[str, Any]:
+    """The current state a smoke binds, from the gate's own functions (never retyped): the matrix record bytes, the
+    bound file hashes, `agy --version`, the agy binary, the pins file and the role's effective-policy digest."""
+    record = root.joinpath(*cfg["matrix_record"].split("/"))
+    pins_digest, version = matrix_environment(root, cfg, worker, runner, environ)
+    return {
+        "base_record_sha256": _sha256(record),
+        "tool_sha256": tool_hashes(worker),
+        "agy_version": version,
+        "agy_sha256": _sha256(Path(worker["agy"]["exe"])),
+        "pins_sha256": pins_digest,
+        "policy_sha256": gate_snapshot(cfg, root, worker, environ)[1],
+    }
+
+
+def smoke_digest(entries: dict[str, Any]) -> str:
+    canon = json.dumps(entries, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(canon.encode("ascii")).hexdigest()
+
+
+def validate_smoke_entry(entry: Any, role: str) -> dict[str, Any]:
+    owner = f"agy.smoke_record entries[{role!r}]"
+    if not isinstance(entry, dict) or set(entry) != SMOKE_ENTRY_KEYS:
+        refuse(f"{owner}: exactly {sorted(SMOKE_ENTRY_KEYS)}")
+    cases = entry["cases"]
+    if not isinstance(cases, list) or not all(
+        isinstance(c, dict)
+        and set(c) == SMOKE_CASE_KEYS
+        and all(isinstance(c[k], str) for k in SMOKE_CASE_KEYS)
+        for c in cases
+    ):
+        refuse(f"{owner}.cases: rows of exactly {sorted(SMOKE_CASE_KEYS)}, string values")
+    if not isinstance(entry["tool_sha256"], dict) or not isinstance(entry["smoked_at"], str):
+        refuse(f"{owner}: tool_sha256 is a map and smoked_at a time string")
+    return dict(entry)
+
+
+def load_smoke(cfg: dict[str, Any], root: Path, ws: Path) -> dict[str, dict[str, Any]]:
+    """The smoke entries per role of `agy.smoke_record` (PM custody like the adoption record: no link component,
+    outside the workspace, a plain single-link file, strict JSON, digest verified). Absent = no entry."""
+    path = smoke_path(cfg, root)
+    codex().refuse_link_components(path)
+    outside_worktree(path, ws, "agy.smoke_record")
+    if _absent(path, "agy.smoke_record"):
+        return {}
+    _plain_file(path, "agy.smoke_record")
+    try:
+        data = guard().strict_json(path.read_bytes())
+    except guard().Denied as exc:
+        refuse(f"agy.smoke_record {path}: not strict JSON ({exc})")
+    if (
+        not isinstance(data, dict)
+        or set(data) != {"schema", "entries", "record_sha256"}
+        or data["schema"] != SMOKE_SCHEMA
+        or not isinstance(data["entries"], dict)
+    ):
+        refuse(f"agy.smoke_record {path}: unexpected shape")
+    entries = {str(r): validate_smoke_entry(e, str(r)) for r, e in data["entries"].items()}
+    if data["record_sha256"] != smoke_digest(entries):
+        refuse(f"agy.smoke_record {path}: record_sha256 does not match the entries (edited?)")
+    return entries
+
+
+def write_smoke(
+    cfg: dict[str, Any], root: Path, ws: Path, role: str, entry: dict[str, Any]
+) -> None:
+    """Set the entry of `role` (read back verified first), atomically: an exclusive temporary file, then
+    `os.replace` (an interrupted write leaves the old record)."""
+    entries = load_smoke(cfg, root, ws)
+    entries[role] = validate_smoke_entry(entry, role)
+    path = smoke_path(cfg, root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    codex().refuse_link_components(path)
+    body = {"schema": SMOKE_SCHEMA, "entries": entries, "record_sha256": smoke_digest(entries)}
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            out.write(json.dumps(body, indent=1, sort_keys=True).encode("utf-8") + b"\n")
+        os.replace(tmp, path)
+    finally:
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
+
+
+def evidence_file(root: Path, evidence: str, owner: str) -> Path:
+    """A case's evidence path: under `runs/`, plain parts, no link component, an existing plain file."""
+    parts = [p for p in re.split(r"[\\/]", evidence) if p]
+    plain = all(p not in (".", "..") and ":" not in p for p in parts)
+    if len(parts) < 2 or parts[0] != EVIDENCE_DIR or not plain:
+        stale(f"{owner}: evidence not under {EVIDENCE_DIR}/")
+    file = root.joinpath(*parts)
+    codex().refuse_link_components(file)
+    _stale_if_missing(file, owner)
+    _plain_file(file, owner)
+    return file
+
+
+def check_smoke(
+    root: Path,
+    cfg: dict[str, Any],
+    worker: dict[str, Any],
+    runner: Any,
+    environ: Any,
+    drift: list[str],
+) -> None:
+    """The smoke entry of the worker's role must bind the current state exactly (`smoke_binding`) and hold every
+    SMOKE_CASES id once, each `pass` with evidence whose sha256 matches. Missing or not current: SmokeNeeded; a case
+    that did not pass: SmokeFailed naming it."""
+    role = worker["agy"]["role"]
+    entry = load_smoke(cfg, root, Path(worker["agy"]["workspace"])).get(role)
+    why = "; ".join(drift)
+    if entry is None:
+        raise SmokeNeeded(
+            f"agy config refused: {why}; no smoke for role {role!r} (agy_probe.py smoke)"
+        )
+    now = smoke_binding(root, cfg, worker, runner, environ)
+    moved = [k for k in SMOKE_BINDING_KEYS if entry[k] != now[k]]
+    if moved:
+        raise SmokeNeeded(
+            f"agy config refused: {why}; the smoke of role {role!r} binds another {moved} (agy_probe.py smoke)"
+        )
+    ids = [c["id"] for c in entry["cases"]]
+    if sorted(ids) != sorted(SMOKE_CASES):
+        raise SmokeNeeded(
+            f"agy config refused: smoke cases {sorted(ids)} are not {sorted(SMOKE_CASES)}"
+        )
+    for case in entry["cases"]:
+        owner = f"agy.smoke_record case {case['id']!r}"
+        file = evidence_file(root, case["evidence"], owner)
+        if case["evidence_sha256"] != _sha256(file):
+            raise SmokeNeeded(f"agy config refused: {owner}: evidence changed since the smoke")
+        if case["result"] != RESULT_PASS:
+            raise SmokeFailed(
+                f"agy config refused: smoke case {case['id']} {case['result']} on agy {entry['agy_version']} "
+                f"(evidence {case['evidence']}): {why}; fix it, then rerun the smoke or the full live matrix"
+            )
+
+
+def check_turn_record(
+    root: Path,
+    cfg: dict[str, Any],
+    worker: dict[str, Any],
+    runner: Any = subprocess.run,
+    environ: Any = os.environ,
+) -> str:
+    """The record check of `turn_gate` (T-AGYFIX): the live-matrix record exactly, or the record passing except for
+    drift a smoke may re-bind (`check_matrix_record(drift=...)`) plus a smoke bound to the current state."""
+    drift: list[str] = []
+    digest = check_matrix_record(root, cfg, worker, runner, environ, drift=drift)
+    if drift:
+        check_smoke(root, cfg, worker, runner, environ, drift)
+    return digest
 
 
 def matrix_environment(
@@ -1692,7 +1949,8 @@ def bootstrap_check(name: str, argv: list[str], log: Path) -> Any:
         # review 4 agy P3-1: the pins, the agy pin and its `--version` query hold even with no record at all
         matrix_environment(root, cfg, worker, runner, environ)
         try:
-            check_matrix_record(root, cfg, worker, runner, environ)
+            # T-AGYFIX: a record re-bound by a current smoke passes too (then the bootstrap is refused)
+            check_turn_record(root, cfg, worker, runner, environ)
         except RecordStale:
             pass  # no passing record: the bootstrap is what produces it; any other refusal propagates
         else:
@@ -1736,7 +1994,8 @@ def turn_gate(
     (re-review N1): its command runs workspace code in agy's terminal, bounded only by agy's sandbox, so the record
     must hold CONTAINMENT_CASES. Returns the effective-policy digest; None for a read-only role without a prefix.
     `check` (a matrix-bootstrap turn: `bootstrap_check`) replaces only the record check; None is the record check."""
-    record_check = check_matrix_record if check is None else check
+    # T-AGYFIX: the default record check accepts a drifted record re-bound by a current smoke (`check_turn_record`)
+    record_check = check_turn_record if check is None else check
     ag = worker["agy"]
     if getattr(check, "matrix_bootstrap", False):
         # round 7: a bootstrap turn of a role that needs no record would skip `check` below; the list still binds it
@@ -1881,6 +2140,8 @@ def load_agy_config(path: Path | None = None) -> dict[str, Any]:
     cfg["adopt_timeout_seconds"] = _int(
         "agy.adopt_timeout_seconds", agy["adopt_timeout_seconds"], 60, 14400
     )
+    # T-AGYFIX: where the smoke re-binding of a drifted matrix record is recorded (PM-owned); no default
+    cfg["smoke_record"] = validate_check_dir(agy["smoke_record"], "agy.smoke_record")
     terminal = agy["terminal_settings"]
     if (
         not isinstance(terminal, dict)
@@ -2749,7 +3010,14 @@ def preflight(
         raise SystemExit("agy workspace must not contain the job state directory")
     owned = [
         root.joinpath(*cfg[k].split("/"))
-        for k in ("matrix_record", "check_dir", "pins_file", "acl_record_dir", "adoption_record")
+        for k in (
+            "matrix_record",
+            "check_dir",
+            "pins_file",
+            "acl_record_dir",
+            "adoption_record",
+            "smoke_record",
+        )
     ]
     for pm_path in (*owned, stop_file(root)):
         if pm_path.is_relative_to(ws) or pm_path.resolve().is_relative_to(ws.resolve()):
@@ -2920,6 +3188,53 @@ def render_runner(
     return [" ".join(values.get(w, w) for w in p.split(" ")) for p in prefixes], grants
 
 
+def hooks_document(
+    interpreter: str, guard_file: str, policy_file: str, timeout: int
+) -> dict[str, Any]:
+    """The hook file of one turn. T-AGYFIX fix round 1 F1: one builder for the turn and `policy_sha256`, so a change
+    of the matcher, the event list, the interpreter flags or the timeout changes the role digest (full matrix)."""
+
+    def hook(mode: str) -> list[dict[str, Any]]:
+        # D8': the pinned base, started directly; `-S` drops `site` and its `.pth` lines (the guard is stdlib only)
+        command = f"{interpreter} -B -I -S {guard_file} {mode} --policy {policy_file}"
+        entry = {"type": "command", "command": command, "timeout": timeout}
+        # safety-bound: every tool (`list_dir`, `grep_search`, `find_by_name` have no session deny row)
+        return [{"matcher": "*", "hooks": [entry]}]
+
+    return {"cli-worker-agy-guard": {"PreToolUse": hook("pre"), "PostToolUse": hook("post")}}
+
+
+def static_guard_policy(
+    worker: dict[str, Any], root: Path, cfg: dict[str, Any], environ: Any
+) -> dict[str, Any]:
+    """The guard-policy fields that are the same for every turn of a role (F1): `prepare_turn` writes them and
+    `policy_sha256` hashes them (paths relativized there). Per-turn fields (state folder, conversation, hooks file
+    hash, wait, agy image, hook row) stay out: the agy image and the hook row are bound by the record's agy pin and
+    version (drift a smoke re-binds, `S-envelope` re-measures the row)."""
+    ag = worker["agy"]
+    ws = Path(ag["workspace"])
+    prefixes = render_prefixes(ag["tools"], cfg, root, ws)
+    return {
+        "schema": guard().POLICY_SCHEMA,
+        "protected_names": cfg["protected_names"],
+        "write_protected_names": cfg["write_protected_names"],
+        # the guard matches the host-rendered prefixes (decision 557), the same ones the settings allow
+        "tools": {
+            **ag["tools"],
+            "run_command": {**ag["tools"]["run_command"], "prefixes": prefixes},
+        },
+        "deadline_seconds": cfg["hook_deadline_seconds"],
+        # D19: suffixes a write may not create at the workspace top (floor plus the pinned PATHEXT)
+        "loader_suffixes": loader_suffixes(environ, cfg["env_allow"]),
+        "command_slot": cfg["command_slot"],
+        # T-AGYTOOLS: the role's grants; the local paths a query or URL may never name (host-written, A-P3-9);
+        # the custom agent file of the turn (none until the agent route is enabled after N225)
+        **grants_of(ag),
+        "egress_paths": egress_paths(root, ws),
+        "agent": None,
+    }
+
+
 def prepare_turn(
     worker: dict[str, Any],
     job_dir: Path,
@@ -2952,49 +3267,24 @@ def prepare_turn(
             refuse(
                 f"hook command word {word!r}: whitespace, quotes or shell metacharacters are refused"
             )
-    # decision 557: the command words are rendered (and refused) before any turn state, like the hook words
-    prefixes = render_prefixes(ag["tools"], cfg, root, ws)
+    # decision 557: the command words are rendered (and refused) before any turn state, like the hook words; the
+    # static guard-policy fields come from the builder the policy digest hashes (T-AGYFIX fix round 1 F1)
+    static = static_guard_policy(worker, root, cfg, os.environ)
     state.mkdir(parents=True, exist_ok=False)
     hooks_path = ws.joinpath(*HOOKS_FILE)
-
-    def hook(mode: str) -> list[dict[str, Any]]:
-        # D8': the pinned base, started directly; `-S` drops `site` and its `.pth` lines (the guard is stdlib only)
-        command = f"{interpreter} -B -I -S {GUARD} {mode} --policy {policy_file}"
-        entry = {"type": "command", "command": command, "timeout": cfg["hook_timeout_seconds"]}
-        return [{"matcher": "*", "hooks": [entry]}]
-
-    hooks = {"cli-worker-agy-guard": {"PreToolUse": hook("pre"), "PostToolUse": hook("post")}}
+    hooks = hooks_document(interpreter, str(GUARD), str(policy_file), cfg["hook_timeout_seconds"])
     data = json.dumps(hooks, indent=1).encode("utf-8")
     policy = {
-        "schema": guard().POLICY_SCHEMA,
+        **static,
         "workspace": str(ws),
         "state_dir": str(state),
         "conversation_id": ag["conversation_id"],
-        "protected_names": cfg["protected_names"],
-        "write_protected_names": cfg["write_protected_names"],
-        # the guard matches the host-rendered prefixes (decision 557), the same ones the settings allow
-        "tools": {
-            **ag["tools"],
-            "run_command": {
-                **ag["tools"]["run_command"],
-                "prefixes": prefixes,
-            },
-        },
         "hooks_file": str(hooks_path),
         "hooks_sha256": hashlib.sha256(data).hexdigest(),
-        "deadline_seconds": cfg["hook_deadline_seconds"],
         # derived from the turn's effective timeout: no new knob (fix round 1 (c), R2-4)
         "command_min_wait_ms": math.ceil(timeout_minutes * 60_000),
-        # D19: suffixes a write may not create at the workspace top (floor plus the pinned PATHEXT)
-        "loader_suffixes": suffixes,
         # T-AGYMATRIX P3-2: the agy image the hook's Job must list, else the hook is blind and denies file tools
         "agy_image": pins["agy"]["path"],
-        "command_slot": cfg["command_slot"],
-        # T-AGYTOOLS: the role's grants; the local paths a query or URL may never name (host-written, A-P3-9);
-        # the custom agent file of the turn (none until the agent route is enabled after N225)
-        **grants_of(ag),
-        "egress_paths": egress_paths(root, ws),
-        "agent": None,
         # T-AGYGUARD522: the measured hook input contract the guard applies (the worker gate already proved the
         # installed agy equals this version); a version without a guard row refuses every call
         "agy_version": cfg["tested_version"],
