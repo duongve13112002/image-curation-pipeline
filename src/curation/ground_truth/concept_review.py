@@ -7,7 +7,7 @@ import json
 import threading
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any
+from typing import Any, cast
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -287,7 +287,14 @@ def import_pairs(store: Storage, run_id: str, families: Mapping[str, str], minim
         "min_judges": minimum,
     }
     shard = shard_id_for("final", run_id)
-    with store.shard_writer(CONCEPT_STAGE, shard, _digest("concept-pair.v1", minimum), digest) as writer:
+    stage_hash = _digest("concept-pair.v1", minimum)
+    verdict = store.resume_check(CONCEPT_STAGE, shard, stage_hash, digest)
+    if verdict.done and verdict.state is not None:
+        return cast(
+            dict[str, Any],
+            json.loads(store.read_listed(verdict.state, listed_key(verdict.state, "concept_run.json"))),
+        )
+    with store.shard_writer(CONCEPT_STAGE, shard, stage_hash, digest) as writer:
         writer.write_parquet(
             "concept_verdicts.parquet", pa.Table.from_pylist(verdicts, schema=CONCEPT_SCHEMA)
         )

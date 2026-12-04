@@ -41,6 +41,7 @@ from curation.review.run import (
     _now,
     _Runner,
     load_attempts,
+    model_family_barred,
 )
 from curation.review_paths import DISPATCH_KEYWORD, KEYWORD_VERDICT_FILE
 from curation.storage import Storage
@@ -376,7 +377,9 @@ def run_keyword_judge(
     return runner.finish()
 
 
-def plan_keyword_judge(store: Storage, ags: AgentSettings, run_id: str) -> list[str]:
+def plan_keyword_judge(
+    store: Storage, ags: AgentSettings, run_id: str, *, families: Mapping[str, str] | None = None
+) -> list[str]:
     """What a run would do now, read only (no executable is resolved, no recorded call is touched): the sheets, the calls each
     provider still has to make, and what its budget allows."""
     prefix = review_prefix(run_id)
@@ -392,7 +395,12 @@ def plan_keyword_judge(store: Storage, ags: AgentSettings, run_id: str) -> list[
         table = read_parquet(store, batches[n])
         questions = sum(len(r) for r in table["keywords"].to_pylist())
         barred = {a for row in table["exclude_agents"].to_pylist() for a in row}
-        eligible = [p for p in ags.providers if not family_barred(p.barred_names(), barred)]
+        eligible = [
+            p
+            for p in ags.providers
+            if not family_barred(p.barred_names(), barred)
+            and (families is None or model_family_barred(p.model, barred, families) is None)
+        ]
         need = [p for p in eligible if agent_key(p.agent) not in answered.get(n, set())]
         for p in need:
             todo[p.name] += 1

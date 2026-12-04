@@ -46,7 +46,7 @@ def run_judge_command(profile: Path, project_root: Path, run_id: str, plan_only:
     cancel = threading.Event()
     try:
         if plan_only:
-            print("\n".join(plan_silver_judge(store, ags, run_id)))
+            print("\n".join(plan_silver_judge(store, ags, run_id, families=families)))
             return 0
         report = run_silver_judge(store, ags, run_id, project_root=root, cancel=cancel, families=families)
     except KeyboardInterrupt:

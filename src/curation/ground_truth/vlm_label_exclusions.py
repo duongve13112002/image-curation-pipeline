@@ -31,14 +31,21 @@ import json
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import pyarrow as pa
+import pyarrow.parquet as pq
 
+from curation.agent_family import family_key
 from curation.storage import Storage, shard_id_for
 
 from .build import listed_key, read_rows
 from .errors import GroundTruthError
+from .judgment_seal import SEAL_FORMAT, SEAL_SUFFIX
+from .judgment_seal import digest as seal_digest
+from .keyword_judge import SCHEMA_ID as KEYWORD_SCHEMA_ID
+from .keyword_judge import VISIBLE
 from .keywords import Compare, split_keywords
 from .user_verdicts import fold_key
 
@@ -174,22 +181,203 @@ def parse_csv(text: str) -> list[dict[str, str]]:
     return out
 
 
-def build_rows(
-    text: str,
-    files: Mapping[str, Sequence[Mapping[str, Any]]],
-    compare: Compare,
-    separator: str,
-    evidence: Sequence[tuple[str, str]],
-) -> list[dict[str, Any]]:
-    """Exclusion rows of the CSV, each path resolved to the decoded content of the committed S0 `files` of its scenario.
-    `evidence`: (file name, SHA-256) of each judge file; every row records the digests. Nothing is dropped silently."""
-    digests = [d for _, d in evidence]
-    if len(set(digests)) < MIN_JUDGE_DIGESTS:
+_JUDGMENT_COLUMNS = (
+    "batch_id",
+    "sheet_index",
+    "source_id",
+    "relative_path",
+    "content_id",
+    "keyword_index",
+    "keyword",
+    "value",
+    "agent",
+    "model",
+    "family",
+    "prompt_hash",
+    "schema_id",
+    "sheet_file",
+    "keyword_run_id",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class JudgeEvidence:
+    """Verified judgment evidence from one judge artifact (`load_judge_evidence`)."""
+
+    file: str
+    sha256: str
+    family: str
+    judged_present: frozenset[tuple[str, str, str]]
+    source: Path | None = None
+    families: tuple[tuple[str, str], ...] = ()
+
+
+def _verify_evidence_seal(name: str, seal_path: Path, rows: Sequence[Mapping[str, Any]]) -> None:
+    if not seal_path.exists():
+        raise ExclusionError(
+            f"evidence {name!r}: missing seal sidecar {seal_path.name!r}; judgment provenance cannot be verified"
+        )
+    try:
+        seal = json.loads(seal_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ExclusionError(f"evidence {name!r}: invalid seal file {seal_path.name!r} ({exc})") from exc
+    if not isinstance(seal, dict) or seal.get("format") != SEAL_FORMAT:
+        raise ExclusionError(f"evidence {name!r}: seal is not {SEAL_FORMAT!r}")
+    body = {k: v for k, v in seal.items() if k != "seal"}
+    if seal.get("seal") != seal_digest(body):
+        raise ExclusionError(f"evidence {name!r}: seal digest does not match its content")
+    first = rows[0]
+    expected = {
+        "run_id": first["keyword_run_id"],
+        "batch_id": str(first["batch_id"]),
+        "sheet_file": first["sheet_file"],
+        "prompt_hash": first["prompt_hash"],
+        "judge": {k: first[k] for k in ("agent", "model", "family")},
+    }
+    for key, want in expected.items():
+        if body.get(key) != want:
+            raise ExclusionError(f"evidence {name!r}: seal {key} does not match the judgment rows")
+    if body.get("answer_digest") != seal_digest(body.get("answer")):
+        raise ExclusionError(f"evidence {name!r}: seal answer does not match its digest")
+    if body.get("rows_digest") != seal_digest([dict(r) for r in rows]):
+        raise ExclusionError(f"evidence {name!r}: judgment rows differ from the sealed rows")
+    answer = body.get("answer")
+    if not isinstance(answer, Mapping) or not isinstance(answer.get("judgments"), list):
+        raise ExclusionError(f"evidence {name!r}: seal answer holds no judgments list")
+    for judgment in answer["judgments"]:
+        if isinstance(judgment, Mapping) and isinstance(judgment.get("answers"), list):
+            if "sheet_index" not in judgment:
+                raise ExclusionError(f"evidence {name!r}: seal judgment is missing sheet_index")
+    given = {
+        (j["sheet_index"], a["keyword_index"]): a["value"]
+        for j in answer["judgments"]
+        if isinstance(j, Mapping) and isinstance(j.get("answers"), list)
+        for a in j["answers"]
+        if isinstance(a, Mapping) and "keyword_index" in a and "value" in a
+    }
+    for r in rows:
+        if given.get((r["sheet_index"], r["keyword_index"])) != r["value"]:
+            raise ExclusionError(f"evidence {name!r}: a judgment row differs from its sealed answer")
+
+
+def load_judge_evidence(path: Path, families: Mapping[str, str] | None = None) -> JudgeEvidence:
+    """Read and verify one sealed keyword-judgment Parquet file as judge evidence (decision 552)."""
+    if not isinstance(families, Mapping) or not all(
+        isinstance(k, str) and isinstance(v, str) and v for k, v in families.items()
+    ):
+        raise ExclusionError("ground_truth.silver.families must be a model-to-family mapping")
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise ExclusionError(f"evidence {path.name!r}: cannot read ({exc})") from exc
+    sha256 = hashlib.sha256(raw).hexdigest()
+    try:
+        table = pq.read_table(pa.BufferReader(raw))
+    except (OSError, pa.ArrowInvalid) as exc:
+        raise ExclusionError(f"evidence {path.name!r}: not a verified judgment Parquet file ({exc})") from exc
+    missing = [col for col in _JUDGMENT_COLUMNS if col not in table.schema.names]
+    if missing or table.num_rows == 0:
+        raise ExclusionError(
+            f"evidence {path.name!r}: not a non-empty keyword judgment table (missing columns: {missing})"
+        )
+    rows = table.to_pylist()
+    first = rows[0]
+    if first["schema_id"] != KEYWORD_SCHEMA_ID:
+        raise ExclusionError(
+            f"evidence {path.name!r}: schema_id {first['schema_id']!r} is not {KEYWORD_SCHEMA_ID!r}"
+        )
+    family = str(first["family"])
+    if not family_key(family):
+        raise ExclusionError(f"evidence {path.name!r}: blank judge family")
+    ident = (
+        first["agent"],
+        first["model"],
+        family,
+        first["prompt_hash"],
+        str(first["batch_id"]),
+        first["sheet_file"],
+        first["keyword_run_id"],
+        first["schema_id"],
+    )
+    for r in rows:
+        cur = (
+            r["agent"],
+            r["model"],
+            r["family"],
+            r["prompt_hash"],
+            str(r["batch_id"]),
+            r["sheet_file"],
+            r["keyword_run_id"],
+            r["schema_id"],
+        )
+        if cur != ident:
+            raise ExclusionError(
+                f"evidence {path.name!r}: mixed judge identity or sheet metadata in one file"
+            )
+    if family != families.get(str(first["model"])):
+        raise ExclusionError(
+            f"evidence {path.name!r}: judge family {family!r} differs from configured registry for {first['model']!r}"
+        )
+    _verify_evidence_seal(path.name, path.with_name(path.name.removesuffix(".parquet") + SEAL_SUFFIX), rows)
+    present = frozenset(
+        (str(r["source_id"]), str(r["content_id"]), str(r["keyword"]))
+        for r in rows
+        if r["value"] == VISIBLE and r.get("content_id")
+    )
+    return JudgeEvidence(
+        file=path.name,
+        sha256=sha256,
+        family=family,
+        judged_present=present,
+        source=path,
+        families=tuple(sorted(families.items())),
+    )
+
+
+def _validate_evidence(evidence: Sequence[JudgeEvidence]) -> list[str]:
+    if not all(isinstance(e, JudgeEvidence) for e in evidence):
+        raise ExclusionError(
+            "evidence: unverified file hash entries are refused; decision 552 requires verified JudgeEvidence "
+            "from at least two distinct judge families"
+        )
+    digests = [e.sha256 for e in evidence]
+    for e in evidence:
+        if e.source is None or load_judge_evidence(e.source, dict(e.families)) != e:
+            raise ExclusionError(f"evidence {e.file!r}: unverified or modified sealed judgment")
+        if not e.file or not _SHA256.match(e.sha256) or not family_key(e.family):
+            raise ExclusionError(f"evidence {e.file!r}: missing digest, file name, or judge family")
+    if len(set(digests)) != len(digests) or len(set(digests)) < MIN_JUDGE_DIGESTS:
         raise ExclusionError(
             f"evidence: {len(evidence)} file(s) with {len(set(digests))} distinct digest(s); decision 552 needs the "
             f"judge files of at least {MIN_JUDGE_DIGESTS} distinct judge families, so at least {MIN_JUDGE_DIGESTS} "
             "distinct judge files (two distinct digests); a file given twice is one judge"
         )
+    distinct_families = {family_key(e.family) for e in evidence}
+    if len(distinct_families) < MIN_JUDGE_DIGESTS:
+        raise ExclusionError(
+            f"evidence: {len(distinct_families)} distinct judge family/families {sorted(distinct_families)}; "
+            f"decision 552 requires at least {MIN_JUDGE_DIGESTS} distinct judge families"
+        )
+    return digests
+
+
+def build_rows(
+    text: str,
+    files: Mapping[str, Sequence[Mapping[str, Any]]],
+    compare: Compare,
+    separator: str,
+    evidence: Sequence[JudgeEvidence],
+) -> list[dict[str, Any]]:
+    """Exclusion rows of the CSV, each path resolved to the decoded content of the committed S0 `files` of its scenario
+    and verified against two-family `JudgeEvidence` visibility agreements. Nothing is dropped silently."""
+    digests = _validate_evidence(evidence)
+    agreed = [
+        (
+            family_key(e.family),
+            {(sid, cid, fold_key([kw], compare)) for sid, cid, kw in e.judged_present},
+        )
+        for e in evidence
+    ]
     parsed = parse_csv(text)
     if not parsed:
         raise ExclusionError("the exclusion CSV holds no row")
@@ -230,12 +418,20 @@ def build_rows(
             raise ExclusionError(
                 f"exclusion CSV line {line}: reason {reason!r}, expected one of {list(REASONS)}"
             )
+        content_id = str(found[0]["content_id"])
+        pair_key = (sid, content_id, fold_key(words.keywords, compare))
+        supporting = {fam for fam, pairs in agreed if pair_key in pairs}
+        if len(supporting) < MIN_JUDGE_DIGESTS:
+            raise ExclusionError(
+                f"exclusion CSV line {line}: {sid}/{rel} ({content_id}) keyword {list(words.keywords)!r} has "
+                f"{len(supporting)} agreeing judge family/families; decision 552 requires {MIN_JUDGE_DIGESTS}"
+            )
         rows.append(
             {
                 "version": FORMAT_VERSION,
                 "source_id": sid,
                 "relative_path": rel,
-                "content_id": str(found[0]["content_id"]),
+                "content_id": content_id,
                 "request_kind": kind,
                 "keywords": list(words.keywords),
                 "decision": int(decision),
@@ -270,7 +466,7 @@ def import_exclusions(
     files: Mapping[str, Sequence[Mapping[str, Any]]],
     compare: Compare,
     separator: str,
-    evidence: Sequence[tuple[str, str]],
+    evidence: Sequence[JudgeEvidence],
 ) -> ImportReport:
     """Commit the table `name` (the profile's `fit.vlm_label_exclusions.file`). Idempotent: the same rows commit nothing new
     (R-031); other rows under the same name replace the table (the digest names which one a fit read)."""
@@ -289,7 +485,7 @@ def import_exclusions(
         "version": FORMAT_VERSION,
         "rows": len(rows),
         "digest": digest,
-        "evidence": [{"file": f, "sha256": d} for f, d in evidence],
+        "evidence": [{"file": e.file, "sha256": e.sha256, "family": e.family} for e in evidence],
     }
     with store.shard_writer(STAGE, shard, stage_hash, digest) as writer:
         writer.write_parquet(FILE, pa.Table.from_pylist(rows, schema=SCHEMA))
@@ -311,6 +507,16 @@ def read_exclusions(
     rows = read_rows(store, state, FILE)
     record = json.loads(store.read_listed(state, listed_key(state, RECORD)))
     check_rows(rows, compare, f"exclusion table {name!r}")
+    recorded_evidence = record.get("evidence")
+    families = {
+        family_key(str(item.get("family", "")))
+        for item in (recorded_evidence if isinstance(recorded_evidence, list) else ())
+        if isinstance(item, Mapping) and item.get("family")
+    }
+    if len(families) < MIN_JUDGE_DIGESTS:
+        raise ExclusionError(
+            f"exclusion table {name!r}: recorded evidence names fewer than {MIN_JUDGE_DIGESTS} distinct judge families"
+        )
     digest = canonical_digest(rows)
     if digest != record["digest"]:
         raise ExclusionError(

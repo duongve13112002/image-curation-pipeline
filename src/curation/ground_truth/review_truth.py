@@ -206,7 +206,13 @@ def _kind_rows(
         skips.unnamed_votes += len(unnamed)
         source_id, relative_path, content_id = key
         occurrence = (source_id, relative_path)
-        if occurrence not in inputs.current or inputs.current[occurrence] != content_id:
+        current_id = inputs.current.get(occurrence)
+        if (
+            not isinstance(content_id, str)
+            or not content_id
+            or not isinstance(current_id, str)
+            or current_id != content_id
+        ):
             skips.stale_content += 1
             continue
         if not vouched(user, slots, kind):
@@ -286,6 +292,8 @@ def check_rows(rows: Sequence[Mapping[str, Any]], where: str) -> None:
             raise ReviewTruthError(f"{where}: row {i}: label {r['label']!r} / agreement {r['agreement']!r}")
         if not r["agent_families"] or any(not family_key(f) for f in r["agent_families"]):
             raise ReviewTruthError(f"{where}: row {i} names no agent family or a blank one")
+        if not isinstance(r["content_id"], str) or not r["content_id"]:
+            raise ReviewTruthError(f"{where}: row {i} has absent or empty content_id")
         key = (kind, r["source_id"], r["relative_path"], r["content_id"])
         if key in seen:
             raise ReviewTruthError(f"{where}: {key} appears twice")
@@ -467,6 +475,8 @@ def evaluation_rows(
         for r in rows
         if not r["n_unnamed"]
         and not family_barred(r["agent_families"], [scored_family])
-        and (r["source_id"], r["relative_path"]) in current
+        and isinstance(r.get("content_id"), str)
+        and bool(r["content_id"])
+        and isinstance(current.get((r["source_id"], r["relative_path"])), str)
         and current[(r["source_id"], r["relative_path"])] == r["content_id"]
     ]

@@ -29,6 +29,7 @@ import pyarrow.parquet as pq
 
 from curation.agent_family import barred as family_barred
 from curation.review.export import numbered, read_parquet, review_prefix
+from curation.review.run import model_family_barred
 from curation.storage import Storage, shard_id_for
 from curation.storage.errors import ObjectNotFound
 
@@ -174,7 +175,12 @@ def _batches(
 
 
 def _check_judgments(
-    name: str, n: int, tag: str, table: pa.Table, expected: Mapping[tuple[str, str, str], Mapping[str, Any]]
+    name: str,
+    n: int,
+    tag: str,
+    table: pa.Table,
+    expected: Mapping[tuple[str, str, str], Mapping[str, Any]],
+    families: Mapping[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     """The rows of one judgment file after every check; a refusal names the file (a judgment is evidence: never repaired)."""
     if not table.schema.equals(JUDGMENT_SCHEMA, check_metadata=False):
@@ -203,6 +209,12 @@ def _check_judgments(
             raise SilverError(f"{name}: {k} does not carry its batch row's sheet, split or run")
         if family_barred([r["agent"]], e["barred"]):
             raise SilverError(f"{name}: agent {r['agent']!r} is in the exclude_agents of {k} (R-007)")
+        if families is not None:
+            barred_family = model_family_barred(r["model"], e["barred"], families)
+            if barred_family is not None:
+                raise SilverError(
+                    f"{name}: judge family {barred_family!r} (model {r['model']!r}) is in the exclude_agents of {k} (R-007)"
+                )
         if r["schema_id"] != SCHEMA_ID:
             raise SilverError(f"{name}: schema_id {r['schema_id']!r} is not {SCHEMA_ID!r}")
         if r["value"] != UNSURE and r["value"] not in OPTIONS.get(r["field"], ()):
@@ -236,7 +248,7 @@ def import_silver_judgments(
             raise SilverError(f"{prefix}: judgments of batch {n}, which does not exist")
         for tag, key in sorted(files[n].items()):
             raw = store.backend.read(key)
-            rows = _check_judgments(key, n, tag, pq.read_table(pa.BufferReader(raw)), expected)
+            rows = _check_judgments(key, n, tag, pq.read_table(pa.BufferReader(raw)), expected, families)
             for row in rows:
                 if not row["family"] or row["family"] != family_of(row["model"], families):
                     raise SilverError(f"{key}: judge family differs from profile")

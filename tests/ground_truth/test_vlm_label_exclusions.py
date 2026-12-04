@@ -5,14 +5,20 @@ from __future__ import annotations
 
 import csv
 import io
+import json
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
+from curation.ground_truth.judgment_seal import SEAL_SUFFIX, digest, make_seal
+from curation.ground_truth.keyword_judge import JUDGMENT_SCHEMA, SCHEMA_ID, VISIBLE
 from curation.ground_truth.keywords import Compare
 from curation.ground_truth.vlm_label_exclusions import (
     CSV_HEADER,
@@ -20,22 +26,34 @@ from curation.ground_truth.vlm_label_exclusions import (
     REASON_TWO_FAMILY,
     SCHEMA,
     ExclusionError,
+    JudgeEvidence,
     build_rows,
     canonical_digest,
     check_rows,
     import_exclusions,
+    load_judge_evidence,
     parse_csv,
     read_exclusions,
 )
 
 NFC = Compare("NFC", True)
 SEP = "|"
-EVIDENCE = (("judge-a.csv", "a" * 64), ("judge-b.txt", "b" * 64))
+EVIDENCE: tuple[JudgeEvidence, ...] = ()
 TEXT = (
     "source_id,relative_path,request_kind,asked,decision,reason\n"
     "sc-a,chó/1.gif,keyword,dog,552,gt_error_two_family_agreement\n"
     "sc-a,カヤック/2.jpg,keyword,159.people,552,gt_error_two_family_agreement\n"
 )
+
+
+@pytest.fixture(autouse=True)
+def sealed_evidence(tmp_path: Path) -> None:
+    global EVIDENCE
+    families = {"model-a": "claude", "model-b": "codex"}
+    EVIDENCE = tuple(
+        load_judge_evidence(_write_sealed_verdict(tmp_path, agent, model, family), families)
+        for agent, model, family in (("a", "model-a", "claude"), ("b", "model-b", "codex"))
+    )
 
 
 def files() -> dict[str, list[dict[str, Any]]]:
@@ -58,7 +76,9 @@ def test_the_csv_rows_resolve_to_contents_and_keep_the_text_verbatim() -> None:
         ("c2", ["159.people"], "keyword"),
     ]
     assert rows[1]["relative_path"] == "カヤック/2.jpg" and rows[0]["decision"] == 552
-    assert rows[0]["reason"] == REASON_TWO_FAMILY and rows[0]["evidence_sha256"] == ["a" * 64, "b" * 64]
+    assert rows[0]["reason"] == REASON_TWO_FAMILY and rows[0]["evidence_sha256"] == [
+        e.sha256 for e in EVIDENCE
+    ]
     assert [r["source_row"] for r in rows] == [1, 2] and len(rows[0]["source_sha256"]) == 64
     assert set(rows[0]) == set(SCHEMA.names) and rows[0]["version"] == FORMAT_VERSION
 
@@ -103,22 +123,35 @@ def test_an_import_without_evidence_or_without_rows_is_refused() -> None:
         build_rows(TEXT.splitlines()[0] + "\n", files(), NFC, SEP, EVIDENCE)
 
 
-def test_two_distinct_judge_files_are_required_at_import_and_at_load(store: Any) -> None:
-    """T-KWREFIT F3 (decision 552: two judge families agree): one evidence file, or two files with the same bytes, is one
-    judge's word and is refused at import; a stored row with fewer than two distinct digests is refused at load."""
-    one = (("judge-a.csv", "a" * 64),)
-    same = (("judge-a.csv", "a" * 64), ("copy-of-a.csv", "a" * 64))
-    for evidence in (one, same):
-        with pytest.raises(ExclusionError, match="two distinct"):
+def test_two_distinct_judge_files_are_required_at_import_and_at_load(store: Any, tmp_path: Path) -> None:
+    """T-KWREFIT F3 / F-039 (decision 552: two distinct judge families agree): one file, same digest twice, raw hash
+    tuples, same judge family, or unattested pairs are refused."""
+    one = (EVIDENCE[0],)
+    same = (EVIDENCE[0], EVIDENCE[0])
+    third = load_judge_evidence(
+        _write_sealed_verdict(tmp_path, "c", "model-c", "claude"), {"model-c": "claude"}
+    )
+    same_family = (EVIDENCE[0], third)
+    raw_tuples: Any = (("judge-a.csv", "a" * 64), ("judge-b.txt", "b" * 64))
+    for evidence, msg in (
+        (one, "two distinct"),
+        (same, "two distinct"),
+        (same_family, "two distinct judge families|distinct judge family"),
+        (raw_tuples, "verified JudgeEvidence"),
+    ):
+        with pytest.raises(ExclusionError, match=msg):
             build_rows(TEXT, files(), NFC, SEP, evidence)
-        with pytest.raises(ExclusionError, match="two distinct"):
+        with pytest.raises(ExclusionError, match=msg):
             import_exclusions(store, "ex", TEXT, files(), NFC, SEP, evidence)
     row = rows_of()[0]
     for digests in (["a" * 64], ["a" * 64, "a" * 64], []):
         with pytest.raises(ExclusionError, match="distinct"):
             check_rows([{**row, "evidence_sha256": digests}], NFC, "t")
     check_rows([row], NFC, "t")  # two distinct digests pass
-    three = (*EVIDENCE, ("judge-c.txt", "c" * 64))
+    fourth = load_judge_evidence(
+        _write_sealed_verdict(tmp_path, "d", "model-d", "gemini"), {"model-d": "gemini"}
+    )
+    three = (*EVIDENCE, fourth)
     assert len(build_rows(TEXT, files(), NFC, SEP, three)[0]["evidence_sha256"]) == 3
 
 
@@ -132,7 +165,7 @@ def test_check_rows_refuses_a_kind_other_than_keyword_in_a_stored_table() -> Non
         check_rows([{"version": FORMAT_VERSION}], NFC, "t")
 
 
-def test_the_table_is_committed_read_back_and_resumed(store: Any) -> None:
+def test_the_table_is_committed_read_back_and_resumed(store: Any, tmp_path: Path) -> None:
     report = import_exclusions(store, "ex", TEXT, files(), NFC, SEP, EVIDENCE)
     assert (report.rows, report.by_kind, report.resumed) == (2, {"keyword": 2}, False)
     rows, record = read_exclusions(store, "ex", NFC)
@@ -140,9 +173,116 @@ def test_the_table_is_committed_read_back_and_resumed(store: Any) -> None:
     again = import_exclusions(store, "ex", TEXT, files(), NFC, SEP, EVIDENCE)
     assert again.resumed and again.digest == report.digest
     other = import_exclusions(
-        store, "ex", TEXT, files(), NFC, SEP, (("judge-a.csv", "c" * 64), ("judge-b.txt", "d" * 64))
+        store,
+        "ex",
+        TEXT,
+        files(),
+        NFC,
+        SEP,
+        tuple(
+            load_judge_evidence(_write_sealed_verdict(tmp_path, agent, model, family), {model: family})
+            for agent, model, family in (("c", "model-c", "claude"), ("d", "model-d", "codex"))
+        ),
     )
     assert not other.resumed and other.digest != report.digest
+
+
+def _write_sealed_verdict(directory: Path, agent: str, model: str, family: str) -> Path:
+    path = directory / f"keyword-verdicts-1-{agent}.parquet"
+    rows = [
+        {
+            "batch_id": "1",
+            "sheet_index": idx,
+            "source_id": "sc-a",
+            "relative_path": rel,
+            "split": "dev",
+            "keyword_index": 0,
+            "keyword": kw,
+            "value": VISIBLE,
+            "agent": agent,
+            "model": model,
+            "family": family,
+            "effort": None,
+            "prompt_id": "kw_v0",
+            "prompt_hash": "h" * 64,
+            "schema_id": SCHEMA_ID,
+            "sheet_file": "review/r/sheet-1.png",
+            "keyword_run_id": "kw-r1",
+            "content_id": cid,
+            "judged_at": datetime(2026, 1, 1, tzinfo=UTC).isoformat(),
+            "evidence": None,
+        }
+        for idx, (rel, cid, kw) in enumerate(
+            (("chó/1.gif", "c1", "dog"), ("カヤック/2.jpg", "c2", "159.people")), 1
+        )
+    ]
+    table = pa.Table.from_pylist(rows, schema=JUDGMENT_SCHEMA)
+    pq.write_table(table, path)
+    answer = {
+        "batch_id": "1",
+        "binding": "b",
+        "judgments": [
+            {"sheet_index": 1, "answers": [{"keyword_index": 0, "value": VISIBLE}]},
+            {"sheet_index": 2, "answers": [{"keyword_index": 0, "value": VISIBLE}]},
+        ],
+    }
+    seal = make_seal(
+        run_id="kw-r1",
+        batch_id="1",
+        sheet_file="review/r/sheet-1.png",
+        sheet_sha256="s" * 64,
+        questions=[],
+        judge={"agent": agent, "model": model, "family": family},
+        prompt_hash="h" * 64,
+        answer=answer,
+        rows=table.to_pylist(),
+    )
+    path.with_name(path.name.removesuffix(".parquet") + SEAL_SUFFIX).write_bytes(seal)
+    return path
+
+
+def test_load_judge_evidence_verifies_parquet_seal_and_refuses_tampering(tmp_path: Path) -> None:
+    p1 = _write_sealed_verdict(tmp_path, "claude_cli", "claude-opus", "anthropic")
+    p2 = _write_sealed_verdict(tmp_path, "codex_cli", "gpt-5", "openai")
+    families = {"claude-opus": "anthropic", "gpt-5": "openai"}
+    ev1 = load_judge_evidence(p1, families=families)
+    ev2 = load_judge_evidence(p2, families=families)
+    assert len(build_rows(TEXT, files(), NFC, SEP, (ev1, ev2))) == 2
+
+    bad_text = tmp_path / "unrelated.txt"
+    bad_text.write_bytes(b"unrelated")
+    with pytest.raises(ExclusionError, match="not a verified judgment Parquet"):
+        load_judge_evidence(bad_text, families=families)
+
+    with pytest.raises(ExclusionError, match="differs from configured registry"):
+        load_judge_evidence(p1, families={"claude-opus": "other-family"})
+    with pytest.raises(ExclusionError, match="differs from configured registry"):
+        load_judge_evidence(p1, families={})
+    with pytest.raises(ExclusionError, match="ground_truth.silver.families"):
+        load_judge_evidence(p1)
+
+    seal_file = p1.with_name(p1.name.removesuffix(".parquet") + SEAL_SUFFIX)
+    tampered = json.loads(seal_file.read_text(encoding="utf-8"))
+    tampered["seal"] = "sha256:" + "0" * 64
+    seal_file.write_text(json.dumps(tampered), encoding="utf-8")
+    with pytest.raises(ExclusionError, match="seal digest"):
+        load_judge_evidence(p1, families=families)
+
+    seal_file.unlink()
+    with pytest.raises(ExclusionError, match="missing seal sidecar"):
+        load_judge_evidence(p1, families=families)
+
+
+def test_sealed_answer_without_sheet_index_is_refused(tmp_path: Path) -> None:
+    path = _write_sealed_verdict(tmp_path, "judge", "model", "family")
+    seal_path = path.with_name(path.name.removesuffix(".parquet") + SEAL_SUFFIX)
+    seal = json.loads(seal_path.read_text(encoding="utf-8"))
+    del seal["answer"]["judgments"][0]["sheet_index"]
+    seal["answer_digest"] = digest(seal["answer"])
+    seal["seal"] = digest({key: value for key, value in seal.items() if key != "seal"})
+    seal_path.write_text(json.dumps(seal), encoding="utf-8")
+    with pytest.raises(ExclusionError, match="sheet_index"):
+        load_judge_evidence(path, {"model": "family"})
 
 
 def test_a_name_that_was_never_imported_is_refused_not_read_as_empty(store: Any) -> None:

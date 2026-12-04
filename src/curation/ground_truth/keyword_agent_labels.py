@@ -21,6 +21,7 @@ import pyarrow.parquet as pq
 
 from curation.agent_family import barred as family_barred
 from curation.review.export import numbered, read_parquet, review_prefix
+from curation.review.run import model_family_barred
 from curation.storage import Storage, shard_id_for
 from curation.storage.errors import ObjectNotFound
 
@@ -256,6 +257,11 @@ def _check_judgments(
             )
         if family_barred([r["agent"]], e["barred"]):
             raise SilverError(f"{name}: agent {r['agent']!r} is in the exclude_agents of {k} (R-007)")
+        barred_family = model_family_barred(r["model"], e["barred"], families)
+        if barred_family is not None:
+            raise SilverError(
+                f"{name}: judge family {barred_family!r} (model {r['model']!r}) is in the exclude_agents of {k} (R-007)"
+            )
         if r["schema_id"] != SCHEMA_ID:
             raise SilverError(f"{name}: schema_id {r['schema_id']!r} is not {SCHEMA_ID!r}")
         if r["value"] not in VALUES:

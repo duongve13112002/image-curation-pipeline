@@ -7,17 +7,18 @@ scenarios (read only), hashes each evidence file (the judge files behind the row
 
 from __future__ import annotations
 
-import hashlib
 import sys
 from collections.abc import Sequence
 from pathlib import Path
 
+from curation.decision.errors import DecisionConfigError
 from curation.profile import ProfileError, load_profile, thaw
 from curation.storage import Storage, StorageError, StorageSettings
 
 from .errors import GroundTruthError
+from .keyword_judge import keyword_families
 from .user_verdicts import compare_of, separator_of
-from .vlm_label_exclusions import import_exclusions
+from .vlm_label_exclusions import import_exclusions, load_judge_evidence
 
 
 def run_exclusions_import(
@@ -44,16 +45,20 @@ def run_exclusions_import(
             )
         compare = compare_of(values)
         separator = separator_of(values)
+        raw_families = values.get("ground_truth", {}).get("silver", {}).get("families")
+        if not isinstance(raw_families, dict):
+            raise GroundTruthError("ground_truth.silver.families must be a model-to-family mapping")
+        families = keyword_families(values)
         text = source.read_text(encoding="utf-8")
-        hashed = [(p.name, hashlib.sha256(p.read_bytes()).hexdigest()) for p in evidence]
+        loaded_evidence = [load_judge_evidence(p, families=families) for p in evidence]
         store = Storage.open(StorageSettings.from_config(config), root, run_id)
-    except (ProfileError, GroundTruthError, StorageError, OSError, UnicodeError) as exc:
+    except (ProfileError, GroundTruthError, DecisionConfigError, StorageError, OSError, UnicodeError) as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 2
     try:
         loaded = _scenarios(store, list(scenario_ids))
         files = {sid: _read_files(store, sid) for sid in loaded}
-        report = import_exclusions(store, name, text, files, compare, separator, hashed)
+        report = import_exclusions(store, name, text, files, compare, separator, loaded_evidence)
     except (GroundTruthError, FitError, StorageError) as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 2
@@ -61,7 +66,7 @@ def run_exclusions_import(
         store.close(run_id)
     print(
         f"vlm label exclusions {report.name}: {report.rows} row(s) {report.by_kind}, evidence "
-        f"{[f'{n} {d}' for n, d in hashed]}, digest {report.digest}"
+        f"{[f'{e.file} ({e.family}) {e.sha256}' for e in loaded_evidence]}, digest {report.digest}"
         + (" (already committed)" if report.resumed else "")
     )
     return 0

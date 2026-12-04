@@ -29,7 +29,8 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from collections import defaultdict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -42,9 +43,11 @@ import pyarrow as pa
 from curation import cancel as stops
 from curation import teardown
 from curation.agent_family import barred as family_barred
+from curation.agent_family import family_key
 from curation.decision.inputs import DecisionInputs
 from curation.decision.settings import DecisionSettings
 from curation.decision.tags import TagBook
+from curation.profile.families import warn_unmapped
 from curation.review_paths import DISPATCH, VERDICT_STEM
 from curation.storage import Storage
 
@@ -153,6 +156,38 @@ class _Attempt:
     done: dict[str, Any] | None = None
 
 
+def _family_of_model(model_id: str, families: Mapping[str, str]) -> str:
+    mapped = families.get(model_id)
+    if not isinstance(mapped, str) or not mapped:
+        warn_unmapped(model_id, "a judge or barred-family comparison")
+        return model_id
+    return mapped
+
+
+def model_family_barred(model: str, excluded: Iterable[str], families: Mapping[str, str]) -> str | None:
+    """Return the matched family name when `model`'s family in `families` is excluded, else None (R-007).
+
+    Resolves model IDs (plain or the 3rd field of `vlm:<provider>:<model_id>`) via `families`, keeping decision 235's
+    warned fallback (`warn_unmapped`) for unmapped IDs and never inferring a family from prefixes or file names.
+    """
+    if not model or not excluded:
+        return None
+    judge_family = _family_of_model(model, families)
+    judge_key = family_key(judge_family)
+    if not judge_key:
+        return None
+    for entry in excluded:
+        if entry in families:
+            barred_family = families[entry]
+        elif entry.startswith("vlm:") and len(parts := entry.split(":", 2)) == 3 and parts[2]:
+            barred_family = _family_of_model(parts[2], families)
+        else:
+            barred_family = entry
+        if family_key(barred_family) == judge_key:
+            return judge_family
+    return None
+
+
 def _load_json(raw: bytes, key: str) -> dict[str, Any]:
     try:
         value = json.loads(raw)
@@ -199,6 +234,16 @@ def recorded_parts(text: str) -> tuple[str, ...] | None:
         if part in ("", ".") or "\\" in part or windows.drive or windows.root:
             return None
     return parts
+
+
+def _provider_barred(runner: Any, p: ProviderSettings, barred: AbstractSet[str]) -> bool:
+    """Return True when provider `p` is excluded by name, alias, or configured model family (R-007)."""
+    if family_barred(p.barred_names(), barred):
+        return True
+    families = getattr(runner, "families", None)
+    if families is None:
+        return False
+    return model_family_barred(getattr(p, "model", ""), barred, families) is not None
 
 
 def _now() -> datetime:
@@ -339,9 +384,9 @@ class _Runner(ABC):
         return self.prompt_sha
 
     def _eligible(self, n: int) -> list[ProviderSettings]:
-        """The providers that may judge batch `n` (R-007: none whose agent or alias is in its `exclude_agents`)."""
+        """The providers that may judge batch `n` (R-007: none whose agent, alias, or model family is barred)."""
         barred = self.batches[n].barred
-        return [p for p in self.ags.providers if not family_barred(p.barred_names(), barred)]
+        return [p for p in self.ags.providers if not _provider_barred(self, p, barred)]
 
     @abstractmethod
     def _complete(self, n: int) -> bool:
@@ -436,7 +481,7 @@ class _Runner(ABC):
         return (
             b.number not in self.inflight
             and b.number not in self.stuck
-            and not family_barred(p.barred_names(), b.barred)
+            and not _provider_barred(self, p, b.barred)
             and self._tag(p) not in self.answered_by[b.number]
             and self.failures[(b.number, p.name)] < p.retries + 1
             and self.spent[p.name] < p.call_budget

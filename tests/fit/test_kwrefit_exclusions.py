@@ -3,7 +3,7 @@ else: concept rows with the same text, other kinds, the test split and a pair a 
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from cal_helpers import GROUPS, ROLES, cal_settings, cal_values
@@ -20,7 +20,12 @@ from curation.fit.pairs import POP_USER_VERDICT, ImageTruth, vlm_rows
 from curation.fit.user_verdicts import UserVerdicts
 from curation.ground_truth.keywords import Compare
 from curation.ground_truth.user_verdicts import FORMAT_VERSION as UV_VERSION
-from curation.ground_truth.vlm_label_exclusions import FORMAT_VERSION, REASON_TWO_FAMILY
+from curation.ground_truth.vlm_label_exclusions import (
+    FORMAT_VERSION,
+    REASON_TWO_FAMILY,
+    load_judge_evidence,
+)
+from curation.storage import Storage
 
 COMPARE = Compare("NFC", True)
 # `m` sits in `dogs`, the key supports `dog` and `goat` (a single-keyword concept); `t` is the same on the test split
@@ -204,7 +209,7 @@ def test_the_table_report_enters_the_vlm_digest_only(monkeypatch: pytest.MonkeyP
     def digest(extra: dict[str, Any]) -> dict[str, Any]:
         seen.clear()
         inputs = FitInputs(None, None, None, {**INFO, **extra}, cal=CalData(vlm=rows, roles=ROLES, info={}))
-        run_experiments(None, fit_settings(), inputs, cal_settings=cal_settings(router=False))
+        run_experiments(cast(Storage, None), fit_settings(), inputs, cal_settings=cal_settings(router=False))
         return dict(seen)
 
     base = digest({})
@@ -219,7 +224,16 @@ def test_the_table_report_enters_the_vlm_digest_only(monkeypatch: pytest.MonkeyP
 CSV_HEADER_LINE = "source_id,relative_path,request_kind,asked,decision,reason"
 CSV_TEXT = f"{CSV_HEADER_LINE}\ns,dogs/1.jpg,keyword,PUPPY,552,{REASON_TWO_FAMILY}\n"
 LOAD_FILES = {"s": [{"source_id": "s", "relative_path": "dogs/1.jpg", "status": "ok", "content_id": "c1"}]}
-JUDGES = (("judge-a.csv", "a" * 64), ("judge-b.txt", "b" * 64))
+
+
+def _judges(tmp_path: Any, suffix: str = "") -> tuple[Any, ...]:
+    return tuple(
+        load_judge_evidence(_sealed_verdict(tmp_path, agent + suffix, model, family), {model: family})
+        for agent, model, family in (
+            ("claude_cli", "claude-opus", "anthropic"),
+            ("codex_cli", "gpt-5", "openai"),
+        )
+    )
 
 
 def _named(name: str | None) -> CalSettings:
@@ -252,7 +266,7 @@ def _load(monkeypatch: pytest.MonkeyPatch, store: Any, name: str | None) -> Any:
 
 
 def test_the_loader_reads_the_named_table_and_leaves_its_rows_out(
-    monkeypatch: pytest.MonkeyPatch, project: Any
+    monkeypatch: pytest.MonkeyPatch, project: Any, tmp_path: Any
 ) -> None:
     """F2: `load_cal_inputs` itself (not `vlm_rows`) reads a stored table, passes it to the row builder and reports it. A
     loader that dropped the table (mutant: `None` for `exclusions`) keeps both keyword rows. Store: real; roles: doubles."""
@@ -261,7 +275,7 @@ def test_the_loader_reads_the_named_table_and_leaves_its_rows_out(
 
     store = fit_open_store(project)
     try:
-        report = import_exclusions(store, "ex", CSV_TEXT, LOAD_FILES, COMPARE, "|", JUDGES)
+        report = import_exclusions(store, "ex", CSV_TEXT, LOAD_FILES, COMPARE, "|", _judges(tmp_path))
         plain = _load(monkeypatch, store, None)
         assert len(plain.vlm) == 2 and "vlm_label_exclusions" not in plain.info
         data = _load(monkeypatch, store, "ex")
@@ -302,7 +316,7 @@ def test_a_stored_table_with_one_judge_digest_is_refused_by_the_wrapper() -> Non
 
 
 def test_another_stored_table_digest_changes_the_vlm_job_digest_end_to_end(
-    monkeypatch: pytest.MonkeyPatch, project: Any
+    monkeypatch: pytest.MonkeyPatch, project: Any, tmp_path: Any
 ) -> None:
     """F4: import, load and `run_experiments` with no hand-made report: the same rows re-imported under other evidence
     digests give another table digest, and the VLM job digest (the resume key) moves with it. The job runner `_experiment`
@@ -330,15 +344,15 @@ def test_another_stored_table_digest_changes_the_vlm_job_digest_end_to_end(
         seen.clear()
         data = _load(monkeypatch, store, "ex")
         inputs = FitInputs(None, None, None, {**INFO, **data.info}, cal=data)
-        run_experiments(None, fit_settings(), inputs, cal_settings=_named("ex"))
+        run_experiments(cast(Storage, None), fit_settings(), inputs, cal_settings=_named("ex"))
         return seen["vlm"], data.info["vlm_label_exclusions"]["digest"]
 
     try:
-        import_exclusions(store, "ex", CSV_TEXT, LOAD_FILES, COMPARE, "|", JUDGES)
+        import_exclusions(store, "ex", CSV_TEXT, LOAD_FILES, COMPARE, "|", _judges(tmp_path))
         first, first_table = vlm_digest()
         again, _ = vlm_digest()
         assert again == first  # the same bytes give the same digest
-        other = (("judge-a.csv", "c" * 64), ("judge-b.txt", "d" * 64))
+        other = _judges(tmp_path, "2")
         import_exclusions(store, "ex", CSV_TEXT, LOAD_FILES, COMPARE, "|", other)
         second, second_table = vlm_digest()
         assert second_table != first_table and second != first
@@ -384,6 +398,7 @@ def _cli(monkeypatch: pytest.MonkeyPatch, project: Any, tmp_path: Any) -> Any:
 
     values = {
         "fit": {"vlm_label_exclusions": {"file": "ex"}},
+        "ground_truth": {"silver": {"families": {"claude-opus": "anthropic", "gpt-5": "openai"}}},
         "input": {
             "folder_mode": {
                 "keyword_separator": "|",
@@ -424,11 +439,67 @@ def _argv(csv_file: Any, tmp_path: Any, evidence: list[Any]) -> list[str]:
     return out
 
 
+def _sealed_verdict(directory: Any, agent: str, model: str, family: str) -> Any:
+    from datetime import UTC, datetime
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from curation.ground_truth.judgment_seal import SEAL_SUFFIX, make_seal
+    from curation.ground_truth.keyword_judge import JUDGMENT_SCHEMA, SCHEMA_ID, VISIBLE
+
+    path = directory / f"keyword-verdicts-1-{agent}.parquet"
+    rows = [
+        {
+            "batch_id": "1",
+            "sheet_index": 1,
+            "source_id": "s",
+            "relative_path": "dogs/1.jpg",
+            "split": "dev",
+            "keyword_index": 0,
+            "keyword": "PUPPY",
+            "value": VISIBLE,
+            "agent": agent,
+            "model": model,
+            "family": family,
+            "effort": None,
+            "prompt_id": "kw_v0",
+            "prompt_hash": "h" * 64,
+            "schema_id": SCHEMA_ID,
+            "sheet_file": "review/r/sheet-1.png",
+            "keyword_run_id": "r",
+            "content_id": "c1",
+            "judged_at": datetime(2026, 1, 1, tzinfo=UTC).isoformat(),
+            "evidence": None,
+        }
+    ]
+    table = pa.Table.from_pylist(rows, schema=JUDGMENT_SCHEMA)
+    pq.write_table(table, path)
+    answer = {
+        "batch_id": "1",
+        "binding": "b",
+        "judgments": [{"sheet_index": 1, "answers": [{"keyword_index": 0, "value": VISIBLE}]}],
+    }
+    seal = make_seal(
+        run_id="r",
+        batch_id="1",
+        sheet_file="review/r/sheet-1.png",
+        sheet_sha256="s" * 64,
+        questions=[],
+        judge={"agent": agent, "model": model, "family": family},
+        prompt_hash="h" * 64,
+        answer=answer,
+        rows=table.to_pylist(),
+    )
+    path.with_name(path.name.removesuffix(".parquet") + SEAL_SUFFIX).write_bytes(seal)
+    return path
+
+
 def test_the_import_command_commits_the_table_with_hashed_evidence_and_refuses_one_judge(
     monkeypatch: pytest.MonkeyPatch, project: Any, tmp_path: Any, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """The command end to end through `main`: the digests recorded are those of the judge files' bytes (never typed), the
-    table reads back, and one judge file is refused with exit 2 and nothing committed (F3)."""
+    """The command end to end through `main`: the digests recorded are those of the verified sealed judge files' bytes
+    (never typed), the table reads back, and one judge file is refused with exit 2 and nothing committed (F3)."""
     import hashlib
 
     from curation.ground_truth.__main__ import main
@@ -436,9 +507,8 @@ def test_the_import_command_commits_the_table_with_hashed_evidence_and_refuses_o
     from fit_helpers import fit_open_store
 
     csv_file = _cli(monkeypatch, project, tmp_path)
-    a, b = tmp_path / "judge-a.csv", tmp_path / "judge-b.txt"
-    a.write_bytes(b"first judge")
-    b.write_bytes(b"second judge")
+    a = _sealed_verdict(tmp_path, "claude_cli", "claude-opus", "anthropic")
+    b = _sealed_verdict(tmp_path, "codex_cli", "gpt-5", "openai")
     assert main(_argv(csv_file, tmp_path, [a])) == 2
     assert "two distinct" in capsys.readouterr().err
     store = fit_open_store(project, "r2")
@@ -455,4 +525,4 @@ def test_the_import_command_commits_the_table_with_hashed_evidence_and_refuses_o
     finally:
         store.close("r2")
     assert rows[0]["evidence_sha256"] == [hashlib.sha256(p.read_bytes()).hexdigest() for p in (a, b)]
-    assert [e["file"] for e in record["evidence"]] == ["judge-a.csv", "judge-b.txt"]
+    assert [e["file"] for e in record["evidence"]] == [a.name, b.name]

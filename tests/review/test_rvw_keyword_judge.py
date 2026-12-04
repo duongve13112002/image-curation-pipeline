@@ -499,6 +499,22 @@ def test_edited_verdict_files_that_still_look_valid_are_refused_at_the_second_im
         import_keyword_judgments(store, RUN, 2)
 
 
+def test_plan_and_run_bar_the_same_teacher_family(root: Path) -> None:
+    store, log = exported(root), root / "calls.log"
+    key = f"{PREFIX}/keyword-1.parquet"
+    batch = read_parquet(store, key)
+    rows = [{**row, "exclude_agents": ["vlm:provider:teacher"]} for row in batch.to_pylist()]
+    _put_table(store, key, pa.Table.from_pylist(rows, schema=batch.schema))
+    providers = {"A": provider("A", "ok", log), "B": provider("B", "ok", log)}
+    families = {"teacher": "same-family", "model-A": "same-family", "model-B": "other"}
+    ags = keyword_agents(project(root), providers)
+    plan = "\n".join(plan_keyword_judge(store, ags, RUN, families=families))
+    assert "eligible ['B']" in plan.split("sheet 1:")[1].split("sheet 2:")[0]
+    judge(store, root, providers, families=families)
+    assert agent_key("A") not in judgment_files(store, PREFIX).get(1, {})
+    assert agent_key("B") in judgment_files(store, PREFIX)[1]
+
+
 def test_a_judgment_file_without_its_seal_is_refused(root: Path) -> None:
     store, log = exported(root), root / "calls.log"
     judge(store, root, {"A": provider("A", "ok", log)})

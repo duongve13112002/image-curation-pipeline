@@ -80,6 +80,9 @@ OPTIONAL = ("agent", "model", "effort", "prompt_id", "reason")
 def vouched(row: Mapping[str, Any], receipts: Mapping[tuple[Any, ...], Mapping[str, Any]], kind: str) -> bool:
     """Whether a stored user row equals the receipt of its slot on every judgement column (`reviewed_at` as an instant:
     two spellings of one time tie in `merged`, so the two tables may keep different ones)."""
+    cid = row.get("content_id")
+    if not isinstance(cid, str) or not cid:
+        return False
     receipt = receipts.get((kind, *stored_key(row)))
     if receipt is None or parse_time(receipt["reviewed_at"]) != parse_time(row["reviewed_at"]):
         return False
