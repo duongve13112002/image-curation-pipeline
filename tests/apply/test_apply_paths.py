@@ -7,13 +7,15 @@ from __future__ import annotations
 import errno
 import os
 import shutil
+import threading
 from pathlib import Path
 
 import pytest
 from apply_helpers import apply_settings, dir_link, file_bytes, make_world, snapshot
+from test_af04_capture import PosixBranch
 from test_apply_run import _expected_out, _expected_quarantine
 
-from curation.apply import fsops, run_apply
+from curation.apply import execute, fsops, run_apply
 from curation.apply.execute import _do_op
 from curation.apply.plan import Op
 from curation.apply.recover import new_attempt
@@ -61,50 +63,115 @@ def test_a_source_that_is_a_file_link_is_not_touched(root: Path) -> None:
     assert os.path.islink(target) and real.read_bytes() == file_bytes("a", "dogs/1.jpg")
 
 
+@pytest.mark.parametrize(("posix", "refusal"), [(False, False), (True, False), (True, True)])
 def test_a_move_across_volumes_copies_verifies_then_removes(
-    root: Path, monkeypatch: pytest.MonkeyPatch
+    root: Path, monkeypatch: pytest.MonkeyPatch, posix: bool, refusal: bool
 ) -> None:
     w = make_world(root)
-    monkeypatch.setattr(
-        fsops, "hard_link", lambda src, dst: "cross"
-    )  # TEST DOUBLE: every link crosses a volume
-    result = run_apply(w.store, apply_settings(root, **{"apply.mode": "move"}), execute=True)
+    before = snapshot(root / "in")
+    taken = root / "out" / "Dog" / "1.jpg"
+    if posix:
+        monkeypatch.setattr(fsops, "os", PosixBranch())
+    real_link, real_remove, real_holds = fsops.hard_link, fsops.remove_verified, execute._holds
+    verified: list[Path] = []
+    checks = threading.local()
+
+    def cross(src: Path, dst: Path) -> str:  # TEST DOUBLE: only links across directories cross volumes
+        if src.parent != dst.parent:
+            return "cross"
+        if refusal:
+            if dst == taken:
+                taken.write_bytes(b"competitor")
+            return "unsupported"
+        return real_link(src, dst)
+
+    def holds(dst: Path, expect: str) -> bool:
+        result = real_holds(dst, expect)
+        if result:
+            checks.digest = expect
+        return result
+
+    def remove_after_publication(src: Path, tomb: Path, expect: str, capture: Path | None = None) -> bool:
+        assert src.exists() and getattr(checks, "digest", None) == expect
+        checks.digest = None
+        verified.append(src)
+        return real_remove(src, tomb, expect, capture)
+
+    monkeypatch.setattr(fsops, "hard_link", cross)
+    monkeypatch.setattr(execute, "_holds", holds)
+    monkeypatch.setattr(fsops, "remove_verified", remove_after_publication)
+    result = run_apply(
+        w.store, apply_settings(root, **{"apply.mode": "move", "runtime.retry_limit": 0}), execute=True
+    )
+    if refusal:
+        assert result.counts["failed"] == 9, result.text()
+        assert all(
+            "atomic no-replace publication requires hard links" in p["detail"] for p in result.problems
+        )
+        assert taken.read_bytes() == b"competitor" and snapshot(root / "in") == before
+        assert snapshot(root / "out") == {str(taken): b"competitor"}
+        assert not snapshot(root / "quar") and not verified
+        return
     assert result.counts["done"] == 9 and not result.problems, result.text()
+    assert len(verified) == 9
     assert snapshot(root / "out") == _expected_out(root)
     assert snapshot(root / "quar") == _expected_quarantine(root, result.plan.apply_run_id)
     assert {p.name for p in (root / "in").rglob("*") if p.is_file()} == {"info.txt"}
 
 
-def test_a_file_system_without_hard_links_still_never_overwrites(
-    root: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("posix", [False, True])
+def test_a_file_system_without_hard_links_refuses_posix_publication(
+    root: Path, monkeypatch: pytest.MonkeyPatch, posix: bool
 ) -> None:
     w = make_world(root)
+    before = snapshot(root / "in")
+    if posix:
+        monkeypatch.setattr(fsops, "os", PosixBranch())
+    taken = root / "out" / "Dog" / "1.jpg"
+    taken.parent.mkdir(parents=True)
+    posix_branch = fsops.os.name == "posix"
+    if not posix_branch:
+        taken.write_bytes(b"not ours")
 
     def no_links(src: str, dst: str) -> None:  # TEST DOUBLE: a file system without hard links
+        if posix_branch and Path(dst) == taken:
+            taken.write_bytes(b"not ours")  # competitor arrives at the publication boundary
         raise OSError(errno.EPERM, "hard links are not supported")
 
     monkeypatch.setattr(fsops.os, "link", no_links)
-    taken = root / "out" / "Dog" / "1.jpg"
-    taken.parent.mkdir(parents=True)
-    taken.write_bytes(b"not ours")
-    result = run_apply(w.store, apply_settings(root), execute=True)
-    assert result.counts["done"] == 8 and result.counts["conflict"] == 1, result.text()
+    result = run_apply(w.store, apply_settings(root, **{"runtime.retry_limit": 0}), execute=True)
     assert taken.read_bytes() == b"not ours"
-    expected = _expected_out(root)
-    expected[str(taken)] = b"not ours"
-    assert snapshot(root / "out") == expected
+    if posix_branch:
+        assert result.counts["failed"] == 9 and len(result.problems) == 9, result.text()
+        assert all(
+            "atomic no-replace publication requires hard links" in p["detail"] for p in result.problems
+        )
+        assert snapshot(root / "in") == before
+        assert snapshot(root / "out") == {str(taken): b"not ours"}
+        assert not snapshot(root / "quar")
+    else:
+        assert result.counts["done"] == 8 and result.counts["conflict"] == 1, result.text()
     assert not list((root / "out").rglob("*.part"))
 
 
+@pytest.mark.parametrize("posix", [False, True])
 def test_publish_refuses_an_existing_destination_on_every_path(
-    root: Path, monkeypatch: pytest.MonkeyPatch
+    root: Path, monkeypatch: pytest.MonkeyPatch, posix: bool
 ) -> None:
+    if posix:
+        monkeypatch.setattr(fsops, "os", PosixBranch())
     part, dst = root / "x.part", root / "x"
     for outcome in ("linked", "unsupported"):
         part.write_bytes(b"new")
         dst.write_bytes(b"old")
         if outcome == "unsupported":
             monkeypatch.setattr(fsops, "hard_link", lambda s, d: "unsupported")  # TEST DOUBLE
+            if fsops.os.name == "posix":
+                with pytest.raises(OSError) as error:
+                    fsops.publish(part, dst)
+                assert error.value.errno == errno.ENOTSUP
+                assert dst.read_bytes() == b"old" and part.read_bytes() == b"new"
+                continue
         assert fsops.publish(part, dst) is False
         assert dst.read_bytes() == b"old" and part.read_bytes() == b"new"
         dst.unlink()

@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 from apply_helpers import PATHS, apply_settings, file_bytes, make_world, snapshot
+from test_af04_capture import PosixBranch
 from test_apply_run import _expected_out, _expected_quarantine
 
 from curation.apply import fsops, run_apply, run_undo
@@ -76,14 +77,28 @@ def test_a_temporary_copy_of_a_read_only_file_is_removable(root: Path, read_only
 
 
 # F9 (copy branch): the temporary copy is damaged after its stream digest was taken
+@pytest.mark.parametrize(("posix", "refusal"), [(False, False), (True, False), (True, True)])
 def test_undo_keeps_the_quarantine_when_the_restored_copy_is_damaged(
-    root: Path, monkeypatch: pytest.MonkeyPatch
+    root: Path, monkeypatch: pytest.MonkeyPatch, posix: bool, refusal: bool
 ) -> None:
     w = make_world(root)
     result = run_apply(w.store, apply_settings(root), execute=True)
     good = file_bytes("a", "dogs/3.jpg")
     real_copy = fsops.copy_to_part
-    monkeypatch.setattr(fsops, "hard_link", lambda s, d: "unsupported")  # TEST DOUBLE: no hard links
+    if posix:
+        monkeypatch.setattr(fsops, "os", PosixBranch())
+    real_link = fsops.hard_link
+
+    def cross(src: Path, dst: Path) -> str:  # TEST DOUBLE: cross-volume restore only
+        if src.parent != dst.parent:
+            return "cross"
+        if refusal:
+            if dst == root / "in" / "a" / "dogs" / "3.jpg":
+                dst.write_bytes(b"competitor")
+            return "unsupported"
+        return real_link(src, dst)
+
+    monkeypatch.setattr(fsops, "hard_link", cross)
 
     def damaged(src: Path, part: Path) -> tuple[str, int]:  # TEST DOUBLE: bytes change after the digest
         digest = real_copy(src, part)
@@ -92,7 +107,15 @@ def test_undo_keeps_the_quarantine_when_the_restored_copy_is_damaged(
         return digest
 
     monkeypatch.setattr(fsops, "copy_to_part", damaged)
-    undone = run_undo(apply_settings(root), result.plan.plan_id, execute=True)
+    undone = run_undo(apply_settings(root, **{"runtime.retry_limit": 0}), result.plan.plan_id, execute=True)
+    if refusal:
+        assert undone.counts["failed"] == 3, undone.text()
+        assert all(
+            "atomic no-replace publication requires hard links" in p["detail"] for p in undone.problems
+        )
+        assert _quarantined(root, result.plan.apply_run_id, "dogs/3.jpg").read_bytes() == good
+        assert (root / "in" / "a" / "dogs" / "3.jpg").read_bytes() == b"competitor"
+        return
     details = {p["relative_path"]: (p["status"], p["detail"].split(":", 1)[0]) for p in undone.problems}
     assert details == {"dogs/3.jpg": ("conflict", "restored_path_changed")}, undone.text()
     assert _quarantined(root, result.plan.apply_run_id, "dogs/3.jpg").read_bytes() == good
