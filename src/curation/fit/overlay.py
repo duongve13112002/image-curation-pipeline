@@ -573,8 +573,12 @@ def write_overlay(
         path, project_root, results, evidence, scenarios, previous, operating, calibrators, origin
     )
     tmp = path.with_name(path.name + ".part")
-    tmp.write_bytes(new.encode("utf-8"))
-    os.replace(tmp, path)
+    try:
+        tmp.write_bytes(new.encode("utf-8"))
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     try:
         loaded = thaw(load_profile(path, project_root=project_root).values)
         for key, value in merged.values.items():
@@ -585,13 +589,18 @@ def write_overlay(
                 raise FitError(f"{key} reloads as {_get(loaded, key)!r}, not the chain-root value {value!r}")
     except BaseException as exc:
         # whatever interrupts the reload (an interrupt, memory exhaustion included) leaves the old overlay in place,
-        # so it keeps matching the record `run_fit` restores (T-FUP-C fix 1, R1). The restore replaces the file in one step
-        # like the write: a truncate-then-write would show a reader an empty overlay (T-FLAKE-FIT)
-        tmp.write_bytes(old)
-        os.replace(tmp, path)
+        # so it keeps matching the record `run_fit` restores (T-FUP-C fix 1, R1). Restore failures attach as notes
+        # without masking `exc` (RV1-06).
+        from .evidence import restore_files
+
+        before_notes = len(getattr(exc, "__notes__", ()))
+        restore_files([(path, old)], exc)
         if isinstance(exc, (ProfileError, FitError, KeyError)):
-            raise FitError(
-                f"the fitted values do not load back from {path.name} (file restored): {exc}"
-            ) from exc
+            restore_notes = getattr(exc, "__notes__", ())[before_notes:]
+            outcome = "restore failed" if restore_notes else "file restored"
+            wrapped = FitError(f"the fitted values do not load back from {path.name} ({outcome}): {exc}")
+            for note in restore_notes:
+                wrapped.add_note(note)
+            raise wrapped from exc
         raise
     return dict(merged.adopted)

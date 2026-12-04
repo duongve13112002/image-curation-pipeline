@@ -213,6 +213,8 @@ def fit_isotonic(raw: Any, y: Any, *, min_block_rows: int) -> IsotonicMap:
         while len(blocks) > 1 and blocks[-2][0] / blocks[-2][1] >= blocks[-1][0] / blocks[-1][1]:
             _pool(blocks, len(blocks) - 2)
     _pool_small(blocks, min_block_rows)
+    if len(blocks) < 2:
+        raise CalibrationRefused("isotonic regression collapsed to one constant level: no informative map")
     xs: list[float] = []
     out: list[float] = []
     for k, (s, c, lo, hi) in enumerate(blocks):

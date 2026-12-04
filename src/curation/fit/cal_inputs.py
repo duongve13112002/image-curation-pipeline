@@ -14,6 +14,7 @@ from typing import Any
 
 from curation.ground_truth import LoadedScenario, load_scenario
 from curation.ground_truth.keyword_agent_labels import KeywordLabels, keyword_for_scorer
+from curation.ground_truth.keywords import Compare
 from curation.vlm.chunk_sets import (
     chunk_extent_digest,
     chunk_extent_shard,
@@ -47,6 +48,7 @@ from .pairs import (
     RoleIdentity,
     VlmRow,
     keyword_verdicts,
+    label_keyword,
     merge_runs,
     modes_of_answers,
     production_concept_label,
@@ -81,8 +83,13 @@ class CalData:
 
 def _production_candidates(
     rows: Sequence[ScenarioRows],
+    *,
+    compare: Compare | None = None,
 ) -> list[tuple[str, tuple[str, str], str, ImageTruth]]:
     candidates = []
+    truth_kwargs: dict[str, Any] = {"production": True}
+    if compare is not None:
+        truth_kwargs["compare"] = compare
     for scenario in rows:
         by_occ = files_by_occurrence(scenario.files)
         for row in scenario.labels:
@@ -97,7 +104,7 @@ def _production_candidates(
             f = by_occ.get(key)
             if f is None or f["status"] != STATUS_OK or f.get("content_id") is None:
                 continue
-            one, _ = truth_of(scenario.scenario_id, [row], [f], production=True)
+            one, _ = truth_of(scenario.scenario_id, [row], [f], **truth_kwargs)
             if one:
                 content = f["content_id"]
                 candidates.append((scenario.scenario_id, key, content, one[content]))
@@ -405,11 +412,21 @@ def load_cal_inputs(
         raise FitInputError(
             f"none of the scenarios {dict(kinds)} has a kind the calibration fits use: {list(CAL_KINDS)}"
         )
-    one_build({sid: loaded[sid].scenario for sid in live})
+    production_ids = {sid for sid in live if loaded[sid].report.get("schema") == "production_scenario.v1"}
+    if production_ids and len(production_ids) != len(live):
+        raise FitInputError("dev and production scenarios cannot be mixed in one calibration fit")
+    if production and not production_ids:
+        raise FitInputError(f"dev scenario(s) {sorted(live)} cannot be loaded in production calibration mode")
+    if not production and production_ids:
+        raise FitInputError(
+            f"production scenario(s) {sorted(production_ids)} require production calibration mode"
+        )
+    if not production_ids:
+        one_build({sid: loaded[sid].scenario for sid in live})
     files = {sid: _read_files(store, sid) for sid in live}
     scenario_rows = [ScenarioRows(sid, kinds[sid], loaded[sid].labels, files[sid]) for sid in live]
     content_splits(scenario_rows)
-    candidates = _production_candidates(scenario_rows) if production else []
+    candidates = _production_candidates(scenario_rows, compare=s.keyword_compare) if production else []
     representatives = (
         production_representatives(
             scenario_rows,
@@ -456,7 +473,12 @@ def load_cal_inputs(
                         continue
                 selected.append(row)
             labels = selected
-        truth[sid], counts = truth_of(sid, labels, files[sid], **({"production": True} if production else {}))
+        truth_kwargs: dict[str, Any] = {}
+        if production:
+            truth_kwargs["production"] = True
+        if s.keyword_compare is not None:
+            truth_kwargs["compare"] = s.keyword_compare
+        truth[sid], counts = truth_of(sid, labels, files[sid], **truth_kwargs)
         if production:
             if excluded:
                 counts["duplicate_excluded"] = excluded
@@ -532,7 +554,7 @@ def load_cal_inputs(
                     )
                 except (ValueError, KeyError, TypeError) as exc:
                     raise FitInputError("concept labels: invalid pair identity") from exc
-            validate_against_build(pair_table(pair_rows), store, config, live)
+            validate_against_build(pair_table(pair_rows), store, config, live, compare=s.keyword_compare)
             families = _families(config)
             scorer_family = family_of(info["embedding_model_id"], families)
             for judge in record["judges"]:
@@ -595,7 +617,7 @@ def load_cal_inputs(
                 keyword_label = any(
                     int(k["concept_ordinal"]) == ordinal
                     and 0 <= int(k["keyword_index"]) < len(words)
-                    and words[int(k["keyword_index"])] in item.present
+                    and label_keyword(words[int(k["keyword_index"])], item) is True
                     and production_concept_label([words[int(k["keyword_index"])]], item, own=True) is True
                     for k in keyword_index[(sid, content)]
                 )

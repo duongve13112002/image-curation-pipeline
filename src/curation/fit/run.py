@@ -36,7 +36,7 @@ from .cal_settings import CalSettings, overlay_view
 from .cv_settings import CvSettings
 from .dedup import fit_dedup
 from .errors import FitConfigError, FitError
-from .evidence import REPORT_JSON, REPORT_MD, report_dir, write_atomic, write_report
+from .evidence import REPORT_JSON, REPORT_MD, BulkSnapshot, report_dir, restore_files, write_report
 from .health import fit_health
 from .held_pairs import held_dedup, held_nudenet, holds_any
 from .inputs import FitInputs, load_inputs, production_provenance
@@ -694,6 +694,7 @@ def run_fit(
     written = (
         write_artifacts(store, results, cal_settings, run_id, md_rel) if cal_settings is not None else None
     )
+    bulk_snapshot = BulkSnapshot.capture(bulk)
     try:
         info = info_with_hashes(
             inputs.info, written
@@ -731,17 +732,17 @@ def run_fit(
             calibrators=replaced,
             **({"origin": "production"} if production else {}),
         )
-    except BaseException:
+    except BaseException as exc:
         if written is not None:
-            written.undo()
+            written.undo(exc)
         # the report replaced the old record before the overlay write failed (the overlay restores itself), so here the old
         # record goes back: an old overlay that cites this run id would disagree with a new record and fail to load
         # (review N2, fix 1). A record that did not exist before stays: it is the
         # evidence of the fit that failed.
-        for name, old in old_record.items():
-            if old is not None:
-                write_atomic(evidence / name, old)
+        restore_files([(evidence / name, old) for name, old in old_record.items() if old is not None], exc)
+        bulk_snapshot.restore(exc)
         raise
+    bulk_snapshot.discard()
     return RunReport(tuple(results), tuple(resumed), tuple(files), values, dict(merged.released))
 
 

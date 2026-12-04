@@ -803,6 +803,7 @@ def _crop_band(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
 
 # protocol-bound: the machine-readable record the fit mode writes beside its evidence report (src/curation/fit/evidence.py)
 FIT_RECORD = "fit_result.json"
+PROBE_FIT_RECORD = "probe_fit.json"
 # protocol-bound: a bounded parser limit for that record (it holds a few dozen values and counts)
 FIT_RECORD_MAX_BYTES = 4 * 1024 * 1024
 # protocol-bound: splits the dev-fitted file into its hand-written header and the region the fit mode writes
@@ -927,6 +928,8 @@ def _fitted_record_problems(
     adopted_only: bool = False,
     report_file: Path | None = None,
     require_profile_binding: bool = False,
+    *,
+    is_probe: bool = False,
 ) -> list[str]:
     """The record of a fit run against this profile: same origin, and every value it adopted is in the profile
     unchanged and listed in `fitted.keys` (so a hand-edited value, a relabelled origin or a key dropped from the list
@@ -938,7 +941,7 @@ def _fitted_record_problems(
         if record_file.stat().st_size > FIT_RECORD_MAX_BYTES:
             return [f"the fit record {record_file.name!r} is larger than {FIT_RECORD_MAX_BYTES} bytes"]
         raw = record_file.read_text(encoding="utf-8")
-        record = _strict_production_record(raw) if origin == "production" else json.loads(raw)
+        record = _strict_production_record(raw) if (origin == "production" or is_probe) else json.loads(raw)
     except FileNotFoundError:
         return [f"the fit record {record_file.name!r} beside the evidence report does not exist (R-004)"]
     except (OSError, ValueError, RecursionError) as exc:
@@ -947,6 +950,10 @@ def _fitted_record_problems(
     if not isinstance(values, dict) or not isinstance(record.get("origin"), str):
         return [f"the fit record {record_file.name!r} has no `origin` and `values`"]
     problems: list[str] = []
+    if is_probe:
+        from curation.fit.probe import verify_probe_fit_record
+
+        problems.extend(verify_probe_fit_record(record, filename=record_file.name))
     if record["origin"] != origin:
         problems.append(f"fitted.origin is {origin!r} but the fit record says {record['origin']!r}")
     present: dict[str, Any] = {}
@@ -955,7 +962,11 @@ def _fitted_record_problems(
         if exists:
             present[key] = got
     problems.extend(record_value_problems(values, present, keys, all_keys, inherited))
-    if origin == "dev" and adopted_only:
+    if origin == "dev" and adopted_only and is_probe:
+        problems.append(
+            "probe fit records carry dev 4-column labels without gold provenance and cannot satisfy `production_use`"
+        )
+    elif origin == "dev" and adopted_only:
         info = record.get("info")
         fingerprints = info.get("gold_fingerprints") if isinstance(info, dict) else None
         fit_hash = record.get("config_hash")
@@ -1035,7 +1046,7 @@ def _fitted_record_problems(
                     problems.append("production report does not bind its profile hash and provenance digests")
         except (OSError, UnicodeDecodeError, TypeError) as exc:
             problems.append(f"production evidence report cannot be hashed: {exc}")
-    if adopted_only or origin == "production":
+    if adopted_only or origin == "production" or is_probe:
         problems.extend(_status_problems(record, [k for k in keys if isinstance(k, str)]))
     bound = values if all_keys is None else [k for k in keys if isinstance(k, str)]
     problem = _embedding_binding_problem(
@@ -1504,11 +1515,21 @@ def _evidence_problems(
         return [f"the evidence report {rel!r} resolves outside the project root"]
     if not (root / rel).is_file():
         return [f"the evidence report {rel!r} does not exist (R-004)"]
-    record_file = (root / rel).with_name(FIT_RECORD)
+    is_probe = Path(rel).name == PROBE_FIT_RECORD
+    record_file = root / rel if is_probe else (root / rel).with_name(FIT_RECORD)
     if not fspath.is_under(fspath.resolve(record_file), fspath.resolve(root)):
         return [f"the fit record beside {rel!r} resolves outside the project root"]
     return _fitted_record_problems(
-        v, origin, keys, record_file, all_keys, inherited, adopted_only, root / rel, require_profile_binding
+        v,
+        origin,
+        keys,
+        record_file,
+        all_keys,
+        inherited,
+        adopted_only,
+        root / rel,
+        require_profile_binding,
+        is_probe=is_probe,
     )
 
 

@@ -31,9 +31,10 @@ import dataclasses
 import json
 from collections import Counter
 from collections.abc import Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
+from curation.ground_truth.keywords import Compare
 from curation.router.run import concept_pairs, feature_row
 from curation.vlm.stage_calibration import IMAGE_SOURCE_ORIGINAL, Key
 
@@ -87,6 +88,31 @@ CROSS_KEEP, CROSS_DROP = "keep", "drop"  # protocol-bound: values of `fit.keywor
 CROSS_RULES = (CROSS_KEEP, CROSS_DROP)
 
 
+# protocol-bound: matches the default `input.folder_mode.keyword_compare` for unit callers without `CalSettings`
+DEFAULT_KEYWORD_COMPARE = Compare("NFC", True)
+
+
+def _fold(word: str, truth: ImageTruth) -> str:
+    return truth.compare.fold(word)
+
+
+def _folded_set(words: Iterable[str], truth: ImageTruth) -> frozenset[str]:
+    return frozenset(truth.compare.fold(w) for w in words)
+
+
+def _judged_lookup(
+    judged: Mapping[str, bool | None], word: str, truth: ImageTruth
+) -> tuple[bool, bool | None]:
+    if word in judged:
+        return True, judged[word]
+    target = _fold(word, truth)
+    matches = [v for k, v in judged.items() if _fold(k, truth) == target]
+    if not matches:
+        return False, None
+    distinct = set(matches)
+    return True, next(iter(distinct)) if len(distinct) == 1 else None
+
+
 @dataclass(frozen=True)
 class ImageTruth:
     split: str
@@ -99,57 +125,81 @@ class ImageTruth:
     production: bool = False
     outcome: str | None = None
     forbidden: frozenset[str] = frozenset()
+    compare: Compare = field(default=DEFAULT_KEYWORD_COMPARE, repr=False, compare=False)
 
 
 def _production_inconsistent(truth: ImageTruth) -> bool:
+    present = _folded_set(truth.present, truth)
+    unknown = _folded_set(truth.unknown, truth)
     return bool(
-        (truth.outcome == "no_match" and truth.present)
-        or (truth.present & truth.unknown)
+        (truth.outcome == "no_match" and present)
+        or (present & unknown)
         or (truth.outcome is not None and truth.outcome in truth.forbidden)
     )
 
 
 def production_concept_label(keywords: Sequence[str], truth: ImageTruth, *, own: bool) -> bool | None:
     """Use only the manifest's label for this occurrence's own concept."""
-    if (
-        not own
-        or truth.outcome is None
-        or not keywords
-        or set(keywords) & truth.unknown
-        or _production_inconsistent(truth)
-    ):
+    kw = _folded_set(keywords, truth)
+    present = _folded_set(truth.present, truth)
+    unknown = _folded_set(truth.unknown, truth)
+    if not own or truth.outcome is None or not kw or kw & unknown or _production_inconsistent(truth):
         return None
     if truth.outcome == "no_match":
         return False
-    if set(keywords) <= truth.present:
+    if kw <= present:
         return True
     return None
 
 
 def label_concept(keywords: Sequence[str], truth: ImageTruth) -> bool | None:
     """True, False (construction negative) or None (unknown or partial: left out and counted)."""
-    kw = set(keywords)
-    if not kw or kw & truth.unknown:
+    kw = _folded_set(keywords, truth)
+    present = _folded_set(truth.present, truth)
+    unknown = _folded_set(truth.unknown, truth)
+    if not kw or kw & unknown:
         return None
-    if kw <= truth.present:
+    if kw <= present:
         return True
-    return None if kw & truth.present else False
+    return None if kw & present else False
 
 
 def own_wrong_folder(keywords: Sequence[str], truth: ImageTruth) -> bool:
     """The image's own folder holds keywords the key cannot judge and none it supports: the key places the image elsewhere."""
-    kw = set(keywords)
-    return bool(kw & truth.unknown) and not kw & truth.present
+    kw = _folded_set(keywords, truth)
+    present = _folded_set(truth.present, truth)
+    unknown = _folded_set(truth.unknown, truth)
+    return bool(kw & unknown) and not kw & present
 
 
 def label_keyword(keyword: str, truth: ImageTruth) -> bool | None:
-    if keyword in truth.unknown:
+    k = _fold(keyword, truth)
+    if k in _folded_set(truth.unknown, truth):
         return None
-    return keyword in truth.present
+    return k in _folded_set(truth.present, truth)
+
+
+def _truth_identity(item: ImageTruth) -> tuple[Any, ...]:
+    return (
+        item.split,
+        item.folder,
+        _folded_set(item.present, item),
+        _folded_set(item.unknown, item),
+        item.group,
+        item.production,
+        item.outcome,
+        _folded_set(item.forbidden, item),
+        item.compare,
+    )
 
 
 def truth_of(
-    scenario_id: str, labels: Iterable[Row], files: Iterable[Row], *, production: bool = False
+    scenario_id: str,
+    labels: Iterable[Row],
+    files: Iterable[Row],
+    *,
+    production: bool = False,
+    compare: Compare | None = None,
 ) -> tuple[dict[str, ImageTruth], dict[str, int]]:
     """Per decoded gold content of one scenario: its split, folder and the tags the key supports or cannot judge. A
     content named twice with different tags is dropped (counted), never guessed."""
@@ -157,6 +207,7 @@ def truth_of(
     truth: dict[str, ImageTruth] = {}
     dropped: set[str] = set()
     counts: Counter[str] = Counter()
+    tag_compare = DEFAULT_KEYWORD_COMPARE if compare is None else compare
     for row in labels:
         if (
             row["tier"] != "gold"
@@ -182,10 +233,11 @@ def truth_of(
             production,
             row.get("expected_outcome") if production else None,
             frozenset(row.get("forbidden_outcomes") or ()) if production else frozenset(),
+            tag_compare,
         )
         if content in dropped:
             continue
-        if content in truth and truth[content] != item:
+        if content in truth and _truth_identity(truth[content]) != _truth_identity(item):
             del truth[content]
             dropped.add(content)
             counts["conflicting_labels"] += 1
@@ -247,7 +299,7 @@ def keyword_verdicts(
                     f"keyword label for {key} says split {r['split']!r} but gold has {item.split!r}: the judgments "
                     "belong to another build; export and judge again"
                 )
-            if r["keyword"] not in item.present:
+            if _fold(r["keyword"], item) not in _folded_set(item.present, item):
                 raise FitInputError(
                     f"keyword label for {key} names {r['keyword']!r}, which gold does not list for the image"
                 )
@@ -475,11 +527,14 @@ def router_pairs(
         word = words[k]
         role, own_row, label, source = KIND_KEYWORD, True, None, ""
         in_own_folder = ordinal == ordinal_of.get(item.folder)
+        word_f = _fold(word, item)
+        present_f = _folded_set(item.present, item)
+        unknown_f = _folded_set(item.unknown, item)
         hit = user.lookup(content, [word]) if user is not None else None
         applied = False
         if user is not None and hit is not None:
             gold = label_keyword(word, item)
-            wrong = in_own_folder and word in item.unknown
+            wrong = in_own_folder and word_f in unknown_f
             prior = (
                 PRIOR_GOLD
                 if gold is True
@@ -497,24 +552,24 @@ def router_pairs(
             if (
                 not in_own_folder
                 or item.outcome is None
-                or word in item.unknown
-                or word not in item.present
+                or word_f in unknown_f
+                or word_f not in present_f
                 or _production_inconsistent(item)
             ):
                 counts["keyword_unknown"] += 1
                 continue
             label = True
         elif hit is not None and hit.value is not None and applied:
-            if verdicts is not None and word in verdicts.by_content.get(content, {}):
+            if verdicts is not None and _judged_lookup(verdicts.by_content.get(content, {}), word, item)[0]:
                 counts["agent_keyword_label_superseded"] += 1
             label, source = hit.value, LABEL_SOURCE
-            wrong = in_own_folder and word in item.unknown
+            wrong = in_own_folder and word_f in unknown_f
             own_row = True if verdicts is None else in_own_folder
             if not in_own_folder:
                 role = KIND_KEYWORD_CROSS
             elif not label and wrong:
                 role = KIND_KEYWORD_OWN_WRONG_FOLDER
-        elif in_own_folder and word in item.unknown:
+        elif in_own_folder and word_f in unknown_f:
             role, label = KIND_KEYWORD_OWN_WRONG_FOLDER, False  # pessimistic: unknown counts as absent
             counts[KIND_KEYWORD_OWN_WRONG_FOLDER] += 1
         elif verdicts is None:
@@ -523,15 +578,16 @@ def router_pairs(
         else:
             own_row = in_own_folder
             judged = verdicts.by_content.get(content, {})
+            judged_hit, judged_val = _judged_lookup(judged, word, item)
             if own_row and len(words) > 1:
                 role = KIND_KEYWORD_OWN_AGENT
-                if word not in judged:
+                if not judged_hit:
                     counts["keyword_own_not_judged"] += 1
                     continue
-                if judged[word] is None:
+                if judged_val is None:
                     counts["keyword_agent_excluded"] += 1
                     continue
-                label = judged[word]
+                label = judged_val
             elif own_row:
                 role = KIND_KEYWORD_OWN_GOLD
             else:
@@ -539,7 +595,7 @@ def router_pairs(
                 if verdicts.cross_concept_rows == CROSS_DROP:
                     counts["keyword_cross_dropped"] += 1
                     continue
-                if word in judged:  # the agents judged this very text for the image: one label, theirs
+                if judged_hit:  # the agents judged this very text for the image: one label, theirs
                     counts["keyword_cross_text_judged"] += 1
                     continue
         if label is None:
@@ -727,8 +783,8 @@ def vlm_rows(
                 if own_folder
                 and item.outcome is not None
                 and not _production_inconsistent(item)
-                and keyword in item.present
-                and keyword not in item.unknown
+                and keyword is not None
+                and label_keyword(keyword, item) is True
                 else None
             )
         elif item.production:
@@ -737,7 +793,7 @@ def vlm_rows(
             k = c["keyword_index"]
             keyword = words[k] if k is not None and 0 <= k < len(words) else None
             label = None if keyword is None else label_keyword(keyword, item)
-            if keyword is not None and own_folder and keyword in item.unknown:
+            if keyword is not None and own_folder and _fold(keyword, item) in _folded_set(item.unknown, item):
                 label, population = (
                     False,
                     POP_OWN_WRONG_FOLDER,

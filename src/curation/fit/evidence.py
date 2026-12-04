@@ -20,7 +20,11 @@ import hashlib
 import json
 import os
 import re
+import shutil
+import stat
+import tempfile
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -76,14 +80,170 @@ def clear_owned(
 def write_atomic(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".part")
-    tmp.write_bytes(data)
-    os.replace(tmp, path)
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def restore_files(entries: Sequence[tuple[Path, bytes | None]], primary: BaseException) -> None:
+    """Best-effort restore of every file independently; attaches restore failures as notes without masking `primary`."""
+    for path, old in entries:
+        try:
+            path.with_name(path.name + ".part").unlink(missing_ok=True)
+            if old is not None:
+                write_atomic(path, old)
+            else:
+                path.unlink(missing_ok=True)
+        except BaseException as rb_exc:
+            primary.add_note(f"rollback failed for {path.name}: {type(rb_exc).__name__}: {rb_exc}")
+
+
+_COPY_CHUNK_BYTES = 1 << 20
+_BACKUP_PREFIX = ".bulk_snapshot_"
+
+
+@dataclass(frozen=True, slots=True)
+class _CapturedFile:
+    size: int
+    mtime_ns: int
+    linked: bool
+    digest: str | None
+
+
+def _stream_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(_COPY_CHUNK_BYTES):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _stream_copy_with_sha256(src: Path, dst: Path) -> str:
+    digest = hashlib.sha256()
+    with src.open("rb") as reader, dst.open("wb") as writer:
+        while chunk := reader.read(_COPY_CHUNK_BYTES):
+            digest.update(chunk)
+            writer.write(chunk)
+    shutil.copystat(src, dst)
+    return digest.hexdigest()
+
+
+def _file_unchanged(target: Path, backup: Path, cap: _CapturedFile) -> bool:
+    try:
+        target_stat = target.lstat()
+        backup_stat = backup.lstat()
+    except OSError:
+        return False
+    if not stat.S_ISREG(target_stat.st_mode):
+        return False
+    if cap.linked:
+        return (
+            os.path.samestat(target_stat, backup_stat)
+            and target_stat.st_size == cap.size
+            and target_stat.st_mtime_ns == cap.mtime_ns
+        )
+    return (
+        target_stat.st_size == cap.size
+        and target_stat.st_mtime_ns == cap.mtime_ns
+        and _stream_sha256(target) == cap.digest
+    )
+
+
+class BulkSnapshot:
+    """Disk-backed snapshot of a bulk Parquet directory for full transactional rollback without buffering tables in RAM."""
+
+    def __init__(
+        self,
+        directory: Path,
+        existed: bool,
+        backup_dir: Path | None,
+        files: dict[str, _CapturedFile],
+    ) -> None:
+        self.directory = directory
+        self.existed = existed
+        self.backup_dir = backup_dir
+        self.files = files
+
+    @classmethod
+    def capture(cls, directory: Path) -> BulkSnapshot:
+        if not directory.is_dir():
+            return cls(directory, False, None, {})
+        entries = [
+            entry for entry in sorted(directory.iterdir()) if entry.is_file() and not entry.is_symlink()
+        ]
+        if not entries:
+            return cls(directory, True, None, {})
+        backup_dir = Path(tempfile.mkdtemp(prefix=_BACKUP_PREFIX, dir=directory))
+        captured: dict[str, _CapturedFile] = {}
+        try:
+            for entry in entries:
+                st = entry.stat()
+                bak = backup_dir / entry.name
+                try:
+                    os.link(entry, bak)
+                    captured[entry.name] = _CapturedFile(st.st_size, st.st_mtime_ns, True, None)
+                except OSError:
+                    # Cross-link/permission fallback streams chunks without loading whole tables into RAM.
+                    digest = _stream_copy_with_sha256(entry, bak)
+                    captured[entry.name] = _CapturedFile(st.st_size, st.st_mtime_ns, False, digest)
+        except BaseException:
+            shutil.rmtree(backup_dir, ignore_errors=True)
+            raise
+        return cls(directory, True, backup_dir, captured)
+
+    def restore(self, primary: BaseException) -> None:
+        if self.directory.is_dir():
+            for entry in sorted(self.directory.iterdir()):
+                if entry.is_symlink() or not entry.is_file() or entry.name in self.files:
+                    continue
+                try:
+                    entry.unlink(missing_ok=True)
+                except BaseException as rb_exc:
+                    primary.add_note(
+                        f"rollback failed removing {entry.name}: {type(rb_exc).__name__}: {rb_exc}"
+                    )
+        if self.backup_dir is not None:
+            for name, cap in sorted(self.files.items()):
+                target = self.directory / name
+                bak = self.backup_dir / name
+                try:
+                    target.with_name(target.name + ".part").unlink(missing_ok=True)
+                    if _file_unchanged(target, bak, cap):
+                        bak.unlink(missing_ok=True)
+                    else:
+                        self.directory.mkdir(parents=True, exist_ok=True)
+                        os.replace(bak, target)
+                except BaseException as rb_exc:
+                    primary.add_note(f"rollback failed restoring {name}: {type(rb_exc).__name__}: {rb_exc}")
+            try:
+                shutil.rmtree(self.backup_dir, ignore_errors=True)
+            except BaseException as rb_exc:
+                primary.add_note(f"rollback failed cleaning backup dir: {type(rb_exc).__name__}: {rb_exc}")
+            self.backup_dir = None
+        if not self.existed and self.directory.is_dir():
+            try:
+                if not any(self.directory.iterdir()):
+                    self.directory.rmdir()
+            except OSError:
+                pass
+
+    def discard(self) -> None:
+        if self.backup_dir is not None:
+            shutil.rmtree(self.backup_dir, ignore_errors=True)
+            self.backup_dir = None
 
 
 def _parquet(path: Path, rows: Sequence[Mapping[str, Any]]) -> None:
     tmp = path.with_name(path.name + ".part")
-    pq.write_table(pa.Table.from_pylist([dict(r) for r in rows]), tmp)
-    os.replace(tmp, path)
+    try:
+        pq.write_table(pa.Table.from_pylist([dict(r) for r in rows]), tmp)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _fmt(x: float | None) -> str:
@@ -445,10 +605,15 @@ def write_report(
     # both files are complete beside the old ones before either is replaced: a failure while rendering or writing leaves the
     # old record whole; the record the loader reads (the JSON) is replaced last
     parts = [(md, md_bytes), (js, js_bytes)]
-    for target, data in parts:
-        target.with_name(target.name + ".part").write_bytes(data)
-    for target, _ in parts:
-        os.replace(target.with_name(target.name + ".part"), target)
+    try:
+        for target, data in parts:
+            target.with_name(target.name + ".part").write_bytes(data)
+        for target, _ in parts:
+            os.replace(target.with_name(target.name + ".part"), target)
+    except BaseException:
+        for target, _ in parts:
+            target.with_name(target.name + ".part").unlink(missing_ok=True)
+        raise
     written.extend([md, js])
     for r in results:
         if r.curve:

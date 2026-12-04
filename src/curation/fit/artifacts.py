@@ -96,10 +96,19 @@ class Written:
         default_factory=dict
     )  # artifact name -> the hash of the file written (T-CANDEXT F6)
 
-    def undo(self) -> None:
+    def undo(self, primary: BaseException | None = None) -> None:
+        errors: list[BaseException] = []
         for step in reversed(self._undo):
-            step()
+            try:
+                step()
+            except BaseException as exc:
+                if primary is not None:
+                    primary.add_note(f"artifact undo failed: {type(exc).__name__}: {exc}")
+                else:
+                    errors.append(exc)
         self._undo.clear()
+        if errors:
+            raise errors[0]
 
 
 def finalize(doc: dict[str, Any], run_id: str, evidence_report: str) -> dict[str, Any]:

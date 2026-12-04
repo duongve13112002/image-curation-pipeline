@@ -124,7 +124,10 @@ def test_isotonic_is_a_bounded_monotone_map_that_keeps_the_mean_and_loads_in_the
     raw, y = [p[0] for p in points], [p[1] for p in points]
     if all(y) or not any(y) or len(set(raw)) < 2:
         return
-    m = fit_isotonic(raw, y, min_block_rows=1)
+    try:
+        m = fit_isotonic(raw, y, min_block_rows=1)
+    except CalibrationRefused:
+        return  # F-078: PAV collapsed every block into one constant level
     assert all(b > a for a, b in zip(m.x, m.x[1:], strict=False))
     assert all(b >= a for a, b in zip(m.y, m.y[1:], strict=False)) and 0 <= m.y[0] and m.y[-1] <= 1
     assert float(np.mean(apply_isotonic(m, raw))) == pytest.approx(float(np.mean(y)), abs=1e-9)

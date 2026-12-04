@@ -203,9 +203,9 @@ def run_combine(
     external_run: str,
 ) -> tuple[FitResult, Path, dict[str, Any]]:
     """Read both cuts, write the evidence `<evidence_root>/<run_id>/`, and the overlay only when a value is adopted."""
-    from .evidence import REPORT_JSON, write_report
+    from . import evidence as evidence_mod
+    from . import overlay as overlay_mod
     from .operating import apply_operating_points
-    from .overlay import check_overlay, write_overlay
 
     if run_id in (gold_run, external_run):
         raise FitError(
@@ -243,20 +243,40 @@ def run_combine(
     previous = None
     operating = {key: point.why() for key, point in settings.operating_points.items()}
     if adopted:
-        previous, _ = check_overlay(overlay, root, results, [md_rel], None, operating)
-    write_report(
-        evidence,
-        bulk,
-        results,
-        run_id=run_id,
-        config_hash=config.config_hash(),
-        settings=settings,
-        info=info,
-        overlay=overlay_rel if adopted else "none: nothing adopted, the overlay is not written",
-        bulk=bulk.relative_to(root).as_posix(),
-    )
-    if adopted:
-        write_overlay(
-            overlay, root, results, [md_rel], scenarios=None, previous=previous, operating=operating
+        previous, _ = overlay_mod.check_overlay(overlay, root, results, [md_rel], None, operating)
+    old_record = {name: _read_bytes(evidence / name) for name in (REPORT_MD, evidence_mod.REPORT_JSON)}
+    old_overlay = _read_bytes(overlay)
+    bulk_snapshot = evidence_mod.BulkSnapshot.capture(bulk)
+    try:
+        evidence_mod.write_report(
+            evidence,
+            bulk,
+            results,
+            run_id=run_id,
+            config_hash=config.config_hash(),
+            settings=settings,
+            info=info,
+            overlay=overlay_rel if adopted else "none: nothing adopted, the overlay is not written",
+            bulk=bulk.relative_to(root).as_posix(),
         )
-    return results[0], evidence / REPORT_JSON, facts
+        if adopted:
+            overlay_mod.write_overlay(
+                overlay, root, results, [md_rel], scenarios=None, previous=previous, operating=operating
+            )
+    except BaseException as exc:
+        targets: list[tuple[Path, bytes | None]] = [
+            (evidence / name, old) for name, old in old_record.items()
+        ]
+        targets.append((overlay, old_overlay))
+        evidence_mod.restore_files(targets, exc)
+        bulk_snapshot.restore(exc)
+        raise
+    bulk_snapshot.discard()
+    return results[0], evidence / evidence_mod.REPORT_JSON, facts
+
+
+def _read_bytes(path: Path) -> bytes | None:
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None

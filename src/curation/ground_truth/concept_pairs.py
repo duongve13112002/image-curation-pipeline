@@ -10,6 +10,7 @@ from typing import Any
 import pyarrow as pa
 
 from curation.fit.pairs import concept_key_of
+from curation.ground_truth.keywords import Compare
 
 from .errors import SilverError
 
@@ -135,8 +136,28 @@ def validate_pairs(
     return rows
 
 
+def _compare_from_config(config: Any) -> Compare | None:
+    from curation.ground_truth.user_verdicts import compare_of
+    from curation.profile import thaw
+
+    values = getattr(config, "values", None)
+    if not isinstance(values, Mapping):
+        return None
+    thawed = thaw(values)
+    inp = thawed.get("input")
+    folder_mode = inp.get("folder_mode") if isinstance(inp, Mapping) else None
+    if isinstance(folder_mode, Mapping) and "keyword_compare" in folder_mode:
+        return compare_of(thawed)
+    return None
+
+
 def validate_against_build(
-    table: pa.Table, store: Any, config: Any, scenario_ids: Sequence[str]
+    table: pa.Table,
+    store: Any,
+    config: Any,
+    scenario_ids: Sequence[str],
+    *,
+    compare: Compare | None = None,
 ) -> list[dict[str, Any]]:
     """Validate pair identities against committed scenario, decode and concept tables."""
     from curation.fit.cal_inputs import _s3_tables, _scenarios
@@ -150,10 +171,16 @@ def validate_against_build(
     sources = {r["source_id"] for r in table.to_pylist()}
     if not sources <= set(scenarios):
         raise SilverError("concept pairs: source is not a named scenario")
+    effective_compare = compare if compare is not None else _compare_from_config(config)
     active: dict[tuple[str, str], dict[str, Any]] = {}
     for sid in sources:
         files = _read_files(store, sid)
-        truth, _ = truth_of(sid, scenarios[sid].labels, files)
+        truth, _ = truth_of(
+            sid,
+            scenarios[sid].labels,
+            files,
+            compare=effective_compare,
+        )
         concepts, _, _, _, _ = _s3_tables(store, config, sid)
         occurrences: dict[tuple[str, ...], int] = {}
         keys: dict[str, list[str]] = {}

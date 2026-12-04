@@ -101,10 +101,14 @@ def test_a_small_block_at_equal_cost_goes_to_the_lower_neighbour() -> None:
 
 def test_every_block_reaches_the_minimum_or_the_map_is_one_block() -> None:
     raw, y = KEYWORD_LIKE
-    for m_rows in (1, 5, 21, 22, 40, 62, 200):
+    for m_rows in (1, 5, 21, 22, 40):
         m = fit_isotonic(raw, y, min_block_rows=m_rows)
-        assert len(m.blocks) == 1 or all(b.rows >= m_rows for b in m.blocks)
+        assert all(b.rows >= m_rows for b in m.blocks)
         assert sum(b.rows for b in m.blocks) == len(raw)
+    # F-078: pooling to a single constant block (m_rows >= 62 on 123 rows) is degenerate and refused
+    for m_rows in (62, 200):
+        with pytest.raises(CalibrationRefused):
+            fit_isotonic(raw, y, min_block_rows=m_rows)
 
 
 @pytest.mark.parametrize("bad", [0, -1, True, 1.5])

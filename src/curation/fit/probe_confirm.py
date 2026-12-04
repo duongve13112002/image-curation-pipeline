@@ -332,14 +332,23 @@ def main(argv: list[str] | None = None) -> int:
         "read_order": order,
         "results": [r.__dict__ for r in results],
     }
+    from . import evidence as evidence_mod
+
     out = root / values["fit"]["report_root"] / args.run_id
     out.mkdir(parents=True, exist_ok=True)
+    fit_path = out / "probe_confirm_fit.json"
+    overlay_path = out / "probe_confirm_overlay.yaml"
+    old_fit = fit_path.read_bytes() if fit_path.exists() else None
+    old_overlay = overlay_path.read_bytes() if overlay_path.exists() else None
     body = json.dumps(report, indent=2, sort_keys=True).encode("utf-8")
-    (out / "probe_confirm_fit.json").write_bytes(body)
     # newline="\n": the overlay is the same bytes on every OS, like the report beside it (T-CIFIX-1129)
-    (out / "probe_confirm_overlay.yaml").write_text(
-        overlay_text(results, args.run_id, _sha(body)), "utf-8", newline="\n"
-    )
+    overlay_bytes = overlay_text(results, args.run_id, _sha(body)).encode("utf-8")
+    try:
+        evidence_mod.write_atomic(fit_path, body)
+        evidence_mod.write_atomic(overlay_path, overlay_bytes)
+    except BaseException as exc:
+        evidence_mod.restore_files([(fit_path, old_fit), (overlay_path, old_overlay)], exc)
+        raise
     print(json.dumps({r.cls: [r.status, r.cut] for r in results}, sort_keys=True))
     return 0
 

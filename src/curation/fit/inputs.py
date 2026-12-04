@@ -74,7 +74,7 @@ split_of = _split_of  # the calibration fits (pairs.py) share the split check
 
 
 def files_by_occurrence(files: Iterable[Row]) -> dict[tuple[str, str], Row]:
-    return {(f["source_id"], f["relative_path"]): f for f in files}
+    return {(str(f["source_id"]), str(f["relative_path"])): f for f in files}
 
 
 # ---- technical fits ---------------------------------------------------------------------------------------------
@@ -583,11 +583,14 @@ def load_inputs(
         sid for sid, sc in loaded.items() if sc.scenario["skipped_reason"] and kinds[sid] in wanted
     )
     live = [sid for sid in scenario_ids if kinds[sid] in wanted and sid not in skipped]
-    one_build({sid: loaded[sid].scenario for sid in live})
+    production_ids = {sid for sid in live if loaded[sid].report.get("schema") == "production_scenario.v1"}
+    if production_ids and len(production_ids) != len(live):
+        raise FitInputError("dev and production scenarios cannot be mixed in one fit")
+    if not production_ids:
+        one_build({sid: loaded[sid].scenario for sid in live})
     files = {sid: _read_files(store, sid) for sid in live}
     rows = [ScenarioRows(sid, kinds[sid], loaded[sid].labels, files[sid]) for sid in live]
     content_splits(rows)  # before any fit: one split side per content across every scenario read
-    production_ids = {sid for sid in live if loaded[sid].report.get("schema") == "production_scenario.v1"}
     production_rows = [row for row in rows if row.scenario_id in production_ids]
     technical_reps = production_representatives(
         [row for row in production_rows if row.kind in TECHNICAL_KINDS], eligible=technical_eligible

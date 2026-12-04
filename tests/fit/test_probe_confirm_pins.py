@@ -30,8 +30,11 @@ RUN_ID = "pin-run"
 # recorded at d000ed3a before any Part 3 edit (the first run of this file; tasks/active/T-032.md Part 3 build B1)
 # LF bytes on every OS (T-CIFIX-1129: the earlier pins were Windows CRLF text-mode bytes; these equal the ubuntu CI
 # values of run 46198913774)
-PIN_FIT_JSON = "sha256:1b98dcea698f58ae4365efaf08d4fecbbbebbafcd376440ea9c0cba21233b862"
-PIN_OVERLAY = "sha256:ad095c085e399e2ff4282cb9b9f0315c2fad2b4af29b20fce5e1b853b53a5004"
+# T-AF-18 (F-036 / RV1-02..04): `probe_fit.json` adds `origin`, `profile_config_hash`, `labels_sha256`,
+# `embedding_model` and canonical `sha256`; `probe_overlay.yaml` emits the anchor-free `fitted` provenance block
+# and evidence sha256 header. `PIN_CALIBRATOR_POSIX`, `PIN_CONFIG_HASH`, and `PIN_STAGE_INPUTS` did not move.
+PIN_FIT_JSON = "sha256:bb744663699b2311d9672723c119904e2c1aa9b15b9a524574ce0b6f31be584d"
+PIN_OVERLAY = "sha256:c4eeb947a42c12a0856ce6b92530ecbca59690e945905884612b15993cd67620"
 PIN_CALIBRATOR_POSIX = "sha256:602fbad4f7b333bb1b8149b15e0e7dc99ddc535ac587a088f67132b8b62b32ad"
 # re-measured after the merge of main `6e04c563`. The d000ed3a values were `04a9de4c...` and `e84a893b...`. The same
 # probe-on profile with main's identity changes undone (T-VLMCAL keys removed, decision 480 credential name restored)

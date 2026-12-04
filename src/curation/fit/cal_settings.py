@@ -235,7 +235,13 @@ class CalSettings:
             user_verdicts_file=user_file,
             vlm_label_exclusions_file=exclusions_file,
             keyword_compare=_verdict_compare(values)
-            if user_file is not None or exclusions_file is not None
+            if user_file is not None
+            or exclusions_file is not None
+            or (
+                isinstance(values.get("input"), Mapping)
+                and isinstance(values["input"].get("folder_mode"), Mapping)
+                and "keyword_compare" in values["input"]["folder_mode"]
+            )
             else None,
             held_present_p_min=held_present,
             held_present_problem=present_problem,
@@ -354,6 +360,8 @@ class CalSettings:
                 "file": self.user_verdicts_file,
                 "keyword_compare": [self.keyword_compare.normalization, self.keyword_compare.case_fold],
             }
+        if self.keyword_compare is not None and self.keyword_compare != Compare("NFC", True):
+            out["keyword_compare"] = [self.keyword_compare.normalization, self.keyword_compare.case_fold]
         return out
 
 

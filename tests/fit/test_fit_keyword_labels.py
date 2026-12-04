@@ -375,6 +375,7 @@ def _loaded(monkeypatch: pytest.MonkeyPatch) -> None:
     scenario = types.SimpleNamespace(
         scenario={"kind": "gold_baseline", "skipped_reason": None, "gold_fingerprint": "g"},
         labels=[_gold("dogs/1.jpg")],
+        report={"kind": "gold_baseline", "instance_index": 0, "seed": 3, "skipped_reason": None},
     )
     monkeypatch.setattr(cal_inputs, "_scenarios", lambda store, ids: {"s": scenario})
     monkeypatch.setattr(cal_inputs, "one_build", lambda scenarios: None)
@@ -414,6 +415,14 @@ def _loaded(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
+def _prod_report(sid: str = "s") -> dict[str, Any]:
+    return {
+        "schema": "production_scenario.v1",
+        "snapshot_id": f"snap-{sid}",
+        "production_provenance_digests": [],
+    }
+
+
 def test_production_calibration_excludes_keep_without_own_tags(monkeypatch: pytest.MonkeyPatch) -> None:
     from types import SimpleNamespace
 
@@ -430,7 +439,9 @@ def test_production_calibration_excludes_keep_without_own_tags(monkeypatch: pyte
         "forbidden_outcomes": [],
     }
     scenario = SimpleNamespace(
-        scenario={"kind": "gold_baseline", "skipped_reason": None, "gold_fingerprint": "g"}, labels=[label]
+        scenario={"kind": "gold_baseline", "skipped_reason": None, "gold_fingerprint": "g"},
+        labels=[label],
+        report=_prod_report("s"),
     )
     monkeypatch.setattr(cal_inputs, "_scenarios", lambda *args: {"s": scenario})
     monkeypatch.setattr(
@@ -463,6 +474,7 @@ def test_production_calibration_excludes_cross_source_duplicate(monkeypatch: pyt
         return SimpleNamespace(
             scenario={"kind": "gold_baseline", "skipped_reason": None, "gold_fingerprint": "g"},
             labels=[label],
+            report=_prod_report(sid),
         )
 
     monkeypatch.setattr(cal_inputs, "_scenarios", lambda *args: {"s": scenario("s"), "a": scenario("a")})
@@ -512,7 +524,9 @@ def test_production_calibration_selects_before_truth(
         {**_gold("z/2.jpg"), "expected_outcome": "keep", "expected_tags": ["cat"]},
     ]
     scenario = SimpleNamespace(
-        scenario={"kind": "gold_baseline", "skipped_reason": None, "gold_fingerprint": "g"}, labels=labels
+        scenario={"kind": "gold_baseline", "skipped_reason": None, "gold_fingerprint": "g"},
+        labels=labels,
+        report=_prod_report("s"),
     )
     monkeypatch.setattr(cal_inputs, "_scenarios", lambda *args: {"s": scenario})
     monkeypatch.setattr(
@@ -558,7 +572,9 @@ def test_production_pairs_select_usable_occurrence(monkeypatch: pytest.MonkeyPat
         },
     ]
     scenario = SimpleNamespace(
-        scenario={"kind": "gold_baseline", "skipped_reason": None, "gold_fingerprint": "g"}, labels=labels
+        scenario={"kind": "gold_baseline", "skipped_reason": None, "gold_fingerprint": "g"},
+        labels=labels,
+        report=_prod_report("s"),
     )
     files = [
         {"source_id": "s", "relative_path": rel, "folder": folder, "content_id": "c1", "status": "ok"}
@@ -640,7 +656,9 @@ def test_production_keyword_duplicate_occurrences_are_skipped(
         for path, tag in [("dogs/1.jpg", "dog"), ("cats/2.jpg", "cat")]
     ]
     sc = SimpleNamespace(
-        scenario={"kind": "gold_baseline", "skipped_reason": None, "gold_fingerprint": "g"}, labels=labels
+        scenario={"kind": "gold_baseline", "skipped_reason": None, "gold_fingerprint": "g"},
+        labels=labels,
+        report=_prod_report("s"),
     )
     files = [
         {"source_id": "s", "relative_path": path, "folder": folder, "content_id": "c1", "status": "ok"}
@@ -694,6 +712,7 @@ def test_production_sole_null_outcome_is_not_a_duplicate(monkeypatch: pytest.Mon
             "s": SimpleNamespace(
                 scenario={"kind": "gold_baseline", "skipped_reason": None, "gold_fingerprint": "g"},
                 labels=[label],
+                report=_prod_report("s"),
             )
         },
     )
@@ -732,7 +751,9 @@ def test_production_vlm_counts_exclude_nonrepresentative_calls(monkeypatch: pyte
         for path, tag in [("dogs/1.jpg", "dog"), ("cats/2.jpg", "cat")]
     ]
     sc = SimpleNamespace(
-        scenario={"kind": "gold_baseline", "skipped_reason": None, "gold_fingerprint": "g"}, labels=labels
+        scenario={"kind": "gold_baseline", "skipped_reason": None, "gold_fingerprint": "g"},
+        labels=labels,
+        report=_prod_report("s"),
     )
     files = [
         {"source_id": "s", "relative_path": path, "folder": folder, "content_id": "c1", "status": "ok"}

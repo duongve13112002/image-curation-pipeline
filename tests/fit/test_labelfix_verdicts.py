@@ -517,7 +517,9 @@ def _install_load_doubles(monkeypatch: pytest.MonkeyPatch) -> Any:
         "unknown_tags": ["dog", "puppy"],
     }
     scenario = types.SimpleNamespace(
-        scenario={"kind": "gold_baseline", "skipped_reason": None, "gold_fingerprint": "g"}, labels=[gold]
+        scenario={"kind": "gold_baseline", "skipped_reason": None, "gold_fingerprint": "g"},
+        labels=[gold],
+        report={"kind": "gold_baseline", "instance_index": 0, "seed": 3, "skipped_reason": None},
     )
     monkeypatch.setattr(cal_inputs, "_scenarios", lambda store, ids: {"s": scenario})
     monkeypatch.setattr(cal_inputs, "one_build", lambda scenarios: None)
