@@ -33,3 +33,5 @@ f214e704a8a483144842079a65806dc23dfc8b00:tasks/active/T-NOREVIEW.md:generic-api-
 517dd2a771f361328f0549c8f34aea80e5192788:tests/gpu_pass/test_audit_fetch_race.py:generic-api-key:38
 # the same dummy attempt token in the second fetch race test (T-AF-04)
 517dd2a771f361328f0549c8f34aea80e5192788:tests/gpu_pass/test_audit_fetch_race.py:generic-api-key:75
+# a configuration audit row naming a sealed-judgment schema identifier after the word "key" (T-AF-17)
+665d7f1cfca223059c4c7ddc5f440ef15c0f3ba0:tasks/active/T-AF-17.md:generic-api-key:164
