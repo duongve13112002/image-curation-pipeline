@@ -9,12 +9,17 @@ starts with an image's stem and a dot, in the same folder: structure only, no na
 
 from __future__ import annotations
 
+import csv
 import hashlib
 import os
 import stat
+import unicodedata
+import warnings
+from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, cast
 
 from PIL import Image, UnidentifiedImageError
 
@@ -63,6 +68,7 @@ class GoldFolder:
     # images of the folder's reference subfolder(s) in natural order (decisions 273, 274): trusted examples, never rows
     references: tuple[GoldFile, ...] = ()
     keyword_problems: tuple[str, ...] = ()
+    shadowed_concept_file: GoldFile | None = None
 
 
 @dataclass(frozen=True)
@@ -71,6 +77,8 @@ class GoldSet:
     folders: tuple[GoldFolder, ...]
     fingerprint: str
     n_files: int
+    csv_name: str | None = None
+    csv_sha256: str | None = None
 
     def folder(self, name: str) -> GoldFolder:
         for f in self.folders:
@@ -155,7 +163,9 @@ def _read_references(root: Path, name: str, subfolders: list[str]) -> tuple[Gold
     return tuple(out)
 
 
-def _read_folder(root: Path, name: str, fm: FolderModeSettings) -> GoldFolder:
+def _read_folder(
+    root: Path, name: str, fm: FolderModeSettings, csv_row: tuple[str, str] | None = None
+) -> GoldFolder:
     subfolders: list[str] = []
     files = _scan_folder(root, name, fm.reference, subfolders)
     references = _read_references(root, name, subfolders)
@@ -190,6 +200,11 @@ def _read_folder(root: Path, name: str, fm: FolderModeSettings) -> GoldFolder:
             if parsed.keywords:
                 keywords, source, description = parsed.keywords, "text_file", text.description
                 break
+        elif choice == "csv" and csv_row is not None and fm.csv_name_column_enabled:
+            parsed = split_keywords(csv_row[0], fm.separator, fm.compare)
+            if parsed.keywords:
+                keywords, source, description = parsed.keywords, "csv", csv_row[1].strip()
+                break
         elif choice == "folder_name":
             keywords, source = (
                 folder_keywords(name, fm.folder_name_format, fm.separator, fm.compare),
@@ -198,6 +213,27 @@ def _read_folder(root: Path, name: str, fm: FolderModeSettings) -> GoldFolder:
             break
     if not keywords:
         keywords = folder_keywords(name, fm.folder_name_format, fm.separator, fm.compare)
+    if source == "folder_name" and csv_row is not None and not fm.csv_name_column_enabled:
+        description = csv_row[1].strip()
+    problems: tuple[str, ...] = ()
+    if source == "folder_name":
+        problems = folder_keyword_parse(name, fm.folder_name_format, fm.separator, fm.compare).problems
+    elif source == "text_file" and csv_row is not None:
+        csv_keywords = split_keywords(csv_row[0], fm.separator, fm.compare).keywords
+        if (
+            fm.csv_name_column_enabled
+            and csv_keywords
+            and {fm.compare.fold(k) for k in keywords} != {fm.compare.fold(k) for k in csv_keywords}
+        ) or (csv_row[1].strip() and csv_row[1].strip() != description.strip()):
+            problems = ("text_csv:conflict",)
+    elif source == "csv" and concept_file is not None and "text_file" in fm.precedence:
+        losing_text = read_concept_text(concept_file.path.read_bytes(), fm.text_encoding)
+        losing_keywords = split_keywords(losing_text.first_line, fm.separator, fm.compare).keywords
+        if (
+            losing_keywords
+            and {fm.compare.fold(k) for k in keywords} != {fm.compare.fold(k) for k in losing_keywords}
+        ) or (losing_text.description.strip() and losing_text.description.strip() != description.strip()):
+            problems = ("text_csv:conflict",)
     return GoldFolder(
         name=name,
         images=images,
@@ -210,11 +246,8 @@ def _read_folder(root: Path, name: str, fm: FolderModeSettings) -> GoldFolder:
         description=description,
         folds=frozenset(fm.compare.fold(k) for k in keywords),
         references=references,
-        keyword_problems=(
-            folder_keyword_parse(name, fm.folder_name_format, fm.separator, fm.compare).problems
-            if source == "folder_name"
-            else ()
-        ),
+        keyword_problems=problems,
+        shadowed_concept_file=concept_file if source != "text_file" else None,
     )
 
 
@@ -229,8 +262,51 @@ def scan_gold(root: Path, exclude: tuple[str, ...], fm: FolderModeSettings) -> G
                 raise GoldError(f"gold path {entry.name} is a link; links are refused")
             if entry.is_dir(follow_symlinks=False) and entry.name not in exclude:
                 names.append(entry.name)
-    folders = tuple(_read_folder(root, n, fm) for n in sorted(names))
+    csv_rows: dict[str, tuple[str, str]] = {}
+
+    def match_key(value: str) -> str:
+        value = value.strip() if fm.csv_match_trim else value
+        return unicodedata.normalize(cast(Any, fm.csv_match_normalization), value)
+
+    csv_data: bytes | None = None
+    csv_filename = Path(fm.csv_name)
+    try:
+        csv_path = (root / csv_filename).resolve()
+        root_path = root.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise GoldError("gold mapping CSV name must be a filename within the gold root") from exc
+    if (
+        csv_filename.drive
+        or csv_filename.is_absolute()
+        or csv_filename.name != fm.csv_name
+        or csv_path.parent != root_path
+    ):
+        raise GoldError("gold mapping CSV name must be a filename within the gold root")
+    if "csv" in fm.precedence and csv_path.is_file():
+        from curation.concepts.discover import parse_csv
+
+        csv_data = csv_path.read_bytes()
+        try:
+            rows = parse_csv(csv_data, fm)
+        except (UnicodeDecodeError, csv.Error) as exc:
+            raise GoldError(f"gold mapping CSV {fm.csv_name!r} cannot be read: {exc}") from exc
+        for row in rows:
+            key = match_key(row.folder)
+            if key in csv_rows:
+                raise GoldError(f"gold mapping CSV has duplicate folder: {row.folder}")
+            csv_rows[key] = (row.name, row.description)
+    normalized_names = Counter(match_key(n) for n in names)
+    if any(count > 1 and key in csv_rows for key, count in normalized_names.items()):
+        raise GoldError("gold mapping CSV matches multiple folders after configured normalization")
+    folders = tuple(_read_folder(root, n, fm, csv_rows.get(match_key(n))) for n in sorted(names))
+    conflicts = [folder.name for folder in folders if "text_csv:conflict" in folder.keyword_problems]
+    if conflicts:
+        warnings.warn(
+            f"gold text/CSV metadata conflict in folders: {conflicts}", RuntimeWarning, stacklevel=2
+        )
     digest = hashlib.sha256()
+    if csv_data is not None:
+        digest.update(fm.csv_name.encode("utf-8") + b"\0" + hashlib.sha256(csv_data).digest())
     n_files = 0
     for folder in folders:
         # references enter the digest (a gold set without them hashes exactly as before)
@@ -242,11 +318,15 @@ def scan_gold(root: Path, exclude: tuple[str, ...], fm: FolderModeSettings) -> G
         ]
         if folder.concept_file is not None:
             everything.append(folder.concept_file)
+        if folder.shadowed_concept_file is not None:
+            everything.append(folder.shadowed_concept_file)
         for f in sorted(everything, key=lambda x: x.rel):
             digest.update(f.rel.encode("utf-8", errors="surrogatepass") + b"\0")
             digest.update(f.size.to_bytes(8, "big") + bytes.fromhex(f.sha256))
             n_files += 1
-    return GoldSet(root, folders, "sha256:" + digest.hexdigest(), n_files)
+    csv_sha256 = None if csv_data is None else hashlib.sha256(csv_data).hexdigest()
+    csv_name = fm.csv_name if "csv" in fm.precedence else None
+    return GoldSet(root, folders, "sha256:" + digest.hexdigest(), n_files, csv_name, csv_sha256)
 
 
 def read_verified(f: GoldFile) -> bytes:
@@ -260,6 +340,18 @@ def read_verified(f: GoldFile) -> bytes:
 def listing_signature(gold: GoldSet) -> list[tuple[str, int, int]]:
     """(path, size, mtime_ns) of every file now on disk below the gold root, for a before/after comparison."""
     out: list[tuple[str, int, int]] = []
+    if gold.csv_name is not None:
+        path = gold.root / gold.csv_name
+        with os.scandir(gold.root) as it:
+            entry = next((item for item in it if item.name == gold.csv_name), None)
+            if entry is not None and (is_link_like(entry) or not entry.is_file(follow_symlinks=False)):
+                raise GoldChangedError(f"gold mapping CSV {gold.csv_name} is no longer a regular file")
+        actual = hash_file(path)[0] if path.is_file() else None
+        if actual != gold.csv_sha256:
+            raise GoldChangedError(f"gold mapping CSV {gold.csv_name} changed while the build was running")
+        if actual is not None:
+            st = path.stat()
+            out.append((gold.csv_name, st.st_size, st.st_mtime_ns))
     for folder in gold.folders:
         with os.scandir(gold.root / folder.name) as it:
             for entry in it:

@@ -34,7 +34,7 @@ from experiments.e2elarge.extras import (
     v_name,
     verify_unique,
 )
-from experiments.e2elarge.layout import load_names, metadata_files
+from experiments.e2elarge.layout import humanize, load_names, metadata_files
 from experiments.e2elarge.spec import CorpusSpec, SpecError
 from experiments.e2elarge.spec import spec_from_mapping as corpus_spec
 from experiments.e2elarge.tiny_corpus import make_project, short_project_root, tiny_values
@@ -223,7 +223,7 @@ def test_legacy_spec_digest_is_unchanged(main: tuple[Path, CorpusSpec]) -> None:
         out["src"].pop("path")
     body = json.dumps(plan, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     assert hashlib.sha256(body.encode()).hexdigest() == (
-        "246347176c45cac42a2a5a82261984164ed14d1fb20c16da414df3f377154b46"
+        "0e15b9ea33f1c059cec5172293f4fba7e877b9289cfeca44ad99230bd63cb4bc"
     )
 
 
@@ -269,11 +269,10 @@ def test_split_is_balanced_per_stratum(built: dict[str, Any]) -> None:
 
 def test_misplaced_images_sit_in_another_folder_whose_class_exists(built: dict[str, Any]) -> None:
     rows = built["rows"]
-    keywords = {tuple(r["folder_concept_tags"]) for r in rows if r["folder_correct"]}
     off = [r for r in rows if r["off_topic"]]
     assert off
     for r in off:
-        assert tuple(r["true_tags"]) in keywords  # the true folder is a folder of this source
+        assert tuple(r["true_tags"]) == (humanize(r["true_topic"].split("/", 1)[1]),)
         assert tuple(r["true_tags"]) != tuple(r["folder_concept_tags"])
         assert r["forbidden_outcomes"] == [] and r["expected_tags"] == r["true_tags"]
 

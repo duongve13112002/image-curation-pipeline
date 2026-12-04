@@ -571,11 +571,14 @@ def discover(
         keywords: tuple[str, ...] = ()
         chosen = "folder_name"
         description = ""
+        parsed = None
+        text_checked = False
         gen = None if generated is None else generated.get(folder)
         for choice in fm.precedence:
             if choice == "text_file" and fm.text_enabled:
                 info_folder = None if match is None else match.by_concept.get(folder)
                 parsed = _read_text_of(view, info_view, folder, info_folder, fm, problems, findings)
+                text_checked = True
                 if parsed is not None and parsed[0]:
                     keywords, chosen, description = parsed[0], "text_file", parsed[1]
                     # decision 330 Q4: a file with exactly the bytes the stage stored (an in-place write or a copied
@@ -605,6 +608,30 @@ def discover(
         if not keywords:
             problems.append("no_source_gave_a_keyword")
             keywords, chosen = _folder_keywords(leaf_of(folder), fm), "folder_name"
+        if chosen in ("text_file", GENERATED) and row is not None:
+            csv_keywords = split_keywords(row.name, fm.separator, fm.compare).keywords
+            name_conflict = (
+                fm.csv_name_column_enabled
+                and csv_keywords
+                and ({fm.compare.fold(k) for k in keywords} != {fm.compare.fold(k) for k in csv_keywords})
+            )
+            description_conflict = (
+                bool(row.description.strip()) and row.description.strip() != description.strip()
+            )
+            if name_conflict or description_conflict:
+                problems.append("text_csv:conflict")
+        elif chosen == "csv" and fm.text_enabled and "text_file" in fm.precedence:
+            if not text_checked:
+                info_folder = None if match is None else match.by_concept.get(folder)
+                parsed = _read_text_of(view, info_view, folder, info_folder, fm, problems, findings)
+            if parsed is not None and (
+                (
+                    parsed[0]
+                    and {fm.compare.fold(k) for k in keywords} != {fm.compare.fold(k) for k in parsed[0]}
+                )
+                or (parsed[1].strip() and parsed[1].strip() != description.strip())
+            ):
+                problems.append("text_csv:conflict")
         if chosen == "folder_name":
             problems.extend(
                 folder_keyword_parse(

@@ -8,12 +8,14 @@ stem or the label (answer 3 of T-003b); the mapping lives only in the key (`sour
 
 from __future__ import annotations
 
+import csv
+import io
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from .config import GroundTruthSettings
+from .config import FolderModeSettings, GroundTruthSettings
 from .gold import GoldFile, GoldFolder, GoldSet
 from .gold_labels import ImageLabels
 from .rng import NameSource, Stream
@@ -184,6 +186,27 @@ class FolderOut:
     concept_name: str | None = None
     concept_source: GoldFile | None = None
     concept_data: bytes | None = None
+    csv_metadata: tuple[tuple[str, ...], str] | None = None
+
+
+def csv_metadata_entry(fm: FolderModeSettings, rows: Mapping[str, tuple[tuple[str, ...], str]]) -> Entry:
+    """Encode folder metadata using the configured mapping CSV format."""
+    width = max(fm.csv_folder_column, fm.csv_name_column, fm.csv_description_column)
+
+    def cells(folder: str, name: str, description: str) -> list[str]:
+        result = [""] * width
+        result[fm.csv_folder_column - 1] = folder
+        result[fm.csv_name_column - 1] = name
+        result[fm.csv_description_column - 1] = description
+        return result
+
+    buf = io.StringIO(newline="")
+    writer = csv.writer(buf, lineterminator="\n")
+    if fm.csv_header:
+        writer.writerow(cells("folder", "keywords", "description"))
+    for name, (keywords, description) in sorted(rows.items()):
+        writer.writerow(cells(name, fm.separator.join(keywords), description))
+    return Entry(fm.csv_name, "csv", data=buf.getvalue().encode(fm.csv_encoding))
 
 
 def finish_opaque(
@@ -191,6 +214,7 @@ def finish_opaque(
     items: Sequence[Item],
     folders: dict[str, FolderOut],
     *,
+    folder_mode: FolderModeSettings | None = None,
     mixed_folders: set[str],
     omitted: Sequence[GoldFile],
     ops: list[dict[str, Any]],
@@ -213,6 +237,11 @@ def finish_opaque(
             plan.entries.append(
                 Entry(f"{name}/{out.concept_name}", "concept", out.concept_source, out.concept_data)
             )
+    csv_rows = {name: out.csv_metadata for name, out in folders.items() if out.csv_metadata is not None}
+    if csv_rows:
+        if folder_mode is None:
+            raise ValueError("folder mode settings required for CSV metadata")
+        plan.entries.append(csv_metadata_entry(folder_mode, csv_rows))
     for f in sorted(omitted, key=lambda x: x.rel):
         plan.ops.append({"op": "omit_side_file", "source": f.rel})
     return plan

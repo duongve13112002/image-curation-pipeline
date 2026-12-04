@@ -128,7 +128,10 @@ def _split(ctx: Ctx, work: Work, p: Mapping[str, Any], stream: Stream) -> bool:
     done: list[str] = []
     for side in SIDES:
         eligible = [
-            f for f in work.live(side) if f.concept.concept_name is not None and len(f.items) >= parts
+            f
+            for f in work.live(side)
+            if (f.concept.concept_name is not None or f.concept.csv_metadata is not None)
+            and len(f.items) >= parts
         ]
         if not eligible:
             continue
@@ -281,6 +284,7 @@ def composed_crawl(ctx: Ctx, s: ScenarioSettings, stream: Stream) -> Plan:
         stream,
         items,
         folders,
+        folder_mode=ctx.settings.folder_mode,
         mixed_folders=set(),
         omitted=all_side_files(ctx.folders),
         ops=work.ops,

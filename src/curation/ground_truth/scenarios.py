@@ -33,6 +33,7 @@ from .plan import (
     Plan,
     Row,
     count_of,
+    csv_metadata_entry,
     finish_opaque,
     foreign_row,
     non_image_row,
@@ -51,12 +52,19 @@ def skipped(reason: str) -> Plan:
 
 
 def units_of(folders: Sequence[GoldFolder]) -> list[FolderUnit]:
-    return [FolderUnit(f.name, f.folds, len(f.images)) for f in folders]
+    return [
+        FolderUnit(f.name, f.folds, len(f.images), frozenset(i.sha256 for i in f.images)) for f in folders
+    ]
 
 
 def concept_out(folder: GoldFolder) -> FolderOut:
     if folder.concept_file is None:
-        return FolderOut()
+        return FolderOut(
+            csv_metadata=(folder.keywords, folder.description)
+            if folder.keywords_source == "csv"
+            or (folder.keywords_source == "folder_name" and folder.description)
+            else None
+        )
     return FolderOut(folder.concept_file.name, folder.concept_file)
 
 
@@ -100,6 +108,17 @@ def plain_plan(
             {"op": "copy_folder", "folder": folder.name, "images": len(folder.images), "concept_file": kept}
         )
     plan.entries.extend(extra)
+    csv_rows = {
+        folder.name: (folder.keywords, folder.description)
+        for folder in folders
+        if (
+            folder.keywords_source == "csv"
+            or (folder.keywords_source == "folder_name" and folder.description)
+        )
+        and folder.name not in drop_concept
+    }
+    if csv_rows and not any(entry.role == "csv" for entry in extra):
+        plan.entries.append(csv_metadata_entry(ctx.settings.folder_mode, csv_rows))
     return plan
 
 
@@ -166,7 +185,15 @@ def csv_mapping(ctx: Ctx, s: ScenarioSettings, stream: Stream) -> Plan:
     writer = csv.writer(buf, lineterminator="\n")
     if fm.csv_header:  # the header text is ignored by position (S3 reads columns by index)
         writer.writerow(line("folder", "keywords", "description"))
-    for name in chosen:
+    csv_folders = sorted(
+        set(chosen)
+        | {
+            f.name
+            for f in ctx.folders
+            if f.keywords_source == "csv" or (f.keywords_source == "folder_name" and f.description)
+        }
+    )
+    for name in csv_folders:
         folder = ctx.gold.folder(name)
         writer.writerow(line(name, fm.separator.join(folder.keywords), folder.description))
     csv_entry = Entry(fm.csv_name, "csv", None, buf.getvalue().encode(fm.csv_encoding))
@@ -182,7 +209,9 @@ def csv_mapping(ctx: Ctx, s: ScenarioSettings, stream: Stream) -> Plan:
 
 
 def shared_keyword_folders(ctx: Ctx, s: ScenarioSettings, stream: Stream) -> Plan:
-    shared = [n for comp in components_of(units_of(ctx.folders)) if len(comp) > 1 for n in comp]
+    shared = [
+        n for comp in components_of(units_of(ctx.folders), content=False) if len(comp) > 1 for n in comp
+    ]
     if not shared:
         return skipped("no two gold folders share a keyword")
     folders = [ctx.gold.folder(n) for n in sorted(shared)]
@@ -205,6 +234,7 @@ def free_style_mix(ctx: Ctx, s: ScenarioSettings, stream: Stream) -> Plan:
         stream,
         items,
         {},
+        folder_mode=ctx.settings.folder_mode,
         mixed_folders=set(),
         omitted=all_side_files(chosen),
         ops=[],
@@ -240,6 +270,7 @@ def merged_folders(ctx: Ctx, s: ScenarioSettings, stream: Stream) -> Plan:
         stream,
         items,
         _folders_out(ctx, [f.name for f in ctx.folders if f.name not in gone]),
+        folder_mode=ctx.settings.folder_mode,
         mixed_folders={a.name for a, _ in merges},
         omitted=all_side_files(ctx.folders),
         ops=[{"op": "merge", "into": a.name, "from": [b.name for b in bs]} for a, bs in merges],
@@ -272,6 +303,7 @@ def wrong_folder(ctx: Ctx, s: ScenarioSettings, stream: Stream) -> Plan:
         stream,
         items,
         _folders_out(ctx, [f.name for f in ctx.folders]),
+        folder_mode=ctx.settings.folder_mode,
         mixed_folders={d.name for d in moves.values()},
         omitted=all_side_files(ctx.folders),
         ops=[],
@@ -284,7 +316,10 @@ def split_folder(ctx: Ctx, s: ScenarioSettings, stream: Stream) -> Plan:
     picked: list[GoldFolder] = []
     for side in SIDES:
         eligible = [
-            f for f in ctx.side_folders(side) if f.concept_file is not None and len(f.images) >= parts
+            f
+            for f in ctx.side_folders(side)
+            if (f.concept_file is not None or f.keywords_source == "csv" or f.description)
+            and len(f.images) >= parts
         ]
         if eligible:
             picked.append(stream.child("split", side).choice(eligible))
@@ -312,6 +347,7 @@ def split_folder(ctx: Ctx, s: ScenarioSettings, stream: Stream) -> Plan:
         stream,
         items,
         folders,
+        folder_mode=ctx.settings.folder_mode,
         mixed_folders=set(),
         omitted=all_side_files(ctx.folders),
         ops=[{"op": "split_folder", "folder": r["folder"], "parts": parts} for r in report],
@@ -378,6 +414,7 @@ def near_duplicates(ctx: Ctx, s: ScenarioSettings, stream: Stream) -> Plan:
         stream,
         [*originals.values(), *items],
         _folders_out(ctx, [f.name for f in ctx.folders]),
+        folder_mode=ctx.settings.folder_mode,
         mixed_folders=mixed,
         omitted=all_side_files(ctx.folders),
         ops=[],
@@ -500,6 +537,7 @@ def composite_receives_single(ctx: Ctx, s: ScenarioSettings, stream: Stream) -> 
         stream,
         items,
         _folders_out(ctx, [f.name for f in ctx.folders]),
+        folder_mode=ctx.settings.folder_mode,
         mixed_folders={d.name for d in moves.values()},
         omitted=all_side_files(ctx.folders),
         ops=[],
@@ -514,7 +552,9 @@ def composite_split_by_keyword(ctx: Ctx, s: ScenarioSettings, stream: Stream) ->
         eligible = [
             f
             for f in ctx.side_folders(side)
-            if len(f.keywords) >= 2 and f.concept_text is not None and len(f.images) >= len(f.keywords)
+            if len(f.keywords) >= 2
+            and (f.concept_text is not None or f.keywords_source == "csv")
+            and len(f.images) >= len(f.keywords)
         ]
         if eligible:
             picked.append(stream.child("composite", side).choice(eligible))
@@ -524,11 +564,14 @@ def composite_split_by_keyword(ctx: Ctx, s: ScenarioSettings, stream: Stream) ->
     folders = _folders_out(ctx, [f.name for f in ctx.folders if f not in picked])
     items: list[Item] = []
     for f in picked:
-        assert f.concept_file is not None and f.concept_text is not None
         part_names = [names.next() for _ in f.keywords]
         for p, keyword in zip(part_names, f.keywords, strict=True):
-            data = render_concept_text(keyword, f.concept_text, fm.text_encoding)
-            folders[p] = FolderOut(f.concept_file.name, None, data)
+            if f.keywords_source == "csv":
+                folders[p] = FolderOut(csv_metadata=((keyword,), f.description))
+            else:
+                assert f.concept_file is not None and f.concept_text is not None
+                data = render_concept_text(keyword, f.concept_text, fm.text_encoding)
+                folders[p] = FolderOut(f.concept_file.name, None, data)
         for i, img in enumerate(stream.child("deal", f.name).shuffled(f.images)):
             k = i % len(f.keywords)
             row = dataclasses.replace(own_row(ctx, f, img), expected=(f.keywords[k],))
@@ -540,6 +583,7 @@ def composite_split_by_keyword(ctx: Ctx, s: ScenarioSettings, stream: Stream) ->
         stream,
         items,
         folders,
+        folder_mode=ctx.settings.folder_mode,
         mixed_folders=set(),
         omitted=all_side_files(ctx.folders),
         ops=[{"op": "split_by_keyword", "folder": f.name, "keywords": len(f.keywords)} for f in picked],

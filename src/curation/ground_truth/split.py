@@ -25,6 +25,7 @@ class FolderUnit:
     name: str
     folds: frozenset[str]
     n_images: int
+    content_ids: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -48,7 +49,9 @@ def _group_id(prefix: str, members: Sequence[str]) -> str:
     return f"{prefix}-{digest[:12]}"
 
 
-def components_of(units: Sequence[FolderUnit]) -> list[list[str]]:
+def components_of(
+    units: Sequence[FolderUnit], *, keywords: bool = True, content: bool = True
+) -> list[list[str]]:
     """Connected components of folders linked by a shared keyword; each sorted, the list sorted by first member."""
     parent = {u.name: u.name for u in units}
 
@@ -60,12 +63,19 @@ def components_of(units: Sequence[FolderUnit]) -> list[list[str]]:
 
     first_with: dict[str, str] = {}
     for u in sorted(units, key=lambda u: u.name):
-        for fold in sorted(u.folds):
+        for fold in sorted(u.folds if keywords else ()):
             other = first_with.setdefault(fold, u.name)
             if other != u.name:
                 ra, rb = find(other), find(u.name)
                 if ra != rb:
                     parent[max(ra, rb)] = min(ra, rb)
+    first_content: dict[str, str] = {}
+    for u in sorted(units, key=lambda u: u.name):
+        for identity in sorted(u.content_ids if content else ()):
+            other = first_content.setdefault(identity, u.name)
+            ra, rb = find(other), find(u.name)
+            if ra != rb:
+                parent[max(ra, rb)] = min(ra, rb)
     groups: dict[str, list[str]] = {}
     for u in units:
         groups.setdefault(find(u.name), []).append(u.name)
@@ -93,7 +103,7 @@ def assign_split(
         blocks = components_of(units)
         prefix = "kc"
     else:
-        blocks = [[n] for n in sorted(u.name for u in units)]
+        blocks = components_of(units, keywords=False)
         prefix = "f"
     weight = {u.name: u.n_images for u in units}
     total = sum(weight.values())
@@ -109,7 +119,7 @@ def assign_split(
             got = {pinned[n] for n in block if n in pinned}
             if len(got) > 1:
                 raise PinError(
-                    f"one {strategy} block joins pinned folders of both sides (a shared keyword would cross the "
+                    f"one {strategy} block joins pinned folders of both sides (shared keyword or content would cross the "
                     f"split): {sorted(n for n in block if n in pinned)[:10]}"
                 )
             if got:

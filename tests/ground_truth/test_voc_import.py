@@ -4,8 +4,10 @@ Parsers (Hypothesis `ci` profile), the seeded selection, the written folders and
 from __future__ import annotations
 
 import hashlib
+import os
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 
 import pyarrow.parquet as pq
 import pytest
@@ -288,6 +290,55 @@ def test_an_interrupted_copy_is_completed_by_the_next_run(voc: Path, project: Pa
     assert victim.is_file() and report["files"]["copied"] == 1 and report["resumed"] is False
 
 
+def test_import_refuses_linked_destination_folder(voc: Path, project: Path) -> None:
+    report = import_voc(settings(), project)
+    folder = project / "voc_gold" / report["classes"][0]
+    outside = project / "outside"
+    folder.rename(outside)
+    text = outside / "info.txt"
+    stamp = 1_000_000_000
+    os.utime(text, ns=(stamp, stamp))
+    original = text.read_bytes()
+    try:
+        if os.name == "nt":
+            import _winapi
+
+            cast(Any, _winapi).CreateJunction(str(outside), str(folder))
+        else:
+            folder.symlink_to(outside, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"cannot create task-owned destination link: {exc}")
+    try:
+        import_voc(settings(), project)
+    except GroundTruthConfigError as exc:
+        assert "link" in str(exc) or "outside" in str(exc)
+    else:
+        pytest.fail(
+            f"import accepted destination link; external mtime changed: {text.stat().st_mtime_ns != stamp}"
+        )
+    assert text.read_bytes() == original and text.stat().st_mtime_ns == stamp
+
+
+def test_import_refuses_linked_destination_text(voc: Path, project: Path) -> None:
+    report = import_voc(settings(), project)
+    text = project / "voc_gold" / report["classes"][0] / "info.txt"
+    text.unlink()
+    outside = project / "outside"
+    outside.mkdir()
+    try:
+        if os.name == "nt":
+            import _winapi
+
+            cast(Any, _winapi).CreateJunction(str(outside), str(text))
+        else:
+            text.symlink_to(outside, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"cannot create task-owned destination link: {exc}")
+    with pytest.raises(GroundTruthConfigError, match="info.txt.*link"):
+        import_voc(settings(), project)
+    assert list(outside.iterdir()) == []
+
+
 def test_the_other_label_layout_imports_the_same_subset(voc: Path, project: Path) -> None:
     a = import_voc(settings(), project)
     b = import_voc(
@@ -489,6 +540,20 @@ def test_the_importer_settings_take_the_concept_file_name_from_the_folder_mode_s
     fm = folder_mode_values()
     s = settings()
     assert s.text_name == FolderModeSettings.from_values(fm).text_names[0] and s.separator == "|"
+
+
+def test_unsafe_concept_name_is_refused_before_voc_import(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import curation.ground_truth.voc_import as module
+
+    values = {"input": {"folder_mode": folder_mode_values()}, "ground_truth": {"voc_import": block()}}
+    values["input"]["folder_mode"]["concept_text_file"]["names"] = ["../outside.txt"]
+    calls: list[bool] = []
+    monkeypatch.setattr(module, "import_voc", lambda *_: calls.append(True))
+    with pytest.raises(GroundTruthConfigError, match="concept_text_file.names"):
+        module.import_voc(VocImportSettings.from_config(SimpleNamespace(values=values)), tmp_path)
+    assert calls == [] and not (tmp_path / "outside.txt").exists()
 
 
 # ---- end to end ---------------------------------------------------------------------------------------------------------

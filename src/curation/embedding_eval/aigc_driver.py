@@ -195,13 +195,13 @@ def run_models(
     """Refit each configured model independently and write a report for each."""
     if set(features) != {model.name for model in config.models}:
         raise ValueError("features must cover exactly the configured models")
-    sink = pa.BufferOutputStream()
-    with pa.ipc.new_stream(sink, manifest.schema) as writer:
-        writer.write_table(manifest)
-    manifest_sha256 = hashlib.sha256(sink.getvalue().to_pybytes()).hexdigest()
     results: dict[str, dict[str, Any]] = {}
     for model in config.models:
         selected = grouped_manifests[model.name] if grouped_manifests is not None else manifest
+        sink = pa.BufferOutputStream()
+        with pa.ipc.new_stream(sink, selected.schema) as writer:
+            writer.write_table(selected)
+        manifest_sha256 = hashlib.sha256(sink.getvalue().to_pybytes()).hexdigest()
         result = evaluate_population(join_s2_manifest(features[model.name], selected, model.identity), config)
         from .aigc_s2 import duplicate_deviations
 
@@ -261,8 +261,8 @@ def evaluate_population(rows: list[PilotRow], config: PilotConfig) -> dict[str, 
             and (heldout is None or (row.family == config.heldout_family) == heldout)
         ]
 
-    train = choose("train", {"ai", "real", "presumed"}, heldout=False)
-    dev = choose("dev", {"ai", "real", "presumed"}, heldout=False)
+    train = choose("train", {"ai", "real"}, heldout=False)
+    dev = choose("dev", {"ai", "real"}, heldout=False)
     real = choose("test", {"real"}, heldout=False)
     presumed = choose("test", {"presumed"}, heldout=False)
     held = choose("test", {"ai"}, heldout=True)

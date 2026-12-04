@@ -70,7 +70,9 @@ def check_rows(world: World, loaded_kind: str = KIND) -> dict[str, dict[str, Any
                 row["label_certainty"] in ("gold_partial", "construction_only")
                 and row["mixed_folder"] is False
             )
-            assert row["expected_outcome"] == ("keep" if not copy and row["near_dup_group"] is None else None)
+            assert row["expected_outcome"] == (
+                "keep" if not copy and row["near_dup_group"] is None and row["dup_group"] is None else None
+            )
             continue
         folder = folder_of(path)
         k_cur = concept_keywords(crawl, folder)

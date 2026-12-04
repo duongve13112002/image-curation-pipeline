@@ -130,7 +130,10 @@ def test_an_unreadable_or_empty_text_file_falls_to_the_next_source_and_is_report
     assert got["bad"].keywords == ("Fallback bad",)
     assert "text_file:unreadable:info.txt" in got["bad"].keyword_problems
     assert got["empty"].keywords == ("Fallback empty",)
-    assert got["empty"].keyword_problems == ("text_file:empty_piece",) * 3 + ("text_file:no_keyword",)
+    assert got["empty"].keyword_problems == ("text_file:empty_piece",) * 3 + (
+        "text_file:no_keyword",
+        "text_csv:conflict",
+    )
 
 
 def test_name_column_disabled_uses_the_csv_for_the_description_only() -> None:

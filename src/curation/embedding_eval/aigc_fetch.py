@@ -91,10 +91,14 @@ def fetch_files(
     root = project_root.resolve(strict=True)
     datasets = (root / "data" / "datasets").resolve(strict=True)
     source = Path(destination)
-    target = (root / source).resolve(strict=True)
+    target = (root / source).resolve(strict=not dry_run)
     if source.is_absolute() or not datasets.is_relative_to(root) or not target.is_relative_to(datasets):
         raise ValueError("destination must be within project data/datasets")
-    if not target.is_dir() or not target.is_relative_to(root):
+    if (
+        (target.exists() and not target.is_dir())
+        or (not dry_run and not target.is_dir())
+        or not target.is_relative_to(root)
+    ):
         raise ValueError("destination directory is invalid")
     reserved = {
         "provenance.json",

@@ -13,6 +13,7 @@ import json
 import math
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 from .errors import GroundTruthConfigError
@@ -24,7 +25,7 @@ BASELINE = (
 NORMALIZATIONS = ("NFC", "NFD", "NFKC", "NFKD")
 TRANSFORM_OPS = ("resize", "reencode", "crop")
 SENTINEL_DESIGN = "design_required"
-FORMAT_VERSION = "gt-2"  # artifact-bound: folder fallback and its recorded reason changed
+FORMAT_VERSION = "gt-3"  # artifact-bound: content-grouped splits and CSV metadata change scenario output
 
 
 def _bad(path: str, message: str) -> GroundTruthConfigError:
@@ -370,6 +371,22 @@ def _scenario(kind: str, block: Any, path: str) -> ScenarioSettings:
 
 
 # ---- input.folder_mode (read, not owned) ---------------------------------------------------------------------
+def _folder_filename(value: Any, path: str) -> str:
+    name = v_text(value, path)
+    for flavor in (PurePosixPath, PureWindowsPath):
+        part = flavor(name)
+        if part.anchor or len(part.parts) != 1 or part.name != name:
+            raise _bad(path, "must be one filename directly inside its folder")
+    root = Path.cwd().resolve()
+    try:
+        resolved = (root / name).resolve()
+        if resolved == root or resolved.parent != root:
+            raise _bad(path, "must resolve to one filename directly inside its folder")
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise _bad(path, f"cannot resolve filename: {exc}") from exc
+    return name
+
+
 @dataclass(frozen=True)
 class FolderModeSettings:
     """The concept-file rules of S3 that the builder shares: which files are concept files and how they read."""
@@ -384,6 +401,9 @@ class FolderModeSettings:
     csv_name_column: int
     csv_description_column: int
     csv_name_column_enabled: bool
+    csv_match_by: tuple[str, ...]
+    csv_match_normalization: str
+    csv_match_trim: bool
     separator: str
     folder_name_format: str
     compare: Compare
@@ -410,9 +430,23 @@ class FolderModeSettings:
             ),
         )
         compare = need(block, p, "keyword_compare")
+        match = only_keys(
+            need(block, p, "csv_match"), f"{p}.csv_match", ("by", "unicode_normalization", "trim")
+        )
+        match_by = match["by"]
+        if (
+            not isinstance(match_by, list | tuple)
+            or not match_by
+            or not all(isinstance(item, str) for item in match_by)
+            or len(set(match_by)) != len(match_by)
+        ):
+            raise _bad(f"{p}.csv_match.by", "must be a non-empty list of distinct match methods")
+        for method in match_by:
+            v_enum("relative_folder_path", "leaf_name")(method, f"{p}.csv_match.by")
         names = need(text, f"{p}.concept_text_file", "names")
         if not isinstance(names, list) or not names or not all(isinstance(n, str) and n for n in names):
             raise _bad(f"{p}.concept_text_file.names", "must be a non-empty list of file names")
+        validated_names = tuple(_folder_filename(name, f"{p}.concept_text_file.names") for name in names)
         precedence = need(block, p, "precedence")
         if not isinstance(precedence, list) or not precedence:
             raise _bad(f"{p}.precedence", "must be a non-empty list")
@@ -420,9 +454,9 @@ class FolderModeSettings:
             v_enum("text_file", "csv", "folder_name")(item, f"{p}.precedence")
         return cls(
             text_enabled=v_bool(text["enabled"], f"{p}.concept_text_file.enabled"),
-            text_names=tuple(names),
+            text_names=validated_names,
             text_encoding=v_encoding(text["encoding"], f"{p}.concept_text_file.encoding"),
-            csv_name=v_text(csv["auto_name"], f"{p}.concept_csv.auto_name"),
+            csv_name=_folder_filename(csv["auto_name"], f"{p}.concept_csv.auto_name"),
             csv_encoding=v_encoding(csv["encoding"], f"{p}.concept_csv.encoding"),
             csv_header=v_bool(csv["header"], f"{p}.concept_csv.header"),
             csv_folder_column=v_int(1)(csv["folder_column"], f"{p}.concept_csv.folder_column"),
@@ -431,6 +465,11 @@ class FolderModeSettings:
             csv_name_column_enabled=v_bool(
                 csv["name_column_enabled"], f"{p}.concept_csv.name_column_enabled"
             ),
+            csv_match_by=tuple(match_by),
+            csv_match_normalization=v_enum(*NORMALIZATIONS)(
+                match["unicode_normalization"], f"{p}.csv_match.unicode_normalization"
+            ),
+            csv_match_trim=v_bool(match["trim"], f"{p}.csv_match.trim"),
             separator=v_text(need(block, p, "keyword_separator"), f"{p}.keyword_separator"),
             folder_name_format=v_enum("spaces", "verbatim")(
                 need(block, p, "folder_name_format"), f"{p}.folder_name_format"
@@ -657,6 +696,9 @@ def _folder_mode_key(fm: FolderModeSettings) -> dict[str, Any]:
             fm.csv_name_column,
             fm.csv_description_column,
             fm.csv_name_column_enabled,
+            list(fm.csv_match_by),
+            fm.csv_match_normalization,
+            fm.csv_match_trim,
         ],
         "separator": fm.separator,
         "folder_name_format": fm.folder_name_format,

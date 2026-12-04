@@ -482,18 +482,14 @@ def plan_extras(
             for step in range(len(others)):
                 g = others[(shift + j + step) % len(others)]
                 pool = pools[g.name]
-                eligible_items = (
-                    [
-                        i
-                        for i, item in enumerate(pool)
-                        if fold(humanize(item.cls)) not in {fold(k) for k in f.keywords}
-                    ]
-                    if f.kind == "merged" or g.kind == "merged"
-                    else list(range(len(pool)))
-                )
+                eligible_items = [
+                    i
+                    for i, item in enumerate(pool)
+                    if fold(humanize(item.cls)) not in {fold(k) for k in f.keywords}
+                ]
                 if eligible_items:
                     item = pool.pop(eligible_items[0])
-                    tags = (humanize(item.cls),) if f.kind == "merged" or g.kind == "merged" else g.keywords
+                    tags = (humanize(item.cls),)
                     outs.append(make(item, f, tags, OFF))
                     break
             else:

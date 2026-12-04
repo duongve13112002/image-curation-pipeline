@@ -16,12 +16,25 @@ import pytest
 from test_ctxgen_stage import Rig, files, folder_of, writer
 
 import curation.concepts.context as ctxmod
-from c_helpers import build_project
+from c_helpers import build_project, s3_values
 from curation.cli.outcome import from_context_export
-from curation.concepts.errors import ConceptsInputError
+from curation.concepts.errors import ConceptsConfigError, ConceptsInputError
+from curation.concepts.settings import ConceptsSettings
 from curation.vlm import ImageError
 from curation.vlm.errors import RequestTooLarge
 from doubles import Received, Reply, openai_reply
+
+
+def test_unsafe_concept_name_is_refused_before_context_export(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    values = s3_values(tmp_path)
+    values["input"]["folder_mode"]["concept_text_file"]["names"] = ["../outside.txt"]
+    calls: list[bool] = []
+    monkeypatch.setattr(ctxmod, "export_concept_context", lambda *_: calls.append(True))
+    with pytest.raises(ConceptsConfigError, match="concept_text_file.names"):
+        ctxmod.export_concept_context(None, ConceptsSettings.from_values(values), None)
+    assert calls == [] and not (tmp_path / "outside.txt").exists()
 
 
 @pytest.fixture

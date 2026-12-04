@@ -180,6 +180,75 @@ def test_gt_kwentar_a_same_size_file_with_other_bytes_is_refused(world: Path, st
         run(world, store)
 
 
+def test_gt_kwentar_missing_recorded_file_is_refused(world: Path, store: Storage) -> None:
+    victim = next((world / "datasets" / "kw" / "extracted" / "blur_dataset" / "sharp").iterdir())
+    name = victim.name
+    victim.unlink()
+    with pytest.raises(BuildError, match=name):
+        run(world, store)
+
+
+def test_kwentar_identical_content_links_triplets(world: Path, store: Storage) -> None:
+    base = world / "datasets" / "kw"
+    folder = base / "extracted" / "blur_dataset" / "sharp"
+    first, second = sorted(folder.iterdir())[:2]
+    data = first.read_bytes()
+    second.write_bytes(data)
+    sums_path = base / "extracted.sha256.json"
+    sums = json.loads(sums_path.read_text(encoding="utf-8"))
+    sums[f"blur_dataset/sharp/{second.name}"] = {"bytes": len(data), "sha256": sha(data)}
+    sums_path.write_text(json.dumps(sums), encoding="utf-8")
+    run(world, store)
+    rows = read_benchmark_labels(store, "bench-kwentar")
+    selected = [
+        r
+        for r in rows
+        if r["field"] == "blur"
+        and r["occurrence_id"]["relative_path"] in {f"sharp/{first.name}", f"sharp/{second.name}"}
+    ]
+    assert len(selected) == 2
+    assert len({(r["split"], r["split_group"]) for r in selected}) == 1
+
+
+def test_kwentar_identical_content_with_conflicting_labels_is_refused(world: Path, store: Storage) -> None:
+    base = world / "datasets" / "kw"
+    root = base / "extracted" / "blur_dataset"
+    first = next((root / "sharp").iterdir())
+    second = next((root / "motion_blurred").iterdir())
+    data = first.read_bytes()
+    second.write_bytes(data)
+    sums_path = base / "extracted.sha256.json"
+    sums = json.loads(sums_path.read_text(encoding="utf-8"))
+    sums[f"blur_dataset/motion_blurred/{second.name}"] = {"bytes": len(data), "sha256": sha(data)}
+    sums_path.write_text(json.dumps(sums), encoding="utf-8")
+    with pytest.raises(BuildError, match="conflicting benchmark labels"):
+        run(world, store)
+
+
+def test_pita_identical_content_shares_split(world: Path, store: Storage) -> None:
+    base = world / "datasets" / "pita"
+    manifest_path = base / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    data = jpeg(71)
+    for item in manifest["pita"]["files"]:
+        path = world / item["file"]
+        table = pq.read_table(path)
+        images = pa.array(
+            [{"bytes": data, "path": "same.jpg"}] * table.num_rows, type=table.schema.field("image").type
+        )
+        table = table.set_column(table.schema.get_field_index("image"), "image", images)
+        pq.write_table(table, path)
+        raw = path.read_bytes()
+        item.update(bytes=len(raw), sha256=sha(raw))
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    values = block()
+    values["pita"]["max_images"] = 12
+    run(world, store, values)
+    rows = read_benchmark_labels(store, "bench-pita")
+    assert len(rows) == 12
+    assert len({(r["split"], r["split_group"]) for r in rows}) == 1
+
+
 def test_gt_kwentar_a_file_without_the_class_suffix_is_refused(world: Path, store: Storage) -> None:
     values = copy.deepcopy(block())
     values["kwentar"]["classes"]["sharp"]["suffix"] = "_Z"

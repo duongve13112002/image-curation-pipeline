@@ -40,6 +40,7 @@ from .config import (
 )
 from .errors import BuildError, GroundTruthConfigError
 from .rng import Stream, digest_hex
+from .split import FolderUnit, components_of
 from .tables import DEFECT_SCHEMA, make_table
 from .transforms import format_extension
 
@@ -47,7 +48,7 @@ if TYPE_CHECKING:
     from .benchmark_nsfw import UnsafeBenchSettings
 
 STAGE = "benchmark_import"  # protocol-bound: the stage name in storage keys and state files
-FORMAT_VERSION = "bench-1"  # artifact-bound: changes when the importer's row layout or rules change
+FORMAT_VERSION = "bench-2"  # artifact-bound: content-identical benchmark images share a split
 LABEL_SOURCE = "benchmark"  # protocol-bound: `labels_defect.label_source`
 NONE_LEVEL = "none"  # protocol-bound: `teacher_label.v0` value of a field the file does not show
 FIELDS = tuple(DEFECT_LEVELS)  # blur, compression, watermark
@@ -274,6 +275,11 @@ def import_kwentar(s: KwentarSettings, store: Storage, project_root: Path) -> di
     if not files:
         raise BuildError("kwentar: no file found in the class folders")
     base = root.parent  # the recorded keys are `<root folder name>/<class>/<file>` (N182: `blur_dataset/...`)
+    actual = {path.relative_to(base).as_posix() for _, _, path in files}
+    prefixes = tuple(f"{root.name}/{cls.folder}/" for cls in s.classes)
+    missing = sorted(key for key in recorded if key.startswith(prefixes) and key not in actual)
+    if missing:
+        raise BuildError(f"kwentar: recorded files missing from class folders: {missing}")
 
     def check(item: tuple[KwentarClass, str, Path]) -> tuple[str, int, str]:
         _, _, path = item
@@ -290,13 +296,6 @@ def import_kwentar(s: KwentarSettings, store: Storage, project_root: Path) -> di
     input_digest = "sha256:" + digest_hex(*[f"{k}|{n}|{d}" for k, n, d in verified])
     stage_hash = "sha256:" + digest_hex(FORMAT_VERSION, json.dumps(_kwentar_view(s), sort_keys=True))
     shard = shard_id_for(s.source_id)
-    verdict = store.resume_check(STAGE, shard, stage_hash, input_digest)
-    if verdict.done and verdict.state is not None:
-        return {
-            "source_id": s.source_id,
-            "status": "resumed",
-            "rows": len(read_rows(store, verdict.state, DEFECT_FILE)),
-        }
     groups: dict[str, str] = {}
     for cls, name, _ in files:
         stem = Path(name).stem
@@ -305,16 +304,38 @@ def import_kwentar(s: KwentarSettings, store: Storage, project_root: Path) -> di
                 f"kwentar: {cls.folder}/{name} does not end with the class suffix {cls.suffix!r}"
             )
         groups[f"{cls.folder}/{name}"] = stem[: -len(cls.suffix)]
-    side = split_groups(list(groups.values()), s.dev_fraction, Stream(s.seed, "kwentar-split"))
+    content_by_group: dict[str, set[str]] = {}
+    content_labels: dict[str, tuple[str, str]] = {}
+    for (cls, name, _), (_, _, digest) in zip(files, verified, strict=True):
+        prior = content_labels.setdefault(digest, (cls.level, f"{cls.folder}/{name}"))
+        if prior[0] != cls.level:
+            raise BuildError(
+                f"kwentar: identical content has conflicting benchmark labels: {prior[1]} and {cls.folder}/{name}"
+            )
+        content_by_group.setdefault(groups[f"{cls.folder}/{name}"], set()).add(digest)
+    units = [
+        FolderUnit(group, frozenset(), 1, frozenset(contents)) for group, contents in content_by_group.items()
+    ]
+    blocks = components_of(units, keywords=False)
+    group_of = {name: block[0] for block in blocks for name in block}
+    verdict = store.resume_check(STAGE, shard, stage_hash, input_digest)
+    if verdict.done and verdict.state is not None:
+        return {
+            "source_id": s.source_id,
+            "status": "resumed",
+            "rows": len(read_rows(store, verdict.state, DEFECT_FILE)),
+        }
+    side = split_groups(list(group_of.values()), s.dev_fraction, Stream(s.seed, "kwentar-split"))
     rows: list[dict[str, Any]] = []
     for (cls, name, _), (_key, size, digest) in zip(files, verified, strict=True):
-        rel, group = f"{cls.folder}/{name}", groups[f"{cls.folder}/{name}"]
+        rel, triplet = f"{cls.folder}/{name}", groups[f"{cls.folder}/{name}"]
+        group = group_of[triplet]
         prov = {
             "benchmark": "kwentar",
             "class": cls.folder,
             "sha256": digest,
             "bytes": size,
-            "triplet": group,
+            "triplet": triplet,
         }
         strength = (
             None
@@ -340,7 +361,7 @@ def import_kwentar(s: KwentarSettings, store: Storage, project_root: Path) -> di
         "source_id": s.source_id,
         "benchmark": "kwentar",
         "files": len(files),
-        "triplets": len(side),
+        "triplets": len(set(groups.values())),
         "split_groups": {k: sum(1 for v in side.values() if v == k) for k in ("dev", "test")},
     }
     _commit(store, s.source_id, stage_hash, input_digest, rows, report)
@@ -367,10 +388,30 @@ def import_pita(s: PitaSettings, store: Storage, project_root: Path, out_prefix:
         raise GroundTruthConfigError(
             f"ground_truth.benchmarks.pita.manifest_key {s.manifest_key!r} is not in the manifest"
         )
-    wanted = {resolve(project_root / f["file"]): f for f in entry["files"]}
+    entries = entry["files"]
+    if not isinstance(entries, list) or not entries:
+        raise BuildError("pita: manifest files must be a non-empty list")
+    if any(
+        not isinstance(f, Mapping) or not isinstance(f.get("file"), str) or not f["file"] for f in entries
+    ):
+        raise BuildError("pita: manifest files must each name a file")
+    for item in entries:
+        if type(item.get("bytes")) is not int or item["bytes"] < 0:
+            raise BuildError(f"pita: manifest file {item['file']!r} lacks a valid byte count")
+        sha = item.get("sha256")
+        if not isinstance(sha, str) or len(sha) != 64 or any(c not in "0123456789abcdef" for c in sha):
+            raise BuildError(f"pita: manifest file {item['file']!r} lacks a valid SHA-256")
+    wanted = {resolve(project_root / f["file"]): f for f in entries}
+    if len(wanted) != len(entries):
+        raise BuildError("pita: manifest contains duplicate parquet files")
     parquets = sorted(p for p in root.rglob("*.parquet") if not p.is_symlink())
-    if not parquets or any(resolve(p) not in wanted for p in parquets):
-        raise BuildError("pita: the parquet files under the root and the manifest's files differ")
+    found = {resolve(p) for p in parquets}
+    if not parquets or found != set(wanted):
+        missing = sorted(str(p) for p in set(wanted) - found)
+        unexpected = sorted(str(p) for p in found - set(wanted))
+        raise BuildError(
+            f"pita: parquet files differ from manifest; missing: {missing}; unexpected: {unexpected}"
+        )
 
     def check(path: Path) -> tuple[str, int, str]:
         want = wanted[resolve(path)]
@@ -401,8 +442,8 @@ def import_pita(s: PitaSettings, store: Storage, project_root: Path, out_prefix:
         raise BuildError("pita: image_id is not unique across the files")
     chosen = Stream(s.seed, "pita-sample").sample(list(range(len(ids))), min(s.max_images, len(ids)))
     picked = {keys[i]: ids[i] for i in chosen}
-    side = split_groups([str(k) for k in picked], s.dev_fraction, Stream(s.seed, "pita-split"))
-    rows: list[dict[str, Any]] = []
+    records: list[tuple[str, dict[str, Any], str]] = []
+    first_with_content: dict[str, str] = {}
     for fi, path in enumerate(parquets):
         want_rows = {ri for (f, ri) in picked.values() if f == fi}
         if not want_rows:
@@ -426,28 +467,33 @@ def import_pita(s: PitaSettings, store: Storage, project_root: Path, out_prefix:
                     with store.open_writer(f"{crawl}/{rel}") as writer:
                         writer.write(data)
                         writer.commit()
+                    content_sha = hashlib.sha256(data).hexdigest()
+                    first_with_content.setdefault(content_sha, str(image_id))
                     prov = {
                         "benchmark": "pita",
                         "source_file": parquets[fi].relative_to(root).as_posix(),
                         "image_id": image_id,
                         "category_id": category,
-                        "sha256": hashlib.sha256(data).hexdigest(),
+                        "sha256": content_sha,
                     }
-                    strength = json.dumps({"benchmark": "pita"}, sort_keys=True)
-                    rows.append(
-                        _row(
-                            s.source_id,
-                            rel,
-                            "watermark",
-                            s.level,
-                            strength,
-                            prov,
-                            side[str(image_id)],
-                            str(image_id),
-                            s.seed,
-                        )
-                    )
+                    records.append((rel, prov, content_sha))
             offset += n
+    side = split_groups(list(first_with_content.values()), s.dev_fraction, Stream(s.seed, "pita-split"))
+    strength = json.dumps({"benchmark": "pita"}, sort_keys=True)
+    rows = [
+        _row(
+            s.source_id,
+            rel,
+            "watermark",
+            s.level,
+            strength,
+            prov,
+            side[first_with_content[sha]],
+            first_with_content[sha],
+            s.seed,
+        )
+        for rel, prov, sha in records
+    ]
     report = {
         "source_id": s.source_id,
         "benchmark": "pita",

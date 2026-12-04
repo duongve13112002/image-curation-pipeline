@@ -394,6 +394,11 @@ def build_instance(
             "seed": seed,
             "skipped_reason": plan.skipped_reason,
             "plan": plan.report,
+            "gold_keyword_problems": {
+                folder.name: list(folder.keyword_problems)
+                for folder in gold.folders
+                if folder.keyword_problems
+            },
             "side_files_omitted": sum(1 for o in plan.ops if o["op"] == "omit_side_file"),
             "split": {
                 "strategy": ctx.split.strategy,

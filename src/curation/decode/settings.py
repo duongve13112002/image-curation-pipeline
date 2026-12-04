@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from curation.ground_truth.config import ReferenceFolder, compare_of
+from curation.ground_truth.config import ReferenceFolder, _folder_filename, compare_of
 from curation.ground_truth.errors import GroundTruthConfigError
 from curation.profile.adopt import parse_adopt_list
 from curation.profile.paths import info_root_conflicts, source_root_conflicts
@@ -183,6 +183,8 @@ class DecodeSettings:
         if not isinstance(auto_name, str) or not auto_name:
             raise DecodeConfigError("input.folder_mode.concept_csv.auto_name must be a file name")
         try:
+            names = [_folder_filename(name, "input.folder_mode.concept_text_file.names") for name in names]
+            auto_name = _folder_filename(auto_name, "input.folder_mode.concept_csv.auto_name")
             reference = ReferenceFolder.from_values(
                 _get(folder_mode, "input.folder_mode", "reference_folder"),
                 compare_of(_block(folder_mode, "input.folder_mode.keyword_compare", name="keyword_compare")),

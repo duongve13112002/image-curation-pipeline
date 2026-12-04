@@ -27,7 +27,7 @@ def test_folder_fallback_invalidates_previous_ground_truth_build(monkeypatch: py
 
     settings = settings_of(gt_values())
     current = settings.stage_hash("gold_baseline")
-    monkeypatch.setattr(config, "FORMAT_VERSION", "gt-1")
+    monkeypatch.setattr(config, "FORMAT_VERSION", "gt-2")
     assert settings.stage_hash("gold_baseline") != current
 
 

@@ -427,10 +427,11 @@ def _same_table(path: Path, table: pa.Table) -> bool:
         return False
 
 
-def _copy_exact(src: Path, dest: Path) -> str:
+def _copy_exact(src: Path, dest: Path, target: Path) -> str:
     """Copy `src` to `dest` unless `dest` already holds the same bytes; a different file there is refused."""
     if _is_link(src):
         raise GroundTruthConfigError(f"{src} is a link; links are refused")
+    _safe_destination(dest, target)
     if dest.exists():
         if hash_file(dest)[0] != hash_file(src)[0]:
             raise GroundTruthConfigError(
@@ -438,8 +439,12 @@ def _copy_exact(src: Path, dest: Path) -> str:
             )
         return "kept"
     dest.parent.mkdir(parents=True, exist_ok=True)
+    _safe_destination(dest, target)
     part = dest.with_name(dest.name + ".part")
-    shutil.copyfile(src, part)
+    _safe_destination(part, target)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    with open(src, "rb") as source, os.fdopen(os.open(part, flags, 0o666), "wb") as output:
+        shutil.copyfileobj(source, output)
     os.replace(part, dest)
     return "copied"
 
@@ -450,6 +455,14 @@ def _is_link(path: Path) -> bool:
     return stat.S_ISLNK(st.st_mode) or bool(
         getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
     )
+
+
+def _safe_destination(path: Path, target: Path) -> None:
+    folder = path.parent
+    if (os.path.lexists(folder) and _is_link(folder)) or resolve(folder).parent != target:
+        raise GroundTruthConfigError(f"destination folder {folder} is a link or resolves outside {target}")
+    if (os.path.lexists(path) and _is_link(path)) or resolve(path).parent != resolve(folder):
+        raise GroundTruthConfigError(f"destination file {path} is a link or resolves outside {folder}")
 
 
 def import_voc(s: VocImportSettings, project_root: Path) -> dict[str, Any]:
@@ -505,6 +518,11 @@ def import_voc(s: VocImportSettings, project_root: Path) -> dict[str, Any]:
             for folder in sorted(selection.folders)
             for image in selection.folders[folder]
         ]
+        for _, dest in plan:
+            _safe_destination(dest, target)
+            _safe_destination(dest.with_name(dest.name + ".part"), target)
+        for folder in selection.folders:
+            _safe_destination(target / folder / s.text_name, target)
         wanted = {resolve(d) for _, d in plan} | {
             resolve(target / f / s.text_name) for f in selection.folders
         }
@@ -536,15 +554,19 @@ def import_voc(s: VocImportSettings, project_root: Path) -> dict[str, Any]:
             part
         ) in leftovers:  # the copy below starts again from the source, so a half-written leftover is dropped
             part.unlink()
-        done = Counter(pool.map(lambda pair: _copy_exact(pair[0], pair[1]), plan))
+        done = Counter(pool.map(lambda pair: _copy_exact(pair[0], pair[1], target), plan))
         if leftovers:
             done["stale_part_files_removed"] = len(leftovers)
     for folder in selection.folders:
         text = f"{folder}\n{folder}\n".encode(s.text_encoding)
         path = target / folder / s.text_name
+        _safe_destination(path, target)
         if path.exists() and path.read_bytes() != text:
             raise GroundTruthConfigError(f"{path} exists with other text; it is never overwritten")
-        path.write_bytes(text)
+        if not path.exists():
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            with os.fdopen(os.open(path, flags, 0o666), "wb") as handle:
+                handle.write(text)
     resumed = sidecar.exists()
     if not resumed:  # written last: its presence marks a complete import
         buf = io.BytesIO()

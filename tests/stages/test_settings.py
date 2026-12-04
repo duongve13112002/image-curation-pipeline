@@ -70,6 +70,18 @@ def test_example_values_are_the_defaults_of_nothing(values: dict[str, Any]) -> N
     assert (base.max_image_pixels, base.shard_size, base.cpu_workers) == (200000, 4, 2)
 
 
+@pytest.mark.parametrize(
+    ("key", "bad"),
+    [
+        ("input.folder_mode.concept_text_file.names", ["../outside"]),
+        ("input.folder_mode.concept_csv.auto_name", "C:outside.csv"),
+    ],
+)
+def test_decode_refuses_unsafe_folder_metadata_names(values: dict[str, Any], key: str, bad: Any) -> None:
+    with pytest.raises(DecodeConfigError, match=re.escape(key)):
+        DecodeSettings.from_values(h.override(values, key, bad))
+
+
 # (dotted key, bad value): each refusal names the key
 REFUSALS: list[tuple[str, Any]] = [
     ("integrity.max_image_pixels", 0),
