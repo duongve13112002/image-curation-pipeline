@@ -1,12 +1,16 @@
 """Converter from pipeline S2 vectors and the `embedding.vector_source` binding (T-AESSCORE part 1). Synthetic tables only."""
 
 import copy
+import hashlib
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+
+from curation.storage.state import FileEntry, ShardState, dumps
 
 pytest.importorskip("torch")  # embed_cli imports torch; absent from the CPU CI profile
 
@@ -15,10 +19,13 @@ from experiments.aesthetic import embed_cli, head_binding, pipeline_vectors, pro
 SOURCE = {"kind": "pipeline_s2", "settings": {"model_id": "m", "thumb_long_side": 640, "normalisation": "l2"}}
 
 
-def _write(root: Path, index_rows: list[dict], vector_rows: list[dict]) -> None:
-    (root / "decode/s0").mkdir(parents=True)
-    (root / "gpu_pass/s0").mkdir(parents=True)
-    pq.write_table(pa.Table.from_pylist(index_rows), root / "decode/s0/index.parquet")
+def _write(root: Path, index_rows: list[dict[str, Any]], vector_rows: list[dict[str, Any]]) -> None:
+    attempt = "a" * 32
+    decode_dir = root / "shards" / "decode" / "s0" / attempt
+    vector_dir = root / "shards" / "gpu_pass" / "s0" / attempt
+    decode_dir.mkdir(parents=True)
+    vector_dir.mkdir(parents=True)
+    pq.write_table(pa.Table.from_pylist(index_rows), decode_dir / "index.parquet")
     schema = pa.schema(
         [
             ("content_id", pa.string()),
@@ -27,14 +34,24 @@ def _write(root: Path, index_rows: list[dict], vector_rows: list[dict]) -> None:
             ("stage_hash", pa.string()),
         ]
     )
-    pq.write_table(pa.Table.from_pylist(vector_rows, schema=schema), root / "gpu_pass/s0/embeddings.parquet")
+    pq.write_table(pa.Table.from_pylist(vector_rows, schema=schema), vector_dir / "embeddings.parquet")
+    for stage, path in (
+        ("decode", decode_dir / "index.parquet"),
+        ("gpu_pass", vector_dir / "embeddings.parquet"),
+    ):
+        raw = path.read_bytes()
+        entry = FileEntry(path.relative_to(root).as_posix(), len(raw), hashlib.sha256(raw).hexdigest())
+        state = ShardState(stage, "s0", "h1", "input", attempt, "2026-01-01T00:00:00+00:00", (entry,))
+        registry = root / "registry" / "state" / stage
+        registry.mkdir(parents=True)
+        (registry / "s0.json").write_bytes(dumps(state))
 
 
-def _idx(path: str, cid: str | None, source: str = "src") -> dict:
+def _idx(path: str, cid: str | None, source: str = "src") -> dict[str, Any]:
     return {"source_id": source, "relative_path": path, "content_id": cid, "status": "ok"}
 
 
-def _vec(cid: str, values: list[float], model: str = "m") -> dict:
+def _vec(cid: str, values: list[float], model: str = "m") -> dict[str, Any]:
     return {"content_id": cid, "model_id": model, "vector": values, "stage_hash": "h1"}
 
 
@@ -50,7 +67,7 @@ def test_convert_keeps_dataset_order_and_vectors(tmp_path: Path) -> None:
         [_idx("a.jpg", "c1"), _idx("b.jpg", "c2"), _idx("x.jpg", "c3", "other")],
         [_vec("c1", [0.6, 0.8]), _vec("c2", [1.0, 0.0]), _vec("c1", [9.0, 9.0], "other-model")],
     )
-    table, report = pipeline_vectors.convert(tmp_path, "src", "m", ROWS)
+    table, report = pipeline_vectors._convert_unchecked(tmp_path, "src", "m", ROWS)
     assert table.column("identity").to_pylist() == ["b.jpg", "a.jpg"]
     got = np.asarray(table.column("embedding").to_pylist(), dtype=np.float32)
     np.testing.assert_allclose(got, [[1.0, 0.0], [0.6, 0.8]], atol=1e-3)
@@ -61,13 +78,13 @@ def test_convert_keeps_dataset_order_and_vectors(tmp_path: Path) -> None:
 def test_convert_refuses_missing_content_id(tmp_path: Path) -> None:
     _write(tmp_path, [_idx("a.jpg", "c1"), _idx("b.jpg", None)], [_vec("c1", [0.6, 0.8])])
     with pytest.raises(ValueError, match="1 rows have no decoded content id"):
-        pipeline_vectors.convert(tmp_path, "src", "m", ROWS)
+        pipeline_vectors._convert_unchecked(tmp_path, "src", "m", ROWS)
 
 
 def test_convert_refuses_missing_vector(tmp_path: Path) -> None:
     _write(tmp_path, [_idx("a.jpg", "c1"), _idx("b.jpg", "c2")], [_vec("c1", [0.6, 0.8])])
     with pytest.raises(ValueError, match="1 have no S2 vector"):
-        pipeline_vectors.convert(tmp_path, "src", "m", ROWS)
+        pipeline_vectors._convert_unchecked(tmp_path, "src", "m", ROWS)
 
 
 def test_convert_refuses_conflicting_vectors(tmp_path: Path) -> None:
@@ -77,7 +94,7 @@ def test_convert_refuses_conflicting_vectors(tmp_path: Path) -> None:
         [_vec("c1", [0.6, 0.8]), _vec("c1", [0.8, 0.6]), _vec("c2", [1.0, 0.0])],
     )
     with pytest.raises(ValueError, match="two different vectors"):
-        pipeline_vectors.convert(tmp_path, "src", "m", ROWS)
+        pipeline_vectors._convert_unchecked(tmp_path, "src", "m", ROWS)
 
 
 def test_convert_refuses_other_model_only(tmp_path: Path) -> None:
@@ -87,10 +104,19 @@ def test_convert_refuses_other_model_only(tmp_path: Path) -> None:
         [_vec("c1", [0.6, 0.8], "x"), _vec("c2", [1.0, 0.0], "x")],
     )
     with pytest.raises(ValueError, match="no S2 vector of model m"):
-        pipeline_vectors.convert(tmp_path, "src", "m", ROWS)
+        pipeline_vectors._convert_unchecked(tmp_path, "src", "m", ROWS)
 
 
-def _profile() -> dict:
+def test_convert_refuses_changed_committed_file(tmp_path: Path) -> None:
+    _write(tmp_path, [_idx("a.jpg", "c1")], [_vec("c1", [1.0, 0.0])])
+    path = next((tmp_path / "shards" / "gpu_pass").rglob("*.parquet"))
+    with path.open("ab") as stream:
+        stream.write(b"changed")
+    with pytest.raises(ValueError, match="committed file"):
+        pipeline_vectors._convert_unchecked(tmp_path, "src", "m", ROWS)
+
+
+def _profile() -> dict[str, Any]:
     return {
         "runtime": {"precision": "float32", "max_image_pixels": 100},
         "embedding": {"tower_kind": "siglip", "artifact_ids": ["t"], "storage_dtype": "float16"},
@@ -133,7 +159,7 @@ def test_pipeline_head_and_raw_head_refuse_each_other() -> None:
         {"kind": "pipeline_s2", "settings": {"a": {"nested": 1}}},
     ],
 )
-def test_vector_source_refusals(bad: dict) -> None:
+def test_vector_source_refusals(bad: dict[str, Any]) -> None:
     with pytest.raises(ValueError, match="vector_source"):
         profile.check_vector_source(bad)
 

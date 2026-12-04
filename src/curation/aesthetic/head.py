@@ -59,6 +59,7 @@ def active_vector_settings(config: Any) -> dict[str, Any]:
         "model_id": slot.model.model_id,
         "revision": slot.model.revision,
         "precision": slot.model.precision,
+        "model_identity": json.dumps(slot.model.identity(), sort_keys=True, separators=(",", ":")),
         "input": [
             spec.resize,
             spec.size,

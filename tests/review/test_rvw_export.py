@@ -106,11 +106,11 @@ def test_an_unanswered_batch_is_not_sent_twice(root: Path) -> None:
 def test_an_item_a_verdict_settled_is_not_resent_but_an_unusable_one_is(root: Path, folder: str) -> None:
     store, w = ready(root)
     export_review(store, D, rs(), w, "run-a")
-    writer = store.open_writer(
-        f"review/run-a/{folder}verdicts-1.parquet"
-    )  # the batch is now answered (content is not read here)
-    writer.write(b"x")
-    writer.commit()
+    from curation.review.export import _put_table
+
+    # Test double: a readable verdict table covers every batch occurrence.
+    occurrences = [{"occurrence_id": row["occurrence_id"]} for row in batch_rows(store, 1)]
+    _put_table(store, f"review/run-a/{folder}verdicts-1.parquet", pa.Table.from_pylist(occurrences))
     assert export_review(store, D, rs(), w, "run-a").skipped_in_batch == 2
     row = _verdict("dogs/2.jpg", "keep", ["Unicorn"])  # a tag that no longer belongs to the run: stale
     if folder:
@@ -211,7 +211,12 @@ def test_exclude_agents_lists_the_annotators_of_silver_labels_of_the_batch_only(
         ]
     )
     export_review(store, D, rs(), w, "run-a", labels_gt=labels)
-    assert {tuple(r["exclude_agents"]) for r in batch_rows(store, 1)} == {("judge-x", "judge-y")}
+    batches = [batch_rows(store, n) for n in (1, 2)]
+    exclusions = {
+        r["occurrence_id"]["relative_path"]: r["exclude_agents"] for batch in batches for r in batch
+    }
+    assert exclusions["dogs/2.jpg"] == ["judge-x", "judge-y"]
+    assert exclusions["free/2.jpg"] == []
     assert exclude_agents(None, [("a", "x")]) == []
 
 

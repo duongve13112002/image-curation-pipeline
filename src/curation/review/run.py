@@ -54,7 +54,16 @@ from curation.storage import Storage
 from .agent_settings import PLACEHOLDERS, AgentSettings, ProviderSettings
 from .answer import AnswerError, check_stderr, checked_table, judge_rows, pick, validator_for
 from .audit import REP_SUFFIX, is_audit_batch
-from .export import BATCH_FILE, VERDICT_FILE, _put, _put_table, numbered, read_parquet, review_prefix
+from .export import (
+    BATCH_FILE,
+    VERDICT_FILE,
+    _put,
+    _put_table,
+    numbered,
+    read_parquet,
+    reserved_crosscheck_numbers,
+    review_prefix,
+)
 from .process import CANCELLED, EXIT, ORPHANS, STILL_RUNNING, ChildResult, run_child, stop_recorded
 
 RECORD = re.compile(
@@ -362,6 +371,8 @@ class _Runner(ABC):
             elif (
                 a.done["outcome"] not in NOT_A_FAILURE
                 and a.started.get("config_hash") == self.ags.config_hash
+                and n in self.batches
+                and a.started.get("prompt_sha256") == self._prompt_sha_of(self.batches[n])
             ):
                 self.failures[(n, str(a.started["provider"]))] += 1
                 self.last_failure[n] = str(a.done["outcome"])
@@ -772,6 +783,25 @@ class _S8Runner(_Runner):
         self.audit_template: str | None = None
         self.audit_sha = ""
 
+    def load(self) -> None:
+        # Finish reserved clone publications before the generic loader reads numbered batches.
+        folder = f"{self.prefix}/{self.dispatch_dir}"
+        held = numbered(self.store, self.prefix, BATCH_FILE)
+        for page in self.store.list_pages(folder):
+            for item in page.items:
+                parent, _, name = item.key.rpartition("/")
+                match = re.fullmatch(r"crosscheck-([0-9]+)\.json", name)
+                if parent != folder or match is None:
+                    continue
+                n = int(match.group(1))
+                if n not in held:
+                    raise ReviewRunError(f"{item.key}: original batch is missing")
+                table = read_parquet(self.store, held[n])
+                self.batches[n] = _Batch(n, table, frozenset())
+                self._cross_clone(n)
+        self.batches.clear()
+        super().load()
+
     def _load_audit_prompt(self) -> None:
         """Read `prompts/<review.audit.prompt_id>.md` once, when the first audit batch is met (a run with no audit batch
         never needs it)."""
@@ -809,9 +839,98 @@ class _S8Runner(_Runner):
     def _complete(self, n: int) -> bool:
         return bool(self.answered_by[n])
 
+    def _cross_key(self, n: int) -> str:
+        return f"{self.prefix}/{self.dispatch_dir}/crosscheck-{n}.json"
+
+    def _cross_clone(self, n: int) -> int | None:
+        marker = self._cross_key(n)
+        original_key = f"{self.prefix}/{VERDICT_STEM}-{n}.parquet"
+        if self.store.stat(original_key) is None:
+            return None
+        original = self.batches[n].table
+        verdict = read_parquet(self.store, original_key)
+        agents = {a for a in verdict["agent"].to_pylist() if a}
+        occurrences = verdict["occurrence_id"].to_pylist()
+
+        def keys(items: list[dict[str, str]]) -> set[tuple[str, str]]:
+            return {(item["source_id"], item["relative_path"]) for item in items}
+
+        if (
+            len(agents) != 1
+            or len(occurrences) != len(original)
+            or keys(occurrences) != keys(original["occurrence_id"].to_pylist())
+        ):
+            return None
+        agent = next(iter(agents))
+        if self.store.stat(marker) is None:
+            existing = numbered(self.store, self.prefix, BATCH_FILE)
+            reserved = reserved_crosscheck_numbers(self.store, self.prefix)
+            number = max({*existing, *reserved}, default=0) + 1
+            barred = {agent}
+            for provider in self.ags.providers:
+                if family_key(provider.agent) == family_key(agent):
+                    barred.update(provider.barred_names())
+            _put(
+                self.store,
+                marker,
+                json.dumps({"batch": number, "agent": agent, "barred": sorted(barred)}).encode(),
+            )
+        record = _load_json(self.store.backend.read(marker), marker)
+        recorded = record.get("batch")
+        barred_names = record.get("barred")
+        if (
+            not isinstance(recorded, int)
+            or isinstance(recorded, bool)
+            or recorded <= n
+            or record.get("agent") != agent
+            or not isinstance(barred_names, list)
+            or not all(isinstance(name, str) for name in barred_names)
+            or agent not in barred_names
+        ):
+            raise ReviewRunError(f"{marker}: invalid crosscheck identity")
+        number = recorded
+        rows = original.to_pylist()
+        for row in rows:
+            row["batch_id"] = str(number)
+            row["cross_family_check"] = False
+            row["exclude_agents"] = sorted(set(row["exclude_agents"]) | set(barred_names))
+        expected = pa.Table.from_pylist(rows, schema=original.schema)
+        key = f"{self.prefix}/batch-{number}.parquet"
+        if self.store.stat(key) is None:
+            _put_table(self.store, key, expected)
+        else:
+            try:
+                found = read_parquet(self.store, key)
+            except (pa.ArrowInvalid, OSError) as exc:
+                if self.store.stat(f"{self.prefix}/{VERDICT_STEM}-{number}.parquet") is not None:
+                    raise ReviewRunError(f"{key}: damaged batch has verdict evidence") from exc
+                _put_table(self.store, key, expected)
+            else:
+                if not found.equals(expected):
+                    raise ReviewRunError(f"{key}: crosscheck batch identity was reused")
+        return number
+
+    def dispatch(self) -> None:
+        super().dispatch()
+        for n in self.cross_family:
+            clone = self._cross_clone(n)
+            if clone is None or clone in self.batches:
+                continue
+            table = read_parquet(self.store, f"{self.prefix}/batch-{clone}.parquet")
+            barred = frozenset(a for row in table["exclude_agents"].to_pylist() for a in row)
+            self.batches[clone] = _Batch(clone, table, barred)
+            self.pending.append(clone)
+        if self.pending and not self.cancel.is_set():
+            super().dispatch()
+
     def _finish_note(self, report: RunReport) -> None:
-        if self.cross_family:
-            report.not_run[CROSS_FAMILY_CHECK_PENDING] = sorted(self.cross_family)
+        pending = []
+        for n in self.cross_family:
+            clone = self._cross_clone(n)
+            if clone is None or not self._complete(clone):
+                pending.append(n)
+        if pending:
+            report.not_run[CROSS_FAMILY_CHECK_PENDING] = sorted(pending)
 
     def _prompt(self, batch: _Batch, sheet: Path) -> str:
         if batch.number in self.audit_batches:

@@ -506,7 +506,8 @@ def test_a_keep_with_no_tags_is_accepted_for_an_item_whose_batch_row_lists_no_co
     w.verdict_rows, w.digest = rows, "g1+v"
     run_decisions(store, D, w, run_id="r2")
     assert _outcomes(store, w)[("f", "free/2.jpg")] == ("keep", [])
-    assert export_review(store, D, RS, w, "run-a").items == 0  # an answered batch is never sent again
+    assert export_review(store, D, RS, w, "run-a").items == 1  # the other item remains unanswered
+    assert [r["occurrence_id"]["relative_path"] for r in batch_rows_of(store, 2)] == ["dogs/2.jpg"]
 
 
 def test_a_keep_with_no_tags_is_still_refused_when_the_batch_row_lists_a_concept(root: Path) -> None:
@@ -579,10 +580,11 @@ def test_a_verdict_judges_the_content_of_its_batch_and_not_a_later_file_at_the_s
     assert _outcomes(store, w)[("a", "dogs/2.jpg")][0] == "review"  # the new pixels were never judged
     assert summary.warnings["ORPHAN_VERDICT"] == 1 and summary.counts.get("verdict:applied") is None
     resent = export_review(store, D, RS, w, "run-a")  # the item goes back to review, with its new content
-    assert resent.items == 1
-    assert [(r["occurrence_id"]["relative_path"], r["content_id"]) for r in batch_rows_of(store, 2)] == [
-        ("dogs/2.jpg", "c9")
-    ]
+    assert resent.items == 2
+    assert {(r["occurrence_id"]["relative_path"], r["content_id"]) for r in batch_rows_of(store, 2)} == {
+        ("dogs/2.jpg", "c9"),
+        ("free/2.jpg", "c7"),
+    }
 
 
 def batch_rows_of(store: Storage, n: int) -> list[dict[str, Any]]:

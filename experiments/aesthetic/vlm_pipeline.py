@@ -695,4 +695,5 @@ def _flip(item: LetterVector, letters: Sequence[str]) -> LetterVector:
         item.input_tokens,
         item.output_tokens,
         item.warnings,
+        item.confidence_complete,
     )

@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import re
 from collections import defaultdict, deque
 from collections.abc import Iterator, Sequence
@@ -46,7 +47,7 @@ from curation.export import ExportSettings
 from curation.export.manifest import remove_of
 from curation.profile.paths import run_id_problem
 from curation.review_paths import BATCH_FILE as BATCH_FILE
-from curation.review_paths import BATCH_STEM, RESERVED_FOLDERS, VERDICT_STEM
+from curation.review_paths import BATCH_STEM, DISPATCH, RESERVED_FOLDERS, VERDICT_STEM
 from curation.review_paths import VERDICT_FILE as VERDICT_FILE
 from curation.storage import Storage
 from curation.storage.tables import write_parquet
@@ -136,6 +137,26 @@ def numbered(store: Storage, prefix: str, pattern: re.Pattern[str]) -> dict[int,
 
 def read_parquet(store: Storage, key: str) -> pa.Table:
     return pq.read_table(pa.BufferReader(store.backend.read(key)))
+
+
+def reserved_crosscheck_numbers(store: Storage, prefix: str) -> set[int]:
+    """Honor batch numbers reserved before an interrupted crosscheck publication."""
+    folder = f"{prefix}/{DISPATCH}"
+    result: set[int] = set()
+    for page in store.list_pages(folder):
+        for item in page.items:
+            parent, _, name = item.key.rpartition("/")
+            if parent != folder or re.fullmatch(r"crosscheck-[0-9]+\.json", name) is None:
+                continue
+            try:
+                value = json.loads(store.backend.read(item.key))
+                number = value["batch"]
+            except (ValueError, KeyError, TypeError) as exc:
+                raise DecisionInputError(f"{item.key}: invalid crosscheck reservation") from exc
+            if not isinstance(number, int) or isinstance(number, bool) or number < 1 or number in result:
+                raise DecisionInputError(f"{item.key}: invalid crosscheck batch number")
+            result.add(number)
+    return result
 
 
 def verdict_files(
@@ -467,7 +488,22 @@ def export_review(
     prefix = review_prefix(run_id)
     report = ExportReport()
     held = numbered(store, prefix, BATCH_FILE)
-    answered = {n for _, n, _ in verdict_files(store, prefix, rs.user_folder)}
+    # Only a damaged trailing, unanswered publication can be reconstructed without renumbering later evidence.
+    while held:
+        last = max(held)
+        try:
+            read_parquet(store, held[last])
+            break
+        except (pa.ArrowInvalid, OSError):
+            if any(n == last for _, n, _ in verdict_files(store, prefix, rs.user_folder)):
+                raise DecisionInputError(f"{held[last]}: truncated batch has verdict evidence") from None
+            del held[last]
+    answered: dict[int, set[tuple[str, str]]] = defaultdict(set)
+    for _, n, key in verdict_files(store, prefix, rs.user_folder):
+        answered[n].update(
+            (r["occurrence_id"]["source_id"], r["occurrence_id"]["relative_path"])
+            for r in read_parquet(store, key).select(["occurrence_id"]).to_pylist()
+        )
     # an item is (occurrence, content): the bytes at a path can change, and the new image was never in those batches
     outstanding: set[tuple[str, str, str | None]] = set()
     sent: set[tuple[str, str, str | None]] = set()
@@ -494,7 +530,10 @@ def export_review(
             keys.add(item)
             if is_monitor:
                 monitored.append((item, list(strata_of(r["queue_reason"], r["reasons"]))))
-        (sent if n in answered else outstanding).update(keys)
+        if n in answered:
+            sent.update(k for k in keys if (k[0], k[1]) in answered[n])
+        else:
+            outstanding.update(keys)
     cap = rs.monitor_sample_max
     earlier = dict(monitored)  # item -> strata of the monitoring items already in a batch of the run
     report.monitor_sent_before = len(earlier)
@@ -505,7 +544,9 @@ def export_review(
     monitor = SampleBuilder(cap)
     for item, strata in earlier.items():
         monitor.add(Candidate(item_key(rs.monitor_sample_seed, item), item, tuple(strata)))
-    pending, again = _pending(store, dsettings, inputs, report, monitor, sent | outstanding, rs)
+    pending, again = _pending(
+        store, dsettings, inputs, report, monitor, sent | outstanding | set(earlier), rs
+    )
     verdict_rows = inputs.verdicts()
     # decision 394: the monitoring sample is a function of the data and the seed, so an item chosen under another run id
     # that already has a verdict (any judge, any run) keeps its slot in the sample but is never sent again
@@ -566,13 +607,32 @@ def export_review(
                 judged[bound_key(v)].add(v["agent"])
     # an audit batch bars the families of ALL its items, so rows with the same judged families share batches (a batch of
     # rows judged by different families would bar every provider)
-    audit_rows.sort(key=lambda r: _judged_families(judged, r))
+    silver: dict[tuple[str, str], set[str]] = defaultdict(set)
+    if labels_gt is not None:
+        for row in labels_gt.select(["occurrence_id", "tier", "annotator"]).to_pylist():
+            if row["tier"] == "silver" and row["annotator"] is not None:
+                occ = row["occurrence_id"]
+                silver[(occ["source_id"], occ["relative_path"])].add(family_key(row["annotator"]))
+
+    def families_of(row: dict[str, Any]) -> tuple[str, ...]:
+        item = _item(row)
+        return tuple(sorted(set(_judged_families(judged, row)) | silver[(item[0], item[1])]))
+
+    audit_rows.sort(key=families_of)
     if not todo and not second and not audit_rows:
         return report
     # the second-judge items fill batches of their own, so the agents barred for them never bar a first-line item
+    second.sort(key=families_of)
     todo = [*second, *todo]
-    bounds = [(s, min(s + rs.batch_size, len(second))) for s in range(0, len(second), rs.batch_size)] + [
-        (s, min(s + rs.batch_size, len(todo))) for s in range(len(second), len(todo), rs.batch_size)
+    family_bounds = _audit_plan(
+        [False] * len(second), [families_of(r) for r in second], rs.batch_size, rs.rows * rs.cols
+    )
+    ordinary = todo[len(second) :]
+    ordinary_bounds = _audit_plan(
+        [False] * len(ordinary), [families_of(r) for r in ordinary], rs.batch_size, rs.rows * rs.cols
+    )
+    bounds = [(group[0], group[-1] + 1) for group in family_bounds] + [
+        (len(second) + group[0], len(second) + group[-1] + 1) for group in ordinary_bounds
     ]
     report.second_judge_items = len(second)
     # v2 (T-NOREVIEW): the batches also carry the monitoring sample of the occurrences kept in doubt
@@ -616,7 +676,7 @@ def export_review(
     flags = inputs.flags()
     for cid, flag in zip(flags["content_id"].to_pylist(), flags["flag"].to_pylist(), strict=True):
         flag_names[cid].append(flag)
-    number = max(held, default=0)
+    number = max({*held, *reserved_crosscheck_numbers(store, prefix)}, default=0)
 
     def read(ref: tuple[str, int] | None) -> bytes | None:
         return None if ref is None else read_thumbnail(store, ref[0], ref[1])[1]
@@ -728,7 +788,7 @@ def export_review(
             images.clear()  # fix round 1 (RC2): this batch is gone before the next window is read
         # T-024: the audit batches, one batch in memory at a time. A removed duplicate takes two cells (the item, then its
         # cluster representative labelled `<n>R`) when the sheet has room for the pair.
-        families = [_judged_families(judged, r) for r in audit_rows]
+        families = [families_of(r) for r in audit_rows]
         for members in _audit_plan(paired, families, rs.batch_size, rs.rows * rs.cols):
             chunk, cell_refs, labels = [], [], []
             for slot, i in enumerate(members, start=1):

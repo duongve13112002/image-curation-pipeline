@@ -112,13 +112,11 @@ def reduce_checklist(score_json: dict[str, Any], settings: QJudgerSettings) -> f
             raw = item.get("score") if isinstance(item, dict) else item
             if raw is None:
                 continue
-            try:
-                code = int(raw)
-                if code < 0 or code >= len(mapping):
-                    continue
-                scores.append(mapping[code])
-            except (TypeError, ValueError, OverflowError):
+            if isinstance(raw, str) and raw in {str(code) for code in range(len(mapping))}:
+                raw = int(raw)
+            if type(raw) is not int or raw < 0 or raw >= len(mapping):
                 continue
+            scores.append(mapping[raw])
         if scores:
             means.append(mean(scores))
     return mean(means) if means else None

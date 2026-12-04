@@ -179,6 +179,7 @@ def _plain(settings: AgentSettings) -> dict[str, Any]:
     """The values that decide what an attempt does, as JSON-able data (the work directory is a path, so it is text)."""
     return {
         "prompt_id": settings.prompt_id,
+        "audit_prompt_id": settings.audit_prompt_id,
         "work_dir": settings.work_dir.as_posix(),
         "max_capture_bytes": settings.max_capture_bytes,
         "kill_wait_s": settings.kill_wait_s,

@@ -137,6 +137,30 @@ def _monitor_items(store: Any, run: str) -> set[Any]:
     return out
 
 
+def test_partial_verdict_does_not_readd_a_batched_monitor_item(root: Path) -> None:
+    import pyarrow as pa
+
+    from curation.review.export import _put_table
+
+    store, w = open_store(root), world()
+    vals = set_in(_vals(2), "review.batch_size", 2)
+    d, rs_ = settings(vals), ReviewSettings.from_values(vals)
+    run_decisions(store, d, w, run_id="r1")
+    export_review(store, d, rs_, w, "whole")
+    export_review(store, d, rs_, w, "partial")
+    rows = read_parquet(store, "review/partial/batch-1.parquet").to_pylist()
+    assert len(rows) == 2 and all(row["monitor_sample"] for row in rows)
+    _put_table(
+        store,
+        "review/partial/verdicts-1.parquet",
+        pa.Table.from_pylist([{"occurrence_id": rows[0]["occurrence_id"]}]),
+    )
+    whole = export_review(store, d, rs_, w, "whole")
+    partial = export_review(store, d, rs_, w, "partial")
+    assert partial.monitor_pool == whole.monitor_pool
+    assert _monitor_items(store, "partial") == _monitor_items(store, "whole")
+
+
 @pytest.mark.parametrize(("cap", "seed"), [(3, 0), (5, 9), (6, 4)])
 def test_an_interrupted_then_resumed_export_sends_the_uninterrupted_sample(
     root: Path, monkeypatch: pytest.MonkeyPatch, cap: int, seed: int

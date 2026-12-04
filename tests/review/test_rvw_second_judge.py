@@ -90,15 +90,13 @@ def test_user_only_answer_counts_as_answered_for_second_judge(root: Path) -> Non
 def test_a_second_judge_that_kept_it_gets_it_again_without_the_agents_that_judged(root: Path) -> None:
     """An answered batch is not an end: a reject plus a keep is still unconfirmed, so a third judge is asked, never one of
     the two that already judged."""
-    from curation.review.export import _put
-
     store, w = open_store(root), world()
     w.verdict_rows = [_reject("judge-1")]
     d, rs = settings(_vals()), ReviewSettings.from_values(_vals())
     run_decisions(store, d, w, run_id="r1")
     export_review(store, d, rs, w, "run-a")
-    # TEST DOUBLE: the export reads only the existence of `verdicts-<n>.parquet` to know the batch was answered
-    _put(store, "review/run-a/verdicts-1.parquet", b"answered")
+    # TEST DOUBLE: a readable verdict covers the second-judge batch.
+    put(store, "review/run-a/verdicts-1.parquet", [judged("dogs/2.jpg")])
     keep = {**verdict("dogs/2.jpg", "keep", ["dog"]), "agent": "judge-2", "run_id": "r-judge-2"}
     w.verdict_rows = [_reject("judge-1"), keep]
     w.digest = "g1+second"

@@ -1117,12 +1117,14 @@ def test_the_verdict_schema_key_names_the_schema_the_runner_validates_with(root:
         run_review(store, D, a, w, "run-a", project_root=p, now=lambda: FIXED)
 
 
-def test_the_cross_family_second_judge_is_reported_never_stored(root: Path) -> None:
+def test_cross_family_without_an_independent_provider_stays_pending(root: Path) -> None:
     store, w = prepared(root, review__cross_family_check_fraction=1.0)
     report = go(store, w, root, {"A": provider("A", "ok", root / "c.log")})
-    assert report.answered == [1, 2] and report.not_run == {CROSS_FAMILY_CHECK_PENDING: [1, 2]}
+    assert report.answered == [1, 2]
+    assert report.not_run[CROSS_FAMILY_CHECK_PENDING] == [1, 2]
+    assert report.not_run[NO_ELIGIBLE_PROVIDER] == [3, 4]
     keys = [i.key for page in store.list_pages(PREFIX) for i in page.items]
-    assert not [k for k in keys if "cross" in k]  # no crosscheck file exists
+    assert not [k for k in keys if "verdicts-3" in k or "verdicts-4" in k]
 
 
 def test_a_run_with_nothing_to_do_calls_nobody(root: Path) -> None:
