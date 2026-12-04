@@ -20,6 +20,7 @@ from curation.gpu_pass.errors import ArtifactError, ModelContractError, ModelLoa
 from curation.gpu_pass.host import ModelHost
 from curation.gpu_pass.worker import CUDA_ORDER, _text
 from curation.storage import Storage, StorageSettings
+from curation.teardown import first_terminal
 
 from .adopt import adoption_of
 from .compute import (
@@ -191,19 +192,31 @@ def _handle(
     if isinstance(task, TextTask):
         adapter: TextEncoder = host.use(settings.models())[settings.text.model_id]  # type: ignore[assignment]
         budget_mb = settings.gpu.vram_budget_gb * 1024 if args.compute == "gpu" else None
-        result = run_text_task(
-            store,
-            settings,
-            task.shard_id,
-            task.digest,
-            task.stage_hash,
-            task.rows,
-            adapter,
-            args.compute,
-            peak_mb=host.peak_vram_mb,
-            budget_mb=budget_mb,
-        )
-        host.close()  # the text tower is not needed again in this process: free the device at once
+        try:
+            result = run_text_task(
+                store,
+                settings,
+                task.shard_id,
+                task.digest,
+                task.stage_hash,
+                task.rows,
+                adapter,
+                args.compute,
+                peak_mb=host.peak_vram_mb,
+                budget_mb=budget_mb,
+            )
+        except BaseException as primary:
+            try:
+                host.close()
+            except BaseException as cleanup:
+                selected = first_terminal(primary, cleanup)
+                if selected is not primary:
+                    raise selected from primary
+                cleanup.__context__ = None
+                cleanup.__cause__ = primary.__cause__
+                primary.__cause__ = cleanup
+            raise
+        host.close()
         return result
     ctx = task.ctx
     if isinstance(task, StatsTask):

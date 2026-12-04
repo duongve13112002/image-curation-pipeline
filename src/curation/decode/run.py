@@ -58,7 +58,7 @@ from .settings import (
 from .shard import STAGE, ShardReport, ShardRunner
 
 CODE_VERSION = (
-    "decode.v1"  # bump when a feature definition, row rule or tar layout changes: it enters the stage hash
+    "decode.v3"  # bump when a feature definition, row rule or tar layout changes: it enters the stage hash
 )
 QUEUE_POLL_S = 0.2  # safety-bound: how often a waiting thread rechecks the stop flag
 

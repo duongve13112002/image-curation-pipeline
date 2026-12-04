@@ -18,23 +18,38 @@ if __name__ == "__main__":
     signal.signal(signal.SIGINT, signal.SIG_IGN)
 
 from curation import cancel  # noqa: E402 - after the worker's signal guard
+from curation.teardown import rank  # noqa: E402 - after the worker's signal guard
 
 
 class Channel(queue.Queue[Any]):
     """Results arrive in a local FIFO. Each job queue instead binds to its own child's input."""
 
     writer: IO[bytes] | None = None
+    _write_failed = False
 
     def put(self, item: Any, block: bool = True, timeout: float | None = None) -> None:
         if self.writer is None:
             super().put(item, block, timeout)
         else:
-            pickle.dump(item, self.writer)
-            self.writer.flush()
+            try:
+                pickle.dump(item, self.writer)
+                self.writer.flush()
+            except OSError:
+                self._write_failed = True
+                raise
 
     def close(self) -> None:
         if self.writer is not None:
-            self.writer.close()
+            primary = sys.exception()
+            try:
+                self.writer.close()
+            except OSError as cleanup:
+                if not self.writer.closed or (not self._write_failed and primary is None):
+                    raise
+                if primary is not None:
+                    cleanup.__context__ = None
+                    cleanup.__cause__ = primary.__cause__
+                    primary.__cause__ = cleanup
 
 
 class _Input:
@@ -168,20 +183,32 @@ def start(entry: Any, args: Any, jobs: Channel, results: Channel, slot: cancel.S
         pickle.dump(list(sys.path), writer)
         pickle.dump(payload, writer)
         writer.flush()
-    except BaseException:
-        if not reader_started:
-            reader.close()
-            process.drained.set()
-        try:
+    except BaseException as primary:
+
+        def stop_child() -> None:
             if slot.record is not None and slot.record.handle is not None:
                 slot.record.kill()
             else:
                 process.kill()
-        finally:
+
+        cleanup_errors: list[BaseException] = []
+        closers = [stop_child, writer.close]
+        if not reader_started:
+            closers.append(reader.close)
+        for close in closers:
             try:
-                writer.close()
-            except BrokenPipeError:
-                pass  # the child already closed its input, preserve the bootstrap failure
+                close()
+            except BaseException as cleanup:  # noqa: BLE001 - every owned handle must be attempted
+                cleanup_errors.append(cleanup)
+        if not reader_started:
+            process.drained.set()
+        if cleanup_errors:
+            selected = rank([primary, *cleanup_errors])
+            if selected is not primary:
+                raise selected from primary
+            cleanup_errors[0].__context__ = None
+            cleanup_errors[0].__cause__ = primary.__cause__
+            primary.__cause__ = cleanup_errors[0]
         raise
     return process
 

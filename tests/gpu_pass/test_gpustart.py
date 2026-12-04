@@ -226,7 +226,7 @@ def test_a_sampler_spawn_past_the_start_key_is_refused() -> None:
     sampler.start_timeout_s = 0.05
     with cancel.scope():
         try:
-            with pytest.raises(cancel.Cancelled, match="start unsettled"):
+            with pytest.raises(TimeoutError, match="start timeout"):
                 sampler.start()
         finally:
             sampler.stop(deadline=time.monotonic() + BOUND_S)

@@ -75,21 +75,32 @@ def to_rgb(im: Image.Image, color: ThumbColor) -> tuple[Image.Image, str | None]
     profile could not be applied: the plain conversion is used and the note travels in `files.problem`)."""
     note = None
     if im.mode in HIGH_DEPTH_MODES:
-        return high_depth_to_l(im).convert("RGB"), note
-    if (
-        color.icc == "to_srgb"
-        and im.info.get("icc_profile")
-        and im.mode in ("RGB", "RGBA", "CMYK", "L", "LA", "P")
-    ):
+        profile = im.info.get("icc_profile")
+        im = high_depth_to_l(im)
+        if profile:
+            im.info["icc_profile"] = profile
+    if color.icc == "to_srgb" and im.info.get("icc_profile"):
         try:
             from PIL import ImageCms
 
             src = ImageCms.ImageCmsProfile(io.BytesIO(im.info["icc_profile"]))
             dst = ImageCms.createProfile("sRGB")
-            base = im.convert("RGBA") if has_alpha(im) else im
+            alpha = im.getchannel("A") if im.mode == "LA" else None
+            if alpha is not None:
+                base = im.getchannel("L")
+            elif has_alpha(im):
+                base = im.convert("RGBA")
+            elif im.mode in ("RGB", "CMYK", "L"):
+                base = im
+            else:
+                base = im.convert("L" if im.mode == "1" else "RGB")
+            if base.mode == "L" and src.profile.xcolor_space.strip() == "RGB":
+                base = base.convert("RGB")
             mode = "RGBA" if base.mode == "RGBA" else "RGB"
             converted = ImageCms.profileToProfile(base, src, dst, outputMode=mode)
             if converted is not None:
+                if alpha is not None:
+                    converted.putalpha(alpha)
                 im = converted
         except Exception:  # noqa: BLE001  a damaged embedded profile must not lose the image (R-001)
             note = "icc_unusable"
@@ -223,7 +234,7 @@ def jpeg_quality_estimate(tables: dict[int, Any] | None) -> float | None:
     return round(max(1.0, min(100.0, quality)), 1)
 
 
-def ai_marks(im: Image.Image, data: bytes) -> tuple[str, ...]:
+def ai_marks(im: Image.Image, data: bytes, *, metadata_errors: list[bool] | None = None) -> tuple[str, ...]:
     """Metadata marks present, in the fixed order of `AI_MARKS`. Presence only: nothing is judged here (N053)."""
     present: set[str] = set()
     text = getattr(im, "text", None) or {}
@@ -234,6 +245,8 @@ def ai_marks(im: Image.Image, data: bytes) -> tuple[str, ...]:
         software = im.getexif().get(EXIF_SOFTWARE)
     except Exception:  # noqa: BLE001  a malformed EXIF block is "no mark", not a failed image
         software = None
+        if metadata_errors is not None:
+            metadata_errors.append(True)
     if software:
         present.add("exif_software")
     xmp = im.info.get("xmp") or im.info.get("XML:com.adobe.xmp")

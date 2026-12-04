@@ -357,7 +357,10 @@ class _Runner(ABC):
             status = stop_recorded(int(a.child["pid"]), a.child.get("created"), self.ags.kill_wait_s)
             if status == STILL_RUNNING:
                 raise ReviewRunError(
-                    f"attempt {a.number}-{a.k}: the recorded child (pid {a.child['pid']}) still runs and could not be stopped"
+                    f"attempt {a.number}-{a.k}: child pid {a.child['pid']} may still run or its identity is unproven; "
+                    f"inspect the process and record {self._record_key(a.number, a.k, 'child')}, stop the child "
+                    "manually if it belongs to this attempt, confirm its process group has exited, then retry; "
+                    "the runner will close the record when absence is verified"
                 )
             if status == ORPHANS:
                 raise ReviewRunError(

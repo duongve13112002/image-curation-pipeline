@@ -338,9 +338,27 @@ def _features(
         orientation = int(raw) if isinstance(raw, int) and 1 <= raw <= 8 else None
     except Exception:  # noqa: BLE001
         orientation = None
+        flags = (*flags, "metadata_invalid")
     quant = getattr(im, "quantization", None)
-    marks = features.ai_marks(im, data)
-    oriented = ImageOps.exif_transpose(im) if orientation not in (None, 1) else im
+    metadata_errors: list[bool] = []
+    marks = features.ai_marks(im, data, metadata_errors=metadata_errors)
+    if metadata_errors and "metadata_invalid" not in flags:
+        flags = (*flags, "metadata_invalid")
+    try:
+        oriented = ImageOps.exif_transpose(im) if orientation not in (None, 1) else im
+    except Exception:  # noqa: BLE001 - metadata must not discard successfully decoded pixels
+        if "metadata_invalid" not in flags:
+            flags = (*flags, "metadata_invalid")
+        methods = {
+            2: Image.Transpose.FLIP_LEFT_RIGHT,
+            3: Image.Transpose.ROTATE_180,
+            4: Image.Transpose.FLIP_TOP_BOTTOM,
+            5: Image.Transpose.TRANSPOSE,
+            6: Image.Transpose.ROTATE_270,
+            7: Image.Transpose.TRANSVERSE,
+            8: Image.Transpose.ROTATE_90,
+        }
+        oriented = im.transpose(methods[orientation]) if orientation in methods else im
     # a hard fact: measured on the decoded image, before any conversion
     flat = features.is_zero_variance(oriented) if raw_flat is None else raw_flat
     rgb, note = features.to_rgb(oriented, settings.thumb_color)

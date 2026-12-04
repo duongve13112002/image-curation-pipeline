@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from curation.storage.pool import converted_text
-from curation.teardown import _is
+from curation.teardown import _is, copy_diagnostic, detached_describe, rank
 
 from .artifacts import FileProblem, inspect_files, resolve_files
 from .errors import ArtifactError
@@ -143,8 +143,10 @@ def ensure_models(
         _thread.start_new_thread(fetch_files, ())
     failures = [failed for f in futures if (failed := f.exception()) is not None]
     if failures:
-        first = failures[0]
+        first = rank(failures, what="parallel failure", describe_error=detached_describe)
         # rank from the real type, text through the one total conversion (decision 523)
-        raise first if _is(type(first), ArtifactError) else ArtifactError(converted_text(first))
+        if not _is(type(first), Exception) or _is(type(first), ArtifactError):
+            raise copy_diagnostic(first)
+        raise ArtifactError(converted_text(first))
     report.fetched.extend(f.result() for f in futures)
     return report

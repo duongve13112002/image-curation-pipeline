@@ -48,6 +48,7 @@ FLAGS: tuple[str, ...] = (
     "too_large",
     "multi_frame",
     "possible_dup",
+    "metadata_invalid",  # S0 auxiliary metadata could not be interpreted; decoded pixels remain usable
     # T-NOREVIEW (decision 291): not a filter flag; S8 writes it on an occurrence it kept in doubt
     "uncertain",
 )

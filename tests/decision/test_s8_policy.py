@@ -85,6 +85,12 @@ def facts(r: RouteFact | None = None, /, **kw: object) -> Facts:
     return Facts(route=r, **base)  # type: ignore[arg-type]
 
 
+def test_malformed_metadata_flag_survives_without_rejection() -> None:
+    result = decide(facts(source_mode="free_style", file_flags=("metadata_invalid",)), policy())
+    assert result.outcome == "keep"
+    assert result.flags == ("metadata_invalid",)
+
+
 @pytest.mark.parametrize("mark", [m for m in AI_MARKS if m != "exif_software"])
 def test_metadata_mark_reasons_preserve_identity_and_action(mark: str) -> None:
     software = FlagFact("ai_metadata_exif_software", "flag")

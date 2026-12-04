@@ -420,7 +420,9 @@ def test_a_recorded_pid_with_another_creation_time_is_never_touched(root: Path) 
             "started": {"provider": "A", "agent": "A", "config_hash": a.config_hash, "started_at": "x"},
             "child": {
                 "pid": stub.pid,
-                "created": created + 1000,
+                "created": created + 1000
+                if isinstance(created, float)
+                else created.rsplit(":", 1)[0] + ":999999999999",
             },  # a reused PID: not the process the run started
         }.items():
             writer = store.open_writer(f"{PREFIX}/dispatch/attempt-1-1-{kind}.json")

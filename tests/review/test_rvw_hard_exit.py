@@ -179,7 +179,7 @@ def test_the_posix_scope_lists_the_child_with_the_supervisor_before_the_identity
     monkeypatch.setattr(process, "open_container", process._Group)
     seen: dict[str, Any] = {}
 
-    def started(pid: int, created: float | None) -> None:
+    def started(pid: int, created: process.Identity | None) -> None:
         seen["pid"] = pid
         seen["listed"] = {c.pid: c.handle for c in cancel.children.snapshot()}
 

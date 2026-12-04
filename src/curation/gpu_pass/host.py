@@ -13,7 +13,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from curation.storage.pool import converted_text
-from curation.teardown import _is, is_interrupt
+from curation.teardown import _is, first_terminal, is_interrupt, rank
 
 from .adapters import AdapterFactory, ModelAdapter
 from .artifacts import VerifyCache, resolve_files, verify_files
@@ -24,12 +24,14 @@ LOG = logging.getLogger("curation.gpu_pass.host")
 EPSILON_GB = 1e-9  # protocol-bound: float slack of the budget comparison
 
 
-def _discard(adapter: ModelAdapter) -> None:
+def _discard(adapter: ModelAdapter) -> BaseException | None:
     """Unload an adapter whose `load` raised; its own error is the one that matters, so this one is only logged."""
     try:
         adapter.unload()
-    except Exception as exc:  # noqa: BLE001 - best effort on an adapter that never finished loading
+    except BaseException as exc:  # noqa: BLE001 - rank the cleanup against the failed load
         LOG.warning("unloading an adapter after a failed load also failed: %s", converted_text(exc))
+        return exc
+    return None
 
 
 def pack_groups(models: Sequence[ModelSpec], budget_gb: float) -> tuple[tuple[ModelSpec, ...], ...]:
@@ -96,9 +98,14 @@ class ModelHost:
                 try:
                     adapter.load(files, self._device)
                 except BaseException as exc:
-                    _discard(
-                        adapter
-                    )  # a load that raised halfway may already hold memory (weights, a device)
+                    cleanup = _discard(adapter)  # a failed load may already hold device memory
+                    if cleanup is not None:
+                        selected = first_terminal(exc, cleanup)
+                        if selected is not exc:
+                            raise selected from exc
+                        cleanup.__context__ = None
+                        cleanup.__cause__ = exc.__cause__
+                        exc.__cause__ = cleanup
                     # rank from the real type and text through the one total conversion (decision 523): `isinstance`
                     # and `__class__` read an overridable attribute, and `str` runs received code
                     if _is(type(exc), ModelLoadError) or is_interrupt(exc):
@@ -110,8 +117,16 @@ class ModelHost:
                 self.loads += 1
                 # file resolution, hash check (first load only) and load; evidence only (T-030)
                 self.last_load_s[spec.model_id] = time.perf_counter() - started
-        except BaseException:
-            self.close()
+        except BaseException as primary:
+            try:
+                self.close()
+            except BaseException as cleanup:
+                selected = first_terminal(primary, cleanup)
+                if selected is not primary:
+                    raise selected from primary
+                cleanup.__context__ = None
+                cleanup.__cause__ = primary.__cause__
+                primary.__cause__ = cleanup
             raise
         return dict(self._loaded)
 
@@ -121,12 +136,12 @@ class ModelHost:
 
     def close(self) -> None:
         """Unload every adapter; the first error is raised after all were tried."""
-        first: BaseException | None = None
+        errors: list[BaseException] = []
         while self._loaded:
             _, adapter = self._loaded.popitem()
             try:
                 adapter.unload()
             except BaseException as exc:  # noqa: BLE001 - keep unloading the others, report the first
-                first = first or exc
-        if first is not None:
-            raise first
+                errors.append(exc)
+        if errors:
+            raise rank(errors)

@@ -91,6 +91,22 @@ def test_an_unchanged_rerun_does_not_rewrite_the_index_and_a_redone_shard_does(
     assert changed.indexes == {"main": True} and changed.skipped == len(changed.shards) - 1
 
 
+def test_old_decode_version_is_recomputed(
+    root: Path, inp: Path, store: Storage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert run_mod.CODE_VERSION == "decode.v3"
+    settings = h.settings_of(h.profile_values(root, inp))
+    h.write_tree(inp, {"a.png": h.png(1, size=(40, 30))})
+    with monkeypatch.context() as old:
+        old.setattr(run_mod, "CODE_VERSION", "decode.v2")
+        previous = h.run_inline(store, settings)
+    current = h.run_inline(store, settings)
+    assert previous.stage_hash != current.stage_hash
+    assert current.shards and current.skipped == 0
+    assert {s.shard_id for s in previous.shards} == {s.shard_id for s in current.shards}
+    assert h.run_inline(store, settings).skipped == len(current.shards)
+
+
 def test_an_empty_source_gets_an_empty_index(root: Path, inp: Path, store: Storage) -> None:
     report = h.run_inline(store, h.settings_of(h.profile_values(root, inp)))
     assert report.shards == [] and report.indexes == {"main": True}

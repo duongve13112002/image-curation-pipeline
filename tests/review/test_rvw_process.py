@@ -127,11 +127,13 @@ def test_a_kill_needs_the_creation_time_that_was_recorded() -> None:
     try:
         created = own_start(proc.pid)
         assert created is not None and is_same_process(proc.pid, created)
-        assert not is_same_process(proc.pid, created + 500)  # another process that has this PID
+        other = created + 500 if isinstance(created, float) else created.rsplit(":", 1)[0] + ":999999999999"
+        assert not is_same_process(proc.pid, other)  # another process that has this PID
         if WINDOWS:
+            assert isinstance(created, float)
             assert not is_same_process(proc.pid, created + 1)  # exact FILETIME on the same kernel
         assert not is_same_process(proc.pid, None)  # nothing recorded: never ours
-        assert kill_tree(proc.pid, created + 500, 10) is False and proc.poll() is None
+        assert kill_tree(proc.pid, other, 10) is False and proc.poll() is None
         assert kill_tree(proc.pid, None, 10) is False and proc.poll() is None
         # the helper's exit code is not asserted: `taskkill /T` exits 255 when a launcher shim of the tree ends by itself
         # between the walk and the kill (12 of 30 probe runs, N170); the process being gone is the check
@@ -149,7 +151,8 @@ def test_stop_recorded_reports_gone_stopped_and_never_touches_a_stranger() -> No
     try:
         created = own_start(proc.pid)
         assert created is not None
-        assert stop_recorded(proc.pid, created + 500, 1.0) == "gone" and proc.poll() is None
+        other = created + 500 if isinstance(created, float) else created.rsplit(":", 1)[0] + ":999999999999"
+        assert stop_recorded(proc.pid, other, 1.0) == "gone" and proc.poll() is None
         assert stop_recorded(proc.pid, created, 10.0) == STOPPED
         proc.wait(timeout=10)
         assert stop_recorded(proc.pid, created, 1.0) == "gone"  # nothing of that identity runs any more

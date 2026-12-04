@@ -58,6 +58,7 @@
           "too_large",
           "multi_frame",
           "possible_dup",
+          "metadata_invalid",
           "uncertain"
         ]
       },

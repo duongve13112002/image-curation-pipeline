@@ -40,10 +40,6 @@ from typing import IO, Protocol
 
 from .. import cancel
 
-# safety-bound: a recorded creation time and a re-read one are the same process when they differ by less than this. The
-# platforms round differently (Linux clock ticks and `btime`, Windows FILETIME), and a reused PID must also have been created
-# within it of the original, so the original would have had to die that fast.
-IDENTITY_TOLERANCE_S = 2.0
 WINDOWS_EPOCH_OFFSET_100NS = (
     116_444_736_000_000_000  # protocol-bound: 1601-01-01 to 1970-01-01 in FILETIME ticks
 )
@@ -63,6 +59,8 @@ CANCEL_POLL_S = (
 POLL_S = 0.05
 # the answers of `stop_recorded`
 GONE, STOPPED, STILL_RUNNING, ORPHANS = "gone", "stopped", "still_running", "orphans"
+PROC_ROOT = Path("/proc")  # protocol-bound: Linux procfs mount
+Identity = float | str
 
 
 class IdentityUnavailable(Exception):  # noqa: N818 (a condition, not an error)
@@ -91,7 +89,10 @@ def _windows_start(pid: int) -> float | None:
     kernel32.GetProcessTimes.argtypes = [wintypes.HANDLE, *[ctypes.POINTER(wintypes.FILETIME)] * 4]
     handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
     if not handle:
-        return None  # absent, or not ours to open: never ours
+        error = ctypes.get_last_error()
+        if error == 87:  # protocol-bound: ERROR_INVALID_PARAMETER, PID is absent
+            return None
+        raise IdentityUnavailable(f"OpenProcess failed: {error}")
     try:
         code = wintypes.DWORD()
         if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
@@ -112,7 +113,7 @@ def _windows_start(pid: int) -> float | None:
 def _proc_stat_rest(pid: int) -> list[str] | None:
     """The fields of `/proc/<pid>/stat` after `comm` (index 0 is field 3 `state`); None when the process is gone."""
     try:
-        text = (Path("/proc") / str(pid) / "stat").read_text(encoding="utf-8", errors="replace")
+        text = (PROC_ROOT / str(pid) / "stat").read_text(encoding="utf-8", errors="replace")
     except (FileNotFoundError, ProcessLookupError, NotADirectoryError):
         return None
     except OSError as exc:
@@ -121,8 +122,8 @@ def _proc_stat_rest(pid: int) -> list[str] | None:
     return text.rpartition(")")[2].split()
 
 
-def _posix_start(pid: int) -> float | None:
-    proc = Path("/proc")
+def _posix_start(pid: int) -> str | None:
+    proc = PROC_ROOT
     if not (proc / "stat").is_file():  # no procfs (macOS): existence is knowable, identity is not
         try:
             os.kill(pid, 0)
@@ -135,31 +136,27 @@ def _posix_start(pid: int) -> float | None:
     if rest is None:
         return None
     # field 22 `starttime` is index 19 of the rest, whose first item is field 3 `state`
-    ticks_per_second = int(os.sysconf("SC_CLK_TCK"))  # type: ignore[attr-defined, unused-ignore]  # POSIX only
-    if len(rest) < 20 or ticks_per_second <= 0:
+    if len(rest) < 20:
         raise IdentityUnavailable("unparsable /proc stat text")
     if rest[0] in ("Z", "X"):
         return None  # a zombie has exited
-    btime = None
-    for line in (proc / "stat").read_text(encoding="utf-8", errors="replace").splitlines():
-        parts = line.split()
-        if len(parts) == 2 and parts[0] == "btime" and parts[1].isdigit():
-            btime = int(parts[1])
-    if btime is None:
-        raise IdentityUnavailable("no btime in /proc/stat")
     try:
-        return btime + int(rest[19]) / ticks_per_second
-    except ValueError:
-        raise IdentityUnavailable("unparsable /proc starttime") from None
+        boot = (proc / "sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+        ticks = rest[19]
+        if not boot or not ticks.isascii() or not ticks.isdigit() or ":" in boot:
+            raise ValueError("invalid boot id or starttime")
+        return f"linux:{boot}:{ticks}"
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise IdentityUnavailable("unreadable boot id or starttime") from exc
 
 
-def process_start(pid: int) -> float | None:
+def process_start(pid: int) -> Identity | None:
     """Creation time (epoch seconds) of the RUNNING process with this PID; None when none runs. Raises
     `IdentityUnavailable` when it runs but its creation time cannot be read."""
     return _windows_start(pid) if sys.platform == "win32" else _posix_start(pid)
 
 
-def own_start(pid: int) -> float | None:
+def own_start(pid: int) -> Identity | None:
     """The creation time to record beside a PID this program just obtained; None when unreadable."""
     try:
         return process_start(pid)
@@ -167,17 +164,15 @@ def own_start(pid: int) -> float | None:
         return None
 
 
-def is_same_process(pid: int, created: float | None) -> bool:
-    """True only for a running process whose creation time equals the recorded one (within the tolerance)."""
+def is_same_process(pid: int, created: Identity | None) -> bool:
+    """True only when the platform's creation-time reading equals the recorded value."""
     if created is None:
         return False
     try:
         now = process_start(pid)
     except IdentityUnavailable:
         return False
-    if sys.platform == "win32":
-        return now == created  # both values come from the same GetProcessTimes FILETIME
-    return now is not None and abs(now - created) <= IDENTITY_TOLERANCE_S
+    return now == created
 
 
 # ---- the ownership scope of one call ----------------------------------------------------------------------------------------
@@ -225,7 +220,7 @@ def _group_members(pgid: int) -> list[int]:
     signal 0 and a present group answers with its id alone (a zombie counts there: fail closed)."""
     if sys.platform == "win32":
         return []
-    if not (Path("/proc") / "stat").is_file():
+    if not (PROC_ROOT / "stat").is_file():
         try:
             os.killpg(pgid, 0)
         except ProcessLookupError:
@@ -234,21 +229,32 @@ def _group_members(pgid: int) -> list[int]:
             pass
         return [pgid]
     found = []
-    for entry in Path("/proc").iterdir():
+    for entry in PROC_ROOT.iterdir():
         if not entry.name.isdigit():
             continue
         try:
             rest = _proc_stat_rest(int(entry.name))
         except IdentityUnavailable:
+            raise
+        if rest is None:
             continue
-        if rest is None or len(rest) < 3 or rest[0] in ("Z", "X"):
+        if len(rest) < 3:
+            raise IdentityUnavailable("unparsable process group")
+        if rest[0] in ("Z", "X"):
             continue
         try:
             if int(rest[2]) == pgid:  # field 5 `pgrp`
                 found.append(int(entry.name))
-        except ValueError:
-            continue
+        except ValueError as exc:
+            raise IdentityUnavailable("unparsable process group") from exc
     return found
+
+
+def _group_may_have_members(pgid: int) -> bool:
+    try:
+        return bool(_group_members(pgid))
+    except (IdentityUnavailable, OSError):
+        return True
 
 
 class _Custody:
@@ -264,7 +270,7 @@ class _Custody:
 
     def _observe(self, block: bool) -> int | None:
         code = self._root_code(block)
-        while code is not None and self._proc.returncode is None and _group_members(self.pid):
+        while code is not None and self._proc.returncode is None and _group_may_have_members(self.pid):
             if not block:
                 return None
             time.sleep(POLL_S)
@@ -368,7 +374,7 @@ class _Group:
         return proc
 
     def alive(self) -> bool:
-        return self._pgid is not None and bool(_group_members(self._pgid))
+        return self._pgid is not None and _group_may_have_members(self._pgid)
 
     def kill(self) -> None:
         if sys.platform == "win32" or self._pgid is None:
@@ -405,7 +411,7 @@ def _taskkill(pid: int, timeout_s: float) -> bool:
     return done.returncode == 0
 
 
-def kill_tree(pid: int, created: float | None, timeout_s: float) -> bool:
+def kill_tree(pid: int, created: Identity | None, timeout_s: float) -> bool:
     """End the process tree of a child this runner recorded (by PID, never by name), but only while the process with that PID
     still has the recorded creation time. True only when the kill was issued AND the platform reported success; the caller
     still checks that the process is gone (the helper may report failure for a tree that ended by itself during the walk, so
@@ -436,11 +442,15 @@ def kill_tree(pid: int, created: float | None, timeout_s: float) -> bool:
     return True
 
 
-def wait_gone(pid: int, created: float | None, wait_s: float) -> bool:
+def wait_gone(pid: int, created: Identity | None, wait_s: float) -> bool:
     """Whether the recorded process is gone within `wait_s` seconds (polled; a bounded wait of the stop path)."""
     deadline = time.monotonic() + wait_s
     while True:
-        if not is_same_process(pid, created):
+        try:
+            observed = process_start(pid)
+        except IdentityUnavailable:
+            return False
+        if observed is None or (created is not None and observed != created):
             return True
         if time.monotonic() >= deadline:
             return False
@@ -448,18 +458,40 @@ def wait_gone(pid: int, created: float | None, wait_s: float) -> bool:
 
 
 def _group_empty(pgid: int, deadline: float) -> bool:
-    while _group_members(pgid):
+    while _group_may_have_members(pgid):
         if time.monotonic() >= deadline:
             return False
         time.sleep(min(POLL_S, max(0.0, deadline - time.monotonic())))
     return True
 
 
-def stop_recorded(pid: int, created: float | None, wait_s: float) -> str:
+def stop_recorded(pid: int, created: Identity | None, wait_s: float) -> str:
     """Stop a child an earlier run recorded (resume after a crash): `gone` (nothing of that identity runs), `stopped`,
     `still_running` (the kill did not take effect within `wait_s`) or `orphans` (POSIX: the root is gone but processes of its
     group remain and cannot be shown to be the runner's). A PID whose creation time no longer matches is another process and
     is never touched."""
+    try:
+        observed = process_start(pid)
+    except IdentityUnavailable:
+        return STILL_RUNNING
+    if observed is None:
+        if sys.platform == "win32":
+            return GONE
+        return ORPHANS if _group_may_have_members(pid) else GONE
+    if created is None:
+        return STILL_RUNNING
+    if sys.platform == "win32" and (not isinstance(created, (int, float)) or isinstance(created, bool)):
+        return STILL_RUNNING
+    if sys.platform != "win32":
+        parts = created.split(":") if isinstance(created, str) else []
+        if (
+            len(parts) != 3
+            or parts[0] != "linux"
+            or not parts[1]
+            or not parts[2].isascii()
+            or not parts[2].isdigit()
+        ):
+            return STILL_RUNNING  # legacy or malformed identity cannot prove ownership
     if is_same_process(pid, created):
         kill_tree(pid, created, wait_s)  # its result is not trusted: the checks below decide
         deadline = time.monotonic() + wait_s
@@ -468,8 +500,34 @@ def stop_recorded(pid: int, created: float | None, wait_s: float) -> str:
         if sys.platform != "win32" and not _group_empty(pid, deadline):
             return ORPHANS
         return STOPPED
-    if sys.platform != "win32" and _group_members(pid):
-        return ORPHANS
+    if sys.platform != "win32":
+        try:
+            members = _group_members(pid)
+        except (IdentityUnavailable, OSError):
+            return STILL_RUNNING
+        if members:
+            if pid not in members or created is None:
+                return ORPHANS
+            try:
+                observed = process_start(pid)
+            except IdentityUnavailable:
+                return STILL_RUNNING
+            if observed is None or observed == created:
+                return ORPHANS
+        else:
+            try:
+                observed = process_start(pid)
+            except IdentityUnavailable:
+                return STILL_RUNNING
+            if observed is not None and (created is None or observed == created):
+                return STILL_RUNNING
+    else:
+        try:
+            observed = process_start(pid)
+        except IdentityUnavailable:
+            return STILL_RUNNING
+        if observed is not None and (created is None or observed == created):
+            return STILL_RUNNING
     return GONE
 
 
@@ -483,7 +541,7 @@ class ChildResult:
     stdout: bytes  # the first `max_capture_bytes` of the child's standard output
     stderr: bytes
     pid: int | None
-    created: float | None
+    created: Identity | None
     tree_stopped: bool  # processes were still running at the end of the call (the child itself on a timeout or a cancel,
     # a descendant it left behind after a normal exit) and a kill was issued to them
     gone: bool  # the root is reaped AND the whole scope holds no live process; False means the caller must not close the call
@@ -526,7 +584,7 @@ def run_child(
     timeout_s: float,
     kill_wait_s: float,
     max_capture_bytes: int,
-    on_start: Callable[[int, float | None], None] | None = None,
+    on_start: Callable[[int, Identity | None], None] | None = None,
     cancel: threading.Event | None = None,
 ) -> ChildResult:
     """Run one child to its end or its timeout. Output goes to files (no pipe can fill and block the child) and is read back

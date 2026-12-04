@@ -34,3 +34,8 @@ def test_published_schema_accepts_s8_decision_row(tmp_path_factory: pytest.TempP
     root = Path(__file__).resolve().parents[2]
     schema = json.loads((root / "contracts/schemas/decision.v0.schema.json").read_text(encoding="utf-8"))
     jsonschema.validate(row, schema)
+    row["flags"] = ["metadata_invalid"]
+    jsonschema.validate(row, schema)
+    row["flags"] = ["metadata_invalid_unknown"]
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(row, schema)

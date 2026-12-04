@@ -315,7 +315,10 @@ class ExternalCommand:
                 if not cancel.wait_due(cancel.publications, cutoff):
                     self.limit_status(cutoff)
                     self.kill()
-                    raise cancel.Cancelled(f"{self.name}: start unsettled at teardown cutoff")
+                    stop = cancel.first_stop()
+                    if stop is not None and stop <= cutoff:
+                        raise cancel.Cancelled(f"{self.name}: start unsettled at teardown cutoff")
+                    raise TimeoutError(f"{self.name}: start timeout")
             if self.start_error is not None:
                 # The starter delivers its own diagnostic; cleanup still owns subsequent faults.
                 error = self.start_error

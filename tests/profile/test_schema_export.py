@@ -37,6 +37,15 @@ def validator(name: str) -> Draft202012Validator:
     return Draft202012Validator(_load(name), registry=registry)
 
 
+def test_metadata_invalid_export_flag_override_and_unknown_refusal(root: Path, ready: dict[str, Any]) -> None:
+    ready["export"]["remove"]["flags"] = ["metadata_invalid"]
+    assert not problems_of(root, ready)
+    assert validator("profile.v0").is_valid(ready)
+    ready["export"]["remove"]["flags"] = ["metadata_invalid_unknown"]
+    assert problems_of(root, ready)
+    assert not validator("profile.v0").is_valid(ready)
+
+
 def test_text_only_yaml_image_key_presence_matches_export(root: Path, ready: dict[str, Any]) -> None:
     original = copy.deepcopy(ready)
     text_role = ready["vlm"]["roles"]["relation_labeler"]
