@@ -672,7 +672,9 @@ def test_cpu_live_mistral_smoke() -> None:
     host = ModelHost(MistralEmbeddingVisionAdapter, root, "models", "cpu")
     modules = root / ".tmp" / "pmb" / "module-runs" / uuid4().hex / "modules"
     try:
-        _prepare_module_cache(root, SimpleNamespace(models_dir="models"), modules, (spec,))
+        # labelled test double: the helper reads only `models_dir` from the GPU-pass settings
+        gpu_settings: Any = SimpleNamespace(models_dir="models")
+        _prepare_module_cache(root, gpu_settings, modules, (spec,))
         pin_worker_caches(root, ".tmp/pmb/cache", str(modules))
         vision = host.use([spec])[spec.model_id]
         assert isinstance(vision, MistralEmbeddingVisionAdapter)
