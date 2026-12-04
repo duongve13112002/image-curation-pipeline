@@ -2057,17 +2057,19 @@ def _agy_turn(
         # or a turn without an admitted version, is refused before any policy is written.
         if worker.get("_agy_version") != cfg["tested_version"]:
             # decision 687: an adopted version runs on the profile plus its verified record entry, else this refusal
-            message = (
+            # a separate name: `message` is the brief, which an adopted version's turn still sends (it was
+            # overwritten by this refusal text once, so every adopted-version turn sent the refusal as its brief)
+            refusal = (
                 f"agy.tested_version {cfg['tested_version']} is not the admitted agy version "
                 f"{worker.get('_agy_version')}: the profile pin changed after the version check; send again"
             )
             carried = worker.get("_agy_version")
             if not isinstance(carried, str):
-                raise SystemExit(message)
+                raise SystemExit(refusal)
             try:
                 cfg = backend.adopted_config(cfg, ROOT, worker, carried)
             except SystemExit as exc:
-                raise SystemExit(f"{message} ({exc})") from None
+                raise SystemExit(f"{refusal} ({exc})") from None
         prepared = backend.prepare_turn(
             worker, job_dir, log_number, message, ROOT, cfg, timeout_minutes
         )

@@ -470,6 +470,30 @@ def test_turn_refuses_a_pin_other_than_the_admitted_version(
     assert w.registry["w1"]["status"] == "error refused"
 
 
+def test_an_adopted_version_turn_sends_the_brief_not_the_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression (04/12, agy 1.5.24 adopted): the admitted version differs from the profile pin and its adoption
+    record admits it; the turn's brief is the caller's message, never the version refusal text."""
+    w = World(tmp_path, monkeypatch)
+    w.registry["w1"]["status"] = "busy"
+    seen: list[str] = []
+
+    # TEST DOUBLE (labelled): the adoption record admits 1.5.20 with the profile's own config otherwise
+    monkeypatch.setattr(ab, "adopted_config", lambda cfg, *_a: {**cfg, "tested_version": "1.5.20"})
+
+    def capture(worker: Any, job_dir: Any, number: int, message: str, *_a: Any) -> Any:
+        """TEST DOUBLE (labelled): records the brief `prepare_turn` would write, then stops the turn."""
+        seen.append(message)
+        raise SystemExit("captured")
+
+    monkeypatch.setattr(ab, "prepare_turn", capture)
+    worker = {**w.entry, "_usage": {}, "_agy_version": "1.5.20"}
+    with pytest.raises(SystemExit, match="captured"):
+        cw.run_agy_turn("w1", worker, "Reply in English. the real brief", 5, 2)
+    assert seen == ["Reply in English. the real brief"]
+
+
 def test_main_carries_the_admitted_version_to_the_turn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
