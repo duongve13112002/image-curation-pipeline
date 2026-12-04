@@ -550,6 +550,8 @@
               "siglip2_text",
               "qwen3vl_embedding_vision",
               "qwen3vl_embedding_text",
+              "mistral_embedding_vision",
+              "mistral_embedding_text",
               "onnx_detector",
               "onnx_text_detector"
             ]
@@ -558,6 +560,8 @@
           "path": {"anyOf": [{"type": "string", "minLength": 1, "x-curation-kind": "project_dir"}, {"type": "null"}]},
           "repository": {"anyOf": [{"type": "string", "minLength": 1}, {"enum": ["pin_required"]}]},
           "revision": {"anyOf": [{"type": "string", "minLength": 1}, {"enum": ["pin_required"]}]},
+          "platform": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "uniqueItems": true},
+          "licence": {"type": "string", "minLength": 1},
           "files": {
             "type": "array",
             "items": {
@@ -592,7 +596,7 @@
             "properties": {
               "resize": {"enum": ["squash", "short_side", "pad", "none", "multiple_of"]},
               "size": {"anyOf": [{"type": "integer", "minimum": 1}, {"type": "null"}, {"enum": ["pin_required"]}]},
-              "resample": {"type": "string", "minLength": 1},
+              "resample": {"anyOf": [{"type": "string", "minLength": 1}, {"type": "null"}]},
               "mean": {
                 "anyOf": [
                   {"anyOf": [{"type": "array", "items": {"type": "number"}, "minItems": 3}]},
@@ -607,6 +611,8 @@
                   {"enum": ["pin_required"]}
                 ]
               },
+              "mistral_transform": {"enum": ["keep_ratio", "squash", "center_crop"]},
+              "mistral_size": {"type": "integer", "minimum": 1},
               "max_pixels": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["pin_required"]}]},
               "system_prompt": {"anyOf": [{"type": "string", "minLength": 1}, {"enum": ["pin_required"]}]},
               "multiple_of": {"type": "integer", "minimum": 1},
@@ -3307,6 +3313,10 @@
     {
       "id": "prompted_input_keys",
       "rule": "models.<id>.input.max_pixels and .system_prompt are present exactly for the adapters that run a Qwen-style processor (enums.GPU_PROMPTED_ADAPTERS)"
+    },
+    {
+      "id": "mistral_input_keys",
+      "rule": "Mistral vision preprocessing keys are required only for its image adapter"
     },
     {
       "id": "router_bands",

@@ -15,7 +15,7 @@ import time
 from collections import Counter
 from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -44,6 +44,19 @@ QUEUE_POLL_S = 0.2  # safety-bound: how often a waiting thread rechecks the stop
 MIB = 1024**2  # protocol-bound: MiB to bytes
 RGB_CHANNELS = 3  # protocol-bound: decoded RGB thumbnails
 PREP_FLOAT_WORKSPACE = 4  # safety-bound: simultaneous conversion/normalisation/layout temporaries
+_PILLOW_LIMIT_LOCK = threading.RLock()
+
+
+@contextmanager
+def _pillow_limit(max_pixels: int) -> Iterator[None]:
+    # Pillow exposes its bomb threshold only as a module global; serialize S2 opens and restore it.
+    with _PILLOW_LIMIT_LOCK:
+        previous = Image.MAX_IMAGE_PIXELS
+        Image.MAX_IMAGE_PIXELS = max_pixels
+        try:
+            yield
+        finally:
+            Image.MAX_IMAGE_PIXELS = previous
 
 
 @dataclass
@@ -132,6 +145,16 @@ def _file_key(state: ShardState, name: str) -> str:
     raise StorageError(f"shard {state.shard} lists no file {name!r}")
 
 
+def _thumbnail_too_large(data: bytes, max_pixels: int) -> bool:
+    try:
+        with _pillow_limit(max_pixels), Image.open(io.BytesIO(data)) as image:
+            return image.width * image.height > max_pixels
+    except Image.DecompressionBombError:
+        return True
+    except (OSError, ValueError):
+        return False  # normal decoding records unreadable data
+
+
 @dataclass
 class Chunk:
     ids: list[str]
@@ -141,7 +164,7 @@ class Chunk:
 
 
 def prepared_buffer_bytes(
-    items: Sequence[tuple[str, bytes]], models: Sequence[ModelSpec], threads: int
+    items: Sequence[tuple[str, bytes]], models: Sequence[ModelSpec], threads: int, max_pixels: int
 ) -> int:
     """Header-only upper bound of retained float32 inputs plus concurrent preparation workspace.
 
@@ -152,9 +175,9 @@ def prepared_buffer_bytes(
     workspace = 0
     for _, data in items:
         try:
-            with Image.open(io.BytesIO(data)) as image:
+            with _pillow_limit(max_pixels), Image.open(io.BytesIO(data)) as image:
                 width, height = image.size
-        except (OSError, ValueError):
+        except (OSError, ValueError, Image.DecompressionBombError):
             continue  # the ordinary prefetcher records this row as unreadable
         for model in models:
             spec = model.input
@@ -200,8 +223,10 @@ class Prefetcher:
         meter: Meter | None = None,
         *,
         teardown_s: float,
+        max_pixels: int,
     ) -> None:
         self._teardown_s = teardown_s  # runtime.teardown_timeout_s: bounds the producer join (T-HANG G4)
+        self._max_pixels = max_pixels
         self._meter = (
             meter  # T-030: decode_s (thread-summed) and decode_wait_s (consumer blocked); evidence only
         )
@@ -221,8 +246,9 @@ class Prefetcher:
 
     def _prep_one(self, item: tuple[str, bytes]) -> dict[str, np.ndarray] | None:
         try:
-            img = decode_thumbnail(item[1])
-        except (OSError, ValueError):
+            with _pillow_limit(self._max_pixels):
+                img = decode_thumbnail(item[1])
+        except (OSError, ValueError, Image.DecompressionBombError):
             return None
         return {m.model_id: prepare(img, m.input) for m in self._models}
 
@@ -328,6 +354,7 @@ class ShardProcessor:
             result.adopted = verdict.adopted
             result.attempt_id = verdict.state.attempt_id
             return result
+        self._host.reset_job_peak()
         meter = Meter()
         started = meter.now()
         models: dict[str, dict[str, Any]] = {}
@@ -341,11 +368,15 @@ class ShardProcessor:
             if ref.data is None:
                 status[ref.content_id] = (tables.STATUS_UNREADABLE, ref.problem)
             else:
+                if _thumbnail_too_large(ref.data, self._settings.max_image_pixels):
+                    status[ref.content_id] = (tables.STATUS_UNREADABLE, "thumbnail_oversize")
+                    continue
                 status[ref.content_id] = (tables.STATUS_OK, None)
                 readable.append((ref.content_id, ref.data))
         outputs: dict[str, dict[str, np.ndarray]] = {s.slot: {} for s in self._settings.slots}
         labels: dict[str, tuple[str, ...]] = {}
         prepared = self._shared_inputs(job, readable, meter) if len(self._groups) > 1 else None
+        group_peaks: list[float] = []
         for group in self._groups:
             adapters = self._host.use(group)
             for spec in group:
@@ -357,8 +388,13 @@ class ShardProcessor:
                 spec
             ) in group:  # the process peak when this model's group ended (max_memory_reserved is per device)
                 models[spec.model_id]["peak_vram_mb"] = adapters[spec.model_id].peak_vram_mb()
+            group_peak = self._host.peak_vram_mb()
+            if group_peak is not None:
+                group_peaks.append(group_peak)
+            if self._host.last_load_peak_mb is not None:
+                group_peaks.append(self._host.last_load_peak_mb)
         del prepared
-        peak = self._host.peak_vram_mb()
+        peak = max(group_peaks) if group_peaks else None
         if self._settings.compute == "gpu" and peak is not None:
             budget_mb = self._settings.vram_budget_gb * 1024
             if peak > budget_mb:
@@ -390,7 +426,9 @@ class ShardProcessor:
         self, job: ShardJob, readable: list[tuple[str, bytes]], meter: Meter | None = None
     ) -> Chunk:
         models = self._settings.models()
-        needed = prepared_buffer_bytes(readable, models, self._settings.decode_threads)
+        needed = prepared_buffer_bytes(
+            readable, models, self._settings.decode_threads, self._settings.max_image_pixels
+        )
         budget = self._settings.prepared_buffer_mb * MIB
         if needed > budget:
             raise GpuPassError(
@@ -407,6 +445,7 @@ class ShardProcessor:
             self._settings.prefetch_batches,
             meter,
             teardown_s=self._settings.teardown_timeout_s,
+            max_pixels=self._settings.max_image_pixels,
         ) as chunks:
             for chunk in chunks:
                 prepared.ids.extend(chunk.ids)
@@ -451,6 +490,7 @@ class ShardProcessor:
                 self._settings.prefetch_batches,
                 meter,
                 teardown_s=self._settings.teardown_timeout_s,
+                max_pixels=self._settings.max_image_pixels,
             )
             if prepared is None
             else nullcontext(cached_chunks(prepared, group, chunk_size))

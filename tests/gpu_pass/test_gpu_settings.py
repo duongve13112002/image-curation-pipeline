@@ -300,7 +300,7 @@ REFUSALS: list[Any] = [
     (
         "embedding.main_model.chosen",
         "sscd-disc-mixup",
-        "needs one of ['siglip2_vision', 'qwen3vl_embedding_vision']",
+        "needs one of ['siglip2_vision', 'qwen3vl_embedding_vision', 'mistral_embedding_vision']",
     ),
     ("embedding.copy_descriptor.model", "topiq-nr", "needs 'torchscript_descriptor'"),
     ("models.siglip2-so400m.adapter", "guess", "adapter"),

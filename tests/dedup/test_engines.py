@@ -80,16 +80,20 @@ def test_a_gpu_compute_without_a_usable_cuda_device_is_refused_not_run_on_the_cp
         make_exact_searcher(corpus, corpus.ok_nodes, settings)
 
 
-def test_a_gpu_compute_with_a_cuda_device_builds_the_torch_engine_on_the_configured_id(
+def test_a_gpu_compute_with_multiple_devices_builds_a_distributed_exact_engine(
     root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     torch = pytest.importorskip("torch", reason="torch is installed only in the GPU profile")
+    from curation.dedup import search
+
+    monkeypatch.setattr(search, "_verify_cuda_uuids", lambda settings, physical, ordinals: None)
     # the device query is doubled the other way, so the id mapping is proven without a GPU: construction allocates nothing
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
     corpus = random_corpus(10)
     settings = settings_of(root, **{"dedup.candidate_search.compute": "gpu", "runtime.gpus": [1, 0]})
     searcher = make_exact_searcher(corpus, corpus.ok_nodes, settings)
-    assert searcher.name == "exact_torch_cuda" and searcher.device == "cuda:1"  # type: ignore[attr-defined]
+    assert searcher.name == "exact_torch_cuda" and searcher.devices == ("cuda:1", "cuda:0")  # type: ignore[attr-defined]
 
 
 def test_the_faiss_index_returns_the_exact_neighbours_when_every_list_is_probed(root: Path) -> None:

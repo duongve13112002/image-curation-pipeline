@@ -15,10 +15,9 @@ from pathlib import Path
 from typing import Any
 
 from curation.gpu_pass.adapters import AdapterFactory
-from curation.gpu_pass.environment import pin_caches
 from curation.gpu_pass.errors import ArtifactError, ModelContractError, ModelLoadError, VramBudgetExceeded
 from curation.gpu_pass.host import ModelHost
-from curation.gpu_pass.worker import CUDA_ORDER, _text
+from curation.gpu_pass.worker import CUDA_ORDER, _text, pin_worker_caches
 from curation.storage import Storage, StorageSettings
 from curation.teardown import first_terminal
 
@@ -145,6 +144,7 @@ class ConceptsWorkerArgs:
     adapter_factory: AdapterFactory
     writer_session: str | None = None
     writer_fence: str | None = None
+    module_cache: str | None = None
 
 
 def device_string(args: ConceptsWorkerArgs) -> str:
@@ -154,7 +154,7 @@ def device_string(args: ConceptsWorkerArgs) -> str:
 
 def process_entry(args: ConceptsWorkerArgs, jobs: Any, results: Any) -> None:
     """Entry of a spawned process: pin the caches and the visible GPU BEFORE any library import, then work."""
-    pin_caches(Path(args.project_root), args.settings.gpu.cache_dir)
+    pin_worker_caches(Path(args.project_root), args.settings.gpu.cache_dir, args.module_cache)
     if args.compute == "gpu" and args.device_index is not None:
         os.environ["CUDA_DEVICE_ORDER"] = CUDA_ORDER
         os.environ["CUDA_VISIBLE_DEVICES"] = str(args.device_index)

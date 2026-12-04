@@ -38,6 +38,7 @@ from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import partial
+from pathlib import Path
 from typing import Any
 
 from curation import cancel
@@ -47,12 +48,15 @@ from curation.gpu_pass.bounds import WorkerBounds
 from curation.gpu_pass.channel import ResultChannel
 from curation.gpu_pass.custody import WorkerLane
 from curation.gpu_pass.devices import VramReading
-from curation.gpu_pass.environment import check_cache_dir
+from curation.gpu_pass.environment import _check_path, check_cache_dir
 from curation.gpu_pass.launch import ProcessLauncher, WorkerLauncher
 from curation.gpu_pass.modelstore import ensure_models
 from curation.gpu_pass.run import (
     PassReport,
     Worker,
+    _module_cache_path,
+    _prepare_module_cache,
+    _remove_run_module_cache,
     check_vram_returned,
     name_owned_probes,
     next_worker_wait,
@@ -233,6 +237,7 @@ class _Scheduler:
         self.bounds: WorkerBounds = run.bounds(ex.settings.gpu.teardown_timeout_s)
         self.results = ResultChannel.open(ex.stage, self.launcher, self.bounds)
         self.workers: dict[int, Worker] = {}
+        self.module_cache: Path | None = None
         self.alive: set[int] = set()
         self.idle: set[int] = set()
         self.in_flight: dict[int, _Queued] = {}
@@ -389,6 +394,13 @@ class _Scheduler:
                     clock=ex.clock,
                 ),
             )
+        modules = _module_cache_path(ex.store.project_root, gpu.cache_dir)
+        _check_path(ex.store.project_root, modules)
+        modules.parent.mkdir(parents=True, exist_ok=False)
+        self.module_cache = modules
+        _prepare_module_cache(
+            ex.store.project_root, gpu, modules, settings.models() if self.needs_models else ()
+        )
         check = gpu.vram_check
         if run.compute == "gpu":
             self.the_probe = self.the_probe or devices.NvidiaSmiProbe(
@@ -427,6 +439,7 @@ class _Scheduler:
             ex.backend_name,
             ex.adapter_factory,
             ex.store.authority.session,
+            module_cache=str(self.module_cache),
         )
         lane.start(make_args, self.results.raw, self.bounds)
         self.alive.add(wid)
@@ -668,6 +681,10 @@ class _Scheduler:
                 finally:
                     cancel.observe()  # the bounded VRAM step ended (also without a check)
 
+            def remove_modules() -> None:
+                if self.module_cache is not None:
+                    _remove_run_module_cache(self.ex.store.project_root, self.module_cache, self.workers)
+
             def wait_parents() -> None:
                 # A claimed callback owns both its lease and durable writer claim. At cutoff,
                 # revoke publication before exposing an unfinished callback to the caller.
@@ -694,6 +711,7 @@ class _Scheduler:
                     [
                         ("stop parent steps", stop_parents),
                         ("stop workers", stop_workers),
+                        ("remove module cache", remove_modules),
                         ("VRAM check", vram_step),
                         ("wait for parent steps", wait_parents),
                         ("pass timing", write_timing),

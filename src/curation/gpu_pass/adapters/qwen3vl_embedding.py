@@ -115,6 +115,7 @@ class Qwen3VLEmbeddingVisionAdapter(Qwen3VLEmbeddingCore):
 
         spec = self._spec
         assert spec.input.max_pixels is not None and spec.input.system_prompt is not None
+        assert spec.input.resample is not None
         from PIL import Image
 
         processor = self._processor

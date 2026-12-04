@@ -25,7 +25,7 @@ from curation.gpu_pass.modelstore import ensure_models
 from curation.gpu_pass.worker import WorkerArgs, worker_main
 from curation.storage import Storage
 from gp_doubles import FaultPlan, factory_for
-from stage_helpers import jpeg, open_store, profile_values, run_inline, write_tree
+from stage_helpers import MAX_IMAGE_PIXELS, jpeg, open_store, profile_values, run_inline, write_tree
 
 
 def rewrite_decode_column(store: Storage, filename: str, column: str, value: Any) -> None:
@@ -170,6 +170,7 @@ def gp_values(root: Path, **overrides: Any) -> dict[str, Any]:
     whole registry (then no tiny test files are written under `root`, which matters for the real project root)."""
     registry = overrides.pop("models", None)
     values: dict[str, Any] = {
+        "integrity": {"max_image_pixels": MAX_IMAGE_PIXELS},
         "input": {
             "sources": [
                 {

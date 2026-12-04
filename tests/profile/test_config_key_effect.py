@@ -114,6 +114,14 @@ def _leaves(config: Config) -> list[tuple[str, Any]]:
     return list(reads.iter_leaves(config.values))
 
 
+def test_pixel_limit_changes_s2_stage_view_and_hash_input(variant: Config) -> None:
+    value = variant.values["integrity"]["max_image_pixels"]
+    changed = _with_leaf(variant, "integrity.max_image_pixels", value + 1)
+    assert "S2" in reads.readers("integrity.max_image_pixels", variant.values)
+    assert variant.stage_view("S2") != changed.stage_view("S2")
+    assert variant.stage_hash_input("S2") != changed.stage_hash_input("S2")
+
+
 @pytest.mark.parametrize(
     ("pattern", "path", "expected"),
     [

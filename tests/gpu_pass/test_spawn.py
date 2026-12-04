@@ -33,6 +33,12 @@ class RecordingLauncher(ProcessLauncher):
         self._fail_start = fail_start
 
     def start(self, args: WorkerArgs, jobs: Any, results: Any) -> WorkerHandle:
+        assert args.module_cache is not None and Path(args.module_cache).is_dir()
+        marker = Path(args.module_cache) / "live-marker"
+        if marker.exists():
+            assert marker.read_text(encoding="utf-8") == "live"
+        else:
+            marker.write_text("live", encoding="utf-8")
         if self._fail_start is not None and len(self.handles) == self._fail_start:
             raise OSError("injected start failure")
         handle = super().start(args, jobs, results)
@@ -69,6 +75,10 @@ def test_a_normal_pass_ends_with_every_process_gone_and_exit_code_zero(root: Pat
     assert len(report.shards) == 2 and report.worker_close_errors == []
     assert len(launcher.handles) == 1 and report.pids == [h.pid for h in launcher.handles]
     assert all(not h.is_alive() and h.exitcode == 0 for h in launcher.handles)
+    assert all(not Path(str(args.module_cache)).exists() for args in launcher.args), (
+        report.secondary,
+        report.unsettled,
+    )
     check_current(store, settings, "main")
 
 
@@ -93,6 +103,8 @@ def test_two_spawned_workers_take_shards_from_one_queue(root: Path) -> None:
     probe = FixedProbe({0: (0.0, 8192.0), 1: (0.0, 8192.0)})
     report = _run(store, settings, FaultPlan(str(_log(root))), launcher, probe)
     assert len(report.shards) == 4 and len(launcher.handles) == 2
+    assert launcher.args[0].module_cache == launcher.args[1].module_cache
+    assert not Path(str(launcher.args[0].module_cache)).exists()
     assert all(h.exitcode == 0 for h in launcher.handles)
     check_current(store, settings, "main")
 
@@ -108,6 +120,10 @@ def test_a_hard_crash_loses_only_the_shard_in_progress_and_a_rerun_resumes(root:
     assert any("died with the shard" in text for text in report.failed.values())
     assert len(report.shards) == 1 and report.unfinished  # one shard was committed before the crash
     assert all(not h.is_alive() and h.exitcode == 3 for h in launcher.handles)
+    assert all(not Path(str(args.module_cache)).exists() for args in launcher.args), (
+        report.secondary,
+        report.unsettled,
+    )
     resumed = _run(store, settings, FaultPlan(str(log)), RecordingLauncher())
     assert len(resumed.already_done) == 1 and len(resumed.shards) == 2
     check_current(store, settings, "main")
@@ -129,6 +145,7 @@ def test_a_hung_worker_is_killed_after_the_shard_timeout_and_the_pass_fails_clea
     assert failed and all("gpu_pass.shard_timeout_s" in text and "killed" in text for text in failed)
     assert not any("died with the shard" in text for text in failed)
     assert all(not h.is_alive() and h.exitcode != 0 for h in launcher.handles)
+    assert all(not Path(str(args.module_cache)).exists() for args in launcher.args)
     assert store.read_state("gpu_pass", next(iter(_shards(store)))) is None
 
 

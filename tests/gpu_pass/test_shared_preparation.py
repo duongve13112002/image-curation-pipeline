@@ -24,6 +24,7 @@ from curation.gpu_pass.shard import MIB, ShardProcessor, ThumbRef, prepared_buff
 from curation.gpu_pass.stagehash import stage_hash_of
 from gp_doubles import FaultPlan, factory_for, read_events, reset_counters
 from gp_helpers import build_decoded, deleted, gp_values, settings_of
+from stage_helpers import MAX_IMAGE_PIXELS
 
 
 def _settings(root: Path, budget: float = 2) -> GpuPassSettings:
@@ -297,10 +298,10 @@ def test_geometry_estimate_covers_prepared_payload(mode: str, width: int, height
     data = io.BytesIO()
     image.save(data, "JPEG")
     model = ModelSpec("geometry", "test", "test", None, "test", "v1", (), "fp32", 1, 1, spec, None, None)
-    needed = prepared_buffer_bytes([("id", data.getvalue())], [model], 2)
+    needed = prepared_buffer_bytes([("id", data.getvalue())], [model], 2, MAX_IMAGE_PIXELS)
     assert needed >= prepare(image, spec).nbytes
-    assert prepared_buffer_bytes([], [model], 2) == 0
-    assert prepared_buffer_bytes([("bad", b"damaged")], [model], 2) == 0
+    assert prepared_buffer_bytes([], [model], 2, MAX_IMAGE_PIXELS) == 0
+    assert prepared_buffer_bytes([("bad", b"damaged")], [model], 2, MAX_IMAGE_PIXELS) == 0
     assert needed < MIB
 
 
@@ -355,13 +356,16 @@ def test_prepared_buffer_bytes_exact_value() -> None:
     # workspace: two source-sized float arrays plus four prepared-sized ones, worst image and model (mult on "a")
     workspace = 2 * (3 * 30 * 20 * float_bytes) + 4 * 7680
     assert workspace == 45120
-    assert prepared_buffer_bytes(items, models, 2) == 3 * per_row + 2 * workspace == 149280
-    assert prepared_buffer_bytes(items, models, 1) == 3 * per_row + workspace
+    assert prepared_buffer_bytes(items, models, 2, MAX_IMAGE_PIXELS) == 3 * per_row + 2 * workspace == 149280
+    assert prepared_buffer_bytes(items, models, 1, MAX_IMAGE_PIXELS) == 3 * per_row + workspace
     assert (
-        prepared_buffer_bytes(items, models, 9) == 3 * per_row + 3 * workspace
+        prepared_buffer_bytes(items, models, 9, MAX_IMAGE_PIXELS) == 3 * per_row + 3 * workspace
     )  # threads cap at the row count
     # a damaged row adds no geometry but is still a row of the retained term
-    assert prepared_buffer_bytes([*items, ("bad", b"damaged")], models, 2) == 4 * per_row + 2 * workspace
+    assert (
+        prepared_buffer_bytes([*items, ("bad", b"damaged")], models, 2, MAX_IMAGE_PIXELS)
+        == 4 * per_row + 2 * workspace
+    )
 
 
 @pytest.mark.parametrize("fail", [False, True])

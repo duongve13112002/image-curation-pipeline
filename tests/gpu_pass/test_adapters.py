@@ -25,7 +25,7 @@ SRC = Path(__file__).resolve().parents[2] / "src"
 def test_importing_every_adapter_module_imports_no_gpu_library() -> None:
     modules = [
         f"curation.gpu_pass.adapters.{name}"
-        for name in ("siglip2", "sscd", "hf_classifier", "pyiqa_metric", "_torch")
+        for name in ("siglip2", "sscd", "hf_classifier", "pyiqa_metric", "mistral_embedding", "_torch")
     ]
     code = (
         "import sys; sys.path.insert(0, sys.argv[1]); import importlib; "
@@ -59,6 +59,8 @@ def test_the_factory_builds_the_class_of_the_registry_kind_without_loading_anyth
         "siglip2_text",  # S3's text tower of the main embedding checkpoint
         "qwen3vl_embedding_vision",  # T-020a: the A4 candidate's two sides
         "qwen3vl_embedding_text",
+        "mistral_embedding_vision",
+        "mistral_embedding_text",
     }
 
 

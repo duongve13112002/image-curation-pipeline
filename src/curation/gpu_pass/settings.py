@@ -39,7 +39,7 @@ from .bounds import WorkerBounds
 # `scores.signal` value of a head (contracts/README.md); the main embedding and the copy descriptor have their own tables.
 EMBEDDING_ADAPTERS = GPU_VECTOR_ADAPTERS  # the text adapters are S3's, never a slot of S2
 SLOT_ADAPTERS: dict[str, tuple[str, ...]] = {
-    "main_embedding": ("siglip2_vision", "qwen3vl_embedding_vision"),  # T-020a: the A4 candidates
+    "main_embedding": ("siglip2_vision", "qwen3vl_embedding_vision", "mistral_embedding_vision"),
     "copy_descriptor": ("torchscript_descriptor",),
     "iqa": ("pyiqa_metric",),
     "nsfw_level": ("hf_image_classifier",),
@@ -75,7 +75,7 @@ class ArtifactFile:
 class InputSpec:
     resize: str
     size: int | None
-    resample: str
+    resample: str | None
     mean: tuple[float, float, float] | None
     std: tuple[float, float, float] | None
     # the qwen3vl_embedding_* adapters only (None for every other kind): the pixel budget of the dynamic-resolution
@@ -89,6 +89,8 @@ class InputSpec:
     limit_type: str | None = None
     max_side_limit: int | None = None
     channel_order: str | None = None
+    mistral_transform: str | None = None
+    mistral_size: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -151,6 +153,8 @@ class ModelSpec:
     output_dim: int | None
     onnx: OnnxOptions | None = None
     postprocess: PostprocessSpec | None = None
+    platform: tuple[str, ...] | None = None
+    licence: str | None = None
 
     def identity(self) -> dict[str, Any]:
         """The values that change a result; hashed into the stage hash. Batch size and the declared VRAM do not."""
@@ -177,6 +181,14 @@ class ModelSpec:
                 "resample": self.input.resample,
                 "mean": list(self.input.mean) if self.input.mean is not None else None,
                 "std": list(self.input.std) if self.input.std is not None else None,
+                **(
+                    {
+                        "mistral_transform": self.input.mistral_transform,
+                        "mistral_size": self.input.mistral_size,
+                    }
+                    if self.input.mistral_transform is not None
+                    else {}
+                ),
                 # present only where the adapter takes them, so the identity of the other models is unchanged
                 **({"max_pixels": self.input.max_pixels} if self.input.max_pixels is not None else {}),
                 **(
@@ -261,6 +273,7 @@ class GpuPassSettings:
     decode_threads: int
     prefetch_batches: int
     prepared_buffer_mb: int
+    max_image_pixels: int
     # T-030: seconds between `nvidia-smi` utilization samples of the parent; None = no sampler (evidence only)
     profiling_sample_s: float | None
     teardown_timeout_s: float
@@ -362,6 +375,7 @@ class GpuPassSettings:
             decode_threads=_int(gp, "gpu_pass", "decode_threads", 1),
             prefetch_batches=_int(gp, "gpu_pass", "prefetch_batches", 1),
             prepared_buffer_mb=_int(gp, "gpu_pass", "prepared_buffer_mb", 1),
+            max_image_pixels=_int(_block(values, "integrity"), "integrity", "max_image_pixels", 1),
             profiling_sample_s=_sample_s(_block(gp, "gpu_pass", name="profiling")),
             teardown_timeout_s=local_interval(
                 runtime.get("teardown_timeout_s"), "runtime.teardown_timeout_s", GpuPassConfigError
@@ -434,10 +448,13 @@ class GpuPassSettings:
                 }
             slots[s.slot] = view
         if self.schedule_mode == SCHEDULE_LAZY:
-            # only in lazy, so every eager hash keeps its bytes (the pattern of `detector` above); a lazy shard holds
-            # the early slots only and must never be read as, or adopted into, an eager result
-            return {"slots": slots, "schedule": {"mode": self.schedule_mode}}
-        return {"slots": slots}
+            # A lazy shard holds the early slots only and must never be read as, or adopted into, an eager result.
+            return {
+                "slots": slots,
+                "max_image_pixels": self.max_image_pixels,
+                "schedule": {"mode": self.schedule_mode},
+            }
+        return {"slots": slots, "max_image_pixels": self.max_image_pixels}
 
 
 def _slots(
@@ -661,10 +678,31 @@ def _model(name: str, raw: Any) -> ModelSpec:
         }
         if extras["multiple_of"] > extras["max_side_limit"]:
             raise GpuPassConfigError(f"{iwhere}.multiple_of must not exceed {iwhere}.max_side_limit")
+    mistral = adapter == "mistral_embedding_vision"
+    for key in ("mistral_transform", "mistral_size"):
+        if not mistral and inp.get(key) is not None:
+            raise GpuPassConfigError(f"{iwhere}.{key} is refused by the adapter {adapter}")
+    if adapter in ("mistral_embedding_vision", "mistral_embedding_text"):
+        if resize != "none" or input_mean_or_std_set(inp):
+            raise GpuPassConfigError(f"{iwhere}: {adapter} needs resize none and null mean and std")
+    if mistral:
+        extras["mistral_transform"] = _enum(
+            inp, iwhere, "mistral_transform", ("keep_ratio", "squash", "center_crop")
+        )
+        extras["mistral_size"] = _int(inp, iwhere, "mistral_size", 1)
+    resample_raw = _get(inp, iwhere, "resample", allow_none=True)
+    if adapter == "mistral_embedding_text":
+        if resample_raw is not None:
+            raise GpuPassConfigError(f"{iwhere}.resample must be null for the text adapter")
+        resample = None
+    elif adapter == "mistral_embedding_vision":
+        resample = _enum(inp, iwhere, "resample", ("CV2_AREA", "BICUBIC"))
+    else:
+        resample = _resample(resample_raw, f"{iwhere}.resample")
     input_spec = InputSpec(
         resize=resize,
         size=size,
-        resample=_resample(_get(inp, iwhere, "resample"), f"{iwhere}.resample"),
+        resample=resample,
         mean=_triple(inp, iwhere, "mean"),
         std=_triple(inp, iwhere, "std"),
         max_pixels=max_pixels,
@@ -734,6 +772,20 @@ def _model(name: str, raw: Any) -> ModelSpec:
     folder = _get(raw, where, "path", allow_none=True)
     if folder is not None and (not isinstance(folder, str) or not folder):
         raise GpuPassConfigError(f"{where}.path must be null or a folder path")
+    platforms = raw.get("platform")
+    licence = raw.get("licence")
+    is_mistral = adapter in ("mistral_embedding_vision", "mistral_embedding_text")
+    if is_mistral or platforms is not None:
+        if (
+            not isinstance(platforms, list | tuple)
+            or not platforms
+            or any(not isinstance(item, str) or not item for item in platforms)
+        ):
+            raise GpuPassConfigError(f"{where}.platform must be a non-empty list of platform names")
+        if len(set(platforms)) != len(platforms):
+            raise GpuPassConfigError(f"{where}.platform must not contain duplicates")
+    if (is_mistral or licence is not None) and (not isinstance(licence, str) or not licence):
+        raise GpuPassConfigError(f"{where}.licence must be a non-empty SPDX identifier")
     return ModelSpec(
         model_id=name,
         adapter=adapter,
@@ -751,6 +803,8 @@ def _model(name: str, raw: Any) -> ModelSpec:
         output_dim=_int(raw, where, "output_dim", 1) if dim_raw is not None else None,
         onnx=onnx,
         postprocess=postprocess,
+        platform=tuple(platforms) if platforms is not None else None,
+        licence=licence,
     )
 
 

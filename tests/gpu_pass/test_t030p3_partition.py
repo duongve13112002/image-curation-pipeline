@@ -182,7 +182,7 @@ def _lazy_values(root: Path, **over: Any) -> dict[str, Any]:
 def test_eager_settings_hold_every_slot_and_the_hash_inputs_they_had(tmp_path: Path) -> None:
     eager = GpuPassSettings.from_values(gp_values(tmp_path))
     assert eager.schedule_mode == "eager" and eager.late == ()
-    assert set(eager.hash_view()) == {"slots"}  # no `schedule` entry: every eager stage hash keeps its bytes
+    assert set(eager.hash_view()) == {"slots", "max_image_pixels"}  # eager has no `schedule` entry
     assert not [name for name in hash_parts(eager, {}) if "schedule" in name]
 
 

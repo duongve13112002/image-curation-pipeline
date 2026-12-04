@@ -93,6 +93,9 @@ def test_failed_later_model_retains_load_and_prior_unload_errors(monkeypatch, tm
             if not self.fail_load:
                 raise RuntimeError("prior unload failed")
 
+        def peak_vram_mb(self):  # Adapter protocol: the host reads it after each successful load (T-AF-14)
+            return None
+
     monkeypatch.setattr(host_module, "resolve_files", lambda *args: {})
     host = host_module.ModelHost(
         lambda spec: Adapter(spec.model_id == "second"), tmp_path, "models", "cpu", verify=False

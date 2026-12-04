@@ -18,6 +18,24 @@ from curation.profile import load_profile, thaw
 from curation.profile.config import SCHEDULE_PATH, canonical_bytes, hashed_values
 from profile_helpers import REPO, del_path, has_problem, load_data, problems_of, set_path
 
+
+@pytest.mark.parametrize(
+    "key,value", [("resize", "shortest_edge"), ("mean", [0.5, 0.5, 0.5]), ("std", [0.5, 0.5, 0.5])]
+)
+def test_mistral_geometry_refused_for_unselected_entry(
+    root: Path, ready: dict[str, Any], key: str, value: Any
+) -> None:
+    path = f"models.mistral-multimodal-embed-1b.input.{key}"
+    set_path(ready, path, value)
+    assert has_problem(problems_of(root, ready), path)
+
+
+def test_mistral_keys_refused_on_other_adapter(root: Path, ready: dict[str, Any]) -> None:
+    path = "models.siglip2-so400m.input.mistral_size"
+    set_path(ready, path, 448)
+    assert has_problem(problems_of(root, ready), path)
+
+
 # measured at 4abaf2a with `python -B -m curation.profile <file> --project-root .` (tasks/active/T-030.md, design D4)
 PINNED = {
     "configs/curation.example.yaml": "sha256:c135d809b9a6a575859813896a8d1289392b3114b2d00e75f3855e2d68be5760",
@@ -42,10 +60,10 @@ PINNED = {
 # T-AF-02: `storage.claim_lease_s` is an operational clock (`reads.UNHASHED_CLOCKS`): it moves these whole-profile
 # hashes only, never a stage hash. T-AF-08 (merged on top): representative priority and doubt actions move all four.
 WITH_CLOCKS = {
-    "configs/curation.example.yaml": "sha256:4365ea74eff4edfdfc504fd67e1610740d069bec3c1c8f8f96d5d7197ec78792",
-    "configs/curation.dev.example.yaml": "sha256:4f554a3dec124b9dbad942ce469992935e328fff4973ab027d35dda8984034eb",
-    "configs/curation.server.proposal.yaml": "sha256:50af760dc9a9ba90b6888d869977ad646b75796438f9fc5c7ac78182b642d904",
-    "configs/curation.dev.e2elarge.yaml": "sha256:9cc318a2773a756712f63ff10ac2473defd74253eed9706a7c41962a57dc376b",
+    "configs/curation.example.yaml": "sha256:8deec6dc7f897d9b5583debfc316647b2a71cc7d7a9c80b837e6933684c9dd9f",
+    "configs/curation.dev.example.yaml": "sha256:28f1ccd93f65e9ae6e1c2aa15d647b336f1118f2981ae4581a3d1bd99ecc3cd5",
+    "configs/curation.server.proposal.yaml": "sha256:7eab99da460ca79b19cf47a763940b6d8053335b65a955796fd15d3ab3ba2f21",
+    "configs/curation.dev.e2elarge.yaml": "sha256:85f771fd8711d26b19214266e37e0b514c12ef1a4992992c3c8aea42b2dfefdc",
 }
 GPU_LIFECYCLE = (("gpu_pass",), ("concepts", "run"))  # T-GPUSTART: blocks holding the two new keys each
 # T-032: the keys added after 4abaf2a; with the probe off none of them reaches a hash
@@ -101,6 +119,10 @@ def test_a_shipped_profile_is_eager_and_keeps_its_hash(name: str) -> None:
     assert config.get(SCHEDULE_PATH) == "eager"
     assert config.config_hash() == WITH_CLOCKS[name]
     legacy = thaw(hashed_values(config.values))
+    # T-EMB-CLIPSTRAL adds a candidate after the historical pins.
+    del legacy["models"]["mistral-multimodal-embed-1b"]
+    del legacy["models"]["mistral-multimodal-embed-1b-text"]
+    legacy["embedding"]["main_model"]["candidates"].remove("mistral-multimodal-embed-1b")
     # Decision 681 added this after the legacy pins.
     del legacy["dedup"]["candidate_search"]["vram_reservation_gb"]
     del legacy["runtime"]["teardown_timeout_s"], legacy["storage"]["map_timeout_s"]

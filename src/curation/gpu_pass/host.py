@@ -8,6 +8,7 @@ group), frees it when another group is requested and when the process ends."""
 from __future__ import annotations
 
 import logging
+import sys
 import time
 from collections.abc import Sequence
 from pathlib import Path
@@ -75,6 +76,7 @@ class ModelHost:
         self.last_load_s: dict[
             str, float
         ] = {}  # seconds per model loaded by the last `use` (none when reused)
+        self.last_load_peak_mb: float | None = None
 
     @property
     def loaded_ids(self) -> tuple[str, ...]:
@@ -85,6 +87,7 @@ class ModelHost:
         old one first."""
         wanted = [s.model_id for s in group]
         self.last_load_s = {}
+        self.last_load_peak_mb = None
         if list(self._loaded) == wanted:
             return dict(self._loaded)
         self.close()
@@ -114,6 +117,9 @@ class ModelHost:
                         f"models.{spec.model_id}: load failed: {converted_text(exc)}"
                     ) from exc
                 self._loaded[spec.model_id] = adapter
+                peak = adapter.peak_vram_mb()
+                if peak is not None:
+                    self.last_load_peak_mb = max(self.last_load_peak_mb or peak, peak)
                 self.loads += 1
                 # file resolution, hash check (first load only) and load; evidence only (T-030)
                 self.last_load_s[spec.model_id] = time.perf_counter() - started
@@ -133,6 +139,12 @@ class ModelHost:
     def peak_vram_mb(self) -> float | None:
         peaks = [p for a in self._loaded.values() if (p := a.peak_vram_mb()) is not None]
         return max(peaks) if peaks else None
+
+    def reset_job_peak(self) -> None:
+        """Reset the selected device's counter when reusing a CUDA process for another shard."""
+        torch = sys.modules.get("torch")
+        if self._device.startswith("cuda") and torch is not None and torch.cuda.is_initialized():
+            torch.cuda.reset_peak_memory_stats(torch.device(self._device))
 
     def close(self) -> None:
         """Unload every adapter; the first error is raised after all were tried."""

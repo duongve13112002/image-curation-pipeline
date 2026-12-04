@@ -13,10 +13,12 @@ import queue
 import shutil
 import sys
 import time
+import uuid
 from collections import Counter, deque
 from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from functools import partial
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from curation import cancel
@@ -38,20 +40,51 @@ if TYPE_CHECKING:
 
 from . import devices
 from .adapters import AdapterFactory, default_adapter_factory
+from .artifacts import inspect_file, resolve_files
 from .channel import ResultChannel
 from .custody import PendingWorker, WorkerLane
 from .devices import VramReading
-from .environment import check_cache_dir
+from .environment import _check_path, _remove_cache, cache_environment, check_cache_dir
 from .errors import DeviceUnavailable, GpuPassError
 from .launch import ProcessLauncher, WorkerHandle, WorkerLauncher
 from .modelstore import ensure_models
 from .passes import EARLY_SAFE_POINT, PassSpec, early_spec, late_spec
 from .plan import LATE_STAGE, STAGE, ShardJob, plan_jobs, plan_late_jobs, reference_jobs
-from .settings import GpuPassSettings
+from .settings import GpuPassSettings, ModelSpec
 from .shard import ShardResult, commit_empty
 from .worker import WorkerArgs
 
 QUEUE_POLL_S = 0.2  # safety-bound: how often the parent looks at its workers while waiting for a result
+
+
+def _prepare_module_cache(
+    root: Path, settings: GpuPassSettings, modules: Path, specs: tuple[ModelSpec, ...]
+) -> None:
+    _check_path(root, modules)
+    modules.mkdir(parents=True, exist_ok=False)
+    for spec in specs:
+        if spec.adapter not in ("mistral_embedding_vision", "mistral_embedding_text"):
+            continue
+        from .adapters.mistral_embedding import populate_module_cache
+
+        files = resolve_files(root, settings.models_dir, spec)
+        entries = [entry for entry in spec.files if entry.path.lower().endswith((".py", ".json"))]
+        for entry in entries:
+            problem = inspect_file(spec.model_id, entry, files[entry.path], deep=True)
+            if problem is not None:
+                raise GpuPassError(problem.line())
+        directory = files["config.json"].parent
+        populate_module_cache(modules, directory, files)
+        for entry in entries:
+            problem = inspect_file(spec.model_id, entry, files[entry.path], deep=True)
+            if problem is not None:
+                raise GpuPassError(problem.line())
+        for entry in entries:
+            if entry.path.endswith(".py"):
+                for copied in modules.rglob(Path(entry.path).name):
+                    problem = inspect_file(spec.model_id, entry, copied, deep=True)
+                    if problem is not None:
+                        raise GpuPassError(problem.line())
 
 
 @dataclass
@@ -127,6 +160,21 @@ class PassReport:
 class Worker:
     handle: WorkerHandle
     jobs: Any
+
+
+def _module_cache_path(root: Path, cache_dir: str) -> Path:
+    home = Path(cache_environment(root, cache_dir)["HF_HOME"])
+    return home.parent / "runs" / uuid.uuid4().hex / "modules"
+
+
+def _remove_run_module_cache(root: Path, modules: Path, workers: dict[int, Worker]) -> None:
+    if any(
+        w.handle.is_alive()
+        and not (isinstance(w.handle, WorkerLane) and w.handle.ended and w.handle.pid is None)
+        for w in workers.values()
+    ):
+        raise GpuPassError(f"module cache retained because worker exit is unconfirmed: {modules}")
+    _remove_cache(root, modules.parent)
 
 
 def run_gpu_pass(
@@ -311,7 +359,13 @@ def _run_pass(
     workers: dict[int, Worker] = {}
     primary: BaseException | None = None
     sampler: UtilizationSampler | None = None
+    modules = _module_cache_path(store.project_root, settings.cache_dir)
+    owned_modules = False
     try:
+        _check_path(store.project_root, modules)
+        modules.parent.mkdir(parents=True, exist_ok=False)
+        owned_modules = True
+        _prepare_module_cache(store.project_root, settings, modules, settings.models())
         if settings.profiling_sample_s is not None and settings.compute == "gpu":
             # ownership first: `sampler` is set before `start`, so the `finally` below stops whatever started
             sampler = _make_sampler(sampler_factory or _nvidia_smi_sampler, settings, chosen, report)
@@ -335,6 +389,7 @@ def _run_pass(
                 adapter_factory,
                 spec=spec if spec.selected_only else None,
                 writer_session=store.authority.session,
+                module_cache=str(modules),
             )
             lane.start(make_args, results.raw, settings.worker_bounds)
             if lane.pid is not None:
@@ -396,11 +451,17 @@ def _run_pass(
                 cpu_clock["paused"] = time.monotonic() - began
                 cancel.observe()  # the bounded VRAM step ended (also without a check)
 
+        def remove_modules() -> None:
+            if not owned_modules:
+                return
+            _remove_run_module_cache(store.project_root, modules, workers)
+
         seq = Teardown(primary, report.secondary)
         try:
             seq.run(
                 [
                     ("stop workers", stop_workers),
+                    ("remove module cache", remove_modules),
                     ("stop sampler", lambda: _stop_sampler(sampler, report, deadline=cutoff())),
                     ("VRAM check", vram_step),
                     (

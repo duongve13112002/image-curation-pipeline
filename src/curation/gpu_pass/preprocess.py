@@ -54,7 +54,7 @@ def multiple_of_size(width: int, height: int, spec: InputSpec) -> tuple[int, int
 
 def prepare(img: Image.Image, spec: InputSpec) -> np.ndarray:
     """One model input: float32, channels first, normalised by the registry's mean and std (when given)."""
-    resample = Image.Resampling[spec.resample]
+    resample = Image.Resampling[spec.resample] if spec.resize != "none" and spec.resample else None
     if spec.resize == "squash":
         assert spec.size is not None
         img = img.resize((spec.size, spec.size), resample)

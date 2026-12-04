@@ -125,11 +125,68 @@ def gpu_settings(root: Path, **extra: Any) -> DedupSettings:
 
 @pytest.fixture
 def use_faiss(monkeypatch: pytest.MonkeyPatch) -> Any:
+    from curation.dedup import search
+
+    # TEST DOUBLE: FAISS tests simulate GPUs and do not access nvidia-smi or CUDA.
+    monkeypatch.setattr(
+        search, "_verify_cuda_uuids", lambda settings, physical, ordinals: None, raising=False
+    )
+
     def install(fake: FakeFaiss) -> FakeFaiss:
         monkeypatch.setitem(sys.modules, "faiss", fake)
         return fake
 
     return install
+
+
+def test_matching_mask_dispatches_faiss_visible_ordinals(
+    root: Path, use_faiss: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from curation.dedup import search
+
+    # TEST DOUBLES: record physical-to-visible identity pairs without a CUDA device.
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2,0")
+    checked: list[tuple[list[int], list[int]]] = []
+    fake = use_faiss(FakeFaiss(gpus=2))
+    monkeypatch.setattr(
+        search,
+        "_verify_cuda_uuids",
+        lambda settings, physical, ordinals: checked.append((physical, ordinals)),
+    )
+    corpus = corpus_of(20)
+    make_searcher(corpus, corpus.ok_nodes, gpu_settings(root, **{"runtime.gpus": [2, 0]}))
+    assert fake.cloned["gpus"] == [0, 1]
+    assert checked == [([2, 0], [0, 1])]
+
+
+@pytest.mark.parametrize("mask,expected", [("0,2", [0, 1]), ("2,0", [1, 0])])
+def test_faiss_mask_order(
+    root: Path, use_faiss: Any, monkeypatch: pytest.MonkeyPatch, mask: str, expected: list[int]
+) -> None:
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", mask)
+    fake = use_faiss(FakeFaiss(gpus=2))
+    corpus = corpus_of(20)
+    make_searcher(corpus, corpus.ok_nodes, gpu_settings(root, **{"runtime.gpus": [0, 2]}))
+    assert fake.cloned["gpus"] == expected
+
+
+@pytest.mark.parametrize("mask", ["0", "0,2,3", "0,0", "GPU-abcdef", "MIG-abcdef"])
+def test_faiss_invalid_mask(root: Path, use_faiss: Any, monkeypatch: pytest.MonkeyPatch, mask: str) -> None:
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", mask)
+    use_faiss(FakeFaiss(gpus=2))
+    corpus = corpus_of(20)
+    with pytest.raises(DedupConfigError, match="CUDA_VISIBLE_DEVICES"):
+        make_searcher(corpus, corpus.ok_nodes, gpu_settings(root, **{"runtime.gpus": [0, 2]}))
+
+
+def test_faiss_not_visible_names_physical_id(
+    root: Path, use_faiss: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2,0")
+    use_faiss(FakeFaiss(gpus=1))
+    corpus = corpus_of(20)
+    with pytest.raises(DedupConfigError, match=r"runtime.gpus \[0\] are not visible"):
+        make_searcher(corpus, corpus.ok_nodes, gpu_settings(root, **{"runtime.gpus": [0, 2]}))
 
 
 # --- the refusal comes first -------------------------------------------------------------------------------------------

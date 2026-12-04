@@ -12,7 +12,7 @@ from typing import Any
 from .settings import GpuPassSettings
 
 CODE_VERSION = (
-    "gpu_pass.v1"  # bump when a table layout, a score formula or a row rule changes: it enters the stage hash
+    "gpu_pass.v2"  # bump when a table layout, a score formula or a row rule changes: it enters the stage hash
 )
 # protocol-bound: the distributions whose version can change a result, per adapter kind
 ADAPTER_LIBRARIES: dict[str, tuple[str, ...]] = {
@@ -20,6 +20,15 @@ ADAPTER_LIBRARIES: dict[str, tuple[str, ...]] = {
     "siglip2_text": ("torch", "transformers", "safetensors", "tokenizers"),
     "qwen3vl_embedding_vision": ("torch", "transformers", "safetensors", "torchvision"),
     "qwen3vl_embedding_text": ("torch", "transformers", "safetensors", "tokenizers", "torchvision"),
+    "mistral_embedding_vision": (
+        "torch",
+        "transformers",
+        "safetensors",
+        "tokenizers",
+        "torchvision",
+        "opencv-python-headless",
+    ),
+    "mistral_embedding_text": ("torch", "transformers", "safetensors", "tokenizers", "torchvision"),
     "torchscript_descriptor": ("torch",),
     "hf_image_classifier": ("torch", "transformers", "safetensors"),
     "pyiqa_metric": ("torch", "pyiqa", "timm"),

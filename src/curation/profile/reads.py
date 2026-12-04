@@ -189,7 +189,7 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("storage.write.shard_target_mb", ("S1",)),
     ReadRule("storage.write.key_prefix_spread", ("S1",)),
     # integrity, features
-    ReadRule("integrity.max_image_pixels", ("S0", "S7")),  # S7 opens images under it too
+    ReadRule("integrity.max_image_pixels", ("S0", "S2", "S7")),
     ReadRule("integrity.decode_fallbacks", ("S0",)),
     ReadRule("integrity.animated_formats", ("S0",)),
     ReadRule("integrity.other_multi_frame", ("S0",)),

@@ -126,6 +126,22 @@ def test_a_decode_shard_replaced_after_planning_is_refused(root: Path) -> None:
     assert [e.shard_id for e in read_index(store, "main")] == [job.shard_id]
 
 
+def test_oversize_thumbnail_is_recorded_in_the_shard(root: Path) -> None:
+    from curation.gpu_pass import read_tables
+
+    store, _, _ = build_decoded(root, 1)
+    settings = settings_of(root, **{"integrity.max_image_pixels": 1})
+    log = root / "ev"
+    log.mkdir()
+    run_pass(store, settings, FaultPlan(str(log)))
+    rows = [
+        row for _, table in read_tables(store, settings, "main", T.INDEX_FILE) for row in table.to_pylist()
+    ]
+    assert len(rows) == 1
+    assert rows[0]["status"] == T.STATUS_UNREADABLE
+    assert rows[0]["problem"] == "thumbnail_oversize"
+
+
 class _Hungry(DoubleAdapter):
     """TEST DOUBLE: reports a peak above the budget, as a model whose `vram_gb` was declared too low would."""
 

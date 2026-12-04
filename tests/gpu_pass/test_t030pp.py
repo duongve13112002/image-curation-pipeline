@@ -16,6 +16,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -1164,17 +1165,23 @@ def test_r5_every_other_failed_baseline_outcome_names_it_too(
     assert str(caught.value).count("pid 777") == 1
 
 
-def test_r5_the_s3_baseline_names_the_owned_probe_in_its_report() -> None:
+def test_r5_the_s3_baseline_names_the_owned_probe_in_its_report(tmp_path: Path) -> None:
     """Review 1, R5: S3 recorded its baseline without the line; with the return check disabled by the profile the
     report never got it. Only the state `_prepare` uses (labelled doubles of the execution and its settings)."""
     from curation.concepts import schedule
 
     _leave_a_probe_owned()
     check = SimpleNamespace(before=True, query_timeout_s=1.0, wait_timeout_s=0.1, poll_s=0.01)
-    gpu = SimpleNamespace(vram_check=check, gpus=(0,), vram_budget_gb=1.0, teardown_timeout_s=0.3)
+    gpu = SimpleNamespace(
+        vram_check=check, gpus=(0,), vram_budget_gb=1.0, teardown_timeout_s=0.3, cache_dir="cache"
+    )
     settings = SimpleNamespace(gpu=gpu, run=SimpleNamespace(compute="gpu", cpu_processes=1))
     ex = SimpleNamespace(
-        settings=settings, report=SimpleNamespace(executions=[]), sleep=lambda s: None, clock=time.monotonic
+        store=SimpleNamespace(project_root=tmp_path),
+        settings=settings,
+        report=SimpleNamespace(executions=[]),
+        sleep=lambda s: None,
+        clock=time.monotonic,
     )
     scheduler = schedule._Scheduler.__new__(schedule._Scheduler)
     vars(scheduler).update(
@@ -1185,5 +1192,9 @@ def test_r5_the_s3_baseline_names_the_owned_probe_in_its_report() -> None:
         baseline={},
     )
     scheduler._prepare()
+    assert scheduler.module_cache is not None
+    assert scheduler.module_cache.is_dir()
+    # No remote-code adapter, but S2 and S3 create the cache.
+    assert not list(scheduler.module_cache.iterdir())
     assert scheduler.report.baseline == {0: VramReading(0, 100.0, 8000.0)}
     assert sum("VRAM probe pid 777" in line for line in scheduler.report.secondary) == 1

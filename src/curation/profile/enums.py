@@ -135,6 +135,8 @@ GPU_ADAPTERS: tuple[str, ...] = (
     "siglip2_text",  # S3 (T-009): the text tower of the main embedding artifact, one embedding space with `siglip2_vision`
     "qwen3vl_embedding_vision",  # T-020a (A4): image side of Qwen3-VL-Embedding (one decoder serves both sides)
     "qwen3vl_embedding_text",  # T-020a (A4): its S3 query side, same checkpoint
+    "mistral_embedding_vision",
+    "mistral_embedding_text",
     "onnx_detector",  # T-008c: a YOLO-style body-part detector in an ONNX file, run with onnxruntime (NudeNet v3)
     "onnx_text_detector",  # T-008b: a DB text detector (PP-OCRv6 det) in an ONNX file; writes the text-area fraction
 )
@@ -160,10 +162,13 @@ GPU_VECTOR_ADAPTERS: tuple[str, ...] = (
     "siglip2_text",
     "qwen3vl_embedding_vision",
     "qwen3vl_embedding_text",
+    "mistral_embedding_vision",
+    "mistral_embedding_text",
 )
 EMBEDDING_TEXT_PAIRS: dict[str, str] = {
     "siglip2_vision": "siglip2_text",
     "qwen3vl_embedding_vision": "qwen3vl_embedding_text",
+    "mistral_embedding_vision": "mistral_embedding_text",
 }
 # protocol-bound (T-020b): the fitted profile keys whose value is computed from the main embedding's scores (S3 concept
 # scores and everything fitted on them). A fit record that adopts one names the embedding model it was fitted on, and

@@ -13,10 +13,16 @@ that is itself in the space may occur among equal-score candidates; ties use the
 
 from __future__ import annotations
 
+import os
+import shutil
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Protocol
 
 import numpy as np
 from numpy.typing import NDArray
+
+from curation.gpu_pass import devices as gpu_devices
+from curation.gpu_pass.environment import set_cuda_device_order
 
 from .centering import F32
 from .corpus import Corpus
@@ -146,6 +152,26 @@ class TorchExact:
         return _finish(best_s, best_i, k)
 
 
+class MultiTorchExact:
+    """Distribute query rows over the selected devices, preserving their original order."""
+
+    name = "exact_torch_cuda"
+
+    def __init__(self, corpus: Corpus, space: I64, block_rows: int, devices: tuple[str, ...]) -> None:
+        self.devices = devices
+        self._engines = tuple(TorchExact(corpus, space, block_rows, device) for device in devices)
+
+    def search(self, queries: I64, k: int) -> tuple[F32, I64]:
+        if not len(queries):
+            return self._engines[0].search(queries, k)
+        parts = np.array_split(queries, min(len(queries), len(self._engines)))
+        with ThreadPoolExecutor(max_workers=len(parts)) as pool:
+            results = list(
+                pool.map(lambda pair: pair[0].search(pair[1], k), zip(self._engines, parts, strict=False))
+            )
+        return np.concatenate([r[0] for r in results]), np.concatenate([r[1] for r in results])
+
+
 def _path_ranks(corpus: Corpus) -> I64:
     paths = corpus.raw.min_path if corpus.raw.min_path is not None else corpus.raw.first_path
     order = sorted(range(corpus.n), key=lambda i: (paths[i], corpus.content_ids[i]))
@@ -176,6 +202,8 @@ class FaissIndex:
     implementation: only the clone knows, and it runs last (`DedupConfigError` naming the factory, review F4)."""
 
     def __init__(self, corpus: Corpus, space: I64, settings: DedupSettings) -> None:
+        if settings.compute == "gpu":
+            _ensure_cuda_order(settings)
         faiss = _import_faiss()
         self.corpus, self.space = corpus, space
         self.name = f"faiss:{settings.index_factory}"
@@ -219,6 +247,7 @@ class FaissIndex:
     @staticmethod
     def _gpu_plan(faiss: Any, index: Any, n_vectors: int, settings: DedupSettings) -> list[int]:
         """The device ids to use, or a refusal (no silent CPU fallback)."""
+        _ensure_cuda_order(settings)
         if not hasattr(faiss, "index_cpu_to_gpus_list") or not faiss.get_num_gpus():
             raise DedupConfigError(
                 "dedup.candidate_search.compute is gpu but the installed faiss has no GPU support "
@@ -226,12 +255,13 @@ class FaissIndex:
                 "docs/dependencies-and-environments.md) or set compute to cpu (never a silent fallback)"
             )
         visible = faiss.get_num_gpus()
-        ids = list(settings.gpus) if settings.gpus is not None else list(range(visible))
-        bad = [i for i in ids if i >= visible]
+        physical, ids = _gpu_identity_map(settings, visible)
+        bad = [p for p, i in zip(physical, ids, strict=True) if i < 0 or i >= visible]
         if bad:
             raise DedupConfigError(
                 f"runtime.gpus {bad} are not visible to faiss (it sees {visible} device(s), ids 0..{visible - 1})"
             )
+        _verify_cuda_uuids(settings, physical, ids)
         if (
             settings.gpu_layout is None
         ):  # the settings refuse this already; a hand-built object must not slip through
@@ -283,10 +313,13 @@ def _import_faiss() -> Any:
 
 
 def make_exact_searcher(corpus: Corpus, space: I64, settings: DedupSettings) -> Searcher:
-    """The exact blocked engine of the profile's compute (numpy on `cpu`, torch on the first configured GPU)."""
+    """The exact blocked engine of the profile's compute and selected devices."""
     if settings.compute == "cpu":
         return NumpyExact(corpus, space, settings.block_rows)
-    return TorchExact(corpus, space, settings.block_rows, _cuda_device(settings))
+    devices = _cuda_devices(settings)
+    if len(devices) == 1:
+        return TorchExact(corpus, space, settings.block_rows, devices[0])
+    return MultiTorchExact(corpus, space, settings.block_rows, devices)
 
 
 def is_approximate(n_descriptors: int, settings: DedupSettings) -> bool:
@@ -301,7 +334,79 @@ def make_searcher(corpus: Corpus, space: I64, settings: DedupSettings) -> Search
     return FaissIndex(corpus, space, settings)
 
 
-def _cuda_device(settings: DedupSettings) -> str:
+def _ensure_cuda_order(settings: DedupSettings) -> None:
+    try:
+        _gpu_identity_map(settings, 0)
+        set_cuda_device_order()
+    except RuntimeError as exc:
+        raise DedupConfigError(str(exc)) from exc
+
+
+def _gpu_identity_map(settings: DedupSettings, visible: int) -> tuple[list[int], list[int]]:
+    """Map configured physical indices to CUDA ordinals under the inherited mask."""
+    selected = getattr(settings, "gpus", None)
+    mask = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if mask is None:
+        physical = list(selected) if selected is not None else list(range(visible))
+        return physical, physical.copy()
+    tokens = mask.split(",")
+    if any(token.lower().startswith(("gpu-", "mig-")) for token in tokens):
+        raise DedupConfigError("CUDA_VISIBLE_DEVICES UUID-form masks are unsupported")
+    if selected is None:
+        raise DedupConfigError("CUDA_VISIBLE_DEVICES requires explicit runtime.gpus")
+    expected = [str(gpu) for gpu in selected]
+    if len(set(tokens)) != len(tokens):
+        raise DedupConfigError("CUDA_VISIBLE_DEVICES contains duplicate devices")
+    if set(tokens) != set(expected):
+        raise DedupConfigError(
+            "CUDA_VISIBLE_DEVICES disagrees with runtime.gpus; restart with a matching mask"
+        )
+    return list(selected), [tokens.index(gpu) for gpu in expected]
+
+
+def _normalized_gpu_uuid(value: str) -> str:
+    identity = value.lower()
+    if identity.startswith("mig-"):
+        raise ValueError("MIG GPU identities are not supported by this stage")
+    return identity.removeprefix("gpu-")
+
+
+def _verify_cuda_uuids(settings: DedupSettings, physical: list[int], ordinals: list[int]) -> None:
+    """Check the driver mapping against the physical IDs used by the VRAM guard."""
+    try:
+        import torch
+
+        executable = shutil.which("nvidia-smi")
+        if executable is None:
+            raise RuntimeError("nvidia-smi is unavailable")
+        gpu = settings.gpu_pass
+        output = gpu_devices._run(
+            [executable, "--query-gpu=index,uuid", "--format=csv,noheader,nounits"],
+            gpu.vram_check.query_timeout_s,
+            teardown_s=gpu.teardown_timeout_s,
+        )
+        found: dict[int, str] = {}
+        for row in output.splitlines():
+            if not row.strip():
+                continue
+            parts = [part.strip() for part in row.split(",")]
+            if len(parts) != 2:
+                raise ValueError(f"nvidia-smi identity row has {len(parts)} fields, expected 2")
+            index, uuid = parts
+            key = int(index)
+            if key in found or not uuid:
+                raise ValueError("duplicate or empty GPU identity")
+            found[key] = _normalized_gpu_uuid(uuid)
+        for physical_id, ordinal in zip(physical, ordinals, strict=True):
+            actual = str(torch.cuda.get_device_properties(ordinal).uuid)
+            if physical_id not in found or _normalized_gpu_uuid(actual) != found[physical_id]:
+                raise RuntimeError(f"CUDA device {ordinal} UUID does not match runtime.gpus {physical_id}")
+    except (ImportError, OSError, RuntimeError, ValueError, AttributeError) as exc:
+        raise DedupConfigError(f"GPU identity verification failed: {exc}") from exc
+
+
+def _cuda_devices(settings: DedupSettings) -> tuple[str, ...]:
+    _ensure_cuda_order(settings)
     try:
         import torch
     except ImportError as exc:
@@ -311,5 +416,9 @@ def _cuda_device(settings: DedupSettings) -> str:
             "dedup.candidate_search.compute is gpu but no CUDA device is available (set compute to cpu "
             "explicitly if that is what you want; there is no silent fallback)"
         )
-    gpu = settings.gpus[0] if settings.gpus else 0
-    return f"cuda:{gpu}"
+    visible = torch.cuda.device_count()
+    physical, ids = _gpu_identity_map(settings, visible)
+    if not ids or any(i < 0 or i >= visible for i in ids):
+        raise DedupConfigError(f"exact GPU search requires visible runtime.gpus devices: {physical}")
+    _verify_cuda_uuids(settings, physical, ids)
+    return tuple(f"cuda:{gpu}" for gpu in ids)

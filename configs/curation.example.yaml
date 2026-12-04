@@ -177,6 +177,70 @@ models:                                  # S2 artifact registry (T-008, docs/sta
     batch_size: fit_from_bench           # queries per forward pass
     vram_gb: fit_from_bench
     input: {resize: none, size: null, resample: BICUBIC, mean: null, std: null, max_pixels: 1310720, system_prompt: "Represent the user's input."}   # system_prompt is the default of the query side; embedding.query_instruction replaces it when set; max_pixels is required by the registry shape and unused by a text tower
+  mistral-multimodal-embed-1b:
+    adapter: mistral_embedding_vision
+    source: huggingface
+    path: null
+    repository: mistralai/Mistral-Multimodal-Embed-1B
+    revision: bfdaf7bd6fd65a1c3c5cbb3cecf884ce153751ff
+    platform: [win32, linux]
+    licence: Apache-2.0
+    files:
+      - {path: .gitattributes, size_bytes: 1879, sha256: fb81514a88643ae2eaa6773f938e56f8112f515fa56de1d2594f22ebcf6bc54a}
+      - {path: config.json, size_bytes: 1100, sha256: f8306d1cbdb96398bb60968cc9077f50b6b398c1a3d8c4812493248249b6fe65}
+      - {path: config_sentence_transformers.json, size_bytes: 245, sha256: 244cb4214ab9584470453eb7ba4de778fd806f5d5c9b0360fc75a245024dafc5}
+      - {path: configuration_mistral_contrastive.py, size_bytes: 3752, sha256: 1e66800303b96941504458cb4704c9e658d7d9439795ae58810c538206d4b5b5}
+      - {path: image_processing_mistral_contrastive.py, size_bytes: 4576, sha256: a0a3f9da6d57882ee85efdec879272e693d066b1a715d577bdfa0ada270e5098}
+      - {path: image_transforms.py, size_bytes: 7138, sha256: b1c0e9097bd99bc61200b321c97d3154fb962a88f34d7a4f5a7028ef0230fd45}
+      - {path: LICENSE, size_bytes: 11341, sha256: 56c6305bcec42b766e93e39d38cdce24f61588719afee085d86c0fa741c20a61}
+      - {path: model.safetensors, size_bytes: 2483290508, sha256: e1ce98fbbe92b6110f5ce54a6e3dcc80d045f0b85409c63fae2358eb36e00641}
+      - {path: modeling_mistral_contrastive.py, size_bytes: 26522, sha256: bfffb4d59837780fb2ba188c673549ba1bffa16d583c9e9a8692fd2d233457fe}
+      - {path: modules.json, size_bytes: 132, sha256: 186dcd16dbc5f9010cb7f41b972cfc0e3603f5677dc046ca74665b7101928db2}
+      - {path: preprocessor_config.json, size_bytes: 191, sha256: 045023a7b8ed56ffe6d284223e0fcaf8920076e4d4157f588fb154d8d6c24ab4}
+      - {path: processing_mistral_contrastive.py, size_bytes: 3112, sha256: 1cff7ac300e0499c9448411250bb31faf490aa928a900d37d9cc49a649f2f93e}
+      - {path: processor_config.json, size_bytes: 455, sha256: c82c4b5e15919f1aefed51ab8335e4644e115a6145e0679c63867ef996bdc912}
+      - {path: README.md, size_bytes: 16378, sha256: e01701492a51378ea3c88edd3ab8cdc184c64a97c961806487d8ac882763d1ef}
+      - {path: sentence_bert_config.json, size_bytes: 473, sha256: 4e0bf9e708013c171ec22e343fbf3804f1e6ad8ec93ee06c4bba942fa68ed181}
+      - {path: special_tokens_map.json, size_bytes: 20938, sha256: 519458cfd4f17687d907ac4b50d8e2fc7aef5dd3b8e92ff340988b96539264af}
+      - {path: tokenizer.json, size_bytes: 17078379, sha256: 4cf03ba7a9f5527b5fb6f948b14d683a17a12e152ff9c7195aef3964b2e98471}
+      - {path: tokenizer_config.json, size_bytes: 21040, sha256: a55e663ce45dd79e88cf0360c67d6c37735851b3b77b9cb149ee22615e80a98a}
+    output_dim: 1024
+    precision: bf16
+    batch_size: fit_from_bench
+    vram_gb: fit_from_bench
+    input: {resize: none, size: null, resample: CV2_AREA, mean: null, std: null, mistral_transform: keep_ratio, mistral_size: 448}
+  mistral-multimodal-embed-1b-text:
+    adapter: mistral_embedding_text
+    source: huggingface
+    path: models/mistral-multimodal-embed-1b
+    repository: mistralai/Mistral-Multimodal-Embed-1B
+    revision: bfdaf7bd6fd65a1c3c5cbb3cecf884ce153751ff
+    platform: [win32, linux]
+    licence: Apache-2.0
+    files:
+      - {path: .gitattributes, size_bytes: 1879, sha256: fb81514a88643ae2eaa6773f938e56f8112f515fa56de1d2594f22ebcf6bc54a}
+      - {path: config.json, size_bytes: 1100, sha256: f8306d1cbdb96398bb60968cc9077f50b6b398c1a3d8c4812493248249b6fe65}
+      - {path: config_sentence_transformers.json, size_bytes: 245, sha256: 244cb4214ab9584470453eb7ba4de778fd806f5d5c9b0360fc75a245024dafc5}
+      - {path: configuration_mistral_contrastive.py, size_bytes: 3752, sha256: 1e66800303b96941504458cb4704c9e658d7d9439795ae58810c538206d4b5b5}
+      - {path: image_processing_mistral_contrastive.py, size_bytes: 4576, sha256: a0a3f9da6d57882ee85efdec879272e693d066b1a715d577bdfa0ada270e5098}
+      - {path: image_transforms.py, size_bytes: 7138, sha256: b1c0e9097bd99bc61200b321c97d3154fb962a88f34d7a4f5a7028ef0230fd45}
+      - {path: LICENSE, size_bytes: 11341, sha256: 56c6305bcec42b766e93e39d38cdce24f61588719afee085d86c0fa741c20a61}
+      - {path: model.safetensors, size_bytes: 2483290508, sha256: e1ce98fbbe92b6110f5ce54a6e3dcc80d045f0b85409c63fae2358eb36e00641}
+      - {path: modeling_mistral_contrastive.py, size_bytes: 26522, sha256: bfffb4d59837780fb2ba188c673549ba1bffa16d583c9e9a8692fd2d233457fe}
+      - {path: modules.json, size_bytes: 132, sha256: 186dcd16dbc5f9010cb7f41b972cfc0e3603f5677dc046ca74665b7101928db2}
+      - {path: preprocessor_config.json, size_bytes: 191, sha256: 045023a7b8ed56ffe6d284223e0fcaf8920076e4d4157f588fb154d8d6c24ab4}
+      - {path: processing_mistral_contrastive.py, size_bytes: 3112, sha256: 1cff7ac300e0499c9448411250bb31faf490aa928a900d37d9cc49a649f2f93e}
+      - {path: processor_config.json, size_bytes: 455, sha256: c82c4b5e15919f1aefed51ab8335e4644e115a6145e0679c63867ef996bdc912}
+      - {path: README.md, size_bytes: 16378, sha256: e01701492a51378ea3c88edd3ab8cdc184c64a97c961806487d8ac882763d1ef}
+      - {path: sentence_bert_config.json, size_bytes: 473, sha256: 4e0bf9e708013c171ec22e343fbf3804f1e6ad8ec93ee06c4bba942fa68ed181}
+      - {path: special_tokens_map.json, size_bytes: 20938, sha256: 519458cfd4f17687d907ac4b50d8e2fc7aef5dd3b8e92ff340988b96539264af}
+      - {path: tokenizer.json, size_bytes: 17078379, sha256: 4cf03ba7a9f5527b5fb6f948b14d683a17a12e152ff9c7195aef3964b2e98471}
+      - {path: tokenizer_config.json, size_bytes: 21040, sha256: a55e663ce45dd79e88cf0360c67d6c37735851b3b77b9cb149ee22615e80a98a}
+    output_dim: 1024
+    precision: bf16
+    batch_size: fit_from_bench
+    vram_gb: fit_from_bench
+    input: {resize: none, size: null, resample: null, mean: null, std: null}
   sscd-disc-mixup:                       # S2b copy descriptor (N002); TorchScript file from the authors, not Hugging Face
     adapter: torchscript_descriptor
     source: url                          # one pinned file; the token of model_store.download is never sent to it
@@ -322,7 +386,7 @@ model_store:                             # decision 122 (T-008): where model fil
     claim: {stale_s: design_required, poll_s: design_required, wait_timeout_s: design_required}   # several processes: the owner's heartbeat thread refreshes its claim and part every stale_s / 4, so a claim or part untouched for stale_s belongs to a dead or frozen owner and is taken over; a waiter looks every poll_s and refuses after wait_timeout_s (must exceed stale_s + poll_s)
 
 embedding:
-  main_model: {candidates: [siglip2-so400m, qwen3-vl-embedding-2b, qwen3-vl-embedding-8b, meta-clip-2-h14], chosen: fit_from_gt}   # experiment A4; `chosen` names a key of `models`
+  main_model: {candidates: [siglip2-so400m, qwen3-vl-embedding-2b, qwen3-vl-embedding-8b, meta-clip-2-h14, mistral-multimodal-embed-1b], chosen: fit_from_gt}   # experiment A4; `chosen` names a key of `models`
   concept_queries: [name, name_and_description]   # truncated to the text encoder's token limit (technical)
   query_pooling: mean                    # max (best of a concept's queries) or mean (their normalised mean); PROVISIONAL until the text-query bake-off of T-020 (experiment A4), PM decision pending user review
   query_instruction: null                # system prompt of the query side for qwen3vl_embedding_text (English advised by the model card); null = the model's default prompt, i.e. the raw concept text; must be null for siglip2_text; compared with the default in experiment A4 (T-020a)

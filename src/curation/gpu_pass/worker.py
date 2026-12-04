@@ -8,6 +8,7 @@ Messages to the parent (tuples): ("ready", worker), ("done", worker, ShardResult
 from __future__ import annotations
 
 import os
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -16,7 +17,8 @@ from curation.storage import Storage, StorageSettings
 from curation.storage.pool import converted_text
 
 from .adapters import AdapterFactory
-from .environment import pin_caches
+from .environment import CUDA_ORDER as CUDA_ORDER
+from .environment import pin_caches, set_cuda_device_order
 from .errors import ArtifactError, ModelContractError, ModelLoadError, VramBudgetExceeded
 from .host import ModelHost, pack_groups
 from .passes import PassSpec
@@ -26,9 +28,6 @@ from .shard import ShardProcessor
 
 # errors that every later shard would hit again: the worker reports them as fatal and exits
 FATAL_ERRORS = (ModelLoadError, ArtifactError, VramBudgetExceeded, ModelContractError)
-CUDA_ORDER = (
-    "PCI_BUS_ID"  # protocol-bound: makes CUDA device ids equal nvidia-smi's, which `runtime.gpus` uses
-)
 
 
 @dataclass(frozen=True)
@@ -46,6 +45,7 @@ class WorkerArgs:
     spec: PassSpec | None = None
     writer_session: str | None = None
     writer_fence: str | None = None
+    module_cache: str | None = None
 
 
 def device_string(args: WorkerArgs) -> str:
@@ -53,11 +53,20 @@ def device_string(args: WorkerArgs) -> str:
     return "cuda:0" if args.compute == "gpu" else "cpu"
 
 
+def pin_worker_caches(root: Path, cache_dir: str, module_cache: str | None) -> None:
+    if module_cache is None:
+        raise RuntimeError("run module cache was not provided")
+    pin_caches(root, cache_dir, modules=Path(module_cache))
+    os.environ["CURATION_MODULE_CACHE"] = module_cache
+    sys.dont_write_bytecode = True
+
+
 def process_entry(args: WorkerArgs, jobs: Any, results: Any) -> None:
     """Entry of a spawned process: pin the caches and the visible GPU BEFORE any library import, then work."""
-    pin_caches(Path(args.project_root), args.settings.cache_dir)
+    root = Path(args.project_root)
+    pin_worker_caches(root, args.settings.cache_dir, args.module_cache)
     if args.compute == "gpu" and args.device_index is not None:
-        os.environ["CUDA_DEVICE_ORDER"] = CUDA_ORDER
+        set_cuda_device_order()
         os.environ["CUDA_VISIBLE_DEVICES"] = str(args.device_index)
     worker_main(args, jobs, results)
 

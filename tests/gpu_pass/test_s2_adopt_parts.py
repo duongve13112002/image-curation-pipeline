@@ -84,6 +84,12 @@ def test_a_changed_input_preprocessing_is_model_identity(tmp_path: Path) -> None
     assert changed(s, other) == {f"model.{s.slots[0].slot}"}
 
 
+def test_pixel_limit_change_cannot_be_adopted_as_config_only(tmp_path: Path) -> None:
+    s = _base(tmp_path)
+    other = dataclasses.replace(s, max_image_pixels=s.max_image_pixels + 1)
+    assert changed(s, other) == {"format.integrity.max_image_pixels"}
+
+
 def test_a_changed_model_id_is_model_identity(tmp_path: Path) -> None:
     s = _base(tmp_path)
     other = _replace_model(s, 0, model_id=s.slots[0].model.model_id + "-b")

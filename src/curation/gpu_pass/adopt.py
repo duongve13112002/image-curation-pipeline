@@ -30,7 +30,7 @@ def hash_parts(
     `code` is the code version of the pass: None reads `stagehash.CODE_VERSION` at call time, as before the parameter
     existed; the late pass of lazy mode passes its own (`gpu_pass/passes.py`)."""
     gate: dict[str, Any] = {}
-    identity: dict[str, Any] = {}
+    identity: dict[str, Any] = {f"{FORMAT_PREFIX}integrity.max_image_pixels": settings.max_image_pixels}
     for s in settings.slots:
         identity[f"{MODEL_PREFIX}{s.slot}"] = {"model": s.model.model_id, "identity": s.model.identity()}
         base = f"{FORMAT_PREFIX}gpu_pass.heads.{s.slot}"

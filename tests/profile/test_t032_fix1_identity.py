@@ -62,7 +62,7 @@ E2E_STAGE = "sha256:d5d8d5ca404935329e45e4099962f6093d1259a2146a37eecee270c9cb5b
 # T-AF-15 and T-AF-19 (merged): the S4 and confirmation reservation keys change the full profile identity, not S8's.
 # T-AF-02 (merged): the operational key `storage.claim_lease_s` (`reads.UNHASHED_CLOCKS`) moves the whole-profile hash only.
 # T-AF-08 (merged on top of T-AF-02): changed example profile values.
-E2E_CONFIG = "sha256:9cc318a2773a756712f63ff10ac2473defd74253eed9706a7c41962a57dc376b"
+E2E_CONFIG = "sha256:85f771fd8711d26b19214266e37e0b514c12ef1a4992992c3c8aea42b2dfefdc"
 
 
 def _load(name: str) -> Config:

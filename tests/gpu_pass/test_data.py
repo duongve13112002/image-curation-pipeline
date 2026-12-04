@@ -22,6 +22,7 @@ from curation.gpu_pass.preprocess import decode_thumbnail, prepare
 from curation.gpu_pass.settings import InputSpec
 from curation.gpu_pass.shard import Prefetcher
 from gp_helpers import settings_of
+from stage_helpers import MAX_IMAGE_PIXELS
 
 
 def _image(w: int, h: int, color: tuple[int, int, int] = (10, 100, 200)) -> Image.Image:
@@ -138,7 +139,7 @@ def test_the_prefetcher_yields_chunks_in_order_and_marks_an_undecodable_thumbnai
     models = settings_of(root).models()[:2]
     items = [(f"sha256:{i}", _jpeg(10 * i)) for i in range(5)]
     items[3] = ("sha256:3", b"damaged")
-    with Prefetcher(items, models, 2, 2, 2, teardown_s=5.0) as chunks:
+    with Prefetcher(items, models, 2, 2, 2, teardown_s=5.0, max_pixels=MAX_IMAGE_PIXELS) as chunks:
         got = list(chunks)
     assert [c.ids for c in got] == [["sha256:0", "sha256:1"], ["sha256:2", "sha256:3"], ["sha256:4"]]
     for chunk in got:
@@ -153,7 +154,7 @@ def test_the_prefetcher_yields_chunks_in_order_and_marks_an_undecodable_thumbnai
 def test_leaving_the_prefetcher_early_stops_its_thread(root: Path) -> None:
     models = settings_of(root).models()[:1]
     items = [(f"sha256:{i}", _jpeg(i)) for i in range(40)]
-    prefetcher = Prefetcher(items, models, 2, 2, 1, teardown_s=5.0)
+    prefetcher = Prefetcher(items, models, 2, 2, 1, teardown_s=5.0, max_pixels=MAX_IMAGE_PIXELS)
     with prefetcher as chunks:
         first = next(iter(chunks))  # the consumer stops after one chunk
         assert first.ids == ["sha256:0", "sha256:1"]

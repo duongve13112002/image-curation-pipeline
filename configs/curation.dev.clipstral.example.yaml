@@ -1,0 +1,15 @@
+# A4 candidate only; resource values remain unmeasured smoke values.
+schema_version: 1
+extends: curation.dev.example.yaml
+status: template
+purpose: smoke
+
+embedding:
+  main_model: {chosen: mistral-multimodal-embed-1b}
+  concept_queries: [name_and_description]
+  query_pooling: max
+  query_instruction: null
+
+concepts:
+  text_model: mistral-multimodal-embed-1b-text
+  query_text: {lowercase: false}

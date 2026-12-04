@@ -273,7 +273,7 @@ def _model_entry() -> Obj:
     load, and everything the loader needs. The values that come from the model's own files are artifact-bound and
     stay `pin_required` until the downloaded artifact is read."""
     return obj(
-        _optional=("metric", "output_dim", "onnx", "postprocess"),
+        _optional=("metric", "output_dim", "onnx", "postprocess", "platform", "licence"),
         adapter=enum(*GPU_ADAPTERS),
         # where a missing file is downloaded from (decision 122): `huggingface` = `repository` is a hub repository id,
         # `url` = `repository` is the one pinned file URL (a single-file model)
@@ -283,6 +283,8 @@ def _model_entry() -> Obj:
         path=Str(kind="project_dir", nullable=True),
         repository=text(PIN),
         revision=text(PIN),
+        platform=names(text()),
+        licence=text(),
         files=ListOf(
             item=obj(
                 path=Str(
@@ -307,12 +309,16 @@ def _model_entry() -> Obj:
                 "limit_type",
                 "max_side_limit",
                 "channel_order",
+                "mistral_transform",
+                "mistral_size",
             ),
             resize=enum(*GPU_RESIZES),
             size=integer(PIN, min=1, nullable=True),  # square side after resize; null for resize none
-            resample=text(),  # a name of PIL.Image.Resampling, checked by the stage
+            resample=text(nullable=True),  # checked by the stage; text-only Mistral has no image resampler
             mean=_triple(),
             std=_triple(),
+            mistral_transform=enum("keep_ratio", "squash", "center_crop"),
+            mistral_size=integer(min=1),
             # T-020a: only the qwen3vl_embedding_* adapters (rules.py `prompted_input_keys`): the pixel budget of the
             # model's dynamic-resolution processor, and the system prompt that wraps every input (the model card's own)
             max_pixels=integer(PIN, min=1),

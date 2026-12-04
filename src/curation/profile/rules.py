@@ -619,6 +619,42 @@ def _prompted_input(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
                 )
 
 
+@rule("mistral_input_keys", "Mistral vision preprocessing keys are required only for its image adapter")
+def _mistral_input(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
+    registry = g(v, "models")
+    if not isinstance(registry, dict):
+        return
+    for name, entry in registry.items():
+        inp = entry.get("input") if isinstance(entry, dict) else None
+        if not isinstance(inp, dict) or not isinstance(entry.get("adapter"), str):
+            continue
+        needs = entry["adapter"] == "mistral_embedding_vision"
+        if entry["adapter"] in ("mistral_embedding_vision", "mistral_embedding_text"):
+            for key, expected in (("resize", "none"), ("mean", None), ("std", None)):
+                if inp.get(key) != expected:
+                    _err(ctx, "cross", f"models.{name}.input.{key}", f"Mistral needs {expected!r}")
+            for key in ("platform", "licence"):
+                if not entry.get(key):
+                    _err(ctx, "cross", f"models.{name}.{key}", f"the adapter {entry['adapter']} needs it")
+        for key in ("mistral_transform", "mistral_size"):
+            if needs and inp.get(key) is None:
+                _err(ctx, "cross", f"models.{name}.input.{key}", f"the adapter {entry['adapter']} needs it")
+            if not needs and key in inp:
+                _err(
+                    ctx,
+                    "cross",
+                    f"models.{name}.input.{key}",
+                    f"the adapter {entry['adapter']} takes no {key}",
+                )
+        resample = inp.get("resample")
+        if needs and resample not in ("CV2_AREA", "BICUBIC"):
+            _err(ctx, "cross", f"models.{name}.input.resample", "Mistral vision needs CV2_AREA or BICUBIC")
+        if entry["adapter"] == "mistral_embedding_text" and resample is not None:
+            _err(ctx, "cross", f"models.{name}.input.resample", "Mistral text needs null")
+        if entry["adapter"] != "mistral_embedding_text" and not needs and resample is None:
+            _err(ctx, "cross", f"models.{name}.input.resample", "the adapter needs a resampler")
+
+
 @rule("router_bands", "router.absent_p_max is below router.present_p_min (the bands must not overlap)")
 def _bands(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
     lo, hi = g(v, "router.absent_p_max"), g(v, "router.present_p_min")
