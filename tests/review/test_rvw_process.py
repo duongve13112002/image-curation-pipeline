@@ -375,7 +375,9 @@ def test_a_posix_child_survives_an_abruptly_dead_launcher_and_the_next_run_stops
     child = 0
     try:
         text = wait_for(pidfile).split()
-        child, created = int(text[0]), float(text[1])
+        # the recorded identity is a float on Windows and `linux:<boot_id>:<ticks>` on Linux (T-AF-13, N230)
+        child = int(text[0])
+        created: process.Identity = text[1] if text[1].startswith("linux:") else float(text[1])
         launcher.kill()
         launcher.wait(timeout=30)
         assert process_start(child) is not None  # the residual: nothing watched the launcher
