@@ -7,11 +7,28 @@ interval, chosen value; decision 71) and the dev-only overlay `configs/curation.
 a stage, or a network call. The values that need silver labels are a later piece (T-022a piece 2).
 """
 
+from typing import TYPE_CHECKING, Any
+
 from .errors import FitConfigError, FitError, FitInputError
 from .intervals import interval, z_of
 from .result import FitResult, Metric
-from .run import RunReport, run_experiments, run_fit
 from .settings import FitSettings
+
+if TYPE_CHECKING:
+    from .run import RunReport, run_experiments, run_fit
+
+
+def __getattr__(name: str) -> Any:
+    if name in {"RunReport", "run_experiments", "run_fit"}:
+        from . import run
+
+        return getattr(run, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))
+
 
 __all__ = [
     "FitConfigError",
