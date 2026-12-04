@@ -42,3 +42,4 @@ S43 | Server to capacity: no serial requests or stage barriers; decode once; bac
 S44 | Models: never add, drop, switch or turn off a pipeline model, or pick its tier, without asking | decision 306 | remembered only
 S45 | Numbers or nothing: every claim, decision, report and brief cites measured numbers and source (record path, command output), else `unmeasured` + a planned measurement | decision 424 | remembered only
 S46 | Next tasks: `.tmp/pm-state/next-tasks.md` lists each with owner and a `Get-Date` deadline; update every wake and task change; tell the user | decision 649 | remembered only
+S47 | Next tasks is a ranked queue worked top-down; finish each task in one go (build, review, one fix round, PM run, merge, push), never parked waiting for others; fast but never lower quality, never dodge or defer a hard item | decision 702 | remembered only
