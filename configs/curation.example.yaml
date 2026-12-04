@@ -503,7 +503,7 @@ dedup:
     exact_below_occurrences: fit_from_bench
     block_rows: fit_from_bench           # query rows per block = shard of the pairs phase
     hash_chunks: fit_from_bench          # multi-index hashing substrings (exact for any value, N134)
-    index: {factory: design_required, nprobe: fit_from_bench, train_rows: fit_from_bench, gpu_layout: replicate}   # FAISS index_factory string, probes, training rows; gpu_layout (needed when compute is gpu, ignored on cpu): replicate = a full copy per GPU, shard = the vectors split over the GPUs; refused when the estimated index per GPU exceeds the S4 reservation
+    index: {factory: design_required, nprobe: fit_from_bench, train_rows: fit_from_bench, gpu_layout: replicate, gpu_scratch_gb: deploy_required}   # scratch per device is included in the S4 reservation
     recall_probe: {queries: 256, seed: 0}   # sampled queries re-run exactly to measure the approximate recall; 0 queries = off (example values, not measured)
     max_resident_gb: deploy_required     # RAM for the fp16 descriptor matrix (1 GB per million); a larger corpus is refused
   near_dup: {phash_hamming_max: fit_from_audit, sscd_cosine_min: fit_from_audit, start: {phash_hamming_max: 16, sscd_cosine_min: 0.86}}   # `start` = N001 evidence AND the search envelope of S4; the fitted values (A7) must lie inside it

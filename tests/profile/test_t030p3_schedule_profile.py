@@ -59,11 +59,12 @@ PINNED = {
 # T-AF-15: the explicit S4 reservation changes each full profile identity (decision 681).
 # T-AF-02: `storage.claim_lease_s` is an operational clock (`reads.UNHASHED_CLOCKS`): it moves these whole-profile
 # hashes only, never a stage hash. T-AF-08 (merged on top): representative priority and doubt actions move all four.
+# T-AF-25: gpu_scratch_gb enters the full profile identity; removing it restores each previous pin.
 WITH_CLOCKS = {
-    "configs/curation.example.yaml": "sha256:8deec6dc7f897d9b5583debfc316647b2a71cc7d7a9c80b837e6933684c9dd9f",
-    "configs/curation.dev.example.yaml": "sha256:28f1ccd93f65e9ae6e1c2aa15d647b336f1118f2981ae4581a3d1bd99ecc3cd5",
-    "configs/curation.server.proposal.yaml": "sha256:7eab99da460ca79b19cf47a763940b6d8053335b65a955796fd15d3ab3ba2f21",
-    "configs/curation.dev.e2elarge.yaml": "sha256:85f771fd8711d26b19214266e37e0b514c12ef1a4992992c3c8aea42b2dfefdc",
+    "configs/curation.example.yaml": "sha256:de797f5620c0db06ce1f07c3729a2fd19637b51c5c0567d22665473d471b7424",
+    "configs/curation.dev.example.yaml": "sha256:e68e6afb564aa966a62ad22b05a3e559ed7d50297d5c4991a52f1d8274e6d7c1",
+    "configs/curation.server.proposal.yaml": "sha256:f089210d80686bdb0068558b099236554c62fe925470e11b2fc4a4bb12485027",
+    "configs/curation.dev.e2elarge.yaml": "sha256:8bac075f6bb1ca5e701c1acfa8dd142b5bf8942c6e407eb28e3a5079c62849e7",
 }
 GPU_LIFECYCLE = (("gpu_pass",), ("concepts", "run"))  # T-GPUSTART: blocks holding the two new keys each
 # T-032: the keys added after 4abaf2a; with the probe off none of them reaches a hash
@@ -125,6 +126,7 @@ def test_a_shipped_profile_is_eager_and_keeps_its_hash(name: str) -> None:
     legacy["embedding"]["main_model"]["candidates"].remove("mistral-multimodal-embed-1b")
     # Decision 681 added this after the legacy pins.
     del legacy["dedup"]["candidate_search"]["vram_reservation_gb"]
+    del legacy["dedup"]["candidate_search"]["index"]["gpu_scratch_gb"]
     del legacy["runtime"]["teardown_timeout_s"], legacy["storage"]["map_timeout_s"]
     del legacy["storage"]["claim_lease_s"]
     for block in GPU_LIFECYCLE:

@@ -62,7 +62,8 @@ E2E_STAGE = "sha256:d5d8d5ca404935329e45e4099962f6093d1259a2146a37eecee270c9cb5b
 # T-AF-15 and T-AF-19 (merged): the S4 and confirmation reservation keys change the full profile identity, not S8's.
 # T-AF-02 (merged): the operational key `storage.claim_lease_s` (`reads.UNHASHED_CLOCKS`) moves the whole-profile hash only.
 # T-AF-08 (merged on top of T-AF-02): changed example profile values.
-E2E_CONFIG = "sha256:85f771fd8711d26b19214266e37e0b514c12ef1a4992992c3c8aea42b2dfefdc"
+# T-AF-25: gpu_scratch_gb changes the profile identity, not the S8 identity.
+E2E_CONFIG = "sha256:8bac075f6bb1ca5e701c1acfa8dd142b5bf8942c6e407eb28e3a5079c62849e7"
 
 
 def _load(name: str) -> Config:

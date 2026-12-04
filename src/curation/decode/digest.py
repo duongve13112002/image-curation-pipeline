@@ -20,6 +20,20 @@ def _put(h: Any, value: Any) -> None:
     h.update(raw)
 
 
+def _put_many(h: Any, values: list[Any]) -> None:
+    """Serialize one batch in C, retaining the v1 length-prefixed scalar encoding."""
+    prepared = [{"bytes": v.hex()} if isinstance(v, bytes) else v for v in values]
+    encoded = json.dumps(prepared, ensure_ascii=True, separators=(",", ":"))
+    raw = memoryview(encoded.encode("ascii"))
+    decoder = json.JSONDecoder()
+    start = 1
+    for _ in values:
+        _, end = decoder.raw_decode(encoded, start)
+        h.update((end - start).to_bytes(8, "big"))
+        h.update(raw[start:end])
+        start = end + 1
+
+
 def _current(store: Storage, state: ShardState) -> None:
     if store.read_state(state.stage, state.shard) != state:
         raise IndexStale(f"decode shard {state.shard} changed while its inputs were read")
@@ -39,9 +53,9 @@ def projected_digest(
     tar_names: set[str] = set()
     with store.open_parquet(state, entries[name].key) as pf:
         for batch in pf.iter_batches(columns=list(columns)):
-            for row in batch.to_pylist():
-                for column in columns:
-                    _put(h, row[column])
+            rows = batch.to_pylist()
+            _put_many(h, [row[column] for row in rows for column in columns])
+            for row in rows:
                 if thumbnails:
                     ref = row["thumb_shard"]
                     if not isinstance(ref, str):

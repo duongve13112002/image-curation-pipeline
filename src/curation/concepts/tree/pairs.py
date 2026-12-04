@@ -31,14 +31,14 @@ def canonical_pairs(vectors: F32, ids: I64, stage_hash: str, chunk_rows: int) ->
     rows, cols, ranks = rows[keep], cols[keep], ranks[keep]
     lo, hi = np.minimum(rows, cols), np.maximum(rows, cols)
     from_lower = rows == lo  # the finder is the lower ordinal: it is `a`, and it ranked `b`
-    key = lo * n + hi  # sorts like (a, b)
-    unique, inverse = np.unique(key, return_inverse=True)
+    key = np.column_stack((lo, hi))
+    unique, inverse = np.unique(key, axis=0, return_inverse=True)
     m = len(unique)
     rank_a = np.zeros(m, dtype=np.int32)
     rank_b = np.zeros(m, dtype=np.int32)  # 0: not found from that side
     rank_a[inverse[from_lower]] = ranks[from_lower]
     rank_b[inverse[~from_lower]] = ranks[~from_lower]
-    a, b = unique // max(n, 1), unique % max(n, 1)
+    a, b = unique[:, 0], unique[:, 1]
     cosine = np.empty(m, dtype=np.float32)
     step = max(1, chunk_rows)
     for start in range(0, m, step):

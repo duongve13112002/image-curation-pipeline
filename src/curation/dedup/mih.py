@@ -203,7 +203,7 @@ class MultiIndexHash:
         self, ids: I64, tables: list[tuple[int, U64]], radius: int, only_greater: bool
     ) -> tuple[I64, I64, I64]:
         """Every verified pair of the queries `ids`, each pair once (several tables find the same pair)."""
-        found = np.zeros(0, dtype=np.int64)  # pair keys a * n + b, sorted and unique
+        found = np.zeros((0, 2), dtype=np.int64)
         for z, masks in tables:
             lo, hi = self._ranges(z, ids, masks)
             a, b = self._expand(ids, lo, hi, z)
@@ -213,8 +213,8 @@ class MultiIndexHash:
             a, b = a[keep], b[keep]
             if a.size:
                 near = hamming(self.codes[a], self.codes[b]) <= radius
-                found = np.unique(np.concatenate([found, a[near] * self.n + b[near]]))
-        a_out, b_out = found // self.n, found % self.n
+                found = np.unique(np.concatenate((found, np.column_stack((a[near], b[near])))), axis=0)
+        a_out, b_out = found[:, 0], found[:, 1]
         return a_out, b_out, hamming(self.codes[a_out], self.codes[b_out])
 
     def _expand(self, ids: I64, lo: I64, hi: I64, z: int) -> tuple[I64, I64]:

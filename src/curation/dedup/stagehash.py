@@ -12,7 +12,7 @@ from typing import Any
 
 from .settings import DedupSettings
 
-CODE_VERSION = "dedup.v2"  # bump when a table layout, an edge rule or the guard changes: it enters every hash
+CODE_VERSION = "dedup.v3"  # artifact-bound: overflow-safe pair identity invalidates old shards
 # artifact-bound: the revision of the crop-copy rule (T-CROP, decision 213). It enters a hash only while the option is on,
 # so every hash of the default-off path is what it was before the option existed (a shared CODE_VERSION bump would stale
 # every committed S4 state of every run); advance it when the crop edge rule or its pairs column changes.

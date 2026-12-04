@@ -101,7 +101,7 @@ dedup:
   # T-011b (PM decision pending user review): the Windows dev machine has no faiss GPU wheel (N155), so its environment
   # (requirements-gpu.txt on win32 installs faiss-cpu) runs the S4 index on the CPU. `compute` is one key for both engines,
   # so the exact search below exact_below_occurrences is numpy here, not torch on the GPU (docs/implementation-notes.md).
-  candidate_search: {compute: cpu, vram_reservation_gb: 7}  # matches the device budget until measured (decision 681)
+  candidate_search: {compute: cpu, vram_reservation_gb: 7, index: {gpu_scratch_gb: 1}}  # scratch example; ignored on CPU
 
 review:
   # The separate user verdict folder is inherited from review.user_path.folder in curation.example.yaml.

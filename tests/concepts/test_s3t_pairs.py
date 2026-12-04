@@ -3,6 +3,8 @@ cosine, and the orientation rule (the inversion of `child`)."""
 
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
 import pytest
 from hypothesis import given
@@ -14,6 +16,32 @@ from curation.concepts.tree.neighbors import NO_NODE, exact_neighbors
 from curation.concepts.tree.pairs import canonical_pairs
 from curation.concepts.tree.relations import INVERSE
 from s3t_helpers import RELATIONS
+
+
+def test_sparse_large_concept_pairs_do_not_pack_ordinals(monkeypatch: pytest.MonkeyPatch) -> None:
+    class SparseIds:
+        shape = (5_000_000_000, 1)
+
+        def reshape(self, unused: int) -> Any:
+            return np.array([2_000_000_001, 2_000_000_000], dtype=np.int64)
+
+    class SparseVectors:
+        def __getitem__(self, indexes: Any) -> Any:
+            return np.ones((len(indexes), 1), dtype=np.float32)
+
+    original_arange = np.arange
+    monkeypatch.setattr(
+        np,
+        "arange",
+        lambda *a, **kw: (
+            np.array([2_000_000_000, 2_000_000_001]) if a[0] == 5_000_000_000 else original_arange(*a, **kw)
+        ),
+    )
+    monkeypatch.setattr(np, "tile", lambda *a: np.array([1, 1], dtype=np.int32))
+    result = canonical_pairs(SparseVectors(), SparseIds(), "test", 10).to_pydict()  # type: ignore[arg-type]
+    assert result["a"] == [2_000_000_000]
+    assert result["b"] == [2_000_000_001]
+    assert result["rank_a"] == [1] and result["rank_b"] == [1]
 
 
 def test_a_pair_found_from_both_sides_is_one_row_with_both_ranks() -> None:

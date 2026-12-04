@@ -12,7 +12,6 @@ import math
 
 import numpy as np
 import pyarrow as pa
-from pyarrow import compute as pc
 
 from curation.storage import ShardState, Storage
 from curation.storage.keys import shard_id_for
@@ -76,9 +75,8 @@ def read_audit(store: Storage, settings: DedupSettings) -> pa.Table:
     columns = AUDIT_COLUMNS_CROP if settings.crop_enabled else AUDIT_COLUMNS
     if pairs is None or pairs.num_rows == 0:
         return pa.table({name: pa.array([], type=_type(nodes, name)) for name in columns})
-    n = max(nodes_total, 1)
-    key = pc.add(pc.multiply(pairs["a"], n), pairs["b"]).to_numpy()
-    unique, first, inverse = np.unique(key, return_index=True, return_inverse=True)
+    key = np.column_stack((pairs["a"].to_numpy(), pairs["b"].to_numpy()))
+    unique, first, inverse = np.unique(key, axis=0, return_index=True, return_inverse=True)
     via = np.zeros(len(unique), dtype=np.int8)
     np.bitwise_or.at(
         via, inverse, pairs["via"].to_numpy()

@@ -1126,9 +1126,12 @@
             "index": {
               "type": "object",
               "additionalProperties": false,
-              "required": ["factory", "nprobe", "train_rows"],
+              "required": ["factory", "gpu_scratch_gb", "nprobe", "train_rows"],
               "properties": {
                 "factory": {"anyOf": [{"type": "string", "minLength": 1}, {"enum": ["design_required"]}]},
+                "gpu_scratch_gb": {
+                  "anyOf": [{"type": "number", "minimum": 9.313225746154785e-10}, {"enum": ["deploy_required"]}]
+                },
                 "nprobe": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["fit_from_bench"]}]},
                 "train_rows": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["fit_from_bench"]}]},
                 "gpu_layout": {"enum": ["replicate", "shard"]}

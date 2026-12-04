@@ -228,11 +228,17 @@ class FaissIndex:
             index.train(corpus.centered(sample))
         for lo in range(0, len(space), settings.block_rows):
             index.add(corpus.centered(space[lo : lo + settings.block_rows]))
+        self.gpu_resources: list[Any] = []
         if gpu_ids is not None:
             options = faiss.GpuMultipleClonerOptions()
             options.shard = settings.gpu_layout == "shard"
             try:
-                index = faiss.index_cpu_to_gpus_list(index, co=options, gpus=gpu_ids)
+                self.gpu_resources = [faiss.StandardGpuResources() for _ in gpu_ids]
+                for resource in self.gpu_resources:
+                    resource.setTempMemory(int(settings.gpu_scratch_gb * GIB))
+                index = faiss.index_cpu_to_gpu_multiple_py(
+                    self.gpu_resources, index, co=options, gpus=gpu_ids
+                )
             except RuntimeError as exc:
                 # review F4: only the clone knows whether this factory has a GPU implementation (a probe clone of the
                 # untrained index is unverified on the real library, N156), so this refusal comes after train and add
@@ -248,7 +254,8 @@ class FaissIndex:
     def _gpu_plan(faiss: Any, index: Any, n_vectors: int, settings: DedupSettings) -> list[int]:
         """The device ids to use, or a refusal (no silent CPU fallback)."""
         _ensure_cuda_order(settings)
-        if not hasattr(faiss, "index_cpu_to_gpus_list") or not faiss.get_num_gpus():
+        required = ("index_cpu_to_gpu_multiple_py", "StandardGpuResources", "GpuMultipleClonerOptions")
+        if any(not hasattr(faiss, name) for name in required) or not faiss.get_num_gpus():
             raise DedupConfigError(
                 "dedup.candidate_search.compute is gpu but the installed faiss has no GPU support "
                 "(faiss-cpu, or no visible device); install the GPU build (Linux x86_64 `faiss-gpu`, "
@@ -269,10 +276,11 @@ class FaissIndex:
         need = estimate_gpu_index_bytes(
             n_vectors, faiss.extract_index_ivf(index).code_size, len(ids), settings.gpu_layout
         )
+        need += int(settings.gpu_scratch_gb * GIB)
         if need > settings.vram_reservation_gb * GIB:
             raise DedupConfigError(
                 f"the estimated GPU index ({need / GIB:.2f} GiB per device for {n_vectors} vectors, layout "
-                f"{settings.gpu_layout}, {len(ids)} device(s); an estimate that excludes the library's scratch memory) "
+                f"{settings.gpu_layout}, {len(ids)} device(s); includes configured scratch but excludes the coarse quantizer) "
                 f"exceeds dedup.candidate_search.vram_reservation_gb ({settings.vram_reservation_gb}): use shard with more GPUs, a compressed "
                 "factory, or a larger budget"
             )

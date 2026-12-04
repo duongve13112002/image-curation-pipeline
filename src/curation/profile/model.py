@@ -979,6 +979,7 @@ def build_profile_spec() -> Obj:
                         "gpu_layout",
                     ),  # required when compute is gpu (rules.py `dedup_search_limits`), unused on cpu
                     factory=text(DES),  # FAISS index_factory string, for example an IVF form
+                    gpu_scratch_gb=number(DEP, min=1 / (1 << 30)),  # at least one byte
                     nprobe=integer(FB, min=1),
                     train_rows=integer(FB, min=1),  # rows the index is trained on
                     gpu_layout=enum(

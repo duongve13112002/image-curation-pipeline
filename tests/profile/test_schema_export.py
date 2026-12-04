@@ -37,6 +37,19 @@ def validator(name: str) -> Draft202012Validator:
     return Draft202012Validator(_load(name), registry=registry)
 
 
+def test_gpu_scratch_profile_schema_override_and_refusal(root: Path, ready: dict[str, Any]) -> None:
+    index = ready["dedup"]["candidate_search"]["index"]
+    index["gpu_scratch_gb"] = 0.125
+    assert not problems_of(root, ready)
+    assert validator("profile.v0").is_valid(ready)
+    index["gpu_scratch_gb"] = 0
+    assert problems_of(root, ready)
+    assert not validator("profile.v0").is_valid(ready)
+    del index["gpu_scratch_gb"]
+    assert problems_of(root, ready)
+    assert not validator("profile.v0").is_valid(ready)
+
+
 def test_metadata_invalid_export_flag_override_and_unknown_refusal(root: Path, ready: dict[str, Any]) -> None:
     ready["export"]["remove"]["flags"] = ["metadata_invalid"]
     assert not problems_of(root, ready)

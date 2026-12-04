@@ -34,8 +34,9 @@ RUN_ID = "pin-run"
 # `embedding_model` and canonical `sha256`; `probe_overlay.yaml` emits the anchor-free `fitted` provenance block
 # and evidence sha256 header. `PIN_CALIBRATOR_POSIX`, `PIN_CONFIG_HASH`, and `PIN_STAGE_INPUTS` did not move.
 # Clipstral (890d6ed1) adds profile model entries; T-AF-18 binds the report to that profile hash.
-PIN_FIT_JSON = "sha256:ca20ea053ad5a3cf7b9b7aed619382cf2c69bb0a54b7cd5d21708ecaac56de02"
-PIN_OVERLAY = "sha256:3bd70dfb62c151766a8ff5fef3f51d8d964bb433d4dae79e02591c0610fc51d3"
+# T-AF-25: gpu_scratch_gb moves the profile hash embedded in the fit report and overlay.
+PIN_FIT_JSON = "sha256:3a0396889a4103b7b751fd1be396d9627267fe87de45b79626c7a55e79c52cfd"
+PIN_OVERLAY = "sha256:5339579e4aed57409fd0d4537a0fd6988295f76403eba4aabdd9cfd10e142d00"
 PIN_CALIBRATOR_POSIX = "sha256:602fbad4f7b333bb1b8149b15e0e7dc99ddc535ac587a088f67132b8b62b32ad"
 # re-measured after the merge of main `6e04c563`. The d000ed3a values were `04a9de4c...` and `e84a893b...`. The same
 # probe-on profile with main's identity changes undone (T-VLMCAL keys removed, decision 480 credential name restored)
@@ -51,10 +52,10 @@ PIN_CALIBRATOR_POSIX = "sha256:602fbad4f7b333bb1b8149b15e0e7dc99ddc535ac587a088f
 # T-AF-02 (merged on top of T-AF-10): `storage.claim_lease_s` (an unhashed operational clock) moves the whole-profile
 # hash only; PIN_STAGE_INPUTS did not move.
 # T-AF-08 (merged on top of T-AF-02): the example doubt action and representative priority move both identities.
-PIN_CONFIG_HASH = "sha256:3f50b3257630d30e66036c8acdacc24d3ea0f136129c6d9a7736fee3f844dbd4"
+PIN_CONFIG_HASH = "sha256:a84d28c07ad7af380d19177d4639e0f7620ab64b141d3b7030852300997800e7"
 # T-AF-06: disabled context generator inputs no longer belong to S3.
 PIN_STAGE_INPUTS = (
-    "sha256:4e3346521385d970a7a0ef406bfc8ee0078a55d4d3f8962895813d59dd0c8dc3"  # T-AF-14 S2 pixel limit
+    "sha256:ceac7ee9879cfdbb73aeed1246efd70f3c5796d89ca49732aabeb8769761aa82"  # T-AF-25 S4 scratch
 )
 
 

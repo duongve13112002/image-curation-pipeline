@@ -56,7 +56,6 @@ def compute_block(
     searcher: Searcher | None,
     settings: DedupSettings,
 ) -> PairBlock:
-    n = corpus.n
     budget = settings.block_rows * settings.block_rows  # the working-set unit of one block
     # Both directions: a per-query cap must see every neighbour of the query, so a pair is reached from each end and
     # stored once as (min, max). A query with more than `hash_k` neighbours keeps its nearest `hash_k` (ties: smaller
@@ -96,14 +95,14 @@ def compute_block(
             },
             sem_cos=np.zeros(0, dtype=np.float32) if settings.crop_enabled else None,
         )
-    key = np.concatenate([ha * n + hb, ea * n + eb])
+    key = np.column_stack((np.concatenate((ha, ea)), np.concatenate((hb, eb))))
     via = np.concatenate(
         [np.full(len(ha), VIA_HASH, dtype=np.int8), np.full(len(ea), VIA_EMBEDDING, dtype=np.int8)]
     )
-    unique, inverse = np.unique(key, return_inverse=True)
+    unique, inverse = np.unique(key, axis=0, return_inverse=True)
     merged = np.zeros(len(unique), dtype=np.int8)
     np.bitwise_or.at(merged, inverse, via)
-    a, b = unique // n, unique % n
+    a, b = unique[:, 0], unique[:, 1]
     return PairBlock(
         a,
         b,

@@ -33,8 +33,8 @@ from pathlib import Path
 from typing import Protocol
 
 from curation import cancel
-from curation.storage.pool import converted_failure
-from curation.teardown import _is, _type_name, copy_diagnostic, is_interrupt, terminal_in
+from curation.storage.pool import BoundedPool, converted_failure
+from curation.teardown import _is, _type_name, copy_diagnostic, first_terminal, is_interrupt, terminal_in
 
 from .analyse import Analysis, analyse, configure_process, scoped_process, unknown_facts
 from .frames import StartFailure
@@ -118,9 +118,16 @@ def _settle(
 
 
 class _Answer(Future[Analysis]):
+    def __init__(self, dispatch: Callable[[Callable[[], object]], None] | None = None) -> None:
+        super().__init__()
+        self._dispatch = dispatch
+
     def add_done_callback(self, fn: Callable[[Future[Analysis]], object]) -> None:
         def schedule(future: Future[Analysis]) -> None:
-            _thread.start_new_thread(fn, (future,))
+            if self._dispatch is None:
+                fn(future)
+            else:
+                self._dispatch(lambda: fn(future))
 
         super().add_done_callback(schedule)
 
@@ -161,6 +168,12 @@ class DecodePool:
         self._folder = scratch / "decode-frames"
         self._n = workers or settings.cpu_workers
         self._interval = settings.teardown_timeout_s
+        self._callbacks = BoundedPool(
+            self._n, "decode-callback", map_timeout_s=self._interval, teardown_timeout_s=self._interval
+        )
+        self._callback_condition = cancel.publications
+        self._callback_pending = 0
+        self._callbacks_closed = False
         self._workers: list[Generation] = []
         self._history: list[Generation] = []
         self._retry: deque[_Task] = deque()
@@ -202,7 +215,7 @@ class DecodePool:
         return g
 
     def submit(self, data: bytes) -> Future[Analysis]:
-        future = _Answer()
+        future = _Answer(self._dispatch_callback)
         with cancel.publications:
             if self._closed or self._failed is not None:
                 future.set_exception(
@@ -262,7 +275,64 @@ class DecodePool:
                 end.kill_error if end else "",
             )
 
+    def _dispatch_callback(self, fn: Callable[[], object]) -> None:
+        with self._callback_condition:
+            if self._callbacks_closed:
+                inline = True
+            else:
+                inline = False
+                self._callback_pending += 1
+
+                def call() -> object:
+                    try:
+                        return fn()
+                    finally:
+                        with self._callback_condition:
+                            self._callback_pending -= 1
+                            self._callback_condition.notify_all()
+
+                try:
+                    self._callbacks.submit(call)
+                except BaseException:
+                    self._callback_pending -= 1
+                    raise
+        if inline:
+            fn()
+
     def close(self) -> None:
+        worker_error: BaseException | None = None
+        try:
+            self._close_workers()
+        except BaseException as exc:
+            worker_error = exc
+        try:
+            self._close_callbacks()
+        except BaseException as exc:
+            if worker_error is not None:
+                raise first_terminal(worker_error, exc)  # noqa: B904  ranking retains the secondary diagnostic
+            raise
+        if worker_error is not None:
+            raise worker_error
+
+    def _close_callbacks(self) -> None:
+        deadline = time.monotonic() + self._interval
+        callback_timeout = False
+        with self._callback_condition:
+            while self._callback_pending:
+                if not cancel.wait_due(self._callback_condition, deadline):
+                    callback_timeout = True
+                    break
+            self._callbacks_closed = True
+        try:
+            self._callbacks.close()
+        except BaseException as exc:
+            if callback_timeout:
+                raise PoolError("decode callbacks unsettled at cutoff") from exc
+            raise
+        if callback_timeout:
+            raise PoolError("decode callbacks unsettled at cutoff")
+
+    def _close_workers(self) -> None:
         with cancel.publications:
             if not self._sealed:
                 now = time.monotonic()

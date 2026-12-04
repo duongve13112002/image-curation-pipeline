@@ -58,6 +58,12 @@ class FakeFaiss:
         self.gpus, self.has_nprobe = gpus, factory_has_nprobe
         self.cloned: dict[str, Any] = {}
         self.GpuMultipleClonerOptions = FakeOptions
+
+        class Resource:
+            def setTempMemory(self, size: int) -> None:
+                self.size = size
+
+        self.StandardGpuResources = Resource
         fake = self
 
         class ParameterSpace:
@@ -85,6 +91,10 @@ class FakeFaiss:
         self.log.append("clone")
         self.cloned = {"index": index, "shard": co.shard, "gpus": gpus, "nprobe_at_clone": index.nprobe}
         return "gpu-index"
+
+    def index_cpu_to_gpu_multiple_py(self, resources: Any, index: FakeIndex, co: Any, gpus: Any) -> str:
+        self.resources = resources
+        return self.index_cpu_to_gpus_list(index, co=co, gpus=gpus)
 
 
 class FakeCpuBuild(FakeFaiss):
@@ -276,6 +286,8 @@ def test_t011b_the_profile_gpu_ids_and_layout_reach_the_clone_and_nprobe_is_set_
     )
     assert searcher.index == "gpu-index"  # type: ignore[attr-defined]
     assert fake.cloned["gpus"] == [2, 0] and fake.cloned["shard"] is True
+    assert [resource.size for resource in fake.resources] == [int(0.01 * (1 << 30))] * 2
+    assert searcher.gpu_resources == fake.resources  # type: ignore[attr-defined]
     assert fake.cloned["nprobe_at_clone"] == 3
     assert (
         fake.log.index("nprobe=3") < fake.log.index("train") < fake.log.index("add") < fake.log.index("clone")
@@ -351,7 +363,7 @@ def test_t011b_the_same_index_fits_when_sharded_over_two_devices_and_at_the_exac
         ),
     )
     assert fake.cloned["shard"] is True
-    exact = estimate_gpu_index_bytes(20, CODE_SIZE, 1, "replicate") / (
+    exact = 0.01 + estimate_gpu_index_bytes(20, CODE_SIZE, 1, "replicate") / (
         1 << 30
     )  # the boundary (exact in binary)
     use_faiss(FakeFaiss(gpus=1))

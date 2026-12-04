@@ -1624,6 +1624,9 @@ def _search_limits(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
     budget = g(v, "runtime.vram_budget_gb")
     if isinstance(reservation, int | float) and isinstance(budget, int | float) and reservation > budget:
         _err(ctx, "cross", "dedup.candidate_search.vram_reservation_gb", "exceeds runtime.vram_budget_gb")
+    scratch = g(v, "dedup.candidate_search.index.gpu_scratch_gb")
+    if isinstance(scratch, int | float) and isinstance(reservation, int | float) and scratch >= reservation:
+        _err(ctx, "cross", "dedup.candidate_search.index.gpu_scratch_gb", "must be below vram_reservation_gb")
     bits, chunks = g(v, "features.phash_bits"), g(v, "dedup.candidate_search.hash_chunks")
     if isinstance(bits, int) and isinstance(chunks, int) and chunks > bits:
         _err(

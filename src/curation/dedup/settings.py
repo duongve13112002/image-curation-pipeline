@@ -47,6 +47,7 @@ class DedupSettings:
     index_factory: str
     nprobe: int
     train_rows: int
+    gpu_scratch_gb: float
     gpu_layout: str | None  # replicate | shard; required (not None) when compute is gpu, unused on cpu
     recall_queries: int
     recall_seed: int
@@ -146,6 +147,7 @@ class DedupSettings:
             index_factory=factory,
             nprobe=_int(index, f"{where}.index", "nprobe", 1),
             train_rows=_int(index, f"{where}.index", "train_rows", 1),
+            gpu_scratch_gb=_positive(index, f"{where}.index", "gpu_scratch_gb"),
             gpu_layout=_gpu_layout(index, f"{where}.index", required=compute == "gpu"),
             recall_queries=_int(probe, f"{where}.recall_probe", "queries", 0),
             recall_seed=_int(probe, f"{where}.recall_probe", "seed", -(2**63)),
@@ -178,6 +180,14 @@ class DedupSettings:
         if self.vram_reservation_gb > self.gpu_pass.vram_budget_gb:
             raise DedupConfigError(
                 "dedup.candidate_search.vram_reservation_gb exceeds runtime.vram_budget_gb"
+            )
+        if self.gpu_scratch_gb >= self.vram_reservation_gb:
+            raise DedupConfigError(
+                "dedup.candidate_search.index.gpu_scratch_gb must be below vram_reservation_gb"
+            )
+        if int(self.gpu_scratch_gb * (1 << 30)) < 1:
+            raise DedupConfigError(
+                "dedup.candidate_search.index.gpu_scratch_gb must allocate at least one byte"
             )
         if self.start_phash_hamming_max > self.phash_bits:
             raise DedupConfigError(

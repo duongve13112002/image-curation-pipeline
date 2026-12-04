@@ -181,7 +181,7 @@ def _variance(total: int, total_sq: int, n: int) -> float:
 
 def laplacian_variance(gray: np.ndarray[Any, Any]) -> float | None:
     """Variance of the 4-neighbour Laplacian over the interior (None under 3 pixels in a side)."""
-    a = gray.astype(np.int64)
+    a = np.asarray(gray, dtype=np.int64)
     if a.shape[0] < 3 or a.shape[1] < 3:
         return None
     lap = a[:-2, 1:-1] + a[2:, 1:-1] + a[1:-1, :-2] + a[1:-1, 2:] - 4 * a[1:-1, 1:-1]
@@ -190,7 +190,7 @@ def laplacian_variance(gray: np.ndarray[Any, Any]) -> float | None:
 
 def tenengrad(gray: np.ndarray[Any, Any]) -> float | None:
     """Mean squared Sobel gradient magnitude over the interior (None under 3 pixels in a side)."""
-    a = gray.astype(np.int64)
+    a = np.asarray(gray, dtype=np.int64)
     if a.shape[0] < 3 or a.shape[1] < 3:
         return None
     gx = (a[:-2, 2:] + 2 * a[1:-1, 2:] + a[2:, 2:]) - (a[:-2, :-2] + 2 * a[1:-1, :-2] + a[2:, :-2])
@@ -200,7 +200,7 @@ def tenengrad(gray: np.ndarray[Any, Any]) -> float | None:
 
 def tone(gray: np.ndarray[Any, Any]) -> tuple[float, float, float]:
     """Mean, standard deviation (population) and Shannon entropy in bits of the 8-bit grey values."""
-    a = gray.astype(np.int64)
+    a = np.asarray(gray, dtype=np.int64)
     n = a.size
     total, total_sq = int(a.sum()), int((a * a).sum())
     hist = np.bincount(a.reshape(-1), minlength=256)
@@ -274,7 +274,7 @@ def compute_features(
     """Features of the oriented 8-bit RGB image. Sharpness and tone run on the grey image at the working size.
     `zero_variance` is a fact about the decoded image, measured by the caller before any conversion."""
     work = resized(rgb, working_long_side, upscale=True, resample=resample).convert("L")
-    gray = np.asarray(work)
+    gray = np.asarray(work, dtype=np.int64)
     mean, std, entropy = tone(gray)
     return FeatureValues(
         phash=phash(rgb, bits),

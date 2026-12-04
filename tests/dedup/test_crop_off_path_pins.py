@@ -18,13 +18,13 @@ from curation.dedup import run_dedup, stagehash
 from curation.dedup.tables import CENTER_STAGE, CLUSTERS_STAGE, PAIRS_STAGE
 from dd_helpers import MemoryInputs, committed, corpus_with_groups, fresh_store, make_raw, settings_of
 
-# artifact-bound: S4 pair and recall identities remeasured for path-ranked exact and Hamming ties (T-AF-15).
+# artifact-bound: all S4 identities move with CODE_VERSION dedup.v3 (T-AF-25).
 PIN_HASHES = {
-    "center": "sha256:6a7869a75b4d633be9d712c50bfa31b70eea3b6ad2e5c313119029176409cb1d",
-    "pairs_exact": "sha256:bc05142696559143ff55ed45dbbc5cf7bc048847ffd1a696183a940fef3d8968",
-    "pairs_ann": "sha256:f2d7a381ca7ba69007fd98b654e39c78be4f9509ebb60fd69f3bc4f8eff2888a",
-    "recall": "sha256:550c286a9c58c2a7cd75ce7dd40fe1a21169389e91adfdaf705f1037ef59af88",
-    "clusters": "sha256:67f89fcf8fb1c669fa905ec4e02bc66f3246e0b749d05099c0a67c57c70c6527",
+    "center": "sha256:c5600020c857fd5d1818623aea3204383c82b8b653be186a3cff79d1bd9ba8fb",
+    "pairs_exact": "sha256:a990aa7dcd41c7d468e68df8aafd7b87a1da33b797c435af4674bc0244203116",
+    "pairs_ann": "sha256:62920c822314e1fbdc153514a818abb93404eab620ccc76a3b44faa42cde0cf9",
+    "recall": "sha256:e9057533502014460c431934e512bb19b857ab9b62613e8d44b945aa0281c6ac",
+    "clusters": "sha256:acae4b7fab5919e9f83dcd4741a55e25643fa2c49d3ed8c76d858edc18b3ec4f",
 }
 PIN_TABLES = {
     "nodes": "853e7975543d15716edba44df46489d05414e32cafdb4ac9e54afb83764b32e9:5a345033004939bb9b96817d8c8808c1e612b99f292d1e21b79d0d0b32932377",

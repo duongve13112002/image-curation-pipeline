@@ -558,8 +558,9 @@ class _Run:
         columns = [np.concatenate([empty, *(part[i] for part in kept)]) for i, empty in enumerate(empties)]
         a, b, dist, cos, via = columns[:5]
         sem_all = columns[5] if with_sem else None
-        n = max(self.nodes, 1)
-        unique, first, inverse = np.unique(a * n + b, return_index=True, return_inverse=True)
+        unique, first, inverse = np.unique(
+            np.column_stack((a, b)), axis=0, return_index=True, return_inverse=True
+        )
         merged = np.zeros(len(unique), dtype=np.int8)
         np.bitwise_or.at(
             merged, inverse, via
