@@ -156,7 +156,7 @@ OWNER_LOCAL_RAISES = {
     ("cli/compose.py", "execute", "terminals[0]"): "command-local list of settle_terminal results",
     ("cli/compose.py", "run_mode", "terminals[0]"): "command-local list of settle_terminal results",
     ("cli/main.py", "_supervise", "body.error"): "the record is dropped (_pending = None) before the raise",
-    ("fit/artifacts.py", "Written.undo", "errors[0]"): "call-local list of undo-step failures caught in this call",
+    ("fit/artifacts.py", "Written.undo", "errors[0]"): "call-local caught undo-step failures",
     ("gpu_pass/channel.py", "ResultChannel.get", "queue.Empty"): "an exception class, not a stored instance",
     ("vlm/client.py", "VlmClient.call", "stopped.error"): "call-local wrapper, raised from None",
 }
