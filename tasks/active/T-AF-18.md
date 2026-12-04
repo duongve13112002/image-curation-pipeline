@@ -296,7 +296,7 @@ The raw Windows calibrator hash also moved from `b0e4ed2c…85a9f0dab7636e6d8815
 
 ### Result and evidence
 
-Commands used the canonical project venv with user-site and bytecode disabled, the worktree's `src` on `PYTHONPATH`, scratch-local `TEMP` and `TMP`, and serial pytest to reuse the requested base temp. `run_review.ps1` set `AF18_REVISION` and ran the following from the worktree. `<venv>` was `D:/Project_github/image-curation-pipeline/.venv/Scripts/python.exe`.
+Commands used the canonical project venv with user-site and bytecode disabled, the worktree's `src` on `PYTHONPATH`, scratch-local `TEMP` and `TMP`, and serial pytest to reuse the requested base temp. `run_review.ps1` set `AF18_REVISION` and ran the following from the worktree. `<venv>` was the project's `.venv/Scripts/python.exe`.
 
 - HEAD, CPU synthetic/unit and fault injection: `<venv> -B tools/agent-workflow/test_slot.py -- <venv> -m pytest -p no:cacheprovider -q -rA --tb=short --basetemp=.tmp/pmb/af18r .tmp/af18rv/test_review.py` yielded 4 passed and 41 failed. Probes assert the desired behavior, so the baseline reproductions appear as failures.
 - Worktree, same probes plus the pin suite: same command followed by `tests/fit/test_probe_confirm_pins.py` yielded 34 passed and 13 failed. Both pin tests passed. The first profile fixture supplied a list to a single-parent loader. Its setup failure was excluded from the verdict and replaced with a single-parent probe.
