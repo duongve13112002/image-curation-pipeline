@@ -9,14 +9,14 @@ shard found by listing, so a source that lost its references never reads an old 
   concept's own selected references (k x k per concept). An exact all-image `ref_max` column would be N x R image pairs,
   the brute force R-032 forbids.
 - `reference_scores` (one shard per S2 image shard): the `concepts.references.ann.neighbors` nearest selected references
-  of every image (exact blocked search below `exact_below_references` references, FAISS at or above it, never all pairs
-  above the cut); their concepts join the image's own concepts and its text top-K (from the committed `concept_scores`
+  of every image (FAISS on both sides of `exact_below_references`, which changes the query batching; an empty or
+  singleton reference set needs no index); their concepts join the image's own concepts and its text top-K (from the committed `concept_scores`
   shard); per candidate concept the exact `ref_max`, `ref_topm` (mean of the top `top_m`), `ref_centroid` and their z,
   and the text score, z and rank recomputed exactly. Null means "no reference", never 0.
 
 Exactness and order: every stored reference value is a row sum of float64 products (`pair_cosines`), which does not
-depend on how rows are blocked; the search only proposes candidates: every row within `tie_band` of the k-th blocked
-score (exact) or of FAISS's k-th (asking for more rows while the band stays open), which `nearest` rescores by
+depend on how rows are blocked; the search only proposes candidates: every row within `tie_band` of FAISS's k-th
+score (asking for more rows while the band stays open), which `nearest` rescores by
 `pair_cosines`, rounds to float32 and cuts at k with ties by the reference row (as `concepts/tree/neighbors.py`), so the
 hits never depend on the block size. They equal the exact search's hits only for an uncompressed (`Flat`) FAISS code
 probed in full (`nprobe` = nlist): a partial probe or a lossy code (PQ, SQ) can miss a true neighbour, whose error lies
@@ -191,7 +191,7 @@ def _import_faiss() -> Any:
         import faiss
     except ImportError as exc:
         raise ConceptsConfigError(
-            "the source has at least concepts.references.ann.exact_below_references selected reference vectors but "
+            "the source has more than one selected reference vector but "
             "the package `faiss` is not installed (faiss-cpu in the CPU profile); the stage refuses instead of "
             "comparing all pairs"
         ) from exc
@@ -217,8 +217,7 @@ def band_open(kept: np.ndarray, returned: np.ndarray, k: int, band: float) -> bo
 
 
 class ReferenceSearch:
-    """The `k` nearest selected references of image rows, never the image's own content; exact and blocked below the
-    cut, FAISS (built once per source and worker, on first use) at or above it."""
+    """The `k` nearest selected references, excluding own content, using FAISS for nontrivial populations."""
 
     def __init__(self, refs: ReferenceSet, ann: ReferenceAnnSettings) -> None:
         self.refs = refs
@@ -235,9 +234,15 @@ class ReferenceSearch:
         n, size = len(content_ids), len(self.refs)
         if size == 0:
             return [np.zeros(0, np.int64) for _ in range(n)]
+        if size == 1:
+            return [
+                np.array([0], dtype=np.int64) if cid != self.refs.content_ids[0] else np.zeros(0, np.int64)
+                for cid in content_ids
+            ]
         xs = unit64(x)
-        engine = self._faiss if self.approximate else self._exact
-        found = engine(xs, content_ids, block)
+        found = self._faiss(
+            xs, content_ids, block if self.approximate else min(block, self.ann.exact_below_references)
+        )
         out: list[np.ndarray] = []
         for i, rows in enumerate(found):
             if rows.size == 0:

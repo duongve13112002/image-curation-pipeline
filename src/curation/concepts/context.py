@@ -404,6 +404,17 @@ def block_shard_id(source_id: str, index: int) -> str:
     return shard_id_for(source_id, "concept-context", str(index))
 
 
+def _row_progress(row: Mapping[str, Any]) -> tuple[bool, bool, bool, int, int]:
+    status = row["status"]
+    return (
+        status == STATUS_OK,
+        status == STATUS_NO_IMAGE,
+        status != STATUS_NOT_ASKED and status not in CLIENT_SIDE,
+        int(row["reasks"]),
+        int(row["attempts"]),
+    )
+
+
 def committed_rows(store: Storage, source_id: str, hash_: str) -> dict[str, dict[str, Any]]:
     """Every committed row of the source's blocks under `hash_`, by folder key. Blocks commit in order and are never
     deleted, so the existing block indices form a prefix: reading stops at the first index with no state."""
@@ -416,7 +427,9 @@ def committed_rows(store: Storage, source_id: str, hash_: str) -> dict[str, dict
         if state.stage_hash == hash_:
             for row in read_listed_table(store, state, FILE_CONTEXT).to_pylist():
                 if row["stage_hash"] == hash_:
-                    out[row["folder_key"]] = row
+                    previous = out.get(row["folder_key"])
+                    if previous is None or _row_progress(row) > _row_progress(previous):
+                        out[row["folder_key"]] = row
         index += 1
 
 
@@ -447,7 +460,12 @@ def generated_texts(
             continue
         if row is None:
             continue
-        raw = None if row["text"] is None else row["text"].encode(enc)
+        try:
+            raw = None if row["text"] is None else row["text"].encode(enc)
+        except UnicodeEncodeError as exc:
+            raise ConceptsInputError(
+                f"source {source.id!r}, folder {c.folder!r}: cached concept text is not encodable as {enc}"
+            ) from exc
         out[c.folder] = GeneratedText(row["status"], tuple(row["keywords"]), row["description"] or "", raw)
     if pending:
         raise ConceptsInputError(
@@ -902,8 +920,9 @@ def export_concept_context(
             else:
                 _write_in_place(store, settings, source, folder, g.raw, rep, where)
         if mode == "export":
-            _sweep_mirror(store, ctx, source.id, name, {e["file"] for e in index}, rep)
+            _sweep_mirror(store, ctx, source.id, {e["file"] for e in index}, rep)
     if mode == "export":
+        _sweep_removed_sources(store, ctx, {source.id for source in settings.sources}, rep)
         body = json.dumps({"files": index}, ensure_ascii=False, indent=1, sort_keys=True).encode("utf-8")
         writer = store.open_writer(f"{ctx.export_dir}/{EXPORT_INDEX}")
         try:
@@ -937,7 +956,7 @@ def _remove_stale_mirror(store: Storage, key: str, rep: ExportReport, where: str
 
 
 def _sweep_mirror(
-    store: Storage, ctx: ContextSettings, source_id: str, name: str, kept: set[str], rep: ExportReport
+    store: Storage, ctx: ContextSettings, source_id: str, kept: set[str], rep: ExportReport
 ) -> None:
     """Remove every listed mirror file of this source that the new index does not hold: a folder with no current stored
     text (its images changed, or it left the dataset). The listing never follows or lists links, and each removal goes
@@ -945,10 +964,27 @@ def _sweep_mirror(
     top = f"{ctx.export_dir}/"
     stale = [
         item.key
-        for page in store.list_pages(f"{top}{source_id}")
+        for page in store.list_pages(f"{top}{source_id}/")
         for item in page.items
-        if item.key.rsplit("/", 1)[-1] == name and item.key not in kept
+        if item.key.startswith(f"{top}{source_id}/") and item.key not in kept
     ]
+    for key in sorted(stale, key=lambda k: k.encode("utf-8", errors="surrogatepass")):
+        _remove_stale_mirror(store, key, rep, key[len(top) :])
+
+
+def _sweep_removed_sources(
+    store: Storage, ctx: ContextSettings, sources: set[str], rep: ExportReport
+) -> None:
+    """Remove files under source subtrees no longer present in the configuration."""
+    top = f"{ctx.export_dir}/"
+    stale = []
+    for page in store.list_pages(ctx.export_dir):
+        for item in page.items:
+            if item.key.startswith(top):
+                relative = item.key[len(top) :]
+                parts = relative.split("/")
+                if len(parts) >= 3 and parts[0] not in sources:
+                    stale.append(item.key)
     for key in sorted(stale, key=lambda k: k.encode("utf-8", errors="surrogatepass")):
         _remove_stale_mirror(store, key, rep, key[len(top) :])
 

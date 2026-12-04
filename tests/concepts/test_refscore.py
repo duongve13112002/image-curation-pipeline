@@ -123,7 +123,7 @@ def test_e2e(tmp_path: Path) -> None:
         settings = project.settings(**TOP1)
         prep = prepare_source(store, settings, settings.sources[0])
         chain = current_chain(store, settings, prep)
-        assert chain.references is not None and chain.references.context.engine == "exact"
+        assert chain.references is not None and chain.references.context.engine.startswith("faiss:")
         folders = {f: i for i, f in enumerate(["A", "B", "C", "D"])}
         stats = _rows(project, chain.references.stats, FILE_REF_STATS)
         assert [s["concept_ordinal"] for s in stats] == [folders[f] for f in "ABC"]  # D has no reference
@@ -537,7 +537,7 @@ def test_hashes(key: str, value: Any, moved: set[str]) -> None:
 
 
 def test_engine_name() -> None:
-    assert ANN.engine_name(5) == "exact"
-    assert ANN.engine_name(10_000) == "faiss:IVF2,Flat:nprobe=2:train_rows=1000"
+    assert ANN.engine_name(5) == "faiss:IVF2,Flat:nprobe=2:train_rows=1000:route=bounded:cutoff=10000"
+    assert ANN.engine_name(10_000) == "faiss:IVF2,Flat:nprobe=2:train_rows=1000:route=batched:cutoff=10000"
     below = ReferenceAnnSettings(3, 10_000, "IVF8,Flat", 9, 1)
-    assert below.engine_name(5) == "exact"  # the index values are unused below the cut
+    assert below.engine_name(5) != ANN.engine_name(5)  # the index is used on both sides of the cut

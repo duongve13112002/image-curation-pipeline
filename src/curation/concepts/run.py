@@ -886,10 +886,9 @@ def _run_reference_evidence(
     todo = _pending(store, STAGE_REF_SCORES, items, h.ref_scores)
     if not todo:
         return []
-    if settings.references.ann.approximate(n_refs) and importlib.util.find_spec("faiss") is None:
+    if n_refs > 1 and importlib.util.find_spec("faiss") is None:
         raise ConceptsConfigError(
-            f"source {prep.source.id!r} has {n_refs} selected reference vectors, at least "
-            f"concepts.references.ann.exact_below_references ({settings.references.ann.exact_below_references}), but the "
+            f"source {prep.source.id!r} has {n_refs} selected reference vectors, but the "
             "package `faiss` is not installed; the stage refuses instead of comparing all pairs (R-032)"
         )
     text_digests = [scores_digest(r, concepts_attempt, stats_attempts) for r in prep.refs]

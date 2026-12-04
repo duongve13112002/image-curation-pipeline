@@ -472,19 +472,19 @@ concepts:
   references:                           # reference images of the concepts (T-REFINFO B3, B4; docs/stages/S3-concept-scores.md)
     outlier_z: fit_from_reference_outliers   # a reference is `far` when its leave-one-out robust z is below -outlier_z; the sentinel = no `far` verdict yet (references are listed with their statistics, never dropped, R-004)
     top_m: 3                             # ref_topm = mean of an image's top_m cosines to a concept's selected references; an example value, varied by experiment E1 (PM decision pending user review)
-    ann:                                 # reference candidates; never all pairs (R-032): exact blocked search below exact_below_references, FAISS at or above it, candidates rescored exactly
+    ann:                                 # reference candidates: FAISS at all sizes above one reference; candidates rescored exactly (R-032)
       neighbors: design_required         # nearest references per image; their concepts join the image's candidates
-      exact_below_references: design_required   # compared with the source's selected reference vectors
+      exact_below_references: design_required   # below this reference count, also bounds FAISS query batch size
       index: {factory: design_required, nprobe: design_required, train_rows: design_required}   # FAISS index_factory string, probes, training rows
   tree:                                  # concept tree (T-010, docs/stages/S3-concept-scores.md); every value PM decision pending user review
     neighbors: design_required           # nearest concepts per concept by text embedding; every neighbour is labelled (no similarity floor: it would be a typed threshold, R-004)
     relations: [same, parent, child, sibling, related, unrelated]   # the allowed answers; must hold parent and child (a pair is asked once from the lower ordinal, the other direction is the inverse)
     role: relation_labeler               # key of vlm.roles
     agent_review: true                   # false: contradictions are marked and reported but no review batch is written
-    search:                              # never all pairs (R-032): exact blocked top-K below exact_below_concepts, the approximate engine at or above it
+    search:                              # FAISS candidate search at every concept count (R-032)
       method: faiss                      # the approximate engine (the `faiss` package; refused when absent)
-      exact_below_concepts: design_required   # compared with the concept count
-      block_rows: design_required        # rows per block of the exact product; a block holds block_rows squared floats
+      exact_below_concepts: design_required   # below this concept count, also bounds FAISS query batch size
+      block_rows: design_required        # maximum query rows per FAISS search batch
       index: {factory: design_required, nprobe: design_required, train_rows: design_required}   # FAISS index_factory string, probes, training rows
     pair_block: design_required          # concept pairs per shard; a budget or provider stop leaves the open block uncommitted and its paid calls are paid again on the rerun, so a small block loses less
     review_batch_pairs: design_required  # pairs per agent review batch

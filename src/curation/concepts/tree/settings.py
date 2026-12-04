@@ -94,7 +94,7 @@ class TreeSettings:
         return cls.from_values(thaw(config.values))
 
     def approximate(self, n_concepts: int) -> bool:
-        """True when a source of this many concepts is searched with the approximate index (never all pairs)."""
+        """True when the source uses the configured query batch rather than the cutoff-bounded batch."""
         return n_concepts >= self.search.exact_below_concepts
 
 

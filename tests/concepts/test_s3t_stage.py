@@ -89,7 +89,7 @@ def test_the_tree_labels_every_neighbour_pair_once_and_writes_the_documented_tab
     assert (
         n * 3 // 2 <= len(keys) <= n * 3
     )  # K=3 neighbours each: at least half of C*K (all mutual), at most C*K
-    assert rep.engine == "exact" and rep.n_blocks == -(-len(keys) // 5)
+    assert rep.engine.startswith("faiss:") and rep.n_blocks == -(-len(keys) // 5)
     assert rig.double.count == len(keys)  # one request per unordered pair, the probe included
     calls = read_calls(rig.p.store, chain)
     assert calls.num_rows == len(keys) and set(calls["status"].to_pylist()) == {"ok"}
@@ -733,7 +733,7 @@ def test_what_changes_an_answer_redoes_the_labels_and_a_resource_bound_redoes_no
         n == 0 and rep.pairs_done_before and rep.blocks_done_before == first.n_blocks
     )  # resource bounds, no hash input
     rep, n = again(**{"search.exact_below_concepts": 5000})
-    assert n == 0  # a switch value that selects the same engine changes nothing
+    assert not rep.pairs_done_before and n == rep.n_pairs  # the cutoff is part of the route identity
     rep, n = again(neighbors=2)  # another neighbour set: new pairs and new blocks
     assert not rep.pairs_done_before and n == rep.n_pairs and rep.n_pairs < first.n_pairs
     rep, n = again(
@@ -769,7 +769,7 @@ def test_another_engine_is_another_stage_hash_and_the_exact_probe_of_all_lists_a
     approx = run(rig, **knobs).sources["main"]
     assert (
         approx.engine.startswith("faiss:IVF2,Flat")
-        and exact.engine == "exact"
+        and ":route=bounded:" in exact.engine
         and not approx.pairs_done_before
     )
     chain = open_tree(rig.p.store, rig.inputs(**knobs), "main")

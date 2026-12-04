@@ -81,15 +81,16 @@ class ReferenceAnnSettings:
     train_rows: int
 
     def approximate(self, n_references: int) -> bool:
-        """True when a source with this many selected reference vectors is searched with FAISS."""
+        """True when this reference count uses the configured rather than cutoff-bounded query batch."""
         return n_references >= self.exact_below_references
 
     def engine_name(self, n_references: int) -> str:
-        """The engine and, for FAISS, every value that changes its candidates (an input digest part: the exact engine
-        does not depend on the index values, so changing them reruns nothing below the cut)."""
-        if not self.approximate(n_references):
-            return "exact"
-        return f"faiss:{self.index_factory}:nprobe={self.nprobe}:train_rows={self.train_rows}"
+        """The index configuration and query route, included in the input digest."""
+        route = "batched" if self.approximate(n_references) else "bounded"
+        return (
+            f"faiss:{self.index_factory}:nprobe={self.nprobe}:train_rows={self.train_rows}"
+            f":route={route}:cutoff={self.exact_below_references}"
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -305,8 +306,8 @@ class ConceptsSettings:
 
     def reference_scores_view(self) -> dict[str, Any]:
         """`reference_scores` (T-REFINFO B4): the text scores it recomputes (`scores_view`), the reference statistics and
-        the neighbour count. The ANN engine and its index values enter the input digest instead (`engine_name`), so the
-        exact engine reruns nothing when only the FAISS values change."""
+        the neighbour count. The indexed engine and its index values enter the input digest instead (`engine_name`),
+        so changes to FAISS values invalidate the corresponding reference score inputs."""
         return {
             **self.scores_view(),
             "references": self.reference_stats_view(),

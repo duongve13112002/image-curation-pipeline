@@ -99,7 +99,7 @@ def test_fewer_concepts_than_neighbours_shrinks_to_the_other_concepts() -> None:
     s = tree_settings(neighbors=50)
     v = unit(np.random.default_rng(4), 5)
     scores, ids, engine = find_neighbors(v, s)
-    assert ids.shape == (5, 4) and engine == "exact"
+    assert ids.shape == (5, 4) and engine.startswith("faiss:")
     assert all(sorted(row) == sorted(set(range(5)) - {i}) for i, row in enumerate(ids.tolist()))
     one = find_neighbors(v[:1], s)
     assert one[1].shape == (1, 0)
@@ -108,7 +108,7 @@ def test_fewer_concepts_than_neighbours_shrinks_to_the_other_concepts() -> None:
 def test_the_engine_is_chosen_by_the_concept_count_against_the_profile_switch() -> None:
     s = tree_settings(**{"search.exact_below_concepts": 6, "search.index.factory": "IVF2,Flat"})
     v = unit(np.random.default_rng(5), 12)
-    assert find_neighbors(v[:5], s)[2] == "exact"
+    assert ":route=bounded:" in find_neighbors(v[:5], s)[2]
     assert find_neighbors(v[:6], s)[2].startswith("faiss:IVF2,Flat")
     assert engine_name(s, 6) != engine_name(s, 5)
 

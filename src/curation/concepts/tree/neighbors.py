@@ -1,13 +1,11 @@
 """The nearest concepts of every concept by text embedding, never all pairs (R-032) and never a C x C matrix.
 
-Below `concepts.tree.search.exact_below_concepts` the search is exact and blocked: one block of query rows against one
-block of concept rows at a time, with a running top-K per row (a block holds `block_rows` squared floats). At or above
-it the approximate FAISS index proposes the candidates and their scores are recomputed exactly; when the package is
-absent the stage refuses instead of comparing all pairs.
+The configured FAISS index proposes candidates at every population size. Below the configured cutoff it searches
+query batches capped by the cutoff; at or above it searches configured blocks. Candidate scores are recomputed
+exactly. If FAISS is absent the stage refuses instead of comparing all pairs.
 
-Ties: the exact engine breaks equal scores by the lower concept ordinal (a full lexicographic order, no partial sort),
-so a rerun gives the same neighbours. That is a requirement here and not a nicety: folders with the same keywords have
-identical text vectors. S4's `_merge_topk` uses occurrence paths rather than concept ordinals, and
+Ties among indexed candidates break by lower concept ordinal (a full lexicographic order, no partial sort).
+Folders with the same keywords have identical text vectors. S4's `_merge_topk` uses occurrence paths, and
 `curation.dedup.search` imports `Corpus` and `DedupSettings` at module level."""
 
 from __future__ import annotations
@@ -81,13 +79,14 @@ def _import_faiss() -> Any:
     except ImportError as exc:
         raise ConceptsConfigError(
             "concepts.tree.search.method is faiss but the package `faiss` is not installed (faiss-cpu in the CPU "
-            "profile); the source has at least concepts.tree.search.exact_below_concepts concepts, so the stage "
-            "refuses instead of comparing all pairs"
+            "profile); the stage refuses instead of comparing all pairs"
         ) from exc
     return faiss
 
 
-def approximate_neighbors(vectors: F32, k: int, search: SearchSettings) -> tuple[F32, I64]:
+def approximate_neighbors(
+    vectors: F32, k: int, search: SearchSettings, *, bounded_queries: bool = False
+) -> tuple[F32, I64]:
     """The same result shape from a FAISS index over inner product (the vectors are unit length). The index asks for
     k + 1 candidates (a concept finds itself, or an identical one), the candidates are rescored exactly and ordered
     like the exact engine, so only the recall of the candidate set is approximate."""
@@ -116,8 +115,9 @@ def approximate_neighbors(vectors: F32, k: int, search: SearchSettings) -> tuple
             f"concepts.tree.search.index.factory {search.index_factory!r} has no nprobe parameter, so "
             "concepts.tree.search.index.nprobe would be ignored: use an IVF factory"
         ) from exc
-    for q0 in range(0, n, search.block_rows):
-        q1 = min(q0 + search.block_rows, n)
+    query_rows = min(search.block_rows, search.exact_below_concepts) if bounded_queries else search.block_rows
+    for q0 in range(0, n, query_rows):
+        q1 = min(q0 + query_rows, n)
         _, found = index.search(np.ascontiguousarray(vectors[q0:q1]), min(k + 1, n))
         rows = np.arange(q0, q1)[:, None]
         ids = np.where((found < 0) | (found == rows), NO_NODE, found).astype(np.int64)
@@ -130,19 +130,15 @@ def approximate_neighbors(vectors: F32, k: int, search: SearchSettings) -> tuple
 
 
 def find_neighbors(vectors: F32, settings: TreeSettings) -> tuple[F32, I64, str]:
-    """(scores, ids, engine name). The engine is chosen by the concept count against `exact_below_concepts`."""
+    """(scores, ids, engine name). The cutoff selects the query batching route, never exhaustive search."""
     n = int(vectors.shape[0])
     k = effective_k(n, settings.neighbors)
-    if settings.approximate(n):
-        s, i = approximate_neighbors(vectors, k, settings.search)
-        return s, i, engine_name(settings, n)
-    s, i = exact_neighbors(vectors, k, settings.search.block_rows)
+    s, i = approximate_neighbors(vectors, k, settings.search, bounded_queries=not settings.approximate(n))
     return s, i, engine_name(settings, n)
 
 
 def engine_name(settings: TreeSettings, n_concepts: int) -> str:
     """Names the engine and, for the approximate one, every value that changes its candidates (a stage hash input)."""
-    if not settings.approximate(n_concepts):
-        return "exact"
     s = settings.search
-    return f"{s.method}:{s.index_factory}:nprobe={s.nprobe}:train_rows={s.train_rows}"
+    route = "batched" if settings.approximate(n_concepts) else "bounded"
+    return f"{s.method}:{s.index_factory}:nprobe={s.nprobe}:train_rows={s.train_rows}:route={route}:cutoff={s.exact_below_concepts}"

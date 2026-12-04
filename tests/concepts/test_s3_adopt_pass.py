@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 import pytest
@@ -132,11 +133,14 @@ def test_one_scoring_shard_of_another_identity_refuses_the_stage_and_keeps_nothi
     """The digests of the shards still match (no global stage moved), one shard was made under another model identity: the
     pre-flight refuses before any scoring write, so the config-stale shard is not kept either."""
     calls: list[int] = []
+    lock = Lock()
 
     def one_foreign(s: Any) -> dict[str, str]:
-        calls.append(1)
+        with lock:
+            calls.append(1)
+            n = len(calls)
         parts = hash_parts(s)
-        if len(calls) == 2:
+        if n == 2:
             parts["model.main"] = "sha256:" + "0" * 64
         return parts
 
