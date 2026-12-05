@@ -162,8 +162,11 @@ jobs:
             trees: tests/fit tests/probe tests/vlm tests/test_hang_bounds.py tests/test_scratch_dirs.py tests/test_unbounded_waits.py tools/ci/tests
           - name: data
             trees: tests/ground_truth tests/gpu_pass tests/storage tests/decision tests/aesthetic tests/embedding_eval tests/apply
+          # tests/concepts alone took 18-26 min per job (run 47507710733): its own shard, so the step budget below holds
+          - name: concepts
+            trees: tests/concepts
           - name: pipeline
-            trees: tests/concepts tests/review tests/decode tests/dedup tests/flags tests/router tests/stages tests/export tests/cli experiments/aesthetic experiments/e2elarge
+            trees: tests/review tests/decode tests/dedup tests/flags tests/router tests/stages tests/export tests/cli experiments/aesthetic experiments/e2elarge
     env:
       PYTHONNOUSERSITE: "1"
       PYTHONDONTWRITEBYTECODE: "1"
