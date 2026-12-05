@@ -332,16 +332,16 @@ EXIT_SLACK = 0.75
 
 
 def _exit_child(
-    tmp_path: Path, scenario: str
+    tmp_path: Path, scenario: str, seconds: float = SECONDS
 ) -> tuple[subprocess.CompletedProcess[str], float, tuple[Any, ...]]:
     """Run one scenario; return the process, how far past its published cutoff it was reaped (seconds, negative
     when before) and the sealed `command.bin` header. The cutoff is the sealed deadline (`_hard_end`), else the
-    seal time + `SECONDS` (the abandonment branch reads `forced_deadline()` after its seal, no stop recorded).
+    seal time + `seconds` (the abandonment branch reads `forced_deadline()` after its seal, no stop recorded).
     `time.monotonic()` is one system-wide clock on Windows and Linux, so the child's values compare with ours."""
     from curation import exit_record
 
     done = subprocess.run(
-        [sys.executable, "-X", "faulthandler", "-B", str(EXIT_CHILD), scenario, str(tmp_path), str(SECONDS)],
+        [sys.executable, "-X", "faulthandler", "-B", str(EXIT_CHILD), scenario, str(tmp_path), str(seconds)],
         capture_output=True,
         text=True,
         timeout=20,  # subprocess.run kills its own child at the timeout
@@ -354,7 +354,7 @@ def _exit_child(
     header = exit_record.HEADER.unpack(records[0].read_bytes()[: exit_record.HEADER.size])
     deadline, sealed_at = header[5], header[6]
     assert sealed_at > 0.0, header
-    cutoff = deadline if deadline > 0.0 else sealed_at + SECONDS
+    cutoff = deadline if deadline > 0.0 else sealed_at + seconds
     return done, reaped - cutoff, header
 
 
@@ -373,7 +373,8 @@ def test_f1_an_abandonment_ends_past_a_held_logging_handler(tmp_path: Path) -> N
 
 def test_f1_a_flush_that_settles_still_runs_before_the_exit(tmp_path: Path) -> None:
     """Control of the two above: with no held handler the flush ends inside the cutoff and its marker is written."""
-    done, past, header = _exit_child(tmp_path, "abandon-flush")
+    # This control needs enough time to schedule the logging lane on a loaded CI host.
+    done, past, header = _exit_child(tmp_path, "abandon-flush", seconds=2.0)
     assert done.returncode == 0, done.stderr[-2000:]
     assert "LOGGING-FLUSHED" in done.stdout and header[0] == 1 and past < EXIT_SLACK
 

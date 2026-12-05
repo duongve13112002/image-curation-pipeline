@@ -74,10 +74,12 @@ def test_the_spool_holds_every_operation_and_is_removed_when_not_published(root:
     plan = build_plan(settings, _current(10))
     assert plan.path.parent == settings.journal and plan.path.exists()
     # written batch by batch: one row group per `apply.chunk_ops` rows
-    meta = pq.ParquetFile(plan.path).metadata
-    assert [meta.row_group(i).num_rows for i in range(meta.num_row_groups)] == [3, 3, 3, 1]
+    with pq.ParquetFile(plan.path) as reader:
+        meta = reader.metadata
+        assert [meta.row_group(i).num_rows for i in range(meta.num_row_groups)] == [3, 3, 3, 1]
     assert [len(b) for b in plan.batches(3)] == [3, 3, 3, 1]  # and read back in the same chunks
     assert plan.table().num_rows == 10 == plan.rows
+    assert reader.closed
     plan.discard()
     assert not plan.path.exists()
 
