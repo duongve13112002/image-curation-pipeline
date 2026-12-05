@@ -452,14 +452,28 @@ class CustodyRegistry:
                     if reclaim:
                         self.recover(info.key, row)
                     continue
-                if row.kind == "worker" and self._healthy(row):
+                if row.kind == "worker" and not self._unsettled_now(info.key, row):
                     continue
                 yield info.key, row
 
+    def _recorded(self, key: str) -> bool:
+        """A listed claim `key` is still recorded. Every contention rule acting on a listed row checks this last, so
+        a claim its owner released after the listing never refuses, defers or delays this writer (T-S3RESUME)."""
+        return self.backend.stat(key) is not None
+
+    def _unsettled_now(self, key: str, row: Claim) -> bool:
+        """`row`, read from `key`, is unhealthy and `key` still exists. Health first, existence after (T-S3RESUME):
+        an owner removes its claim before it ends (a worker's store close, then its exit and its gate file's removal),
+        so a claim that a clean end released after it was listed is never refused as unsettled."""
+        return not self._healthy(row) and self._recorded(key)
+
     def admit(self, *, reclaim: bool = True) -> None:
         for key, row in self.claims(reclaim=reclaim):
-            if not self._healthy(row) or (
-                row.session != self.session and self.backend.name == "object" and row.kind == "publish"
+            if self._unsettled_now(key, row) or (
+                row.session != self.session
+                and self.backend.name == "object"
+                and row.kind == "publish"
+                and self._recorded(key)
             ):
                 raise self._unsettled(key, row)
 
@@ -598,10 +612,10 @@ class WriteAuthority(CustodyRegistry):
                 for other, row in self.claims():
                     if other == key:
                         continue
-                    if not self._healthy(row):
+                    if self._unsettled_now(other, row):
                         raise self._unsettled(other, row)
-                    if row.target != target:
-                        continue
+                    if row.target != target or not self._recorded(other):
+                        continue  # a released row neither defers a sweep nor holds this claim in the wait below
                     if kind == "sweep":
                         raise CommitError(f"housekeeping deferred while {row.kind} owns {target}")
                     if row.kind == "sweep" or (

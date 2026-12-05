@@ -621,3 +621,120 @@ def test_iterator_outlives_public_map_and_backend_close(
     assert closed.wait(5)
     with pytest.raises(Unsettled, match="storage close"):
         store.close()
+
+
+@pytest.mark.parametrize("owner", ["worker", "peer"])
+@pytest.mark.parametrize("entry", ["claim", "admit"])
+def test_a_claim_released_after_it_was_listed_is_not_unsettled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry: str, owner: str
+) -> None:
+    """T-S3RESUME (CI 47554849679, `test_s3_overlap.py::test_resume`): the parent lists another writer's claim, and
+    before it checks the claim's health that writer ends cleanly: it releases the claim, then its gate file goes (a
+    worker: its store close, then `cancel.Child.release_fence` after its exit; a peer writer with its own gate: its
+    `prepare` claim ends, then its store close). That health check fails, yet the claim is settled, so neither `claim`
+    nor `admit` may refuse it. The interleaving is forced in-line (no thread, no sleep). Counterpart: a worker claim
+    that is still recorded while its gate is fenced stays refused."""
+    from curation.storage import authority
+
+    settings = settings_of(storage_values(tmp_path))
+    store = Storage.open(settings, tmp_path, "parent")
+    workers: list[Storage] = []
+    try:
+        gate = store.authority.folder / ("a" * 32)
+        session = store.authority.session
+        if owner == "worker":
+            gate.write_bytes(authority.new_gate_record())
+            other = Storage.open(settings, tmp_path, "worker", worker_session=session, worker_fence=str(gate))
+            held: Any = None
+        else:
+            other = Storage.open(settings, tmp_path, "peer")
+            gate = other.authority.path
+            held = other.authority.claim("prepare", "scores/peer", "attempt")
+            held.__enter__()
+        workers.append(other)
+        real = authority.CustodyRegistry._healthy
+        ended: list[str] = []
+
+        def end_owner_first(self: authority.CustodyRegistry, row: Claim) -> bool:
+            if row.kind == owner.replace("peer", "prepare") and row.gate == gate.name and not ended:
+                ended.append(row.gate)
+                if held is not None:
+                    held.__exit__(None, None, None)  # the peer's claim ends
+                workers.pop().close(owner)  # a worker's close releases its claim; a peer's removes its gate
+                # a worker's gate: removed as the lane's exit observer does once the worker has ended
+                gate.unlink(missing_ok=True)
+            return real(self, row)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(authority.CustodyRegistry, "_healthy", end_owner_first)
+            if entry == "claim":
+                with store.authority.claim("prepare", "scores/example", "attempt"):
+                    pass
+            else:
+                store.authority.admit()
+        assert ended == [gate.name] and not gate.exists()
+        fenced = store.authority.folder / ("b" * 32)
+        fenced.write_bytes(authority.new_gate_record())
+        fence = str(fenced)
+        workers.append(Storage.open(settings, tmp_path, "worker", worker_session=session, worker_fence=fence))
+        workers[0].authority.gate[0] = 1
+        with pytest.raises(CommitError, match="unsettled writer"):
+            store.authority.admit()
+        workers[0].authority.gate[0] = 0
+    finally:
+        for worker in workers:
+            worker.close("worker")
+        store.close()
+
+
+@pytest.mark.parametrize("released", [True, False], ids=["released", "recorded"])
+@pytest.mark.parametrize("entry", ["admit", "sweep"])
+def test_a_foreign_publish_released_after_it_was_listed_does_not_contend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry: str, released: bool
+) -> None:
+    """T-S3RESUME fix round 1 (review s3resrv2 F1): another writer's `publish` claim on `scores/example` is listed, then
+    completed and its owner closed before the observer's health check (forced in-line, no thread, no sleep). Neither
+    the object-backend `admit` rule against a foreign publish nor a same-target `sweep` may act on that released row.
+    While the claim is still recorded, both keep refusing. The observer's backend name is switched to `object` to
+    apply that backend's admission rule to real custody records."""
+    from curation.storage import authority
+
+    settings = settings_of(storage_values(tmp_path))
+    store = Storage.open(settings, tmp_path, "parent")
+    peer = Storage.open(settings, tmp_path, "peer")
+    held = peer.authority.claim("publish", "scores/example", "attempt")
+    held.__enter__()
+    closed: list[bool] = []
+    real = authority.CustodyRegistry._healthy
+
+    def end_owner_first(self: authority.CustodyRegistry, row: Claim) -> bool:
+        if released and row.kind == "publish" and row.gate == peer.authority.gate_id and not closed:
+            closed.append(True)
+            held.__exit__(None, None, None)  # the publish completes and releases its claim
+            peer.close("peer")  # its owner closes: the gate goes, so the health check below fails
+        return real(self, row)
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(authority.CustodyRegistry, "_healthy", end_owner_first)
+            if entry == "admit":
+                patch.setattr(store.authority.backend, "name", "object")
+                if released:
+                    store.authority.admit()
+                else:
+                    with pytest.raises(CommitError, match="unsettled writer"):
+                        store.authority.admit()
+            elif released:
+                with store.authority.claim("sweep", "scores/example", "attempt"):
+                    pass
+            else:
+                deferred = "housekeeping deferred while publish owns scores/example"
+                with pytest.raises(CommitError, match=deferred):
+                    with store.authority.claim("sweep", "scores/example", "attempt"):
+                        pass
+        assert closed == ([True] if released else [])
+    finally:
+        if not closed:
+            held.__exit__(None, None, None)
+            peer.close("peer")
+        store.close()

@@ -243,10 +243,14 @@ def test_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A run cut by a failed worker task, then one cut by a failed parent step, then a clean rerun: the files equal an
     uninterrupted run's (R-031), and every cut run stopped its workers.
 
-    T-CIFIX-1205B: the worker store close cutoff and `worker_stop_s` get headroom (test-only, never reached by a healthy
-    run). A worker that overruns either is fenced and keeps its claim until its process exits, and the parent fails
-    closed on it meanwhile. A thread worker's "process" is this test, so on a loaded runner (CI 47536016707) the cut
-    run raised that refusal instead of the fatal worker error. This test checks neither bound."""
+    T-S3RESUME: CI 47536016707 and 47554849679 raised "unsettled writer ... worker" here instead of the fatal worker
+    error. Two mechanisms produce that message, and the CI logs do not show which interleaving each run took. One,
+    reproduced and fixed: a parent step listed the failed worker's claim, the worker then released it cleanly and
+    ended, and the parent's later health check refused the released claim (`CustodyRegistry._unsettled_now` now
+    re-checks that the claim still exists; regression tests in `tests/storage/test_writer_authority.py`). The other,
+    reproduced by T-CIFIX-1205B-2: a worker that overruns the store close cutoff or `worker_stop_s` is fenced and
+    keeps its claim while its "process", this test, lives, and the parent rightly refuses it; T-CIFIX-1205B's headroom
+    on both bounds stays (test-only, never reached by a healthy run). This test checks neither bound."""
     bounds = {"concepts.run.cpu_processes": 2, "concepts.run.worker_stop_s": STOP_S}
     whole = build_project(tmp_path / "w", _tree(0), {"second": _tree(100)}, storage_teardown_s=STOP_S, **TOP1)
     try:
