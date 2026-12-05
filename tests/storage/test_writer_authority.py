@@ -490,6 +490,64 @@ with store.authority.claim("publish", "registry/state/scores/one.json", "attempt
     assert list(custody.iterdir()) == []
 
 
+def test_a_fenced_worker_claim_is_recovered_once_its_process_has_exited(tmp_path: Path) -> None:
+    """T-CIFIX-1205B (R-031): a real child retains a fenced claim at close; the parent recovers it after exit."""
+    import uuid
+
+    from curation.storage.authority import CustodyRegistry, new_gate_record
+
+    store = Storage.open(settings_of(storage_values(tmp_path)), tmp_path, "parent")
+    script = """
+import os, sys
+from pathlib import Path
+from curation.storage import Storage
+from storage_helpers import settings_of, storage_values
+root = Path(sys.argv[1])
+store = Storage.open(settings_of(storage_values(root)), root, 'child', worker_session=sys.argv[2], worker_fence=sys.argv[3])
+store.authority.abandon()
+store.close()
+print(os.getpid(), flush=True)
+"""
+    try:
+        folder = store.authority.folder
+        gate = folder / uuid.uuid4().hex  # a per-worker fence, as `WorkerLane` creates one
+        gate.write_bytes(new_gate_record())
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join(str(p) for p in sys.path if p))
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                "-X",
+                "faulthandler",
+                "-c",
+                script,
+                str(tmp_path),
+                store.authority.session,
+                str(gate),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert proc.returncode == 0, proc.stderr
+        child = int(proc.stdout.strip())
+        custody = tmp_path / "data" / "registry" / "custody"
+
+        def workers() -> list[Claim]:
+            rows = [Claim.decode(p.read_bytes()) for p in custody.iterdir() if p.name.isalnum()]
+            return [row for row in rows if row.kind == "worker"]
+
+        (kept,) = workers()  # fenced: close kept it
+        observer = CustodyRegistry(store.backend, "b" * 32, tmp_path, tmp_path / "other", lease=3600)
+        assert kept.pid == child and not observer._healthy(kept) and observer._recoverable(kept)
+        with store.authority.claim("publish", "scores/after-worker", "attempt"):
+            pass
+        assert workers() == []
+    finally:
+        store.close()
+
+
 def test_held_cross_attempt_delete_fences_competing_publication(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

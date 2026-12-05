@@ -328,11 +328,13 @@ def build_project(
     extra_sources: Mapping[str, Mapping[str, bytes]] | None = None,
     *,
     mode: str = "folder",
+    storage_teardown_s: float = 5,
     **overrides: Any,
 ) -> Project:
     """Decode a tree (S0/S1, the real pass) and embed it (S2, with the labelled doubles, image and reference jobs);
     returns the project. `extra_sources` (id -> files) adds more folder-mode sources after `main`, each with its own
-    input root; `mode` is the mode of `main` (`free_style` builds the free-style twin of a tree); `overrides` (dotted S3
+    input root; `mode` is the mode of `main` (`free_style` builds the free-style twin of a tree); `storage_teardown_s`
+    is the store's close cutoff (`runtime.teardown_timeout_s`), which S3 workers inherit; `overrides` (dotted S3
     profile paths) set the folder-mode values S0 and S2 read."""
     write_tree(root / "in", dict(files if files is not None else tree_files()))
     decode_values = profile_values(root, root / "in")
@@ -360,7 +362,7 @@ def build_project(
         gpu_values["input"]["sources"].append(dict(spec))
         sources.append(spec)
     decode_settings = DecodeSettings.from_values(decode_values)
-    store = open_store(root)
+    store = open_store(root, teardown_timeout_s=storage_teardown_s)
     report = run_inline(store, decode_settings)
     assert report.shards and all(
         not s.skipped for s in report.shards

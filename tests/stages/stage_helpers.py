@@ -129,11 +129,15 @@ def settings_of(values: dict[str, Any]) -> DecodeSettings:
     return DecodeSettings.from_values(values)
 
 
-def open_store(root: Path, *, resume: bool = True, run_id: str = "run-1") -> Storage:
+def open_store(
+    root: Path, *, resume: bool = True, run_id: str = "run-1", teardown_timeout_s: float = 5
+) -> Storage:
     # the layer's real sleep: a no-op sleep made the backoff above void (every retry ran at once)
     return owned_stores.own(
         Storage.open(
-            StorageSettings.from_values(storage_block(root), teardown_timeout_s=5, resume=resume),
+            StorageSettings.from_values(
+                storage_block(root), teardown_timeout_s=teardown_timeout_s, resume=resume
+            ),
             root,
             run_id,
         )

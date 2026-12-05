@@ -154,8 +154,13 @@ jobs:
         # the counts are the balancing measure, per-step durations were not recorded). `trees` is split on spaces;
         # each tree is its own pytest session (their conftest files differ, tools/ci/tests cannot share one).
         shard:
+          # tests/profile ran out of the 32-min step at 88% on Windows (run 47536016707). Its two slowest files (53% of
+          # its summed test time on the dev machine, T-CIFIX-1205B) are their own shard; `profile` deselects them
+          # (SPLIT_FILES below lists the same files: tools/ci/tests checks both lists agree).
           - name: profile
             trees: tests/profile
+          - name: profile-heavy
+            trees: tests/profile/test_validation.py tests/profile/test_schema_export.py
           - name: agent-workflow
             trees: tools/agent-workflow/tests
           - name: fit-vlm
@@ -236,12 +241,18 @@ jobs:
         timeout-minutes: 32
         env:
           SHARD_TREES: ${{ matrix.shard.trees }}
+          # test files that run as trees of their own shard: the session of the directory that holds one deselects it
+          SPLIT_FILES: tests/profile/test_validation.py tests/profile/test_schema_export.py
         run: |
           status=0
           for tree in $SHARD_TREES; do
             echo "=== pytest $tree ==="
             # without the `tests/` prefix: keys of the Windows 259-character path limit fit (run 46198913774)
             base="${tree#tests/}"
-            python -B tools/agent-workflow/test_slot.py -- python -X faulthandler -m pytest -q -p no:cacheprovider -n 2 --basetemp ".tmp/ci/${base//\//-}" "$tree" || status=1
+            skip=()
+            for split in $SPLIT_FILES; do
+              if [ "${split%/*}" = "$tree" ]; then skip+=(--deselect "$split"); fi
+            done
+            python -B tools/agent-workflow/test_slot.py -- python -X faulthandler -m pytest -q -p no:cacheprovider -n 2 --basetemp ".tmp/ci/${base//\//-}" "${skip[@]}" "$tree" || status=1
           done
           exit $status

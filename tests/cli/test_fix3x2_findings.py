@@ -24,6 +24,7 @@ import pytest
 
 from curation import cancel, exit_record, teardown
 from curation.storage.layer import Storage
+from curation.storage.pool import Unsettled
 
 HOOKS: list[tuple[int, str]] = []
 
@@ -515,8 +516,11 @@ def test_r3_prefetch_release_ranks_hostile_failures_without_their_code() -> None
 
     from curation.storage.pool import BoundedPool
 
+    closed = threading.Event()
+
     class Orphan:
         def close(self) -> None:
+            closed.set()
             raise _hostile()
 
     def load(item: int) -> object:
@@ -540,12 +544,16 @@ def test_r3_prefetch_release_ranks_hostile_failures_without_their_code() -> None
     generator = Storage.prefetch(layer, [0, 1, 2], load)  # type: ignore[arg-type]
     try:
         assert next(generator) == "received"
-        time.sleep(0.3)  # the producer fails on item 1, closes the orphan of item 2 and ends
+        # the producer fails on item 1, closes the orphan of item 2 and ends; waited for, never a fixed sleep: a loaded
+        # runner was still inside the producer after 0.3 s (CI 47536016707, close took 0.266 s, T-CIFIX-1205B)
+        assert closed.wait(5.0)
         HOOKS.clear()
-        error, on_owner, elapsed = _owner_raise(generator.close)
+        error, on_owner, _elapsed = _owner_raise(generator.close)
     finally:
         pool.close()
-    assert on_owner == [] and elapsed < 0.2
+    # The release contract is its cutoff (`teardown_timeout_s`, layer.py `prefetch`): a producer that has not ended by
+    # then raises `Unsettled`, never the ranked failure checked below, so no wall-clock bound is asserted here.
+    assert on_owner == [] and not issubclass(type(error), Unsettled)  # `type`: no hostile `__class__` call
     notes = [n for n in _notes(error) if isinstance(n, str)]
     assert any(n.startswith("releasing prefetched values failed: ") for n in notes), notes
 

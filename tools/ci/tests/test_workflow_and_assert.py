@@ -123,6 +123,23 @@ def test_the_shards_cover_the_whole_suite_once_through_the_slot_limiter(workflow
     pytest_steps = [r for r in runs if "pytest" in r]
     assert len(pytest_steps) == 1 and "pytest" not in "".join(s.get("run", "") for s in steps(workflow))
     command = pytest_steps[0]
+    # Pin the complete executable script: a partial substring check permits extra selection arguments or mutations.
+    assert [
+        line.strip() for line in command.splitlines() if line.strip() and not line.lstrip().startswith("#")
+    ] == [
+        "status=0",
+        "for tree in $SHARD_TREES; do",
+        'echo "=== pytest $tree ==="',
+        'base="${tree#tests/}"',
+        "skip=()",
+        "for split in $SPLIT_FILES; do",
+        'if [ "${split%/*}" = "$tree" ]; then skip+=(--deselect "$split"); fi',
+        "done",
+        "python -B tools/agent-workflow/test_slot.py -- python -X faulthandler -m pytest -q "
+        '-p no:cacheprovider -n 2 --basetemp ".tmp/ci/${base//\\//-}" "${skip[@]}" "$tree" || status=1',
+        "done",
+        "exit $status",
+    ]
     # One session per tree through the limiter, `-n 2`, a basetemp per tree, and every tree still run after a failure.
     assert (
         "for tree in $SHARD_TREES; do" in command and "|| status=1" in command and "exit $status" in command
@@ -131,20 +148,28 @@ def test_the_shards_cover_the_whole_suite_once_through_the_slot_limiter(workflow
         "python -B tools/agent-workflow/test_slot.py -- python -X faulthandler -m pytest -q "
         "-p no:cacheprovider -n 2 --basetemp" in command
     )
-    assert 'base="${tree#tests/}"' in command and r'--basetemp ".tmp/ci/${base//\//-}" "$tree"' in command
+    assert 'base="${tree#tests/}"' in command
+    assert r'--basetemp ".tmp/ci/${base//\//-}" "${skip[@]}" "$tree"' in command
+    # T-CIFIX-1205B: a split file is deselected only by the session of the directory that holds it
+    assert 'if [ "${split%/*}" = "$tree" ]; then skip+=(--deselect "$split"); fi' in command
     step = next(s for s in job["steps"] if "pytest" in s.get("run", ""))
     shards = job["strategy"]["matrix"]["shard"]
     assert step["env"]["SHARD_TREES"] == "${{ matrix.shard.trees }}"
     # The whole suite (decision 77): each test tree in exactly one shard.
     trees = sorted(tree for shard in shards for tree in shard["trees"].split())
     assert trees == sorted(set(trees)), "a tree is run by two shards"
+    # A test file under a directory tree runs in its own shard only when SPLIT_FILES lists it (the directory's
+    # session deselects exactly those), so no test runs twice and none is dropped.
+    split = sorted(step["env"]["SPLIT_FILES"].split())
+    nested = sorted(t for t in trees if any(t.startswith(d + "/") for d in trees))
+    assert nested == split and all((REPO_ROOT / f).is_file() and f.rsplit("/", 1)[0] in trees for f in split)
     # Every directory under tests/ that holds a test module is in a shard: a new tree cannot be left out of CI.
     # T-CIFIX-1129: the test modules directly under tests/ are trees of their own (no shard ran them before)
     found = sorted(
         {p.parent.relative_to(REPO_ROOT).as_posix() for p in (REPO_ROOT / "tests").glob("*/test_*.py")}
         | {p.relative_to(REPO_ROOT).as_posix() for p in (REPO_ROOT / "tests").glob("test_*.py")}
     )
-    assert [t for t in trees if t.startswith("tests/")] == found
+    assert [t for t in trees if t.startswith("tests/") and t not in split] == found
     assert [t for t in trees if not t.startswith("tests/")] == [
         "experiments/aesthetic",
         "experiments/e2elarge",
@@ -154,6 +179,22 @@ def test_the_shards_cover_the_whole_suite_once_through_the_slot_limiter(workflow
     assert all((REPO_ROOT / tree).is_dir() or (REPO_ROOT / tree).is_file() for tree in trees)
     # pytest creates --basetemp but not its parents, and .tmp/ is not in a fresh checkout.
     assert runs.index("mkdir -p .tmp/ci") < runs.index(command)
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("skip=()", "skip=(--deselect tests/profile/test_config_key_effect.py)"),
+        ('"${skip[@]}" "$tree"', '"${skip[@]}" "$tree" -k selected'),
+        ('"${skip[@]}" "$tree"', '"${skip[@]}" "$tree" --ignore tests/profile'),
+    ],
+)
+def test_shard_checker_rejects_extra_selection(old: str, new: str) -> None:
+    text = WORKFLOW.read_text(encoding="utf-8")
+    assert old in text
+    altered = yaml.safe_load(text.replace(old, new))
+    with pytest.raises(AssertionError):
+        test_the_shards_cover_the_whole_suite_once_through_the_slot_limiter(altered)
 
 
 def test_pipeline_checks_use_the_root_settings(workflow: dict[Any, Any]) -> None:

@@ -43,6 +43,8 @@ S3 = (
     "reference_scores",
 )
 TOP1: dict[str, Any] = {"concepts.top_k": 1}
+# test-only headroom of `test_resume`'s close and stop bounds over a loaded runner (T-CIFIX-1205B)
+STOP_S = 60
 RED, GREEN, BLUE, GREY = (220, 40, 40), (40, 200, 60), (40, 60, 220), (128, 128, 128)
 
 
@@ -239,13 +241,19 @@ def test_fault(tmp_path: Path, mode: str) -> None:
 
 def test_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A run cut by a failed worker task, then one cut by a failed parent step, then a clean rerun: the files equal an
-    uninterrupted run's (R-031), and every cut run stopped its workers."""
-    whole = _project(tmp_path, "w")
+    uninterrupted run's (R-031), and every cut run stopped its workers.
+
+    T-CIFIX-1205B: the worker store close cutoff and `worker_stop_s` get headroom (test-only, never reached by a healthy
+    run). A worker that overruns either is fenced and keeps its claim until its process exits, and the parent fails
+    closed on it meanwhile. A thread worker's "process" is this test, so on a loaded runner (CI 47536016707) the cut
+    run raised that refusal instead of the fatal worker error. This test checks neither bound."""
+    bounds = {"concepts.run.cpu_processes": 2, "concepts.run.worker_stop_s": STOP_S}
+    whole = build_project(tmp_path / "w", _tree(0), {"second": _tree(100)}, storage_teardown_s=STOP_S, **TOP1)
     try:
-        _run(whole, ThreadLauncher(), **{"concepts.run.cpu_processes": 2})
+        _run(whole, ThreadLauncher(), **bounds)
     finally:
         whole.store.close()
-    cut = _project(tmp_path, "c")
+    cut = build_project(tmp_path / "c", _tree(0), {"second": _tree(100)}, storage_teardown_s=STOP_S, **TOP1)
     try:
 
         def no_memory(*a: Any, **k: Any) -> Any:
@@ -254,7 +262,7 @@ def test_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(worker_mod, "run_ref_stats_task", no_memory)
         launcher = _Recording()
         with pytest.raises(ConceptsError, match="a fatal worker error"):
-            _run(cut, launcher, **{"concepts.run.cpu_processes": 2})
+            _run(cut, launcher, **bounds)
         assert not any(h.is_alive() for h in launcher.handles)
         monkeypatch.undo()
 
@@ -265,10 +273,10 @@ def test_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(run_mod, "_run_reference_evidence", cut_parent)
         launcher = _Recording()
         with pytest.raises(RuntimeError, match="a parent step fails"):
-            _run(cut, launcher, **{"concepts.run.cpu_processes": 2})
+            _run(cut, launcher, **bounds)
         assert not any(h.is_alive() for h in launcher.handles)
         monkeypatch.undo()
-        last = _run(cut, ThreadLauncher(), **{"concepts.run.cpu_processes": 2})
+        last = _run(cut, ThreadLauncher(), **bounds)
     finally:
         cut.store.close()
     for rep in last.sources.values():
