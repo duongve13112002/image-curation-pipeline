@@ -36,6 +36,7 @@ def open_session(spec: ModelSpec, path: Path, device: str) -> Any:
         )
     options = ort.SessionOptions()
     options.intra_op_num_threads = onnx.intra_op_threads
+    options.inter_op_num_threads = onnx.inter_op_threads
     provider: Any = wanted
     if onnx.provider == "cuda":
         provider = (wanted, {"device_id": cuda_index(device, where)})

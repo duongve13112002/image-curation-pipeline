@@ -60,11 +60,13 @@ PINNED = {
 # T-AF-02: `storage.claim_lease_s` is an operational clock (`reads.UNHASHED_CLOCKS`): it moves these whole-profile
 # hashes only, never a stage hash. T-AF-08 (merged on top): representative priority and doubt actions move all four.
 # T-AF-25: gpu_scratch_gb enters the full profile identity; removing it restores each previous pin.
+# T-AF-26 (merged on top of T-AF-25): the new required key `models.*.onnx.inter_op_threads` in the shared base
+# profile moves all four again.
 WITH_CLOCKS = {
-    "configs/curation.example.yaml": "sha256:de797f5620c0db06ce1f07c3729a2fd19637b51c5c0567d22665473d471b7424",
-    "configs/curation.dev.example.yaml": "sha256:e68e6afb564aa966a62ad22b05a3e559ed7d50297d5c4991a52f1d8274e6d7c1",
-    "configs/curation.server.proposal.yaml": "sha256:f089210d80686bdb0068558b099236554c62fe925470e11b2fc4a4bb12485027",
-    "configs/curation.dev.e2elarge.yaml": "sha256:8bac075f6bb1ca5e701c1acfa8dd142b5bf8942c6e407eb28e3a5079c62849e7",
+    "configs/curation.example.yaml": "sha256:153c632dfb11221532d6ca2bd5f365a7bc962764ce2b4b0f9f4f71bd7e2e007f",
+    "configs/curation.dev.example.yaml": "sha256:a003739d1ba3f22e2d7cb8a18608f99c0d2a0eb5ec3adcbeb6ee1b52271d82b8",
+    "configs/curation.server.proposal.yaml": "sha256:e4aeacacdb5a4132a792fc72b411362d1a9539422d20d2ecb9dc55a85aaf8a71",
+    "configs/curation.dev.e2elarge.yaml": "sha256:65666cb536404545cb4aea054ef4a6214c1dcf9d17e5f39928c3b910a1ae8d58",
 }
 GPU_LIFECYCLE = (("gpu_pass",), ("concepts", "run"))  # T-GPUSTART: blocks holding the two new keys each
 # T-032: the keys added after 4abaf2a; with the probe off none of them reaches a hash
@@ -144,6 +146,9 @@ def test_a_shipped_profile_is_eager_and_keeps_its_hash(name: str) -> None:
     del legacy["fit"]["calibration"]["isotonic_min_block_rows"]  # T-KWFIX (decision 545), after the pins too
     del legacy["fit"]["vlm_label_exclusions"]  # T-KWREFIT (decision 561), after the pins too
     del legacy["input"]["folder_mode"]["folder_name_format"]  # T-AF-19, decision 675
+    for model in legacy["models"].values():  # T-AF-26 (PF-011) added `onnx.inter_op_threads` after the pins
+        if isinstance(model, dict) and isinstance(model.get("onnx"), dict):
+            del model["onnx"]["inter_op_threads"]
     if "curation.dev." not in name:
         legacy["ground_truth"]["silver"]["families"] = {}  # T-AF-19 base example mapping
     _restore_pre_480(legacy, name)

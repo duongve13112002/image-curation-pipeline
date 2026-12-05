@@ -122,6 +122,7 @@ class OnnxOptions:
 
     provider: str  # `cpu` or `cuda`; a provider that did not load is refused, never replaced
     intra_op_threads: int
+    inter_op_threads: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -839,6 +840,7 @@ def _onnx(raw: Any, where: str) -> OnnxOptions:
     return OnnxOptions(
         provider=_enum(raw, where, "provider", ONNX_PROVIDERS),
         intra_op_threads=_int(raw, where, "intra_op_threads", 1),
+        inter_op_threads=_int(raw, where, "inter_op_threads", 1),
     )
 
 

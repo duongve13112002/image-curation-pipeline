@@ -35,8 +35,9 @@ RUN_ID = "pin-run"
 # and evidence sha256 header. `PIN_CALIBRATOR_POSIX`, `PIN_CONFIG_HASH`, and `PIN_STAGE_INPUTS` did not move.
 # Clipstral (890d6ed1) adds profile model entries; T-AF-18 binds the report to that profile hash.
 # T-AF-25: gpu_scratch_gb moves the profile hash embedded in the fit report and overlay.
-PIN_FIT_JSON = "sha256:3a0396889a4103b7b751fd1be396d9627267fe87de45b79626c7a55e79c52cfd"
-PIN_OVERLAY = "sha256:5339579e4aed57409fd0d4537a0fd6988295f76403eba4aabdd9cfd10e142d00"
+# T-AF-26 (merged on top): the five ONNX inter-op thread fields change profile identity embedded in fit evidence.
+PIN_FIT_JSON = "sha256:7bdb6b3cd1538f29ebdd0172a1c9ad93df08bda5396b06137467b8dec8cff3f1"
+PIN_OVERLAY = "sha256:841748f69245e8c1957bce2d36c21b9ba43717b2245fb3caf40f170dc962c2cb"
 PIN_CALIBRATOR_POSIX = "sha256:602fbad4f7b333bb1b8149b15e0e7dc99ddc535ac587a088f67132b8b62b32ad"
 # re-measured after the merge of main `6e04c563`. The d000ed3a values were `04a9de4c...` and `e84a893b...`. The same
 # probe-on profile with main's identity changes undone (T-VLMCAL keys removed, decision 480 credential name restored)
@@ -52,10 +53,11 @@ PIN_CALIBRATOR_POSIX = "sha256:602fbad4f7b333bb1b8149b15e0e7dc99ddc535ac587a088f
 # T-AF-02 (merged on top of T-AF-10): `storage.claim_lease_s` (an unhashed operational clock) moves the whole-profile
 # hash only; PIN_STAGE_INPUTS did not move.
 # T-AF-08 (merged on top of T-AF-02): the example doubt action and representative priority move both identities.
-PIN_CONFIG_HASH = "sha256:a84d28c07ad7af380d19177d4639e0f7620ab64b141d3b7030852300997800e7"
+# T-AF-26 (merged on top of T-AF-25): the five ONNX inter-op thread fields also change the S2/S3 inputs.
+PIN_CONFIG_HASH = "sha256:79f08b4900a8776418c6ae6a9585b84f9c264b01f4826d9ae9226ccf35983a25"
 # T-AF-06: disabled context generator inputs no longer belong to S3.
 PIN_STAGE_INPUTS = (
-    "sha256:ceac7ee9879cfdbb73aeed1246efd70f3c5796d89ca49732aabeb8769761aa82"  # T-AF-25 S4 scratch
+    "sha256:12ba4aabe4ac3aea6dcb8fd60bf71850251b47c02c8b9be06002ecb567dd5edc"  # T-AF-25, T-AF-26
 )
 
 

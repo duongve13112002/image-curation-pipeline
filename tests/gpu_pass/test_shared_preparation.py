@@ -72,7 +72,7 @@ def test_group_counts_preserve_bytes_and_decode_prepare_once(
             refs[1] = ThumbRef(refs[1].content_id, None, "member_unreadable: ValueError")
         return refs
 
-    def decode(data: bytes) -> Image.Image:
+    def decode(data: bytes | Image.Image) -> Image.Image:
         with lock:
             counts["decode"] += 1
         return original_decode(data)
@@ -102,7 +102,7 @@ def test_group_counts_preserve_bytes_and_decode_prepare_once(
         finally:
             host.close()
         assert counts == {
-            "decode": count - int(corrupt),
+            "decode": count - 2 * int(corrupt),
             "prepare": (count - 2 * int(corrupt)) * len(settings.models()),
         }
         payload = _bytes(store, job.shard_id)

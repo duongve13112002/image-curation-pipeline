@@ -247,7 +247,9 @@ class Prefetcher:
     def _prep_one(self, item: tuple[str, bytes]) -> dict[str, np.ndarray] | None:
         try:
             with _pillow_limit(self._max_pixels):
-                img = decode_thumbnail(item[1])
+                opened = Image.open(io.BytesIO(item[1]))
+            with opened:
+                img = decode_thumbnail(opened)
         except (OSError, ValueError, Image.DecompressionBombError):
             return None
         return {m.model_id: prepare(img, m.input) for m in self._models}
@@ -375,15 +377,26 @@ class ShardProcessor:
                 readable.append((ref.content_id, ref.data))
         outputs: dict[str, dict[str, np.ndarray]] = {s.slot: {} for s in self._settings.slots}
         labels: dict[str, tuple[str, ...]] = {}
-        prepared = self._shared_inputs(job, readable, meter) if len(self._groups) > 1 else None
+        prepared = self._shared_inputs(job, readable) if len(self._groups) > 1 else None
         group_peaks: list[float] = []
-        for group in self._groups:
+        for group_index, group in enumerate(self._groups):
             adapters = self._host.use(group)
             for spec in group:
                 models[spec.model_id] = self._model_entry(
                     spec, self._host.last_load_s.get(spec.model_id, 0.0)
                 )
-            self._run_group(group, adapters, readable, status, outputs, labels, prepared, meter, models)
+            self._run_group(
+                group,
+                adapters,
+                readable,
+                status,
+                outputs,
+                labels,
+                prepared,
+                meter,
+                models,
+                populate_shared=prepared is not None and group_index == 0,
+            )
             for (
                 spec
             ) in group:  # the process peak when this model's group ended (max_memory_reserved is per device)
@@ -422,9 +435,7 @@ class ShardProcessor:
         result.sweep_note = "skipped=coordinator housekeeping"
         return result
 
-    def _shared_inputs(
-        self, job: ShardJob, readable: list[tuple[str, bytes]], meter: Meter | None = None
-    ) -> Chunk:
+    def _shared_inputs(self, job: ShardJob, readable: list[tuple[str, bytes]]) -> Chunk:
         models = self._settings.models()
         needed = prepared_buffer_bytes(
             readable, models, self._settings.decode_threads, self._settings.max_image_pixels
@@ -436,7 +447,18 @@ class ShardProcessor:
                 f"gpu_pass.prepared_buffer_mb configured {self._settings.prepared_buffer_mb} MiB; "
                 "reduce the decode shard size or increase the buffer before running"
             )
-        prepared = Chunk([], {m.model_id: [] for m in models})
+        return Chunk([], {m.model_id: [] for m in models})
+
+    @contextmanager
+    def _populate_shared(
+        self,
+        readable: list[tuple[str, bytes]],
+        group: Sequence[ModelSpec],
+        prepared: Chunk,
+        chunk_size: int,
+        meter: Meter | None,
+    ) -> Iterator[Iterator[Chunk]]:
+        models = self._settings.models()
         with Prefetcher(
             readable,
             models,
@@ -447,11 +469,27 @@ class ShardProcessor:
             teardown_s=self._settings.teardown_timeout_s,
             max_pixels=self._settings.max_image_pixels,
         ) as chunks:
-            for chunk in chunks:
-                prepared.ids.extend(chunk.ids)
-                for model in models:
-                    prepared.inputs[model.model_id].extend(chunk.inputs[model.model_id])
-        return prepared
+
+            def fill() -> Iterator[Chunk]:
+                start = 0
+                for chunk in chunks:
+                    prepared.ids.extend(chunk.ids)
+                    for model in models:
+                        prepared.inputs[model.model_id].extend(chunk.inputs[model.model_id])
+                    while len(prepared.ids) - start >= chunk_size:
+                        end = start + chunk_size
+                        yield Chunk(
+                            prepared.ids[start:end],
+                            {model.model_id: prepared.inputs[model.model_id][start:end] for model in group},
+                        )
+                        start = end
+                if start < len(prepared.ids):
+                    yield Chunk(
+                        prepared.ids[start:],
+                        {model.model_id: prepared.inputs[model.model_id][start:] for model in group},
+                    )
+
+            yield fill()
 
     # ---- one model group over the shard ---------------------------------------------------------------
     def _run_group(
@@ -465,6 +503,8 @@ class ShardProcessor:
         prepared: Chunk | None = None,
         meter: Meter | None = None,
         models: dict[str, dict[str, Any]] | None = None,
+        *,
+        populate_shared: bool = False,
     ) -> None:
         if not readable:
             return
@@ -493,6 +533,8 @@ class ShardProcessor:
                 max_pixels=self._settings.max_image_pixels,
             )
             if prepared is None
+            else self._populate_shared(readable, group, prepared, chunk_size, meter)
+            if populate_shared
             else nullcontext(cached_chunks(prepared, group, chunk_size))
         ) as chunks:
             for chunk in chunks:

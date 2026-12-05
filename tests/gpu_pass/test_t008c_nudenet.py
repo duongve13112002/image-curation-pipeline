@@ -74,7 +74,7 @@ def _entry(root: Path) -> dict[str, Any]:
         "batch_size": 3,
         "vram_gb": 0.0,
         "input": {"resize": "pad", "size": 16, "resample": "BILINEAR", "mean": None, "std": None},
-        "onnx": {"provider": "cpu", "intra_op_threads": 2},
+        "onnx": {"provider": "cpu", "intra_op_threads": 2, "inter_op_threads": 1},
     }
 
 
@@ -114,6 +114,7 @@ def _onnx(s: GpuPassSettings) -> OnnxOptions:
 OVERRIDES: list[Any] = [
     ("models.nudenet-test.onnx.provider", "cuda", lambda s: _onnx(s).provider, "cuda"),
     ("models.nudenet-test.onnx.intra_op_threads", 7, lambda s: _onnx(s).intra_op_threads, 7),
+    ("models.nudenet-test.onnx.inter_op_threads", 3, lambda s: _onnx(s).inter_op_threads, 3),
     ("models.nudenet-test.input.size", 32, lambda s: _slot(s).model.input.size, 32),
     ("models.nudenet-test.input.resize", "squash", lambda s: _slot(s).model.input.resize, "squash"),
     ("models.nudenet-test.vram_gb", 0.5, lambda s: _slot(s).model.vram_gb, 0.5),
@@ -258,7 +259,11 @@ def test_t008c_a_missing_key_is_refused(root: Path, dotted: str, text: str) -> N
 
 def test_t008c_the_onnx_block_belongs_to_the_detector_adapter_only(root: Path) -> None:
     values = _values(root)
-    values["models"]["freepik-nsfw"]["onnx"] = {"provider": "cpu", "intra_op_threads": 1}
+    values["models"]["freepik-nsfw"]["onnx"] = {
+        "provider": "cpu",
+        "intra_op_threads": 1,
+        "inter_op_threads": 1,
+    }
     with pytest.raises(
         GpuPassConfigError,
         match="onnx is required by the adapters onnx_detector, onnx_text_detector and refused",

@@ -53,7 +53,7 @@ def _entry(root: Path) -> dict[str, Any]:
         "batch_size": 3,
         "vram_gb": 0.0,
         "input": {"resize": "pad", "size": 16, "resample": "BILINEAR", "mean": None, "std": None},
-        "onnx": {"provider": "cpu", "intra_op_threads": 2},
+        "onnx": {"provider": "cpu", "intra_op_threads": 2, "inter_op_threads": 1},
     }
 
 

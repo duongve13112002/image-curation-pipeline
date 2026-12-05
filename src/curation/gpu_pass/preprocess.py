@@ -21,9 +21,9 @@ from .settings import InputSpec
 BYTES_PER_CHANNEL_MAX = 255.0  # protocol-bound: 8-bit channels (the thumbnails are 8-bit JPEG)
 
 
-def decode_thumbnail(data: bytes) -> Image.Image:
+def decode_thumbnail(data: bytes | Image.Image) -> Image.Image:
     """The thumbnail JPEG as an RGB image; `OSError` or `ValueError` when the bytes are not a decodable image."""
-    with Image.open(io.BytesIO(data)) as img:
+    with Image.open(io.BytesIO(data)) if isinstance(data, bytes) else data as img:
         img.load()
         return img.convert("RGB")
 

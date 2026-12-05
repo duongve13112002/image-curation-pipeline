@@ -66,7 +66,7 @@ def _entry(root: Path) -> dict[str, Any]:
         "batch_size": 3,
         "vram_gb": 0.0,
         "input": dict(INPUT),
-        "onnx": {"provider": "cpu", "intra_op_threads": 2},
+        "onnx": {"provider": "cpu", "intra_op_threads": 2, "inter_op_threads": 1},
         "postprocess": {
             "binarize_thresh": 0.3,
             "box_thresh": 0.5,

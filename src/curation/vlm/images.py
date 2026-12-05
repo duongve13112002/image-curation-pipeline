@@ -59,9 +59,7 @@ class PreparedImage:
     warnings: tuple[ClientWarning, ...] = ()
 
 
-# Pillow reads its pixel limit from a process global. Image preparation threads share one process, so the limit is set
-# only while one call opens and loads its image, and that whole span holds this lock (it serialises the decode of
-# concurrent preparations in one process; the HTTP request stays outside).
+# Pillow reads its pixel limit from a process global during Image.open. Serialize opens, not the subsequent decode.
 _LIMIT_LOCK = threading.RLock()
 
 
@@ -97,7 +95,9 @@ def prepare_image(
     if isinstance(max_image_pixels, bool) or not isinstance(max_image_pixels, int) or max_image_pixels < 1:
         raise ImageError(f"max_image_pixels must be a positive integer, got {max_image_pixels!r}")
     try:
-        with _pixel_limit(max_image_pixels), Image.open(io.BytesIO(data)) as probe:
+        with _pixel_limit(max_image_pixels):
+            probe = Image.open(io.BytesIO(data))
+        with probe:
             source_format = probe.format
             width, height = probe.size
             probe.verify()
@@ -119,7 +119,9 @@ def prepare_image(
             ),
         )
     try:
-        with _pixel_limit(max_image_pixels), Image.open(io.BytesIO(data)) as img:
+        with _pixel_limit(max_image_pixels):
+            img = Image.open(io.BytesIO(data))
+        with img:
             img.load()
             oriented = ImageOps.exif_transpose(img)  # the copy has no EXIF: bake the orientation in
             if within or max_side is None:

@@ -627,8 +627,12 @@
           "onnx": {
             "type": "object",
             "additionalProperties": false,
-            "required": ["provider", "intra_op_threads"],
-            "properties": {"provider": {"enum": ["cpu", "cuda"]}, "intra_op_threads": {"type": "integer", "minimum": 1}}
+            "required": ["provider", "intra_op_threads", "inter_op_threads"],
+            "properties": {
+              "provider": {"enum": ["cpu", "cuda"]},
+              "intra_op_threads": {"type": "integer", "minimum": 1},
+              "inter_op_threads": {"type": "integer", "minimum": 1}
+            }
           },
           "postprocess": {
             "type": "object",

@@ -339,7 +339,9 @@ def _model_entry() -> Obj:
         ),  # vector width of the embedding adapters, checked against the real output
         # T-008c: how onnxruntime runs the model; required by the adapter onnx_detector and refused by the others
         # (the stage checks). `provider` cpu or cuda; `intra_op_threads` is a resource bound of the CPU provider
-        onnx=obj(provider=enum(*ONNX_PROVIDERS), intra_op_threads=integer(min=1)),
+        onnx=obj(
+            provider=enum(*ONNX_PROVIDERS), intra_op_threads=integer(min=1), inter_op_threads=integer(min=1)
+        ),
         # T-008b: DB post-processing of the text detector (artifact-bound values of its inference.yml, PaddleX
         # `DBPostProcess`); required by the adapter onnx_text_detector and refused by the others (the stage checks).
         # `area_mode` map: the share of the probability map above `binarize_thresh`; boxes: the union of the unclipped

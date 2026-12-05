@@ -130,26 +130,52 @@ class TorchSolver:
             w = t_.zeros((m, d), device=self._device, dtype=self._dtype)
             b = t_.zeros(m, device=self._device, dtype=self._dtype)
             wy, by = w.clone(), b.clone()
+            if not m:
+                peak = float(t_.cuda.max_memory_allocated(self._device)) / 2**20 if cuda else None
+                return BatchFit(
+                    wy.to(t_.float64).cpu().numpy(), by.to(t_.float64).cpu().numpy(), 1, 0.0, peak
+                )
+            found = t_.zeros((), device=self._device, dtype=t_.bool)
+            first_k = t_.zeros((), device=self._device, dtype=t_.int64)
+            first_grad = t_.zeros((), device=self._device, dtype=self._dtype)
+            chosen_w, chosen_b = w.clone(), b.clone()
             t = 1.0
-            for k in range(1, max_iter + 1):
-                z = wy @ xs.T + by[:, None]
-                r = ss * (t_.sigmoid(z) - ys)
-                gw = r @ xs + lam * wy
-                gb = r.sum(dim=1)
-                gmax = float(t_.maximum(gw.abs().max(), gb.abs().max()).item()) if m else 0.0
-                if gmax < tolerance:
+            k = 0
+            block = 1
+            while k < max_iter:
+                for _ in range(min(block, max_iter - k)):
+                    k += 1
+                    z = wy @ xs.T + by[:, None]
+                    r = ss * (t_.sigmoid(z) - ys)
+                    gw = r @ xs + lam * wy
+                    gb = r.sum(dim=1)
+                    gmax = t_.maximum(gw.abs().max(), gb.abs().max())
+                    first = (gmax.to(t_.float64) < tolerance) & ~found
+                    chosen_w = t_.where(first, wy, chosen_w)
+                    chosen_b = t_.where(first, by, chosen_b)
+                    first_k = t_.where(first, k, first_k)
+                    first_grad = t_.where(first, gmax, first_grad)
+                    found = found | first
+                    w_new, b_new = wy - eta * gw, by - eta * gb
+                    t_new = (1.0 + (1.0 + 4.0 * t * t) ** 0.5) / 2.0
+                    mom = (t - 1.0) / t_new
+                    wy, by = w_new + mom * (w_new - w), b_new + mom * (b_new - b)
+                    w, b, t = w_new, b_new, t_new
+                if bool(found.cpu().numpy()):
+                    metadata = t_.stack((first_k.to(t_.float64), first_grad.to(t_.float64))).cpu().numpy()
                     peak = float(t_.cuda.max_memory_allocated(self._device)) / 2**20 if cuda else None
                     return BatchFit(
-                        wy.to(t_.float64).cpu().numpy(), by.to(t_.float64).cpu().numpy(), k, gmax, peak
+                        chosen_w.to(t_.float64).cpu().numpy(),
+                        chosen_b.to(t_.float64).cpu().numpy(),
+                        int(metadata[0]),
+                        float(metadata[1]),
+                        peak,
                     )
-                w_new, b_new = wy - eta * gw, by - eta * gb
-                t_new = (1.0 + (1.0 + 4.0 * t * t) ** 0.5) / 2.0
-                mom = (t - 1.0) / t_new
-                wy, by = w_new + mom * (w_new - w), b_new + mom * (b_new - b)
-                w, b, t = w_new, b_new, t_new
+                block *= 2
+            final_grad = float(gmax.cpu().numpy())
         raise ProbeNotConverged(
             f"the probe solver did not reach tolerance {tolerance} in {max_iter} iterations (largest gradient "
-            f"{gmax:.3g}); raise concepts.probe.max_iter or concepts.probe.l2"
+            f"{final_grad:.3g}); raise concepts.probe.max_iter or concepts.probe.l2"
         )
 
     def logits(self, x: np.ndarray, coef: np.ndarray, intercept: np.ndarray) -> np.ndarray:

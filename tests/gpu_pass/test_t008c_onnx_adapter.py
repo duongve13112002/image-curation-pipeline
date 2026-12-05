@@ -83,7 +83,7 @@ def _spec(path: Path, *, provider: str = "cpu", threads: int = 2, size: int = SI
             "batch_size": 2,
             "vram_gb": 0 if provider == "cpu" else 1,
             "input": {"resize": "pad", "size": size, "resample": "BILINEAR", "mean": None, "std": None},
-            "onnx": {"provider": provider, "intra_op_threads": threads},
+            "onnx": {"provider": provider, "intra_op_threads": threads, "inter_op_threads": 1},
         },
     )
 

@@ -1,12 +1,14 @@
 """F-053, R-031: a thumbnail rejected by Pillow's pixel limit must be an unreadable row, not a shard crash."""
 
 import io
+import threading
 from pathlib import Path
 
 import pytest
 from PIL import Image
 
 from curation.gpu_pass import shard
+from curation.gpu_pass.preprocess import decode_thumbnail
 from curation.gpu_pass.settings import GpuPassConfigError, GpuPassSettings
 from curation.gpu_pass.shard import Prefetcher, prepared_buffer_bytes
 from gp_helpers import gp_values
@@ -62,6 +64,29 @@ def test_thumbnail_pixel_limit_is_respected() -> None:
     Image.new("RGB", (4, 4)).save(buf, format="PNG")
     assert _thumbnail_too_large(buf.getvalue(), 15)
     assert not _thumbnail_too_large(buf.getvalue(), 16)
+
+
+def test_thumbnail_decode_does_not_hold_pixel_limit_lock(monkeypatch: pytest.MonkeyPatch) -> None:
+    buf = io.BytesIO()
+    Image.new("RGB", (4, 4), "red").save(buf, format="PNG")
+    original = decode_thumbnail
+    observations: list[bool] = []
+
+    def decode(data: Image.Image) -> Image.Image:
+        def probe() -> None:
+            acquired = shard._PILLOW_LIMIT_LOCK.acquire(blocking=False)
+            observations.append(acquired)
+            if acquired:
+                shard._PILLOW_LIMIT_LOCK.release()
+
+        thread = threading.Thread(target=probe)
+        thread.start()
+        thread.join()
+        return original(data)
+
+    monkeypatch.setattr(shard, "decode_thumbnail", decode)
+    assert Prefetcher([], [], 1, 1, 1, teardown_s=1, max_pixels=16)._prep_one(("id", buf.getvalue())) == {}
+    assert observations == [True]
 
 
 def test_thumbnail_limit_override_changes_identity_and_missing_limit_is_refused(tmp_path: Path) -> None:

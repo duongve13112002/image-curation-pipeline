@@ -37,6 +37,7 @@ OVERRIDES = [
     ),
     _case(f"{_MODEL}.onnx.provider", "cuda", "cuda"),
     _case(f"{_MODEL}.onnx.intra_op_threads", 8, "eight threads"),
+    _case(f"{_MODEL}.onnx.inter_op_threads", 3, "three inter-op threads"),
     _case(f"{_MODEL}.input.size", 640, "another size"),
     _case(f"{_MODEL}.vram_gb", 0, "zero on the cpu provider"),
     _case("filters.nsfw.nudenet_cuts.suggestive", 0.2, "0.2"),
@@ -56,6 +57,7 @@ REFUSALS = [
     _case(f"{_MODEL}.onnx", {"provider": "cpu"}, "no thread count"),
     _case(f"{_MODEL}.onnx.provider", "tpu", "unknown provider"),
     _case(f"{_MODEL}.onnx.intra_op_threads", 0, "zero threads"),
+    _case(f"{_MODEL}.onnx.inter_op_threads", 0, "zero inter-op threads"),
     _case(f"{_MODEL}.vram_gb", -1, "negative"),
     _case("filters.nsfw.nudenet_cuts.suggestive", 1.5, "above 1"),
     _case("filters.nsfw.nudenet_cuts.explicit", -0.1, "below 0"),
@@ -90,6 +92,11 @@ def test_t008c_every_head_key_is_required(root: Path, ready: dict[str, Any], key
     assert has_problem(problems_of(root, ready), f"{_HEAD}.{key}", "missing_key")
 
 
+def test_inter_op_threads_is_required(root: Path, ready: dict[str, Any]) -> None:
+    del_path(ready, f"{_MODEL}.onnx.inter_op_threads")
+    assert has_problem(problems_of(root, ready), f"{_MODEL}.onnx.inter_op_threads", "missing_key")
+
+
 def test_t008c_the_cut_points_must_not_be_reversed(root: Path, ready: dict[str, Any]) -> None:
     set_path(ready, "filters.nsfw.nudenet_cuts", {"suggestive": 0.9, "explicit": 0.4})
     assert has_problem(problems_of(root, ready), "filters.nsfw.nudenet_cuts", "cross")
@@ -118,7 +125,9 @@ def test_t008c_a_zero_working_set_is_refused_for_another_adapter_even_with_an_on
     """T-FUP-B (T-008c review F5, mutant m3): the adapter test of the zero-working-set rule must hold on its own; the
     entry carries `onnx: {provider: cpu}` so only the adapter tells it from a detector."""
     set_path(ready, "models.freepik-nsfw.vram_gb", 0)
-    set_path(ready, "models.freepik-nsfw.onnx", {"provider": "cpu", "intra_op_threads": 1})
+    set_path(
+        ready, "models.freepik-nsfw.onnx", {"provider": "cpu", "intra_op_threads": 1, "inter_op_threads": 1}
+    )
     problems = problems_of(root, ready)
     assert has_problem(problems, "models.freepik-nsfw.vram_gb", "cross")
     assert has_problem(problems, "models.freepik-nsfw.onnx", "cross")  # the presence rule fires as well
@@ -128,7 +137,9 @@ def test_t008c_the_onnx_block_belongs_to_the_detector_adapter_alone(
     root: Path, ready: dict[str, Any]
 ) -> None:
     """The stage refuses both directions at load; `curation validate` now agrees (T-008c review F5)."""
-    set_path(ready, "models.freepik-nsfw.onnx", {"provider": "cpu", "intra_op_threads": 1})
+    set_path(
+        ready, "models.freepik-nsfw.onnx", {"provider": "cpu", "intra_op_threads": 1, "inter_op_threads": 1}
+    )
     assert has_problem(problems_of(root, ready), "models.freepik-nsfw.onnx", "cross")
     del_path(ready, "models.freepik-nsfw.onnx")
     assert problems_of(root, ready) == []

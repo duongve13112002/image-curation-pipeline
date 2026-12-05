@@ -312,7 +312,7 @@ models:                                  # S2 artifact registry (T-008, docs/sta
     # Reference preprocessing: pad the image to a square (bottom and right, black), resize to the trained size, divide by 255, RGB. `pad` centres the
     # image instead (a translation; unmeasured, docs/implementation-notes.md). No mean and std: the input is in [0, 1].
     input: {resize: pad, size: 320, resample: BILINEAR, mean: null, std: null}
-    onnx: {provider: cpu, intra_op_threads: 4}   # cpu | cuda; a provider that did not load is refused (no silent CPU run); threads: example value, a resource bound
+    onnx: {provider: cpu, intra_op_threads: 4, inter_op_threads: 1}   # cpu | cuda; a provider that did not load is refused (no silent CPU run); threads: example value, a resource bound
   nudenet-640m:                          # the larger detector (an experiment, which of the two is better is measured, not assumed)
     adapter: onnx_detector
     source: url
@@ -324,7 +324,7 @@ models:                                  # S2 artifact registry (T-008, docs/sta
     batch_size: fit_from_bench
     vram_gb: fit_from_bench
     input: {resize: pad, size: 640, resample: BILINEAR, mean: null, std: null}
-    onnx: {provider: cpu, intra_op_threads: 4}
+    onnx: {provider: cpu, intra_op_threads: 4, inter_op_threads: 1}
   # S2c text-area signal (T-008b, decision 142): the PP-OCRv6 text detector (DB, official ONNX export, Apache-2.0), three tiers; the head
   # `gpu_pass.heads.text_area_ratio` picks one. The detector gives an area, never content (R-032). Pins are the PM's download of
   # 2026-11-12 (models/ppocrv6-*-det/, hub API `blobs=true`); `inference.yml` (883-886 bytes) is not listed: its values are copied below.
@@ -344,7 +344,7 @@ models:                                  # S2 artifact registry (T-008, docs/sta
     batch_size: fit_from_bench
     vram_gb: fit_from_bench              # 0 is accepted only with onnx.provider cpu
     input: {resize: multiple_of, size: null, resample: BILINEAR, mean: [0.485, 0.456, 0.406], std: [0.229, 0.224, 0.225], multiple_of: 32, limit_side_len: 960, limit_type: max, max_side_limit: 4000, channel_order: bgr}
-    onnx: {provider: cpu, intra_op_threads: 4}   # cpu | cuda; a provider that did not load is refused (no silent CPU run)
+    onnx: {provider: cpu, intra_op_threads: 4, inter_op_threads: 1}   # cpu | cuda; a provider that did not load is refused (no silent CPU run)
     postprocess: {binarize_thresh: 0.2, box_thresh: 0.4, unclip_ratio: 1.4, min_box_side: 3, max_candidates: 3000, area_mode: map}   # area_mode: map | boxes
   ppocrv6-small-det:                     # the example's default tier
     adapter: onnx_text_detector
@@ -357,7 +357,7 @@ models:                                  # S2 artifact registry (T-008, docs/sta
     batch_size: fit_from_bench
     vram_gb: fit_from_bench
     input: {resize: multiple_of, size: null, resample: BILINEAR, mean: [0.485, 0.456, 0.406], std: [0.229, 0.224, 0.225], multiple_of: 32, limit_side_len: 960, limit_type: max, max_side_limit: 4000, channel_order: bgr}
-    onnx: {provider: cpu, intra_op_threads: 4}
+    onnx: {provider: cpu, intra_op_threads: 4, inter_op_threads: 1}
     postprocess: {binarize_thresh: 0.2, box_thresh: 0.45, unclip_ratio: 1.4, min_box_side: 3, max_candidates: 3000, area_mode: map}
   ppocrv6-medium-det:
     adapter: onnx_text_detector
@@ -370,7 +370,7 @@ models:                                  # S2 artifact registry (T-008, docs/sta
     batch_size: fit_from_bench
     vram_gb: fit_from_bench
     input: {resize: multiple_of, size: null, resample: BILINEAR, mean: [0.485, 0.456, 0.406], std: [0.229, 0.224, 0.225], multiple_of: 32, limit_side_len: 960, limit_type: max, max_side_limit: 4000, channel_order: bgr}
-    onnx: {provider: cpu, intra_op_threads: 4}
+    onnx: {provider: cpu, intra_op_threads: 4, inter_op_threads: 1}
     postprocess: {binarize_thresh: 0.2, box_thresh: 0.45, unclip_ratio: 1.4, min_box_side: 3, max_candidates: 3000, area_mode: map}
 
 model_store:                             # decision 122 (T-008): where model files come from; the libraries themselves stay offline

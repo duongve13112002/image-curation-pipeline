@@ -112,7 +112,7 @@ def _spec(path: Path, *, provider: str = "cpu", post: PostprocessSpec = POST, th
                 "max_side_limit": 128,
                 "channel_order": "rgb",
             },
-            "onnx": {"provider": provider, "intra_op_threads": threads},
+            "onnx": {"provider": provider, "intra_op_threads": threads, "inter_op_threads": 1},
             "postprocess": {
                 "binarize_thresh": post.binarize_thresh,
                 "box_thresh": post.box_thresh,
