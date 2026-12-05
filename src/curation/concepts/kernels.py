@@ -93,9 +93,48 @@ class NumpyBackend:
 
     def rank_features(self, x: np.ndarray, prepared: Prepared, cols: np.ndarray, k: int) -> RankFeatures:
         s = self.scores(x, prepared)
-        order = np.argsort(-s, axis=1, kind="stable")  # ties keep the ascending column order
-        svals = np.take_along_axis(s, order, axis=1)
-        return RankFeatures(*_features_from_sorted(order, svals, cols, k))
+        n, total = s.shape
+        kk = min(k, total)
+        top_idx = np.empty((n, kk), np.int32)
+        top_val = np.empty((n, kk), np.float32)
+        col_val = np.full(cols.shape, np.nan, np.float32)
+        col_pos = np.full(cols.shape, -1, np.int32)
+        col_next = np.full(cols.shape, np.nan, np.float32)
+        indices = np.arange(total)
+        for i, row in enumerate(s):
+            # NaNs sort last, with ordinal order among equal scores.
+            missing = np.isnan(row)
+            keys = np.where(missing, np.inf, -row)
+            if kk:
+                boundary = np.partition(keys, kk - 1)[kk - 1]
+                before = np.flatnonzero(keys < boundary)
+                tied = np.flatnonzero((keys == boundary) & ~missing)
+                tied = np.concatenate((tied, np.flatnonzero(missing & (keys == boundary))))[
+                    : kk - len(before)
+                ]
+                selected = np.concatenate((before, tied))
+                selected = selected[np.lexsort((selected, keys[selected], missing[selected]))]
+                top_idx[i] = selected
+                top_val[i] = row[selected]
+            for j, column in enumerate(cols[i]):
+                if column < 0:
+                    continue
+                key = keys[column]
+                equal = missing if missing[column] else ((keys == key) & ~missing)
+                earlier = ~missing if missing[column] else ((keys < key) & ~missing)
+                pos = np.count_nonzero(earlier) + np.count_nonzero(equal & (indices < column))
+                col_pos[i, j] = pos
+                col_val[i, j] = row[column]
+                later_ties = equal & (indices > column)
+                if np.any(later_ties):
+                    col_next[i, j] = row[column]
+                else:
+                    later = np.zeros(total, bool) if missing[column] else ((keys > key) | missing)
+                    if np.any(later):
+                        finite_later = later & ~missing
+                        candidates = np.flatnonzero(finite_later if np.any(finite_later) else later)
+                        col_next[i, j] = row[candidates[np.argmin(keys[candidates])]]
+        return RankFeatures(top_idx, top_val, col_val, col_pos, col_next)
 
     def prepare_units(self, mat: np.ndarray) -> Any:
         return np.ascontiguousarray(mat, dtype=np.float64)
@@ -146,6 +185,49 @@ class TorchBackend:
         t = self._torch
         with t.inference_mode():
             s = self._scores(x, prepared)
+            if bool(t.isfinite(s).all()):
+                n, total = s.shape
+                kk = min(k, total)
+                idx = t.arange(total, device=self._device).expand(n, total)
+                if kk:
+                    boundary = t.topk(s, kk, dim=1, sorted=False).values.min(dim=1, keepdim=True).values
+                    better = s > boundary
+                    need = kk - better.sum(dim=1, keepdim=True)
+                    equal = s == boundary
+                    selected = better | (equal & (equal.cumsum(dim=1) <= need))
+                    chosen = idx[selected].reshape(n, kk)
+                    values = s.gather(1, chosen)
+                    topval, order = t.sort(values, dim=1, descending=True, stable=True)
+                    topidx = chosen.gather(1, order)
+                else:
+                    topidx = idx[:, :0]
+                    topval = s[:, :0]
+                ct = t.from_numpy(np.ascontiguousarray(cols, dtype=np.int64)).to(self._device)
+                valid = ct >= 0
+                safe = ct.clamp(min=0)
+                val = s.gather(1, safe)
+                pos = t.empty_like(ct)
+                nxt = t.empty_like(val)
+                for j in range(ct.shape[1]):
+                    v = val[:, j : j + 1]
+                    c = safe[:, j : j + 1]
+                    equal = s == v
+                    pos[:, j] = ((s > v) | (equal & (idx < c))).sum(dim=1)
+                    later_equal = (equal & (idx > c)).any(dim=1)
+                    lower = s < v
+                    lower_max = t.where(lower, s, t.full_like(s, -float("inf"))).max(dim=1).values
+                    nxt[:, j] = t.where(later_equal, v[:, 0], lower_max)
+                    nxt[:, j] = t.where(
+                        later_equal | lower.any(dim=1), nxt[:, j], t.full_like(nxt[:, j], float("nan"))
+                    )
+                nan = t.full_like(val, float("nan"))
+                return RankFeatures(
+                    topidx.to(t.int32).cpu().numpy(),
+                    topval.cpu().numpy().astype(np.float32),
+                    t.where(valid, val, nan).cpu().numpy().astype(np.float32),
+                    t.where(valid, pos, t.full_like(pos, -1)).to(t.int32).cpu().numpy(),
+                    t.where(valid, nxt, nan).cpu().numpy().astype(np.float32),
+                )
             # a stable descending sort: equal scores keep ascending column order (topk documents no tie order)
             svals, order = t.sort(s, dim=1, descending=True, stable=True)
             n, total = order.shape

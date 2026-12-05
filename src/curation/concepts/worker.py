@@ -106,6 +106,8 @@ class RefStatsTask:
     ctx: SourceContext
     references: tuple[str, str]
     block: RefStatsBlock
+    blocks: tuple[RefStatsBlock, ...]
+    reference_attempt: str
 
     @property
     def shard_id(self) -> str:
@@ -128,7 +130,20 @@ class RefNearTask:
         return self.shard
 
 
-Task = TextTask | StatsTask | ScoreTask | RefScoreTask | RefStatsTask | RefNearTask
+@dataclass(frozen=True)
+class StatPartTask:
+    ctx: SourceContext
+    ref: ShardRef
+    blocks: tuple[StatsBlock, ...] | tuple[RefStatsBlock, ...]
+    references: tuple[str, str] | None = None
+    reference_attempt: str = ""
+
+    @property
+    def shard_id(self) -> str:
+        return self.ref.job.shard_id
+
+
+Task = TextTask | StatsTask | ScoreTask | RefScoreTask | RefStatsTask | RefNearTask | StatPartTask
 
 
 @dataclass(frozen=True)
@@ -181,7 +196,9 @@ def _handle(
     cache: _Cache,
 ) -> TaskResult:
     settings = args.settings
-    if not isinstance(task, (TextTask, StatsTask, ScoreTask, RefScoreTask, RefStatsTask, RefNearTask)):
+    if not isinstance(
+        task, (TextTask, StatsTask, ScoreTask, RefScoreTask, RefStatsTask, RefNearTask, StatPartTask)
+    ):
         # T-032: a probe block (`curation.probe.stage.ProbeTask`) on the same pool, device and lifecycle; imported here
         # because the probe package imports this one
         from curation.probe.stage import ProbeTask, run_block
@@ -219,6 +236,25 @@ def _handle(
         host.close()
         return result
     ctx = task.ctx
+    if isinstance(task, StatPartTask):
+        from .stat_intermediate import write_part
+
+        if task.references is None:
+            part_text = load_text(store, settings, ctx)
+            shard = write_part(store, settings, ctx, task.ref, task.blocks, backend, text=part_text)
+        else:
+            refset = load_references_of(store, settings, ctx, task.references)
+            shard = write_part(
+                store,
+                settings,
+                ctx,
+                task.ref,
+                task.blocks,
+                backend,
+                refs=refset,
+                reference_attempt=task.reference_attempt,
+            )
+        return TaskResult(shard, "statistics_intermediate")
     if isinstance(task, StatsTask):
         key = (ctx.source_id, ctx.text[1])
         text = cache.text.get(key)
@@ -231,7 +267,9 @@ def _handle(
         if refs is None:
             cache.ref_sets.clear()  # one source at a time
             refs = cache.ref_sets[skey] = load_references_of(store, settings, ctx, task.references)
-        return run_ref_stats_task(store, settings, ctx, task.block, refs, backend)
+        return run_ref_stats_task(
+            store, settings, ctx, task.block, refs, backend, task.blocks, task.reference_attempt
+        )
     if isinstance(task, RefNearTask):
         nkey = (ctx.source_id, task.inputs[1], ctx.hashes.ref_nearest)
         near = cache.near.get(nkey)

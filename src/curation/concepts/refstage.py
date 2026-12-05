@@ -14,7 +14,7 @@ import pyarrow as pa
 
 from curation.storage import ShardState, Storage
 
-from .compute import TaskResult, _own_columns, commit_shard, fill_slab, own_ordinals
+from .compute import TaskResult, _own_columns, commit_shard, own_ordinals
 from .errors import ConceptsStale
 from .inputs import ShardRef, committed, read_listed_table, read_population
 from .kernels import Backend, exact_median_mad, z_scores
@@ -134,6 +134,8 @@ def run_ref_stats_task(
     block: RefStatsBlock,
     refs: ReferenceSet,
     backend: Backend,
+    blocks: Sequence[RefStatsBlock],
+    reference_attempt: str,
 ) -> TaskResult:
     """Exact median/MAD of the centroid cosine over all images for the block's reference concepts (on the worker's
     backend and device, as `concept_stats`), and their leave-one-out scales of `ref_max` / `ref_topm`; one shard."""
@@ -142,26 +144,21 @@ def run_ref_stats_task(
     if store.resume_check(STAGE_REF_STATS, block.shard_id, stage_hash, block.input_digest).done:
         result.skipped = True
         return result
-    dim = int(settings.main.output_dim or 0)
     all_ordinals = refs.centroid_ordinals()
     if block.hi > len(all_ordinals):
         raise ConceptsStale("the selected references changed since the reference statistics were planned")
     ordinals = all_ordinals[block.lo : block.hi]
-    cents, ok = refs.centroid_units(ordinals)
+    _, ok = refs.centroid_units(ordinals)
     med = np.full(len(ordinals), np.nan)
     mad = np.full(len(ordinals), np.nan)
     live = np.flatnonzero(ok)  # a centroid whose vectors cancel has no direction: no column, null statistics
     if live.size:
-        prepared = backend.prepare_units(cents[live])
+        from .stat_intermediate import read_slab
 
-        def column_scores(x: np.ndarray) -> np.ndarray:
-            # float64 products rounded to float32: the rounding hides the last-bit differences of another image block
-            # size or device (implementation notes, T-REFINFO B4 (2))
-            return backend.unit_cosines(unit64(x), prepared)
-
-        step = settings.run.score_block
-        slab = fill_slab(store, ctx.refs, dim, step, ctx.n_images, len(live), column_scores)
-        med[live], mad[live] = exact_median_mad(slab)
+        slab = read_slab(store, ctx, blocks, block, reference_attempt)
+        for index in live:
+            one_med, one_mad = exact_median_mad(slab[index : index + 1])
+            med[index], mad[index] = one_med[0], one_mad[0]
     loo = leave_one_out_scales(refs, settings.references.top_m, ordinals)
     n = len(ordinals)
     n_images = ctx.n_images

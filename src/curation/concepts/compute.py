@@ -40,7 +40,7 @@ from .tables import (
     STAGE_SCORES,
     STAGE_STATS,
     STAGE_TEXT,
-    nullable_floats,
+    nullable_floats,  # noqa: F401 - retained for callers using the conversion helper
     text_table,
 )
 
@@ -224,18 +224,9 @@ def run_stats_task(
     if store.resume_check(STAGE_STATS, block.shard_id, ctx.hashes.stats, block.input_digest).done:
         result.skipped = True
         return result
-    mats = text.concept_mats if block.space == SPACE_CONCEPT else [text.keyword_mat]
-    prepared = backend.prepare([m[block.lo : block.hi] for m in mats])
-    dim = int(settings.main.output_dim or 0)
-    slab = fill_slab(
-        store,
-        ctx.refs,
-        dim,
-        settings.run.score_block,
-        ctx.n_images,
-        block.hi - block.lo,
-        lambda x: backend.scores(x, prepared),
-    )
+    from .stat_intermediate import read_slab
+
+    slab = read_slab(store, ctx, ctx.stats, block)
     median, mad = exact_median_mad(slab)
     n = len(median)
     stage_hash = ctx.hashes.stats
@@ -293,6 +284,17 @@ def _own_columns(ordinal_lists: Sequence[Sequence[int]]) -> np.ndarray:
     return out
 
 
+def _list_column(
+    values: np.ndarray, counts: np.ndarray, dtype: pa.DataType, *, nullable: bool = False
+) -> pa.Array:
+    offsets = np.empty(len(counts) + 1, dtype=np.int32)
+    offsets[0] = 0
+    np.cumsum(counts, out=offsets[1:])
+    flat = np.ascontiguousarray(values).reshape(-1)
+    mask = np.isnan(flat) if nullable else None
+    return pa.ListArray.from_arrays(pa.array(offsets), pa.array(flat, type=dtype, mask=mask))
+
+
 def own_ordinals(
     store: Storage, ref: ShardRef, folder_to_ordinal: Mapping[str, int], content_ids: Sequence[str]
 ) -> list[list[int]]:
@@ -332,7 +334,7 @@ def score_shard(
         cids, x = read_population(store, ref, dim)
         own = own_ordinals(store, ref, inputs.concepts.folder_to_ordinal, cids)
     compute_started = meter.now()
-    scores_rows: list[dict[str, Any]] = []
+    score_tables: list[pa.Table] = []
     keyword_rows: list[dict[str, Any]] = []
     step = settings.run.score_block
     model_id = settings.main.model_ref
@@ -358,6 +360,28 @@ def score_shard(
             np.repeat(xs[:, None, :], m, axis=1).reshape(-1, dim), sums.reshape(-1, dim), counts.reshape(-1)
         ).reshape(len(xs), m)
         margin = feats.col_val - feats.col_next
+        valid = cols >= 0
+        counts = valid.sum(axis=1)
+        top_counts = np.full(len(xs), feats.topk_idx.shape[1], dtype=np.int32)
+        score_tables.append(
+            pa.Table.from_arrays(
+                [
+                    pa.array(cids[start : start + step], type=pa.string()),
+                    pa.array([model_id] * len(xs), type=pa.string()),
+                    _list_column(feats.topk_idx, top_counts, pa.int32()),
+                    _list_column(feats.topk_val, top_counts, pa.float32()),
+                    _list_column(topk_z, top_counts, pa.float32(), nullable=True),
+                    _list_column(cols[valid], counts, pa.int32()),
+                    _list_column(feats.col_val[valid], counts, pa.float32()),
+                    _list_column(own_z[valid], counts, pa.float32(), nullable=True),
+                    _list_column(feats.col_pos[valid] + 1, counts, pa.int32()),
+                    _list_column(margin[valid], counts, pa.float32(), nullable=True),
+                    _list_column(proto[valid], counts, pa.float32(), nullable=True),
+                    pa.array([stage_hash] * len(xs), type=pa.string()),
+                ],
+                schema=SCORES_SCHEMA,
+            )
+        )
         kw_cols = _keyword_columns(own_part, feats.topk_idx, inputs)
         k_feats = backend.rank_features(xs, inputs.keyword_prepared, kw_cols, 0) if kw_cols.size else None
         if k_feats is not None:
@@ -366,23 +390,6 @@ def score_shard(
                 k_feats.col_val, st.keyword_median[ksafe], st.keyword_mad[ksafe], settings.mad_scale
             )
         for i, cid in enumerate(cids[start : start + step]):
-            valid = cols[i] >= 0
-            scores_rows.append(
-                {
-                    "content_id": cid,
-                    "model_id": model_id,
-                    "topk_concept_ids": feats.topk_idx[i].tolist(),
-                    "topk_scores": feats.topk_val[i].tolist(),
-                    "topk_z": nullable_floats(topk_z[i]),
-                    "own_concept_ids": cols[i][valid].tolist(),
-                    "own_scores": feats.col_val[i][valid].tolist(),
-                    "own_z": nullable_floats(own_z[i][valid]),
-                    "own_rank": (feats.col_pos[i][valid] + 1).tolist(),
-                    "own_margin": nullable_floats(margin[i][valid]),
-                    "proto_cos_own": nullable_floats(proto[i][valid]),
-                    "stage_hash": stage_hash,
-                }
-            )
             if k_feats is not None:
                 keyword_rows.extend(
                     _keyword_rows(
@@ -390,7 +397,7 @@ def score_shard(
                     )
                 )
     tables = {
-        FILE_SCORES: pa.Table.from_pylist(scores_rows, schema=SCORES_SCHEMA),
+        FILE_SCORES: pa.concat_tables(score_tables) if score_tables else SCORES_SCHEMA.empty_table(),
         FILE_KEYWORD_SCORES: pa.Table.from_pylist(keyword_rows, schema=KEYWORD_SCORES_SCHEMA),
     }
     meter.add("compute_s", meter.now() - compute_started)

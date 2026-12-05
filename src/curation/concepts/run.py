@@ -122,6 +122,7 @@ from .worker import (
     RefScoreTask,
     RefStatsTask,
     ScoreTask,
+    StatPartTask,
     StatsTask,
     Task,
     TextTask,
@@ -625,7 +626,9 @@ _CANONICAL = (
     STAGE_HEALTH,
 )  # the report order of a source's stages, whatever finished first
 # the node order inside a source: canonical and topological (every dependency has a lower phase)
-P_TEXT, P_CONCEPTS, P_REFS, P_STATS, P_REF_STATS, P_SCORES, P_REF_SCORES, P_HEALTH = range(8)
+P_TEXT, P_CONCEPTS, P_REFS, P_PARTS, P_STATS, P_REF_PARTS, P_REF_STATS, P_SCORES, P_REF_SCORES, P_HEALTH = (
+    range(10)
+)
 
 
 @dataclass
@@ -778,6 +781,12 @@ def _source_nodes(ex: Execution, index: int, prep: Prepared) -> list[Node]:
             )
 
     # 4. statistics blocks of the concepts (workers)
+    def parts_make() -> list[Task]:
+        blocks = flow.context.stats
+        if not _pending(store, STAGE_STATS, [(b.shard_id, b.input_digest) for b in blocks], h.stats):
+            return []
+        return [StatPartTask(flow.context, ref, blocks) for ref in prep.refs]
+
     def stats_make() -> list[Task]:
         blocks = flow.context.stats
         rep.stats_block_width = block_width(settings, prep.n_images)
@@ -790,12 +799,20 @@ def _source_nodes(ex: Execution, index: int, prep: Prepared) -> list[Node]:
         ]
 
     # 4b. statistics blocks of the reference centroids (workers, T-REFINFO B4): they read `concept_references` only
+    def ref_parts_make() -> list[Task]:
+        r_plan = references_plan(prep, flow.concepts_attempt)
+        r_state = committed(store, STAGE_REFERENCES, r_plan[0], h.references, r_plan[1])
+        blocks = ref_stats_plan(settings, prep, r_state, reference_counts(store, r_state)[1])
+        if not _pending(store, STAGE_REF_STATS, [(b.shard_id, b.input_digest) for b in blocks], h.ref_stats):
+            return []
+        return [StatPartTask(flow.context, ref, blocks, r_plan, r_state.attempt_id) for ref in prep.refs]
+
     def ref_stats_make() -> list[Task]:
         r_plan = references_plan(prep, flow.concepts_attempt)
         r_state = committed(store, STAGE_REFERENCES, r_plan[0], h.references, r_plan[1])
         r_blocks = ref_stats_plan(settings, prep, r_state, reference_counts(store, r_state)[1])
         todo = _pending(store, STAGE_REF_STATS, [(b.shard_id, b.input_digest) for b in r_blocks], h.ref_stats)
-        return [RefStatsTask(flow.context, r_plan, r_blocks[i]) for i in todo]
+        return [RefStatsTask(flow.context, r_plan, r_blocks[i], r_blocks, r_state.attempt_id) for i in todo]
 
     # 5. scores (workers)
     def scores_make() -> list[Task] | None:
@@ -850,7 +867,8 @@ def _source_nodes(ex: Execution, index: int, prep: Prepared) -> list[Node]:
     nodes = [
         node(P_TEXT, STAGE_TEXT, text_make, after=text_after),
         node(P_CONCEPTS, STAGE_CONCEPTS, concepts_make, (P_TEXT,)),
-        node(P_STATS, STAGE_STATS, stats_make, (P_CONCEPTS,), stats_after),
+        Node((index, P_PARTS), f"{sid}/stats-parts", parts_make, None, ((index, P_CONCEPTS),)),
+        node(P_STATS, STAGE_STATS, stats_make, (P_PARTS,), stats_after),
         node(P_SCORES, STAGE_SCORES, scores_make, (P_STATS,), scores_after),
         node(P_HEALTH, STAGE_HEALTH, health_make, (P_SCORES,)),
     ]
@@ -859,7 +877,8 @@ def _source_nodes(ex: Execution, index: int, prep: Prepared) -> list[Node]:
             Node(
                 (index, P_REFS), f"{sid}/{STAGE_REFERENCES}", refs_start, refs_finish, ((index, P_CONCEPTS),)
             ),
-            node(P_REF_STATS, STAGE_REF_STATS, ref_stats_make, (P_REFS,)),
+            Node((index, P_REF_PARTS), f"{sid}/ref-parts", ref_parts_make, None, ((index, P_REFS),)),
+            node(P_REF_STATS, STAGE_REF_STATS, ref_stats_make, (P_REF_PARTS,)),
             node(P_REF_SCORES, STAGE_REF_SCORES, ref_scores_make, (P_SCORES, P_REF_STATS)),
         ]
     return nodes

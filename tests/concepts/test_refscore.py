@@ -190,9 +190,9 @@ def test_rstat(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[tuple[int, int, bool]] = []
     real = worker_mod.run_ref_stats_task
 
-    def spy(store: Any, settings_: Any, ctx: Any, block: Any, refs: Any, backend: Any) -> Any:
+    def spy(store: Any, settings_: Any, ctx: Any, block: Any, refs: Any, backend: Any, *args: Any) -> Any:
         calls.append((block.lo, block.hi, threading.current_thread() is threading.main_thread()))
-        return real(store, settings_, ctx, block, refs, backend)
+        return real(store, settings_, ctx, block, refs, backend, *args)
 
     cosines: list[int] = []
     real_cos = NumpyBackend.unit_cosines

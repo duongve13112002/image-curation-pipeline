@@ -87,6 +87,10 @@ def stage_hash(settings: ConceptsSettings, stage: str, versions: dict[str, str] 
         view = settings.reference_scores_view()
     else:
         raise ValueError(f"unknown S3 stage {stage!r}")
+    if stage in (STAGE_STATS, STAGE_REF_STATS):
+        from .stat_intermediate import ROUTE
+
+        view = {**view, "statistics_route": ROUTE}
     body = canonical(
         {
             "stage": stage,
