@@ -32,6 +32,24 @@ Pre-registered A4 rule (winner only if the dev paired-difference interval exclud
 
 Reading, not a rule outcome: Clipstral over SigLIP is borderline (dev lower end 0.6; test interval includes 0; 13 test groups).
 
+## Pinned-split rerun (A4-comparable; CPU only)
+
+Same arm embeddings, key rebuilt with `ground_truth.split.pinned: evidence/a4/split_pin_run1.parquet` (`data/bake-gt-pinned-2026-12-06`; outputs `runs/t-clipstral-bakeoff-2026-12-06/pinned/`). Per-image split equals the A4 pin (0 of 936 differ; 472 / 464 images, 664 / 476 keyword units; 19 dev / 14 test groups, the content-linked block is one group). SigLIP and Qwen per-arm numbers equal `evidence/a4/report.md` to the printed decimal. Drift cause: `2067839d` content-identity linking (`.tmp/T-SPLITDRIFT-scout.md`, PM scout).
+
+| model (dev / test) | `keyword@1` | `keyword@5` | `keyword-nosib@1` | concept `@1` |
+|---|---|---|---|---|
+| Clipstral | 66.4 / 76.9 | 85.5 / 93.5 | 74.7 / 77.3 | 86.7 / 78.0 |
+| SigLIP 2 | 54.7 / 70.4 | 81.5 / 90.5 | 58.7 / 70.4 | 74.4 / 71.6 |
+| Qwen `qwen-cased` | 44.7 / 50.8 | 64.2 / 89.5 | 45.2 / 50.8 | 71.4 / 67.9 |
+
+| pair (A minus B) | dev diff [95%] | test diff [95%] | verdict |
+|---|---|---|---|
+| Qwen minus SigLIP | -9.9 [-25.3, 2.9] | -19.5 [-42.9, -4.1] | no winner |
+| Clipstral minus SigLIP | +11.7 [2.7, 20.5] | +6.5 [-5.1, 16.1] | Clipstral wins by the rule |
+| Clipstral minus Qwen | +21.7 [8.4, 34.6] | +26.1 [12.2, 45.4] | Clipstral wins by the rule |
+
+Same verdict classes as the unpinned run; the test interval over SigLIP still includes 0.
+
 ## Resources (worker peak VRAM / process-tree peak RSS, sampled)
 
 Clipstral 2964 MB / about 3.2 GiB; SigLIP 2 1804 MB / about 3.9 GiB; Qwen 5158 MB / about 5.0 GiB. VRAM returned to the 0 MiB baseline after every job. `run_approval_gate.py check` refused each job for a missing approval manifest; each ran under decision 705.
