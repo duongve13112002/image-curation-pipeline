@@ -313,16 +313,23 @@ class CustodyRegistry:
         return time.time() - row.created >= self.lease
 
     def _floor(self) -> int:
-        """The highest fencing epoch on record (live claims and recovery markers); the next token is one above."""
+        """The highest fencing epoch on record (live claims and recovery markers); the next token is one above.
+        Only record names count (T-WINERR5): a retired claim (`retire_record`'s `<id>.<hex>.tmp`) is released, and on
+        Windows it stays listed but delete-pending while any other handle is open, so opening it fails with
+        ERROR_ACCESS_DENIED beyond any retry budget; a writer's temporary is not published yet."""
         highest = 0
         for page in self.backend.list_pages(DIRECTORY):
             for info in page.items:
+                if not ATTEMPT_ID.fullmatch(info.key.removeprefix(DIRECTORY + "/")):
+                    continue
                 try:
                     highest = max(highest, Claim.decode(self.backend.read(info.key)).epoch)
                 except (CommitError, ObjectNotFound):
                     continue
         for page in self.backend.list_pages(REVOKED):
             for info in page.items:
+                if not ATTEMPT_ID.fullmatch(info.key.removeprefix(REVOKED + "/")):
+                    continue  # `create_exclusive`'s temporary, unlinked (delete-pending) once published or lost
                 try:
                     highest = max(highest, int(self.backend.read(info.key).split(b"\n", 1)[0]))
                 except (ValueError, ObjectNotFound):
