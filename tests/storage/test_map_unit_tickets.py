@@ -184,18 +184,25 @@ def _drop_a_used_store_in_a_cycle(root: Path, posix_values: dict[str, Any], name
     return state
 
 
-def test_a_collection_that_finalizes_a_dropped_pool_waits_for_the_shared_condition(
-    root: Path, posix_values: dict[str, Any]
+def _stopped_within(state: Any, seconds: float) -> bool:
+    with cancel.publications:
+        return bool(cancel.publications.wait_for(lambda: state.stopped, seconds))
+
+
+def test_a_collection_that_finalizes_a_dropped_pool_never_waits_for_the_shared_condition(
+    root: Path, posix_values: dict[str, Any], no_collection: None
 ) -> None:
-    """T-SUITEFIX-1129, the mechanism: the finalizer of a dropped pool takes `cancel.publications`, so a collection on
-    any thread blocks while another thread holds it (here a labelled double: a holder that waits on an event)."""
-    state = _drop_a_used_store_in_a_cycle(root, posix_values, "dropped-blocked")
-    held, release = threading.Event(), threading.Event()
+    """T-STGHANG (replaces the T-SUITEFIX-1129 mechanism test, which pinned the defect): while another thread holds
+    `cancel.publications` (a labelled double: a holder that waits on an event), a collection that finalizes a dropped
+    pool returns at once; the stop is deferred to a thread of its own and lands as soon as the holder lets go."""
+    state = _drop_a_used_store_in_a_cycle(root, posix_values, "dropped-deferred")
+    held, release, expired = threading.Event(), threading.Event(), threading.Event()
 
     def holder() -> None:
         with cancel.publications:
             held.set()
-            release.wait(PARK)
+            if not release.wait(PARK * 6):
+                expired.set()
 
     blocked = threading.Thread(target=holder, daemon=True)
     blocked.start()
@@ -203,13 +210,77 @@ def test_a_collection_that_finalizes_a_dropped_pool_waits_for_the_shared_conditi
     collector = threading.Thread(target=gc.collect, daemon=True)
     try:
         collector.start()
-        collector.join(0.3)
-        assert collector.is_alive() and not state.stopped  # still waiting for the condition
+        collector.join(PARK)
+        assert not collector.is_alive()  # the collector never queued behind the holder
+        acquired = cancel.publications.acquire(blocking=False)
+        if acquired:
+            cancel.publications.release()
+        assert not acquired and not expired.is_set()  # holder still owns the condition
     finally:
         release.set()
         blocked.join(PARK)
         collector.join(PARK)
-    assert not collector.is_alive() and state.stopped
+    assert _stopped_within(state, PARK)
+    assert not expired.is_set()
+
+
+def test_finalizer_thread_refusal_still_stops_idle_workers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A labelled thread-launch double refuses the deferred stop once while the condition is held."""
+    pool = BoundedPool(1, "refusal", map_timeout_s=WINDOW, teardown_timeout_s=PARK)
+    assert pool.submit(lambda: 1).result(timeout=PARK) == 1
+    state = pool._state
+    held, release = threading.Event(), threading.Event()
+    calls: list[int] = []
+
+    def holder() -> None:
+        with state.condition:
+            held.set()
+            release.wait(PARK * 6)
+
+    def refuse(fn: Callable[..., Any], args: tuple[Any, ...]) -> int:
+        calls.append(1)
+        raise RuntimeError("test thread refusal")
+
+    blocked = threading.Thread(target=holder, daemon=True)
+    blocked.start()
+    try:
+        assert held.wait(PARK)
+        monkeypatch.setattr(pool_mod, "_thread", SimpleNamespace(start_new_thread=refuse))
+        state.finalize()
+        assert calls == [1]
+        release.set()
+        blocked.join(PARK)
+        with state.condition:
+            assert state.condition.wait_for(lambda: state.count == 0, PARK)
+    finally:
+        release.set()
+        blocked.join(PARK)
+        state.stop()
+
+
+def test_a_thread_starting_under_the_shared_condition_survives_a_finalizer(
+    root: Path, posix_values: dict[str, Any], no_collection: None
+) -> None:
+    """T-STGHANG, the CI hang (runs 47507710733 and 47511092633, `tests/stages/test_pool_reap.py` on Windows 3.12): the
+    test thread holds `cancel.publications` and waits in `Thread.start` for a new thread, and the collector runs a
+    dropped pool's finalizer inside that new thread before it reports started. The blocking finalizer deadlocked both
+    threads. Here the holder waits (bounded) for the new thread's explicit collection instead of its start; automatic
+    collection is off (`no_collection`) so only that collection finalizes the dropped pool."""
+    state = _drop_a_used_store_in_a_cycle(root, posix_values, "dropped-starting")
+    ran = threading.Event()
+
+    def starting() -> None:
+        gc.collect()
+        ran.set()
+
+    with cancel.publications:
+        # `Thread.start` returns once the new thread is running; the target then finalizes under the held condition
+        started = threading.Thread(target=starting, daemon=True)
+        started.start()
+        assert ran.wait(PARK)  # the finalizer returned while this thread still holds the condition
+        assert state.stopped  # published without waiting for the condition
+    started.join(PARK)
+    assert _stopped_within(state, PARK)
 
 
 def test_quiet_collection_finalizes_dropped_pools_first_and_then_pauses_collection(

@@ -347,13 +347,32 @@ class _Workers:
             self.stopped = True
             self.condition.notify_all()
 
+    def finalize(self) -> None:
+        """The dropped pool's `weakref.finalize` hook: `stop` without ever blocking the thread the collector runs on.
+        Since Python 3.12 the cyclic collector runs at the eval breaker of whichever thread reaches it first, so this
+        can run inside a thread that is still starting while another thread holds `cancel.publications` and waits in
+        `Thread.start` for it: a blocking acquire there deadlocked both (T-STGHANG, CI runs 47507710733 and
+        47511092633). When the condition is taken elsewhere, a fresh thread waits for it instead; `_thread` because
+        `Thread.start` itself waits for the new thread to run."""
+        self.stopped = True  # durable even if the deferred thread cannot start (CPython GIL)
+        if self.condition.acquire(blocking=False):
+            try:
+                self.condition.notify_all()
+            finally:
+                self.condition.release()
+            return
+        try:
+            _thread.start_new_thread(self.stop, ())
+        except RuntimeError:  # idle workers observe the durable stop at their next bounded wait
+            pass
+
     def serve(self) -> None:
         self.local.worker = True
         try:
             while True:
                 with self.condition:
                     while not self.stopped and not self.jobs:
-                        self.condition.wait()
+                        self.condition.wait(self.window)
                     if not self.jobs:
                         return
                     future, action, ticket = self.jobs.popleft()
@@ -458,7 +477,7 @@ class BoundedPool:
         self.map_timeout_s = map_timeout_s
         self.teardown_timeout_s = teardown_timeout_s
         self._state = _Workers(size, name, map_timeout_s)
-        weakref.finalize(self, self._state.stop)
+        weakref.finalize(self, self._state.finalize)
 
     def submit(self, fn: Callable[..., R], *args: object) -> Future[R]:
         return self._state.submit(partial(fn, *args))
