@@ -13,8 +13,8 @@ import tarfile
 import threading
 import time
 from collections import Counter
-from collections.abc import Iterator, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable, Iterator, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from typing import Any
@@ -22,7 +22,7 @@ from typing import Any
 import numpy as np
 from PIL import Image
 
-from curation import teardown
+from curation import cancel, teardown
 from curation.decode import STAGE as DECODE_STAGE
 from curation.decode import IndexStale
 from curation.decode.thumbs import read_member
@@ -314,6 +314,109 @@ class Prefetcher:
             yield payload
 
 
+def is_cpu_head(spec: ModelSpec) -> bool:
+    """A model that runs on the ONNX CPU provider (`models.<id>.onnx.provider: cpu`): it holds no device, so it
+    can run beside the other models of its group (T-S2OVERLAP, decision 717)."""
+    return spec.onnx is not None and spec.onnx.provider == "cpu"
+
+
+@dataclass
+class HeadRows:
+    """What one CPU-head task hands back: the rows of its images and its own forward counters (evidence only)."""
+
+    rows: np.ndarray
+    stats: dict[str, Any]
+
+
+class CpuHeads:
+    """The CPU-provider heads of one group, run on a bounded executor while the main thread runs the other models.
+
+    At most one task per head is in flight: a head's adapter is never entered by two threads, and a head's next batch
+    waits for its previous one, so its inputs stay at most one chunk behind. A task only reads its own model's
+    prepared arrays (a fresh list; `prepare` makes one array per model, so no other thread holds them) and returns
+    rows; the main thread alone applies them to `outputs`, `labels` and the stats, in submit order per head. A task
+    that failed raises in the main thread when its head is settled, so the shard fails as on the serial path.
+    Leaving the block on an ordinary failure lets the queued tasks run and waits for every task, bounded by
+    `runtime.teardown_timeout_s` (`teardown.close_deadline`), like the prefetch producer; then the failure the serial
+    order would have met first is raised (a task submitted before it that failed, or whose rows fail the checks), so
+    a fatal head error is never replaced by a later retryable one. A stop or interrupt cancels the queued tasks.
+    A task still running at the cutoff names its head in `unsettled`: its adapter is still in use, so the owner must
+    neither run nor unload it again; the worker retires instead (`worker.py`)."""
+
+    def __init__(self, workers: int, teardown_s: float, unsettled: set[str] | None = None) -> None:
+        self._workers = workers
+        self._teardown_s = teardown_s
+        self._pool: ThreadPoolExecutor | None = None
+        # model id -> (submit number, future, apply); dict order is submit order (a resubmit pops first)
+        self._pending: dict[str, tuple[int, Future[HeadRows], Callable[[HeadRows], None]]] = {}
+        self._submitted = 0
+        self._failed_at: int | None = None  # submit number of the task whose failure `settle` raised
+        self.unsettled = unsettled if unsettled is not None else set()
+
+    def submit(self, model_id: str, work: Callable[[], HeadRows], apply: Callable[[HeadRows], None]) -> None:
+        self.settle(model_id)  # this head's previous batch first: one task per head
+        if self._pool is None:
+            self._pool = ThreadPoolExecutor(max_workers=self._workers, thread_name_prefix="gpu-pass-cpu-head")
+        future = self._pool.submit(work)
+        future.add_done_callback(teardown.wake)
+        self._submitted += 1
+        self._pending[model_id] = (self._submitted, future, apply)
+
+    def settle(self, model_id: str | None = None) -> None:
+        """Wait for one head's task (or every pending one, in submit order) and apply its rows. The wait ends at
+        completion or, once a stop is recorded, at its teardown cutoff (decision 523)."""
+        for key in [model_id] if model_id is not None else list(self._pending):
+            entry = self._pending.pop(key, None)
+            if entry is None:
+                continue
+            number, future, apply = entry
+            try:
+                teardown.await_settled(
+                    "gpu_pass", "cpu head batch", future.done, lambda: cancel.stop_cutoff(self._teardown_s)
+                )
+            except BaseException:
+                self._pending[key] = entry  # still running: the close waits for it
+                raise
+            try:
+                apply(future.result(timeout=0))
+            except BaseException:
+                self._failed_at = number  # only tasks submitted before it ran before it on the serial path
+                raise
+
+    def __enter__(self) -> CpuHeads:
+        return self
+
+    def __exit__(self, kind: object, value: BaseException | None, tb: object) -> None:
+        pending = list(self._pending.items())
+        self._pending.clear()
+        if self._pool is None:
+            return
+        ordinary = value is not None and not teardown.is_interrupt(value)
+        self._pool.shutdown(wait=False, cancel_futures=not ordinary)
+        entered = time.monotonic()
+        try:
+            teardown.exit_settled(
+                value,
+                lambda: teardown.await_settled(
+                    "gpu_pass",
+                    "running cpu head batches",
+                    lambda: all(f.done() for _, (_, f, _) in pending),
+                    lambda: teardown.close_deadline(self._teardown_s, entered),
+                ),
+            )
+        finally:
+            self.unsettled.update(key for key, (_, future, _) in pending if not future.done())
+        if not ordinary or self.unsettled:
+            return  # an unsettled task's outcome is unknown: the worker retires, which is fatal anyway
+        for _, (number, future, apply) in pending:
+            if self._failed_at is not None and number > self._failed_at:
+                break  # submitted after the failure in flight: the serial path never ran it
+            if future.cancelled():
+                continue
+            # raised inside `__exit__`, so the failure in flight becomes its `__context__` (kept for diagnosis)
+            apply(future.result(timeout=0))
+
+
 class ShardProcessor:
     def __init__(
         self,
@@ -343,6 +446,9 @@ class ShardProcessor:
         self._device_label = device_label
         self._adopt = self._spec.adopt
         self._parts = self._spec.parts
+        # CPU heads whose task still ran at a teardown cutoff (`CpuHeads.unsettled`): their adapters are in use, so
+        # the worker runs no further shard and retires without unloading them (`worker.py`; R1-1, T-S2OVERLAP)
+        self.unsettled_heads: set[str] = set()
 
     def run(self, job: ShardJob) -> ShardResult:
         stage = self._spec.stage
@@ -537,31 +643,44 @@ class ShardProcessor:
             if populate_shared
             else nullcontext(cached_chunks(prepared, group, chunk_size))
         ) as chunks:
-            for chunk in chunks:
-                for spec in group:
-                    arrays = chunk.inputs[spec.model_id]
-                    ok = [i for i, a in enumerate(arrays) if a is not None]
-                    for i, a in enumerate(arrays):
-                        if a is None:
-                            status[chunk.ids[i]] = (tables.STATUS_UNREADABLE, "thumbnail_not_decodable")
-                    if not ok:
-                        continue
-                    cut = gates.get(spec.model_id)
-                    if (
-                        cut is not None
-                    ):  # the classifier ran before the detector (slot order): its rows are in `outputs`
-                        ok = [i for i in ok if _gate_passes(outputs["nsfw_level"].get(chunk.ids[i]), cut)]
+            # T-S2OVERLAP (decision 717): `gpu_pass.cpu_head_workers` 0 keeps every model on this thread, in order
+            heads = (
+                {s.model_id for s in group if is_cpu_head(s)} if self._settings.cpu_head_workers else set()
+            )
+            workers = min(self._settings.cpu_head_workers, len(heads)) or 1
+            with CpuHeads(workers, self._settings.teardown_timeout_s, self.unsettled_heads) as cpu:
+                for chunk in chunks:
+                    for spec in group:
+                        arrays = chunk.inputs[spec.model_id]
+                        ok = [i for i, a in enumerate(arrays) if a is not None]
+                        for i, a in enumerate(arrays):
+                            if a is None:
+                                status[chunk.ids[i]] = (tables.STATUS_UNREADABLE, "thumbnail_not_decodable")
                         if not ok:
                             continue
-                    adapter = adapters[spec.model_id]
-                    stats = None if models is None else models[spec.model_id]
-                    rows = self._run_batches(spec, adapter, [arrays[i] for i in ok], stats)  # type: ignore[misc]
-                    for slot in slots_of.get(spec.model_id, ()):
-                        _check_output(slot, spec, adapter, rows, len(ok))
-                        if adapter.labels is not None:
-                            labels[slot.slot] = tuple(adapter.labels)
-                        for k, i in enumerate(ok):
-                            outputs[slot.slot][chunk.ids[i]] = rows[k]
+                        cut = gates.get(spec.model_id)
+                        if cut is not None:
+                            # the gate reads rows of earlier slots (the classifier ran before the detector, slot
+                            # order): every pending head is applied first, so it sees what the serial order saw
+                            cpu.settle()
+                            ok = [i for i in ok if _gate_passes(outputs["nsfw_level"].get(chunk.ids[i]), cut)]
+                            if not ok:
+                                continue
+                        adapter = adapters[spec.model_id]
+                        stats = None if models is None else models[spec.model_id]
+                        images: list[np.ndarray] = [arrays[i] for i in ok]  # type: ignore[misc]
+                        ids = [chunk.ids[i] for i in ok]
+                        slots = slots_of.get(spec.model_id, [])
+                        if spec.model_id in heads:
+                            cpu.submit(
+                                spec.model_id,
+                                _head_task(spec, adapter, images),
+                                _head_apply(spec, adapter, ids, slots, outputs, labels, stats),
+                            )
+                            continue
+                        rows = self._run_batches(spec, adapter, images, stats)
+                        _apply_rows(spec, adapter, ids, slots, rows, outputs, labels)
+                cpu.settle()  # the group ends with every head's rows applied
 
     @staticmethod
     def _run_batches(
@@ -676,6 +795,54 @@ def commit_empty(store: Storage, spec: PassSpec, job: ShardJob) -> str:
         writer.write_parquet(tables.INDEX_FILE, tables.index_table([]))
         writer.write_bytes(tables.META_FILE, shard_meta(spec, None, 0, Counter(), None))
     return str(writer.result.attempt_id)
+
+
+def _apply_rows(
+    spec: ModelSpec,
+    adapter: ModelAdapter,
+    ids: list[str],
+    slots: Sequence[SlotSpec],
+    rows: np.ndarray,
+    outputs: dict[str, dict[str, np.ndarray]],
+    labels: dict[str, tuple[str, ...]],
+) -> None:
+    """Check one model's rows for a batch of images and file them under each of its slots (main thread only)."""
+    for slot in slots:
+        _check_output(slot, spec, adapter, rows, len(ids))
+        if adapter.labels is not None:
+            labels[slot.slot] = tuple(adapter.labels)
+        for k, cid in enumerate(ids):
+            outputs[slot.slot][cid] = rows[k]
+
+
+def _head_task(spec: ModelSpec, adapter: ModelAdapter, images: list[np.ndarray]) -> Callable[[], HeadRows]:
+    """The executor side of a CPU head: its batches over its own images, counters in a dict of its own."""
+
+    def work() -> HeadRows:
+        stats: dict[str, Any] = {"forward_s": 0.0, "batches": 0, "items": 0}
+        return HeadRows(ShardProcessor._run_batches(spec, adapter, images, stats), stats)
+
+    return work
+
+
+def _head_apply(
+    spec: ModelSpec,
+    adapter: ModelAdapter,
+    ids: list[str],
+    slots: Sequence[SlotSpec],
+    outputs: dict[str, dict[str, np.ndarray]],
+    labels: dict[str, tuple[str, ...]],
+    stats: dict[str, Any] | None,
+) -> Callable[[HeadRows], None]:
+    """The main-thread side of a CPU head: the same checks and filing as the serial path, then the counters."""
+
+    def apply(got: HeadRows) -> None:
+        _apply_rows(spec, adapter, ids, slots, got.rows, outputs, labels)
+        if stats is not None:
+            for key, value in got.stats.items():
+                stats[key] += value
+
+    return apply
 
 
 def _check_output(slot: SlotSpec, spec: ModelSpec, adapter: ModelAdapter, rows: np.ndarray, n: int) -> None:

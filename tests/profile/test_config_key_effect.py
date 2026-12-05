@@ -184,7 +184,10 @@ def test_changing_a_key_changes_its_owner_stage_input_and_no_other_stage(variant
         # T-GPUSTART: the GPU worker lifecycle bounds are operational clocks too (`reads.UNHASHED_CLOCKS`)
         owners = (
             set()
-            if path in reads.UNHASHED_CLOCKS or _left_out_of_hashes(variant, changed, path)
+            # T-S2OVERLAP: a reordering resource proven byte-equal (`reads.UNHASHED_RESOURCES`) is outside the views too
+            if path in reads.UNHASHED_CLOCKS
+            or path in reads.UNHASHED_RESOURCES
+            or _left_out_of_hashes(variant, changed, path)
             else reads.readers(path, variant.values)
         )
         if path == "decision.run.workers":

@@ -410,6 +410,7 @@ gpu_pass:                                # S2 (T-008); GPUs, VRAM budget and ret
   decode_threads: 4                      # thumbnail decode threads inside one worker (resource bound)
   prefetch_batches: 2                    # decoded batches queued ahead of the model (resource bound)
   prepared_buffer_mb: 4096               # per-worker MiB; multiple VRAM groups only, checked before model load
+  cpu_head_workers: 2                    # T-S2OVERLAP: CPU-provider ONNX heads run at once beside the other models (one task per head, one batch behind at most); 0 = serial order; example value: the two CPU-provider heads above (resource bound)
   profiling: {sample_s: null}            # T-030: seconds between nvidia-smi utilization samples of the pass parent; null = no sampler (evidence only)
   schedule: {mode: eager}                # eager | lazy (decision 425). eager: every head on every content. lazy: heads nothing before the election reads run after it, on representatives only (docs/gpu-execution.md); refused in fit mode
   shard_timeout_s: design_required       # a worker that holds one shard longer than this is killed; the shard counts as a failed attempt

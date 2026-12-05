@@ -274,6 +274,8 @@ class GpuPassSettings:
     decode_threads: int
     prefetch_batches: int
     prepared_buffer_mb: int
+    # T-S2OVERLAP (decision 717): CPU-provider ONNX heads running at once beside the main thread's models; 0 = serial
+    cpu_head_workers: int
     max_image_pixels: int
     # T-030: seconds between `nvidia-smi` utilization samples of the parent; None = no sampler (evidence only)
     profiling_sample_s: float | None
@@ -376,6 +378,7 @@ class GpuPassSettings:
             decode_threads=_int(gp, "gpu_pass", "decode_threads", 1),
             prefetch_batches=_int(gp, "gpu_pass", "prefetch_batches", 1),
             prepared_buffer_mb=_int(gp, "gpu_pass", "prepared_buffer_mb", 1),
+            cpu_head_workers=_int(gp, "gpu_pass", "cpu_head_workers", 0),
             max_image_pixels=_int(_block(values, "integrity"), "integrity", "max_image_pixels", 1),
             profiling_sample_s=_sample_s(_block(gp, "gpu_pass", name="profiling")),
             teardown_timeout_s=local_interval(

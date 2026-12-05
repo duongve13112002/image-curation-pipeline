@@ -650,8 +650,13 @@ def _hash_leaves(values: Mapping[str, Any]) -> Iterator[tuple[str, Any]]:
     # These clocks control execution and readiness. None changes any produced artifact (the GPU worker start and
     # exit bounds of T-GPUSTART included, so adding them moved no stage hash).
     for path, leaf in iter_leaves(values):
-        if path not in UNHASHED_CLOCKS:
+        if path not in UNHASHED_CLOCKS and path not in UNHASHED_RESOURCES:
             yield path, leaf
+
+
+# Resource keys that only reorder work whose bytes are proven equal to the serial order (T-S2OVERLAP, decision 717:
+# CPU-provider ONNX heads beside the device models). They change the full profile identity, never a stage view.
+UNHASHED_RESOURCES = ("gpu_pass.cpu_head_workers",)
 
 
 UNHASHED_CLOCKS = (

@@ -67,8 +67,9 @@ E2E_STAGE = "sha256:d5d8d5ca404935329e45e4099962f6093d1259a2146a37eecee270c9cb5b
 # is unchanged.
 # T-ANCHORWRITE + T-AF-23b: `storage.posix.filesystems` and the admission budgets move the whole-profile hash only
 # (was 65666cb5...); E2E_STAGE is unchanged.
-# T-APPLYSTOP: `apply.teardown_timeout_s` moves the whole-profile hash only (was 4a46735d...)
-E2E_CONFIG = "sha256:c3891d4ffef95b871eb70dd0d38c1f98f724bcccfe04ef522f559ffdf9c73ed0"
+# T-APPLYSTOP (`apply.teardown_timeout_s`) and T-S2OVERLAP (`gpu_pass.cpu_head_workers`, outside every stage view)
+# move the whole-profile hash only (was 4a46735d...); E2E_STAGE is unchanged.
+E2E_CONFIG = "sha256:4dc9b01c92369ade865adaa6c370bbe0670fb1928fbbba4d3cad4e61f2d93078"
 
 
 def _load(name: str) -> Config:

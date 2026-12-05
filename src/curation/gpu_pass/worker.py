@@ -80,6 +80,7 @@ def worker_main(args: WorkerArgs, jobs: Any, results: Any) -> None:
     wid = args.worker_id
     store: Storage | None = None
     host: ModelHost | None = None
+    processor: ShardProcessor | None = None
     close_error: str | None = None
     try:
         root = Path(args.project_root)
@@ -112,6 +113,14 @@ def worker_main(args: WorkerArgs, jobs: Any, results: Any) -> None:
                 results.put(("error", wid, job.shard_id, _text(exc), True))
                 break
             except Exception as exc:  # noqa: BLE001 - reported, the parent decides about a retry
+                if processor.unsettled_heads:
+                    # T-S2OVERLAP R1-1: a CPU head still runs in its adapter after the teardown cutoff; reusing or
+                    # unloading that adapter would enter it from a second thread. Fatal: the parent stops sending
+                    # this worker shards and its pass teardown stops and reaps the process (as a timed-out shard's)
+                    heads = ", ".join(sorted(processor.unsettled_heads))
+                    text = f"{_text(exc)}; worker retired: CPU head {heads} still running after the teardown cutoff"
+                    results.put(("error", wid, job.shard_id, text, True))
+                    break
                 results.put(("error", wid, job.shard_id, _text(exc), False))
             except BaseException as exc:  # KeyboardInterrupt, SystemExit: report and leave
                 results.put(("error", wid, job.shard_id, _text(exc), True))
@@ -119,7 +128,12 @@ def worker_main(args: WorkerArgs, jobs: Any, results: Any) -> None:
     except BaseException as exc:  # noqa: BLE001 - a failed start is fatal for this worker
         results.put(("error", wid, None, _text(exc), True))
     finally:
-        for closer in (host.close if host else None, (lambda: store.close(args.run_id)) if store else None):
+        retain = processor.unsettled_heads if processor is not None else set()
+        closers = (
+            (lambda: host.close(retain)) if host else None,  # never unload an adapter a head still runs in
+            (lambda: store.close(args.run_id)) if store else None,
+        )
+        for closer in closers:
             if closer is None:
                 continue
             try:

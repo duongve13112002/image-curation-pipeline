@@ -278,6 +278,7 @@ PRODUCTION_FIT_OPERATIONAL_KEYS = frozenset(
         "gpu_pass.cpu_processes",
         "gpu_pass.decode_threads",
         "gpu_pass.prefetch_batches",
+        "gpu_pass.cpu_head_workers",
         "gpu_pass.worker_stop_s",
         "concepts.run.cpu_processes",
         "concepts.run.parent_threads",

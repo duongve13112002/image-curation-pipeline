@@ -65,13 +65,13 @@ PINNED = {
 # T-ANCHORWRITE + T-AF-23b (merged together): `storage.posix.filesystems` (decision 713; left out of every stage view)
 # and the admission budgets `concepts.probe.population_cache_max_bytes`, `decision.run.cluster_index_max_bytes` move all
 # four whole-profile hashes only (was 153c632d..., a003739d..., e4aeacac..., 65666cb5...).
-# T-APPLYSTOP: `apply.teardown_timeout_s` (an unhashed clock) moves all four whole-profile hashes only (was e425def2...,
-# a97be468..., 21c44769..., 4a46735d...; removing only that key restores each, `.tmp/T-APPLYSTOP/pins.py`).
+# T-APPLYSTOP (`apply.teardown_timeout_s`, an unhashed clock) and T-S2OVERLAP (`gpu_pass.cpu_head_workers`, outside
+# every stage view) move all four whole-profile hashes only (was e425def2..., a97be468..., 21c44769..., 4a46735d...).
 WITH_CLOCKS = {
-    "configs/curation.example.yaml": "sha256:0a2184b90af31ca47a2b6205a4062cf44630437f29be669858e8ca535a027741",
-    "configs/curation.dev.example.yaml": "sha256:05a085144f614e23cce7b850e0e31169269d8529ce6432229ea153b7158b9075",
-    "configs/curation.server.proposal.yaml": "sha256:236e58afe7cfcbab13d467a6295b93c67f2144718874eea686b8cf311f4be69e",
-    "configs/curation.dev.e2elarge.yaml": "sha256:c3891d4ffef95b871eb70dd0d38c1f98f724bcccfe04ef522f559ffdf9c73ed0",
+    "configs/curation.example.yaml": "sha256:ffcc6b859a5057f32f7a4ddefb5133a6927a42b54c3422243aece4626118e9c2",
+    "configs/curation.dev.example.yaml": "sha256:85d4ed65abda5f10dc918a315827f28444bf88c1e7d4cac627146212095002a1",
+    "configs/curation.server.proposal.yaml": "sha256:bd45f2637193534d6f186a38175e92ca44cad4aad581197945e3d96b25c887de",
+    "configs/curation.dev.e2elarge.yaml": "sha256:4dc9b01c92369ade865adaa6c370bbe0670fb1928fbbba4d3cad4e61f2d93078",
 }
 GPU_LIFECYCLE = (("gpu_pass",), ("concepts", "run"))  # T-GPUSTART: blocks holding the two new keys each
 # T-032: the keys added after 4abaf2a; with the probe off none of them reaches a hash
@@ -137,6 +137,7 @@ def test_a_shipped_profile_is_eager_and_keeps_its_hash(name: str) -> None:
     del legacy["runtime"]["teardown_timeout_s"], legacy["storage"]["map_timeout_s"]
     del legacy["storage"]["claim_lease_s"]
     del legacy["apply"]["teardown_timeout_s"]  # T-APPLYSTOP, after the pins
+    del legacy["gpu_pass"]["cpu_head_workers"]  # T-S2OVERLAP (decision 717), after the pins
     assert "cluster_index_max_bytes" not in legacy["decision"]["run"]  # operational budget is not identity
     for block in GPU_LIFECYCLE:
         node = legacy

@@ -806,6 +806,7 @@
         "decode_threads",
         "prefetch_batches",
         "prepared_buffer_mb",
+        "cpu_head_workers",
         "profiling",
         "schedule",
         "shard_timeout_s",
@@ -820,6 +821,7 @@
         "decode_threads": {"type": "integer", "minimum": 1},
         "prefetch_batches": {"type": "integer", "minimum": 1},
         "prepared_buffer_mb": {"type": "integer", "minimum": 1},
+        "cpu_head_workers": {"type": "integer", "minimum": 0},
         "profiling": {
           "type": "object",
           "additionalProperties": false,

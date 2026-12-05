@@ -825,6 +825,8 @@ def build_profile_spec() -> Obj:
             decode_threads=integer(min=1),  # thumbnail decode threads inside one worker
             prefetch_batches=integer(min=1),  # decoded batches queued ahead of the model
             prepared_buffer_mb=integer(min=1),  # per-worker MiB for the multi-group shared prepared shard
+            # T-S2OVERLAP: CPU-provider ONNX heads run beside the other models; 0 = the serial order
+            cpu_head_workers=integer(min=0),
             # T-030: parent `nvidia-smi` utilization sampling interval; null = no sampler (timing evidence only)
             profiling=obj(sample_s=Num(min=0, min_open=True, max=SAMPLE_S_MAX, nullable=True)),
             # T-030 Part 3 (decision 425): eager = every slot before S3; lazy = the late slots after the election

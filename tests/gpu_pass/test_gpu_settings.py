@@ -52,6 +52,8 @@ OVERRIDES: list[Any] = [
     ("gpu_pass.decode_threads", 8, lambda s: s.decode_threads, 8),
     ("gpu_pass.prefetch_batches", 5, lambda s: s.prefetch_batches, 5),
     ("gpu_pass.prepared_buffer_mb", 17, lambda s: s.prepared_buffer_mb, 17),
+    ("gpu_pass.cpu_head_workers", 0, lambda s: s.cpu_head_workers, 0),
+    ("gpu_pass.cpu_head_workers", 5, lambda s: s.cpu_head_workers, 5),
     ("gpu_pass.shard_timeout_s", 7, lambda s: s.shard_timeout_s, 7.0),
     ("gpu_pass.worker_stop_s", 3, lambda s: s.worker_stop_s, 3.0),
     ("gpu_pass.worker_start_timeout_s", 4.5, lambda s: s.worker_bounds.start_s, 4.5),  # T-GPUSTART
@@ -264,6 +266,10 @@ REFUSALS: list[Any] = [
     ("gpu_pass.prepared_buffer_mb", -1, "prepared_buffer_mb"),
     ("gpu_pass.prepared_buffer_mb", True, "prepared_buffer_mb"),
     ("gpu_pass.prepared_buffer_mb", 1.5, "prepared_buffer_mb"),
+    ("gpu_pass.cpu_head_workers", -1, "gpu_pass.cpu_head_workers"),
+    ("gpu_pass.cpu_head_workers", True, "gpu_pass.cpu_head_workers"),
+    ("gpu_pass.cpu_head_workers", 1.5, "gpu_pass.cpu_head_workers"),
+    ("gpu_pass.cpu_head_workers", "auto", "gpu_pass.cpu_head_workers"),
     ("paths.models_dir", None, "paths.models_dir"),
     ("paths.models_dir", "", "paths.models_dir"),
     ("runtime.gpus", [], "runtime.gpus"),
@@ -361,6 +367,7 @@ def test_an_invalid_value_is_refused_naming_the_key(root: Path, path: str, value
 
 MISSING = [
     "gpu_pass.prepared_buffer_mb",
+    "gpu_pass.cpu_head_workers",
     "paths.models_dir",
     "runtime.gpus",
     "runtime.vram_budget_gb",
@@ -537,6 +544,7 @@ def test_the_stage_hash_follows_what_changes_a_result_and_nothing_else(root: Pat
         ("gpu_pass.decode_threads", 9),
         ("gpu_pass.prefetch_batches", 9),
         ("gpu_pass.prepared_buffer_mb", 9),
+        ("gpu_pass.cpu_head_workers", 0),  # T-S2OVERLAP: the order of the heads is not a result
         ("gpu_pass.shard_timeout_s", 9),
         ("gpu_pass.worker_stop_s", 9),
         ("gpu_pass.compute", "cpu"),

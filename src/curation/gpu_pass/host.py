@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from pathlib import Path
 
 from curation.storage.pool import converted_text
@@ -146,8 +146,12 @@ class ModelHost:
         if self._device.startswith("cuda") and torch is not None and torch.cuda.is_initialized():
             torch.cuda.reset_peak_memory_stats(torch.device(self._device))
 
-    def close(self) -> None:
-        """Unload every adapter; the first error is raised after all were tried."""
+    def close(self, retain: Collection[str] = ()) -> None:
+        """Unload every adapter; the first error is raised after all were tried. `retain`: adapters a call abandoned
+        at a teardown cutoff still runs in (`CpuHeads.unsettled`): they are dropped without `unload`, and their
+        memory ends with the worker process the parent reaps (T-S2OVERLAP R1-1)."""
+        for model_id in retain:
+            self._loaded.pop(model_id, None)
         errors: list[BaseException] = []
         while self._loaded:
             _, adapter = self._loaded.popitem()
