@@ -6,8 +6,13 @@ import argparse
 import hashlib
 import io
 import json
+import math
 import os
+import shutil
 import stat
+import sys
+import tempfile
+import warnings
 import zipfile
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
@@ -20,6 +25,9 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from PIL import Image, ImageFile, UnidentifiedImageError
 
+import curation
+import experiments.aesthetic.locking as aesthetic_locking
+from curation.review.process import EXIT, TIMEOUT, run_child
 from experiments.aesthetic.locking import owned_lock
 
 from .aigc_split import SplitRow, split_groups
@@ -45,6 +53,8 @@ class MaterializeConfig:
     max_pixels: int
     parquet_batch_rows: int
     workers: int
+    deadline_seconds: float
+    termination_budget_seconds: float
     seed: int
     dev_fraction: float
     test_fraction: float
@@ -84,6 +94,15 @@ class MaterializeConfig:
         ):
             if type(raw[key]) is not int or raw[key] <= 0:
                 raise ValueError(f"{key} must be a positive integer")
+        for key in ("deadline_seconds", "termination_budget_seconds"):
+            value = raw[key]
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+                or value <= 0
+            ):
+                raise ValueError(f"{key} must be finite and positive")
         if type(raw["seed"]) is not int or raw["seed"] < 0:
             raise ValueError("invalid seed")
         for key in ("dev_fraction", "test_fraction"):
@@ -144,6 +163,88 @@ def _confined(root: Path, value: str) -> Path:
 def materialize(project_root: Path, config: MaterializeConfig) -> Path:
     """Verify fetched inputs, write source shards, and publish the completed provenance manifest last."""
     root = project_root.resolve(strict=True)
+    scratch_root = root / ".tmp"
+    if scratch_root.is_symlink():
+        raise ValueError("materialization scratch is a link")
+    scratch_root.mkdir(exist_ok=True)
+    if not scratch_root.resolve().is_relative_to(root):
+        raise ValueError("materialization scratch escapes project root")
+    scratch = Path(tempfile.mkdtemp(prefix="aigc-", dir=scratch_root))
+    gone = False
+    try:
+        config_file = scratch / "config.json"
+        config_file.write_text(json.dumps(asdict(config)), encoding="utf-8")
+        assert curation.__file__ is not None and aesthetic_locking.__file__ is not None
+        import_roots = [
+            str(Path(curation.__file__).resolve().parent.parent),
+            str(Path(aesthetic_locking.__file__).resolve().parents[2]),
+        ]
+        env = os.environ.copy()
+        if env.get("PYTHONPATH"):
+            import_roots.append(env["PYTHONPATH"])
+        env["PYTHONPATH"] = os.pathsep.join(import_roots)
+        result = run_child(
+            [
+                sys.executable,
+                "-P",
+                "-c",
+                "from curation.embedding_eval.aigc_materialize import _child_main; _child_main()",
+                str(root),
+                str(config_file),
+            ],
+            cwd=Path.cwd(),
+            env=env,
+            stdin_file=None,
+            stdout_file=scratch / "out",
+            stderr_file=scratch / "err",
+            timeout_s=config.deadline_seconds,
+            kill_wait_s=config.termination_budget_seconds,
+            max_capture_bytes=65536,  # protocol-bound: maximum child response retained
+        )
+        gone = result.gone
+        context = (
+            f"source {root / config.input_root}; deadline {config.deadline_seconds}s; "
+            f"termination budget {config.termination_budget_seconds}s"
+        )
+        if not gone:
+            raise RuntimeError(f"materialization tree could not be confirmed stopped: {context}")
+        if result.outcome == TIMEOUT:
+            raise TimeoutError(f"materialization timed out: {context}")
+        if result.outcome != EXIT or result.returncode != 0 or result.stdout_truncated:
+            raise RuntimeError(
+                f"materialization child failed: {context}; {result.error or result.stderr.decode('utf-8', 'replace')}"
+            )
+        response = json.loads(result.stdout)
+        if "error" in response:
+            message = response["error"]
+            error_type = {
+                "ValueError": ValueError,
+                "OSError": OSError,
+                "FileExistsError": FileExistsError,
+            }.get(response["type"], RuntimeError)
+            raise error_type(message)
+        return Path(response["path"])
+    finally:
+        if gone:
+            try:
+                shutil.rmtree(scratch)
+            except OSError as exc:
+                warnings.warn(f"materialization scratch cleanup failed: {scratch}: {exc}", stacklevel=2)
+
+
+def _child_main() -> None:
+    """Child entry: transfer only an outcome; the lock and writers live in this process."""
+    try:
+        root, path = Path(sys.argv[1]), Path(sys.argv[2])
+        config = MaterializeConfig.from_dict(json.loads(path.read_text(encoding="utf-8")))
+        response = {"path": str(_materialize(root, config))}
+    except Exception as exc:
+        response = {"type": type(exc).__name__, "error": str(exc)}
+    print(json.dumps(response))
+
+
+def _materialize(project_root: Path, config: MaterializeConfig) -> Path:
+    root = project_root.resolve(strict=True)
     incoming, output = _confined(root, config.input_root), _confined(root, config.output_root)
     if not incoming.is_dir() or incoming.is_relative_to(output) or output.is_relative_to(incoming):
         raise ValueError("invalid input or output root")
@@ -171,7 +272,9 @@ def materialize(project_root: Path, config: MaterializeConfig) -> Path:
         raise ValueError("output root escapes project data")
     total_lock = Lock()
     usage: dict[str, Any] = {"bytes": 0, "counted": set()}
-    profile_digest = hashlib.sha256(json.dumps(asdict(config), sort_keys=True).encode()).hexdigest()
+    identity = asdict(config)
+    del identity["deadline_seconds"], identity["termination_budget_seconds"]
+    profile_digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     old_limit = Image.MAX_IMAGE_PIXELS
     old_truncated = ImageFile.LOAD_TRUNCATED_IMAGES
     try:

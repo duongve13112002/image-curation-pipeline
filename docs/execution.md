@@ -2,6 +2,8 @@
 
 How the pipeline runs end to end. Data shapes: [contracts](../contracts/README.md). Decisions: 61 (dev first), 65 to 72.
 
+The AI-image materializer uses the example tool configuration's `deadline_seconds` and `termination_budget_seconds` to supervise its lock-owning process tree. A timeout reports the input path and both budgets after checking that the tree has stopped.
+
 ## Where things run (decision 61)
 
 - **Everything works on the dev machine first**, end to end, on the `dataset/` scenarios and small samples: every stage, agent review, the manifest and the apply script. A feature is done only when it runs there.

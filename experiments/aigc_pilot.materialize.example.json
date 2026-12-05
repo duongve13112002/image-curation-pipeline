@@ -9,6 +9,8 @@
   "max_pixels": 100000000,
   "parquet_batch_rows": 8,
   "workers": 2,
+  "deadline_seconds": 3600,
+  "termination_budget_seconds": 10,
   "seed": 42,
   "dev_fraction": 0.2,
   "test_fraction": 0.2,

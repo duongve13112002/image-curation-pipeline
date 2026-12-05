@@ -17,6 +17,8 @@ def test_input_and_output_roots_cannot_overlap() -> None:
         "max_pixels": 1000,
         "parquet_batch_rows": 2,
         "workers": 1,
+        "deadline_seconds": 30,
+        "termination_budget_seconds": 5,
         "seed": 1,
         "dev_fraction": 0.2,
         "test_fraction": 0.2,
