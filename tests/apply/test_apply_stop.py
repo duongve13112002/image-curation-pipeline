@@ -9,6 +9,7 @@ import math
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -18,7 +19,7 @@ from apply_helpers import apply_settings, apply_values, make_world, snapshot
 from test_apply_run import _expected_out, _expected_quarantine, _inputs
 
 from curation import cancel
-from curation.apply import ApplyConfigError, ApplySettings, run_apply, run_undo
+from curation.apply import ApplyConfigError, ApplySettings, drive, run_apply, run_undo
 from curation.apply import execute as ex
 from curation.apply import plan as plan_mod
 from curation.apply import undo as un
@@ -31,6 +32,52 @@ CHILD_TIMEOUT_S = 120  # test-only bound on the child process
 PAUSE_S = 0.2  # test-only: keeps the first chunk running while the coordinator sees the stop
 
 DELETE = object()
+
+
+def test_guard_does_not_exit_when_chunk_settles_during_snapshot(monkeypatch: pytest.MonkeyPatch) -> None:
+    release, entered, reader_entered = threading.Event(), threading.Event(), threading.Event()
+    exits: list[list[int]] = []
+    original = drive._Pool.unsettled
+    snapshots = 0
+
+    def snapshot(pool: Any) -> list[int]:
+        # TEST DOUBLE: settle the chunk exactly while the guard takes its snapshot.
+        nonlocal snapshots
+        if threading.current_thread().name == "race-deadline":
+            snapshots += 1
+            if snapshots == 2:
+                release.set()
+                limit = time.monotonic() + 2
+                while not all(f.done() for f in pool.running) and time.monotonic() < limit:
+                    time.sleep(0.001)
+        return original(pool)
+
+    def exit_double(self: Any, indexes: list[int], failure: Any) -> None:
+        exits.append(indexes)
+        raise SystemExit
+
+    monkeypatch.setattr(drive._Pool, "unsettled", snapshot)
+    monkeypatch.setattr(drive._Cutoff, "exit", exit_double)
+
+    def work(_: int) -> int:
+        entered.set()
+        assert reader_entered.wait(2)
+        cancel.request("test")
+        assert release.wait(3)
+        return 1
+
+    def chunks() -> Any:
+        yield 1
+        assert entered.wait(2)
+        reader_entered.set()
+        assert release.wait(3)
+
+    with cancel.scope():
+        result = drive.run_chunks(
+            "race", chunks(), work, lambda *_: None, workers=2, teardown_s=0.05, on_cutoff=lambda *_: None
+        )
+    assert result.stopped
+    assert exits == []
 
 
 def _temps(root: Path) -> list[Path]:

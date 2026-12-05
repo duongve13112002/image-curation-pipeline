@@ -76,6 +76,7 @@ else:
 
 GIB = 1024**3
 IS_WINDOWS = os.name == "nt"  # a module constant so that a test can exercise the Windows path check anywhere
+WINDOWS_ACCESS_DENIED = 5  # protocol-bound: ERROR_ACCESS_DENIED
 # The owner of a claim or of a partial file refreshes it this many times within `claim_stale_s`, so two refreshes
 # may be missed before anyone treats it as dead. A ratio, not a duration: the time comes from the profile.
 HEARTBEAT_DIVISOR = 3
@@ -91,6 +92,19 @@ def entry_name(key: str, size: int, sha256: str | None) -> str:
     import hashlib
 
     return hashlib.sha256(f"{key}\0{size}\0{sha256 or ''}".encode()).hexdigest()[:40]
+
+
+def _vanished_after_denial(entry: Path, exc: PermissionError) -> bool:
+    """An access denial is a vanished entry only when a follow-up stat confirms its absence."""
+    if not IS_WINDOWS or getattr(exc, "winerror", None) != WINDOWS_ACCESS_DENIED:
+        return False
+    try:
+        entry.stat()
+    except FileNotFoundError:
+        return True
+    except PermissionError:
+        return False  # a pending delete and an ACL denial are indistinguishable here
+    return False
 
 
 class Lease:
@@ -403,6 +417,10 @@ class ScratchCache:
             handle = open(entry, "rb")
         except FileNotFoundError:
             return None
+        except PermissionError as exc:
+            if _vanished_after_denial(entry, exc):
+                return None
+            raise
         try:
             _lock_shared(handle.fileno())
             st = os.fstat(handle.fileno())
@@ -526,6 +544,10 @@ class ScratchCache:
             return entry.stat().st_size == size
         except FileNotFoundError:
             return False
+        except PermissionError as exc:
+            if _vanished_after_denial(entry, exc):
+                return False
+            raise
 
     def _fill(
         self, entry: Path, name: str, size: int, fill: Callable[[Path], None], token: str | None

@@ -9,7 +9,7 @@ import pytest
 
 from curation import cancel
 from curation.dedup import search
-from curation.dedup.errors import DedupConfigError
+from curation.dedup.errors import DedupConfigError, DedupError
 from dd_helpers import settings_of
 
 
@@ -81,12 +81,14 @@ def test_stopped_search_abandons_block_after_configured_clock(monkeypatch: pytes
 
 def test_failed_search_bounds_the_other_block(monkeypatch: pytest.MonkeyPatch) -> None:
     entered, release = threading.Event(), threading.Event()
+    calls: list[int] = []
 
     class Mixed:
         def __init__(self, *args: object) -> None:
             pass
 
         def search(self, queries: Any, k: int) -> Any:
+            calls.append(int(queries[0]))
             if queries[0] == 0:
                 entered.set()
                 assert release.wait(3)
@@ -97,8 +99,13 @@ def test_failed_search_bounds_the_other_block(monkeypatch: pytest.MonkeyPatch) -
     engine = _engine(monkeypatch, Mixed)
     try:
         started = time.monotonic()
-        with pytest.raises(ValueError, match="device failed"):
+        with pytest.raises(DedupError, match="engine cannot be reused") as failure:
             engine.search(np.array([0, 1]), 1)
+        assert isinstance(failure.value.__cause__, ValueError)
+        previous_calls = list(calls)
+        with pytest.raises(DedupError, match="cannot be reused"):
+            engine.search(np.array([0, 1]), 1)
+        assert calls == previous_calls
         assert time.monotonic() - started < 1
     finally:
         release.set()

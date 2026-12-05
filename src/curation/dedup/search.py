@@ -28,7 +28,7 @@ from curation.gpu_pass.environment import set_cuda_device_order
 
 from .centering import F32
 from .corpus import Corpus
-from .errors import DedupConfigError
+from .errors import DedupConfigError, DedupError
 from .settings import DedupSettings
 
 I64 = NDArray[np.int64]
@@ -164,9 +164,12 @@ class MultiTorchExact:
     ) -> None:
         self.devices = devices
         self.timeout_s = timeout_s
+        self._unusable = False
         self._engines = tuple(TorchExact(corpus, space, block_rows, device) for device in devices)
 
     def search(self, queries: I64, k: int) -> tuple[F32, I64]:
+        if self._unusable:
+            raise DedupError("dedup exact search engine cannot be reused after an unsettled worker")
         if not len(queries):
             return self._engines[0].search(queries, k)
         parts = np.array_split(queries, min(len(queries), len(self._engines)))
@@ -194,15 +197,21 @@ class MultiTorchExact:
         except BaseException as exc:
             pool.shutdown(wait=False, cancel_futures=True)
             entered = time.monotonic()
-            teardown.exit_settled(
-                exc,
-                lambda: teardown.await_settled(
+            try:
+                teardown.await_settled(
                     "dedup",
                     "running exact search blocks",
                     lambda: all(f.done() for f in futures),
                     lambda: teardown.close_deadline(self.timeout_s, entered),
-                ),
-            )
+                )
+            except teardown.OperationCutoff:
+                self._unusable = True
+                raise DedupError(
+                    "dedup exact search workers did not settle; engine cannot be reused"
+                ) from exc
+            except cancel.Cancelled:
+                self._unusable = True
+                raise
             raise
         pool.shutdown(wait=False)
         return np.concatenate([r[0] for r in results]), np.concatenate([r[1] for r in results])

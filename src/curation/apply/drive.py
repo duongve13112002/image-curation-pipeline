@@ -111,6 +111,7 @@ class _Pool(Generic[R]):
     failure: BaseException | None = None  # the first chunk or reader failure
     failed_at: float | None = None  # monotonic time it was seen
     finished: bool = False  # the coordinator returned or raised with no unsettled chunk: the guard ends
+    claimed_cutoff: list[int] | None = None  # guard owns the exit; the coordinator must not return
 
     def fail(self, failure: BaseException) -> None:
         with cancel.publications:
@@ -165,11 +166,15 @@ def run_chunks(
                     return
                 due = deadline()
                 if due is not None and time.monotonic() >= due:
-                    if any(not f.done() for f in shared.running):
-                        break
+                    unsettled = shared.unsettled()
+                    if unsettled:
+                        unsettled = shared.unsettled()
+                        if unsettled and not shared.finished:
+                            shared.claimed_cutoff = unsettled
+                            break
                     due = None  # nothing unsettled: wait for a completion, a submission or the end
                 cancel.wait_due(cancel.publications, due, heartbeat=cancel.POLL_S)
-        cutoff.exit(shared.unsettled(), shared.failure)
+        cutoff.exit(unsettled, shared.failure)
 
     def harvest() -> None:
         with cancel.publications:
@@ -230,7 +235,10 @@ def run_chunks(
     finally:
         with cancel.publications:
             shared.finished = True
+            claimed_cutoff = shared.claimed_cutoff
             cancel.publications.notify_all()
+        if claimed_cutoff is not None:
+            cutoff.exit(claimed_cutoff, shared.failure)
     failure = shared.failure
     if cancel.requested():
         return Drained(True, None if isinstance(failure, cancel.Cancelled) else failure)

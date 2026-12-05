@@ -18,12 +18,52 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from curation.storage import QuotaError, Storage, shard_id_for
+from curation.storage import scratch as scratch_module
 from curation.storage.errors import StorageConfigError
 from curation.storage.pool import Counters
 from curation.storage.scratch import ScratchCache, entry_name
 from storage_helpers import Children, override, scratch_settings, settings_of
 
 GIB = 2**30
+
+
+@pytest.mark.parametrize("site", ["lease", "stat"])
+def test_denied_entry_is_absent_only_after_confirmed_disappearance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, site: str
+) -> None:
+    cache = make_cache(tmp_path, 10000)
+    entry = cache.cache_dir / "gone.data"
+    denial = PermissionError(13, "access denied")
+    denial.winerror = 5  # type: ignore[attr-defined]  # TEST DOUBLE: Windows delete race
+    monkeypatch.setattr(scratch_module, "IS_WINDOWS", True)
+    if site == "lease":
+        monkeypatch.setattr("builtins.open", lambda *args, **kwargs: (_ for _ in ()).throw(denial))
+        assert cache._open_lease(entry, 1) is None
+    else:
+        real_stat = Path.stat
+        calls = 0
+
+        def stat(path: Path, *args: Any, **kwargs: Any) -> Any:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise denial
+            return real_stat(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "stat", stat)
+        assert cache._open_ok(entry, 1) is False
+
+
+def test_access_denial_for_existing_entry_propagates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cache = make_cache(tmp_path, 10000)
+    entry = cache.cache_dir / "held.data"
+    entry.write_bytes(b"x")
+    denial = PermissionError(13, "access denied")
+    denial.winerror = 5  # type: ignore[attr-defined]  # TEST DOUBLE: genuine access denial
+    monkeypatch.setattr(scratch_module, "IS_WINDOWS", True)
+    monkeypatch.setattr("builtins.open", lambda *args, **kwargs: (_ for _ in ()).throw(denial))
+    with pytest.raises(PermissionError):
+        cache._open_lease(entry, 1)
 
 
 @pytest.mark.parametrize("child", ["cache", "staging", ".clock"])
