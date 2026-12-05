@@ -1,4 +1,4 @@
-# Agent brief footer (append verbatim to every brief)
+# Agent brief footer (verbatim, or `brief_lint.py --footer-ref`)
 
 A broken rule fails the handoff.
 

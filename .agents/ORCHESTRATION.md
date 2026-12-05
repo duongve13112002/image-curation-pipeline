@@ -205,6 +205,8 @@ When there is something to evaluate (a task just finished, or a retest after a f
 
 Antigravity (Gemini) briefs and prompts start with "Reply in English." (`agy.prompt_template`, `gemini_prompt_header.txt`); Gemini roles, slots and stop rules: PM_POLICY section 3 "Antigravity workers". A Gemini review is never the only review, and the PM greps every quote it cites before using a finding.
 
+Every brief ends with `.agents/policy/AGENT_BRIEF_FOOTER.md` verbatim or with the reference block `brief_lint.py --footer-ref` prints (path, content hash, the most-broken rules verbatim; decision 721), which the worker resolves by reading the file.
+
 ### 8.1 New task for an existing agent
 
 ```

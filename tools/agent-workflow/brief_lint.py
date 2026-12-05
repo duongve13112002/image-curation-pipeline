@@ -1,6 +1,7 @@
 """Gate for worker briefs: Git writes (R3 audit F-10, P-10) and the PM's own repeated brief mistakes (T-MEM).
 
 Usage: python -B -I brief_lint.py [--require-footer] [--brief [--footer F]] <brief.md>...
+       python -B -I brief_lint.py --footer-ref [--footer F]   (prints the footer reference block)
 Exit 0: clean. Exit 1: findings (one `file:line: [rule] text` per hit). `cli_worker.py start` and `send` call
 `lint_message` and refuse to launch on a finding (`--lint-waive "<reason>"` logs an override).
 
@@ -18,7 +19,13 @@ Rules that run on every message (`full=False`):
 Rules of a complete brief (`full=True`: a start, or a send for which `is_brief_message` holds, i.e. a `[NEW TASK`
 line in any case or a `Kind:` header outside a fence):
 - kind: a `Kind:` header line with one of KINDS (feature, code, review, docs, scout, run, trivial);
-- footer: .agents/policy/AGENT_BRIEF_FOOTER.md verbatim;
+- footer: .agents/policy/AGENT_BRIEF_FOOTER.md verbatim, or (decision 721 B) its reference block: a line
+  `Footer: .agents/policy/AGENT_BRIEF_FOOTER.md sha256:<hex of the footer, CRLF and trailing blanks folded>`
+  followed directly by the FOOTER_REF_RULES lines quoted verbatim (more verbatim rules may follow; no other
+  line). A wrong path, a stale hash or a non-verbatim line in the block is refused. `--footer-ref` prints the block;
+- lane (decision 721 A): an optional `Lane:` header; `small-fix` only with `Kind: code` and with `Regression test:`
+  and `Small-fix scope:` header lines (at least 20 characters each; the scope names a changed file). Whether a
+  change qualifies stays PM judgement: no word list decides it (S36);
 - r-ids: `R-IDs:` with an R-<n> for a feature;
 - test-sets (#25): feature, code and review briefs name the configs sweep, `test_config_key_effect`,
   `test_evidence_hash_scopes`, `test_json_depth`, the digest-pin suites and the importers, or carry a line
@@ -44,6 +51,7 @@ from __future__ import annotations
 
 import argparse
 import bisect
+import hashlib
 import ntpath
 import os
 import re
@@ -198,8 +206,22 @@ SETS_KINDS = ("feature", "code", "review")
 # Kinds that change code and so carry the approach note (decision 582): the approach scout comes first.
 APPROACH_KINDS = ("feature", "code")
 BASE_URL = "ANTHROPIC_BASE_URL"
+# Decision 721 B, protocol-bound: the path a reference block names, and the footer rules it quotes verbatim. The
+# numbers are evidence-chosen (T-LEANWF task file: lesson entries of tasks/LESSONS_LEARNED.md per footer rule topic:
+# rule 1 16, rule 2 10, rule 7 9, rule 10 9, rule 18 7 of 84); a footer renumbering is caught by the rule lookup.
+FOOTER_PATH = ".agents/policy/AGENT_BRIEF_FOOTER.md"
+FOOTER_REF_RULES = (1, 2, 7, 10, 18)
+_FOOTER_REF = re.compile(
+    r"^\s*\*{0,2}Footer\*{0,2}\s*:\s*\*{0,2}\s*`?([^`\s]+)`?\s+sha256:([0-9A-Fa-f]+)\b"
+)
+_FOOTER_RULE = re.compile(r"^(\d+)\.\s")
+# Decision 721 A, protocol-bound header vocabulary: the lanes a brief may declare and the kind each one requires.
+LANES = {"small-fix": "code"}
+# Layout of the wording check, as _RCA_MIN_CHARS: shortest value that can name a test or a file and a reason.
+_LANE_MIN_CHARS = 20
 _HEADER = re.compile(
-    r"^\s*(?:[-*]\s+)?\*{0,2}(Kind|R-IDs|Task file|Root cause|Class sweep|Approach note)\*{0,2}"
+    r"^\s*(?:[-*]\s+)?\*{0,2}(Kind|R-IDs|Task file|Root cause|Class sweep|Approach note|Lane|Regression test"
+    r"|Small-fix scope)\*{0,2}"
     r"\s*:\s*\*{0,2}\s*(.*?)\s*$",
     re.IGNORECASE,
 )
@@ -273,6 +295,84 @@ _BASE_BEFORE = 25
 
 def _clean(text: str) -> str:
     return "\n".join(line.rstrip() for line in text.replace("\r\n", "\n").split("\n")).strip()
+
+
+def footer_digest(footer: str) -> str:
+    """sha256 of the footer after `_clean`, so a CRLF checkout or trailing blanks give the same reference."""
+    return hashlib.sha256(_clean(footer).encode("utf-8")).hexdigest()
+
+
+def _footer_rules(footer: str) -> dict[int, str]:
+    """Numbered footer rule lines: number -> the whole line (a rule is one line in the footer)."""
+    rules: dict[int, str] = {}
+    for line in _clean(footer).split("\n"):
+        match = _FOOTER_RULE.match(line)
+        if match:
+            rules.setdefault(int(match[1]), line)
+    return rules
+
+
+def footer_reference(footer: str) -> str:
+    """The reference block a brief may carry instead of the whole footer (decision 721 B)."""
+    rules = _footer_rules(footer)
+    missing = [str(n) for n in FOOTER_REF_RULES if n not in rules]
+    if missing:
+        raise ValueError(f"the footer has no rule {', '.join(missing)}: update FOOTER_REF_RULES")
+    head = (
+        f"Footer: `{FOOTER_PATH}` sha256:{footer_digest(footer)} "
+        "(read the whole file before Step 0; it binds as if appended; its most-broken rules:)"
+    )
+    return "\n".join([head, *(rules[n] for n in FOOTER_REF_RULES)])
+
+
+def _find_footer_ref(lines: list[str]) -> tuple[int, re.Match[str]] | None:
+    """(0-based index, match) of the first `Footer:` reference line outside fenced code."""
+    in_fence = False
+    for index, line in enumerate(lines):
+        if _FENCE.match(line):
+            in_fence = not in_fence
+            continue
+        match = None if in_fence else _FOOTER_REF.match(line)
+        if match:
+            return index, match
+    return None
+
+
+def _footer_ref_findings(text: str, footer: str) -> list[Finding] | None:
+    """Findings of the brief's footer reference block, or None when it carries no reference line."""
+    lines = [line.rstrip() for line in text.split("\n")]
+    found = _find_footer_ref(lines)
+    if found is None:
+        return None
+    index, match = found
+    number = index + 1
+    findings: list[Finding] = []
+    path = match[1].replace("\\", "/").removeprefix("./")
+    if path != FOOTER_PATH:
+        message = f"the footer reference names {match[1]!r}; the footer is `{FOOTER_PATH}`"
+        findings.append(Finding("footer", number, message))
+    if match[2].lower() != footer_digest(footer):
+        message = (
+            "the footer reference hash does not match the current footer (stale or edited): "
+            "regenerate it with `brief_lint.py --footer-ref`"
+        )
+        findings.append(Finding("footer", number, message))
+    rules = _footer_rules(footer)
+    quoted: set[int] = set()
+    for line_number, line in enumerate(lines[index + 1 :], start=number + 1):
+        if not line.strip():
+            break
+        rule = _FOOTER_RULE.match(line)
+        if rule is None or rules.get(int(rule[1])) != line:
+            message = "a line of the footer reference block is not a footer rule quoted verbatim"
+            findings.append(Finding("footer", line_number, message))
+        else:
+            quoted.add(int(rule[1]))
+    missing = [str(n) for n in FOOTER_REF_RULES if n not in quoted]
+    if missing:
+        message = f"the footer reference quotes the most-broken rules verbatim; missing: {', '.join(missing)}"
+        findings.append(Finding("footer", number, message))
+    return findings
 
 
 def header_fields(text: str) -> dict[str, tuple[int, str]]:
@@ -481,8 +581,15 @@ def _brief_findings(
         )
         findings.append(Finding("footer", 1, message))
     elif _clean(footer) not in _clean(text):
-        message = "the brief does not carry .agents/policy/AGENT_BRIEF_FOOTER.md verbatim"
-        findings.append(Finding("footer", 1, message))
+        reference = _footer_ref_findings(text, footer)
+        if reference is None:
+            message = (
+                "the brief carries neither .agents/policy/AGENT_BRIEF_FOOTER.md verbatim nor its reference "
+                "block (`brief_lint.py --footer-ref`)"
+            )
+            findings.append(Finding("footer", 1, message))
+        else:
+            findings += reference
     header = header_fields(body)
     kind_row = header.get("kind")
     kind = kind_row[1].lower() if kind_row else ""
@@ -490,6 +597,7 @@ def _brief_findings(
         shown = f"`{kind_row[1]}`" if kind_row else "missing"
         message = f"`Kind:` header {shown}; allowed: {', '.join(KINDS)}"
         findings.append(Finding("kind", kind_row[0] if kind_row else 1, message))
+    findings += _lane_findings(header, kind)
     if kind == "feature" and not _RID.search(header.get("r-ids", (0, ""))[1]):
         message = "a feature brief needs an `R-IDs:` header line with at least one R-<n>"
         findings.append(Finding("r-ids", 1, message))
@@ -555,6 +663,30 @@ def _brief_findings(
     return findings
 
 
+def _lane_findings(header: dict[str, tuple[int, str]], kind: str) -> list[Finding]:
+    """Decision 721 A: a declared lane names its kind and the two lines the PM's judgement rests on."""
+    row = header.get("lane")
+    if row is None:
+        return []
+    lane = row[1].lower()
+    if lane not in LANES:
+        return [Finding("lane", row[0], f"`Lane:` `{row[1]}` unknown; allowed: {', '.join(LANES)}")]
+    problems: list[str] = []
+    if kind != LANES[lane]:
+        problems.append(f"lane `{lane}` is only for `Kind: {LANES[lane]}`")
+    for label, key in (
+        ("`Regression test:`", "regression test"),
+        ("`Small-fix scope:`", "small-fix scope"),
+    ):
+        if len(header.get(key, (0, ""))[1]) < _LANE_MIN_CHARS:
+            problems.append(
+                f"lane `{lane}` needs a {label} line of at least {_LANE_MIN_CHARS} characters"
+            )
+    if not _APPROACH_READ_FILE.search(header.get("small-fix scope", (0, ""))[1]):
+        problems.append("`Small-fix scope:` names the changed files and why the change qualifies")
+    return [Finding("lane", row[0], problem) for problem in problems]
+
+
 def _read(path: Path | None) -> str | None:
     if path is None:
         return None
@@ -566,7 +698,12 @@ def _read(path: Path | None) -> str | None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0] if __doc__ else None)
-    parser.add_argument("briefs", nargs="+", type=Path)
+    parser.add_argument("briefs", nargs="*", type=Path)
+    parser.add_argument(
+        "--footer-ref",
+        action="store_true",
+        help="print the footer reference block (path, sha256, most-broken rules) for a brief and exit",
+    )
     parser.add_argument(
         "--require-footer", action="store_true", help="also fail when the footer heading is absent"
     )
@@ -585,6 +722,15 @@ def main(argv: list[str] | None = None) -> int:
         help="footer file compared with --brief (default: .agents/policy/AGENT_BRIEF_FOOTER.md of this checkout)",
     )
     args = parser.parse_args(argv)
+    if args.footer_ref:
+        footer = _read(args.footer)
+        if footer is None or not footer.strip():
+            print(f"{args.footer}: footer unreadable", file=sys.stderr)
+            return 1
+        print(footer_reference(footer))
+        return 0
+    if not args.briefs:
+        parser.error("name at least one brief, or pass --footer-ref")
     failed = False
     for path in args.briefs:
         text = path.read_text(encoding="utf-8-sig")
@@ -601,7 +747,8 @@ def main(argv: list[str] | None = None) -> int:
         for finding in findings:
             print(f"{path}:{finding.line}: [{finding.rule}] {finding.message}")
             failed = True
-        if args.require_footer and FOOTER_HEADING not in text:
+        has_reference = _find_footer_ref(text.replace("\r\n", "\n").split("\n")) is not None
+        if args.require_footer and FOOTER_HEADING not in text and not has_reference:
             print(f"{path}: footer missing")
             failed = True
     return 1 if failed else 0

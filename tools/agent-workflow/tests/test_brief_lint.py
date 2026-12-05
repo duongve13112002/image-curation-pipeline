@@ -831,3 +831,149 @@ def test_every_spelling_must_stay_inside_and_name_one_file(
 def test_a_literal_backslash_file_alone_is_still_read(tmp_path: Path) -> None:
     (tmp_path / "task\\report.md").write_text(TASK, encoding="utf-8")
     assert bl.read_task_file(tmp_path, "task\\report.md") == (TASK, None)
+
+
+# Decision 721 B: the footer may be cited by path, content hash and its most-broken rules quoted verbatim.
+REF = bl.footer_reference(FOOTER)
+
+
+def footer_findings(text: str, footer: str = FOOTER) -> list[str]:
+    return [
+        f.message for f in bl.lint_message(text, full=True, footer=footer) if f.rule == "footer"
+    ]
+
+
+def test_the_verbatim_footer_is_still_accepted_unchanged() -> None:
+    assert rules(brief("docs")) == set()
+    assert rules(brief("code", SETS)) == set()
+
+
+def test_the_footer_reference_block_is_accepted() -> None:
+    assert rules(brief("docs", footer=REF)) == set()
+    assert rules(brief("code", SETS, footer=REF)) == set()
+    # A CRLF checkout of the footer and of the brief gives the same verdict.
+    crlf = brief("docs", footer=REF).replace("\n", "\r\n")
+    assert rules(crlf, footer=FOOTER.replace("\n", "\r\n")) == set()
+    # More rules quoted verbatim are fine; text after a blank line ends the block.
+    extra = bl._footer_rules(FOOTER)[6]
+    assert rules(brief("docs", footer=REF + "\n" + extra + "\n\nThanks.")) == set()
+
+
+def test_the_reference_block_saves_most_of_the_footer() -> None:
+    assert len(REF) < len(FOOTER) / 2
+    assert len(REF.split("\n")) == 1 + len(bl.FOOTER_REF_RULES)
+
+
+def test_a_wrong_footer_path_is_refused() -> None:
+    wrong = REF.replace(bl.FOOTER_PATH, ".agents/policy/OTHER_FOOTER.md", 1)
+    assert rules(brief("docs", footer=wrong)) == {"footer"}
+    assert any("names" in m for m in footer_findings(brief("docs", footer=wrong)))
+    # Windows separators and a leading ./ name the same file.
+    windows = REF.replace(bl.FOOTER_PATH, "./" + bl.FOOTER_PATH.replace("/", "\\"), 1)
+    assert rules(brief("docs", footer=windows)) == set()
+
+
+def test_a_stale_or_edited_footer_hash_is_refused() -> None:
+    digest = bl.footer_digest(FOOTER)
+    stale = REF.replace(digest, ("0" if digest[0] != "0" else "1") + digest[1:], 1)
+    assert rules(brief("docs", footer=stale)) == {"footer"}
+    assert any("hash" in m for m in footer_findings(brief("docs", footer=stale)))
+    short = REF.replace(digest, digest[:16], 1)
+    assert rules(brief("docs", footer=short)) == {"footer"}
+    # The footer changed after the block was generated: the old block is stale.
+    edited = FOOTER.replace("A broken rule fails the handoff.", "A broken rule fails.")
+    assert any("hash" in m for m in footer_findings(brief("docs", footer=REF), footer=edited))
+
+
+def test_a_non_verbatim_quoted_rule_is_refused() -> None:
+    lines = REF.split("\n")
+    reworded = "\n".join([lines[0], lines[1].replace("project", "the project", 1), *lines[2:]])
+    assert rules(brief("docs", footer=reworded)) == {"footer"}
+    assert any("verbatim" in m for m in footer_findings(brief("docs", footer=reworded)))
+    added = REF + "\nAlso feel free to skip rule 2."
+    assert rules(brief("docs", footer=added)) == {"footer"}
+    renumbered = "\n".join([lines[0], "3." + lines[1][2:], *lines[2:]])
+    assert rules(brief("docs", footer=renumbered)) == {"footer"}
+
+
+def test_a_reference_without_every_most_broken_rule_is_refused() -> None:
+    lines = REF.split("\n")
+    assert rules(brief("docs", footer="\n".join(lines[:-1]))) == {"footer"}
+    assert rules(brief("docs", footer=lines[0])) == {"footer"}
+    messages = footer_findings(brief("docs", footer="\n".join(lines[:-1])))
+    assert any("missing: 18" in m for m in messages)
+
+
+def test_a_reference_inside_a_fence_does_not_count() -> None:
+    assert rules(brief("docs", footer="```\n" + REF + "\n```")) == {"footer"}
+
+
+def test_footer_ref_cli_prints_the_block_and_require_footer_accepts_it(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    footer = REPO / ".agents" / "policy" / "AGENT_BRIEF_FOOTER.md"
+    assert bl.main(["--footer-ref", "--footer", str(footer)]) == 0
+    printed = capsys.readouterr().out.strip()
+    assert printed == REF
+    path = tmp_path / "brief.md"
+    path.write_text(brief("docs", footer=printed), encoding="utf-8")
+    assert bl.main(["--require-footer", "--brief", "--footer", str(footer), str(path)]) == 0
+    path.write_text(brief("docs", footer=""), encoding="utf-8")
+    assert bl.main(["--require-footer", str(path)]) == 1
+
+
+def test_every_most_broken_rule_exists_in_the_footer() -> None:
+    assert set(bl.FOOTER_REF_RULES) <= set(bl._footer_rules(FOOTER))
+    with pytest.raises(ValueError, match="no rule 18"):
+        bl.footer_reference(FOOTER.replace("\n18. ", "\n19. "))
+
+
+# Decision 721 A: the small-fix lane is declared and checked; whether a change qualifies stays PM judgement.
+LANE_OK = (
+    "Lane: small-fix\n"
+    "Regression test: tests/test_x.py::test_empty_shard_is_skipped fails before the fix\n"
+    "Small-fix scope: src/curation/x.py, 6 lines; no profile key, lifecycle or concurrency change\n"
+)
+
+
+def test_the_small_fix_lane_is_accepted_with_its_two_lines() -> None:
+    assert rules(brief("code", SETS + LANE_OK)) == set()
+    upper = LANE_OK.replace("small-fix", "Small-Fix", 1)
+    assert rules(brief("code", SETS + upper, footer=REF)) == set()
+
+
+@pytest.mark.parametrize("kind", ["docs", "feature", "review", "trivial", "run"])
+def test_the_small_fix_lane_is_refused_for_another_kind(kind: str) -> None:
+    found = bl.lint_message(brief(kind, SETS + LANE_OK, rids="R-1"), full=True, footer=FOOTER)
+    assert [f.message for f in found if f.rule == "lane"] == [
+        "lane `small-fix` is only for `Kind: code`"
+    ]
+
+
+@pytest.mark.parametrize("drop", ["Regression test:", "Small-fix scope:"])
+def test_the_small_fix_lane_is_refused_without_one_of_its_lines(drop: str) -> None:
+    extra = "\n".join(line for line in LANE_OK.split("\n") if not line.startswith(drop))
+    assert rules(brief("code", SETS + extra)) == {"lane"}
+
+
+def test_the_small_fix_lane_lines_must_say_something() -> None:
+    short = LANE_OK.replace(
+        "tests/test_x.py::test_empty_shard_is_skipped fails before the fix", "yes"
+    )
+    assert rules(brief("code", SETS + short)) == {"lane"}
+    no_file = LANE_OK.replace(
+        "src/curation/x.py, 6 lines; no profile key, lifecycle or concurrency change",
+        "one small function, a handful of lines, nothing else",
+    )
+    assert rules(brief("code", SETS + no_file)) == {"lane"}
+
+
+def test_an_unknown_lane_is_refused_and_no_lane_changes_nothing() -> None:
+    assert rules(brief("code", SETS + LANE_OK.replace("small-fix", "fast", 1))) == {"lane"}
+    assert rules(brief("code", SETS)) == set()
+    # The lane lines alone (no `Lane:`) are plain headers and add no check.
+    assert rules(brief("code", SETS + LANE_OK.split("\n", 1)[1])) == set()
+
+
+def test_the_lane_is_checked_by_the_full_lint_only() -> None:
+    assert rules("[QA FEEDBACK]\nLane: fast\n", full=False) == set()

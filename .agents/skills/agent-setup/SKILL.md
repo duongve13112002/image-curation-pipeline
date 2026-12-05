@@ -29,5 +29,5 @@ Everything project-specific is in `.agents/project.json`; everything else derive
 
 - Hooks silent or pointing elsewhere: `check` shows `settings`; repair with `apply --force-settings`.
 - Skills stale in Claude Code: edit only `.agents/skills/`, then `apply`.
-- Brief lint refuses every brief: the footer moved or changed; `check` lists the files hooks read, and the brief must carry `.agents/policy/AGENT_BRIEF_FOOTER.md` verbatim.
+- Brief lint refuses every brief: the footer moved or changed; `check` lists the files hooks read, and the brief must carry `.agents/policy/AGENT_BRIEF_FOOTER.md` verbatim or the current `brief_lint.py --footer-ref` block.
 - After a CLI upgrade: `check` (versions), re-read the model lists (`/model`, `agy models`) and update `.agents/policy/PM_POLICY.md` section 2 and its notes in the same change.
