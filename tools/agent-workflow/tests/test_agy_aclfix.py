@@ -657,7 +657,15 @@ LEGACY_BEFORE = (
 LEGACY_INTERLEAVED = (
     f"D:(D;OICI;FA;;;S-1-5-21-1)(A;;FA;;;BA)(A;;FA;;;SY)(A;OICI;0x1301bf;;;AU)(A;;0x100020;;;{SID})"
 )
-STALE_INHERIT_ONLY = "(A;OICIIOID;GA;;;BA)"  # not produced by the scratch parent
+# T-ACLFLAKE: a trustee no parent can produce. `BA` was runner-dependent: under Python 3.11.9 (mkdir ignores mode
+# 0o700) the scratch parent inherits the drive-root default `(A;OICIIO;GA;;;BA)`, so that ACE was real, not stale
+STALE_SID = "S-1-5-21-1-2-3-9"
+STALE_INHERIT_ONLY = f"(A;OICIIOID;GA;;;{STALE_SID})"
+# the Windows default drive-root DACL (protected here so the scratch folder under it sees only these ACEs)
+DRIVE_ROOT_DEFAULT = (
+    "D:P(A;OICIIO;GA;;;CO)(A;OICIIO;GA;;;SY)(A;;FA;;;SY)(A;OICIIO;GA;;;BA)(A;;FA;;;BA)"
+    "(A;OICI;0x1200a9;;;BU)(A;CIIO;DCLC;;;AU)(A;;0x1301bf;;;AU)(A;OICIIO;SDGXGWGR;;;AU)"
+)
 
 
 def _parent_inherits(api: Any, ws: Path) -> bool:
@@ -738,13 +746,24 @@ def test_real_reset_writes_the_sddl_verbatim_and_touches_no_child(tmp_path: Path
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows DACL calls (the step is a no-op elsewhere)")
-def test_real_stale_inherited_allow_is_refused_and_the_record_kept(tmp_path: Path) -> None:
+@pytest.mark.parametrize("drive_root", [False, True])
+def test_real_stale_inherited_allow_is_refused_and_the_record_kept(
+    tmp_path: Path, drive_root: bool
+) -> None:
     """N222 claim 4 meets the guard: an inherited allow ACE the parent does not produce is dropped by the OS write,
-    so writing it back would add an allow ACE the folder lacks. Fail closed with both SDDLs; the record stays."""
-    main, ws = DENY.managed(tmp_path)
+    so writing it back would add an allow ACE the folder lacks. Fail closed with both SDDLs; the record stays.
+    `drive_root`: the parent layout of the failing CI job (T-ACLFLAKE), inherit-only generic ACEs of a drive root."""
     api = ab.WinDacl()
+    root = tmp_path
+    if drive_root:
+        root = tmp_path / "r"
+        root.mkdir()
+        api.reset(str(root), DRIVE_ROOT_DEFAULT)
+    main, ws = DENY.managed(root)
     if not _parent_inherits(api, ws):
         pytest.skip("the scratch parent holds no inheritable ACE; nothing is re-inherited")
+    # the precondition: the parent does not produce the stale ACE
+    assert STALE_SID not in api.sddl(str(ws.parent))
     api.reset(str(ws), _with_parent_aces(api, ws, LEGACY_BEFORE) + STALE_INHERIT_ONLY)
     prepared = DENY.turn(tmp_path, ws)
     ab.grant_turn_acl(prepared, DENY.worker(ws), main, DENY.CFG)
