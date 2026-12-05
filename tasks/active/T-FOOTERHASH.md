@@ -1,0 +1,10 @@
+# T-FOOTERHASH: footer reference hash a worker can verify
+
+Kind: code. Lane: small-fix. R-IDs: R-040; decision 721 B. Step 0: approved by the PM; no open unknowns.
+
+- **Root cause:** `footer_digest` (`brief_lint.py`) hashes the footer after `_clean` (CRLF as LF, trailing blanks per line and outer blank lines removed), but the reference head said only `sha256:<hex>`. Workers hashed the raw file and reported a mismatch (raw 2b5cf5fe... vs reference 33d449f5..., reviewers s3resrv2 and aigcwr1, 2026-12-06).
+- **Change:** `footer_reference` head now states how the hash is computed and the one command that reproduces it; new flag `--footer-digest [--footer F]` prints `footer_digest` and exits 0 (same unreadable-file refusal as `--footer-ref`). Digest rule, the `_FOOTER_REF` parser and `AGENT_BRIEF_FOOTER.md` are unchanged (the footer does not describe hash verification, so no sentence added). Old head wording is still accepted: the parser stops at `sha256:<hex>\b`.
+- **Regression tests** (`tests/test_brief_lint.py`): `test_footer_digest_cli_matches_the_reference_and_ignores_crlf_and_trailing_blanks` (flag output equals the `--footer-ref` hash; a CRLF copy with trailing blanks and outer blank lines gives the same hex); `test_the_previous_reference_head_wording_is_still_accepted`.
+- **Checks:** `test_slot.py` + pytest `-n 2` on `test_brief_lint.py`: 191 passed, 3 skipped. `ruff check` clean, `ruff format --check` clean, mypy `--platform win32` and `linux` on `brief_lint.py`: no issues. Not run: other agent-workflow tests (not isolated from the live ledger), configs sweep and digest-pin suites (not applicable).
+- **Cost line:** about 10 tool calls; about 25 changed lines; no paid calls, GPU, downloads or installs. Configuration audit: no user value added; the head string is protocol-bound wording.
+- **Current status:** implemented and checked, uncommitted. **Already done:** code, tests, task file, scratch `.tmp/footerhash` removed. **Next agent must do:** PM review and commit; briefs generated before this change keep linting. **Must not be repeated:** do not hash the raw footer file; use `--footer-digest`.

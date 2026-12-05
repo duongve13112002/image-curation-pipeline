@@ -922,6 +922,28 @@ def test_footer_ref_cli_prints_the_block_and_require_footer_accepts_it(
     assert bl.main(["--require-footer", str(path)]) == 1
 
 
+def test_footer_digest_cli_matches_the_reference_and_ignores_crlf_and_trailing_blanks(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    footer = REPO / ".agents" / "policy" / "AGENT_BRIEF_FOOTER.md"
+    assert bl.main(["--footer-ref", "--footer", str(footer)]) == 0
+    quoted = bl._FOOTER_REF.match(capsys.readouterr().out.splitlines()[0])
+    assert quoted is not None
+    assert bl.main(["--footer-digest", "--footer", str(footer)]) == 0
+    assert capsys.readouterr().out.strip() == quoted[2]
+    messy = tmp_path / "footer_crlf.md"
+    lines = FOOTER.strip().split("\n")
+    messy.write_bytes(("\n" + "  \r\n".join(lines) + " \r\n\r\n").encode("utf-8"))
+    assert bl.main(["--footer-digest", "--footer", str(messy)]) == 0
+    assert capsys.readouterr().out.strip() == quoted[2]
+
+
+def test_the_previous_reference_head_wording_is_still_accepted() -> None:
+    old_head = f"Footer: `{bl.FOOTER_PATH}` sha256:{bl.footer_digest(FOOTER)} (read the whole file before Step 0; it binds as if appended; its most-broken rules:)"
+    old = "\n".join([old_head, *REF.split("\n")[1:]])
+    assert rules(brief("docs", footer=old)) == set()
+
+
 def test_every_most_broken_rule_exists_in_the_footer() -> None:
     assert set(bl.FOOTER_REF_RULES) <= set(bl._footer_rules(FOOTER))
     with pytest.raises(ValueError, match="no rule 18"):

@@ -2,6 +2,7 @@
 
 Usage: python -B -I brief_lint.py [--require-footer] [--brief [--footer F]] <brief.md>...
        python -B -I brief_lint.py --footer-ref [--footer F]   (prints the footer reference block)
+       python -B -I brief_lint.py --footer-digest [--footer F]   (prints the sha256 the reference quotes)
 Exit 0: clean. Exit 1: findings (one `file:line: [rule] text` per hit). `cli_worker.py start` and `send` call
 `lint_message` and refuse to launch on a finding (`--lint-waive "<reason>"` logs an override).
 
@@ -320,7 +321,9 @@ def footer_reference(footer: str) -> str:
         raise ValueError(f"the footer has no rule {', '.join(missing)}: update FOOTER_REF_RULES")
     head = (
         f"Footer: `{FOOTER_PATH}` sha256:{footer_digest(footer)} "
-        "(read the whole file before Step 0; it binds as if appended; its most-broken rules:)"
+        "(sha256 of the file read as UTF-8 with CRLF as LF, trailing blanks on each line and outer blank lines "
+        "removed; reproduce with `python tools/agent-workflow/brief_lint.py --footer-digest`; read the whole file "
+        "before Step 0; it binds as if appended; its most-broken rules:)"
     )
     return "\n".join([head, *(rules[n] for n in FOOTER_REF_RULES)])
 
@@ -705,6 +708,11 @@ def main(argv: list[str] | None = None) -> int:
         help="print the footer reference block (path, sha256, most-broken rules) for a brief and exit",
     )
     parser.add_argument(
+        "--footer-digest",
+        action="store_true",
+        help="print the sha256 the footer reference quotes (cleaned footer text) and exit",
+    )
+    parser.add_argument(
         "--require-footer", action="store_true", help="also fail when the footer heading is absent"
     )
     parser.add_argument(
@@ -722,12 +730,12 @@ def main(argv: list[str] | None = None) -> int:
         help="footer file compared with --brief (default: .agents/policy/AGENT_BRIEF_FOOTER.md of this checkout)",
     )
     args = parser.parse_args(argv)
-    if args.footer_ref:
+    if args.footer_ref or args.footer_digest:
         footer = _read(args.footer)
         if footer is None or not footer.strip():
             print(f"{args.footer}: footer unreadable", file=sys.stderr)
             return 1
-        print(footer_reference(footer))
+        print(footer_digest(footer) if args.footer_digest else footer_reference(footer))
         return 0
     if not args.briefs:
         parser.error("name at least one brief, or pass --footer-ref")
