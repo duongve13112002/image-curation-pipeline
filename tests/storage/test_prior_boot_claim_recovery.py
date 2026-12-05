@@ -457,12 +457,19 @@ def test_claim_rewritten_under_the_same_key_refuses_publication(
 def test_filesystem_refusing_hard_links_fails_closed_with_the_claim_named(
     store: Storage, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def refuse(src: object, dst: object) -> None:
-        raise PermissionError("hard links not supported")
+    from curation.storage import anchored
+
+    original = anchored.PlatformDir.rename
+
+    # The no-replace publication is the anchored rename with replace=False (a hard link on Linux, T-ANCHORWRITE).
+    def refuse(self: object, src: str, destination: object, dst: str, *, replace: bool) -> None:
+        if not replace:
+            raise PermissionError("hard links not supported")
+        original(self, src, destination, dst, replace=replace)  # type: ignore[arg-type]
 
     observer = registry(store, tmp_path)
     key = plant(store, v4(observer, pid=dead_pid()))
-    monkeypatch.setattr(os, "link", refuse)
+    monkeypatch.setattr(anchored.PlatformDir, "rename", refuse)
     with pytest.raises(CommitError, match=rf"cannot recover writer claim {key}.*manually remove this claim"):
         observer.admit()
     assert store.backend.stat(key) is not None

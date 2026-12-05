@@ -27,7 +27,7 @@ def test_digest_does_not_materialize_cluster_map(monkeypatch: pytest.MonkeyPatch
     src = SimpleNamespace(plan_digest=lambda: "input", ordinals=())
     monkeypatch.setattr(reader, "source_inputs", lambda *a: src)
     concepts = cast(Any, SimpleNamespace(main=SimpleNamespace(identity=lambda: {})))  # test double
-    probe = cast(Any, SimpleNamespace(view=lambda: {}, concept_block=1))  # test double
+    probe = cast(Any, SimpleNamespace(stage_view=lambda: {}, concept_block=1))  # test double
     store = cast(
         Any,
         SimpleNamespace(
@@ -57,7 +57,7 @@ def test_concurrent_digest_reads_clusters_attempt_once_and_empty_logits(
         reader, "source_inputs", lambda *a: SimpleNamespace(plan_digest=lambda: "in", ordinals=())
     )
     concepts = cast(Any, SimpleNamespace(main=SimpleNamespace(identity=lambda: {})))  # test double
-    probe = cast(Any, SimpleNamespace(view=lambda: {}, concept_block=1))  # test double
+    probe = cast(Any, SimpleNamespace(stage_view=lambda: {}, concept_block=1))  # test double
     store = cast(
         Any,
         SimpleNamespace(

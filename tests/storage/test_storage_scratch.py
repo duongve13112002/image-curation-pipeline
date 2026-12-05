@@ -6,6 +6,8 @@ Scratch is a one-node cache; none of these tests (and nothing in the module) mak
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -16,11 +18,32 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from curation.storage import QuotaError, Storage, shard_id_for
+from curation.storage.errors import StorageConfigError
 from curation.storage.pool import Counters
 from curation.storage.scratch import ScratchCache, entry_name
 from storage_helpers import Children, override, scratch_settings, settings_of
 
 GIB = 2**30
+
+
+@pytest.mark.parametrize("child", ["cache", "staging", ".clock"])
+def test_scratch_child_link_outside_root_is_refused(tmp_path: Path, child: str) -> None:
+    root = tmp_path / "scratch"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    link = root / child
+    try:
+        link.symlink_to(outside, target_is_directory=True)
+    except OSError:
+        if sys.platform != "win32":
+            pytest.skip("directory links unavailable")
+        subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link), str(outside)], check=True, capture_output=True
+        )
+    with pytest.raises(StorageConfigError, match="outside"):
+        make_cache(tmp_path, 10000)
+    assert not list(outside.iterdir())
 
 
 def make_cache(

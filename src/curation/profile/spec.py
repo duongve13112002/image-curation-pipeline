@@ -158,11 +158,25 @@ class Str(Spec):
     kind: str = "text"
     min_len: int = 1
     pattern: str | None = None
+    writable: bool = False
+    data_rooted: bool = False
+    component_root: str | None = None
+    model_file: bool = False
 
     def __post_init__(self) -> None:
         super().__post_init__()
         if self.kind not in PATH_KINDS | TEXT_KINDS:
             raise ValueError(f"unknown string kind {self.kind!r}")
+        if self.writable and self.kind not in {"project_dir", "relative", "filename"}:
+            raise ValueError("writable marker requires a project directory or relative path")
+        if self.data_rooted and (self.kind not in {"relative", "filename"} or not self.writable):
+            raise ValueError("data-rooted marker requires a writable relative path")
+        if self.component_root and (self.kind != "filename" or not self.writable or self.data_rooted):
+            raise ValueError("component root requires a writable filename without a data-rooted marker")
+        if self.model_file and (self.kind != "any_path" or self.writable or self.component_root):
+            raise ValueError("model file marker requires an any_path without other write markers")
+        if self.kind == "filename" and self.writable and not (self.data_rooted or self.component_root):
+            raise ValueError("writable filename requires a root")
 
     def describe(self) -> str:
         return {"filename": "a plain file or folder name", "url": "an http(s) URL"}.get(self.kind, "a string")
@@ -208,8 +222,19 @@ class Str(Spec):
                 "url", path, node.mark, f"{text!r} is not an http(s) URL with a host and a numeric port"
             )
             return INVALID
-        if self.kind in PATH_KINDS:
-            ctx.path_uses.append(PathUse(path, self.kind, text, node.mark))
+        if self.kind in PATH_KINDS or self.data_rooted or self.component_root or self.model_file:
+            kind = (
+                "component_write:" + self.component_root
+                if self.component_root
+                else "model_file"
+                if self.model_file
+                else "data_relative_write"
+                if self.data_rooted
+                else self.kind + "_write"
+                if self.writable
+                else self.kind
+            )
+            ctx.path_uses.append(PathUse(path, kind, text, node.mark))
         return text
 
     def _json(self) -> dict[str, Any]:

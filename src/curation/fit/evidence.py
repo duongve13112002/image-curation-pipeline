@@ -32,6 +32,9 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from curation.profile.enums import DEDUP_FITTED_PREFIXES, EMBEDDING_FITTED_PREFIXES
+from curation.profile.paths import run_id_problem
+from curation.storage.errors import StorageKeyError
+from curation.storage.keys import local_path, validate_component
 
 from .errors import FitConfigError
 from .overlay import ORIGIN
@@ -45,10 +48,13 @@ REPORT_JSON = "fit_result.json"
 def report_dir(project_root: Path, report_root: str, run_id: str) -> Path:
     """`<project root>/<report_root>/<run_id>` (for the evidence root and the bulky root alike), links resolved,
     refused when it leaves the project root."""
-    if not run_id or any(c in run_id for c in "/\\") or run_id in (".", ".."):
-        raise FitConfigError(f"run id {run_id!r} must be one plain path component")
+    if problem := run_id_problem(run_id):
+        raise FitConfigError(problem.replace("run_id", "run id", 1))
     root = project_root.resolve()
-    target = (root / report_root / run_id).resolve()
+    try:
+        target = local_path(root / report_root, run_id).resolve()
+    except StorageKeyError as exc:
+        raise FitConfigError(str(exc)) from exc
     if root != target and root not in target.parents:
         raise FitConfigError(f"fit root {report_root!r} resolves outside the project root")
     return target
@@ -617,7 +623,8 @@ def write_report(
     written.extend([md, js])
     for r in results:
         if r.curve:
-            p = bulk_directory / f"curve_{r.name}.parquet"
+            validate_component(r.name, what="fit result name")
+            p = local_path(bulk_directory, f"curve_{r.name}.parquet")
             _parquet(p, r.curve)
             written.append(p)
     exported: dict[str, list[Mapping[str, Any]]] = {}
@@ -625,7 +632,8 @@ def write_report(
         for table, rows in r.tables.items():
             exported.setdefault(table, []).extend(rows)
     for table, table_rows in exported.items():
-        p = bulk_directory / f"{table}.parquet"
+        validate_component(table, what="fit table name")
+        p = local_path(bulk_directory, f"{table}.parquet")
         _parquet(p, table_rows)
         written.append(p)
     # a table of an earlier run of this id that this one no longer lists is stale: removed after the new ones are in place

@@ -25,7 +25,7 @@ def test_empty_source_probe_needs_no_clusters(monkeypatch: pytest.MonkeyPatch, t
     concepts = cast(
         Any, SimpleNamespace(main=SimpleNamespace(identity=lambda: {}), sources=[])
     )  # test double
-    probe = cast(Any, SimpleNamespace(enabled=True, view=lambda: {}))  # test double
+    probe = cast(Any, SimpleNamespace(enabled=True, stage_view=lambda: {}))  # test double
     report = run.run_probe(cast(Any, None), concepts, probe, cast(Any, None), run_id="test")
     assert report.sources == {}
 
@@ -38,7 +38,7 @@ def test_empty_source_probe_skips_scheduler_and_keeps_stage_hash(monkeypatch: py
     concepts = cast(
         Any, SimpleNamespace(main=SimpleNamespace(identity=lambda: {"m": 1}), sources=[])
     )  # test double
-    probe = cast(Any, SimpleNamespace(enabled=True, view=lambda: {"p": 1}))  # test double
+    probe = cast(Any, SimpleNamespace(enabled=True, stage_view=lambda: {"p": 1}))  # test double
     report = run.run_probe(cast(Any, None), concepts, probe, cast(Any, None), run_id="test")
     assert report.stage_hash.startswith("sha256:")
     assert report.executions == []

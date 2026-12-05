@@ -284,6 +284,8 @@ PRODUCTION_FIT_OPERATIONAL_KEYS = frozenset(
         "concepts.run.overlap",
         "concepts.run.worker_stop_s",
         "concepts.probe.cpu_processes",
+        "concepts.probe.population_cache_max_bytes",
+        "decision.run.cluster_index_max_bytes",
         "vlm.stage.prefetch_requests",
         "review.run.workers",
         "review.run.read_ahead_batches",

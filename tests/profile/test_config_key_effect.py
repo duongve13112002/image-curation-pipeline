@@ -189,6 +189,11 @@ def test_changing_a_key_changes_its_owner_stage_input_and_no_other_stage(variant
         )
         if path == "decision.run.workers":
             owners.discard("S8")  # worker count controls scheduling, not S8 results
+        if path in {
+            "decision.run.cluster_index_max_bytes",
+            "concepts.probe.population_cache_max_bytes",
+        } or path.startswith(reads.FILESYSTEM_ALLOWLIST + "["):
+            owners.clear()  # admission controls (memory, filesystem allowlist) change resources, not stage results
         after = changed.stage_hash_inputs()
         for stage in STAGES:
             moved = after[stage] != baseline[stage]

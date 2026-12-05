@@ -38,10 +38,10 @@
             "search": {
               "type": "object",
               "additionalProperties": false,
-              "required": ["method", "exact_below_concepts", "index_factory", "nprobe", "train_rows"],
+              "required": ["method", "block_rows", "index_factory", "nprobe", "train_rows"],
               "properties": {
                 "method": {"type": "string"},
-                "exact_below_concepts": {"type": "integer", "minimum": 0},
+                "block_rows": {"type": "integer", "minimum": 1},
                 "index_factory": {"type": "string", "minLength": 1},
                 "nprobe": {"type": "integer", "minimum": 1},
                 "train_rows": {"type": "integer", "minimum": 1}

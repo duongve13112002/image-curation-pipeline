@@ -11,6 +11,7 @@ S8 never writes `remove` (S9 does) and never moves a file. A missing earlier sta
 from __future__ import annotations
 
 import json
+import sys
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -18,7 +19,6 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa
-import pyarrow.compute as pc
 
 from curation.storage import ShardState, Storage, shard_id_for
 
@@ -150,7 +150,7 @@ class _Ctx:
     policy: Policy
     flags: Mapping[str, Any]
     routes: Mapping[str, RouteFact]
-    clusters: pa.Table
+    clusters: _ClusterIndex
     verdicts: Mapping[
         tuple[str, str, str | None], Sequence[Mapping[str, Any]]
     ]  # by (source, path, content id the judge saw): one effective verdict per judge, best first
@@ -159,21 +159,56 @@ class _Ctx:
     binding: dict[str, int]
 
 
+class _ClusterIndex:
+    """A run-owned index into the immutable cluster table; budget bounds retained index objects."""
+
+    def __init__(self, clusters: pa.Table, max_bytes: int) -> None:
+        self.table: pa.Table | None = clusters
+        self.occurrences: dict[tuple[str, str], int] = {}
+        self.representatives: dict[str, str] = {}
+        retained = 0
+        if sys.getsizeof(self.occurrences) + sys.getsizeof(self.representatives) > max_bytes:
+            raise DecisionInputError(
+                f"decision.run.cluster_index_max_bytes ({max_bytes}) is too small for the cluster index"
+            )
+        for i in range(len(clusters)):
+            row = clusters.slice(i, 1).to_pylist()[0]
+            occurrence = row["occurrence_id"]
+            key = (occurrence["source_id"], occurrence["relative_path"])
+            self.occurrences[key] = i
+            retained += sys.getsizeof(key) + sum(sys.getsizeof(v) for v in key) + sys.getsizeof(i)
+            if row["is_rep"]:
+                cluster, content = row["cluster_id"], row["content_id"]
+                self.representatives[cluster] = content
+                retained += sys.getsizeof(cluster) + sys.getsizeof(content)
+            size = retained + sys.getsizeof(self.occurrences) + sys.getsizeof(self.representatives)
+            if size > max_bytes:
+                raise DecisionInputError(
+                    f"decision.run.cluster_index_max_bytes ({max_bytes}) is too small for the cluster index"
+                )
+
+    def close(self) -> None:
+        self.occurrences.clear()
+        self.representatives.clear()
+        self.table = None
+
+
 def _cluster_rows(
-    clusters: pa.Table, source_id: str, paths: list[str]
+    clusters: _ClusterIndex, source_id: str, paths: list[str]
 ) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
-    """The `clusters_rep` rows of this shard's occurrences (path -> row) and the content id of the representative of each
-    cluster they name. Vectorised, so a shard never loads the whole table into Python objects."""
-    occ = clusters["occurrence_id"]
-    mine = pc.and_(
-        pc.equal(pc.struct_field(occ, "source_id"), source_id),
-        pc.is_in(pc.struct_field(occ, "relative_path"), value_set=pa.array(paths, pa.string())),
-    )
-    rows = clusters.filter(mine).to_pylist()
-    by_path = {r["occurrence_id"]["relative_path"]: r for r in rows}
-    ids = pa.array(sorted({r["cluster_id"] for r in rows}), pa.string())
-    reps = clusters.filter(pc.and_(pc.is_in(clusters["cluster_id"], value_set=ids), clusters["is_rep"]))
-    rep_content = dict(zip(reps["cluster_id"].to_pylist(), reps["content_id"].to_pylist(), strict=True))
+    """Look up shard occurrences and their representatives without a global population scan."""
+    if clusters.table is None:
+        raise DecisionInputError("cluster index was already closed")
+    by_path: dict[str, dict[str, Any]] = {}
+    for path in paths:
+        i = clusters.occurrences.get((source_id, path))
+        if i is not None:
+            by_path[path] = clusters.table.slice(i, 1).to_pylist()[0]
+    rep_content = {
+        cid: clusters.representatives[cid]
+        for cid in {r["cluster_id"] for r in by_path.values()}
+        if cid in clusters.representatives
+    }
     return by_path, rep_content
 
 
@@ -382,14 +417,17 @@ def bound_context(
         except DecisionNotRun as exc:
             return None, built, str(exc)
     verdict_rows = inputs.verdicts()
+    flags = bind_flags(inputs.flags())
+    verdict_panel = panel(verdict_rows, key=bound_key)
+    verdict_paths = frozenset(key_of(r) for r in verdict_rows)
     ctx = _Ctx(
         settings,
         policy,
-        bind_flags(inputs.flags()),
+        flags,
         routes,
-        inputs.clusters(),
-        panel(verdict_rows, key=bound_key),
-        frozenset(key_of(r) for r in verdict_rows),
+        _ClusterIndex(inputs.clusters(), settings.cluster_index_max_bytes),
+        verdict_panel,
+        verdict_paths,
         run_id,
         binding,
     )
@@ -410,21 +448,24 @@ def replay_decisions(
     ctx, _, refused = bound_context(settings, inputs, run_id)
     if ctx is None:
         raise DecisionNotRun(refused)
-    refs = inputs.shards()
-    variants = {name: replace(ctx, policy=replace(ctx.policy, probe=p)) for name, p in probes.items()}
+    try:
+        refs = inputs.shards()
+        variants = {name: replace(ctx, policy=replace(ctx.policy, probe=p)) for name, p in probes.items()}
 
-    def one(ref: ShardRef) -> dict[str, pa.Table]:
-        data = inputs.shard(ref)
-        return {name: decide_shard(data, ref.source_id, c)[0] for name, c in variants.items()}
+        def one(ref: ShardRef) -> dict[str, pa.Table]:
+            data = inputs.shard(ref)
+            return {name: decide_shard(data, ref.source_id, c)[0] for name, c in variants.items()}
 
-    parts: dict[str, list[pa.Table]] = {name: [] for name in variants}
-    with ThreadPoolExecutor(max_workers=max(1, min(settings.workers, len(refs) or 1))) as pool:
-        for res in pool.map(one, refs):
-            for name, t in res.items():
-                parts[name].append(t)
-    return {
-        name: pa.concat_tables(ts) if ts else table_of(DECISIONS_SCHEMA, []) for name, ts in parts.items()
-    }
+        parts: dict[str, list[pa.Table]] = {name: [] for name in variants}
+        with ThreadPoolExecutor(max_workers=max(1, min(settings.workers, len(refs) or 1))) as pool:
+            for res in pool.map(one, refs):
+                for name, t in res.items():
+                    parts[name].append(t)
+        return {
+            name: pa.concat_tables(ts) if ts else table_of(DECISIONS_SCHEMA, []) for name, ts in parts.items()
+        }
+    finally:
+        ctx.clusters.close()
 
 
 def run_decisions(
@@ -469,9 +510,12 @@ def run_decisions(
                 w.write_bytes(COUNTS_FILE, payload)
             return ShardResult(ref.shard_id, "done", counts)
 
-        with ThreadPoolExecutor(max_workers=max(1, min(settings.workers, len(todo)))) as pool:
-            for item, res in zip(todo, pool.map(one, todo), strict=True):
-                results[item[0].shard_id] = res
+        try:
+            with ThreadPoolExecutor(max_workers=max(1, min(settings.workers, len(todo)))) as pool:
+                for item, res in zip(todo, pool.map(one, todo), strict=True):
+                    results[item[0].shard_id] = res
+        finally:
+            ctx.clusters.close()
     ordered = tuple(results[r.shard_id] for r in refs)
     counts: Counter[str] = Counter()
     for r in ordered:

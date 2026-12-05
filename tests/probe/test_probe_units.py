@@ -35,6 +35,7 @@ def _settings(**kw: object) -> ProbeSettings:
         seed=7,
         concept_block=2,
         calibrator_artifact="probe_calibrator.json",
+        population_cache_max_bytes=1000000,
     )
     base.update(kw)
     return ProbeSettings(**base)  # type: ignore[arg-type]

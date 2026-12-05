@@ -11,6 +11,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from curation.profile.enums import POSIX_FILESYSTEMS
 from curation.profile.sentinels import SENTINEL_NAMES
 from curation.profile.waits import local_interval
 
@@ -107,6 +108,7 @@ class ObjectSettings:
 class PosixSettings:
     replace_retries_max: int
     replace_retries_backoff_s: float
+    filesystems: frozenset[str]  # names from POSIX_FILESYSTEMS an anchored write accepts (decision 713)
 
 
 @dataclass(frozen=True, slots=True)
@@ -241,7 +243,24 @@ def _posix(block: Mapping[str, Any]) -> PosixSettings:
     return PosixSettings(
         replace_retries_max=_int(retries, path, "max", minimum=0),
         replace_retries_backoff_s=_num(retries, path, "backoff_s", minimum=0, open_=False),
+        filesystems=_filesystems(_need(block, "storage.posix", "filesystems")),
     )
+
+
+def _filesystems(value: Any) -> frozenset[str]:
+    """`storage.posix.filesystems`: a non-empty list of distinct names from POSIX_FILESYSTEMS (no default)."""
+    path = "storage.posix.filesystems"
+    if not isinstance(value, (list, tuple)) or not value:
+        raise StorageConfigError(f"{path} must be a non-empty list of filesystem names, got {value!r}")
+    unknown = [name for name in value if name not in POSIX_FILESYSTEMS]
+    if unknown:
+        raise StorageConfigError(
+            f"{path} names {unknown!r}, which are not filesystems the anchored writes know; use names from "
+            f"{', '.join(POSIX_FILESYSTEMS)}"
+        )
+    if len(set(value)) != len(value):
+        raise StorageConfigError(f"{path} lists a filesystem twice: {value!r}")
+    return frozenset(value)
 
 
 def _object(block: Mapping[str, Any]) -> ObjectSettings:

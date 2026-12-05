@@ -275,6 +275,7 @@ def test_production_profile_keeps_f009_scope_and_destination_probe_blocks_dev_to
         seed=0,
         concept_block=8,
         calibrator_artifact="probe_calibrator.v0",
+        population_cache_max_bytes=1000000,
     )
     prod_stub = SimpleNamespace(values={"purpose": "production"})
     monkeypatch.setattr(ProbeSettings, "from_config", classmethod(lambda cls, cfg: real_probe))

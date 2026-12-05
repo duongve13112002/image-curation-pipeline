@@ -27,8 +27,7 @@ PRIORITY_PROBE_DOUBT = "probe_doubt"
 PRIORITIES = (PRIORITY_P_OWN, PRIORITY_PROBE_DOUBT)
 # protocol-bound: the layout of the probe shards; a change re-runs every probe shard
 PROBE_LAYOUT = "probe.v1"
-# artifact-bound (T-AF-12, F-013): centroid deduplication revision in `_hard_view` (2 = each distinct content_id
-# counted once in S2 plan order); hashed only when `hard_count > 0` so disabled profiles keep their hashes.
+# artifact-bound: centroid deduplication counts each distinct content once in S2 plan order.
 HARD_CENTROID_REVISION = 2
 
 
@@ -51,9 +50,10 @@ class ProbeSettings:
     seed: int
     concept_block: int
     calibrator_artifact: str
+    population_cache_max_bytes: int
     # T-032X (decision 473, arm a): `concepts.probe.hard_negatives`. count 0 is off (no extra negative, the stage hash
-    # of a profile without hard negatives); the nearest-concept search reuses `concepts.tree.search` (exact blocked
-    # below its `exact_below_concepts`, FAISS at or above it, never all pairs, R-032). The defaults exist only for
+    # of a profile without hard negatives); the nearest-concept search reuses the `concepts.tree.search` index.
+    # The defaults exist only for
     # hand-built test settings: `from_values` requires every key.
     hard_count: int = 0
     hard_neighbors: int = 1
@@ -90,6 +90,7 @@ class ProbeSettings:
             seed=_int(b, w, "seed", 0),
             concept_block=_int(b, w, "concept_block", 1),
             calibrator_artifact=artifact,
+            population_cache_max_bytes=_int(b, w, "population_cache_max_bytes", 1),
             hard_count=hard_count,
             hard_neighbors=hard_neighbors,
             hard_search=_tree_search(values) if hard_count > 0 else None,
@@ -120,7 +121,7 @@ class ProbeSettings:
 
     def _hard_view(self) -> dict[str, Any]:
         """Hashed only when on, so a profile without hard negatives keeps its probe stage hash byte for byte. The search
-        values that change the neighbours enter (the exact cut and the FAISS index); `block_rows` is a memory bound."""
+        values that change the neighbours and the indexed route enter."""
         if self.hard_count == 0:
             return {}
         s = self.hard_search
@@ -130,14 +131,21 @@ class ProbeSettings:
                 "count": self.hard_count,
                 "neighbors": self.hard_neighbors,
                 "search": {
-                    "method": s.method,
-                    "exact_below_concepts": s.exact_below_concepts,
+                    "method": f"{s.method}:probe-index-v1",  # artifact-bound search identity for calibrator freshness
+                    "block_rows": s.block_rows,
                     "index_factory": s.index_factory,
                     "nprobe": s.nprobe,
                     "train_rows": s.train_rows,
                 },
             }
         }
+
+    def stage_view(self) -> dict[str, Any]:
+        """Stage-only search batching identity; calibrator documents retain their existing schema."""
+        view = self.view()
+        if self.hard_count > 0:
+            view["hard_negatives"]["search"]["route"] = "faiss_index_v1"
+        return view
 
 
 @dataclass(frozen=True, slots=True)

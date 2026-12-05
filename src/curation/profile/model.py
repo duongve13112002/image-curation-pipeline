@@ -37,6 +37,7 @@ from .enums import (
     NUDENET_RUN_MODES,
     ONNX_PROVIDERS,
     OUTCOMES,
+    POSIX_FILESYSTEMS,
     REJECT_MIN_JUDGES_FLOOR,
     RELATIONS,
     SAMPLING_NAMES,
@@ -288,7 +289,7 @@ def _model_entry() -> Obj:
         files=ListOf(
             item=obj(
                 path=Str(
-                    kind="any_path", sentinels=(PIN,)
+                    kind="any_path", sentinels=(PIN,), model_file=True
                 ),  # relative to the model folder, containment checked by the stage
                 size_bytes=integer(PIN, min=1),
                 sha256=Str(sentinels=(PIN,), pattern=r"[0-9a-f]{64}"),
@@ -626,7 +627,7 @@ def build_profile_spec() -> Obj:
                     reference_images=integer(min=1),
                     folder_images=integer(min=1),
                     output=enum(*CONTEXT_OUTPUTS),
-                    export_dir=Str(kind="filename"),
+                    export_dir=Str(kind="filename", writable=True, data_rooted=True),
                     block_folders=integer(min=1),
                     max_calls=integer(ASK, min=0),
                     failed_reasks=integer(min=0),
@@ -642,9 +643,9 @@ def build_profile_spec() -> Obj:
             listing=obj(decode_to_detect=Bool(), exclude_concept_files=Bool()),
         ),
         paths=obj(
-            models_dir=Str(kind="project_dir"),
+            models_dir=Str(kind="project_dir", writable=True),
             # every model library's cache (Hugging Face, torch, ...) lives below this folder, never in a home folder
-            cache_dir=Str(kind="project_dir"),
+            cache_dir=Str(kind="project_dir", writable=True),
             thumb_long_side=integer(FB, min=1),
             thumb_jpeg_quality=integer(FB, min=1, max=100),
             # How a non-RGB image becomes the 8-bit RGB working image and thumbnail (T-006/T-007): a representation
@@ -726,7 +727,15 @@ def build_profile_spec() -> Obj:
                 parallel_writes=integer(FB, min=1),
                 orphan_min_age_s=number(DES, min=0, min_open=True),
             ),
-            posix=obj(replace_retries=obj(max=integer(DES, min=0), backoff_s=number(DES, min=0))),
+            posix=obj(
+                replace_retries=obj(max=integer(DES, min=0), backoff_s=number(DES, min=0)),
+                # decision 713: the filesystems an anchored write accepts (storage/anchored.py); others are refused
+                filesystems=names(enum(*POSIX_FILESYSTEMS)),
+                _added={
+                    "filesystems": "add the filesystems writes may use, e.g. [ntfs, ext4, tmpfs, xfs, btrfs] "
+                    "(decision 713; nfs, smb and overlayfs only when you list them)"
+                },
+            ),
             capabilities=enum("probed_at_start"),  # protocol-bound: docs/storage-backends.md section 2
         ),
         pvc=obj(
@@ -889,6 +898,7 @@ def build_profile_spec() -> Obj:
                 # gpu: the devices of runtime.gpus (one or several); cpu: cpu_processes
                 compute=enum(*GPU_COMPUTE),
                 cpu_processes=integer(min=1),
+                population_cache_max_bytes=integer(min=1),
                 precision=enum("float32", "float64"),  # the solver's floating-point width
                 folds=integer(min=2),  # cross-fit folds (near-duplicate clusters stay in one fold)
                 min_positives=integer(min=1),  # training positives a fold model needs; fewer: null scores
@@ -898,7 +908,7 @@ def build_profile_spec() -> Obj:
                 tolerance=number(min=0, min_open=True),  # largest absolute gradient component at convergence
                 seed=integer(min=0),
                 concept_block=integer(min=1),  # concepts per worker task and shard (a memory bound)
-                calibrator_artifact=Str(kind="filename"),  # `probe_calibrator.v0`, written by the probe fit
+                calibrator_artifact=Str(kind="filename", writable=True, data_rooted=True),
                 # T-032X (decision 473 arm a): extra negatives from the members of the nearest other concepts (member
                 # centroids, searched with concepts.tree.search: exact below its cut, FAISS at or above); count 0 is off
                 hard_negatives=obj(count=integer(min=0), neighbors=integer(min=1)),
@@ -1106,7 +1116,7 @@ def build_profile_spec() -> Obj:
                 features=names(_router_feature()),
                 # T-012 piece 2: the fitted file (`router_calibrator.v0`), a plain name directly under the data root;
                 # the keyword head of a partial-match image has its own feature list (S3 gives no margin per keyword)
-                artifact=Str(kind="filename"),
+                artifact=Str(kind="filename", writable=True, data_rooted=True),
                 keyword_features=names(_router_feature()),
             ),
             # T-REFINFO B5 (decisions 273-276): true merges the concepts S3 `reference_scores` found by reference ANN
@@ -1118,7 +1128,7 @@ def build_profile_spec() -> Obj:
             reference=obj(
                 features=names(_router_feature()),
                 # `router_reference_calibrator.v0`, a plain name under the data root
-                artifact=Str(kind="filename"),
+                artifact=Str(kind="filename", writable=True, data_rooted=True),
                 present_p_min=fraction(FG),
                 absent_p_max=fraction(FG),
                 absent_proto_cos_max=number(FG, min=-1, max=1),
@@ -1166,7 +1176,7 @@ def build_profile_spec() -> Obj:
             ),
             budget_calls=MapOf(value=integer(ASK, FP, min=0), min_items=1),  # decision 88
             # T-012a, decision 92: folder under the data root holding the shared call ledger (one object per request)
-            budget_ledger=Str(kind="filename"),
+            budget_ledger=Str(kind="filename", writable=True, data_rooted=True),
             # T-012 piece 2 (S7 stage): requests per resumable shard of the priority-ordered queue, and the fitted
             # calibration file (`vlm_calibration.v0`), a plain name directly under the data root
             # T-VLMKINDS: `calibration_artifact` is the file S7 READS (a collection run's identity map, then the fitted map the
@@ -1251,7 +1261,7 @@ def build_profile_spec() -> Obj:
             agents=obj(
                 prompt_id=Str(kind="filename"),  # `prompts/<prompt_id>.md`; recorded in every verdict
                 work_dir=Str(
-                    kind="project_dir"
+                    kind="project_dir", writable=True
                 ),  # local scratch of one job (sheet copy, prompt); inside the project
                 max_capture_bytes=integer(min=1),  # bound of the stdout and stderr kept per attempt
                 kill_wait_s=number(min=0, min_open=True),  # how long a stopped child may take to be gone
@@ -1301,7 +1311,7 @@ def build_profile_spec() -> Obj:
                 doubt_p_max=obj(healthy=fraction(FG), unhealthy=fraction(FG)),
                 confirm_p_min=obj(healthy=fraction(FG), unhealthy=fraction(FG)),
             ),
-            run=obj(workers=integer(min=1)),  # decode shards decided in parallel
+            run=obj(workers=integer(min=1), cluster_index_max_bytes=integer(min=1)),  # S8 resource bounds
         ),
         # T-022a: the `fit` mode (docs/execution.md); operating points other than the decision block's, the
         # smallest class size for a folder-level fit, the confirmation rule and the evidence directory
@@ -1363,8 +1373,8 @@ def build_profile_spec() -> Obj:
             # `once` counts one row per (head, role, image, concept) across scenarios replaying the same gold images
             replicated_rows=enum("every", "once"),
             folds=obj(k=integer(min=2), min_confirming_folds=integer(min=1)),
-            report_root=Str(kind="relative"),
-            evidence_root=Str(kind="relative"),
+            report_root=Str(kind="relative", writable=True),
+            evidence_root=Str(kind="relative", writable=True),
             # T-022a piece 2: the precision a cut must reach against the silver labels of the teacher, one target per
             # flag (the watermark targets may not fall from slight to obvious, rules.py `fit_precision_order`)
             precision_min=obj(
@@ -1411,7 +1421,7 @@ def build_profile_spec() -> Obj:
             # runs the VLM fit reads: one entry per run, a distinct id, its data root (null = the profile's own) and its S7
             # chunk set (null = the unnamed `vlm/N` layout; T-VLMFITID); the labelled rows of all listed runs are pooled per
             # request kind, a question held by two runs counting once per kind
-            vlm_artifact=Str(kind="filename"),
+            vlm_artifact=Str(kind="filename", writable=True, data_rooted=True),
             vlm_runs=ListOf(
                 item=obj(
                     id=text(),
@@ -1489,7 +1499,7 @@ def build_profile_spec() -> Obj:
                 "delete this key (`input.folder_mode.keyword_separator` still splits the input text)"
             },
             format=enum("parquet", "arrow"),
-            untagged_folder=Str(kind="filename"),
+            untagged_folder=Str(kind="filename", writable=True, component_root="apply.output_root"),
             extra_columns=ListOf(item=enum(*MANIFEST_EXTRA_COLUMNS), unique=True),
             remove=obj(
                 outcomes=ListOf(item=enum(*OUTCOMES), unique=True),
@@ -1531,8 +1541,8 @@ def build_profile_spec() -> Obj:
             # T-CANDEXT: the VOC-layout importer (`python -m curation.ground_truth import-voc`); read by it only
             voc_import=obj(
                 source_root=Str(kind="project_dir"),  # the dataset, read only
-                target_root=Str(kind="project_dir"),  # the gold folders it writes (a new or an empty folder)
-                labels_file=Str(kind="relative"),  # the sidecar it writes (`gold_labels.file` reads it)
+                target_root=Str(kind="project_dir", writable=True),  # the gold folders it writes
+                labels_file=Str(kind="relative", writable=True),  # the sidecar it writes
                 images_dir=text(),  # below source_root
                 annotations_dir=text(),
                 image_sets_dir=text(),
@@ -1551,7 +1561,10 @@ def build_profile_spec() -> Obj:
                 layout=enum("folder"),
                 exclude=ListOf(item=text()),
             ),
-            output=obj(root=Str(kind="relative"), materialise=enum("copies", "manifests")),
+            output=obj(
+                root=Str(kind="relative", writable=True, data_rooted=True),
+                materialise=enum("copies", "manifests"),
+            ),
             seed=integer(min=0),
             scenarios=_scenarios(),
             split=obj(

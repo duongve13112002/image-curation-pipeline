@@ -229,3 +229,4 @@ Counts (recounted 2026-11-12 from the 131 rows below; a note with several classe
 | N228 | [No-replace publication in CPython 3.12.10](N228-no-replace-publication.md) | source-verified docstrings; experiment; documented-not-re-read | T-AF-04 apply and model fetch |
 | N230 | [Linux process identity from `/proc`: `starttime` ticks plus `boot_id`](N230-linux-proc-process-identity.md) | documented (proc_pid_stat(5), random(4), proc_stat(5) on man7.org, 2026-12-04); assumption (`boot_id` new per boot, `comm` parsing rule) | T-AF-13, `review/process.py` |
 | N231 | [Mistral Multimodal Embed 1B candidate](N231-mistral-multimodal-embed.md) | documented; source-verified; assumption; vendor benchmark claims unverified | T-EMB-CLIPSTRAL |
+| N232 | [Anchored filesystem writes, research status](N232-anchored-filesystem-writes.md) | source-verified; platform capabilities require native verification | T-ANCHORWRITE |

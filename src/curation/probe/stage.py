@@ -11,18 +11,20 @@ hash, input digest) and has one writer; its state lives on the store (R-031, dec
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 import pyarrow as pa
 
 from curation.concepts.compute import TaskResult, commit_shard
 from curation.concepts.errors import ConceptsStale
-from curation.concepts.inputs import ShardRef, read_embeddings, read_files_rows, read_listed_table
+from curation.concepts.inputs import ShardRef, file_key, read_embeddings, read_files_rows, read_listed_table
 from curation.gpu_pass.errors import VramBudgetExceeded
 from curation.gpu_pass.plan import STAGE as GPU_STAGE
-from curation.storage import Storage
+from curation.storage import ShardState, Storage
 
 from .errors import ProbeStale
 from .folds import fold_of, hard_negatives, negatives, permutation
@@ -41,6 +43,7 @@ from .tables import (
 )
 
 OK_STATUS = "ok"  # protocol-bound: `files.status` of a decoded still
+FILE_POPULATION = "probe_population.parquet"  # protocol-bound: attempt-bound shared S2 index
 
 
 @dataclass(frozen=True)
@@ -154,9 +157,14 @@ def centroids(
 
 def nearest_concepts(cents: Mapping[int, np.ndarray], probe: ProbeSettings) -> dict[int, list[int]]:
     """Concept ordinal -> its `hard_negatives.neighbors` nearest other concepts by centroid cosine, best first, through
-    the S3 tree engine: exact and blocked below `concepts.tree.search.exact_below_concepts`, FAISS at or above it (the
-    candidates rescored exactly), never all pairs (R-032)."""
-    from curation.concepts.tree.neighbors import NO_NODE, approximate_neighbors, effective_k, exact_neighbors
+    the configured S3 FAISS index, with candidate scores recomputed exactly (R-032)."""
+    from curation.concepts.errors import ConceptsConfigError
+    from curation.concepts.tree.neighbors import (
+        NO_NODE,
+        _import_faiss,
+        approximate_neighbors,
+        effective_k,
+    )
 
     ords = sorted(cents)
     if len(ords) < 2:
@@ -164,10 +172,20 @@ def nearest_concepts(cents: Mapping[int, np.ndarray], probe: ProbeSettings) -> d
     search = probe.hard_search
     vectors = np.stack([cents[o] for o in ords]).astype(np.float32)
     k = effective_k(len(ords), probe.hard_neighbors)
-    if len(ords) >= search.exact_below_concepts:
-        _, ids = approximate_neighbors(vectors, k, search)
-    else:
-        _, ids = exact_neighbors(vectors, k, search.block_rows)
+    faiss = _import_faiss()
+    try:
+        index = faiss.index_factory(vectors.shape[1], search.index_factory, faiss.METRIC_INNER_PRODUCT)
+        ivf = faiss.extract_index_ivf(index)
+    except RuntimeError as exc:
+        raise ConceptsConfigError(
+            "concepts.tree.search.index.factory must name a non-exhaustive IVF index"
+        ) from exc
+    if search.nprobe >= ivf.nlist:
+        raise ConceptsConfigError(
+            "concepts.tree.search.index.nprobe must be less than the number of lists in "
+            "concepts.tree.search.index.factory; probing every list is exhaustive"
+        )
+    _, ids = approximate_neighbors(vectors, k, search)
     return {o: [ords[j] for j in row if j != NO_NODE] for o, row in zip(ords, ids.tolist(), strict=True)}
 
 
@@ -227,8 +245,12 @@ def build_plan(
     )
 
 
-def write_plan(store: Storage, shard: str, stage_hash: str, digest: str, table: pa.Table) -> str:
-    attempt, _ = commit_shard(store, STAGE_PLAN, shard, stage_hash, digest, {FILE_PLAN: table})
+def write_plan(
+    store: Storage, shard: str, stage_hash: str, digest: str, table: pa.Table, population: pa.Table
+) -> str:
+    attempt, _ = commit_shard(
+        store, STAGE_PLAN, shard, stage_hash, digest, {FILE_PLAN: table, FILE_POPULATION: population}
+    )
     return attempt
 
 
@@ -308,7 +330,203 @@ def batch_targets(models: Sequence[ModelSpec], n_rows: int) -> tuple[np.ndarray,
     return y, s
 
 
-def run_block(store: Storage, task: ProbeTask, backend_name: str, device: str) -> TaskResult:
+class ProbePopulationCache:
+    """One worker's bounded source population, tied to its S2 attempt identities."""
+
+    def __init__(self) -> None:
+        self.key: tuple[str, str, int] | None = None
+        self.arrays: list[np.ndarray] = []
+        self.shared_batches: list[pa.RecordBatch] = []
+        self.rows: dict[str, tuple[int, int]] = {}
+        self.shard_ids: list[set[str]] = []
+        self.plan_attempt: str | None = None
+        self.plan_rows: dict[int, list[tuple[int, dict[str, Any]]]] = {}
+        self.retained = 0
+        self.peak_retained = 0
+
+    def close(self) -> None:
+        self.key = None
+        self.arrays.clear()
+        self.shared_batches.clear()
+        self.rows.clear()
+        self.shard_ids.clear()
+        self.plan_attempt = None
+        self.plan_rows.clear()
+        self.retained = 0
+        self.peak_retained = 0
+
+    def load(self, store: Storage, task: ProbeTask) -> None:
+        key = (task.src.source_id, task.src.s2_digest, task.dim)
+        if self.key == key:
+            for ref in task.src.refs:
+                state = store.read_state(GPU_STAGE, ref.job.shard_id)
+                if state is None or state.attempt_id != ref.gpu_attempt_id:
+                    self.close()
+                    raise ProbeStale(f"S2 shard {ref.job.shard_id} changed while the probe ran")
+            return
+        self.close()
+        retained = sys.getsizeof(self.arrays) + sys.getsizeof(self.rows)
+        try:
+            if retained > task.probe.population_cache_max_bytes:
+                raise ProbeStale(
+                    "concepts.probe.population_cache_max_bytes is too small for the S2 population"
+                )
+            for ref in task.src.refs:
+                cids, x = read_embeddings(store, ref, task.dim)
+                self.arrays.append(x)
+                shard_ids = set(cids)
+                self.shard_ids.append(shard_ids)
+                retained += sys.getsizeof(shard_ids) + sum(sys.getsizeof(cid) for cid in shard_ids)
+                retained += sys.getsizeof(x) + (x.nbytes if not x.flags.owndata else 0)
+                if (
+                    retained + sys.getsizeof(self.rows) + sys.getsizeof(self.arrays)
+                    > task.probe.population_cache_max_bytes
+                ):
+                    raise ProbeStale(
+                        "concepts.probe.population_cache_max_bytes is too small for the S2 population"
+                    )
+                for row, cid in enumerate(cids):
+                    if cid not in self.rows:
+                        location = (len(self.arrays) - 1, row)
+                        self.rows[cid] = location
+                        retained += (
+                            sys.getsizeof(cid) + sys.getsizeof(location) + sum(map(sys.getsizeof, location))
+                        )
+                        if (
+                            retained + sys.getsizeof(self.rows) + sys.getsizeof(self.arrays)
+                            > task.probe.population_cache_max_bytes
+                        ):
+                            raise ProbeStale(
+                                "concepts.probe.population_cache_max_bytes is too small for the S2 population"
+                            )
+            self.key = key
+            self.retained = retained + sys.getsizeof(self.rows) + sys.getsizeof(self.arrays)
+        except BaseException:
+            self.close()
+            raise
+
+    def shared_table(self, limit: int, dim: int) -> pa.Table:
+        """Materialize the first vector per content for the committed plan attempt."""
+        cids = list(self.rows)
+        estimate = len(cids) * dim * np.dtype(np.float32).itemsize + sum(sys.getsizeof(c) for c in cids)
+        if self.retained + estimate > limit:
+            raise ProbeStale("concepts.probe.population_cache_max_bytes is too small for the shared index")
+        flat = np.empty((len(cids), dim), dtype=np.float32)
+        for i, cid in enumerate(cids):
+            array, row = self.rows[cid]
+            flat[i] = self.arrays[array][row]
+        vectors = pa.FixedSizeListArray.from_arrays(pa.array(flat.reshape(-1)), dim)
+        return pa.table({"content_id": pa.array(cids, type=pa.string()), "vector": vectors})
+
+    def load_shared(self, store: Storage, state: ShardState, task: ProbeTask) -> None:
+        """Read the parent's committed index; workers do not reopen S2 shards."""
+        key = (task.src.source_id, task.plan_attempt, task.dim)
+        if self.key == key:
+            return
+        self.close()
+        limit = task.probe.population_cache_max_bytes
+        error = "concepts.probe.population_cache_max_bytes is too small for the shared index row group"
+        try:
+            with store.open_parquet(state, file_key(state, FILE_POPULATION)) as pf:
+                if pf.metadata.num_rows * task.dim * np.dtype(np.float32).itemsize > limit:
+                    raise ProbeStale(error)
+                retained = sys.getsizeof(self.rows) + sys.getsizeof(self.shared_batches)
+                for group in range(pf.metadata.num_row_groups):
+                    group_metadata = pf.metadata.row_group(group)
+                    group_bytes = group_metadata.total_byte_size
+                    if retained + group_bytes > limit:
+                        raise ProbeStale(error)
+                    self.peak_retained = max(self.peak_retained, retained + group_bytes)
+                    for batch in pf.iter_batches(
+                        row_groups=[group],
+                        batch_size=max(1, min(group_metadata.num_rows, limit // (task.dim * 4))),
+                    ):
+                        retained += batch.get_total_buffer_size() + sys.getsizeof(batch) - batch.nbytes
+                        if retained + group_bytes > limit:
+                            raise ProbeStale(error)
+                        array = len(self.shared_batches)
+                        ids = batch.column("content_id")
+                        for i in range(batch.num_rows):
+                            cid = ids[i].as_py()
+                            location = (array, i)
+                            # Reserve dictionary growth before retaining each Python index entry.
+                            retained += sys.getsizeof(cid) + sys.getsizeof(location) + sys.getsizeof(i)
+                            retained += 2 * sys.getsizeof({cid: location})
+                            if retained + group_bytes > limit:
+                                raise ProbeStale(error)
+                            self.rows[cid] = location
+                        retained += sys.getsizeof([batch])
+                        if retained + group_bytes > limit:
+                            raise ProbeStale(error)
+                        self.shared_batches.append(batch)
+                        self.retained = retained
+                        self.peak_retained = max(self.peak_retained, retained + group_bytes)
+                self.retained = retained
+            self.key = key
+        except BaseException:
+            self.close()
+            raise
+
+    def plan(
+        self, store: Storage, state: ShardState, task: ProbeTask, wanted: set[int]
+    ) -> list[dict[str, Any]]:
+        if self.plan_attempt != task.plan_attempt:
+            self.plan_rows.clear()
+            self.plan_attempt = None
+            table = read_listed_table(store, state, FILE_PLAN)
+            plan_bytes = sys.getsizeof(self.plan_rows)
+            try:
+                for i in range(len(table)):
+                    row = table.slice(i, 1).to_pylist()[0]
+                    ordinal = row["concept_ordinal"]
+                    bucket = self.plan_rows.get(ordinal)
+                    if bucket is None:
+                        bucket = self.plan_rows[ordinal] = []
+                        plan_bytes += sys.getsizeof(bucket) + sys.getsizeof(ordinal)
+                    before = sys.getsizeof(bucket)
+                    bucket.append((i, row))
+                    plan_bytes += (
+                        sys.getsizeof(row)
+                        + sum(sys.getsizeof(k) + sys.getsizeof(v) for k, v in row.items())
+                        + sys.getsizeof(bucket[-1])
+                        + sys.getsizeof(i)
+                        + sys.getsizeof(bucket)
+                        - before
+                    )
+                    if (
+                        self.retained + plan_bytes + sys.getsizeof(self.plan_rows)
+                        > task.probe.population_cache_max_bytes
+                    ):
+                        raise ProbeStale(
+                            "concepts.probe.population_cache_max_bytes is too small for the probe plan"
+                        )
+                self.plan_attempt = task.plan_attempt
+            except BaseException:
+                self.close()
+                raise
+        return [
+            row
+            for _, row in sorted(
+                (pair for o in wanted for pair in self.plan_rows.get(o, ())), key=lambda p: p[0]
+            )
+        ]
+
+    def vectors(self, contents: Sequence[str]) -> dict[str, np.ndarray]:
+        if self.shared_batches:
+            return {
+                c: self.shared_batches[a].column("vector")[i].values.to_numpy(zero_copy_only=False)
+                for c in contents
+                if (loc := self.rows.get(c)) is not None
+                for a, i in [loc]
+            }
+        return {
+            c: self.arrays[a][i] for c in contents if (loc := self.rows.get(c)) is not None for a, i in [loc]
+        }
+
+
+def run_block(
+    store: Storage, task: ProbeTask, backend_name: str, device: str, cache: ProbePopulationCache | None = None
+) -> TaskResult:
     """Fit and score one block; one committed shard."""
     result = TaskResult(task.shard, "concept_probe")
     if store.resume_check(STAGE_BLOCK, task.shard, task.stage_hash, task.digest).done:
@@ -319,16 +537,12 @@ def run_block(store: Storage, task: ProbeTask, backend_name: str, device: str) -
         raise ProbeStale(f"the probe plan of source {task.src.source_id!r} changed while the probe ran")
     ordinals = task.src.ordinals[task.lo : task.hi]
     wanted = set(ordinals)
-    plan_all = read_listed_table(store, state, FILE_PLAN).to_pylist()
-    plan = [r for r in plan_all if r["concept_ordinal"] in wanted]
+    population = cache if cache is not None else ProbePopulationCache()
+    population.load_shared(store, state, task)
+    plan = population.plan(store, state, task, wanted)
     contents = sorted({r["content_id"] for r in plan})
     row_of = {c: i for i, c in enumerate(contents)}
-    vectors: dict[str, np.ndarray] = {}
-    for ref in task.src.refs:  # S2 plan order: the first shard holding a content gives its vector, as in S3
-        cids, x = read_embeddings(store, ref, task.dim)
-        for c, v in zip(cids, x, strict=True):
-            if c in row_of and c not in vectors:
-                vectors[c] = v
+    vectors = population.vectors(contents)
     lost = [c for c in contents if c not in vectors]
     if lost:
         raise ProbeStale(

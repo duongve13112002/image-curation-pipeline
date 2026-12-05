@@ -232,3 +232,7 @@ DEDUP_GPU_LAYOUTS: tuple[str, ...] = ("replicate", "shard")
 # protocol-bound: storage backend -> object-store URI schemes it accepts. The one registry: a new backend adds
 # its scheme here and nowhere else. A backend without schemes stores data at a path.
 STORAGE_BACKENDS: Mapping[str, tuple[str, ...]] = {"posix": (), "object": ("s3",)}
+# protocol-bound: the filesystem names `storage.posix.filesystems` may list (decision 713); each maps to its native
+# identity in `curation.storage.anchored` (Windows volume name, Linux statfs magic). `ext4` covers ext2/3/4 (one
+# magic). Which of them a deployment accepts is the profile's choice.
+POSIX_FILESYSTEMS: tuple[str, ...] = ("ntfs", "ext4", "tmpfs", "xfs", "btrfs", "nfs", "smb", "overlayfs")

@@ -141,6 +141,8 @@ storage:
   claim_lease_s: 3600
   data_root: data
   backend: posix
+  posix:
+    filesystems: [ntfs, ext4, tmpfs, xfs, btrfs]   # decision 713 (the dev machine's data root is local NTFS)
 
 ground_truth:
   silver:

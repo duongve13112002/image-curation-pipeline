@@ -70,6 +70,7 @@ class DecisionSettings:
     verdict_schema: str
     config_hash: str  # of the whole profile (written to every decision)
     stage_hash: str  # S8 result inputs and policy version
+    cluster_index_max_bytes: int
     # T-032 (decision 461): `decision.probe` (uses B and C); None while `concepts.probe.enabled` is false or every cut
     # holds its sentinel. Fitted cuts enter `stage_hash_input("S8")` through their read rule, with the probe salt
     probe: DecisionProbe | None = None
@@ -165,6 +166,7 @@ class DecisionSettings:
             reject_min_judges=_int(decision, "decision", "reject_min_judges", REJECT_MIN_JUDGES_FLOOR),
             user_reject_final=_bool(decision, "decision", "user_reject_final"),
             workers=_int(run, "decision.run", "workers", 1),
+            cluster_index_max_bytes=_int(run, "decision.run", "cluster_index_max_bytes", 1),
             max_tags=None if max_tags is None else int(max_tags),
             add_parent_tag=parent,
             compare=_compare(values),

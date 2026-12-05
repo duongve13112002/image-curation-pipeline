@@ -7,6 +7,8 @@ Test names stay short: the store keys must stay under the Windows path limit."""
 
 from __future__ import annotations
 
+import threading
+from collections import Counter
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -101,6 +103,35 @@ def test_probe_scores_every_positive_out_of_fold_and_resumes(project: Any) -> No
     third = next(iter(_run(project, probe).sources.values()))
     assert third["blocks_queued"] == 1 and third["plan_resumed"] == 1
     assert ProbeScores(project.store, project.settings(), probe, NO_DEDUP).logits("main") == logits
+
+
+def test_two_workers_share_one_s2_read_per_shard(project: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    reads: Counter[str] = Counter()
+    original_read = stage_mod.read_embeddings
+    original_load = stage_mod.ProbePopulationCache.load_shared
+    barrier = threading.Barrier(2, timeout=15)
+    seen: set[int] = set()
+    lock = threading.Lock()
+
+    def read(store: Any, ref: Any, dim: int) -> Any:
+        reads[ref.job.shard_id] += 1
+        return original_read(store, ref, dim)
+
+    def load(cache: Any, store: Any, state: Any, task: Any) -> None:
+        ident = threading.get_ident()
+        with lock:
+            first = ident not in seen
+            seen.add(ident)
+        if first:
+            barrier.wait()
+        original_load(cache, store, state, task)
+
+    monkeypatch.setattr(stage_mod, "read_embeddings", read)
+    monkeypatch.setattr(stage_mod.ProbePopulationCache, "load_shared", load)
+    result = _run(project, _probe(cpu_processes=2, concept_block=1))
+    assert next(iter(result.sources.values()))["blocks_queued"] >= 2
+    assert len(seen) == 2
+    assert reads and set(reads.values()) == {1}
 
 
 def test_reader_refuses_scores_of_other_settings(project: Any) -> None:

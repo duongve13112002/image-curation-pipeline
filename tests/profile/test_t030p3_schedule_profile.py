@@ -62,11 +62,14 @@ PINNED = {
 # T-AF-25: gpu_scratch_gb enters the full profile identity; removing it restores each previous pin.
 # T-AF-26 (merged on top of T-AF-25): the new required key `models.*.onnx.inter_op_threads` in the shared base
 # profile moves all four again.
+# T-ANCHORWRITE + T-AF-23b (merged together): `storage.posix.filesystems` (decision 713; left out of every stage view)
+# and the admission budgets `concepts.probe.population_cache_max_bytes`, `decision.run.cluster_index_max_bytes` move all
+# four whole-profile hashes only (was 153c632d..., a003739d..., e4aeacac..., 65666cb5...).
 WITH_CLOCKS = {
-    "configs/curation.example.yaml": "sha256:153c632dfb11221532d6ca2bd5f365a7bc962764ce2b4b0f9f4f71bd7e2e007f",
-    "configs/curation.dev.example.yaml": "sha256:a003739d1ba3f22e2d7cb8a18608f99c0d2a0eb5ec3adcbeb6ee1b52271d82b8",
-    "configs/curation.server.proposal.yaml": "sha256:e4aeacacdb5a4132a792fc72b411362d1a9539422d20d2ecb9dc55a85aaf8a71",
-    "configs/curation.dev.e2elarge.yaml": "sha256:65666cb536404545cb4aea054ef4a6214c1dcf9d17e5f39928c3b910a1ae8d58",
+    "configs/curation.example.yaml": "sha256:e425def2b89f58bd4348a4269acd4eafba6cc5529c012ce6e7e2a386734a935d",
+    "configs/curation.dev.example.yaml": "sha256:a97be468fd6e28d2eac93712b77ecbb5cb3eef9aca1f4a8f1c39c7d4746a73a5",
+    "configs/curation.server.proposal.yaml": "sha256:21c44769ba6c57f94c95033cc6d66e4cf578188d13cb2e4f91006cc9a32992a5",
+    "configs/curation.dev.e2elarge.yaml": "sha256:4a46735d6eb1a021a896c85ea9470abc3b74494f238f8628acff109db0541fe5",
 }
 GPU_LIFECYCLE = (("gpu_pass",), ("concepts", "run"))  # T-GPUSTART: blocks holding the two new keys each
 # T-032: the keys added after 4abaf2a; with the probe off none of them reaches a hash
@@ -131,6 +134,7 @@ def test_a_shipped_profile_is_eager_and_keeps_its_hash(name: str) -> None:
     del legacy["dedup"]["candidate_search"]["index"]["gpu_scratch_gb"]
     del legacy["runtime"]["teardown_timeout_s"], legacy["storage"]["map_timeout_s"]
     del legacy["storage"]["claim_lease_s"]
+    assert "cluster_index_max_bytes" not in legacy["decision"]["run"]  # operational budget is not identity
     for block in GPU_LIFECYCLE:
         node = legacy
         for part in block:
@@ -149,6 +153,10 @@ def test_a_shipped_profile_is_eager_and_keeps_its_hash(name: str) -> None:
     for model in legacy["models"].values():  # T-AF-26 (PF-011) added `onnx.inter_op_threads` after the pins
         if isinstance(model, dict) and isinstance(model.get("onnx"), dict):
             del model["onnx"]["inter_op_threads"]
+    del legacy["storage"]["posix"]["filesystems"]  # T-ANCHORWRITE (decision 713), after the pins
+    if not legacy["storage"]["posix"]:
+        del legacy["storage"]["posix"]
+    legacy["concepts"].get("probe", {}).pop("population_cache_max_bytes", None)  # T-AF-23b, after the pins
     if "curation.dev." not in name:
         legacy["ground_truth"]["silver"]["families"] = {}  # T-AF-19 base example mapping
     _restore_pre_480(legacy, name)

@@ -17,7 +17,7 @@ FILE_PLAN = "probe_plan.parquet"
 FILE_SCORES = "probe_scores.parquet"
 FILE_MODELS = "probe_models.parquet"
 # protocol-bound: a change of the arithmetic or the layout re-runs every probe shard
-CODE_VERSION = "probe.v1"
+CODE_VERSION = "probe.v2"  # artifact-bound: plan contains an attempt-bound shared population
 STEP = "S3 probe"  # protocol-bound: the step name of `score` (the cooperative stop and the reports name it)
 
 S = pa.string()

@@ -1,4 +1,5 @@
-"""The `posix` backend: a directory tree on a local disk, NFS or a PVC mount.
+"""The `posix` backend: a directory tree on a mounted filesystem the profile accepts (`storage.posix.filesystems`,
+decision 713: a local disk, and NFS, SMB or overlayfs mounts only when the profile lists them).
 
 Every write goes to a temporary name in the destination directory, is flushed and fsynced, then atomically
 replaced onto its final name (`os.replace`). On Windows `os.replace` fails with `PermissionError` while another
@@ -8,6 +9,13 @@ reading it, and retries the replace, and a read that meets another writer's repl
 
 Durability: file contents and, on Linux, the directory entry are fsynced. Windows has no directory fsync and
 NFS gives only close-to-open consistency (N091); neither is promised more than the platform gives.
+
+Anchored writes (T-ANCHORWRITE): every call that changes the root first checks the key with `local_path`, then
+acts through `anchored.pin`, a directory pinned from the volume root with no link followed, using single-component
+names. A parent swapped for a link or junction after the check is refused (`AnchorRefused`), never followed. Only
+the filesystems `storage.posix.filesystems` lists are writable; any other root is refused. On Windows a pin
+that meets another process's delete-capable handle fails with a sharing violation; it is retried like a replace.
+Reads stay path-based (they change nothing).
 """
 
 from __future__ import annotations
@@ -21,6 +29,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import TypeVar
 
+from . import anchored
 from .base import AtomicWriter, ObjectInfo, Page
 from .errors import ObjectNotFound, ReadOnlyError, StorageError
 from .keys import local_path, validate_key
@@ -108,10 +117,14 @@ def replace_with_retries(
 
 
 class _PosixWriter(AtomicWriter):
+    """Writes a temporary file in the pinned destination directory and replaces it onto `name` there; the pin is
+    held from the exclusive create to the replace and closed on every outcome."""
+
     def __init__(
         self,
         key: str,
-        final: Path,
+        directory: anchored.AnchoredDir,
+        name: str,
         policy: RetryPolicy,
         counters: Counters,
         on_write: Callable[[int], None] | None,
@@ -119,12 +132,16 @@ class _PosixWriter(AtomicWriter):
     ) -> None:
         super().__init__(key)
         self._retry_permission = retry_permission
-        self._final = final
+        self._dir = directory
+        self._name = name
         self._policy = policy
         self._counters = counters
-        make_dirs_durable(final.parent)
-        self._tmp = final.with_name(temp_name(final.name))
-        self._file = open(self._tmp, "xb")  # exclusive: a temporary name is never shared
+        self._tmp = temp_name(name)
+        try:
+            self._file = directory.create_file(self._tmp)  # exclusive: a temporary name is never shared
+        except BaseException:
+            directory.close()
+            raise
         self._on_write = on_write
 
     def _sink(self, data: memoryview) -> None:
@@ -138,13 +155,21 @@ class _PosixWriter(AtomicWriter):
             os.fsync(self._file.fileno())
             self._file.close()
             self._verify()  # the narrowest window the platform allows: the next call is the replace
-            replace_with_retries(
-                self._tmp, self._final, self._policy, self._counters, retry_permission=self._retry_permission
+            retry = (os.name == "nt") if self._retry_permission is None else self._retry_permission
+            call_with_retries(
+                lambda: self._dir.rename(self._tmp, self._dir, self._name, replace=True),
+                self._policy,
+                self._counters,
+                "posix.replace",
+                lambda e: retry and isinstance(e, PermissionError),
             )
         except BaseException:
             self._discard()
             raise
-        fsync_dir(self._final.parent)
+        try:
+            self._dir.fsync()
+        finally:
+            self._dir.close()
 
     def _abort(self) -> None:
         self._discard()
@@ -154,9 +179,9 @@ class _PosixWriter(AtomicWriter):
             self._file.close()
         finally:
             try:
-                os.unlink(self._tmp)
-            except FileNotFoundError:
-                pass
+                self._dir.unlink(self._tmp, missing_ok=True)
+            finally:
+                self._dir.close()
 
 
 class PosixBackend:
@@ -186,12 +211,25 @@ class PosixBackend:
         self._retry_permission = retry_permission
         self._read_check: Callable[[str], str] = key_check or validate_key
         self._policy = RetryPolicy(settings.replace_retries_max, settings.replace_retries_backoff_s, sleep)
+        self._filesystems = settings.filesystems
 
     def _path(self, key: str, reserve: int = 0) -> Path:
         return local_path(self.root, key, reserve=reserve)
 
     def _read_path(self, key: str) -> Path:
         return local_path(self.root, key, check=self._read_check)
+
+    def _pin_parent(self, key: str, *, create: bool) -> tuple[anchored.AnchoredDir, str]:
+        """(pinned parent directory, leaf name) of a key already checked by `local_path`. A sharing violation of
+        the pin (Windows: another handle with delete access) is retried as `posix.anchor`."""
+        *parents, name = key.split("/")
+        return (
+            self._retrying(
+                "anchor",
+                lambda: anchored.pin(self.root, parents, create=create, filesystems=self._filesystems),
+            ),
+            name,
+        )
 
     def _retrying(self, name: str, fn: Callable[[], T]) -> T:
         """Retry a PermissionError (a Windows sharing violation while another writer's `os.replace` swaps the
@@ -338,50 +376,68 @@ class PosixBackend:
         """Remove a record's public name before NTFS puts its last snapshot into delete-pending state."""
         self._writable("delete", key)
         try:
-            path = local_path(self.root, key, reserve=TEMP_SUFFIX_CHARS, existing=True)
-            if stat.S_ISDIR(path.lstat().st_mode):
-                raise StorageError(f"{key!r} is a directory, not a record")
-            retired = path.with_name(temp_name(path.name))
-            path.rename(retired)
-        except FileNotFoundError:
+            local_path(self.root, key, reserve=TEMP_SUFFIX_CHARS, existing=True)
+            directory, name = self._pin_parent(key, create=False)
+        except (FileNotFoundError, NotADirectoryError):
             return
-        retired.unlink(missing_ok=True)
+        with directory:
+            kind = directory.kind(name)
+            if kind is None:
+                return
+            if kind == "dir":
+                raise StorageError(f"{key!r} is a directory, not a record")
+            retired = temp_name(name)  # 128 random bits: a plain rename, as before (no hard link needed)
+            try:
+                directory.rename(name, directory, retired, replace=True)
+            except FileNotFoundError:
+                return
+            directory.unlink(retired, missing_ok=True)
 
     def delete(self, key: str) -> None:
         self._writable("delete", key)
         try:
-            path = local_path(self.root, key, existing=True)
-            if stat.S_ISDIR(os.lstat(path).st_mode):
-                raise StorageError(f"{key!r} is a directory, not an object")
-            os.unlink(path)
-        except FileNotFoundError:
+            local_path(self.root, key, existing=True)
+            directory, name = self._pin_parent(key, create=False)
+        except (FileNotFoundError, NotADirectoryError):
             return
+        with directory:
+            if directory.kind(name) == "dir":
+                raise StorageError(f"{key!r} is a directory, not an object")
+            directory.unlink(name, missing_ok=True)
+
+    def _publish_new(self, key: str, data: bytes, temporary: str) -> bool:
+        """Write `data` to an exclusive temporary in the pinned parent and publish it under the leaf without
+        replacing (False when the leaf exists); the temporary never survives."""
+        directory, name = self._pin_parent(key, create=True)
+        with directory:
+            try:
+                with directory.create_file(temporary) as out:
+                    out.write(data)
+                    out.flush()
+                    os.fsync(out.fileno())
+                try:
+                    directory.rename(temporary, directory, name, replace=False)
+                except FileExistsError:
+                    return False
+            finally:
+                directory.unlink(temporary, missing_ok=True)
+            directory.fsync()
+            return True
 
     def create_if_absent(self, key: str, data: bytes) -> bool:
         self._writable("create", key)
-        path = self._path(key)
-        make_dirs_durable(path.parent)
-        temporary = path.with_name(temp_name(""))
-        try:
-            with temporary.open("xb") as stream:
-                stream.write(data)
-                stream.flush()
-                os.fsync(stream.fileno())
-            try:
-                os.link(temporary, path)
-            except FileExistsError:
-                return False
-        finally:
-            temporary.unlink(missing_ok=True)
-        fsync_dir(path.parent)
-        return True
+        self._path(key)
+        return self._publish_new(key, data, temp_name(""))
 
     def open_writer(self, key: str, on_write: Callable[[int], None] | None = None) -> AtomicWriter:
         self._writable("write", key)
         validate_key(key)
+        self._path(key, reserve=TEMP_SUFFIX_CHARS)
+        directory, name = self._pin_parent(key, create=True)
         return _PosixWriter(
             key,
-            self._path(key, reserve=TEMP_SUFFIX_CHARS),
+            directory,
+            name,
             self._policy,
             self.counters,
             on_write,
@@ -389,27 +445,14 @@ class PosixBackend:
         )
 
     def create_exclusive(self, key: str, data: bytes) -> bool:
-        """Create `key` only if it does not exist (hard link of a fsynced temporary, atomic on NTFS, ext4 and NFS).
-        Returns False when it already exists. This is the one conditional primitive the layer has; the object
+        """Create `key` only if it does not exist: a fsynced temporary published without replacing (Windows: rename
+        with ReplaceIfExists false; Linux: linkat then unlinkat), on the filesystems `storage.posix.filesystems`
+        accepts. Returns False when it already exists. This is the one conditional primitive the layer has; the object
         backend has none through its upload path."""
         self._writable("write", key)
         validate_key(key)
-        final = self._path(key, reserve=TEMP_SUFFIX_CHARS)
-        make_dirs_durable(final.parent)
-        tmp = final.with_name(temp_name(final.name))
-        try:
-            with open(tmp, "xb") as out:
-                out.write(data)
-                out.flush()
-                os.fsync(out.fileno())
-            try:
-                os.link(tmp, final)
-            except FileExistsError:
-                return False
-            fsync_dir(final.parent)
-            return True
-        finally:
-            tmp.unlink(missing_ok=True)
+        self._path(key, reserve=TEMP_SUFFIX_CHARS)
+        return self._publish_new(key, data, temp_name(key.rsplit("/", 1)[-1]))
 
     def copy(self, src: str, dst: str) -> None:
         """A local copy through a temporary name (the posix counterpart of a server-side copy)."""
@@ -422,12 +465,17 @@ class PosixBackend:
     def remove_empty_dir(self, key: str) -> None:
         """Remove a directory if it is empty (used by the orphan sweep); never a non-empty one, never a link."""
         self._writable("remove", key)
-        path = self._path(key)
         try:
-            if not is_link(path):
-                os.rmdir(path)
+            self._path(key)
+            directory, name = self._pin_parent(key, create=False)
         except OSError:
             return
+        with directory:
+            try:
+                if directory.kind(name) == "dir":
+                    directory.rmdir(name)
+            except (OSError, anchored.AnchorRefused):
+                return  # gone, not empty, or swapped for a link after `kind`: skipped, never followed
 
     def close(self) -> None:
         return None

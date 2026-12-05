@@ -63,8 +63,15 @@ def _mapping(path: Path, size: int, metadata: bytes = b"") -> mmap.mmap:
 
 class ExitRecord:
     def __init__(self, project: Path, run: str) -> None:
+        from .storage.errors import StorageKeyError
+        from .storage.keys import local_path, validate_component
+
         project = project.resolve(strict=True)
-        parent = (project / ".tmp" / "teardown" / run).resolve()
+        try:
+            validate_component(run, what="run id")
+            parent = local_path(project / ".tmp" / "teardown", run).resolve()
+        except StorageKeyError as exc:
+            raise ValueError(str(exc)) from exc
         if not parent.is_relative_to(project):
             raise ValueError("teardown evidence directory escapes the project")
         parent.mkdir(parents=True, exist_ok=True)

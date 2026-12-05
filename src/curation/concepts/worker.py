@@ -185,6 +185,7 @@ class _Cache:
         self.references: dict[tuple[Any, ...], ReferenceInputs] = {}
         self.ref_sets: dict[tuple[str, str, str], ReferenceSet] = {}
         self.near: dict[tuple[str, str, str], NearInputs] = {}
+        self.probe: Any = None  # initialized only for probe tasks; released on worker exit
 
 
 def _handle(
@@ -201,10 +202,12 @@ def _handle(
     ):
         # T-032: a probe block (`curation.probe.stage.ProbeTask`) on the same pool, device and lifecycle; imported here
         # because the probe package imports this one
-        from curation.probe.stage import ProbeTask, run_block
+        from curation.probe.stage import ProbePopulationCache, ProbeTask, run_block
 
         if isinstance(task, ProbeTask):
-            return run_block(store, task, args.backend_name, device_string(args))
+            if cache.probe is None:
+                cache.probe = ProbePopulationCache()
+            return run_block(store, task, args.backend_name, device_string(args), cache.probe)
         raise TypeError(f"unknown S3 task {type(task).__name__}")
     if isinstance(task, TextTask):
         adapter: TextEncoder = host.use(settings.models())[settings.text.model_id]  # type: ignore[assignment]
@@ -300,6 +303,7 @@ def worker_main(args: ConceptsWorkerArgs, jobs: Any, results: Any) -> None:
     wid = args.worker_id
     store: Storage | None = None
     host: ModelHost | None = None
+    cache: _Cache | None = None
     close_error: str | None = None
     try:
         root = Path(args.project_root)
@@ -335,7 +339,11 @@ def worker_main(args: ConceptsWorkerArgs, jobs: Any, results: Any) -> None:
     except BaseException as exc:  # noqa: BLE001 - a failed start is fatal for this worker
         results.put(("error", wid, None, _text(exc), True))
     finally:
-        for closer in (host.close if host else None, (lambda: store.close(args.run_id)) if store else None):
+        for closer in (
+            cache.probe.close if cache is not None and cache.probe is not None else None,
+            host.close if host else None,
+            (lambda: store.close(args.run_id)) if store else None,
+        ):
             if closer is None:
                 continue
             try:

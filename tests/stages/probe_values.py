@@ -14,6 +14,7 @@ def probe_values(*, enabled: bool = False, **overrides: Any) -> dict[str, Any]:
         "enabled": enabled,
         "compute": "cpu",
         "cpu_processes": 1,
+        "population_cache_max_bytes": 1000000,
         "precision": "float64",
         "folds": 3,
         "min_positives": 1,

@@ -24,6 +24,9 @@ from curation.storage.pool import Counters
 from curation.storage.posix import PosixBackend
 from curation.storage.settings import PosixSettings
 
+# the example profiles' accepted filesystems (decision 713)
+ACCEPTED_FS = frozenset({"ntfs", "ext4", "tmpfs", "xfs", "btrfs"})
+
 
 def child_env():
     return {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[2] / "src")}
@@ -57,7 +60,7 @@ def freeze(root):
 
 
 def test_request_reservation_has_one_winner_across_kinds(tmp_path):
-    backend = PosixBackend(tmp_path / "data", PosixSettings(0, 0.0), Counters())
+    backend = PosixBackend(tmp_path / "data", PosixSettings(0, 0.0, ACCEPTED_FS), Counters())
     barrier = Barrier(2)
     first = freeze(tmp_path)
 
@@ -75,7 +78,7 @@ def test_request_reservation_has_one_winner_across_kinds(tmp_path):
 
 
 def test_local_refusal_does_not_reserve_request(tmp_path):
-    backend = PosixBackend(tmp_path / "data", PosixSettings(0, 0.0), Counters())
+    backend = PosixBackend(tmp_path / "data", PosixSettings(0, 0.0, ACCEPTED_FS), Counters())
     f = freeze(tmp_path)
     f.marker_dir.mkdir()
     (f.marker_dir / "cohort-reservation.json").write_text("{}", encoding="utf-8")
@@ -85,7 +88,7 @@ def test_local_refusal_does_not_reserve_request(tmp_path):
 
 
 def test_conflicting_request_rolls_back_only_new_unread_claims(tmp_path):
-    backend = PosixBackend(tmp_path / "data", PosixSettings(0, 0.0), Counters())
+    backend = PosixBackend(tmp_path / "data", PosixSettings(0, 0.0, ACCEPTED_FS), Counters())
     first = freeze(tmp_path)
     reserve_cohort(first, "first", ["item"], backend, ["z"])
     contender = replace(first, marker_dir=tmp_path / "contender")
@@ -100,7 +103,7 @@ def test_conflicting_request_rolls_back_only_new_unread_claims(tmp_path):
 def test_answer_read_claim_is_not_recovered_after_owner_releases_lock(tmp_path):
     from curation.fit.vlm_confirm import _mark_answer_read
 
-    backend = PosixBackend(tmp_path / "data", PosixSettings(0, 0.0), Counters())
+    backend = PosixBackend(tmp_path / "data", PosixSettings(0, 0.0, ACCEPTED_FS), Counters())
     first = freeze(tmp_path)
     marker = reserve_cohort(first, "first", ["item"], backend, ["request"])
     claim = next((tmp_path / "data" / "registry" / "confirm-reservations").iterdir())
@@ -126,7 +129,7 @@ class Crash(ns['PosixBackend']):
         super().create_if_absent(key, data)
         os._exit(72)
 root = Path(sys.argv[2])
-backend = Crash(root / 'data', ns['PosixSettings'](0, 0.0), ns['Counters']())
+backend = Crash(root / 'data', ns['PosixSettings'](0, 0.0, ns['ACCEPTED_FS']), ns['Counters']())
 ns['reserve_cohort'](ns['freeze'](root), 'crashed', ['item'], backend, ['request'])
 """
     proc = subprocess.run(
@@ -137,7 +140,7 @@ ns['reserve_cohort'](ns['freeze'](root), 'crashed', ['item'], backend, ['request
         check=False,
     )
     assert proc.returncode == code, proc.stderr.decode(errors="replace")
-    backend = PosixBackend(tmp_path / "data", PosixSettings(0, 0.0), Counters())
+    backend = PosixBackend(tmp_path / "data", PosixSettings(0, 0.0, ACCEPTED_FS), Counters())
     first = freeze(tmp_path)
     reserve_cohort(first, "recovered", ["item"], backend, ["request"])
     with pytest.raises(ConfirmRefused, match="read already"):
@@ -151,7 +154,7 @@ from pathlib import Path
 ns = runpy.run_path(sys.argv[1])
 from curation.fit.vlm_confirm import _mark_answer_read
 root = Path(sys.argv[2])
-backend = ns['PosixBackend'](root / 'data', ns['PosixSettings'](0, 0.0), ns['Counters']())
+backend = ns['PosixBackend'](root / 'data', ns['PosixSettings'](0, 0.0, ns['ACCEPTED_FS']), ns['Counters']())
 marker = ns['reserve_cohort'](ns['freeze'](root), 'read', ['item'], backend, ['request'])
 _mark_answer_read(marker)
 os._exit(74)
@@ -164,7 +167,7 @@ os._exit(74)
         check=False,
     )
     assert proc.returncode == 74, proc.stderr.decode(errors="replace")
-    backend = PosixBackend(tmp_path / "data", PosixSettings(0, 0.0), Counters())
+    backend = PosixBackend(tmp_path / "data", PosixSettings(0, 0.0, ACCEPTED_FS), Counters())
     first = freeze(tmp_path)
     for candidate in (first, replace(first, marker_dir=tmp_path / "other")):
         with pytest.raises(ConfirmRefused, match="read already"):
@@ -175,7 +178,7 @@ os._exit(74)
 def test_guarded_loader_failure_before_read_releases_claim(tmp_path, monkeypatch, outcome):
     from curation.fit import vlm_confirm
 
-    backend = PosixBackend(tmp_path / "data", PosixSettings(0, 0.0), Counters())
+    backend = PosixBackend(tmp_path / "data", PosixSettings(0, 0.0, ACCEPTED_FS), Counters())
     first = freeze(tmp_path)
     if outcome == "crashed":
         child = """
@@ -185,7 +188,7 @@ from types import SimpleNamespace
 ns = runpy.run_path(sys.argv[1])
 from curation.fit import vlm_confirm as c
 root = Path(sys.argv[2])
-backend = ns['PosixBackend'](root / 'data', ns['PosixSettings'](0, 0.0), ns['Counters']())
+backend = ns['PosixBackend'](root / 'data', ns['PosixSettings'](0, 0.0, ns['ACCEPTED_FS']), ns['Counters']())
 c.verify_provenance = lambda *a: (set(), ['item'])
 c.frozen_entries = lambda f: {f.calibration_key: SimpleNamespace(method='identity')}
 def ids(*args, **kwargs):
@@ -236,7 +239,7 @@ c.confirm_once(lambda: os._exit(73), ns['freeze'](root), 'wilson', .95, 'crashed
 
 
 def test_distinct_requests_from_different_kinds_do_not_collide(tmp_path):
-    backend = PosixBackend(tmp_path / "data", PosixSettings(0, 0.0), Counters())
+    backend = PosixBackend(tmp_path / "data", PosixSettings(0, 0.0, ACCEPTED_FS), Counters())
     first = freeze(tmp_path)
     reserve_cohort(first, "first", ["item"], backend, ["request-a"])
     second = replace(first, request_kind="own", marker_dir=tmp_path / "other")
@@ -244,9 +247,9 @@ def test_distinct_requests_from_different_kinds_do_not_collide(tmp_path):
 
 
 def test_request_reservations_are_scoped_to_resolved_data_root(tmp_path):
-    first = PosixBackend(tmp_path / "one", PosixSettings(0, 0.0), Counters())
-    alias = PosixBackend(tmp_path / "one" / ".." / "one", PosixSettings(0, 0.0), Counters())
-    second = PosixBackend(tmp_path / "two", PosixSettings(0, 0.0), Counters())
+    first = PosixBackend(tmp_path / "one", PosixSettings(0, 0.0, ACCEPTED_FS), Counters())
+    alias = PosixBackend(tmp_path / "one" / ".." / "one", PosixSettings(0, 0.0, ACCEPTED_FS), Counters())
+    second = PosixBackend(tmp_path / "two", PosixSettings(0, 0.0, ACCEPTED_FS), Counters())
     assert _reservation_root_identity(first) == _reservation_root_identity(alias)
     assert _reservation_root_identity(first) != _reservation_root_identity(second)
     f = freeze(tmp_path)
@@ -308,7 +311,8 @@ def test_confirmation_claim_uses_collection_root(monkeypatch, tmp_path):
 
     def store(name):
         return SimpleNamespace(
-            backend=PosixBackend(tmp_path / name, PosixSettings(0, 0.0), Counters()), close=lambda: None
+            backend=PosixBackend(tmp_path / name, PosixSettings(0, 0.0, ACCEPTED_FS), Counters()),
+            close=lambda: None,
         )
 
     collection, first, second = store("collection"), store("first"), store("second")
@@ -357,7 +361,7 @@ def test_changed_s7_file_is_refused_before_answer_decode(monkeypatch, tmp_path):
     from curation.fit import cal_inputs, vlm_confirm
     from curation.storage import StorageError, tables
 
-    backend = PosixBackend(tmp_path / "data", PosixSettings(0, 0.0), Counters())
+    backend = PosixBackend(tmp_path / "data", PosixSettings(0, 0.0, ACCEPTED_FS), Counters())
     state = SimpleNamespace(stage_hash="stage", files=[SimpleNamespace(key="vlm_calls.parquet")])
     run = SimpleNamespace(extent=True, reached=True, states=[state])
 
@@ -388,7 +392,7 @@ from dataclasses import replace
 from pathlib import Path
 from curation.fit.vlm_confirm import _mark_answer_read
 ns = runpy.run_path(sys.argv[1]); root = Path(sys.argv[2])
-backend = ns['PosixBackend'](root / 'data', ns['PosixSettings'](0, 0.0), ns['Counters']())
+backend = ns['PosixBackend'](root / 'data', ns['PosixSettings'](0, 0.0, ns['ACCEPTED_FS']), ns['Counters']())
 first = ns['freeze'](root)
 marker = ns['reserve_cohort'](first, 'first', ['item'], backend, ['target'])
 if sys.argv[3] == 'owner':
@@ -404,7 +408,7 @@ os._exit(72)
         check=False,
     )
     assert proc.returncode == 72, proc.stderr.decode(errors="replace")
-    backend = PosixBackend(tmp_path / "data", PosixSettings(0, 0.0), Counters())
+    backend = PosixBackend(tmp_path / "data", PosixSettings(0, 0.0, ACCEPTED_FS), Counters())
     claims = list((backend.root / "registry" / "confirm-reservations").iterdir())
     claim = next(path for path in claims if json.loads(path.read_bytes())["run_id"] == "first")
     data = json.loads(claim.read_bytes())
@@ -424,7 +428,7 @@ os._exit(72)
 def test_cross_host_refusal_identifies_claim_owner_and_phase(tmp_path, monkeypatch):
     from curation.fit import vlm_confirm
 
-    backend = PosixBackend(tmp_path / "data", PosixSettings(0, 0.0), Counters())
+    backend = PosixBackend(tmp_path / "data", PosixSettings(0, 0.0, ACCEPTED_FS), Counters())
     first = freeze(tmp_path)
     reserve_cohort(first, "first", ["item"], backend, ["target"])
     claim = next((backend.root / "registry" / "confirm-reservations").iterdir())
@@ -441,8 +445,8 @@ def test_entire_selection_is_checked_before_decoding(tmp_path, monkeypatch):
     from curation.fit import cal_inputs, vlm_confirm
     from curation.storage import tables
 
-    first_backend = PosixBackend(tmp_path / "first", PosixSettings(0, 0.0), Counters())
-    second_backend = PosixBackend(tmp_path / "second", PosixSettings(0, 0.0), Counters())
+    first_backend = PosixBackend(tmp_path / "first", PosixSettings(0, 0.0, ACCEPTED_FS), Counters())
+    second_backend = PosixBackend(tmp_path / "second", PosixSettings(0, 0.0, ACCEPTED_FS), Counters())
     first = SimpleNamespace(backend=first_backend, read_listed=lambda *args: b"first")
     second = SimpleNamespace(backend=second_backend, read_listed=lambda *args: b"second")
     state = SimpleNamespace(stage_hash="stage", files=[SimpleNamespace(key="vlm_calls.parquet")])

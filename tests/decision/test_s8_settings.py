@@ -62,6 +62,7 @@ def test_values_are_read_from_the_profile() -> None:
         ("decision.vlm_candidate_present_p_min", 0.95, lambda s: s.vlm_candidate_present_p_min == 0.95),
         ("decision.vlm_candidate_absent_p_max", 0.01, lambda s: s.vlm_candidate_absent_p_max == 0.01),
         ("decision.run.workers", 7, lambda s: s.workers == 7),
+        ("decision.run.cluster_index_max_bytes", 2000000, lambda s: s.cluster_index_max_bytes == 2000000),
         ("decision.review_budget_fraction", 0.01, lambda s: s.review_budget_fraction == 0.01),
         ("router.absent_p_max", 0.3, lambda s: s.router_absent_p_max == 0.3),
         ("router.candidate_strong_p_min", 0.7, lambda s: s.candidate_strong_p_min == 0.7),

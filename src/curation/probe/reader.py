@@ -31,7 +31,7 @@ class ProbeScores:
         self, store: Storage, concepts: ConceptsSettings, probe: ProbeSettings, dedup: DedupSettings
     ) -> None:
         self._store, self._concepts, self._probe, self._dedup = store, concepts, probe, dedup
-        self.stage_hash = stage_hash(concepts.main.identity(), probe.view())
+        self.stage_hash = stage_hash(concepts.main.identity(), probe.stage_view())
         self._clusters: str | None = None
         self._states: dict[str, list[tuple[str, str]]] = {}
         self._logits: dict[str, Mapping[tuple[str, int], float | None]] = {}

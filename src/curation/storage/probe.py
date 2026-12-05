@@ -18,7 +18,7 @@ from typing import Any
 
 from .base import StorageBackend, write_bytes
 from .errors import CapabilityError
-from .keys import REGISTRY, join_key
+from .keys import REGISTRY, join_key, local_path
 from .object_store import MIB, ObjectBackend
 from .posix import PosixBackend
 from .settings import ObjectSettings
@@ -112,7 +112,7 @@ def probe_posix(backend: PosixBackend, run_id: str, process_id: str) -> dict[str
         return "write to a temporary name, fsync, os.replace"
 
     def append() -> str:
-        path = backend.root.joinpath(*f"{base}/append".split("/"))
+        path = local_path(backend.root, f"{base}/append")
         path.parent.mkdir(parents=True, exist_ok=True)
         with open(path, "ab") as f:
             f.write(b"ab")
@@ -122,7 +122,7 @@ def probe_posix(backend: PosixBackend, run_id: str, process_id: str) -> dict[str
         return "open in append mode"
 
     def random_write() -> str:
-        path = backend.root.joinpath(*f"{base}/random".split("/"))
+        path = local_path(backend.root, f"{base}/random")
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"0123456789")
         with open(path, "r+b") as f:

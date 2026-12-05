@@ -11,7 +11,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from curation.concepts.inputs import read_listed_table, s2_digest
+from curation.concepts.inputs import read_files_rows, read_listed_table, s2_digest
 from curation.concepts.reader import open_chain, read_concepts
 from curation.concepts.schedule import Execution, Node, Snapshot, run_nodes
 from curation.concepts.settings import ConceptsSettings
@@ -26,14 +26,15 @@ from curation.storage import Storage
 from .errors import ProbeConfigError, ProbeStale
 from .settings import ProbeSettings
 from .stage import (
+    OK_STATUS,
+    ProbePopulationCache,
     ProbeTask,
     SourceInputs,
     block_digest,
     blocks_of,
     build_plan,
-    centroids,
-    members_of,
     nearest_concepts,
+    unit_rows,
     write_plan,
 )
 from .tables import STAGE_BLOCK, STAGE_PLAN, STEP, block_shard_id, plan_shard_id, stage_hash
@@ -89,7 +90,7 @@ def run_probe(
     on the CPU; `launcher`, `vram_probe`, `sleep`, `clock` and `observe` are test seams (labelled doubles)."""
     if not probe.enabled:
         raise ProbeConfigError("concepts.probe.enabled is false: the probe stage must not run")
-    shash = stage_hash(concepts.main.identity(), probe.view())
+    shash = stage_hash(concepts.main.identity(), probe.stage_view())
     report = ProbeReport(stage_hash=shash)
     if not concepts.sources:
         return report
@@ -141,12 +142,47 @@ def _source_nodes(
         if store.resume_check(STAGE_PLAN, pshard, shash, pdigest).done:
             counts["plan_resumed"] = 1
             return []
-        members = members_of(store, src)
-        # T-032X arm a: the nearest other concepts by member centroid, only when hard negatives are on
-        near = nearest_concepts(centroids(store, src, members, dim), probe) if probe.hard_count > 0 else None
-        write_plan(
-            store, pshard, shash, pdigest, build_plan(members, src.folders, cluster_of, probe, shash, near)
-        )
+        if not src.folders:
+            table = build_plan({}, (), cluster_of, probe, shash, {})
+            shared = ProbePopulationCache().shared_table(probe.population_cache_max_bytes, dim)
+            write_plan(store, pshard, shash, pdigest, table, shared)
+            counts["plan_written"] = 1
+            return []
+        import numpy as np
+
+        task = ProbeTask(src, pshard, "", "", "", shash, 0, 0, probe, dim, budget)
+        population = ProbePopulationCache()
+        try:
+            population.load(store, task)
+            members: dict[int, set[str]] = {o: set() for o in src.ordinals}
+            ordinal_of = dict(src.folders)
+            for ref, embedded in zip(src.refs, population.shard_ids, strict=True):
+                table = read_files_rows(store, ref)
+                for cid, folder, status in zip(
+                    table["content_id"].to_pylist(),
+                    table["folder"].to_pylist(),
+                    table["status"].to_pylist(),
+                    strict=True,
+                ):
+                    if status == OK_STATUS and cid in embedded and folder in ordinal_of:
+                        members[ordinal_of[folder]].add(cid)
+            near = None
+            if probe.hard_count > 0:
+                cents: dict[int, Any] = {}
+                for ordinal, ids in members.items():
+                    vectors = population.vectors(sorted(ids))
+                    if vectors:
+                        units = unit_rows(np.stack(list(vectors.values())).astype(np.float64))
+                        total = units.sum(axis=0)
+                        norm = float(np.linalg.norm(total))
+                        if norm > 0:
+                            cents[ordinal] = total / norm
+                near = nearest_concepts(cents, probe)
+            table = build_plan(members, src.folders, cluster_of, probe, shash, near)
+            shared = population.shared_table(probe.population_cache_max_bytes, dim)
+            write_plan(store, pshard, shash, pdigest, table, shared)
+        finally:
+            population.close()
         counts["plan_written"] = 1
         return []
 

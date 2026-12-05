@@ -24,7 +24,7 @@ SEARCH = {
     "method": "faiss",
     "exact_below_concepts": 50,
     "block_rows": 4,
-    "index": {"factory": "IVF1,Flat", "nprobe": 1, "train_rows": 10},
+    "index": {"factory": "IVF2,Flat", "nprobe": 1, "train_rows": 10},
 }
 
 
@@ -49,13 +49,13 @@ def test_hard_negatives_override_and_inert_default() -> None:
     assert (off.hard_count, off.hard_search) == (0, None)
     on = ProbeSettings.from_values(_values(hard={"count": 7, "neighbors": 3}))
     assert (on.hard_count, on.hard_neighbors) == (7, 3)
-    assert on.hard_search == SearchSettings("faiss", 50, 4, "IVF1,Flat", 1, 10)
+    assert on.hard_search == SearchSettings("faiss", 50, 4, "IVF2,Flat", 1, 10)
     # count 0 hashes as before the key existed; any count > 0 moves the stage view, and so does the search it uses
     assert "hard_negatives" not in off.view()
-    assert on.view()["hard_negatives"]["search"]["exact_below_concepts"] == 50
+    assert on.stage_view()["hard_negatives"]["search"]["route"] == "faiss_index_v1"
     v = _values(hard={"count": 7, "neighbors": 3})
     v["concepts"]["tree"]["search"]["exact_below_concepts"] = 9
-    assert ProbeSettings.from_values(v).view() != on.view()
+    assert ProbeSettings.from_values(v).view() == on.view()
 
 
 @pytest.mark.parametrize(
@@ -85,9 +85,11 @@ def test_hard_negatives_keys_are_required(key: str) -> None:
     ("path", "bad"),
     [
         (("exact_below_concepts",), -1),
+        (("block_rows",), 0),
         (("method",), "annoy"),
         (("index", "factory"), ""),
         (("index", "nprobe"), 0),
+        (("index", "train_rows"), 0),
     ],
 )
 def test_the_reused_tree_search_is_validated_only_when_hard_negatives_are_on(
@@ -191,21 +193,26 @@ def test_plan_draws_hard_negatives_only_from_the_nearest_concepts() -> None:
         build_plan(members, folders, cluster_of, on, "h", None)
 
 
-def test_nearest_concepts_exact_below_the_cut_and_faiss_at_it_agree(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_nearest_concepts_index_matches_exact_and_ignores_old_cut(monkeypatch: pytest.MonkeyPatch) -> None:
     rng = np.random.default_rng(0)
     centres = rng.normal(size=(6, 16))
     cents = {o * 10: (v / np.linalg.norm(v)) for o, v in enumerate(centres)}
-    exact = nearest_concepts(cents, _with_cut(cents, 1000))
-    faiss = nearest_concepts(cents, _with_cut(cents, 6))  # 6 concepts reach a cut of 6: the FAISS engine
-    assert exact == faiss
-    assert all(len(v) == 2 and o not in v for o, v in exact.items())
     import curation.concepts.tree.neighbors as nb
+
+    _, exact_ids = nb.exact_neighbors(np.stack(list(cents.values())).astype(np.float32), 2, 4)
+    ordinals = sorted(cents)
+    exact = {o: [ordinals[j] for j in row] for o, row in zip(ordinals, exact_ids.tolist(), strict=True)}
+    faiss = nearest_concepts(cents, _with_cut(cents, 6))  # 6 concepts reach a cut of 6: the FAISS engine
+    assert set(faiss) == set(exact)
+    assert all(set(v) <= set(ordinals) - {o} for o, v in faiss.items())
+    assert all(len(v) == 2 and o not in v for o, v in exact.items())
 
     def boom(*a: Any, **k: Any) -> Any:
         raise AssertionError("the approximate engine below the cut")
 
     monkeypatch.setattr(nb, "approximate_neighbors", boom)
-    assert nearest_concepts(cents, _with_cut(cents, 7)) == exact  # below the cut: exact, FAISS never called
+    with pytest.raises(AssertionError):
+        nearest_concepts(cents, _with_cut(cents, 7))  # the indexed route also applies below the old cut
     assert nearest_concepts({3: cents[0]}, _with_cut(cents, 7)) == {3: []}
 
 
@@ -232,6 +239,24 @@ def test_nearest_concepts_use_faiss_exactly_at_the_cut(monkeypatch: pytest.Monke
     got = nearest_concepts(cents, _with_cut(cents, 6))
     assert calls == [(6, 2)]
     assert got == {o * 10: [((o + 1) % 6) * 10, ((o + 2) % 6) * 10] for o in range(6)}
+
+
+def test_small_population_flat_index_and_untrainable_index() -> None:
+    from curation.concepts.errors import ConceptsConfigError
+
+    cents = {0: np.array([1.0, 0.0]), 1: np.array([0.0, 1.0])}
+    values = _values(hard={"count": 1, "neighbors": 1})
+    index = values["concepts"]["tree"]["search"]["index"]
+    index.update(factory="Flat", nprobe=1, train_rows=2)
+    with pytest.raises(ConceptsConfigError, match=r"concepts.tree.search.index.factory"):
+        nearest_concepts(cents, ProbeSettings.from_values(values))
+    index["nprobe"] = 2
+    with pytest.raises(ConceptsConfigError, match=r"concepts.tree.search.index.factory"):
+        nearest_concepts(cents, ProbeSettings.from_values(values))
+    index["nprobe"] = 1
+    index["factory"] = "IVF4,Flat"
+    with pytest.raises(ConceptsConfigError, match=r"concepts.tree.search.index.factory.*train_rows"):
+        nearest_concepts(cents, ProbeSettings.from_values(values))
 
 
 def _with_cut(cents: dict[int, Any], cut: int) -> ProbeSettings:

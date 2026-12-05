@@ -60,6 +60,7 @@ OVERRIDES: list[tuple[str, Any, Callable[[StorageSettings], Any]]] = [
 POSIX_OVERRIDES: list[tuple[str, Any, Callable[[StorageSettings], Any]]] = [
     ("posix.replace_retries.max", 9, lambda s: s.posix.replace_retries_max),  # type: ignore[union-attr]
     ("posix.replace_retries.backoff_s", 0.75, lambda s: s.posix.replace_retries_backoff_s),  # type: ignore[union-attr]
+    ("posix.filesystems", ["nfs", "ntfs"], lambda s: sorted(s.posix.filesystems)),  # type: ignore[union-attr]
 ]
 
 REFUSALS: list[tuple[str, Any]] = [
@@ -88,6 +89,11 @@ REFUSALS: list[tuple[str, Any]] = [
     ("object.timeouts.read_s", "design_required"),
     ("posix.replace_retries.max", -1),
     ("posix.replace_retries.backoff_s", "design_required"),
+    ("posix.filesystems", ["ntfs", "zfs"]),  # an unknown name (decision 713)
+    ("posix.filesystems", ["NTFS"]),  # names are the profile's lower-case names, not volume labels
+    ("posix.filesystems", []),
+    ("posix.filesystems", "ntfs"),
+    ("posix.filesystems", ["ntfs", "ntfs"]),
     ("scratch.tier", "nfs"),
     ("scratch.tier", "fit_from_bench"),
     ("scratch.path", "deploy_required"),

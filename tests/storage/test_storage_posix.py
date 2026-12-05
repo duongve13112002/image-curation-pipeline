@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from curation.storage import ObjectNotFound, Storage, StorageConfigError, StorageError, shard_id_for
+from curation.storage import ObjectNotFound, Storage, StorageConfigError, StorageError, anchored, shard_id_for
 from curation.storage.base import write_bytes
 from curation.storage.pool import Counters, RetryPolicy
 from curation.storage.posix import PosixBackend, replace_with_retries
@@ -45,6 +45,25 @@ def flaky_replace(
         original(src, dst)
 
     return replace, calls
+
+
+def flaky_anchored_replace(
+    monkeypatch: pytest.MonkeyPatch, failures: int, error: type[OSError] = PermissionError
+) -> list[int]:
+    """The backend's replace (the anchored rename with `replace=True`, T-ANCHORWRITE) fails `failures` times,
+    then works. The list counts the replace calls."""
+    calls: list[int] = []
+    original = anchored.PlatformDir.rename
+
+    def rename(self: Any, name: str, destination: Any, new_name: str, *, replace: bool) -> None:
+        if replace:
+            calls.append(1)
+            if len(calls) <= failures:
+                raise error(13, "sharing violation (test double)")
+        original(self, name, destination, new_name, replace=replace)
+
+    monkeypatch.setattr(anchored.PlatformDir, "rename", rename)
+    return calls
 
 
 def test_the_replace_is_retried_a_bounded_number_of_times(
@@ -97,8 +116,7 @@ def test_the_default_retries_only_on_windows(
 ) -> None:
     settings = settings_of(override(posix_values, "posix.replace_retries.max", 4))
     backend = PosixBackend(tmp_path / "data", settings.posix, Counters(), lambda s: None)  # type: ignore[arg-type]
-    fake, calls = flaky_replace(2)
-    monkeypatch.setattr(os, "replace", fake)
+    calls = flaky_anchored_replace(monkeypatch, 2)
     if os.name == "nt":
         write_bytes(backend, "k/v", b"x")
         assert len(calls) == 3
@@ -135,6 +153,23 @@ def test_a_commit_replaces_a_state_file_that_a_reader_has_open_once_the_reader_l
         assert store.read_state(STAGE, shard) is not None
     finally:
         store.close()
+
+
+def test_remove_empty_dir_skips_a_directory_swapped_for_a_link_after_its_kind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review item 4: `kind` saw a directory, then `rmdir` met a link (`AnchorRefused`, a StorageError, not an
+    OSError). The sweep skips it as it skips a vanished directory; nothing is followed or removed. Labelled
+    double: the race is forced by `rmdir` raising the refusal its native link check raises."""
+    backend = PosixBackend(tmp_path, settings_of(storage_values(tmp_path)).posix, Counters())  # type: ignore[arg-type]
+    (tmp_path / "parent" / "empty").mkdir(parents=True)
+
+    def refused(self: anchored.AnchoredDir, name: str) -> None:
+        raise anchored.AnchorRefused(f"{name!r} is a reparse point, not a directory")
+
+    monkeypatch.setattr(anchored.PlatformDir, "rmdir", refused)
+    backend.remove_empty_dir("parent/empty")  # returns quietly
+    assert (tmp_path / "parent" / "empty").is_dir()
 
 
 def test_a_writer_that_is_aborted_or_fails_leaves_nothing_visible(tmp_path: Path) -> None:
@@ -378,8 +413,7 @@ def test_the_posix_retry_count_and_backoff_come_from_the_profile(
             sleeps.append,
             retry_permission=True,
         )
-        fake, calls = flaky_replace(99)
-        monkeypatch.setattr(os, "replace", fake)
+        calls = flaky_anchored_replace(monkeypatch, 99)
         with pytest.raises(PermissionError):
             write_bytes(backend, "k/v", b"x")
         assert len(calls) == limit + 1
@@ -403,10 +437,9 @@ def test_every_new_directory_is_synced_into_its_parent(
 ) -> None:
     """F10: after a power loss on Linux a state file must not outlive the directory entry that holds it. The sync
     itself is a no-op on Windows, so the calls are recorded here; the Linux effect is proven by the next CI run."""
-    from curation.storage import posix as posix_module
-
     synced: list[Path] = []
-    monkeypatch.setattr(posix_module, "fsync_dir", lambda directory: synced.append(directory))
+    # The backend syncs through its pinned directories (T-ANCHORWRITE); the recorded name is the synced directory.
+    monkeypatch.setattr(anchored, "_fsync_dir", lambda handle, where: synced.append(Path(where)))
     (tmp_path / "root").mkdir()
     backend = PosixBackend(tmp_path / "root", settings_of(storage_values(tmp_path)).posix, Counters())  # type: ignore[arg-type]
     with backend.open_writer("a/b/c/file.bin") as writer:

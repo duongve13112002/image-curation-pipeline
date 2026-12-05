@@ -40,7 +40,10 @@ def storage_block(root: Path) -> dict[str, Any]:
         "claim_lease_s": 3600,
         # a real wait between retries (T-P3BATCH2 item 8): Windows refuses a replace while another process holds the
         # file, and 3 retries with no wait all fall inside one such moment under load (smoke profile: 5 / 0.05)
-        "posix": {"replace_retries": {"max": 6, "backoff_s": 0.02}},
+        "posix": {  # filesystems: the example profiles' list (decision 713)
+            "replace_retries": {"max": 6, "backoff_s": 0.02},
+            "filesystems": ["ntfs", "ext4", "tmpfs", "xfs", "btrfs"],
+        },
         "scratch": {
             "tier": "node_local",
             "path": str(root / "scratch"),

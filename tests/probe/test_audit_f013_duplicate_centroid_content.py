@@ -68,7 +68,23 @@ def _duplicate_scenario(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, Any, Any,
             read_state=lambda _stg, sid: SimpleNamespace(attempt_id=f"att-{sid}"),
         ),
     )  # test double
-    monkeypatch.setattr(stage, "read_embeddings", lambda _st, ref, _dim: shards[ref.job.shard_id])
+    monkeypatch.setattr(
+        stage,
+        "read_embeddings",
+        lambda _st, ref, _dim: (shards[ref.job.shard_id][0], np.asarray(shards[ref.job.shard_id][1])),
+    )
+
+    def exact_test_neighbors(cents: Any, _probe: Any) -> dict[int, list[int]]:
+        ordinals = sorted(cents)
+        return {
+            o: sorted((v for v in ordinals if v != o), key=lambda v: -float(cents[o] @ cents[v]))[
+                : _probe.hard_neighbors
+            ]
+            for o in ordinals
+        }
+
+    monkeypatch.setattr(stage, "nearest_concepts", exact_test_neighbors)
+    monkeypatch.setattr(run, "nearest_concepts", exact_test_neighbors)
     probe = ProbeSettings.from_values(_hard_probe_values())
     return shards, members, source, store, probe
 
@@ -109,7 +125,7 @@ def test_centroids_first_shard_wins_and_empty_population(monkeypatch: pytest.Mon
 
 
 def test_old_duplicate_plan_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
-    _, members, source, store, probe = _duplicate_scenario(monkeypatch)
+    shards, members, source, store, probe = _duplicate_scenario(monkeypatch)
     monkeypatch.setattr(
         stage,
         "read_listed_table",
@@ -156,10 +172,20 @@ def test_old_duplicate_plan_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
         done=name == tables.STAGE_PLAN and shash == plan.stage_hash and digest == plan.input_digest
     )
     counts: dict[str, int] = {}
-    current_hash = tables.stage_hash(concepts.main.identity(), probe.view())
-    monkeypatch.setattr(run, "members_of", lambda *_: members)
+    current_hash = tables.stage_hash(concepts.main.identity(), probe.stage_view())
+    monkeypatch.setattr(
+        run,
+        "read_files_rows",
+        lambda _store, ref: pa.table(
+            {
+                "content_id": shards[ref.job.shard_id][0],
+                "folder": ["x", "x", "a"] if ref.job.shard_id == "z" else ["x", "b"],
+                "status": ["ok"] * len(shards[ref.job.shard_id][0]),
+            }
+        ),
+    )
     written: list[pa.Table] = []
-    monkeypatch.setattr(run, "write_plan", lambda *args: written.append(args[-1]) or "new-plan")
+    monkeypatch.setattr(run, "write_plan", lambda *args: written.append(args[-2]) or "new-plan")
     plan_node, _ = run._source_nodes(store, probe, source, 0, current_hash, {}, 2, None, counts)
     plan_node.start()
     assert counts.get("plan_written") == 1, (
@@ -209,6 +235,13 @@ def test_old_hard_negative_calibrator_is_refused() -> None:
 
     with pytest.raises(ProbeCalibratorError, match=r"centroid.*refit|refit"):
         parse_doc(old_doc, probe, model_id="model")
+
+    old_route_doc = copy.deepcopy(old_doc)
+    old_route_doc["probe"]["hard_negatives"]["centroid_revision"] = 2
+    old_route_doc["probe"]["hard_negatives"]["search"]["method"] = "faiss"
+    old_route_doc["sha256"] = router_artifact.body_sha256(old_route_doc)
+    with pytest.raises(ProbeCalibratorError, match="refit"):
+        parse_doc(old_route_doc, probe, model_id="model")
 
     new_doc = build_doc(1.0, 0.0, model_id="model", probe=probe, evidence={"run_id": "fixture"})
     assert parse_doc(new_doc, probe, model_id="model").p(0) == 0.5

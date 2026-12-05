@@ -1999,16 +1999,56 @@ def _paths(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
     writes: list[tuple[str, Path]] = []
     for use in ctx.path_uses:
         message: str | None
-        if use.kind == "project_dir":
+        if use.kind in ("project_dir", "project_dir_write"):
             message = P.check_project_dir(root, use.text)
+            if message is None and use.kind == "project_dir_write":
+                writes.append((use.path, P.resolve_location(root, use.text)))
         elif use.kind == "data_path":
             message = P.check_data_path(root, use.text)
             if message is None:
                 writes.append((use.path, P.resolve_location(root, use.text)))
         elif use.kind == "secret_path":
             message = P.check_secret_path(root, use.text)
-        elif use.kind == "relative":
+        elif use.kind in ("relative", "relative_write"):
             message = P.check_relative(root, use.text)
+            if message is None and use.kind == "relative_write":
+                writes.append((use.path, P.resolve_location(root, use.text)))
+        elif use.kind == "data_relative_write":
+            data_root = g(v, "storage.data_root")
+            base = (
+                P.resolve_location(root, data_root)
+                if isinstance(data_root, str) and P.uri_parts(data_root) is None
+                else root
+            )
+            message = P.check_relative(base, use.text)
+            if message is None and isinstance(data_root, str) and P.uri_parts(data_root) is None:
+                writes.append((use.path, P.resolve_location(base, use.text)))
+        elif use.kind.startswith("component_write:"):
+            message = None
+            parent = g(v, use.kind.removeprefix("component_write:"))
+            if isinstance(parent, str):
+                parent_path = P.resolve_location(root, parent)
+                child = fspath.resolve(parent_path / use.text)
+                if child == parent_path or not fspath.is_under(child, parent_path):
+                    message = "resolves outside its configured parent"
+                else:
+                    writes.append((use.path, child))
+        elif use.kind == "model_file":
+            message = None
+            model_id = use.path.removeprefix("models.").split(".files[", 1)[0]
+            models = v.get("models")
+            model = models.get(model_id) if isinstance(models, dict) else None
+            models_dir = g(v, "paths.models_dir")
+            if isinstance(model, dict) and isinstance(models_dir, str):
+                custom = model.get("path")
+                base = P.resolve_location(root, custom if isinstance(custom, str) else models_dir)
+                parent = base if isinstance(custom, str) else fspath.resolve(base / model_id)
+                if not fspath.is_under(parent, base):
+                    message = "model folder resolves outside paths.models_dir"
+                else:
+                    message = P.check_relative(parent, use.text)
+                    if message is None and custom is None:
+                        writes.append((use.path, P.resolve_location(parent, use.text)))
         elif backend in STORAGE_BACKENDS:
             message = _check_location(use.kind, use.text, str(backend), root)
             if message is None and P.uri_parts(use.text) is None:
@@ -2020,12 +2060,12 @@ def _paths(v: dict[str, Any], ctx: Ctx, root: Path) -> None:
             ctx.error("path", use.path, use.mark, message)
     for wpath, wloc in writes:
         for ipath, iloc in inputs:
-            if P.is_under(wloc, iloc):
+            if fspath.is_nested(wloc, iloc):
                 ctx.error(
                     "path",
                     wpath,
                     ctx.marks.get(wpath),
-                    f"is a writable location inside the read-only input root {ipath} (inputs are never written)",
+                    f"is a writable location overlapping the read-only input root {ipath} (inputs are never written)",
                 )
 
 

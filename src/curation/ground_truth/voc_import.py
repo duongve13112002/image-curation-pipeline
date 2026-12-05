@@ -163,8 +163,10 @@ def protected_roots(values: Mapping[str, Any]) -> tuple[tuple[str, str], ...]:
         out.append(("ground_truth.gold_source.root", gold["root"]))
     sources = values.get("input", {}).get("sources")
     for n, item in enumerate(sources if isinstance(sources, (list, tuple)) else ()):
-        if isinstance(item, Mapping) and isinstance(item.get("root"), str):
-            out.append((f"input.sources[{n}].root", item["root"]))
+        if isinstance(item, Mapping):
+            for key in ("root", "info_root"):
+                if isinstance(item.get(key), str):
+                    out.append((f"input.sources[{n}].{key}", item[key]))
     return tuple(out)
 
 
@@ -480,14 +482,24 @@ def import_voc(s: VocImportSettings, project_root: Path) -> dict[str, Any]:
         raise GroundTruthConfigError(
             "ground_truth.voc_import: source_root and target_root must not contain each other"
         )
-    for key, configured in s.protected:
+    sidecar = _inside(root, s.labels_file, "ground_truth.voc_import.labels_file")
+    sidecar_part = sidecar.with_name(sidecar.name + ".part")
+    for key, configured in (("ground_truth.voc_import.source_root", str(source)), *s.protected):
         held = resolve(Path(configured) if Path(configured).is_absolute() else root / configured)
         if is_nested(target, held):
             raise GroundTruthConfigError(
                 f"ground_truth.voc_import.target_root {target} and {key} {held} contain each other: the import writes only "
                 "to its own folder, never into the user's gold or an input root (read only, R-007)"
             )
-    sidecar = _inside(root, s.labels_file, "ground_truth.voc_import.labels_file")
+        for destination in (sidecar, resolve(sidecar_part)):
+            if is_nested(destination, held):
+                raise GroundTruthConfigError(
+                    f"ground_truth.voc_import.labels_file overlaps read-only {key} {held}"
+                )
+    if not is_under(resolve(sidecar_part), sidecar.parent):
+        raise GroundTruthConfigError(
+            "ground_truth.voc_import.labels_file temporary file resolves outside its directory"
+        )
     if is_nested(target, sidecar):
         raise GroundTruthConfigError("ground_truth.voc_import.labels_file must not lie inside target_root")
     images = _inside(source, s.images_dir, "ground_truth.voc_import.images_dir")
@@ -518,11 +530,15 @@ def import_voc(s: VocImportSettings, project_root: Path) -> dict[str, Any]:
             for folder in sorted(selection.folders)
             for image in selection.folders[folder]
         ]
-        for _, dest in plan:
-            _safe_destination(dest, target)
-            _safe_destination(dest.with_name(dest.name + ".part"), target)
-        for folder in selection.folders:
-            _safe_destination(target / folder / s.text_name, target)
+        destinations = [d for _, d in plan] + [target / f / s.text_name for f in selection.folders]
+        destinations += [d.with_name(d.name + ".part") for _, d in plan]
+        for destination in destinations:
+            if not is_under(resolve(destination), target):
+                raise GroundTruthConfigError(
+                    f"import destination {destination} is a link or resolves outside target_root"
+                )
+        for destination in destinations:
+            _safe_destination(destination, target)
         wanted = {resolve(d) for _, d in plan} | {
             resolve(target / f / s.text_name) for f in selection.folders
         }
@@ -572,7 +588,7 @@ def import_voc(s: VocImportSettings, project_root: Path) -> dict[str, Any]:
         buf = io.BytesIO()
         pq.write_table(table, buf)
         sidecar.parent.mkdir(parents=True, exist_ok=True)
-        part = sidecar.with_name(sidecar.name + ".part")
+        part = sidecar_part
         part.write_bytes(buf.getvalue())
         os.replace(part, sidecar)
     multi = {

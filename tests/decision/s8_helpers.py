@@ -56,7 +56,7 @@ def values() -> dict[str, Any]:
             "uncertain_action": {k: "review" for k in DOUBT_KINDS},
             "reject_min_judges": 2,  # decision 375: the floor; the override tests raise it
             "user_reject_final": True,  # decision 387: the profile example value; the key-off tests set false
-            "run": {"workers": 2},
+            "run": {"workers": 2, "cluster_index_max_bytes": 1000000},
             "probe": decision_probe_values(),  # T-032: inert
         },
         "router": {

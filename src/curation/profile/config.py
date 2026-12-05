@@ -101,6 +101,13 @@ def hashed_values(values: Mapping[str, Any]) -> Mapping[str, Any]:
     artifact-bound: `gpu_pass.schedule.mode: eager` is the behaviour every root had before the key existed, so the block
     is left out and an eager profile keeps its `config_hash`, stage views and stage hash inputs byte for byte (no stage
     of an existing root reruns, no paid call is repeated). Any other mode is hashed like every key."""
+    values = _without_all(
+        values,
+        [
+            ("concepts", "probe", "population_cache_max_bytes"),
+            ("decision", "run", "cluster_index_max_bytes"),
+        ],
+    )
     values = _probe_hashed(values)
     kinds = _at(values, REQUEST_KINDS_PATH)
     if (

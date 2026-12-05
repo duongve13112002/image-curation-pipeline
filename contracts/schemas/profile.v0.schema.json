@@ -457,7 +457,7 @@
         "posix": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["replace_retries"],
+          "required": ["replace_retries", "filesystems"],
           "properties": {
             "replace_retries": {
               "type": "object",
@@ -467,6 +467,12 @@
                 "max": {"anyOf": [{"type": "integer", "minimum": 0}, {"enum": ["design_required"]}]},
                 "backoff_s": {"anyOf": [{"type": "number", "minimum": 0}, {"enum": ["design_required"]}]}
               }
+            },
+            "filesystems": {
+              "type": "array",
+              "items": {"enum": ["ntfs", "ext4", "tmpfs", "xfs", "btrfs", "nfs", "smb", "overlayfs"]},
+              "minItems": 1,
+              "uniqueItems": true
             }
           }
         },
@@ -974,6 +980,7 @@
             "enabled",
             "compute",
             "cpu_processes",
+            "population_cache_max_bytes",
             "precision",
             "folds",
             "min_positives",
@@ -990,6 +997,7 @@
             "enabled": {"type": "boolean"},
             "compute": {"enum": ["gpu", "cpu"]},
             "cpu_processes": {"type": "integer", "minimum": 1},
+            "population_cache_max_bytes": {"type": "integer", "minimum": 1},
             "precision": {"enum": ["float32", "float64"]},
             "folds": {"type": "integer", "minimum": 2},
             "min_positives": {"type": "integer", "minimum": 1},
@@ -2087,8 +2095,11 @@
         "run": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["workers"],
-          "properties": {"workers": {"type": "integer", "minimum": 1}}
+          "required": ["workers", "cluster_index_max_bytes"],
+          "properties": {
+            "workers": {"type": "integer", "minimum": 1},
+            "cluster_index_max_bytes": {"type": "integer", "minimum": 1}
+          }
         }
       }
     },

@@ -43,7 +43,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Any
 
-from curation import teardown
+from curation import fspath, teardown
 
 from .errors import QuotaError, StorageConfigError, StorageError
 from .keys import WINDOWS_MAX_PATH_CHARS
@@ -201,6 +201,10 @@ class ScratchCache:
         self._clock = clock
         self.cache_dir = root / "cache"
         self.staging_dir = root / "staging"
+        self._clock_path = root / ".clock"
+        for directory in (self.cache_dir, self.staging_dir, self._clock_path):
+            if not fspath.is_under(fspath.resolve(directory), fspath.resolve(root)):
+                raise StorageConfigError(f"scratch directory {directory} resolves outside its scratch root")
         if IS_WINDOWS and len(str(self.cache_dir)) + 1 + LONGEST_NAME_CHARS > WINDOWS_MAX_PATH_CHARS:
             raise StorageConfigError(
                 f"storage.scratch.path {str(root)[:60]!r}... is too long: its longest file name would pass "
@@ -209,7 +213,6 @@ class ScratchCache:
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.staging_dir.mkdir(parents=True, exist_ok=True)
         self.limit_bytes = round(settings.max_gb * GIB)
-        self._clock_path = root / ".clock"
 
     # ---- time and size ---------------------------------------------------------------------------------
     def now(self) -> float:

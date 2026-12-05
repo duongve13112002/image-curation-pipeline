@@ -3,19 +3,45 @@
 from __future__ import annotations
 
 import json
-import os
+import subprocess
+import sys
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 
 from curation.storage import CapabilityError, Storage, shard_id_for
+from curation.storage import probe as storage_probe
 from curation.storage.object_store import ObjectBackend
+from curation.storage.posix import PosixBackend
 from curation.storage.probe import record_key
 from storage_helpers import Children, override, settings_of, storage_values
 
 OBJECT_ALL = {"range_get", "multipart_copy", "list_v2", "read_after_write", "server_side_copy"}
 POSIX_ALL = {"atomic_replace", "append", "random_write"}
+
+
+def test_posix_probe_refuses_run_junction(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path / "data"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    parent = root / "registry" / "probes"
+    parent.mkdir(parents=True)
+    link = parent / "run-other"
+    if sys.platform == "win32":
+        subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link), str(outside)], check=True, capture_output=True
+        )
+    else:
+        link.symlink_to(outside, target_is_directory=True)
+    monkeypatch.setattr(storage_probe, "_cleanup", lambda *args: None)
+    caps = storage_probe.probe_posix(
+        cast(PosixBackend, SimpleNamespace(root=root)), "run-other", "process-other"
+    )
+    assert caps["append"].status == caps["random_write"].status == "unsupported"
+    assert not list(outside.iterdir())
 
 
 def statuses(store: Storage) -> dict[str, str]:
@@ -137,11 +163,17 @@ def test_a_failed_probe_is_recorded_with_its_reason_and_stops_only_its_callers(
 def test_a_posix_directory_without_atomic_replace_stops_the_commit(
     root: Path, posix_values: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def refuse(src: Any, dst: Any) -> None:
-        raise OSError("replace is not supported here (test double)")
+    from curation.storage import anchored
+
+    original = anchored.PlatformDir.rename
+
+    def refuse(self: Any, name: str, destination: Any, new_name: str, *, replace: bool) -> None:
+        if replace:  # the backend's replace is the anchored rename with replace=True (T-ANCHORWRITE)
+            raise OSError("replace is not supported here (test double)")
+        original(self, name, destination, new_name, replace=replace)
 
     with monkeypatch.context() as patch:
-        patch.setattr(os, "replace", refuse)
+        patch.setattr(anchored.PlatformDir, "rename", refuse)
         store = Storage.open(settings_of(posix_values), root, "run-nr", sleep=lambda s: None)
     try:
         assert store.capabilities.status("atomic_replace").status == "unsupported"

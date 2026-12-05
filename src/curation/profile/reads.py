@@ -358,6 +358,7 @@ READ_RULES: tuple[ReadRule, ...] = (
     ),  # decision 375: a review reject needs this many independent judges
     ReadRule("decision.user_reject_final", ("S8",)),  # decision 387: the user's own review reject is final
     ReadRule("decision.run.workers", ("S8",)),
+    ReadRule("decision.run.cluster_index_max_bytes", ("S8",)),
     ReadRule("decision.uncertain_action.**", ("S8",)),  # T-NOREVIEW (decision 291)
     # T-032 (decision 461): uses B and C; a `fit_from_gt` sentinel is inert, so `decide` tolerates it
     ReadRule("decision.probe.**", ("S8",), tolerant_in=("decide",)),
@@ -669,8 +670,15 @@ def stage_view(values: Mapping[str, Any], stage: str) -> dict[str, Any]:
     return {
         path: leaf
         for path, leaf in _hash_leaves(values)
-        if stage in readers(path, values) and not (stage == "S8" and path == "decision.run.workers")
+        if stage in readers(path, values)
+        and not (stage == "S8" and path in {"decision.run.workers", "decision.run.cluster_index_max_bytes"})
+        and path != "concepts.probe.population_cache_max_bytes"
+        # decision 713: the filesystem allowlist only admits or refuses a write location; no artifact changes with it
+        and not path.startswith(FILESYSTEM_ALLOWLIST + "[")
     }
+
+
+FILESYSTEM_ALLOWLIST = "storage.posix.filesystems"  # protocol-bound: profile key name (leaves are `<key>[i]`)
 
 
 def stage_views(values: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
@@ -678,7 +686,11 @@ def stage_views(values: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {stage: {} for stage in ALL_STAGES}
     for path, leaf in _hash_leaves(values):
         for stage in readers(path, values):
-            if stage == "S8" and path == "decision.run.workers":
+            if stage == "S8" and path in {"decision.run.workers", "decision.run.cluster_index_max_bytes"}:
+                continue
+            if path == "concepts.probe.population_cache_max_bytes" or path.startswith(
+                FILESYSTEM_ALLOWLIST + "["
+            ):
                 continue
             out.setdefault(stage, {})[path] = leaf
     return out

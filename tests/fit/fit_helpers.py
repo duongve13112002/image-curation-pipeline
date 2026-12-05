@@ -136,7 +136,10 @@ def fit_storage_values(root: Path) -> dict[str, Any]:
         "capabilities": "probed_at_start",
         "map_timeout_s": 30,
         "claim_lease_s": 3600,
-        "posix": {"replace_retries": {"max": 6, "backoff_s": 0.02}},  # item 8 values
+        "posix": {  # item 8 values; filesystems: the example profiles' list (decision 713)
+            "replace_retries": {"max": 6, "backoff_s": 0.02},
+            "filesystems": ["ntfs", "ext4", "tmpfs", "xfs", "btrfs"],
+        },
         "scratch": {
             "tier": "node_local",
             "path": str(root / "scratch"),

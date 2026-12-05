@@ -450,3 +450,26 @@ def test_an_info_folder_that_cannot_be_created_is_refused_with_its_reason_never_
     reason = rep.reasons["main/x/info.txt"]
     assert "EACCES" in reason and "info folder cannot be created" in reason
     assert not (rig.p.root / "info/x").exists()
+
+
+@pytest.mark.parametrize("info_root", [None, "info"])
+def test_in_place_refuses_parent_and_external_junction(rig: Rig, info_root: str | None) -> None:
+    rig.run()
+    settings, _ = rig.parts(output="in_place")
+    source = dataclasses.replace(settings.sources[0], info_root=info_root)
+    base = rig.p.root / (info_root or "in")
+    base.mkdir(exist_ok=True)
+    outside = rig.p.root / "outside"
+    outside.mkdir()
+    link = base / "redirect"
+    if os.name == "nt":
+        import _winapi
+
+        _winapi.CreateJunction(str(outside), str(link))
+    else:
+        link.symlink_to(outside, target_is_directory=True)
+    for folder in ("../outside", "redirect"):
+        rep = ctxmod.ExportReport("in_place")
+        ctxmod._write_in_place(rig.p.store, settings, source, folder, b"raw", rep, folder)
+        assert rep.refused == [folder] and not rep.written
+    assert not list(outside.iterdir())

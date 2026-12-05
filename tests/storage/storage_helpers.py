@@ -21,6 +21,9 @@ from curation.storage import Storage, StorageSettings
 from curation.storage.base import AtomicWriter, ObjectInfo, Page, StorageBackend
 from curation.storage.settings import ScratchSettings
 
+# test-only: the accepted filesystems of the example profiles (decision 713), so a test root on the dev machine
+# (NTFS) and on CI (ext4 or tmpfs) is writable
+EXAMPLE_FILESYSTEMS = ("ntfs", "ext4", "tmpfs", "xfs", "btrfs")
 KEY_FILE = ".secrets/object-store.json"  # inside the temporary project root of a test, never the real one
 
 
@@ -45,7 +48,7 @@ def storage_values(
             "request_retries": {"max": 2, "backoff_s": 0.0},
             "timeouts": {"connect_s": 5, "read_s": 30},
         },
-        "posix": {"replace_retries": {"max": 3, "backoff_s": 0.0}},
+        "posix": {"replace_retries": {"max": 3, "backoff_s": 0.0}, "filesystems": list(EXAMPLE_FILESYSTEMS)},
         "scratch": {
             "tier": "node_local",
             "path": str(root / "scratch"),

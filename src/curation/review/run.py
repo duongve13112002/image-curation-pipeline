@@ -50,6 +50,7 @@ from curation.decision.tags import TagBook
 from curation.profile.families import warn_unmapped
 from curation.review_paths import DISPATCH, VERDICT_STEM
 from curation.storage import Storage
+from curation.storage.keys import local_path
 
 from .agent_settings import PLACEHOLDERS, AgentSettings, ProviderSettings
 from .answer import AnswerError, check_stderr, checked_table, judge_rows, pick, validator_for
@@ -617,7 +618,7 @@ class _Runner(ABC):
         token = secrets.token_hex(
             SCRATCH_TOKEN_BYTES
         )  # makes the folder name new: nothing earlier can own it
-        job = self.ags.work_dir / self.run_id / f"{n}-{k}-{token}"
+        job = local_path(self.ags.work_dir, self.run_id) / f"{n}-{k}-{token}"
         started = {
             "record_version": RECORD_VERSION,
             "provider": p.name,

@@ -12,10 +12,11 @@ from curation.storage.object_store import ObjectBackend
 from curation.storage.pool import Counters
 from curation.storage.posix import PosixBackend
 from curation.storage.settings import PosixSettings
+from storage_helpers import EXAMPLE_FILESYSTEMS
 
 
 def test_create_if_absent_has_one_winner(tmp_path: Path) -> None:
-    backend = PosixBackend(tmp_path, PosixSettings(0, 0.0), Counters())
+    backend = PosixBackend(tmp_path, PosixSettings(0, 0.0, frozenset(EXAMPLE_FILESYSTEMS)), Counters())
     barrier = Barrier(2)
 
     def reserve() -> bool:
@@ -31,19 +32,24 @@ def test_create_if_absent_has_one_winner(tmp_path: Path) -> None:
 def test_interrupted_publication_leaves_no_partial_claim(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    backend = PosixBackend(tmp_path, PosixSettings(0, 0.0), Counters())
-    original = __import__("os").link
+    from curation.storage import anchored
 
-    def interrupt(src: Any, dst: Any) -> None:
-        assert Path(src).read_bytes() == b"complete"
-        assert not Path(dst).exists()
+    backend = PosixBackend(tmp_path, PosixSettings(0, 0.0, frozenset(EXAMPLE_FILESYSTEMS)), Counters())
+    original = anchored.PlatformDir.rename
+    folder = tmp_path / "registry" / "confirm"
+
+    # The publication is the anchored no-replace rename (T-ANCHORWRITE); interrupt it just before it acts.
+    def interrupt(self: Any, src: str, destination: Any, dst: str, *, replace: bool) -> None:
+        assert not replace
+        assert (folder / src).read_bytes() == b"complete"
+        assert not (folder / dst).exists()
         raise OSError("injected before publication")
 
-    monkeypatch.setattr("curation.storage.posix.os.link", interrupt)
+    monkeypatch.setattr(anchored.PlatformDir, "rename", interrupt)
     with pytest.raises(OSError, match="injected"):
         backend.create_if_absent("registry/confirm/request", b"complete")
     assert not (tmp_path / "registry" / "confirm" / "request").exists()
-    monkeypatch.setattr("curation.storage.posix.os.link", original)
+    monkeypatch.setattr(anchored.PlatformDir, "rename", original)
     assert backend.create_if_absent("registry/confirm/request", b"complete")
 
 

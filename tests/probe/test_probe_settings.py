@@ -19,6 +19,7 @@ STAGE_KEYS: dict[str, tuple[Any, str, list[Any]]] = {
     "enabled": (True, "enabled", [1, "yes", None]),
     "compute": ("gpu", "compute", ["tpu", 0, None]),
     "cpu_processes": (3, "cpu_processes", [0, 1.5, True]),
+    "population_cache_max_bytes": (2000000, "population_cache_max_bytes", [0, True]),
     "precision": ("float32", "precision", ["float16", None]),
     "folds": (7, "folds", [1, 0, "5"]),
     "min_positives": (4, "min_positives", [0, -1]),
@@ -76,7 +77,14 @@ def test_a_missing_block_is_refused() -> None:
 
 def test_view_holds_results_only() -> None:
     base = ProbeSettings.from_values(_values()).view()
-    for key in ("compute", "cpu_processes", "concept_block", "enabled", "calibrator_artifact"):
+    for key in (
+        "compute",
+        "cpu_processes",
+        "population_cache_max_bytes",
+        "concept_block",
+        "enabled",
+        "calibrator_artifact",
+    ):
         assert ProbeSettings.from_values(_values(**{key: STAGE_KEYS[key][0]})).view() == base
     for key in (
         "precision",

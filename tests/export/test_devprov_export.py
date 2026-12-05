@@ -112,6 +112,28 @@ def test_production_export_refuses_smoke_profile_decisions(root: Path) -> None:
         run_export(store, prod_settings, different_profile, inputs, run_id="production")
 
 
+def test_production_export_resumes_decisions_after_budget_only_changes(root: Path) -> None:
+    import hashlib
+
+    from curation.profile.config import canonical_bytes, hashed_values
+
+    def digest(probe_budget: int, decision_budget: int) -> str:
+        values = {
+            "concepts": {"probe": {"enabled": True, "population_cache_max_bytes": probe_budget}},
+            "decision": {"run": {"cluster_index_max_bytes": decision_budget}},
+        }
+        return "sha256:" + hashlib.sha256(canonical_bytes(hashed_values(values))).hexdigest()
+
+    before, after = digest(1000, 2000), digest(1001, 2001)
+    store, inputs = open_store(root), world()
+    inputs.vlm = [dict(row, warnings=[]) for row in inputs.vlm]
+    assert run_decisions(store, replace(S8, config_hash=before), inputs, run_id="old").status == "done"
+    production = _values(None)
+    production["purpose"] = "production"
+    settings = ExportSettings.from_values(production, config_hash=after)
+    assert run_export(store, settings, replace(S8, config_hash=after), inputs, run_id="new").status == "done"
+
+
 def test_production_export_refuses_mixed_profile_rows_in_one_shard(
     root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

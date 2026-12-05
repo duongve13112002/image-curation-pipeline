@@ -70,7 +70,11 @@ def confirm_verified(*args: Any, **kwargs: Any) -> dict[str, Any]:
 
     kwargs.setdefault("cal", UNCORRECTED)
     f = args[1]
-    backend = PosixBackend(f.project_root / "test-reservations", PosixSettings(0, 0.0), Counters())
+    backend = PosixBackend(
+        f.project_root / "test-reservations",
+        PosixSettings(0, 0.0, frozenset({"ntfs", "ext4", "tmpfs", "xfs", "btrfs"})),
+        Counters(),
+    )
     kwargs["store"] = SimpleNamespace(backend=backend)
 
     def request_ids(*args: Any, **options: Any) -> list[str]:
@@ -648,7 +652,11 @@ def test_second_cli_read_is_refused_before_loading_changed_rows(
                                interval_method="wilson", confidence=0.95)  # fmt: skip
     monkeypatch.setattr(CalSettings, "from_config", lambda *a, **k: settings)
     monkeypatch.setattr(StorageSettings, "from_config", lambda *a, **k: object())
-    backend = PosixBackend(tmp_path / "test-reservations", PosixSettings(0, 0.0), Counters())
+    backend = PosixBackend(
+        tmp_path / "test-reservations",
+        PosixSettings(0, 0.0, frozenset({"ntfs", "ext4", "tmpfs", "xfs", "btrfs"})),
+        Counters(),
+    )
     monkeypatch.setattr(Storage, "open", lambda *a, **k: SimpleNamespace(backend=backend, close=lambda: None))
 
     def request_ids(*args: Any, **options: Any) -> list[str]:

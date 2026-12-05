@@ -409,7 +409,9 @@ def main(argv: list[str] | None = None) -> int:
         target_probe = destination_probe(config, target, probe)
     cal = CalSettings.from_config(config, router=True, vlm=False)
     budget = values["fit"]["false_flag_budget"]["probe_doubt"]
-    report_root = root / values["fit"]["report_root"] / args.run_id
+    from .evidence import report_dir
+
+    report_root = report_dir(root, values["fit"]["report_root"], args.run_id)
     # RV1-05: snapshot immutable label bytes once so parsing and hashing never observe different files
     labels_bytes = Path(args.labels).read_bytes()
     labels_sha256 = "sha256:" + hashlib.sha256(labels_bytes).hexdigest()

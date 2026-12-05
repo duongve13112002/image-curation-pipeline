@@ -275,6 +275,9 @@ def main(argv: list[str] | None = None) -> int:
     root = Path.cwd()
     config = load_profile(args.profile, project_root=root)
     values = thaw(config.values)
+    from .evidence import report_dir
+
+    out = report_dir(root, values["fit"]["report_root"], args.run_id)
     if values["fit"]["probe_confirm"]["rule"] != "false_clear":
         raise SystemExit("fit.probe_confirm.rule is not false_clear: C is fitted by curation.fit.probe")
     stage = ProbeSettings.from_config(config)
@@ -334,7 +337,6 @@ def main(argv: list[str] | None = None) -> int:
     }
     from . import evidence as evidence_mod
 
-    out = root / values["fit"]["report_root"] / args.run_id
     out.mkdir(parents=True, exist_ok=True)
     fit_path = out / "probe_confirm_fit.json"
     overlay_path = out / "probe_confirm_overlay.yaml"
