@@ -84,6 +84,23 @@ def test_the_spool_holds_every_operation_and_is_removed_when_not_published(root:
     assert not plan.path.exists()
 
 
+def test_table_closes_its_reader_before_discard(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    plan = build_plan(apply_settings(root), _current(3))
+    original = pq.ParquetFile
+    readers: list[Any] = []
+
+    def tracked(*args: Any, **kwargs: Any) -> Any:
+        reader = original(*args, **kwargs)
+        readers.append(reader)
+        return reader
+
+    monkeypatch.setattr(pq, "ParquetFile", tracked)
+    table = plan.table()
+    assert len(readers) == 1 and readers[0].closed
+    plan.discard()
+    assert table.num_rows == 3 and not plan.path.exists()
+
+
 def _plan_of(root: Path, rows: list[dict[str, object]]) -> Plan:
     current = CurrentExport(
         latest={"attempt_id": "a"},

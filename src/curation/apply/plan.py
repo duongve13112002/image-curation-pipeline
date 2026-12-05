@@ -122,7 +122,8 @@ class Plan:
         return [op for chunk in self.batches(self.settings.chunk_ops) for op in chunk]
 
     def table(self) -> pa.Table:
-        return pq.read_table(native(self.path))
+        with pq.ParquetFile(native(self.path)) as reader:
+            return reader.read()
 
     def publish(self, target: Path) -> None:
         """Make the spool durable and move it onto `target` (the journal's plan file) in one rename."""
