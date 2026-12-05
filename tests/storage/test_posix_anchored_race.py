@@ -19,7 +19,7 @@ import sys
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import ModuleType
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -38,7 +38,7 @@ def make_dir_link(link: Path, target: Path) -> None:
     if WINDOWS:
         import _winapi
 
-        _winapi.CreateJunction(str(target), str(link))
+        cast(Any, _winapi).CreateJunction(str(target), str(link))  # Windows-only API
     else:
         os.symlink(target, link, target_is_directory=True)
 
@@ -164,7 +164,7 @@ def test_swap_after_path_check_never_reaches_outside(
         path = checked(*args, **kwargs)
         if not swapped and str(args[1]).startswith("parent/"):
             swapped.append(_swap(root, outside, links))
-        return path
+        return cast(Path, path)
 
     monkeypatch.setattr(posix, "local_path", check_then_swap)
     refused: BaseException | None = None

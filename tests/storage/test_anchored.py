@@ -7,11 +7,13 @@ import os
 import sys
 from collections.abc import Iterator, Sequence
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 
 from curation.storage import anchored
 from curation.storage.anchored import AnchorRefused
+from curation.storage.errors import StorageError
 
 WINDOWS = sys.platform == "win32"
 EXAMPLE_FILESYSTEMS = ("ntfs", "ext4", "tmpfs", "xfs", "btrfs")  # test-only: the example profiles' list
@@ -32,7 +34,7 @@ def make_dir_link(link: Path, target: Path) -> None:
     if WINDOWS:
         import _winapi
 
-        _winapi.CreateJunction(str(target), str(link))
+        cast(Any, _winapi).CreateJunction(str(target), str(link))  # Windows-only API
     else:
         os.symlink(target, link, target_is_directory=True)
 
@@ -184,9 +186,9 @@ def test_closed_anchor_refuses_use(tree: tuple[Path, Path, list[Path]]) -> None:
     d = pin_example(root)
     d.close()
     d.close()  # idempotent
-    with pytest.raises(anchored.StorageError, match="closed"):
+    with pytest.raises(StorageError, match="closed"):
         d.create_file("x")
-    with pytest.raises(anchored.StorageError, match="closed"):
+    with pytest.raises(StorageError, match="closed"):
         d.fsync()
 
 
@@ -222,18 +224,20 @@ def test_prior_delete_handle_refuses_the_pin(tree: tuple[Path, Path, list[Path]]
 
     root, _, _ = tree
     (root / "parent").mkdir()
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel = cast(Any, ctypes).WinDLL("kernel32", use_last_error=True)  # Windows-only API
     kernel.CreateFileW.argtypes = [ctypes.c_wchar_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_void_p]
     kernel.CreateFileW.argtypes += [ctypes.c_ulong, ctypes.c_ulong, ctypes.c_void_p]
     kernel.CreateFileW.restype = ctypes.c_void_p
     kernel.CloseHandle.argtypes = [ctypes.c_void_p]
     # DELETE access, share all, backup semantics (a directory) and no reparse processing.
     prior = kernel.CreateFileW(str(root / "parent"), 0x10000, 7, None, 3, 0x02200000, None)
-    assert prior not in (None, ctypes.c_void_p(-1).value), ctypes.get_last_error()
+    assert prior not in (None, ctypes.c_void_p(-1).value), cast(
+        Any, ctypes
+    ).get_last_error()  # Windows-only API
     try:
         with pytest.raises(PermissionError) as caught:
             pin_example(root, ["parent"])
-        assert caught.value.winerror == 32
+        assert cast(Any, caught.value).winerror == 32  # `winerror` exists on Windows only
     finally:
         assert kernel.CloseHandle(prior)
     pin_example(root, ["parent"]).close()
