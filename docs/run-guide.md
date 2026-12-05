@@ -228,3 +228,5 @@ Production fit evidence binds the non-fitted inputs of both the fit profile and 
 | 4 | no failure, but a `not_run` is present: a stage or a filter without its fitted value, or a stop for budget; the output says why |
 
 A failure outranks `not_run`. `fit` is passed through unchanged: its exit 0 stays 0 (a `not_run` experiment is one of its own result lines) and its refusal (2) is reported as 1.
+
+For the apply script, set the required `apply.spool_unlink_timeout_s` to a positive number of seconds. This bounds retries per unpublished spool when Windows reports a sharing violation; exhaustion reports the path and budget, while other errors fail immediately. The example profile uses 10 seconds.

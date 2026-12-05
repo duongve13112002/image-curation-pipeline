@@ -102,6 +102,8 @@ S3 skips them (no concepts), S6 writes band `general_only`, S7 is not called, S8
 
 Quarantine maps each source identifier and relative-path component with `safe_name`; the journal records the original source path for undo. Before executing a new plan, earlier journals are reconciled and unresolved recovery causes refusal. POSIX publication refuses filesystems without hard links rather than replacing a placeholder ([N228](note/N228-no-replace-publication.md)).
 
+Removing an unpublished plan spool, including the startup sweep, retries Windows sharing violations for at most `apply.spool_unlink_timeout_s` per file. After that budget the original error is raised with the path and budget; other errors propagate immediately. The required value is positive finite seconds (the example uses 10).
+
 If recovery reports a kept tomb because its original source path is occupied, later `--execute` runs refuse until the conflict is resolved. Inspect the reported tomb and source paths and preserve whichever files are needed; manually move the occupying file to a safe location so the original source path is free, then rerun to let recovery restore the tomb. Do not delete the tomb merely to clear the refusal.
 
 On POSIX, removal uses a journalled, private capture directory beside the source so the source and capture share a filesystem. After linking the tomb, apply renames the source into that directory and compares its inode with the tomb before unlinking the captured name. A different file is restored without replacement or kept at its recorded capture path, with a conflict; recovery handles captures before tombs. The directory is created by the attempt and removed when empty.

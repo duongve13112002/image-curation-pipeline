@@ -336,7 +336,7 @@ def _pending_chunks(
 def _planned(settings: ApplySettings, current: CurrentExport) -> Iterator[Plan]:
     """Plan under the journal lock (AF24-C5): the lock admits one planner, so every spool found now was left by a
     killed one and is swept first; this plan's spool is removed on every exit unless it became the plan file."""
-    sweep_spools(settings.journal)
+    sweep_spools(settings.journal, settings.spool_unlink_timeout_s)
     plan = build_plan(settings, current)
     try:
         yield plan

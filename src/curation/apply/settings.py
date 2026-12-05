@@ -38,6 +38,7 @@ _KEYS = frozenset(
         "unsafe_char_replacement",
         "chunk_ops",
         "teardown_timeout_s",
+        "spool_unlink_timeout_s",
     }
 )
 
@@ -62,6 +63,7 @@ class ApplySettings:
     replacement: str
     chunk_ops: int
     teardown_timeout_s: float  # after a stop, running chunks get this long before the process ends (drive.py)
+    spool_unlink_timeout_s: float
     untagged_folder: str
     retry_limit: int
     sources: tuple[SourceRoot, ...]
@@ -133,6 +135,11 @@ class ApplySettings:
             raise ApplyConfigError(
                 f"apply.teardown_timeout_s must be a finite number of seconds > 0, got {budget!r}"
             )
+        spool_budget = _get(block, "apply", "spool_unlink_timeout_s")
+        if not _is_number(spool_budget) or not 0 < spool_budget < math.inf:
+            raise ApplyConfigError(
+                f"apply.spool_unlink_timeout_s must be a finite number of seconds > 0, got {spool_budget!r}"
+            )
         replacement = _get(block, "apply", "unsafe_char_replacement")
         if not isinstance(replacement, str) or not is_safe_replacement(replacement):
             raise ApplyConfigError(
@@ -166,6 +173,7 @@ class ApplySettings:
             replacement=replacement,
             chunk_ops=int(chunk),
             teardown_timeout_s=float(budget),
+            spool_unlink_timeout_s=float(spool_budget),
             untagged_folder=untagged,
             retry_limit=int(retry),
             sources=_sources(values, project_root),

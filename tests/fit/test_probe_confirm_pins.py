@@ -41,8 +41,9 @@ RUN_ID = "pin-run"
 # T-APPLYSTOP (`apply.teardown_timeout_s`) and T-S2OVERLAP (`gpu_pass.cpu_head_workers`) move the embedded profile
 # hash only (was 288d717d... and 021605d7...; each key alone gave 6086d16e.../c240513c... and 620a3956.../bddf155d...);
 # the calibrator did not move.
-PIN_FIT_JSON = "sha256:9a7ab85f4b48ecb639e67c6e06c0538dce949cfa37eaac18113a4d1649b1830d"
-PIN_OVERLAY = "sha256:65f69e4440ffb9ed0772626db4e7cb6c1a77b1b531c9a9b829df58a0f1a50cdf"
+_PROFILE_PINS = json.loads((REPO / "tests/pins/profile_hashes.json").read_text(encoding="utf-8"))
+PIN_FIT_JSON = _PROFILE_PINS["probe_fit"]
+PIN_OVERLAY = _PROFILE_PINS["probe_overlay"]
 PIN_CALIBRATOR_POSIX = "sha256:602fbad4f7b333bb1b8149b15e0e7dc99ddc535ac587a088f67132b8b62b32ad"
 # re-measured after the merge of main `6e04c563`. The d000ed3a values were `04a9de4c...` and `e84a893b...`. The same
 # probe-on profile with main's identity changes undone (T-VLMCAL keys removed, decision 480 credential name restored)
@@ -62,7 +63,7 @@ PIN_CALIBRATOR_POSIX = "sha256:602fbad4f7b333bb1b8149b15e0e7dc99ddc535ac587a088f
 # T-ANCHORWRITE + T-AF-23b: whole-profile hash only (was 79f08b49...); PIN_STAGE_INPUTS did not move.
 # T-APPLYSTOP (`apply.teardown_timeout_s`, an unhashed clock) and T-S2OVERLAP (`gpu_pass.cpu_head_workers`,
 # `reads.UNHASHED_RESOURCES`) move the whole-profile hash only (was f23e5a67...); PIN_STAGE_INPUTS did not move.
-PIN_CONFIG_HASH = "sha256:da1878220186f47b04aa8588f9b2398d45bbaba85d0e6eb2556e6c53e61d76ce"
+PIN_CONFIG_HASH = _PROFILE_PINS["probe_config"]
 # T-AF-06: disabled context generator inputs no longer belong to S3.
 PIN_STAGE_INPUTS = (
     "sha256:12ba4aabe4ac3aea6dcb8fd60bf71850251b47c02c8b9be06002ecb567dd5edc"  # T-AF-25, T-AF-26
@@ -165,3 +166,11 @@ def test_probe_on_profile_identity_is_pinned() -> None:
     enabled = _with(config, input__folder_mode__create_context__enabled=True)
     assert "input.folder_mode.create_context.max_calls" in stage_view(enabled.values, "S3")
     assert (config.config_hash(), stage_inputs_digest(config)) == (PIN_CONFIG_HASH, PIN_STAGE_INPUTS)
+    assert _with(config, apply__spool_unlink_timeout_s=11).config_hash() != PIN_CONFIG_HASH
+
+
+def test_probe_fit_pins_move_with_a_profile_value(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    changed = _with(probe_on(), apply__spool_unlink_timeout_s=11)
+    out = run_legacy(tmp_path, monkeypatch, changed)
+    assert _sha(out["fit"]) != PIN_FIT_JSON
+    assert _sha(out["overlay"]) != PIN_OVERLAY

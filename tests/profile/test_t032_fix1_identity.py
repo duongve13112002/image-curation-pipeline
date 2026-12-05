@@ -7,6 +7,7 @@ tasks/active/T-032.md fix round 1): committed bytes of the baseline, never a fix
 from __future__ import annotations
 
 import hashlib
+import json
 from dataclasses import replace
 from typing import Any
 
@@ -69,7 +70,7 @@ E2E_STAGE = "sha256:d5d8d5ca404935329e45e4099962f6093d1259a2146a37eecee270c9cb5b
 # (was 65666cb5...); E2E_STAGE is unchanged.
 # T-APPLYSTOP (`apply.teardown_timeout_s`) and T-S2OVERLAP (`gpu_pass.cpu_head_workers`, outside every stage view)
 # move the whole-profile hash only (was 4a46735d...); E2E_STAGE is unchanged.
-E2E_CONFIG = "sha256:4dc9b01c92369ade865adaa6c370bbe0670fb1928fbbba4d3cad4e61f2d93078"
+E2E_CONFIG = json.loads((REPO / "tests/pins/profile_hashes.json").read_text(encoding="utf-8"))["shipped"][E2E]
 
 
 def _load(name: str) -> Config:

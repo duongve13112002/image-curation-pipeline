@@ -10,10 +10,12 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import threading
+import time
 import tracemalloc
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -99,6 +101,63 @@ def test_table_closes_its_reader_before_discard(root: Path, monkeypatch: pytest.
     assert len(readers) == 1 and readers[0].closed
     plan.discard()
     assert table.num_rows == 3 and not plan.path.exists()
+
+
+def test_discard_retries_a_transient_sharing_error(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Labelled double for an outside Windows handle releasing its sharing restriction."""
+    plan = build_plan(apply_settings(root, **{"apply.spool_unlink_timeout_s": 0.5}), _current(3))
+    unlink = os.unlink
+    attempts = 0
+
+    def transient(path: Any) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            error = PermissionError("sharing double")
+            cast(Any, error).winerror = 32
+            raise error
+        unlink(path)
+
+    monkeypatch.setattr(os, "unlink", transient)
+    plan.discard()
+    assert attempts == 2 and not plan.path.exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows file sharing semantics")
+def test_discard_waits_for_an_open_windows_handle(root: Path) -> None:
+    plan = build_plan(apply_settings(root, **{"apply.spool_unlink_timeout_s": 2}), _current(3))
+    handle = plan.path.open("rb")
+    released = threading.Event()
+
+    def release() -> None:
+        time.sleep(0.15)
+        handle.close()
+        released.set()
+
+    thread = threading.Thread(target=release)
+    thread.start()
+    try:
+        plan.discard()
+        assert released.is_set() and not plan.path.exists()
+    finally:
+        thread.join(timeout=2)
+        handle.close()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows file sharing semantics")
+def test_discard_reports_a_held_windows_handle_after_the_budget(root: Path) -> None:
+    plan = build_plan(apply_settings(root, **{"apply.spool_unlink_timeout_s": 0.1}), _current(3))
+    try:
+        with plan.path.open("rb"):
+            started = time.monotonic()
+            with pytest.raises(PermissionError) as caught:
+                plan.discard()
+            assert 0.1 <= time.monotonic() - started < 2
+            assert str(plan.path) in caught.value.filename and "0.1" in str(caught.value)
+            assert str(caught.value).count("WinError 32") == 1
+            assert str(caught.value).count(repr(caught.value.filename)) == 1
+    finally:
+        plan.discard()
 
 
 def _plan_of(root: Path, rows: list[dict[str, object]]) -> Plan:

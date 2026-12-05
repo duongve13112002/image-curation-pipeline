@@ -2547,7 +2547,8 @@
         "journal",
         "unsafe_char_replacement",
         "chunk_ops",
-        "teardown_timeout_s"
+        "teardown_timeout_s",
+        "spool_unlink_timeout_s"
       ],
       "properties": {
         "mode": {"enum": ["copy", "move"]},
@@ -2562,7 +2563,8 @@
         "journal": {"type": "string", "minLength": 1, "x-curation-kind": "data_path"},
         "unsafe_char_replacement": {"type": "string", "minLength": 1, "x-curation-kind": "filename"},
         "chunk_ops": {"type": "integer", "minimum": 1},
-        "teardown_timeout_s": {"type": "number", "exclusiveMinimum": 0}
+        "teardown_timeout_s": {"type": "number", "exclusiveMinimum": 0},
+        "spool_unlink_timeout_s": {"type": "number", "exclusiveMinimum": 0}
       }
     },
     "ground_truth": {

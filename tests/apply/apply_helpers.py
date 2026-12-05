@@ -118,6 +118,7 @@ def apply_values(root: Path, **changes: Any) -> dict[str, Any]:
             "unsafe_char_replacement": "_",
             "chunk_ops": 3,
             "teardown_timeout_s": 30,
+            "spool_unlink_timeout_s": 10,
         },
         "export": export_block(),
         "input": {

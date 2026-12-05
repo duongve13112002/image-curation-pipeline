@@ -223,6 +223,9 @@ WAIT_KEYS: tuple[WaitKey, ...] = (
         primitive="lock",
     ),
     WaitKey(
+        "apply.spool_unlink_timeout_s", "none", "spool unlink deadline; each sleep is capped in apply/plan.py"
+    ),
+    WaitKey(
         "storage.map_timeout_s",
         "wait",
         "local ordered map, prefetch and read-ahead notification, per unit (decision 468): one item or load from its"

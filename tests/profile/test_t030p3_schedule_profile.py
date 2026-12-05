@@ -7,7 +7,9 @@ Platform note (Linux and Python 3.11): pure data validation of YAML text; no OS 
 
 from __future__ import annotations
 
+import ast
 import hashlib
+import json
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -37,12 +39,7 @@ def test_mistral_keys_refused_on_other_adapter(root: Path, ready: dict[str, Any]
 
 
 # measured at 4abaf2a with `python -B -m curation.profile <file> --project-root .` (tasks/active/T-030.md, design D4)
-PINNED = {
-    "configs/curation.example.yaml": "sha256:c135d809b9a6a575859813896a8d1289392b3114b2d00e75f3855e2d68be5760",
-    "configs/curation.dev.example.yaml": "sha256:e24f2727c99bca297185f2755b87852953952cdd6e0fe2dc918191c534126dcb",
-    "configs/curation.server.proposal.yaml": "sha256:6137ba13445cda8b73ce83e8f1c3f6ad9423322c7286f4fc6f6157f50eb8c975",
-    "configs/curation.dev.e2elarge.yaml": "sha256:29b3b90d4cac7045ddb46ac70bdea934106573667f91cfff99b1c810e9d9485d",
-}
+PINNED = json.loads((REPO / "tests/pins/profile_hashes.json").read_text(encoding="utf-8"))["historical"]
 
 
 # Full profile identity includes the deployment clocks (decision 445 sets only the dev family) and, since decision 480,
@@ -67,12 +64,7 @@ PINNED = {
 # four whole-profile hashes only (was 153c632d..., a003739d..., e4aeacac..., 65666cb5...).
 # T-APPLYSTOP (`apply.teardown_timeout_s`, an unhashed clock) and T-S2OVERLAP (`gpu_pass.cpu_head_workers`, outside
 # every stage view) move all four whole-profile hashes only (was e425def2..., a97be468..., 21c44769..., 4a46735d...).
-WITH_CLOCKS = {
-    "configs/curation.example.yaml": "sha256:ffcc6b859a5057f32f7a4ddefb5133a6927a42b54c3422243aece4626118e9c2",
-    "configs/curation.dev.example.yaml": "sha256:85d4ed65abda5f10dc918a315827f28444bf88c1e7d4cac627146212095002a1",
-    "configs/curation.server.proposal.yaml": "sha256:bd45f2637193534d6f186a38175e92ca44cad4aad581197945e3d96b25c887de",
-    "configs/curation.dev.e2elarge.yaml": "sha256:4dc9b01c92369ade865adaa6c370bbe0670fb1928fbbba4d3cad4e61f2d93078",
-}
+WITH_CLOCKS = json.loads((REPO / "tests/pins/profile_hashes.json").read_text(encoding="utf-8"))["shipped"]
 GPU_LIFECYCLE = (("gpu_pass",), ("concepts", "run"))  # T-GPUSTART: blocks holding the two new keys each
 # T-032: the keys added after 4abaf2a; with the probe off none of them reaches a hash
 LATER_KEYS = (
@@ -137,6 +129,7 @@ def test_a_shipped_profile_is_eager_and_keeps_its_hash(name: str) -> None:
     del legacy["runtime"]["teardown_timeout_s"], legacy["storage"]["map_timeout_s"]
     del legacy["storage"]["claim_lease_s"]
     del legacy["apply"]["teardown_timeout_s"]  # T-APPLYSTOP, after the pins
+    del legacy["apply"]["spool_unlink_timeout_s"]
     del legacy["gpu_pass"]["cpu_head_workers"]  # T-S2OVERLAP (decision 717), after the pins
     assert "cluster_index_max_bytes" not in legacy["decision"]["run"]  # operational budget is not identity
     for block in GPU_LIFECYCLE:
@@ -165,6 +158,129 @@ def test_a_shipped_profile_is_eager_and_keeps_its_hash(name: str) -> None:
         legacy["ground_truth"]["silver"]["families"] = {}  # T-AF-19 base example mapping
     _restore_pre_480(legacy, name)
     assert "sha256:" + hashlib.sha256(canonical_bytes(legacy)).hexdigest() == PINNED[name]
+    legacy["apply"]["workers"] = 987
+    assert "sha256:" + hashlib.sha256(canonical_bytes(legacy)).hexdigest() != PINNED[name]
+    changed = thaw(config.values)
+    changed["apply"]["spool_unlink_timeout_s"] = 11
+    assert replace(config, values=changed).config_hash() != WITH_CLOCKS[name]
+
+
+_PIN_READER_FILES = (
+    "tests/profile/test_t030p3_schedule_profile.py",
+    "tests/fit/test_probe_confirm_pins.py",
+)
+
+
+def _check_pin_readers(pins: dict[str, Any], sources: dict[str, str]) -> None:
+    """Each pin group must be loaded and used in an assertion in a test other than the guard."""
+    found: set[str] = set()
+    for source in sources.values():
+        tree = ast.parse(source)
+        if not any(
+            isinstance(n, ast.Constant) and n.value == "tests/pins/profile_hashes.json"
+            for n in ast.walk(tree)
+        ):
+            continue
+        assignments: dict[str, str] = {}
+        loaders = {
+            node.targets[0].id
+            for node in tree.body
+            if isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and any(
+                isinstance(part, ast.Constant) and part.value == "tests/pins/profile_hashes.json"
+                for part in ast.walk(node.value)
+            )
+        }
+        for node in tree.body:
+            if (
+                not isinstance(node, ast.Assign)
+                or len(node.targets) != 1
+                or not isinstance(node.targets[0], ast.Name)
+            ):
+                continue
+            value = node.value
+            if (
+                isinstance(value, ast.Subscript)
+                and isinstance(value.slice, ast.Constant)
+                and value.slice.value in pins
+                and (
+                    isinstance(value.value, ast.Name)
+                    and value.value.id in loaders
+                    or any(
+                        isinstance(part, ast.Constant) and part.value == "tests/pins/profile_hashes.json"
+                        for part in ast.walk(value.value)
+                    )
+                )
+            ):
+                assignments[node.targets[0].id] = value.slice.value
+        for node in tree.body:
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) or not node.name.startswith(
+                "test_"
+            ):
+                continue
+            if node.name.startswith("test_profile_pin_inventory"):
+                continue
+            for assertion in (n for n in ast.walk(node) if isinstance(n, ast.Assert)):
+                for part in ast.walk(assertion):
+                    if isinstance(part, ast.Name) and part.id in assignments:
+                        found.add(assignments[part.id])
+    assert found == set(pins), f"profile pin groups without test readers: {sorted(set(pins) - found)}"
+
+
+def _check_profile_pin_inventory(pins: dict[str, Any]) -> None:
+    assert set(pins) == {"historical", "shipped", "probe_fit", "probe_overlay", "probe_config"}
+    assert (
+        set(pins["historical"])
+        == set(pins["shipped"])
+        == {
+            "configs/curation.example.yaml",
+            "configs/curation.dev.example.yaml",
+            "configs/curation.server.proposal.yaml",
+            "configs/curation.dev.e2elarge.yaml",
+        }
+    )
+    for name, pinned in pins["shipped"].items():
+        config = load_profile(REPO / name, project_root=REPO)
+        assert config.config_hash() == pinned
+        changed = thaw(config.values)
+        changed["apply"]["spool_unlink_timeout_s"] = 11
+        assert replace(config, values=changed).config_hash() != pinned
+
+
+def test_profile_pin_inventory_is_complete(monkeypatch: pytest.MonkeyPatch) -> None:
+    pins = json.loads((REPO / "tests/pins/profile_hashes.json").read_text(encoding="utf-8"))
+    sources = {name: (REPO / name).read_text(encoding="utf-8") for name in _PIN_READER_FILES}
+    _check_pin_readers(pins, sources)
+    _check_profile_pin_inventory(pins)
+    with pytest.raises(AssertionError):
+        _check_profile_pin_inventory({**pins, "unused": "sha256:" + "0" * 64})
+    altered = {**pins, "shipped": {**pins["shipped"], "configs/curation.example.yaml": "sha256:" + "0" * 64}}
+    with pytest.raises(AssertionError):
+        _check_profile_pin_inventory(altered)
+    original = load_profile
+
+    def with_changed_key(*args: Any, **kwargs: Any) -> Any:
+        config = original(*args, **kwargs)
+        changed = thaw(config.values)
+        changed["apply"]["spool_unlink_timeout_s"] = 11
+        return replace(config, values=changed)
+
+    monkeypatch.setitem(globals(), "load_profile", with_changed_key)
+    with pytest.raises(AssertionError):
+        _check_profile_pin_inventory(pins)
+
+
+def test_profile_pin_inventory_detects_a_removed_reader() -> None:
+    pins = json.loads((REPO / "tests/pins/profile_hashes.json").read_text(encoding="utf-8"))
+    sources = {name: (REPO / name).read_text(encoding="utf-8") for name in _PIN_READER_FILES}
+    reader = _PIN_READER_FILES[1]
+    before = '_PROFILE_PINS["probe_fit"]'
+    assert sources[reader].count(before) == 1
+    sources[reader] = sources[reader].replace(before, '"removed"')
+    with pytest.raises(AssertionError, match="probe_fit"):
+        _check_pin_readers(pins, sources)
 
 
 def test_an_eager_profile_hashes_no_schedule_key_and_lazy_does(root: Path, ready: dict[str, Any]) -> None:

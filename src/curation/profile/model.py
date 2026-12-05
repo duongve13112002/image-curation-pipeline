@@ -1537,6 +1537,7 @@ def build_profile_spec() -> Obj:
             chunk_ops=integer(min=1),
             # T-APPLYSTOP (decision 523): seconds the running chunks get after a stop before the process ends
             teardown_timeout_s=number(min=0, min_open=True),
+            spool_unlink_timeout_s=number(min=0, min_open=True),
         ),
         ground_truth=obj(
             _optional=("benchmarks", "gold_labels", "voc_import"),

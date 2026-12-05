@@ -662,6 +662,7 @@ UNHASHED_RESOURCES = ("gpu_pass.cpu_head_workers",)
 UNHASHED_CLOCKS = (
     "runtime.teardown_timeout_s",
     "apply.teardown_timeout_s",  # T-APPLYSTOP: bounds a stop of the apply script; changes no file it writes
+    "apply.spool_unlink_timeout_s",  # Spool cleanup timing does not change artifacts.
     "storage.map_timeout_s",
     "storage.claim_lease_s",
     "gpu_pass.worker_start_timeout_s",

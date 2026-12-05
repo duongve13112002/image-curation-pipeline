@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import time
 import uuid
 from collections import defaultdict
 from collections.abc import Generator, Iterator
@@ -46,6 +47,8 @@ _SUFFIX_HEX = 8  # protocol-bound: Q2, the collision suffix length
 # deterministic suffix and the second refuses the plan, so a key collision never merges two files.
 _KEY_BYTES = 16
 _SPOOL_PREFIX = ".plan-spool-"  # protocol-bound: private spool name in the journal root until `Plan.publish`
+_SPOOL_RETRY_INTERVAL_S = 0.05  # safety-bound: short bounded pause between sharing-violation attempts
+_WIN_SHARING_VIOLATION = 32  # protocol-bound: Windows ERROR_SHARING_VIOLATION
 # protocol-bound: the manifest columns planning reads
 _COLUMNS = ("relative_path", "remove", "tags", "content_id")
 
@@ -136,7 +139,7 @@ class Plan:
         """Remove the spool when it was never published (a refused or interrupted run)."""
         if self.path.name.startswith(_SPOOL_PREFIX):
             try:
-                os.unlink(native(self.path))
+                _unlink_spool(self.path, self.settings.spool_unlink_timeout_s)
             except FileNotFoundError:
                 pass
 
@@ -185,7 +188,29 @@ def _segments(relative_path: str) -> list[str] | None:
     return parts
 
 
-def sweep_spools(journal: Path) -> int:
+def _unlink_spool(path: Path, timeout_s: float) -> None:
+    started = time.monotonic()
+    while True:
+        try:
+            os.unlink(native(path))
+            return
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) != _WIN_SHARING_VIOLATION:
+                raise
+            remaining = timeout_s - (time.monotonic() - started)
+            if remaining <= 0:
+                message = (
+                    f"{exc.strerror or 'sharing violation'}; spool unlink exceeded {timeout_s:g} seconds"
+                )
+                exc.strerror = message
+                if exc.filename is None:
+                    exc.filename = str(path)
+                exc.args = (exc.errno, message)
+                raise
+            time.sleep(min(_SPOOL_RETRY_INTERVAL_S, remaining))
+
+
+def sweep_spools(journal: Path, timeout_s: float) -> int:
     """Remove the private spools (`.plan-spool-*.parquet`, directly in `journal`) that killed planners left. Call it
     only while holding the journal lock: the lock admits one planner, so every spool found then is abandoned.
     Regular files only; a link or junction with that name is left alone and nothing is entered. Returns the count."""
@@ -200,7 +225,7 @@ def sweep_spools(journal: Path) -> int:
         if entry.is_symlink() or is_link(Path(entry.path)) or not entry.is_file(follow_symlinks=False):
             continue
         try:
-            os.unlink(entry.path)
+            _unlink_spool(Path(entry.path), timeout_s)
             removed += 1
         except FileNotFoundError:
             continue
