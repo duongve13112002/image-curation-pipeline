@@ -38,8 +38,10 @@ RUN_ID = "pin-run"
 # T-AF-26 (merged on top): the five ONNX inter-op thread fields change profile identity embedded in fit evidence.
 # T-ANCHORWRITE + T-AF-23b: `storage.posix.filesystems` and the admission budgets move the embedded profile hash
 # (was 7bdb6b3c... and 841748f6...); the calibrator did not move.
-PIN_FIT_JSON = "sha256:288d717d4de21de401958cfd6126f6832b092e3bcebfe11d25b79446c929276f"
-PIN_OVERLAY = "sha256:021605d78ca2fe60a01eb5e92a6f9e3ce8acde314e9b3fde98e1595f09c2a16e"
+# T-APPLYSTOP: `apply.teardown_timeout_s` moves the embedded profile hash (was 288d717d... and 021605d7...); the
+# calibrator did not move.
+PIN_FIT_JSON = "sha256:6086d16e9ecd503bc860154d3746b84f9cd5b6350273644c3262f31d03652ed4"
+PIN_OVERLAY = "sha256:c240513c53c275fbe0b26e311e7c2c0a6613abe987b850cbcac7efbe8684c76c"
 PIN_CALIBRATOR_POSIX = "sha256:602fbad4f7b333bb1b8149b15e0e7dc99ddc535ac587a088f67132b8b62b32ad"
 # re-measured after the merge of main `6e04c563`. The d000ed3a values were `04a9de4c...` and `e84a893b...`. The same
 # probe-on profile with main's identity changes undone (T-VLMCAL keys removed, decision 480 credential name restored)
@@ -57,7 +59,9 @@ PIN_CALIBRATOR_POSIX = "sha256:602fbad4f7b333bb1b8149b15e0e7dc99ddc535ac587a088f
 # T-AF-08 (merged on top of T-AF-02): the example doubt action and representative priority move both identities.
 # T-AF-26 (merged on top of T-AF-25): the five ONNX inter-op thread fields also change the S2/S3 inputs.
 # T-ANCHORWRITE + T-AF-23b: whole-profile hash only (was 79f08b49...); PIN_STAGE_INPUTS did not move.
-PIN_CONFIG_HASH = "sha256:f23e5a673316673e839da2102e79925ad1b77ddd6d67e9e967dafd726445ad38"
+# T-APPLYSTOP: `apply.teardown_timeout_s` (an unhashed clock) moves the whole-profile hash only (was f23e5a67...;
+# removing only that key restores it); PIN_STAGE_INPUTS did not move (.tmp/T-APPLYSTOP/pins.py).
+PIN_CONFIG_HASH = "sha256:f33812c1d67dc8ca613785bedc06f1b3d31613777c8f94af42d59e7a2fef2a83"
 # T-AF-06: disabled context generator inputs no longer belong to S3.
 PIN_STAGE_INPUTS = (
     "sha256:12ba4aabe4ac3aea6dcb8fd60bf71850251b47c02c8b9be06002ecb567dd5edc"  # T-AF-25, T-AF-26

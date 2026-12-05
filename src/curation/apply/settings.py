@@ -6,6 +6,7 @@ script relies on and adds the cross checks (roots never nested, a replacement th
 
 from __future__ import annotations
 
+import math
 import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -36,6 +37,7 @@ _KEYS = frozenset(
         "journal",
         "unsafe_char_replacement",
         "chunk_ops",
+        "teardown_timeout_s",
     }
 )
 
@@ -59,6 +61,7 @@ class ApplySettings:
     journal: Path
     replacement: str
     chunk_ops: int
+    teardown_timeout_s: float  # after a stop, running chunks get this long before the process ends (drive.py)
     untagged_folder: str
     retry_limit: int
     sources: tuple[SourceRoot, ...]
@@ -125,6 +128,11 @@ class ApplySettings:
             raise ApplyConfigError(
                 f"apply.chunk_ops must be an integer from 1 to {MAX_CHUNK_OPS} (an Arrow batch size), got {chunk!r}"
             )
+        budget = _get(block, "apply", "teardown_timeout_s")
+        if not _is_number(budget) or not 0 < budget < math.inf:
+            raise ApplyConfigError(
+                f"apply.teardown_timeout_s must be a finite number of seconds > 0, got {budget!r}"
+            )
         replacement = _get(block, "apply", "unsafe_char_replacement")
         if not isinstance(replacement, str) or not is_safe_replacement(replacement):
             raise ApplyConfigError(
@@ -157,6 +165,7 @@ class ApplySettings:
             journal=_path(block, "journal", project_root),
             replacement=replacement,
             chunk_ops=int(chunk),
+            teardown_timeout_s=float(budget),
             untagged_folder=untagged,
             retry_limit=int(retry),
             sources=_sources(values, project_root),
@@ -275,3 +284,7 @@ def _path(block: Mapping[str, Any], key: str, project_root: Path) -> Path:
 
 def _is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_number(value: Any) -> bool:
+    return isinstance(value, int | float) and not isinstance(value, bool)

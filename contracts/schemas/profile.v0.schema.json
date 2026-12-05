@@ -2544,7 +2544,8 @@
         "workers",
         "journal",
         "unsafe_char_replacement",
-        "chunk_ops"
+        "chunk_ops",
+        "teardown_timeout_s"
       ],
       "properties": {
         "mode": {"enum": ["copy", "move"]},
@@ -2558,7 +2559,8 @@
         "workers": {"anyOf": [{"enum": ["auto"]}, {"type": "integer", "minimum": 1}]},
         "journal": {"type": "string", "minLength": 1, "x-curation-kind": "data_path"},
         "unsafe_char_replacement": {"type": "string", "minLength": 1, "x-curation-kind": "filename"},
-        "chunk_ops": {"type": "integer", "minimum": 1}
+        "chunk_ops": {"type": "integer", "minimum": 1},
+        "teardown_timeout_s": {"type": "number", "exclusiveMinimum": 0}
       }
     },
     "ground_truth": {

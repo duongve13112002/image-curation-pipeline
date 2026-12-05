@@ -216,6 +216,13 @@ WAIT_KEYS: tuple[WaitKey, ...] = (
         primitive="lock",
     ),
     WaitKey(
+        "apply.teardown_timeout_s",
+        "wait",
+        "apply script stop: running chunks settle from the first stop or a failed chunk (`teardown.await_settled` in"
+        " apply/drive.py), then the process ends itself (T-APPLYSTOP)",
+        primitive="lock",
+    ),
+    WaitKey(
         "storage.map_timeout_s",
         "wait",
         "local ordered map, prefetch and read-ahead notification, per unit (decision 468): one item or load from its"

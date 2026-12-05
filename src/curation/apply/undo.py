@@ -12,13 +12,16 @@ under `undo/`, so an interrupted undo resumes; failed clean-ups are `leftovers`,
 
 from __future__ import annotations
 
+import contextlib
 import os
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from curation import cancel
+
 from . import fsops
+from .drive import STOP_LAYOUT, STOP_REQUESTED, TEARDOWN_CUTOFF, failure_text, run_chunks
 from .errors import ApplyRefused
 from .journal import (
     INTENT_SCHEMA,
@@ -41,6 +44,7 @@ from .settings import ApplySettings
 UNDO_LAYOUT = "apply_undo_report.v2"  # artifact-bound
 _UNDO_INTENTS = f"{UNDO}/{INTENTS}"
 _UNDO_SEGMENTS = f"{UNDO}/{SEGMENTS}"
+UNDO_STOP_REPORT = "undo_stop_report.json"  # artifact-bound: removed when the undo finishes
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,6 +65,8 @@ class UndoResult:
     directory: Path
     counts: dict[str, int] = field(default_factory=dict)
     problems: list[dict[str, Any]] = field(default_factory=list)
+    stopped: bool = False  # a stop request ended the undo early; every started chunk is journalled
+    failure: str | None = None  # a chunk failure seen together with the stop (also in the stop report)
 
     def text(self) -> str:
         lines = [f"undo of {self.directory.name}: {len(self.restores)} quarantined file(s)"]
@@ -70,6 +76,10 @@ class UndoResult:
                 f"  {p['status']}: {p.get('relative_path', p.get('op_id'))}: {p['detail']}"
                 for p in self.problems
             ]
+            if self.failure is not None:
+                lines.append(f"  failed chunk: {self.failure}")
+            if self.stopped:
+                lines.append("  stopped on request: rerun the same undo with --execute to finish")
         else:
             lines.append("  dry run: nothing moved")
         return "\n".join(lines)
@@ -96,6 +106,7 @@ def _restores(settings: ApplySettings, directory: Path) -> list[Restore]:
     plan = {r["op_id"]: r for r in read_plan(directory).to_pylist()}
     out: dict[str, Restore] = {}
     for rec in read_records(directory / SEGMENTS):
+        cancel.check("apply undo")  # listing the restores stops at its next record (R1-4)
         if rec["kind"] != "quarantine" or rec["status"] != "done" or rec["op_id"] not in plan:
             continue
         row = plan[rec["op_id"]]
@@ -215,11 +226,38 @@ def _roots(settings: ApplySettings) -> list[Path]:
     return [settings.output_root, settings.quarantine_root, *(s.root for s in settings.sources)]
 
 
+def _stop_report(
+    directory: Path,
+    reason: str,
+    finished: list[tuple[int, list[dict[str, Any]]]],
+    unsettled: int,
+    settings: ApplySettings,
+    failure: str | None,
+) -> None:
+    """The stopped undo's report: restores journalled so far, chunks still running at the cutoff (those with an
+    intent are reconciled by the next `undo --execute`) and a chunk failure seen with the stop."""
+    records = [rec for _, got in finished for rec in got]
+    write_json(
+        directory / UNDO_STOP_REPORT,
+        {
+            "layout": STOP_LAYOUT,
+            "reason": reason,
+            "teardown_timeout_s": settings.teardown_timeout_s,
+            "operations": {s: sum(r["status"] == s for r in records) for s in ("done", "conflict", "failed")},
+            "unsettled_chunks": unsettled,
+            "failure": failure,
+            "resume": "rerun the same undo command with --execute",
+        },
+    )
+
+
 def run_undo(settings: ApplySettings, plan_id: str, *, execute: bool = False) -> UndoResult:
     """Restore the quarantined files of `plan_id` (`sha256:<64 hex>` or the 64 hex digits, as `run` prints it)."""
     directory = _directory(settings, plan_id)
     if not execute:
-        return UndoResult(restores=_restores(settings, directory), executed=False, directory=directory)
+        restores = _restores(settings, directory)
+        cancel.check("apply undo")  # a dry run never returns an ordinary result after a stop
+        return UndoResult(restores=restores, executed=False, directory=directory)
     roots = _roots(settings)
     with journal_lock(settings.journal):
         restores = _restores(settings, directory)
@@ -247,11 +285,28 @@ def run_undo(settings: ApplySettings, plan_id: str, *, execute: bool = False) ->
             write_segment(directory / _UNDO_SEGMENTS, out)
             return out
 
-        records: list[dict[str, Any]] = []
-        with ThreadPoolExecutor(max_workers=settings.workers, thread_name_prefix="undo") as pool:
-            for got in pool.map(run, chunks):
-                records.extend(got)
+        finished: list[tuple[int, list[dict[str, Any]]]] = []
         by_id = {r.op_id: r for r in restores}
+
+        def collect(index: int, got: list[dict[str, Any]]) -> None:
+            finished.append((index, got))
+
+        def cutoff(unsettled: list[int], failure: BaseException | None) -> None:
+            _stop_report(
+                directory, TEARDOWN_CUTOFF, list(finished), len(unsettled), settings, failure_text(failure)
+            )
+
+        drained = run_chunks(
+            "undo",
+            chunks,
+            run,
+            collect,
+            workers=settings.workers,
+            teardown_s=settings.teardown_timeout_s,
+            on_cutoff=cutoff,
+        )
+        result.stopped, result.failure = drained.stopped, failure_text(drained.failure)
+        records = [rec for _, got in sorted(finished, key=lambda item: item[0]) for rec in got]
         counts = {"done_earlier": len(done & set(by_id)), "done": 0, "conflict": 0, "failed": 0}
         for rec in records:
             counts[rec["status"]] += 1
@@ -268,6 +323,11 @@ def run_undo(settings: ApplySettings, plan_id: str, *, execute: bool = False) ->
             if p["op_id"] in by_id:
                 p.setdefault("relative_path", by_id[p["op_id"]].relative_path)
         result.counts = counts
+        if result.stopped:
+            _stop_report(directory, STOP_REQUESTED, finished, 0, settings, result.failure)
+            return result
+        with contextlib.suppress(FileNotFoundError):  # an earlier stop of this undo is now finished
+            os.remove(fsops.native(directory / UNDO_STOP_REPORT))
         write_json(
             directory / "undo_report.json",
             {

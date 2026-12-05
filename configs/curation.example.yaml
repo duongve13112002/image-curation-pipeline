@@ -889,6 +889,7 @@ apply:                                   # separate script, docs/execution.md
   journal: data/apply-journal
   unsafe_char_replacement: "_"
   chunk_ops: 1000                        # file operations per worker task and per journal segment (resource bound; example value, PM decision pending user review)
+  teardown_timeout_s: 60                 # after Ctrl+C, running chunks get this long, then the process ends and a rerun reconciles them (docs/execution.md, apply script; example value, PM decision pending user review)
 
 ground_truth:                            # G, R-007; keys and validation: docs/stages/G-ground-truth.md (Configuration)
   gold_source: {root: dataset/real_dataset, layout: folder, exclude: []}   # read only (dataset/README.md)

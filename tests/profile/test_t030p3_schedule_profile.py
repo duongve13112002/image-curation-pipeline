@@ -65,11 +65,13 @@ PINNED = {
 # T-ANCHORWRITE + T-AF-23b (merged together): `storage.posix.filesystems` (decision 713; left out of every stage view)
 # and the admission budgets `concepts.probe.population_cache_max_bytes`, `decision.run.cluster_index_max_bytes` move all
 # four whole-profile hashes only (was 153c632d..., a003739d..., e4aeacac..., 65666cb5...).
+# T-APPLYSTOP: `apply.teardown_timeout_s` (an unhashed clock) moves all four whole-profile hashes only (was e425def2...,
+# a97be468..., 21c44769..., 4a46735d...; removing only that key restores each, `.tmp/T-APPLYSTOP/pins.py`).
 WITH_CLOCKS = {
-    "configs/curation.example.yaml": "sha256:e425def2b89f58bd4348a4269acd4eafba6cc5529c012ce6e7e2a386734a935d",
-    "configs/curation.dev.example.yaml": "sha256:a97be468fd6e28d2eac93712b77ecbb5cb3eef9aca1f4a8f1c39c7d4746a73a5",
-    "configs/curation.server.proposal.yaml": "sha256:21c44769ba6c57f94c95033cc6d66e4cf578188d13cb2e4f91006cc9a32992a5",
-    "configs/curation.dev.e2elarge.yaml": "sha256:4a46735d6eb1a021a896c85ea9470abc3b74494f238f8628acff109db0541fe5",
+    "configs/curation.example.yaml": "sha256:0a2184b90af31ca47a2b6205a4062cf44630437f29be669858e8ca535a027741",
+    "configs/curation.dev.example.yaml": "sha256:05a085144f614e23cce7b850e0e31169269d8529ce6432229ea153b7158b9075",
+    "configs/curation.server.proposal.yaml": "sha256:236e58afe7cfcbab13d467a6295b93c67f2144718874eea686b8cf311f4be69e",
+    "configs/curation.dev.e2elarge.yaml": "sha256:c3891d4ffef95b871eb70dd0d38c1f98f724bcccfe04ef522f559ffdf9c73ed0",
 }
 GPU_LIFECYCLE = (("gpu_pass",), ("concepts", "run"))  # T-GPUSTART: blocks holding the two new keys each
 # T-032: the keys added after 4abaf2a; with the probe off none of them reaches a hash
@@ -134,6 +136,7 @@ def test_a_shipped_profile_is_eager_and_keeps_its_hash(name: str) -> None:
     del legacy["dedup"]["candidate_search"]["index"]["gpu_scratch_gb"]
     del legacy["runtime"]["teardown_timeout_s"], legacy["storage"]["map_timeout_s"]
     del legacy["storage"]["claim_lease_s"]
+    del legacy["apply"]["teardown_timeout_s"]  # T-APPLYSTOP, after the pins
     assert "cluster_index_max_bytes" not in legacy["decision"]["run"]  # operational budget is not identity
     for block in GPU_LIFECYCLE:
         node = legacy

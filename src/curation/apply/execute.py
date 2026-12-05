@@ -20,17 +20,19 @@ written. Each operation is idempotent and fails closed:
 from __future__ import annotations
 
 import contextlib
+import os
 from collections import defaultdict
 from collections.abc import Generator, Iterator, Sequence
-from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from curation import cancel
 from curation.storage import Storage
 
 from . import fsops
 from .currency import CurrentExport, ExportStore, S8Check, check_current
+from .drive import STOP_LAYOUT, STOP_REQUESTED, TEARDOWN_CUTOFF, failure_text, run_chunks
 from .errors import ApplyRefused
 from .journal import (
     INTENT_SCHEMA,
@@ -52,6 +54,7 @@ from .recover import Attempt, Leftover, intent_of, new_attempt, reconcile, settl
 from .settings import ApplySettings
 
 REPORT_LAYOUT = "apply_report.v2"  # artifact-bound
+STOP_REPORT = "stop_report.json"  # artifact-bound: removed when the plan finishes
 
 
 @dataclass(slots=True)
@@ -61,6 +64,8 @@ class ApplyResult:
     directory: Path
     counts: dict[str, int] = field(default_factory=dict)  # status -> operations (this run and earlier runs)
     problems: list[dict[str, Any]] = field(default_factory=list)  # conflicts and failures of this run
+    stopped: bool = False  # a stop request ended the run early; every started chunk is journalled
+    failure: str | None = None  # a chunk failure seen together with the stop (also in the stop report)
 
     def text(self) -> str:
         s = self.plan.summary()
@@ -75,6 +80,10 @@ class ApplyResult:
             lines.append(f"  operations: {self.counts}")
             for p in self.problems:
                 lines.append(f"  {p['status']}: {p.get('relative_path', p['op_id'])}: {p['detail']}")
+            if self.failure is not None:
+                lines.append(f"  failed chunk: {self.failure}")
+            if self.stopped:
+                lines.append("  stopped on request: rerun the same command with --execute to finish")
         lines.append(f"  journal: {self.directory}")
         return "\n".join(lines)
 
@@ -311,6 +320,7 @@ def _pending_chunks(
     with contextlib.closing(plan.batches(settings.chunk_ops)) as batches:
         for ops in batches:
             for op in ops:
+                cancel.check("apply chunks")  # many done or skipped rows cannot delay a stop (R1-2)
                 if op.op_id in done:
                     earlier.add(op.op_id)
                 elif op.kind != "skip":
@@ -332,6 +342,34 @@ def _planned(settings: ApplySettings, current: CurrentExport) -> Iterator[Plan]:
         yield plan
     finally:
         plan.discard()
+
+
+def _stop_report(
+    directory: Path,
+    name: str,
+    reason: str,
+    counts: dict[str, int],
+    found: Sequence[tuple[int, list[dict[str, Any]]]],
+    unsettled: int,
+    settings: ApplySettings,
+    failure: str | None,
+) -> None:
+    """What a stopped run leaves beside its journal: the reason, the operations journalled so far (`done_earlier`
+    counts only the chunks read before the stop), the chunks still running at the cutoff (the next run reconciles
+    those that published an intent), the problems of the settled chunks and a chunk failure seen with the stop."""
+    write_json(
+        directory / name,
+        {
+            "layout": STOP_LAYOUT,
+            "reason": reason,
+            "teardown_timeout_s": settings.teardown_timeout_s,
+            "operations": dict(counts),
+            "unsettled_chunks": unsettled,
+            "problems": [p for _, mine in sorted(found, key=lambda item: item[0]) for p in mine],
+            "failure": failure,
+            "resume": "rerun the same command with --execute",
+        },
+    )
 
 
 def _run_plan(current: CurrentExport, settings: ApplySettings, execute: bool) -> ApplyResult:
@@ -362,12 +400,14 @@ def _run_plan(current: CurrentExport, settings: ApplySettings, execute: bool) ->
                         raise ApplyRefused(f"earlier journal {previous} has unresolved recovery: {problems}")
                 except (OSError, fsops.UnsafePath) as exc:
                     raise ApplyRefused(f"cannot recover earlier journal {previous}: {exc}") from exc
+        cancel.check("apply plan")  # a stop during planning publishes no plan (R1-4)
         make_dirs(settings.journal, directory)
         plan.publish(directory / PLAN_FILE)
         write_json(
             directory / "plan_report.json", {"layout": REPORT_LAYOUT, "dry_run": True, **plan.summary()}
         )
         if not execute:
+            cancel.check("apply plan")  # a dry run never returns an ordinary result after a stop
             return result
         make_dirs(settings.journal, directory / INTENTS, directory / SEGMENTS)
         result.problems.extend(reconcile(directory, INTENTS, SEGMENTS, _roots(settings)))
@@ -395,19 +435,33 @@ def _run_plan(current: CurrentExport, settings: ApplySettings, execute: bool) ->
                     )
             found.append((index, mine))
 
+        def cutoff(unsettled: list[int], failure: BaseException | None) -> None:
+            counts["done_earlier"] = len(earlier)
+            _stop_report(
+                directory,
+                STOP_REPORT,
+                TEARDOWN_CUTOFF,
+                dict(counts),
+                list(found),
+                len(unsettled),
+                settings,
+                failure_text(failure),
+            )
+
         # At most `apply.workers` chunks are in flight, so only that many chunks of operations are in memory
-        # (PF-009); the chunks stream from the plan file and problems are reported in plan order.
-        with ThreadPoolExecutor(max_workers=settings.workers, thread_name_prefix="apply") as pool:
-            running: dict[Future[list[dict[str, Any]]], int] = {}
-            with contextlib.closing(_pending_chunks(plan, settings, done, earlier)) as pending:
-                for index, chunk in enumerate(pending):
-                    if len(running) >= settings.workers:
-                        finished, _ = wait(running, return_when=FIRST_COMPLETED)
-                        for future in finished:
-                            collect(running.pop(future), future.result())
-                    running[pool.submit(_run_chunk, chunk, settings, directory)] = index
-            for future in list(running):
-                collect(running.pop(future), future.result())
+        # (PF-009); the chunks stream from the plan file and problems are reported in plan order. A stop ends
+        # submission; the running chunks get `apply.teardown_timeout_s` (drive.py).
+        with contextlib.closing(_pending_chunks(plan, settings, done, earlier)) as pending:
+            drained = run_chunks(
+                "apply",
+                pending,
+                lambda chunk: _run_chunk(chunk, settings, directory),
+                collect,
+                workers=settings.workers,
+                teardown_s=settings.teardown_timeout_s,
+                on_cutoff=cutoff,
+            )
+        result.stopped, result.failure = drained.stopped, failure_text(drained.failure)
         counts["done_earlier"] = len(earlier)
         for _, mine in sorted(found, key=lambda item: item[0]):
             result.problems.extend(mine)
@@ -421,6 +475,11 @@ def _run_plan(current: CurrentExport, settings: ApplySettings, execute: bool) ->
                         p.setdefault("relative_path", op.relative_path)
                         p.setdefault("source_id", op.source_id)
         result.counts = counts
+        if result.stopped:
+            _stop_report(directory, STOP_REPORT, STOP_REQUESTED, counts, found, 0, settings, result.failure)
+            return result
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(fsops.native(directory / STOP_REPORT))  # an earlier stop of this plan is now finished
         write_json(
             directory / "execute_report.json",
             {

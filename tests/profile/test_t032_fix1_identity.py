@@ -67,7 +67,8 @@ E2E_STAGE = "sha256:d5d8d5ca404935329e45e4099962f6093d1259a2146a37eecee270c9cb5b
 # is unchanged.
 # T-ANCHORWRITE + T-AF-23b: `storage.posix.filesystems` and the admission budgets move the whole-profile hash only
 # (was 65666cb5...); E2E_STAGE is unchanged.
-E2E_CONFIG = "sha256:4a46735d6eb1a021a896c85ea9470abc3b74494f238f8628acff109db0541fe5"
+# T-APPLYSTOP: `apply.teardown_timeout_s` moves the whole-profile hash only (was 4a46735d...)
+E2E_CONFIG = "sha256:c3891d4ffef95b871eb70dd0d38c1f98f724bcccfe04ef522f559ffdf9c73ed0"
 
 
 def _load(name: str) -> Config:

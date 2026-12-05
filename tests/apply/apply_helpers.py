@@ -117,6 +117,7 @@ def apply_values(root: Path, **changes: Any) -> dict[str, Any]:
             "journal": str(root / "journal"),
             "unsafe_char_replacement": "_",
             "chunk_ops": 3,
+            "teardown_timeout_s": 30,
         },
         "export": export_block(),
         "input": {

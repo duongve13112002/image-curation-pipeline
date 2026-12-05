@@ -123,6 +123,41 @@ def test_the_command_plans_executes_and_undoes(
     assert snapshot(root / "in") == before
 
 
+def test_a_stop_exits_3_during_planning_and_during_execution_and_a_rerun_finishes(
+    root: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # T-APPLYSTOP: the command records Ctrl+C (`cancel.scope`); a stop is exit 3 and resumable
+    from curation import cancel
+    from curation.apply import execute as ex
+    from curation.apply import plan as plan_module
+
+    make_root(root)
+    profile = _profile(root)
+    _world(root, profile, monkeypatch)
+    real_plan, real_op = plan_module.build_plan, ex._do_op
+
+    def stop_then_plan(*args: object) -> object:  # TEST DOUBLE: a Ctrl+C recorded as planning starts
+        cancel.request("test")
+        return real_plan(*args)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(ex, "build_plan", stop_then_plan)
+    assert main(["run", *_args(root, profile, "--execute")]) == 3
+    assert "stopped before any file operation" in capsys.readouterr().err
+    assert not (root / "data" / "apply-output").exists()
+    monkeypatch.setattr(ex, "build_plan", real_plan)
+
+    def stop_then_op(*args: object) -> object:  # TEST DOUBLE: a Ctrl+C recorded during the first operation
+        cancel.request("test")
+        return real_op(*args)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(ex, "_do_op", stop_then_op)
+    assert main(["run", *_args(root, profile, "--execute")]) == 3
+    assert "stopped on request" in capsys.readouterr().out
+    monkeypatch.setattr(ex, "_do_op", real_op)
+    assert main(["run", *_args(root, profile, "--execute")]) == 0
+    assert not cancel.requested()  # the command's scope cleared the token
+
+
 def test_the_command_refuses_a_stale_manifest_and_a_foreign_file(
     root: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -1,8 +1,4 @@
 [
- {"file": "src/curation/apply/execute.py", "function": "_run_plan", "call": "future.result", "class": "defect", "why": "re-located from run_apply by T-AF-24: the final drain of the apply chunk pool; the separate apply script has no stop path or teardown budget (T-HANG Q4, C2); bound when it gains one"},
- {"file": "src/curation/apply/execute.py", "function": "_run_plan", "call": "wait", "class": "defect", "why": "re-located from run_apply by T-AF-24: FIRST_COMPLETED back-pressure of the apply chunk pool; no stop path or teardown budget in the apply script (T-HANG Q4, C2)"},
- {"file": "src/curation/apply/execute.py", "function": "_run_plan", "call": "with ThreadPoolExecutor", "class": "defect", "why": "re-located from run_apply by T-AF-24: off the pipeline run path, the separate apply script copies files with no teardown budget (T-HANG Q4, C2); bound when the apply script gains a stop path"},
- {"file": "src/curation/apply/undo.py", "function": "run_undo", "call": "with ThreadPoolExecutor", "class": "defect", "why": "off the pipeline run path: the apply script's undo (T-HANG Q4, C2)"},
  {"file": "src/curation/cancel.py", "function": "_observe", "call": "self.handle.join", "class": "configurable", "why": "detached child observer; consumers wait to the sweep deadline runtime.teardown_timeout_s (T-HANG B9)"},
  {"file": "src/curation/cancel.py", "function": "_observe", "call": "self.handle.wait", "class": "configurable", "why": "detached child observer; consumers wait to the sweep deadline runtime.teardown_timeout_s (T-HANG B9)"},
  {"file": "src/curation/cancel.py", "function": "_relay_presses", "call": "events.get", "class": "protocol-bound", "why": "press relay, woken by every press and by uninstall; owns no resource (T-HANG B11)"},

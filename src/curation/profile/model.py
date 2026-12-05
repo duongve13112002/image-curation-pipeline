@@ -1533,6 +1533,8 @@ def build_profile_spec() -> Obj:
             unsafe_char_replacement=Str(kind="filename"),
             # T-013b: file operations per worker task and per journal segment (resource bound)
             chunk_ops=integer(min=1),
+            # T-APPLYSTOP (decision 523): seconds the running chunks get after a stop before the process ends
+            teardown_timeout_s=number(min=0, min_open=True),
         ),
         ground_truth=obj(
             _optional=("benchmarks", "gold_labels", "voc_import"),

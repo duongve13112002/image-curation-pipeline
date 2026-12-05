@@ -28,6 +28,7 @@ from typing import Any
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from curation import cancel
 from curation.profile.config import canonical_bytes
 
 from .currency import CurrentExport
@@ -220,6 +221,7 @@ def _folder_names(settings: ApplySettings, current: CurrentExport) -> tuple[dict
     tags: dict[str, None] = {}
     for table in current.manifests.values():
         for _, remove, row_tags, _ in _manifest_rows(table, settings.chunk_ops):
+            cancel.check("apply plan")  # the tag pass stops at its next row (R1-4)
             if not remove:
                 tags.update(dict.fromkeys(row_tags))
     folder: dict[str, str] = {}
@@ -272,6 +274,7 @@ def build_plan(settings: ApplySettings, current: CurrentExport) -> Plan:
     once: set[bytes] = set()
     shared: set[bytes] = set()
     for row in _rows(settings, current, folder, apply_run_id):
+        cancel.check("apply plan")  # a recorded Ctrl+C ends planning here; nothing was written yet
         for key in {_key(str(base), *map(collision_key, comps)) for base, comps in row["dests"]}:
             (shared if key in once else once).add(key)  # one row reaching a key twice counts once
     del once
@@ -293,10 +296,12 @@ def build_plan(settings: ApplySettings, current: CurrentExport) -> Plan:
         with pq.ParquetWriter(native(spool), PLAN_SCHEMA, use_compliant_nested_type=False) as writer:
             buffer: list[dict[str, Any]] = []
             for out in _final_rows(plan, folder, shared):
+                cancel.check("apply plan")  # the spool is discarded below
                 buffer.append(out)
                 if len(buffer) == settings.chunk_ops:
                     writer.write_batch(pa.RecordBatch.from_pylist(buffer, schema=PLAN_SCHEMA))
                     buffer = []
+            cancel.check("apply plan")  # also before a short final batch (R1-4)
             if buffer or not plan.rows:  # an empty plan still has a readable file with the schema
                 writer.write_batch(pa.RecordBatch.from_pylist(buffer, schema=PLAN_SCHEMA))
     except BaseException:
