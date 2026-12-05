@@ -18,6 +18,7 @@ import pytest
 from curation.dedup import DedupConfigError, DedupSettings
 from curation.dedup.corpus import Corpus
 from curation.dedup.search import FaissIndex, estimate_gpu_index_bytes, make_searcher
+from curation.gpu_pass.environment import CUDA_ORDER
 from dd_helpers import DIM, dd_values, make_raw, minus, settings_of
 
 # bytes per stored vector the fake index reports: 128 MiB, so that 20 test vectors stand for a corpus that fills a GPU
@@ -141,6 +142,10 @@ def use_faiss(monkeypatch: pytest.MonkeyPatch) -> Any:
     monkeypatch.setattr(
         search, "_verify_cuda_uuids", lambda settings, physical, ordinals: None, raising=False
     )
+    # The fake stands for a GPU build already imported, which `set_cuda_device_order` accepts only in a process that
+    # pinned the order before the import (as the GPU worker does at start); establish that precondition here instead of
+    # inheriting it from the runner or an earlier test (T-CIFIX-1205B).
+    monkeypatch.setenv("CUDA_DEVICE_ORDER", CUDA_ORDER)
 
     def install(fake: FakeFaiss) -> FakeFaiss:
         monkeypatch.setitem(sys.modules, "faiss", fake)

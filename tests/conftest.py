@@ -9,6 +9,7 @@ from collections.abc import Iterator
 
 import owned_stores
 import pool_threads
+import process_env
 import protected_names
 import pytest
 from PIL import Image, ImageFile
@@ -74,6 +75,21 @@ def _a_test_leaves_no_pool_thread_alive() -> Iterator[None]:
         message = pool_threads.leaked_since(before)
         if message is not None:
             pytest.fail(message, pytrace=False)
+
+
+# protocol-bound: the CUDA runtime variable `gpu_pass.environment.set_cuda_device_order` writes into `os.environ`
+_CUDA_ORDER_VAR = "CUDA_DEVICE_ORDER"
+
+
+@pytest.fixture(autouse=True)
+def _a_test_leaves_cuda_device_order_as_it_found_it() -> Iterator[None]:
+    """Put `CUDA_DEVICE_ORDER` back after each test (T-CIFIX-1205B). The production code sets it process-wide on purpose
+    (`set_cuda_device_order`, `concepts.worker`), so a test that runs that code without `monkeypatch` handed the value to
+    every later test of its process: the FAISS tests passed only when such a test happened to run first on the same
+    xdist worker, and failed when a new module shifted the distribution (CI run 47498144931). Rewound, not failed: the
+    write is the intended product effect, its leak into the next test is the defect (logic and tests: `process_env.py`)."""
+    with process_env.rewound(_CUDA_ORDER_VAR):
+        yield
 
 
 # artifact-bound: the format name pillow_heif registers in Pillow's tables (`HeifImageFile.format`)
