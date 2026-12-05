@@ -1,5 +1,24 @@
 """The shared call ledger and the stored probe records (decisions 88 and 92).
 
+A store with atomic create-if-absent and existence probes uses dense admission and refund slots with cumulative
+weights. A writer creates only the first missing slot, so a crash cannot leave a hole. A refund first claims its
+admission and then appends a refund slot, moving to the next free slot when another refund took the one it read
+(each lost race means another refund was published, so the retry ends); a crash between claim and publication loses
+the refund, never a call. Refunds are read before admissions so their admissions are always included.
+
+**Selecting the dense format (fix round 1, AF24-C1/C2), once per ledger.** A client that finds no format marker
+(1) creates the fence object `_FENCE_NAME` in the legacy prefix: its weight is the largest the legacy name pattern
+holds, so a pre-dense client counts the budget as spent and refuses (fails closed); (2) lists the legacy prefix ONCE
+and carries its count (fence excluded) into dense slot 0 as a cumulative base; (3) creates the marker. Every later
+admission reads the marker and probes O(log n) slots, never the history. Why no call is admitted twice across
+versions: the new client's fence write returns before its listing starts; an old client's object write returns
+before its own listing starts. If the old write returned first, the new listing sees it and carries it; otherwise
+the fence returned before the old listing started, so the old client sees the fence and refuses. Concurrent
+migrators differ only by refused transient objects (over-count at most), and slot 0 and the marker are atomic
+creates. A store without atomic creation keeps the legacy protocol below on a ledger that already has legacy
+records (a fence there also counts as spent). Atomic creation and coherent existence reads are required across all
+hosts.
+
 **Admission protocol.** A request may leave the client only after the ledger has counted it durably. For each
 request that is about to be sent the client writes one small object with a unique key under
 `<vlm.budget_ledger>/calls/<provider>/<hash of model id>/`, lists that prefix and counts the objects; when the count
@@ -87,7 +106,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 
 from .errors import BudgetExhausted, BudgetNotSet, LedgerError
 from .settings import MAX_BLOCK_CALLS, BackendSettings
@@ -97,6 +116,9 @@ from .settings import MAX_BLOCK_CALLS, BackendSettings
 # Protocol-bound: at most 18 digits per field (`MAX_BLOCK_CALLS`), so every weight the settings accept is listed.
 _OBJECT_NAME = re.compile(r"([0-9a-f]{32}(?:-([1-9][0-9]{0,17}))?)(?:-r([1-9][0-9]{0,17}))?")
 PROBE_RECORD_VERSION = 1  # artifact-bound: the schema of the stored probe record
+# Protocol-bound: the fence a format-aware client creates in the legacy prefix before it selects the dense format;
+# a pre-dense client sums it as MAX_BLOCK_CALLS calls and refuses every admission (any budget below that weight).
+_FENCE_NAME = f"{'f' * 32}-{MAX_BLOCK_CALLS}"
 
 
 class LedgerStore(Protocol):
@@ -111,6 +133,12 @@ class LedgerStore(Protocol):
     def read(self, key: str) -> bytes | None: ...
 
     def require_atomic_commit(self) -> None: ...
+
+
+class DenseLedgerStore(LedgerStore, Protocol):
+    def create_if_absent(self, key: str, data: bytes) -> bool: ...
+
+    def exists(self, key: str) -> bool: ...
 
 
 class StorageLedgerStore:
@@ -136,6 +164,13 @@ class StorageLedgerStore:
 
     def delete(self, key: str) -> None:
         self._s.delete(key)
+
+    def create_if_absent(self, key: str, data: bytes) -> bool:
+        self._s._not_owned(key, "write")
+        return bool(self._s.backend.create_if_absent(key, data))
+
+    def exists(self, key: str) -> bool:
+        return self._s.stat(key) is not None
 
     def read(self, key: str) -> bytes | None:
         if self._s.stat(key) is None:
@@ -263,6 +298,13 @@ class CallLedger:
         return f"{self._folder}/probes/{backend.provider}/{_model_folder(backend.model_id)}/{shape}.json"
 
     def count(self, backend: BackendSettings) -> int:
+        if self._dense_marker(backend):
+            # Read refunds first: every refund refers to an admission already committed before it.
+            refunds = self._dense_total(backend, "refunds")[1]
+            admitted = self._dense_total(backend, "admissions")[1]
+            if refunds > admitted:
+                raise LedgerError("the call ledger refunds exceed its admissions")
+            return admitted - refunds
         prefix = self.calls_prefix(backend)
         try:
             return count_names(key.rsplit("/", 1)[-1] for key in self._store.list_keys(prefix))
@@ -290,6 +332,11 @@ class CallLedger:
             )
         if backend.budget == 0:
             raise BudgetExhausted(f"vlm.budget_calls.{backend.name} is 0: no request is sent")
+        if self._select_dense(backend):
+            if self._local is None:
+                return self._reserve_dense(backend, request_id, kind, units)
+            with self._local:
+                return self._reserve_dense(backend, request_id, kind, units)
         if self._local is None:
             return self._admit(backend, request_id, kind, units)
         with self._local:
@@ -298,6 +345,112 @@ class CallLedger:
     def _key(self, backend: BackendSettings, weight: int) -> str:
         token = uuid.uuid4().hex
         return f"{self.calls_prefix(backend)}/{token if weight == 1 else f'{token}-{weight}'}"
+
+    def _dense_prefix(self, backend: BackendSettings) -> str:
+        return f"{self._folder}/dense/{backend.provider}/{_model_folder(backend.model_id)}"
+
+    def _dense_marker(self, backend: BackendSettings) -> bool:
+        exists = getattr(self._store, "exists", None)
+        try:
+            marker = f"{self._dense_prefix(backend)}/format"
+            read = getattr(self._store, "read", None)
+            if read is None:
+                if exists is not None and exists(marker):
+                    raise ValueError("format marker cannot be read")
+                return False
+            value = read(marker)
+            if value is not None and value != b"1":
+                raise ValueError("unknown format marker")
+            return value is not None
+        except Exception as exc:
+            raise LedgerError(
+                f"the call ledger format cannot be checked: {type(exc).__name__}: {exc}"
+            ) from None
+
+    def _select_dense(self, backend: BackendSettings) -> bool:
+        create = getattr(self._store, "create_if_absent", None)
+        if self._dense_marker(backend):
+            if create is None or getattr(self._store, "exists", None) is None:
+                raise LedgerError("the dense call ledger needs atomic creation and existence probes")
+            return True
+        if create is None or getattr(self._store, "exists", None) is None:
+            try:
+                if any(
+                    parse_object(key.rsplit("/", 1)[-1]) is not None
+                    for key in self._store.list_keys(self.calls_prefix(backend))
+                ):
+                    return False
+            except Exception as exc:
+                raise LedgerError(f"the call ledger cannot be listed: {type(exc).__name__}: {exc}") from None
+            raise LedgerError("a new call ledger needs atomic creation and existence probes")
+        try:
+            # Once per ledger (module docstring): fence old clients, carry the legacy count, then publish the marker.
+            prefix, dense = self.calls_prefix(backend), self._dense_prefix(backend)
+            fence = {"kind": "dense_fence", "backend": backend.name}
+            create(f"{prefix}/{_FENCE_NAME}", json.dumps(fence).encode("utf-8"))
+            names = (key.rsplit("/", 1)[-1] for key in self._store.list_keys(prefix))
+            base = count_names(n for n in names if (parse_object(n) or ("",))[0] != _FENCE_NAME)
+            if base > 0:
+                doc = {"total": base, "kind": "legacy_base", "backend": backend.name}
+                create(f"{dense}/admissions/0", json.dumps(doc).encode("utf-8"))
+            create(f"{dense}/format", b"1")
+            return True
+        except Exception as exc:
+            raise LedgerError(
+                f"the call ledger cannot be written or selected: {type(exc).__name__}: {exc}"
+            ) from None
+
+    def _dense_total(self, backend: BackendSettings, stream: str) -> tuple[int, int]:
+        prefix = f"{self._dense_prefix(backend)}/{stream}"
+        try:
+            exists = cast(DenseLedgerStore, self._store).exists
+            if not exists(f"{prefix}/0"):
+                return 0, 0
+            low, high = 0, 1
+            while exists(f"{prefix}/{high}"):
+                low, high = high, high * 2
+            while high - low > 1:
+                mid = (low + high) // 2
+                if exists(f"{prefix}/{mid}"):
+                    low = mid
+                else:
+                    high = mid
+            raw = self._store.read(f"{prefix}/{low}")
+            if raw is None:
+                raise ValueError("slot disappeared")
+            total = json.loads(raw)["total"]
+            if isinstance(total, bool) or not isinstance(total, int) or total < 0:
+                raise ValueError("invalid cumulative total")
+            return low + 1, total
+        except Exception as exc:
+            raise LedgerError(f"the call ledger slot cannot be read: {type(exc).__name__}: {exc}") from None
+
+    def _reserve_dense(self, backend: BackendSettings, request_id: str, kind: str, units: int) -> Admission:
+        assert backend.budget is not None
+        create = cast(DenseLedgerStore, self._store).create_if_absent
+        for attempt in range(1, backend.admission_max_tries + 1):
+            refunds = self._dense_total(backend, "refunds")[1]
+            index, admitted = self._dense_total(backend, "admissions")
+            if refunds > admitted:
+                raise LedgerError("the call ledger refunds exceed its admissions")
+            weight = min(units, backend.budget + refunds - admitted)
+            if weight <= 0:
+                raise BudgetExhausted(
+                    f"vlm.budget_calls.{backend.name} is {backend.budget} and at least {admitted - refunds} "
+                    "calls were found: the request is not sent"
+                )
+            key = f"{self._dense_prefix(backend)}/admissions/{index}"
+            document = json.loads(self._payload(backend, request_id, kind, weight))
+            document["total"] = admitted + weight
+            payload = json.dumps(document).encode("utf-8")
+            try:
+                if create(key, payload):
+                    return Admission(key, admitted + weight - refunds, weight)
+            except Exception as exc:
+                raise LedgerError(f"the call ledger cannot be written: {type(exc).__name__}: {exc}") from None
+            if attempt < backend.admission_max_tries:
+                self._pause(backend, uuid.uuid4().hex, attempt)
+        raise LedgerError("the call ledger remained contended: nothing was sent")
 
     @staticmethod
     def _payload(backend: BackendSettings, request_id: str, kind: str, weight: int) -> bytes:
@@ -384,6 +537,40 @@ class CallLedger:
         nothing (over-count); a write that failed after landing leaves the same key, never a second refund."""
         unused = admission.weight - used
         if unused <= 0:
+            return
+        if admission.key.startswith(f"{self._dense_prefix(backend)}/admissions/"):
+            if used < 0:
+                return
+            create = cast(DenseLedgerStore, self._store).create_if_absent
+            slot = admission.key.rsplit("/", 1)[-1]
+            try:
+                # Claim once before publishing a refund. A crash after the claim loses the refund, never calls.
+                if not create(f"{self._dense_prefix(backend)}/refund_claims/{slot}", b"1"):
+                    return
+                # Not capped by admission.max_tries (AF24-C3): the claim is taken, so giving up would lose the units
+                # for good. Each lost create means another refund now holds that slot, so the slot index read grows on
+                # every try and is bounded by the refunds that exist; a read that does not grow (incoherent storage)
+                # stops conservatively.
+                previous = -1
+                while True:
+                    index, total = self._dense_total(backend, "refunds")
+                    if index <= previous:
+                        return
+                    previous = index
+                    key = f"{self._dense_prefix(backend)}/refunds/{index}"
+                    payload = json.dumps(
+                        {
+                            "total": total + unused,
+                            "request_id": request_id,
+                            "kind": "refund",
+                            "backend": backend.name,
+                            "units": unused,
+                        }
+                    ).encode("utf-8")
+                    if create(key, payload):
+                        return
+            except Exception:
+                return  # a failed or interrupted refund conservatively keeps the units counted
             return
         doc = {"request_id": request_id, "kind": "refund", "backend": backend.name, "units": unused}
         try:

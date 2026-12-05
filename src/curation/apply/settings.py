@@ -23,6 +23,9 @@ from .naming import is_safe_replacement, safe_name
 
 MODES = ("copy", "move")  # protocol-bound: the two documented operations on kept rows
 REMOVE_MODES = ("quarantine", "delete")  # protocol-bound: decision 67
+# protocol-bound: Arrow batch sizes are signed 64-bit (`Table.to_batches`, `ParquetFile.iter_batches` raise
+# OverflowError above this, pyarrow 26.0.1), and `apply.chunk_ops` is the planner's and executor's batch size
+MAX_CHUNK_OPS = 2**63 - 1
 _KEYS = frozenset(
     {
         "mode",
@@ -118,8 +121,10 @@ class ApplySettings:
         else:
             raise ApplyConfigError(f"apply.workers must be 'auto' or an integer >= 1, got {workers_raw!r}")
         chunk = _get(block, "apply", "chunk_ops")
-        if not _is_int(chunk) or chunk < 1:
-            raise ApplyConfigError(f"apply.chunk_ops must be an integer >= 1, got {chunk!r}")
+        if not _is_int(chunk) or not 1 <= chunk <= MAX_CHUNK_OPS:
+            raise ApplyConfigError(
+                f"apply.chunk_ops must be an integer from 1 to {MAX_CHUNK_OPS} (an Arrow batch size), got {chunk!r}"
+            )
         replacement = _get(block, "apply", "unsafe_char_replacement")
         if not isinstance(replacement, str) or not is_safe_replacement(replacement):
             raise ApplyConfigError(

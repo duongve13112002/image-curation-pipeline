@@ -17,7 +17,7 @@ from test_storage_scratch import filler, make_cache
 from curation.storage import QuotaError, StorageConfigError
 from curation.storage import scratch as scratch_module
 from curation.storage.pool import Counters
-from curation.storage.scratch import ScratchCache, mark_progress
+from curation.storage.scratch import ScratchCache, Usage, mark_progress
 from storage_helpers import Children, scratch_settings
 
 GIB = 2**30
@@ -32,13 +32,13 @@ def test_many_small_writes_to_one_staged_file_stop_at_the_limit_and_are_counted_
     try:
         for i in range(1, 9):  # eight writes of 100 bytes; the file stays open between them
             staged.write(memoryview(b"y" * 100))
-            assert (
-                cache.used_bytes() == 100 * i
-            )  # real size, also on Windows where a directory entry is stale
+            # real size, also on Windows where a directory entry is stale; the geometric spare (PF-005) is a separate
+            # `.spare` file that the used size also counts, never above the limit
             assert os.stat(staged.path).st_size == 100 * i
+            assert 100 * i <= cache.used_bytes() <= cache.limit_bytes
         with pytest.raises(QuotaError, match="storage.scratch.max_gb"):
             staged.write(memoryview(b"z" * 300))
-        assert cache.used_bytes() == 800  # the refused growth was rolled back
+        assert cache.used_bytes() == 800  # the refused growth was rolled back and the spare dropped
         staged.write(memoryview(b"y" * 200))  # exactly the rest of the limit still fits
         assert cache.used_bytes() == 1000 <= cache.limit_bytes
         assert staged.finish().read_bytes() == b"y" * 1000
@@ -127,15 +127,16 @@ def test_two_steps_admitted_at_the_same_moment_overshoot_by_the_steps_in_flight_
     real_room, real_used = cache.make_room, cache.used_bytes
     seen: list[int] = []
 
-    def room(extra: int) -> None:
+    def room(extra: int) -> object:
         if getattr(writers, "on", False):
             # both writers enter each round together: the retry's admission must not run while the other writer has not
             # rolled back yet, or it sees 1000 + 100, is refused in `make_room` and leaves the other alone at the gate
             # (CI window 15, Linux: `BrokenBarrierError` after the 30 s timeout)
             gate.wait()
-        real_room(extra)  # admitted: 900 + 100 fits for each writer alone
+        use = real_room(extra)  # admitted: 900 + 100 fits for each writer alone
         if getattr(writers, "on", False):
             gate.wait()
+        return use
 
     def used() -> int:
         if not getattr(writers, "on", False):
@@ -411,7 +412,8 @@ def test_a_reservation_that_overshoots_because_of_a_concurrent_process_is_rolled
     cache = make_cache(tmp_path, 1000)
     other = cache.cache_dir / ("0" * 40 + ".other.part")
     other.write_bytes(b"\0" * 600)  # another process reserved 600 bytes a moment ago (it is alive)
-    monkeypatch.setattr(cache, "make_room", lambda extra: None)  # both passed the room check together
+    # both passed the room check together: the room scan saw neither file
+    monkeypatch.setattr(cache, "make_room", lambda extra: Usage(0, 0))
     with pytest.raises(QuotaError, match="concurrent processes"):
         cache.lease("late", 600, filler(b"x" * 600))
     assert not [p for p in cache.cache_dir.glob("*.part") if "late" not in p.name and p != other]
@@ -427,7 +429,8 @@ def test_a_staged_write_that_overshoots_because_of_a_concurrent_process_is_rolle
     other = cache.staging_dir / ("4" * 32 + ".stage")
     other.write_bytes(b"\0" * 600)  # another process's upload holds 600 bytes
     staged = cache.staging_file()
-    monkeypatch.setattr(cache, "make_room", lambda extra: None)  # both passed the room check together
+    # both passed the room check together: the room scan saw neither file
+    monkeypatch.setattr(cache, "make_room", lambda extra: Usage(0, 0))
     try:
         with pytest.raises(QuotaError, match="concurrent processes"):
             staged.write(memoryview(b"x" * 600))

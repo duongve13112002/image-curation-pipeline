@@ -40,6 +40,39 @@ def ledger_of(store: Storage, **kw: Any) -> CallLedger:
     return CallLedger(StorageLedgerStore(store), "vlm-budget", **kw)
 
 
+class _LegacyOnlyStore:
+    """TEST DOUBLE: a real store without atomic creation or existence probes. Since fix round 1 of T-AF-24 a store
+    with them migrates a legacy ledger to dense slots once, so the legacy-protocol tests run through this view."""
+
+    def __init__(self, inner: StorageLedgerStore) -> None:
+        self._inner = inner
+
+    def write_new(self, key: str, data: bytes) -> None:
+        self._inner.write_new(key, data)
+
+    def list_keys(self, prefix: str) -> Any:
+        return self._inner.list_keys(prefix)
+
+    def delete(self, key: str) -> None:
+        self._inner.delete(key)
+
+    def read(self, key: str) -> bytes | None:
+        return self._inner.read(key)
+
+    def require_atomic_commit(self) -> None:
+        self._inner.require_atomic_commit()
+
+
+def legacy_ledger_of(store: Storage, backend: BackendSettings) -> CallLedger:
+    """Select the old protocol with a real, fully refunded historical call, through a store without atomic creation."""
+    inner = StorageLedgerStore(store)
+    ledger = CallLedger(_LegacyOnlyStore(inner), "vlm-budget")
+    key = f"{ledger.calls_prefix(backend)}/{'9' * 32}"
+    inner.write_new(key, b"{}")
+    inner.write_new(f"{key}-r1", b"{}")
+    return ledger
+
+
 def test_vlm_ledger_counts_every_admission_and_refuses_over_budget(any_store: Storage, root: Path) -> None:
     b = backend_of(root, 3)
     led = ledger_of(any_store)
@@ -200,7 +233,7 @@ def _sep() -> str:
 def test_vlm_ledger_skips_a_partial_write_and_counts_a_final_object(posix_store: Storage, root: Path) -> None:
     """A crash mid-write leaves a `.tmp` name, never a final one: it was never admitted, so it is not counted."""
     b = backend_of(root, 5)
-    led = ledger_of(posix_store)
+    led = legacy_ledger_of(posix_store, b)
     led.admit(b, "r0", "request")
     folder = posix_store.stat_path(led.calls_prefix(b) + "/x").parent
     (folder / ("a" * 32 + "." + "b" * 32 + ".tmp")).write_bytes(b"partial")
@@ -342,6 +375,8 @@ class _LockstepStore:
             self._wrote.meet()
 
     def list_keys(self, prefix: str) -> Any:
+        if not self._writes:
+            return self._inner.list_keys(prefix)  # format detection precedes the first admission write
         self._lists += 1
         first = self._lists == 1
         if first and self._late_s:
@@ -379,7 +414,7 @@ def test_vlm_ledger_two_contenders_that_refuse_each_other_in_lockstep_do_not_lea
     does not matter (the reviewer's forced case). The only waits are fail-safes that a green run never reaches."""
     b = backend_of(root, 9, admission_max_tries=3, admission_pause_s=0.5, backoff_s=0.0, jitter=0.0)
     inner = StorageLedgerStore(posix_store)
-    pre = ledger_of(posix_store)
+    pre = legacy_ledger_of(posix_store, b)
     for i in range(8):
         pre.admit(b, f"pre{i}", "request")
     wrote, listed, removed, b_done = Rendezvous(), Rendezvous(), Rendezvous(), threading.Event()
@@ -443,12 +478,17 @@ class _TransientStoreA:
         self._inner, self._wrote, self._recounted = inner, wrote, recounted
         self._own_listed, self._other_listed = own_listed, other_listed
         self.lists = 0
+        self.started = False
 
     def write_new(self, key: str, data: bytes) -> None:
         self._inner.write_new(key, data)
+        self.started = True
         self._wrote.meet()
 
     def list_keys(self, prefix: str) -> Any:
+        if not self.started:
+            yield from self._inner.list_keys(prefix)  # format detection is not an admission listing
+            return
         self.lists += 1
         yield from self._inner.list_keys(prefix)
         if self.lists == 1:  # the first count, with both objects in place
@@ -501,7 +541,7 @@ def test_vlm_ledger_a_transient_object_of_a_contender_is_not_a_spent_budget(
     recount), so the outcome does not depend on which thread runs first."""
     b = backend_of(root, 9, admission_max_tries=1, admission_pause_s=0.5)
     inner = StorageLedgerStore(posix_store)
-    pre = ledger_of(posix_store)
+    pre = legacy_ledger_of(posix_store, b)
     for i in range(8):
         pre.admit(b, f"pre{i}", "request")
     wrote, recounted, removed = Rendezvous(), threading.Event(), threading.Event()
@@ -553,7 +593,7 @@ def test_vlm_ledger_pinned_residual_risk_two_other_contenders_new_tries_during_t
     (T-012b retest, probe P5)."""
     b = backend_of(root, 9, admission_max_tries=1, admission_pause_s=0.5)
     inner = StorageLedgerStore(posix_store)
-    pre = ledger_of(posix_store)
+    pre = legacy_ledger_of(posix_store, b)
     for i in range(8):
         pre.admit(b, f"pre{i}", "request")
     prefix = pre.calls_prefix(b)
@@ -572,7 +612,8 @@ def test_vlm_ledger_pinned_residual_risk_two_other_contenders_new_tries_during_t
             inner.write_new(key, b"{}")
             new_tries.append(key)
 
-    a = ledger_of(posix_store, sleep=during_the_settle)
+    # legacy protocol: a store with atomic creation would migrate this ledger to dense slots (T-AF-24 fix round 1)
+    a = CallLedger(_LegacyOnlyStore(inner), "vlm-budget", sleep=during_the_settle)
     with pytest.raises(BudgetExhausted):
         a.admit(b, "A", "request")
     assert settle == [0.5 * 2]  # one settle, the fixed pause_s * (max_tries + 1)
@@ -604,7 +645,9 @@ class _PhantomStore:
         show = self._fresh and (self.rounds is None or self._writes <= self.rounds)
         self._fresh = False
         ghosts = [f"{prefix}/{i:032x}" for i in range(self.phantoms)] if show else []
-        return iter(real + ghosts)
+        # These are legacy-protocol tests. A fully refunded historical call selects that path without changing count.
+        legacy = f"{prefix}/{'9' * 32}"
+        return iter([legacy, f"{legacy}-r1", *real, *ghosts])
 
     def delete(self, key: str) -> None:
         self.objects.pop(key, None)
@@ -628,7 +671,10 @@ class _FlakyStore:
         self.objects[key] = data
 
     def list_keys(self, prefix: str) -> Any:
-        return iter([k for k in sorted(self.objects) if k.startswith(prefix + "/")])
+        legacy = f"{prefix}/{'9' * 32}"
+        return iter(
+            [legacy, f"{legacy}-r1", *[k for k in sorted(self.objects) if k.startswith(prefix + "/")]]
+        )
 
     def delete(self, key: str) -> None:
         if self.fail_delete:

@@ -18,17 +18,21 @@ from __future__ import annotations
 
 import hashlib
 import os
+import uuid
 from collections import defaultdict
+from collections.abc import Generator, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import pyarrow as pa
+import pyarrow.parquet as pq
 
 from curation.profile.config import canonical_bytes
 
 from .currency import CurrentExport
 from .errors import ApplyRefused
+from .fsops import ensure_dir, is_link, native
 from .naming import collision_key, safe_name, too_long, with_suffix
 from .settings import ApplySettings
 
@@ -36,6 +40,13 @@ from .settings import ApplySettings
 CODE_VERSION = "apply.v4"  # v4: portable quarantine names
 KINDS = ("copy", "move", "quarantine", "delete", "skip")  # protocol-bound: the operations of one row
 _SUFFIX_HEX = 8  # protocol-bound: Q2, the collision suffix length
+# protocol-bound: width of the compact casefold destination key the collision passes keep instead of the paths
+# (PF-009). Two different destinations share a key with probability about n^2 / 2^129; the first pass then adds a
+# deterministic suffix and the second refuses the plan, so a key collision never merges two files.
+_KEY_BYTES = 16
+_SPOOL_PREFIX = ".plan-spool-"  # protocol-bound: private spool name in the journal root until `Plan.publish`
+# protocol-bound: the manifest columns planning reads
+_COLUMNS = ("relative_path", "remove", "tags", "content_id")
 
 PLAN_SCHEMA = pa.schema(
     [
@@ -65,48 +76,72 @@ class Op:
     note: str = ""
 
 
+def _op(row: dict[str, Any]) -> Op:
+    return Op(
+        op_id=row["op_id"],
+        source_id=row["source_id"],
+        relative_path=row["relative_path"],
+        kind=row["kind"],
+        source=None if row["source"] is None else Path(row["source"]),
+        destinations=tuple(Path(d) for d in row["destinations"]),
+        tags=tuple(row["tags"]),
+        content_id=row["content_id"],
+        note=row["note"],
+    )
+
+
 @dataclass(slots=True)
 class Plan:
+    """The operations live in the Parquet file `path` (PLAN_SCHEMA, plan order), never as one Python list (PF-009):
+    `batches` streams them. Until `publish` the file is a private spool in the journal root; `discard` removes it."""
+
     plan_id: str
     apply_run_id: str
-    ops: list[Op]
+    path: Path
+    rows: int
     folder_replacements: dict[str, str]  # tag -> folder name, only where a character was replaced
     file_name_replacements: int
     suffixed: int
     current: CurrentExport
     settings: ApplySettings
     notes: dict[str, int] = field(default_factory=dict)
+    kinds: dict[str, int] = field(default_factory=dict)
+    folders: dict[str, int] = field(default_factory=dict)
+    unverified: int = 0
+
+    def batches(self, size: int) -> Generator[list[Op], None, None]:
+        """The operations in plan order, at most `size` per list (a row group boundary may end a list early)."""
+        with pq.ParquetFile(native(self.path)) as pf:
+            for batch in pf.iter_batches(batch_size=size):
+                yield [_op(row) for row in batch.to_pylist()]
+
+    @property
+    def ops(self) -> list[Op]:
+        """Every operation as one list: for small plans and tests only; the executor streams `batches`."""
+        return [op for chunk in self.batches(self.settings.chunk_ops) for op in chunk]
 
     def table(self) -> pa.Table:
-        return pa.Table.from_pylist(
-            [
-                {
-                    "op_id": o.op_id,
-                    "source_id": o.source_id,
-                    "relative_path": o.relative_path,
-                    "kind": o.kind,
-                    "source": None if o.source is None else str(o.source),
-                    "destinations": [str(d) for d in o.destinations],
-                    "tags": list(o.tags),
-                    "content_id": o.content_id,
-                    "note": o.note,
-                }
-                for o in self.ops
-            ],
-            schema=PLAN_SCHEMA,
-        )
+        return pq.read_table(native(self.path))
+
+    def publish(self, target: Path) -> None:
+        """Make the spool durable and move it onto `target` (the journal's plan file) in one rename."""
+        with open(native(self.path), "r+b") as fh:  # Windows fsync needs a writable handle
+            os.fsync(fh.fileno())
+        os.replace(native(self.path), native(target))
+        self.path = target
+
+    def discard(self) -> None:
+        """Remove the spool when it was never published (a refused or interrupted run)."""
+        if self.path.name.startswith(_SPOOL_PREFIX):
+            try:
+                os.unlink(native(self.path))
+            except FileNotFoundError:
+                pass
 
     def summary(self) -> dict[str, Any]:
-        kinds = {k: 0 for k in KINDS}
-        folders: dict[str, int] = defaultdict(int)
-        unverified = 0
-        for o in self.ops:
-            kinds[o.kind] += 1
-            if o.kind in ("copy", "move"):
-                for d in o.destinations:
-                    folders[d.parent.name] += 1
-            if o.kind != "skip" and o.content_id is None:
-                unverified += 1
+        kinds = {k: self.kinds.get(k, 0) for k in KINDS}
+        folders = self.folders
+        unverified = self.unverified
         return {
             "plan_id": self.plan_id,
             "apply_run_id": self.apply_run_id,
@@ -148,15 +183,48 @@ def _segments(relative_path: str) -> list[str] | None:
     return parts
 
 
+def sweep_spools(journal: Path) -> int:
+    """Remove the private spools (`.plan-spool-*.parquet`, directly in `journal`) that killed planners left. Call it
+    only while holding the journal lock: the lock admits one planner, so every spool found then is abandoned.
+    Regular files only; a link or junction with that name is left alone and nothing is entered. Returns the count."""
+    removed = 0
+    try:
+        entries = list(os.scandir(native(journal)))
+    except FileNotFoundError:
+        return 0
+    for entry in entries:
+        if not (entry.name.startswith(_SPOOL_PREFIX) and entry.name.endswith(".parquet")):
+            continue
+        if entry.is_symlink() or is_link(Path(entry.path)) or not entry.is_file(follow_symlinks=False):
+            continue
+        try:
+            os.unlink(entry.path)
+            removed += 1
+        except FileNotFoundError:
+            continue
+    return removed
+
+
+def _key(*parts: object) -> bytes:
+    """Compact key of a destination: a fixed-width digest of its unambiguous `repr`."""
+    return hashlib.blake2b(repr(parts).encode("utf-8"), digest_size=_KEY_BYTES).digest()
+
+
+def _manifest_rows(table: pa.Table, size: int) -> Iterator[tuple[Any, ...]]:
+    """(relative_path, remove, tags, content_id) per row, converted to Python one batch of `size` rows at a time."""
+    for batch in table.select(list(_COLUMNS)).to_batches(max_chunksize=size):
+        yield from zip(*(batch.column(i).to_pylist() for i in range(len(_COLUMNS))), strict=True)
+
+
 def _folder_names(settings: ApplySettings, current: CurrentExport) -> tuple[dict[str, str], dict[str, str]]:
-    tags: list[str] = []
+    tags: dict[str, None] = {}
     for table in current.manifests.values():
-        for remove, row_tags in zip(table["remove"].to_pylist(), table["tags"].to_pylist(), strict=True):
+        for _, remove, row_tags, _ in _manifest_rows(table, settings.chunk_ops):
             if not remove:
-                tags.extend(row_tags)
+                tags.update(dict.fromkeys(row_tags))
     folder: dict[str, str] = {}
     problems: list[str] = []
-    for tag in dict.fromkeys(tags):
+    for tag in tags:
         mapped = safe_name(tag, settings.replacement)
         if mapped.problem is not None:
             problems.append(f"tag {tag!r}: {mapped.problem}")
@@ -197,20 +265,111 @@ def build_plan(settings: ApplySettings, current: CurrentExport) -> Plan:
         ).hexdigest()
     )
     apply_run_id = "apply-" + plan_id[len("sha256:") :][:16]
+    # Two streaming passes over the manifests (PF-009): the first keeps only the compact keys of destinations that
+    # more than one row reaches; the second suffixes those, checks the final destinations and writes the operations
+    # to the spool batch by batch. Keys compare casefolded components, so a case-insensitive disk never merges two
+    # files (quarantine paths included: two relative paths that differ only in case exist on a case-sensitive input).
+    once: set[bytes] = set()
+    shared: set[bytes] = set()
+    for row in _rows(settings, current, folder, apply_run_id):
+        for key in {_key(str(base), *map(collision_key, comps)) for base, comps in row["dests"]}:
+            (shared if key in once else once).add(key)  # one row reaching a key twice counts once
+    del once
+    ensure_dir(settings.journal, settings.journal)
+    spool = settings.journal / f"{_SPOOL_PREFIX}{uuid.uuid4().hex}.parquet"
+    plan = Plan(
+        plan_id=plan_id,
+        apply_run_id=apply_run_id,
+        path=spool,
+        rows=0,
+        folder_replacements=replaced,
+        file_name_replacements=0,
+        suffixed=0,
+        current=current,
+        settings=settings,
+    )
+    try:
+        # `use_compliant_nested_type=False` keeps PLAN_SCHEMA's list child name `item` through the round trip
+        with pq.ParquetWriter(native(spool), PLAN_SCHEMA, use_compliant_nested_type=False) as writer:
+            buffer: list[dict[str, Any]] = []
+            for out in _final_rows(plan, folder, shared):
+                buffer.append(out)
+                if len(buffer) == settings.chunk_ops:
+                    writer.write_batch(pa.RecordBatch.from_pylist(buffer, schema=PLAN_SCHEMA))
+                    buffer = []
+            if buffer or not plan.rows:  # an empty plan still has a readable file with the schema
+                writer.write_batch(pa.RecordBatch.from_pylist(buffer, schema=PLAN_SCHEMA))
+    except BaseException:
+        plan.discard()
+        raise
+    return plan
+
+
+def _final_rows(plan: Plan, folder: dict[str, str], shared: set[bytes]) -> Iterator[dict[str, Any]]:
+    """Second pass: the plan rows in order, suffixed where `shared`; counts the summary into `plan` as it goes."""
+    settings = plan.settings
+    seen: dict[bytes, bytes] = {}  # final destination key -> op id bytes
     notes: dict[str, int] = defaultdict(int)
-    # a destination is (root, components below it); ops are filled after the collision pass, which compares the
-    # casefolded components so a case-insensitive disk never merges two files (quarantine paths included: two
-    # relative paths that differ only in case exist on a case-sensitive input)
-    rows: list[dict[str, Any]] = []
-    entries: dict[tuple[str, tuple[str, ...]], list[tuple[int, int]]] = defaultdict(list)
-    renamed = 0
+    kinds: dict[str, int] = defaultdict(int)
+    folders: dict[str, int] = defaultdict(int)
+    for row in _rows(settings, plan.current, folder, plan.apply_run_id):
+        suffixes = 0
+        for base, comps in row["dests"]:
+            if _key(str(base), *map(collision_key, comps)) not in shared:
+                continue
+            new = with_suffix(comps[-1], _digest(row["sid"], row["rel"])[:_SUFFIX_HEX])
+            if too_long(new):
+                row["kind"], row["note"], row["dests"] = "skip", "file_name_too_long_after_suffix", []
+                suffixes = 0
+                break
+            comps[-1] = new
+            suffixes += 1
+        plan.suffixed += suffixes
+        plan.file_name_replacements += row["renamed"]
+        dests: list[Path] = []
+        op_bytes = bytes.fromhex(row["op_id"])
+        for base, comps in row["dests"]:
+            path = base.joinpath(*comps)
+            where = _key(*(collision_key(p) for p in path.parts))
+            if seen.setdefault(where, op_bytes) != op_bytes:
+                raise ApplyRefused(
+                    f"two rows still share the destination {path} after the collision suffix "
+                    f"({seen[where].hex()} and {row['op_id']}); rename one of the source files"
+                )
+            dests.append(path)
+        if row["note"]:
+            notes[row["note"]] += 1
+        kinds[row["kind"]] += 1
+        if row["kind"] in ("copy", "move"):
+            for d in dests:
+                folders[d.parent.name] += 1
+        if row["kind"] != "skip" and row["content"] is None:
+            plan.unverified += 1
+        plan.rows += 1
+        yield {
+            "op_id": row["op_id"],
+            "source_id": row["sid"],
+            "relative_path": row["rel"],
+            "kind": row["kind"],
+            "source": None if row["source"] is None else str(row["source"]),
+            "destinations": [str(d) for d in dests],
+            "tags": list(row["tags"]),
+            "content_id": row["content"],
+            "note": row["note"],
+        }
+    plan.notes, plan.kinds, plan.folders = dict(notes), dict(kinds), dict(sorted(folders.items()))
+
+
+def _rows(
+    settings: ApplySettings, current: CurrentExport, folder: dict[str, str], apply_run_id: str
+) -> Iterator[dict[str, Any]]:
+    """Every manifest row with its kind, note and destinations before the collision suffix; deterministic, so both
+    passes see the same rows. A destination is (root, components below it)."""
     for sid, table in current.manifests.items():
         src_cfg = settings.source(sid)
-        cols = (table[c].to_pylist() for c in ("relative_path", "remove", "tags", "content_id"))
-        for rel, remove, tags, content in zip(*cols, strict=True):
-            op_id = _digest(sid, rel)[:24]
+        for rel, remove, tags, content in _manifest_rows(table, settings.chunk_ops):
             row: dict[str, Any] = {
-                "op_id": op_id,
+                "op_id": _digest(sid, rel)[:24],
                 "sid": sid,
                 "rel": rel,
                 "tags": tuple(tags),
@@ -219,93 +378,47 @@ def build_plan(settings: ApplySettings, current: CurrentExport) -> Plan:
                 "source": None,
                 "kind": "skip",
                 "dests": [],
+                "renamed": 0,
             }
-            rows.append(row)
             parts = _segments(rel)
             if parts is None:
                 row["note"] = "bad_relative_path"
-                continue
-            if parts[-1] in src_cfg.concept_names or rel in src_cfg.concept_paths:
+            elif parts[-1] in src_cfg.concept_names or rel in src_cfg.concept_paths:
                 row["note"] = "concept_file"
-                continue
-            row["source"] = src_cfg.root.joinpath(*parts)
-            if remove:
-                if settings.remove_mode == "delete" and content is not None:
-                    row["kind"] = "delete"
-                else:
-                    row["kind"] = "quarantine"
-                    if settings.remove_mode == "delete":
-                        row["note"] = "unverified_quarantined_not_deleted"
-                    mapped = [safe_name(p, settings.replacement) for p in (sid, *parts)]
-                    if any(p.problem is not None for p in mapped):
-                        row["kind"], row["note"] = "skip", "quarantine_name_unsafe"
-                        continue
-                    renamed += sum(p.replaced for p in mapped)
-                    row["dests"] = [(settings.quarantine_root, [apply_run_id, *(p.name for p in mapped)])]
             else:
-                fname = safe_name(parts[-1], settings.replacement)
-                if fname.problem is not None:
-                    row["note"] = "file_name_unsafe"
-                    continue
-                renamed += int(fname.replaced)
-                row["kind"] = settings.mode
-                names = [folder[t] for t in tags] or [settings.untagged_folder]
-                row["dests"] = [(settings.output_root, [f, fname.name]) for f in names]
-            for j, (base, comps) in enumerate(row["dests"]):
-                key = (str(base), tuple(collision_key(c) for c in comps))
-                entries[key].append((len(rows) - 1, j))
-    suffixed = 0
-    for members in entries.values():
-        if len({i for i, _ in members}) < 2:
-            continue
-        for i, j in members:
-            row = rows[i]
-            if row["kind"] == "skip":
-                continue  # skipped through another of its destinations
-            comps = row["dests"][j][1]
-            new = with_suffix(comps[-1], _digest(row["sid"], row["rel"])[:_SUFFIX_HEX])
-            if too_long(new):
-                row["kind"], row["note"], row["dests"] = "skip", "file_name_too_long_after_suffix", []
-                continue
-            comps[-1] = new
-            suffixed += 1
-    seen: dict[tuple[str, ...], str] = {}
-    ops: list[Op] = []
-    for row in rows:
-        dests: list[Path] = []
-        for base, comps in row["dests"]:
-            path = base.joinpath(*comps)
-            where = tuple(collision_key(p) for p in path.parts)
-            if where in seen and seen[where] != row["op_id"]:
-                raise ApplyRefused(
-                    f"two rows still share the destination {path} after the collision suffix "
-                    f"({seen[where]} and {row['op_id']}); rename one of the source files"
-                )
-            seen[where] = row["op_id"]
-            dests.append(path)
-        if row["note"]:
-            notes[row["note"]] += 1
-        ops.append(
-            Op(
-                op_id=row["op_id"],
-                source_id=row["sid"],
-                relative_path=row["rel"],
-                kind=row["kind"],
-                source=row["source"],
-                destinations=tuple(dests),
-                tags=row["tags"],
-                content_id=row["content"],
-                note=row["note"],
-            )
-        )
-    return Plan(
-        plan_id=plan_id,
-        apply_run_id=apply_run_id,
-        ops=ops,
-        folder_replacements=replaced,
-        file_name_replacements=renamed,
-        suffixed=suffixed,
-        current=current,
-        settings=settings,
-        notes=dict(notes),
-    )
+                row["source"] = src_cfg.root.joinpath(*parts)
+                _destinations(row, settings, folder, sid, parts, remove, apply_run_id)
+            yield row
+
+
+def _destinations(
+    row: dict[str, Any],
+    settings: ApplySettings,
+    folder: dict[str, str],
+    sid: str,
+    parts: list[str],
+    remove: bool,
+    apply_run_id: str,
+) -> None:
+    if remove:
+        if settings.remove_mode == "delete" and row["content"] is not None:
+            row["kind"] = "delete"
+            return
+        row["kind"] = "quarantine"
+        if settings.remove_mode == "delete":
+            row["note"] = "unverified_quarantined_not_deleted"
+        mapped = [safe_name(p, settings.replacement) for p in (sid, *parts)]
+        if any(p.problem is not None for p in mapped):
+            row["kind"], row["note"] = "skip", "quarantine_name_unsafe"
+            return
+        row["renamed"] = sum(p.replaced for p in mapped)
+        row["dests"] = [(settings.quarantine_root, [apply_run_id, *(p.name for p in mapped)])]
+        return
+    fname = safe_name(parts[-1], settings.replacement)
+    if fname.problem is not None:
+        row["note"] = "file_name_unsafe"
+        return
+    row["renamed"] = int(fname.replaced)
+    row["kind"] = settings.mode
+    names = [folder[t] for t in row["tags"]] or [settings.untagged_folder]
+    row["dests"] = [(settings.output_root, [f, fname.name]) for f in names]

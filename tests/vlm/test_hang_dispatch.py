@@ -57,6 +57,24 @@ class _HeldStore:
         finally:
             self.done.set()
 
+    def create_if_absent(self, key: str, data: bytes) -> bool:
+        admission = "/admissions/" in key
+        with self._lock:
+            self._writes += admission
+            n = self._writes
+        if not admission or n != self._hold_at:
+            return self._inner.create_if_absent(key, data)
+        try:
+            self.stopped_at = time.monotonic()
+            cancel.request("test: a stop during ledger admission")
+            self.release.wait(30.0)
+            raise OSError("test: the held ledger write was released")
+        finally:
+            self.done.set()
+
+    def exists(self, key: str) -> bool:
+        return self._inner.exists(key)
+
     def list_keys(self, prefix: str) -> Any:
         return self._inner.list_keys(prefix)
 

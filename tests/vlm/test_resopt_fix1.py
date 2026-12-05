@@ -46,7 +46,9 @@ class _Paged(_FlakyStore):
     def list_keys(self, prefix: str) -> Iterator[str]:
         cursor, n = "", 0
         while True:
-            batch = sorted(k for k in self.objects if k.startswith(prefix + "/") and k > cursor)
+            legacy = f"{prefix}/{'9' * 32}"
+            names = (*self.objects, legacy, f"{legacy}-r1")
+            batch = sorted(k for k in names if k.startswith(prefix + "/") and k > cursor)
             if not batch:
                 return
             cursor = batch[0]

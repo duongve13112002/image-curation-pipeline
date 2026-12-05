@@ -19,8 +19,10 @@ written. Each operation is idempotent and fails closed:
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from concurrent.futures import ThreadPoolExecutor
+import contextlib
+from collections import defaultdict
+from collections.abc import Generator, Iterator, Sequence
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -28,7 +30,7 @@ from typing import Any
 from curation.storage import Storage
 
 from . import fsops
-from .currency import ExportStore, S8Check, check_current
+from .currency import CurrentExport, ExportStore, S8Check, check_current
 from .errors import ApplyRefused
 from .journal import (
     INTENT_SCHEMA,
@@ -43,10 +45,9 @@ from .journal import (
     record,
     write_json,
     write_segment,
-    write_table,
 )
 from .lock import journal_lock
-from .plan import Op, Plan, build_plan
+from .plan import Op, Plan, build_plan, sweep_spools
 from .recover import Attempt, Leftover, intent_of, new_attempt, reconcile, settle, sweep
 from .settings import ApplySettings
 
@@ -297,10 +298,46 @@ def run_apply(
         root = settings.source(sid).root
         if not fsops.lexists(root) or not root.is_dir():
             raise ApplyRefused(f"the input root of source {sid!r} ({root}) is not a directory")
+    return _run_plan(current, settings, execute)
+
+
+def _pending_chunks(
+    plan: Plan, settings: ApplySettings, done: set[str], earlier: set[str]
+) -> Generator[list[Op], None, None]:
+    """The operations still to do, in plan order and in chunks of exactly `apply.chunk_ops` (the last may be
+    shorter), streamed from the plan file; `earlier` collects the plan's op ids that an earlier run finished."""
+    chunk: list[Op] = []
+    # closing: a consumer that stops early (a chunk raised) closes the plan file reader at once, not at collection
+    with contextlib.closing(plan.batches(settings.chunk_ops)) as batches:
+        for ops in batches:
+            for op in ops:
+                if op.op_id in done:
+                    earlier.add(op.op_id)
+                elif op.kind != "skip":
+                    chunk.append(op)
+                    if len(chunk) == settings.chunk_ops:
+                        yield chunk
+                        chunk = []
+    if chunk:
+        yield chunk
+
+
+@contextlib.contextmanager
+def _planned(settings: ApplySettings, current: CurrentExport) -> Iterator[Plan]:
+    """Plan under the journal lock (AF24-C5): the lock admits one planner, so every spool found now was left by a
+    killed one and is swept first; this plan's spool is removed on every exit unless it became the plan file."""
+    sweep_spools(settings.journal)
     plan = build_plan(settings, current)
-    directory = plan_dir(settings.journal, plan.plan_id)
-    result = ApplyResult(plan=plan, executed=execute, directory=directory)
-    with journal_lock(settings.journal):
+    try:
+        yield plan
+    finally:
+        plan.discard()
+
+
+def _run_plan(current: CurrentExport, settings: ApplySettings, execute: bool) -> ApplyResult:
+    with journal_lock(settings.journal), _planned(settings, current) as plan:
+        directory = plan_dir(settings.journal, plan.plan_id)
+        result = ApplyResult(plan=plan, executed=execute, directory=directory)
         if execute:
             for previous in settings.journal.iterdir():
                 try:
@@ -326,7 +363,7 @@ def run_apply(
                 except (OSError, fsops.UnsafePath) as exc:
                     raise ApplyRefused(f"cannot recover earlier journal {previous}: {exc}") from exc
         make_dirs(settings.journal, directory)
-        write_table(directory / PLAN_FILE, plan.table())
+        plan.publish(directory / PLAN_FILE)
         write_json(
             directory / "plan_report.json", {"layout": REPORT_LAYOUT, "dry_run": True, **plan.summary()}
         )
@@ -339,29 +376,50 @@ def run_apply(
         result.problems.extend(sweep(directory, SEGMENTS, _roots(settings)))
         result.problems.extend(sweep(directory, f"{UNDO}/{SEGMENTS}", _roots(settings)))
         done = {r["op_id"] for r in read_records(directory / SEGMENTS) if r["status"] == "done"}
-        pending = [op for op in plan.ops if op.kind != "skip" and op.op_id not in done]
-        chunks = [pending[i : i + settings.chunk_ops] for i in range(0, len(pending), settings.chunk_ops)]
-        records: list[dict[str, Any]] = []
+        earlier: set[str] = set()
+        counts = {"done_earlier": 0, "done": 0, "conflict": 0, "failed": 0}
+        found: list[tuple[int, list[dict[str, Any]]]] = []  # (chunk number, its problems)
+
+        def collect(index: int, chunk_records: list[dict[str, Any]]) -> None:
+            mine = []
+            for r in chunk_records:
+                counts[r["status"]] += 1
+                if r["status"] != "done" or r["leftovers"]:
+                    mine.append(
+                        {
+                            "op_id": r["op_id"],
+                            "status": r["status"],
+                            "detail": r["detail"],
+                            "paths": r["leftovers"],
+                        }
+                    )
+            found.append((index, mine))
+
+        # At most `apply.workers` chunks are in flight, so only that many chunks of operations are in memory
+        # (PF-009); the chunks stream from the plan file and problems are reported in plan order.
         with ThreadPoolExecutor(max_workers=settings.workers, thread_name_prefix="apply") as pool:
-            for chunk_records in pool.map(lambda c: _run_chunk(c, settings, directory), chunks):
-                records.extend(chunk_records)
-        by_id = {op.op_id: op for op in plan.ops}
-        counts = {"done_earlier": len(done & set(by_id)), "done": 0, "conflict": 0, "failed": 0}
-        for r in records:
-            counts[r["status"]] += 1
-            if r["status"] != "done" or r["leftovers"]:
-                result.problems.append(
-                    {
-                        "op_id": r["op_id"],
-                        "status": r["status"],
-                        "detail": r["detail"],
-                        "paths": r["leftovers"],
-                    }
-                )
-        for p in result.problems:  # reconcile and sweep problems too
-            if p["op_id"] in by_id:
-                p.setdefault("relative_path", by_id[p["op_id"]].relative_path)
-                p.setdefault("source_id", by_id[p["op_id"]].source_id)
+            running: dict[Future[list[dict[str, Any]]], int] = {}
+            with contextlib.closing(_pending_chunks(plan, settings, done, earlier)) as pending:
+                for index, chunk in enumerate(pending):
+                    if len(running) >= settings.workers:
+                        finished, _ = wait(running, return_when=FIRST_COMPLETED)
+                        for future in finished:
+                            collect(running.pop(future), future.result())
+                    running[pool.submit(_run_chunk, chunk, settings, directory)] = index
+            for future in list(running):
+                collect(running.pop(future), future.result())
+        counts["done_earlier"] = len(earlier)
+        for _, mine in sorted(found, key=lambda item: item[0]):
+            result.problems.extend(mine)
+        wanted: dict[str, list[dict[str, Any]]] = defaultdict(list)  # reconcile and sweep problems too
+        for p in result.problems:
+            wanted[p["op_id"]].append(p)
+        if wanted:
+            for ops in plan.batches(settings.chunk_ops):
+                for op in ops:
+                    for p in wanted.get(op.op_id, ()):
+                        p.setdefault("relative_path", op.relative_path)
+                        p.setdefault("source_id", op.source_id)
         result.counts = counts
         write_json(
             directory / "execute_report.json",
