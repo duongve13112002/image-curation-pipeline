@@ -754,47 +754,35 @@ def peak_rss_bytes() -> int:
     return int(counters.PeakWorkingSetSize)
 
 
-@pytest.mark.real_models
-def test_cpu_live_mistral_smoke() -> None:
-    import os
+def _smoke_child(root: Path, cache_dir: str, modules: Path, spec: Any, double: bool, result: Any) -> None:
     import time
-    from importlib import import_module
-    from uuid import uuid4
 
-    torch = pytest.importorskip("torch")
-
-    import curation
-    from curation.gpu_pass.adapters.mistral_embedding import (
-        MistralEmbeddingTextAdapter,
-        MistralEmbeddingVisionAdapter,
-    )
     from curation.gpu_pass.host import ModelHost
-    from curation.gpu_pass.run import _prepare_module_cache, _remove_run_module_cache
     from curation.gpu_pass.worker import pin_worker_caches
 
-    assert Path(str(curation.__file__)).resolve().is_relative_to(Path(__file__).resolve().parents[2] / "src")
-    root = Path(os.environ.get("CLIPSTRAL_PROJECT_ROOT", ".")).resolve()
-    if not (root / "models/mistral-multimodal-embed-1b/model.safetensors").is_file():
-        pytest.skip("local Mistral model directory is absent")
-    import cv2
-
-    pytest.importorskip("torchvision")
-    pytest.importorskip("transformers")
-    pytest.importorskip("huggingface_hub")
-    torchvision = import_module("torchvision")
-
-    assert cv2.__version__ and torchvision.__version__
-    raw = entry()
-    raw["precision"] = "fp32"
-    spec = parse_model_entry("mistral-multimodal-embed-1b", raw)
     started = time.perf_counter()
+    pin_worker_caches(root, cache_dir, str(modules))
+    if double:
+        # Labelled adapter double: verifies the same child-side pinning before load.
+        assert os.environ["HF_MODULES_CACHE"] == os.environ["CURATION_MODULE_CACHE"] == str(modules)
+        assert sys.dont_write_bytecode
+        vectors = np.eye(2, 1024, dtype=np.float32)
+        result.send(
+            (
+                vectors,
+                vectors,
+                np.zeros(2, dtype=bool),
+                time.perf_counter() - started,
+                peak_rss_bytes(),
+                os.getpid(),
+            )
+        )
+        result.close()
+        return
+    import torch
+
     host = ModelHost(MistralEmbeddingVisionAdapter, root, "models", "cpu")
-    modules = root / ".tmp" / "pmb" / "module-runs" / uuid4().hex / "modules"
     try:
-        # labelled test double: the helper reads only `models_dir` from the GPU-pass settings
-        gpu_settings: Any = SimpleNamespace(models_dir="models")
-        _prepare_module_cache(root, gpu_settings, modules, (spec,))
-        pin_worker_caches(root, ".tmp/pmb/cache", str(modules))
         vision = host.use([spec])[spec.model_id]
         assert isinstance(vision, MistralEmbeddingVisionAdapter)
         text = MistralEmbeddingTextAdapter(spec)
@@ -806,14 +794,78 @@ def test_cpu_live_mistral_smoke() -> None:
         with torch.inference_mode():
             images = vision.run([red, blue])
             texts, truncated = text.encode(["a red square", "a blue square"])
-        assert images.shape == texts.shape == (2, 1024)
-        assert np.allclose(np.linalg.norm(images, axis=1), 1, atol=1e-3)
-        assert np.allclose(np.linalg.norm(texts, axis=1), 1, atol=1e-3)
-        assert not truncated.any()
-        assert (images @ texts.T)[0, 0] > (images @ texts.T)[0, 1]
-        print(f"CPU smoke wall_s={time.perf_counter() - started:.2f} peak_rss_bytes={peak_rss_bytes()}")
+        result.send((images, texts, truncated, time.perf_counter() - started, peak_rss_bytes(), os.getpid()))
     finally:
-        try:
-            host.close()
-        finally:
+        host.close()
+        result.close()
+
+
+def _run_cpu_smoke(root: Path, cache_dir: str, spec: Any, *, double: bool) -> Any:
+    import multiprocessing
+    from uuid import uuid4
+
+    from curation.gpu_pass.run import _prepare_module_cache, _remove_run_module_cache
+
+    modules = root / cache_dir / "gpu_pass" / "runs" / uuid4().hex / "modules"
+    gpu_settings: Any = SimpleNamespace(models_dir="models")  # labelled settings double
+    context = multiprocessing.get_context("spawn")
+    receiver, sender = context.Pipe(duplex=False)
+    process = context.Process(target=_smoke_child, args=(root, cache_dir, modules, spec, double, sender))
+    started = False
+    try:
+        _prepare_module_cache(root, gpu_settings, modules, () if double else (spec,))
+        process.start()
+        started = True
+        sender.close()
+        assert receiver.poll(600), "CPU smoke child timed out"
+        values = receiver.recv()
+        process.join(timeout=30)
+        assert process.exitcode == 0
+        return values
+    finally:
+        if started and process.is_alive():
+            process.terminate()
+            process.join(timeout=30)
+        receiver.close()
+        sender.close()
+        if not started or not process.is_alive():
             _remove_run_module_cache(root, modules, {})
+
+
+def test_cpu_smoke_spawned_cache_harness(tmp_path: Path) -> None:
+    root = Path(__file__).resolve().parents[2]
+    cache_dir = str((tmp_path / "cache").relative_to(root))
+    images, texts, truncated, wall, rss, pid = _run_cpu_smoke(root, cache_dir, None, double=True)
+    assert pid != os.getpid()
+    assert images.shape == texts.shape == (2, 1024)
+    assert not truncated.any() and wall >= 0 and rss > 0
+    assert not list((tmp_path / "cache" / "gpu_pass" / "runs").iterdir())
+
+
+@pytest.mark.real_models
+def test_cpu_live_mistral_smoke() -> None:
+    from importlib import import_module
+
+    pytest.importorskip("torch")
+    import curation
+
+    assert Path(str(curation.__file__)).resolve().is_relative_to(Path(__file__).resolve().parents[2] / "src")
+    root = Path(os.environ.get("CLIPSTRAL_PROJECT_ROOT", ".")).resolve()
+    if not (root / "models/mistral-multimodal-embed-1b/model.safetensors").is_file():
+        pytest.skip("local Mistral model directory is absent")
+    import cv2
+
+    pytest.importorskip("torchvision")
+    pytest.importorskip("transformers")
+    pytest.importorskip("huggingface_hub")
+    assert cv2.__version__ and import_module("torchvision").__version__
+    raw = entry()
+    raw["precision"] = "fp32"
+    spec = parse_model_entry("mistral-multimodal-embed-1b", raw)
+    images, texts, truncated, wall, rss, _ = _run_cpu_smoke(root, ".tmp/pmb/cache", spec, double=False)
+    assert images.shape == texts.shape == (2, 1024)
+    assert np.allclose(np.linalg.norm(images, axis=1), 1, atol=1e-3)
+    assert np.allclose(np.linalg.norm(texts, axis=1), 1, atol=1e-3)
+    assert not truncated.any()
+    assert (images @ texts.T)[0, 0] > (images @ texts.T)[0, 1]
+    print(f"CPU smoke wall_s={wall:.2f} peak_rss_bytes={rss}")
