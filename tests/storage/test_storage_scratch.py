@@ -34,7 +34,7 @@ def test_denied_entry_is_absent_only_after_confirmed_disappearance(
     cache = make_cache(tmp_path, 10000)
     entry = cache.cache_dir / "gone.data"
     denial = PermissionError(13, "access denied")
-    denial.winerror = 5  # type: ignore[attr-defined]  # TEST DOUBLE: Windows delete race
+    denial.winerror = 5  # type: ignore[attr-defined,unused-ignore]  # TEST DOUBLE: Windows delete race (typed on win32 only)
     monkeypatch.setattr(scratch_module, "IS_WINDOWS", True)
     if site == "lease":
         monkeypatch.setattr("builtins.open", lambda *args, **kwargs: (_ for _ in ()).throw(denial))
@@ -59,7 +59,7 @@ def test_access_denial_for_existing_entry_propagates(tmp_path: Path, monkeypatch
     entry = cache.cache_dir / "held.data"
     entry.write_bytes(b"x")
     denial = PermissionError(13, "access denied")
-    denial.winerror = 5  # type: ignore[attr-defined]  # TEST DOUBLE: genuine access denial
+    denial.winerror = 5  # type: ignore[attr-defined,unused-ignore]  # TEST DOUBLE: genuine access denial (typed on win32 only)
     monkeypatch.setattr(scratch_module, "IS_WINDOWS", True)
     monkeypatch.setattr("builtins.open", lambda *args, **kwargs: (_ for _ in ()).throw(denial))
     with pytest.raises(PermissionError):
