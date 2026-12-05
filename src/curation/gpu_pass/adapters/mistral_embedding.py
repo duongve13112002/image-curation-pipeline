@@ -19,6 +19,10 @@ from curation.gpu_pass.settings import ModelSpec
 from . import _torch
 
 _LOAD_LOCK = threading.Lock()
+# Protocol-bound: huggingface_hub writes its local-dir download metadata (`trees/<sha>.json`,
+# `download/*.metadata`) under `<local_dir>/.cache/huggingface/` (docs/note/N233). Only JSON data there,
+# at the model root, is exempt from the remote-code closure; a `.py` or a link is still refused.
+_HUB_LOCAL_DIR_METADATA = (".cache", "huggingface")
 
 
 def _verified_import_files(directory: Path, source: Path, files: Mapping[str, Path]) -> list[Path]:
@@ -75,6 +79,16 @@ def populate_module_cache(modules: Path, directory: Path, files: Mapping[str, Pa
     _verify_populated_cache(modules, directory, files)
 
 
+def _is_link(path: Path) -> bool:
+    try:
+        info = path.lstat()
+    except OSError as exc:
+        raise ModelLoadError(f"cannot inspect remote-code path: {path.name}") from exc
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
 def _verify_remote_modules(directory: Path, files: Mapping[str, Path]) -> None:
     """Close the set of locally executable modules over verified artifacts."""
     configs = ("config.json", "preprocessor_config.json", "tokenizer_config.json", "processor_config.json")
@@ -82,12 +96,19 @@ def _verify_remote_modules(directory: Path, files: Mapping[str, Path]) -> None:
         if name not in files or files[name].resolve() != (directory / name).resolve():
             raise ModelLoadError(f"remote-code configuration is not verified: {name}")
     for root, dirs, names in os.walk(directory, followlinks=False):
-        if any((Path(root) / name).is_symlink() for name in dirs):
+        # os.walk(followlinks=False) still descends into Windows junctions (Python 3.12), so reparse points count.
+        if any(_is_link(Path(root) / name) for name in dirs):
             raise ModelLoadError("remote-code directory contains a symbolic-link directory")
         for name in names:
             if name.lower().endswith((".py", ".json")):
                 path = Path(root) / name
                 relative = path.relative_to(directory).as_posix()
+                if (
+                    name.lower().endswith(".json")
+                    and Path(relative).parts[:2] == _HUB_LOCAL_DIR_METADATA
+                    and not _is_link(path)
+                ):
+                    continue
                 if relative not in files or path.is_symlink() or path.resolve() != files[relative].resolve():
                     raise ModelLoadError(f"remote-code module is not verified: {relative}")
     for name in (name for name in files if name.lower().endswith(".json")):

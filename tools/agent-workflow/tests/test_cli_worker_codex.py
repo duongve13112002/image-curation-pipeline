@@ -21,7 +21,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from aw_helpers import make_link
+from aw_helpers import is_zombie, make_link, wait_until_gone
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
@@ -1779,9 +1779,28 @@ def test_timeout_stops_the_whole_process_tree(world: World) -> None:
         "w1", {**seen[0], "_usage": cb.load_usage_settings(world.config)}, "brief", False, 0.08, 1
     )
     assert rc == 1
+    # The recorded PID is a grandchild of `run_turn` (fake codex -> sleeper): `killpg` returns before the kernel and
+    # init finish with it, and until it is reaped `pid_alive` still sees a zombie. Wait, bounded, for it to stop running.
     child = int((world.record / "child.pid").read_text(encoding="utf-8"))
-    assert not cw.pid_alive(child)
+    assert wait_until_gone(child, cw.pid_alive), f"process {child} of the killed tree still runs"
     assert world.entry()["status"].startswith("error")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="zombie processes and /proc exist only on POSIX")
+def test_zombie_aware_wait_accepts_an_unreaped_child_and_rejects_a_running_one() -> None:
+    sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        assert not is_zombie(sleeper.pid)
+        assert wait_until_gone(sleeper.pid, cw.pid_alive, deadline=0.2) is False  # still running
+        sleeper.kill()
+        # Left unreaped on purpose: it stays in the process table, so the plain liveness check keeps saying "alive".
+        assert wait_until_gone(sleeper.pid, cw.pid_alive)
+        assert is_zombie(sleeper.pid)
+        assert cw.pid_alive(sleeper.pid)
+    finally:
+        sleeper.kill()
+        sleeper.wait(timeout=60)
+    assert not is_zombie(sleeper.pid) and not cw.pid_alive(sleeper.pid)
 
 
 STORED_CODEX_KEYS = (

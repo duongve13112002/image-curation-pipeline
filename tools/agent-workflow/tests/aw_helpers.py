@@ -82,6 +82,36 @@ def make_link(link: Path, target: Path) -> bool:
     return True
 
 
+# test-only: how long a SIGKILLed process may take to leave the process table (kernel delivery, then init reaping).
+PROCESS_EXIT_DEADLINE_SECONDS = 10.0
+PROCESS_EXIT_POLL_SECONDS = 0.05
+
+
+def is_zombie(pid: int) -> bool:
+    """Linux: the process is dead and only waits for its parent (or init) to reap it (`/proc/<pid>/stat` state Z)."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    # The state letter follows the last ")" because the command name may itself hold spaces or parentheses.
+    return stat.rpartition(")")[2].split()[:1] == ["Z"]
+
+
+def wait_until_gone(
+    pid: int,
+    alive: Callable[[int], bool],
+    deadline: float = PROCESS_EXIT_DEADLINE_SECONDS,
+) -> bool:
+    """Poll until `pid` is absent or a zombie (not running any more); False when it still runs at the deadline."""
+    end = time.monotonic() + deadline
+    while True:
+        if not alive(pid) or is_zombie(pid):
+            return True
+        if time.monotonic() >= end:
+            return False
+        time.sleep(PROCESS_EXIT_POLL_SECONDS)
+
+
 def tracked_paths(root: Path) -> list[str]:
     """Repository-relative paths Git lists as tracked or untracked-but-not-ignored (never an ignored file).
     A missing or failing Git fails the test: there is no fallback that could copy ignored trees."""

@@ -1,5 +1,7 @@
 """CPU contract tests with labelled doubles; live smoke is separately marked."""
 
+import os
+import sys
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -566,6 +568,107 @@ def test_unlisted_symlink_directory_refused(tmp_path: Path) -> None:
     except OSError:
         pytest.skip("account cannot create directory symlinks")
     with pytest.raises(ModelLoadError, match="symbolic-link"):
+        _verify_remote_modules(tmp_path, files)
+
+
+def _verified_configs(directory: Path) -> dict[str, Path]:
+    files = {}
+    for name in ("config.json", "preprocessor_config.json", "tokenizer_config.json", "processor_config.json"):
+        path = directory / name
+        path.write_text("{}", encoding="utf-8")
+        files[name] = path
+    return files
+
+
+def _hub_metadata(directory: Path) -> Path:
+    # Layout written by huggingface_hub 2.4.0 for a local_dir download (docs/note/N233).
+    hub = directory / ".cache" / "huggingface"
+    (hub / "download").mkdir(parents=True)
+    (hub / "trees").mkdir()
+    (hub / "trees" / "bfdaf7bd0123.json").write_text('{"config.json": {"size": 2}}', encoding="utf-8")
+    (hub / "download" / "config.json.metadata").write_text("a\nb\n1.0\n", encoding="utf-8")
+    (hub / "download" / "model.safetensors.metadata").write_text("a\nb\n1.0\n", encoding="utf-8")
+    (hub / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n", encoding="utf-8")
+    (hub / ".gitignore").write_text("*", encoding="utf-8")
+    return hub
+
+
+def test_hub_local_dir_metadata_is_accepted(tmp_path: Path) -> None:
+    files = _verified_configs(tmp_path)
+    hub = _hub_metadata(tmp_path)
+    (hub / "download" / "nested").mkdir()
+    (hub / "download" / "nested" / "x.json").write_text("{}", encoding="utf-8")
+    _verify_remote_modules(tmp_path, files)
+
+
+@pytest.mark.parametrize(
+    "relative",
+    [
+        ".cache/huggingface/evil.py",
+        ".cache/huggingface/trees/Evil.PY",
+        ".cache/other/evil.json",
+        ".hidden/evil.json",
+        "huggingface/evil.json",
+        ".cache/evil.json",
+        "sub/.cache/huggingface/evil.json",
+    ],
+)
+def test_hub_metadata_exemption_is_exact(tmp_path: Path, relative: str) -> None:
+    files = _verified_configs(tmp_path)
+    _hub_metadata(tmp_path)
+    extra = tmp_path / relative
+    extra.parent.mkdir(parents=True, exist_ok=True)
+    extra.write_text("{}", encoding="utf-8")
+    with pytest.raises(ModelLoadError, match="[Ee]vil"):
+        _verify_remote_modules(tmp_path, files)
+
+
+@pytest.mark.parametrize("link", [".cache/huggingface/trees", ".cache/huggingface", ".cache"])
+def test_symlinked_hub_metadata_directory_refused(tmp_path: Path, link: str) -> None:
+    files = _verified_configs(tmp_path)
+    target = tmp_path / "outside"
+    (target / "trees").mkdir(parents=True)
+    (target / "trees" / "x.metadata").write_text("a", encoding="utf-8")  # the link alone must refuse
+    path = tmp_path / link
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        path.symlink_to(target, target_is_directory=True)
+    except OSError:
+        pytest.skip("account cannot create directory symlinks")
+    with pytest.raises(ModelLoadError, match="symbolic-link"):
+        _verify_remote_modules(tmp_path, files)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows junctions only")
+@pytest.mark.parametrize("link", [".cache/huggingface/trees", "sub"])
+def test_junctioned_directory_refused(tmp_path: Path, link: str) -> None:
+    # os.walk(followlinks=False) descends into junctions; is_symlink() is False for them (Python 3.12).
+    import _winapi  # type: ignore[import-not-found,unused-ignore]
+
+    files = _verified_configs(tmp_path)
+    target = tmp_path / "outside"
+    target.mkdir()
+    (target / "x.metadata").write_text("a", encoding="utf-8")
+    path = tmp_path / link
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _winapi.CreateJunction(str(target), str(path))  # type: ignore[attr-defined,unused-ignore]
+    try:
+        with pytest.raises(ModelLoadError, match="symbolic-link"):
+            _verify_remote_modules(tmp_path, files)
+    finally:
+        os.rmdir(path)  # removes the junction only, never its target
+
+
+def test_symlinked_hub_metadata_file_refused(tmp_path: Path) -> None:
+    files = _verified_configs(tmp_path)
+    hub = _hub_metadata(tmp_path)
+    target = tmp_path / "outside.txt"
+    target.write_text("{}", encoding="utf-8")
+    try:
+        (hub / "trees" / "link.json").symlink_to(target)
+    except OSError:
+        pytest.skip("account cannot create file symlinks")
+    with pytest.raises(ModelLoadError, match="link.json"):
         _verify_remote_modules(tmp_path, files)
 
 
