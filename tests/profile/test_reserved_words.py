@@ -305,7 +305,11 @@ def test_the_ground_truth_output_root_is_contained_after_resolving_links(
 
     outside = tmp_path / "elsewhere"
     outside.mkdir()
-    if not make_dir_link(root / "gt_link", outside):
+    # T-AF-05 made the key data-rooted (`data_root/<ground_truth.output.root>`, docs/stages/G-ground-truth.md),
+    # so the escaping link sits under the data root, not the project root
+    data_root = root / get_path(ready, "storage.data_root")
+    data_root.mkdir(parents=True, exist_ok=True)
+    if not make_dir_link(data_root / "gt_link", outside):
         pytest.skip("no symlink or junction available in this environment")
     set_path(ready, "ground_truth.output.root", "gt_link/out")
     assert has_problem(problems_of(root, ready), "ground_truth.output.root", "path")

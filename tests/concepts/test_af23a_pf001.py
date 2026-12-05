@@ -5,6 +5,7 @@ from pathlib import Path
 from threading import local
 
 import numpy as np
+import pytest
 from test_refscore import _s3, _tree
 
 from c_helpers import build_project
@@ -17,8 +18,12 @@ from curation.concepts.run import current_chain, prepare_source
 from curation.concepts.tables import SPACE_CONCEPT, STAGE_CONCEPTS, STAGE_REF_STATS, STAGE_STATS
 
 
-def test_population_is_read_once_per_statistics_stage(tmp_path: Path, monkeypatch) -> None:
-    project = build_project(tmp_path, _tree())
+def test_population_is_read_once_per_statistics_stage(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch
+) -> None:
+    # a short root (the suite's `mktemp("c")` pattern): the long test-name folder overran the Windows 259-character
+    # key path on the CI runner (run 47479179680)
+    project = build_project(tmp_path_factory.mktemp("c"), _tree())
     reads = []
     worker = local()
     real = stat_intermediate.read_population
@@ -64,8 +69,10 @@ def test_route_identity_only_changes_statistics_hashes(tmp_path: Path, monkeypat
     assert before[2] != after[2]
 
 
-def test_interrupted_parts_resume_and_equal_serial(tmp_path: Path, monkeypatch) -> None:
-    project = build_project(tmp_path, _tree())
+def test_interrupted_parts_resume_and_equal_serial(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch
+) -> None:
+    project = build_project(tmp_path_factory.mktemp("c"), _tree())  # short root, as above
     try:
         settings = project.settings(**{"concepts.stats.concept_block": 1})
         _s3(project, **{"concepts.stats.concept_block": 1})

@@ -4,10 +4,12 @@ from typing import Any
 
 import numpy as np
 import pytest
-import torch
 
 from curation.probe.errors import ProbeNotConverged
 from curation.probe.solver import TorchSolver
+
+# every test drives TorchSolver; an environment without torch (the CPU CI profile) skips the module cleanly
+torch = pytest.importorskip("torch")
 
 
 def test_float32_gradient_compares_to_float64_tolerance() -> None:

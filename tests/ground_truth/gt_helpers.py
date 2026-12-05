@@ -208,7 +208,9 @@ def storage_values(root: Path) -> dict[str, Any]:
         "map_timeout_s": 30,
         "claim_lease_s": 3600,
         "posix": {  # filesystems: the example profiles' list (decision 713)
-            "replace_retries": {"max": 3, "backoff_s": 0.0},
+            # T-P3BATCH2 item 8 values (stage and fit helpers): 3 immediate retries lose a Windows sharing burst on the CI
+            # runner (WinError 5 in the parallel crawl writes, run 47479179680); a real wait rides it out
+            "replace_retries": {"max": 6, "backoff_s": 0.02},
             "filesystems": ["ntfs", "ext4", "tmpfs", "xfs", "btrfs"],
         },
         "scratch": {

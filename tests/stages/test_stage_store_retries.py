@@ -4,10 +4,11 @@ moment of a sharing violation under load); a real wait with a larger count rides
 
 import os
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from curation.storage import Storage
+from curation.storage import Storage, anchored
 from curation.storage.base import write_bytes
 
 
@@ -15,16 +16,17 @@ from curation.storage.base import write_bytes
 def test_the_stage_test_store_rides_out_a_burst_of_sharing_violations(
     root: Path, store: Storage, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    real = os.replace
+    real = anchored.PlatformDir.rename
     refused = [0]
 
-    def busy(src: object, dst: object, *args: object, **kwargs: object) -> None:
+    def busy(self: Any, name: str, destination: Any, new_name: str, *, replace: bool) -> None:
         if refused[0] < 4:  # a burst longer than the old 3 immediate retries
             refused[0] += 1
             raise PermissionError(13, "the file is held by another process")
-        real(src, dst, *args, **kwargs)  # type: ignore[arg-type]
+        real(self, name, destination, new_name, replace=replace)
 
-    monkeypatch.setattr(os, "replace", busy)  # `storage/posix.py` calls `os.replace` through the module
+    # T-ANCHORWRITE (decisions 697, 699-701): the writer's replace is the anchored directory rename, not `os.replace`
+    monkeypatch.setattr(anchored.PlatformDir, "rename", busy)
     write_bytes(store.backend, "burst.json", b"{}")
     assert refused[0] == 4 and store.backend.read("burst.json") == b"{}"
     assert store.counters.snapshot()["posix.replace.retries"] >= 4
