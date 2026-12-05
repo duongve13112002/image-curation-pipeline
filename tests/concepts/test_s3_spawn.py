@@ -156,7 +156,7 @@ def test_s3_worker_pins_existing_run_cache_and_does_not_remove_it(
     for name in (*environment._FOLDER_VARS, *environment._FLAG_VARS, "CURATION_MODULE_CACHE"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(sys, "dont_write_bytecode", sys.dont_write_bytecode)
-    modules = tmp_path / "run/modules"
+    modules = tmp_path / "cache/gpu_pass/run/modules"
     modules.mkdir(parents=True)
     marker = modules / "safe.py"
     marker.write_text("safe", encoding="utf-8")

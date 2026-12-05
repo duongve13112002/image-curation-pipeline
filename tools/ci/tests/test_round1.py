@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable
+from typing import Any, cast
 
 import pytest
 from ci_helpers import CI_DIR, Env
@@ -51,8 +52,8 @@ def kill_tool_at_hang(env: Env) -> None:
     marker.unlink()
 
 
-def runs(env: Env) -> dict:
-    return env.fake_state()["runs"]
+def runs(env: Env) -> dict[str, Any]:
+    return cast(dict[str, Any], env.fake_state()["runs"])
 
 
 @pytest.mark.parametrize(
@@ -67,7 +68,7 @@ def runs(env: Env) -> dict:
     ids=["after-lock", "after-public", "after-dispatch", "during-wait", "during-restore"],
 )
 def test_crash_leftovers_at_each_phase_end_private_with_ensure_private(
-    make_env: Make, hang: dict, expect_cancel: bool
+    make_env: Make, hang: dict[str, Any], expect_cancel: bool
 ) -> None:
     env = make_env({"hang": hang, "run_completes_after_views": 1000}, run_appearance_timeout_seconds=2)
     kill_tool_at_hang(env)
@@ -94,9 +95,9 @@ def test_unknown_run_view_after_dispatch_keeps_state(
 ) -> None:
     # Reviewer probe test_probe_orphan_run_when_run_view_fails_right_after_dispatch, now a regression test.
     env = make_env({"delay_seconds": {"run view": 4}}, command_timeout_seconds=1)
-    assert main(env, "run") == gh_ci.EXIT_RESTORE_FAILED
+    assert main(env, "run") == gh_ci.EXIT_ERROR
     assert not runs(env)["1001"].get("cancel_requested")
-    assert env.fake_state()["visibility"] == "public" and env.state_file().exists()
+    assert env.fake_state()["visibility"] == "private" and env.state_file().exists()
     assert "not dispatched by this invocation" not in capsys.readouterr().err
 
 
@@ -170,7 +171,7 @@ def test_ensure_private_finds_dispatched_run_by_correlation(make_env: Make) -> N
     ],
     ids=["other-repo", "other-owner", "other-host", "unparsable"],
 )
-def test_target_must_be_the_repository_of_git_remote(make_env: Make, scenario: dict) -> None:
+def test_target_must_be_the_repository_of_git_remote(make_env: Make, scenario: dict[str, Any]) -> None:
     env = make_env(scenario)
     assert main(env, "run") == gh_ci.EXIT_REFUSED
     assert env.edits() == [] and not env.state_file().exists()
@@ -238,7 +239,7 @@ def test_second_ctrl_c_is_ignored_once_the_first_was_seen(make_env: Make) -> Non
     tool = gh_ci.Tool(ci_config.load(env.config, env.root), env.root)
     previous = tool.interrupt_guard()
     try:
-        handler = signal.getsignal(signal.SIGINT)
+        handler = cast(Callable[[int, Any], None], signal.getsignal(signal.SIGINT))
         with pytest.raises(KeyboardInterrupt):
             handler(signal.SIGINT, None)
         handler(signal.SIGINT, None)  # second press: no exception, the restore keeps going

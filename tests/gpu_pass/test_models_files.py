@@ -109,26 +109,26 @@ def test_the_cache_variables_point_inside_the_project_and_the_libraries_go_offli
     env: dict[str, str] = {}
     set_ = pin_caches(root, ".cache", env)
     assert set_ == env == cache_environment(root, ".cache")
-    assert_inside(root, env)
+    assert_inside(root, env, cache_dir=".cache")
     for name in ("HF_HOME", "HF_HUB_CACHE", "TORCH_HOME", "XDG_CACHE_HOME"):
         assert Path(env[name]).is_dir() and (root / ".cache" / "gpu_pass") in Path(env[name]).parents
     assert env["HF_HUB_OFFLINE"] == "1" and env["TRANSFORMERS_OFFLINE"] == "1"
     env["HF_HOME"] = str(root.parent / "global-cache")
     with pytest.raises(RuntimeError, match="HF_HOME"):
-        assert_inside(root, env)
+        assert_inside(root, env, cache_dir=".cache")
     env.pop("HF_HOME")
     with pytest.raises(RuntimeError, match="HF_HOME"):
-        assert_inside(root, env)
+        assert_inside(root, env, cache_dir=".cache")
     pin_caches(root, ".cache", env)
     env["HF_HUB_OFFLINE"] = "0"
     with pytest.raises(RuntimeError, match="HF_HUB_OFFLINE"):
-        assert_inside(root, env)
+        assert_inside(root, env, cache_dir=".cache")
 
 
 def test_another_cache_directory_moves_every_library_cache_and_an_outside_one_is_refused(root: Path) -> None:
     env: dict[str, str] = {}
     pin_caches(root, "cache/alt", env)
-    assert_inside(root, env)
+    assert_inside(root, env, cache_dir="cache/alt")
     for name in ("HF_HOME", "HF_HUB_CACHE", "TORCH_HOME", "XDG_CACHE_HOME"):
         assert (root / "cache" / "alt" / "gpu_pass") in Path(env[name]).parents
     assert not (

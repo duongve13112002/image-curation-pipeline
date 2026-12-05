@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 TESTS = Path(__file__).resolve().parent
 CI_DIR = TESTS.parent
@@ -40,7 +40,7 @@ def base_config() -> dict[str, Any]:
         restore_backoff_seconds=0,
         session_check_timeout_seconds=5,
     )
-    return data
+    return cast(dict[str, Any], data)
 
 
 class Env:
@@ -59,7 +59,7 @@ class Env:
         return [entry["argv"] for entry in self.transcript() if entry["tool"] == "gh"]
 
     def fake_state(self) -> dict[str, Any]:
-        return json.loads((self.root / "fake-state.json").read_text(encoding="utf-8"))
+        return cast(dict[str, Any], json.loads((self.root / "fake-state.json").read_text(encoding="utf-8")))
 
     def edits(self) -> list[str]:
         return [c[c.index("--visibility") + 1] for c in self.gh_calls() if c[:2] == ["repo", "edit"]]

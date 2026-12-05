@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import time
 import types
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 from ci_helpers import HEAD, OTHER, Env
@@ -53,7 +55,9 @@ def test_private_recovery_ignores_invalid_scan_config(make_env: Make, key: str) 
         ({"gitleaks_report": "not json"}, gh_ci.EXIT_REFUSED),
     ],
 )
-def test_gitleaks_subprocess_gate(make_env: Make, scenario: dict, expected: int, capsys) -> None:
+def test_gitleaks_subprocess_gate(
+    make_env: Make, scenario: dict[str, Any], expected: int, capsys: pytest.CaptureFixture[str]
+) -> None:
     env = make_env(scenario)
     assert run(env) == expected
     assert ("public" in env.edits()) == (expected == gh_ci.EXIT_OK)
@@ -68,22 +72,22 @@ def test_transient_view_error_recovers(make_env: Make, fault: str) -> None:
     assert_private_and_clean(env)
 
 
-def test_persistent_404_retains_public_and_state(make_env: Make) -> None:
+def test_persistent_404_restores_private_and_retains_state(make_env: Make) -> None:
     env = make_env({"fail": {"run_view_404": "always"}}, run_view_retry_limit=2)
     assert run(env) != gh_ci.EXIT_OK
-    assert env.fake_state()["visibility"] == "public"
+    assert env.fake_state()["visibility"] == "private"
     assert env.state_file().exists()
     assert not cancelled_ids(env)
 
 
-def test_unconfirmed_cancel_retains_public_and_state(make_env: Make) -> None:
+def test_unconfirmed_cancel_restores_private_and_retains_state(make_env: Make) -> None:
     env = make_env(
         {"run_never_completes": True, "cancel_completes": False},
         run_wait_timeout_seconds=2,
         cancel_wait_timeout_seconds=2,
     )
     assert run(env) != gh_ci.EXIT_OK
-    assert env.fake_state()["visibility"] == "public"
+    assert env.fake_state()["visibility"] == "private"
     assert env.state_file().exists()
 
 
@@ -105,7 +109,7 @@ def test_connection_error_during_poll_does_not_cancel(make_env: Make) -> None:
     "scenario,warn", [({"title_missing_first_view": True}, False), ({"title_always_missing": True}, True)]
 )
 def test_title_checked_at_completion(
-    make_env: Make, capsys: pytest.CaptureFixture[str], scenario: dict, warn: bool
+    make_env: Make, capsys: pytest.CaptureFixture[str], scenario: dict[str, Any], warn: bool
 ) -> None:
     env = make_env({**scenario, "run_completes_after_views": 2})
     assert run(env) == gh_ci.EXIT_OK
@@ -125,7 +129,7 @@ def test_retry_uses_overridden_poll_interval(make_env: Make, monkeypatch: pytest
         return result
 
     monkeypatch.setattr(tool, "gh_json", reply)
-    monkeypatch.setattr(gh_ci.time, "sleep", sleeps.append)
+    monkeypatch.setattr(time, "sleep", sleeps.append)
     assert tool.run_view("owner/repo", 1)["status"] == "completed"
     assert sleeps == [0.25]
 
@@ -138,7 +142,7 @@ def test_json_error_preserves_bounded_stderr(
     tool = gh_ci.Tool(ci_config.load(env.config, env.root), env.root)
     stderr = "diagnostic " + "x" * 30
     monkeypatch.setattr(
-        gh_ci.subprocess,
+        subprocess,
         "run",
         lambda *a, **k: types.SimpleNamespace(returncode=returncode, stdout=stdout, stderr=stderr),
     )
@@ -154,7 +158,7 @@ def test_json_success_reports_bounded_stderr(
     env = make_env()
     tool = gh_ci.Tool(ci_config.load(env.config, env.root), env.root)
     monkeypatch.setattr(
-        gh_ci.subprocess,
+        subprocess,
         "run",
         lambda *a, **k: types.SimpleNamespace(returncode=0, stdout='{"ok": true}', stderr="warning"),
     )
@@ -237,7 +241,7 @@ def test_head_mismatch_is_an_error_even_when_green(make_env: Make) -> None:
         "gh-down",
     ],
 )
-def test_preflight_refuses_without_any_change(make_env: Make, scenario: dict) -> None:
+def test_preflight_refuses_without_any_change(make_env: Make, scenario: dict[str, Any]) -> None:
     env = make_env(scenario)
     assert run(env) == gh_ci.EXIT_REFUSED
     assert env.edits() == []
@@ -297,9 +301,9 @@ def test_cancel_that_never_finishes_keeps_state(make_env: Make) -> None:
         run_wait_timeout_seconds=2,
         cancel_wait_timeout_seconds=2,
     )
-    assert run(env) == gh_ci.EXIT_RESTORE_FAILED
+    assert run(env) == gh_ci.EXIT_TIMEOUT
     assert "1001" in cancelled_ids(env)
-    assert env.fake_state()["visibility"] == "public" and env.state_file().exists()
+    assert env.fake_state()["visibility"] == "private" and env.state_file().exists()
 
 
 def test_foreign_unfinished_run_is_reported_not_cancelled(
@@ -309,7 +313,7 @@ def test_foreign_unfinished_run_is_reported_not_cancelled(
     # The foreign run starts after the preflight: inject it when our dispatch happens.
     original = gh_ci.Tool.dispatch
 
-    def dispatch_then_foreign(self: gh_ci.Tool, *args: object) -> int:
+    def dispatch_then_foreign(self: gh_ci.Tool, *args: Any) -> int:
         run_id = original(self, *args)
         state = env.fake_state()
         state["runs"]["555"] = {"databaseId": 555, "status": "in_progress", "headSha": OTHER, "views": 0}
@@ -340,7 +344,7 @@ def test_interrupt_during_wait_cancels_our_run_and_ends_private(
             state = json.loads(env.state_file().read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return False
-        return state.get("phase") == "running" and state.get("run_id") == 1001
+        return cast(bool, state.get("phase") == "running" and state.get("run_id") == 1001)
 
     def interrupting_sleep(seconds: float) -> None:
         if not fired and run_is_bound_and_polled():
@@ -594,7 +598,9 @@ PRIVATE_NO_RUN = {"visibility": "private", "dispatch_prints_url": False, "run_ap
     ],
     ids=["no-run-recorded", "zero-hit-lookup"],
 )
-def test_already_private_state_of_a_run_that_never_appeared_is_cleared(make_env: Make, state: dict) -> None:
+def test_already_private_state_of_a_run_that_never_appeared_is_cleared(
+    make_env: Make, state: dict[str, Any]
+) -> None:
     """F8: the private path reads "no run" like the public path: state cleared, error exit, nothing cancelled."""
     env = make_env(PRIVATE_NO_RUN, run_appearance_timeout_seconds=2)
     env.state_file().parent.mkdir(parents=True)

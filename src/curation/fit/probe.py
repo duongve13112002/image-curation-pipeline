@@ -386,7 +386,7 @@ def main(argv: list[str] | None = None) -> int:
     from curation.profile.load import load_profile
     from curation.storage import Storage, StorageSettings
 
-    root = Path.cwd()
+    root = Path.cwd().resolve()
     config = load_profile(args.profile, project_root=root)
     probe = ProbeSettings.from_config(config)
     if not probe.enabled:

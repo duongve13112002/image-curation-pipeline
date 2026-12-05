@@ -39,7 +39,7 @@ from datetime import UTC, datetime
 from functools import cache
 from pathlib import Path
 from types import ModuleType
-from typing import Any, TextIO
+from typing import Any, TextIO, cast
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ci_config  # noqa: E402  (sibling module; the script runs without an installed package)
@@ -177,7 +177,7 @@ class Tool:
     ) -> str:
         argv = [*base, *args]
         try:
-            done = subprocess.run(
+            done: subprocess.CompletedProcess[str] = subprocess.run(
                 argv,
                 cwd=self.root,
                 env=self.env,
@@ -377,17 +377,17 @@ class Tool:
         """ALIVE, GONE or UNKNOWN (cli_worker.process_state): a reused PID with another creation time is GONE."""
         ident = identity()
         if data is None:
-            return ident.UNKNOWN
+            return cast(str, ident.UNKNOWN)
         pid, created = ident.as_pid(data.get("pid")), ident.as_time(data.get("created"))
         if pid is None:
-            return ident.UNKNOWN
+            return cast(str, ident.UNKNOWN)
         if created is None:
             # No usable creation time: only "no process has this PID" is certain.
             try:
-                return ident.GONE if ident.process_start(pid) is None else ident.UNKNOWN
+                return cast(str, ident.GONE if ident.process_start(pid) is None else ident.UNKNOWN)
             except ident.IdentityUnavailable:
-                return ident.UNKNOWN
-        return ident.process_state(pid, created)
+                return cast(str, ident.UNKNOWN)
+        return cast(str, ident.process_state(pid, created))
 
     def _create_lock(self, text: str) -> bool:
         """Create the lock with its content in one step (hard link of a written file); False when it exists."""
@@ -651,11 +651,12 @@ class Tool:
             run_id = int(match.group(1))
             self.log(f"dispatch returned run {run_id}")
         else:
-            run_id = self.find_run(repo, nonce, head)
-            if run_id is None:
+            found_run = self.find_run(repo, nonce, head)
+            if found_run is None:
                 state["no_run"] = True
                 self.write_state(state)
                 raise ToolError("no matching run appeared within run_appearance_timeout_seconds")
+            run_id = found_run
         state.update(phase="running", run_id=run_id)
         self.write_state(state)
         return run_id
@@ -747,7 +748,7 @@ class Tool:
             except OSError as exc:
                 self.log(f"cannot update the state file: {exc}")
             if self.status_unknown:
-                self.log("run status unknown after retry limit; retaining visibility and state")
+                self.log("run status unknown after retry limit; retaining state")
                 return False
             if (
                 own_run is None
@@ -758,7 +759,7 @@ class Tool:
                 try:
                     own_run = self.own_run_from_state(repo, state)
                 except (CommandError, ToolError) as exc:
-                    self.log(f"run lookup failed: {exc}; retaining visibility and state")
+                    self.log(f"run lookup failed: {exc}; retaining state")
                     return False
                 if (
                     own_run is None
@@ -769,13 +770,13 @@ class Tool:
                     self.write_state(state)
                     self.log("no matching dispatched run appeared")
             if own_run is None and not finished and state.get("dispatched") and not state.get("no_run"):
-                self.log("run state unknown: cannot identify dispatched run; retaining visibility and state")
+                self.log("run state unknown: cannot identify dispatched run; retaining state")
                 return False
             if own_run is not None and not finished:
                 try:
                     unfinished = self.run_view(repo, own_run).get("status") != COMPLETED
                 except CommandError as exc:
-                    self.log(f"run state unknown: {exc}; retaining visibility and state")
+                    self.log(f"run state unknown: {exc}; retaining state")
                     return False
                 if unfinished:
                     try:
@@ -784,7 +785,7 @@ class Tool:
                         self.log(f"run state unknown: {exc}")
                         confirmed = False
                     if not confirmed:
-                        self.log("run completion unconfirmed; retaining visibility and state")
+                        self.log("run completion unconfirmed; retaining state")
                         return False
             try:
                 others = [r for r in self.unfinished_runs(repo) if r.get("databaseId") != own_run]
@@ -889,7 +890,33 @@ class Tool:
                 self.log(f"error: {type(exc).__name__}: {exc}")
                 result = EXIT_ERROR
             finally:
-                restored = self.restore(repo, run_id, state, finished=finished)
+                restored = False
+                try:
+                    restored = self.restore(repo, run_id, state, finished=finished)
+                except Exception as exc:  # noqa: BLE001 - still attempt emergency privacy restoration
+                    self.log(f"restore failed: {type(exc).__name__}: {exc}")
+                finally:
+                    if not restored and state.get("phase") != "restore-failed":
+                        try:
+                            emergency_previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
+                        except ValueError:  # not the main thread
+                            emergency_previous = None
+                        try:
+                            try:
+                                restored = self.make_private(repo)
+                                if restored:
+                                    self.log("repository is private (verified by read-back); retaining state")
+                                    if result == EXIT_OK:
+                                        result = EXIT_ERROR
+                                else:
+                                    self.log(
+                                        f"!!! RESTORE FAILED: repository may be PUBLIC; run `{ENSURE_HINT}`. !!!"
+                                    )
+                            except Exception as exc:  # noqa: BLE001 - report an unsuccessful emergency restore
+                                self.log(f"emergency private restore failed: {exc}")
+                        finally:
+                            if emergency_previous is not None:
+                                signal.signal(signal.SIGINT, emergency_previous)
             return result if restored else EXIT_RESTORE_FAILED
         finally:
             if previous is not None:

@@ -143,7 +143,13 @@ def test_multi_gpu_exact_is_distributed(monkeypatch: pytest.MonkeyPatch, tmp_pat
         SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: True, device_count=lambda: 2)),
     )
     monkeypatch.setattr(search, "TorchExact", lambda corpus, space, block_rows, device: object())
-    settings = SimpleNamespace(compute="gpu", gpus=[1, 0], block_rows=2, exact_below_occurrences=10)
+    settings = SimpleNamespace(
+        compute="gpu",
+        gpus=[1, 0],
+        block_rows=2,
+        exact_below_occurrences=10,
+        gpu_pass=SimpleNamespace(teardown_timeout_s=1),
+    )
     engine = make_searcher(cast(Any, object()), np.array([0, 1]), cast(Any, settings))
     assert set(getattr(engine, "devices", (getattr(engine, "device", None),))) == {"cuda:1", "cuda:0"}
 
@@ -195,7 +201,7 @@ def test_query_rows_are_dispatched_to_each_device_and_ordered(monkeypatch: pytes
             return queries[:, None].astype(np.float32), queries[:, None]
 
     monkeypatch.setattr(search, "TorchExact", Engine)
-    engine = search.MultiTorchExact(cast(Any, object()), np.array([0]), 2, ("cuda:2", "cuda:1"))
+    engine = search.MultiTorchExact(cast(Any, object()), np.array([0]), 2, ("cuda:2", "cuda:1"), 1)
     scores, nodes = engine.search(np.array([4, 3, 2, 1]), 1)
     assert sorted(calls) == [("cuda:1", [2, 1]), ("cuda:2", [4, 3])]
     assert scores[:, 0].tolist() == [4, 3, 2, 1]

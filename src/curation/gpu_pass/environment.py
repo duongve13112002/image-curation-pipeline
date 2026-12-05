@@ -117,6 +117,9 @@ def pin_caches(
     wanted = cache_environment(project_root, cache_dir)
     if modules is not None:
         _check_path(project_root, modules)
+        base = fspath.resolve(Path(wanted["HF_HOME"]).parent)
+        if not fspath.is_under(fspath.resolve(modules), base):
+            raise GpuPassError("run module cache must be inside the configured gpu_pass cache")
         if not modules.is_dir():
             raise GpuPassError("run module cache does not exist")
         wanted["HF_MODULES_CACHE"] = str(modules)
@@ -130,14 +133,15 @@ def pin_caches(
     return wanted
 
 
-def assert_inside(project_root: Path, env: MutableMapping[str, str] | None = None) -> None:
-    """Raise `RuntimeError` unless every cache variable is set and points inside the project root."""
+def assert_inside(project_root: Path, env: MutableMapping[str, str] | None = None, *, cache_dir: str) -> None:
+    """Raise unless every cache variable resolves inside the configured GPU-pass cache."""
     source = os.environ if env is None else env
-    root = fspath.resolve(project_root)
+    check_cache_dir(project_root, cache_dir)
+    root = fspath.resolve(Path(cache_environment(project_root, cache_dir)["HF_HOME"]).parent)
     for name in _FOLDER_VARS:
         value = source.get(name)
         if not value or not fspath.is_under(fspath.resolve(Path(value)), root):
-            raise RuntimeError(f"{name} does not point inside the project root ({value!r})")
+            raise RuntimeError(f"{name} does not point inside the configured gpu_pass cache ({value!r})")
     for name, flag in _FLAG_VARS.items():
         if source.get(name) != flag:
             raise RuntimeError(f"{name} is not {flag!r}")

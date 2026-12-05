@@ -15,12 +15,14 @@ from __future__ import annotations
 
 import os
 import shutil
+import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Protocol
 
 import numpy as np
 from numpy.typing import NDArray
 
+from curation import cancel, teardown
 from curation.gpu_pass import devices as gpu_devices
 from curation.gpu_pass.environment import set_cuda_device_order
 
@@ -157,18 +159,52 @@ class MultiTorchExact:
 
     name = "exact_torch_cuda"
 
-    def __init__(self, corpus: Corpus, space: I64, block_rows: int, devices: tuple[str, ...]) -> None:
+    def __init__(
+        self, corpus: Corpus, space: I64, block_rows: int, devices: tuple[str, ...], timeout_s: float
+    ) -> None:
         self.devices = devices
+        self.timeout_s = timeout_s
         self._engines = tuple(TorchExact(corpus, space, block_rows, device) for device in devices)
 
     def search(self, queries: I64, k: int) -> tuple[F32, I64]:
         if not len(queries):
             return self._engines[0].search(queries, k)
         parts = np.array_split(queries, min(len(queries), len(self._engines)))
-        with ThreadPoolExecutor(max_workers=len(parts)) as pool:
-            results = list(
-                pool.map(lambda pair: pair[0].search(pair[1], k), zip(self._engines, parts, strict=False))
+        pool = ThreadPoolExecutor(max_workers=len(parts))
+        futures = []
+        try:
+            for engine, part in zip(self._engines, parts, strict=False):
+                future = pool.submit(engine.search, part, k)
+                futures.append(future)
+                future.add_done_callback(teardown.wake)
+            teardown.await_settled(
+                "dedup",
+                "exact search blocks",
+                lambda: (
+                    all(f.done() for f in futures)
+                    or any(f.done() and f.exception(timeout=0) is not None for f in futures)
+                ),
+                lambda: cancel.stop_cutoff(self.timeout_s),
             )
+            for future in futures:
+                if future.done() and future.exception(timeout=0) is not None:
+                    future.result(timeout=0)
+            cancel.check("dedup exact search")
+            results = [future.result(timeout=0) for future in futures]
+        except BaseException as exc:
+            pool.shutdown(wait=False, cancel_futures=True)
+            entered = time.monotonic()
+            teardown.exit_settled(
+                exc,
+                lambda: teardown.await_settled(
+                    "dedup",
+                    "running exact search blocks",
+                    lambda: all(f.done() for f in futures),
+                    lambda: teardown.close_deadline(self.timeout_s, entered),
+                ),
+            )
+            raise
+        pool.shutdown(wait=False)
         return np.concatenate([r[0] for r in results]), np.concatenate([r[1] for r in results])
 
 
@@ -327,7 +363,7 @@ def make_exact_searcher(corpus: Corpus, space: I64, settings: DedupSettings) -> 
     devices = _cuda_devices(settings)
     if len(devices) == 1:
         return TorchExact(corpus, space, settings.block_rows, devices[0])
-    return MultiTorchExact(corpus, space, settings.block_rows, devices)
+    return MultiTorchExact(corpus, space, settings.block_rows, devices, settings.gpu_pass.teardown_timeout_s)
 
 
 def is_approximate(n_descriptors: int, settings: DedupSettings) -> bool:

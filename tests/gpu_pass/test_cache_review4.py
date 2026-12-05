@@ -62,16 +62,18 @@ def test_parent_traversal_refused_before_any_mkdir(tmp_path: Path) -> None:
 def test_linked_run_cache_refused_before_other_cache_mkdir(tmp_path: Path) -> None:
     outside = tmp_path / "outside"
     outside.mkdir()
-    _link_or_junction(tmp_path / "run", outside)
+    base = tmp_path / "cache/gpu_pass"
+    base.mkdir(parents=True)
+    _link_or_junction(base / "run", outside)
     with pytest.raises(GpuPassError):
-        environment.pin_caches(tmp_path, "cache", modules=tmp_path / "run/modules")
+        environment.pin_caches(tmp_path, "cache", modules=tmp_path / "cache/gpu_pass/run/modules")
     assert not list(outside.iterdir())
-    assert not (tmp_path / "cache").exists()
+    assert not (base / "torch").exists()
 
 
 def test_worker_refuses_missing_parent_cache(tmp_path: Path) -> None:
     with pytest.raises(GpuPassError, match="does not exist"):
-        environment.pin_caches(tmp_path, "cache", modules=tmp_path / "run/modules")
+        environment.pin_caches(tmp_path, "cache", modules=tmp_path / "cache/gpu_pass/run/modules")
     assert not (tmp_path / "run").exists()
 
 
@@ -80,7 +82,7 @@ def test_worker_keeps_parent_cache_on_failure(tmp_path: Path, monkeypatch: pytes
         monkeypatch.setitem(os.environ, name, os.environ.get(name, ""))
     monkeypatch.setattr(sys, "dont_write_bytecode", sys.dont_write_bytecode)
     monkeypatch.setattr(worker, "worker_main", lambda *args: (_ for _ in ()).throw(RuntimeError("test")))
-    modules = tmp_path / "run/modules"
+    modules = tmp_path / "cache/gpu_pass/run/modules"
     modules.mkdir(parents=True)
     marker = modules / "verified.py"
     marker.write_text("safe", encoding="utf-8")
