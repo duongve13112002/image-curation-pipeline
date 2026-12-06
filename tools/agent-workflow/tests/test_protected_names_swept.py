@@ -84,6 +84,44 @@ def test_the_sweep_refuses_a_base_temp_outside_the_projects_tmp(tmp_path: Path) 
     assert (outside / "models" / "deep" / "weights.bin").is_file()  # nothing was deleted
 
 
+def test_a_worktree_accepts_a_base_temp_in_the_main_checkouts_tmp_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T-AGYTMP: the agy test runner's TEMP is `<main>/.tmp/at/<id8>/t`, outside the worktree; the sweep of a worktree
+    accepts that base, but never one in another worktree or outside the main checkout's `.tmp`."""
+    main = Path(os.path.realpath(tmp_path)) / "m"
+    worktree = main / ".tmp" / "worktrees" / "w"
+    worktree.mkdir(parents=True)
+    monkeypatch.setattr(GUARD, "PROJECT", worktree)
+    runner = main / ".tmp" / "at" / "63aacdc7" / "t" / "pytest-of-x" / "pytest-0"
+    runner.mkdir(parents=True)
+    assert pn.checked_base(runner, worktree) == runner
+    own = worktree / ".tmp" / "b"
+    own.mkdir(parents=True)
+    assert pn.checked_base(own, worktree) == own
+    other = main / ".tmp" / "worktrees" / "v" / ".tmp" / "b"
+    other.mkdir(parents=True)
+    with pytest.raises(pn.SweepRefused, match="not in the main checkout"):
+        pn.checked_base(other, worktree)
+    for refused in (main / "data" / "b", worktree / "src" / "b"):
+        refused.mkdir(parents=True)
+        with pytest.raises(pn.SweepRefused):
+            pn.checked_base(refused, worktree)
+
+
+def test_a_plain_checkout_does_not_accept_its_parents_tmp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only a checkout at `<main>/.tmp/worktrees/<n>` gets the main-checkout `.tmp`; any other project keeps its own."""
+    project = Path(os.path.realpath(tmp_path)) / "m" / ".tmp" / "other" / "w"
+    project.mkdir(parents=True)
+    monkeypatch.setattr(GUARD, "PROJECT", project)
+    base = project.parent.parent / "at" / "t"
+    base.mkdir(parents=True)
+    with pytest.raises(pn.SweepRefused, match="not below"):
+        pn.checked_base(base, project)
+
+
 def test_the_sweep_refuses_the_project_root_itself_and_the_tmp_directory(tmp_path: Path) -> None:
     for refused in (REPO, REPO / ".tmp"):
         with pytest.raises(pn.SweepRefused, match="not below"):

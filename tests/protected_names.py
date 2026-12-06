@@ -7,7 +7,8 @@ and of `tools/agent-workflow/tests/conftest.py` calls `sweep_protected` at the e
 `tmp_path_factory.getbasetemp()` only.
 
 Safety, not convenience: the sweep refuses (raises `SweepRefused`, deletes nothing) unless the base temp is a plain path
-below the `.tmp` of the project or worktree root, is not itself inside a protected tree, and the guard module belongs to
+below the `.tmp` of the project or worktree root (for a worktree under `<main>/.tmp/worktrees/`, also the main
+checkout's `.tmp` outside `.tmp/worktrees`), is not itself inside a protected tree, and the guard module belongs to
 the same checkout. Names come from the guard itself (`_protected_name`), so a name added there is covered. Directories
 are removed through the guard's own `_remove` (held handles through `anchored_fs`, links removed as entries and never
 entered, long Windows paths). File contents are never read, and no name below a `.secrets` entry is ever printed.
@@ -68,16 +69,25 @@ def checked_base(base: Path, project_root: Path) -> Path:
             f"base temp {spelled} goes through a link or another spelling (it resolves to {real})"
         )
     project = _real(project_root)
-    tmp = project / ".tmp"
-    if tmp not in real.parents:
+    # A worktree at `<main>/.tmp/worktrees/<n>` may also run with its base temp below the main checkout's `.tmp`: the
+    # agy test runner's TEMP is `<main>/<agy.test_tmp_dir>/<id8>/t` (T-AGYTMP, the Windows 259-character limit).
+    owners = [project]
+    if project.parent.name == "worktrees" and project.parent.parent.name == ".tmp":
+        owners.append(project.parent.parent.parent)
+    owner = next((root for root in owners if root / ".tmp" in real.parents), None)
+    if owner is None:
         raise SweepRefused(
-            f"base temp {real} is not below {tmp}: nothing was swept; run pytest with `--basetemp` under the "
-            "project's `.tmp/` (AGENTS.md section 6)"
+            f"base temp {real} is not below {project / '.tmp'}: nothing was swept; run pytest with `--basetemp` "
+            "under the project's `.tmp/` (AGENTS.md section 6)"
+        )
+    if owner != project and project.parent in real.parents:
+        raise SweepRefused(
+            f"base temp {real} lies below {project.parent}, not in the main checkout's own `.tmp`"
         )
     if not _same(_real(g.PROJECT), project):
         raise SweepRefused(f"the purge guard {GUARD_SCRIPT} belongs to {g.PROJECT}, not to {project}")
-    parent = project
-    for part in real.relative_to(project).parts:
+    parent = owner
+    for part in real.relative_to(owner).parts:
         if g._protected_name(str(parent), part):
             raise SweepRefused(f"base temp {real} lies inside the protected tree {parent / part}")
         parent = parent / part
