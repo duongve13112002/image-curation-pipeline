@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
-from PIL import Image
+from PIL import Image, ImageOps
 
 from curation.profile.enums import IMAGE_FORMAT_NAMES
 from curation.vlm import ImageError
@@ -172,10 +172,8 @@ def _raise(*_a: Any, **_k: Any) -> Any:
 def test_vlm_image_failed_exif_transpose_applies_the_orientation_value_and_keeps_the_pixels(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """T-AF-27: `exif_transpose` failing used to turn a decodable image into an ImageError (lost to S7, R-001)."""
-    import curation.vlm.images as images
-
-    monkeypatch.setattr(images.ImageOps, "exif_transpose", _raise)
+    """T-AF-27: `exif_transpose` failing used to fail the whole preparation of a decodable image (R-001)."""
+    monkeypatch.setattr(ImageOps, "exif_transpose", _raise)
     p = prep(_sideways_jpeg(), 50)
     assert size_of(p) == (25, 50) and not p.warnings
 
@@ -183,10 +181,8 @@ def test_vlm_image_failed_exif_transpose_applies_the_orientation_value_and_keeps
 def test_vlm_image_unreadable_orientation_sends_the_pixels_as_stored_with_a_warning(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import curation.vlm.images as images
-
-    monkeypatch.setattr(images.ImageOps, "exif_transpose", _raise)
-    monkeypatch.setattr(images.Image.Image, "getexif", _raise)
+    monkeypatch.setattr(ImageOps, "exif_transpose", _raise)
+    monkeypatch.setattr(Image.Image, "getexif", _raise)
     p = prep(_sideways_jpeg(), 50)
     assert size_of(p) == (50, 25)
     assert [w.code for w in p.warnings] == ["IMAGE_ORIENTATION_IGNORED"]
