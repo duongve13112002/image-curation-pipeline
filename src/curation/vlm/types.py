@@ -12,6 +12,8 @@ SCORING_FALLBACK = "SCORING_FALLBACK"
 PROVIDER_REFUSED = "PROVIDER_REFUSED"
 QUOTA_EXHAUSTED = "QUOTA_EXHAUSTED"
 IMAGE_FORMAT_CHANGED = "IMAGE_FORMAT_CHANGED"
+# T-AF-27: the EXIF orientation could not be applied; the decodable pixels are sent as stored (R-001)
+IMAGE_ORIENTATION_IGNORED = "IMAGE_ORIENTATION_IGNORED"
 PARAM_OVERRIDDEN = (
     "PARAM_OVERRIDDEN"  # a profile value (extra_body, extra_headers) replaced what the client built
 )

@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from PIL import Image, ImageOps
 
 from .errors import ImageError
-from .types import IMAGE_FORMAT_CHANGED, ClientWarning
+from .types import IMAGE_FORMAT_CHANGED, IMAGE_ORIENTATION_IGNORED, ClientWarning
 
 # protocol-bound: the media type of each format the role may name, and of the formats Pillow reports
 MIME_BY_FORMAT = {
@@ -123,7 +123,8 @@ def prepare_image(
             img = Image.open(io.BytesIO(data))
         with img:
             img.load()
-            oriented = ImageOps.exif_transpose(img)  # the copy has no EXIF: bake the orientation in
+            oriented, note = _orient(img)  # the copy has no EXIF: bake the orientation in
+            notes = (*notes, *note)
             if within or max_side is None:
                 small = oriented
             else:
@@ -138,6 +139,45 @@ def prepare_image(
         raise
     except (OSError, ValueError, Image.DecompressionBombError) as exc:
         raise ImageError(f"the image cannot be resized ({type(exc).__name__})") from None
+
+
+# protocol-bound: the EXIF orientation values 2-8 (TIFF/EXIF 2.32 tag 0x0112) and their Pillow transposes
+_ORIENTATION_TRANSPOSE = {
+    2: Image.Transpose.FLIP_LEFT_RIGHT,
+    3: Image.Transpose.ROTATE_180,
+    4: Image.Transpose.FLIP_TOP_BOTTOM,
+    5: Image.Transpose.TRANSPOSE,
+    6: Image.Transpose.ROTATE_270,
+    7: Image.Transpose.TRANSVERSE,
+    8: Image.Transpose.ROTATE_90,
+}
+_EXIF_ORIENTATION_TAG = 0x0112  # protocol-bound: EXIF Orientation
+
+
+def _orient(img: Image.Image) -> tuple[Image.Image, tuple[ClientWarning, ...]]:
+    """T-AF-27 (same class as F-051 in `decode/analyse.py`): broken EXIF metadata never discards decodable pixels.
+    `exif_transpose` first; when it fails, the orientation value alone is applied; when that cannot be read either,
+    the pixels go as stored, with `IMAGE_ORIENTATION_IGNORED` so the call record says so."""
+    try:
+        return ImageOps.exif_transpose(img), ()
+    except Exception as exc:  # noqa: BLE001 - metadata must not discard successfully decoded pixels
+        reason = type(exc).__name__
+    try:
+        raw = img.getexif().get(_EXIF_ORIENTATION_TAG)
+        if raw == 1:  # stored upright: nothing to apply
+            return img, ()
+        method = _ORIENTATION_TRANSPOSE.get(raw) if isinstance(raw, int) else None
+        if method is not None:
+            return img.transpose(method), ()
+    except Exception as exc:  # noqa: BLE001
+        reason = f"{reason}, then {type(exc).__name__}"
+    return img, (
+        ClientWarning(
+            IMAGE_ORIENTATION_IGNORED,
+            "image.orientation",
+            f"the EXIF orientation could not be applied ({reason}): the pixels are sent as stored",
+        ),
+    )
 
 
 def _encode(

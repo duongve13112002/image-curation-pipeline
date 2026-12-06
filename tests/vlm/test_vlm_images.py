@@ -157,6 +157,42 @@ def test_vlm_image_exif_orientation_is_baked_into_the_copy() -> None:
     assert size_of(p) == (25, 50)
 
 
+def _sideways_jpeg() -> bytes:
+    exif = Image.Exif()
+    exif[0x0112] = 6
+    buf = io.BytesIO()
+    Image.new("RGB", (200, 100), (200, 30, 30)).save(buf, format="JPEG", exif=exif)
+    return buf.getvalue()
+
+
+def _raise(*_a: Any, **_k: Any) -> Any:
+    raise SyntaxError("broken EXIF")  # a Pillow EXIF parse error is not OSError or ValueError
+
+
+def test_vlm_image_failed_exif_transpose_applies_the_orientation_value_and_keeps_the_pixels(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """T-AF-27: `exif_transpose` failing used to turn a decodable image into an ImageError (lost to S7, R-001)."""
+    import curation.vlm.images as images
+
+    monkeypatch.setattr(images.ImageOps, "exif_transpose", _raise)
+    p = prep(_sideways_jpeg(), 50)
+    assert size_of(p) == (25, 50) and not p.warnings
+
+
+def test_vlm_image_unreadable_orientation_sends_the_pixels_as_stored_with_a_warning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import curation.vlm.images as images
+
+    monkeypatch.setattr(images.ImageOps, "exif_transpose", _raise)
+    monkeypatch.setattr(images.Image.Image, "getexif", _raise)
+    p = prep(_sideways_jpeg(), 50)
+    assert size_of(p) == (50, 25)
+    assert [w.code for w in p.warnings] == ["IMAGE_ORIENTATION_IGNORED"]
+    assert "SyntaxError, then SyntaxError" in p.warnings[0].message
+
+
 def test_vlm_image_gif_original_passes_unchanged_and_bad_bytes_are_refused() -> None:
     gif = image_bytes((20, 20), "GIF", "L")
     p = prep(gif, None)
