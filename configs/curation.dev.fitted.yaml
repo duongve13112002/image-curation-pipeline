@@ -11,7 +11,7 @@
 # (concepts, decision, dedup, filters, router, vlm, ...): one file cannot hold a top-level key twice, so such an input goes
 # to curation.dev.example.yaml, and the fit mode refuses a header that has one (overlay.py).
 schema_version: 1
-extends: curation.dev.siglip.example.yaml
+extends: curation.dev.clipstral.example.yaml
 status: ready
 purpose: smoke
 
@@ -74,7 +74,7 @@ filters:
 fitted:
   evidence:
   - evidence/fit/rebuild-cal-router-v1-1/fit_evidence.md
-  - evidence/fit/routerv1-fit-4/fit_evidence.md
+  - evidence/fit/routerv1-clipfit-2026-12-06/fit_evidence.md
   - evidence/fit/t022b-A-fit-1/fit_evidence.md
   - evidence/fit/t022b-clrun-fit-1/fit_evidence.md
   keys:
@@ -86,9 +86,11 @@ fitted:
   - filters.file_bytes.flag_below
   - filters.min_side.flag_below
   - filters.nsfw.level_map
+  - router.absent_p_max
+  - router.absent_proto_cos_max
   - router.calibrator.artifact
   - router.calibrator.kind
-  - router.candidate_p_min
+  - router.keyword_present_p_min
   origin: dev
   records:
   - evidence: evidence/fit/rebuild-cal-router-v1-1/fit_evidence.md
@@ -96,11 +98,13 @@ fitted:
     - filters.aspect.flag_above
     - filters.file_bytes.flag_below
     - filters.min_side.flag_below
-  - evidence: evidence/fit/routerv1-fit-4/fit_evidence.md
+  - evidence: evidence/fit/routerv1-clipfit-2026-12-06/fit_evidence.md
     keys:
+    - router.absent_p_max
+    - router.absent_proto_cos_max
     - router.calibrator.artifact
     - router.calibrator.kind
-    - router.candidate_p_min
+    - router.keyword_present_p_min
   - evidence: evidence/fit/t022b-A-fit-1/fit_evidence.md
     keys:
     - filters.nsfw.level_map
@@ -111,7 +115,9 @@ fitted:
     - dedup.near_dup.phash_hamming_max
     - dedup.near_dup.sscd_cosine_min
 router:
+  absent_p_max: 0.020380737067097643
+  absent_proto_cos_max: 0.7355774641036987
   calibrator:
     artifact: router_calibrator.json
     kind: logistic
-  candidate_p_min: 0.008943302036629075
+  keyword_present_p_min: 0.566334150105308

@@ -156,7 +156,7 @@ def test_every_unfitted_cut_sits_at_its_recall_first_extreme() -> None:
 
 
 def test_no_fitted_key_of_the_accepted_configuration_is_overridden() -> None:
-    fitted = _values("curation.dev.fitted.yaml")
+    fitted = _values("curation.dev.siglip.fitted.yaml")
     for name in PROFILES:
         v = _values(name)
         for key in fitted["fitted"]["keys"]:
@@ -210,7 +210,7 @@ def test_source_ids_follow_the_split_and_modes_follow_the_corpus_plan() -> None:
 def test_a_fit_overlay_that_adopts_nothing_changes_no_value(scratch: Path) -> None:
     """The generated chain: overlay (the dev-fitted header, extends the cal profile) <- held profile. With no fit adopted it
     must resolve to the held-out base, so the safe extremes stay in force until a key is fitted and confirmed."""
-    text = (REPO / "configs" / "curation.dev.fitted.yaml").read_text(encoding="utf-8")
+    text = (REPO / "configs" / "curation.dev.siglip.fitted.yaml").read_text(encoding="utf-8")
     cal_rel = os.path.relpath(REPO / "configs" / CAL, scratch).replace("\\", "/")
     overlay = text.replace("extends: curation.dev.siglip.example.yaml", f"extends: {cal_rel}", 1)
     assert overlay != text

@@ -2,6 +2,8 @@
 
 **Purpose.** Measure and fit the pipeline on labels it did not produce (R-007). Tables: [contracts](../../contracts/README.md#tables) (`labels_gt`, `ground_truth_scenarios`); profile block `ground_truth`.
 
+The dev fitted profile uses the Clipstral router values adopted by [routerv1-clipfit-2026-12-06](../../evidence/fit/routerv1-clipfit-2026-12-06/fit_evidence.md), which used the preserved gold split and independent agent labels.
+
 Silver agent judgments for new runs use the shared judgment seal: export records the contact sheet's byte hash, the answer echoes a binding, and the judge writes the seal before the verdict. Import checks the sheet, questions, stored answer, judgment rows and judge identity even on resume. The judge family is stored with the label and checked against the scorer and current profile at fit. The seal is unkeyed and cannot prevent someone from rewriting all of its contents and hash together. Batches exported before sheet hashes were recorded require a new run.
 
 **Source.** The user supplies a small labelled subset, `dataset/real_dataset/<concept folder>/` (Git-ignored): many folders, each already classified by the user, in total under about 1,000 images. These labels are **gold**. A folder may carry several keywords (decisions 79, 81); the gold label of every image is the **full keyword list of its folder**, because the user sorted the images by hand and every image shows all of that folder's keywords (decision 81). Gold says nothing about keywords of other folders that an image might also show. Agents read the folders as they are; they never edit them.

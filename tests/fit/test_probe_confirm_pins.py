@@ -65,10 +65,8 @@ PIN_CALIBRATOR_POSIX = "sha256:602fbad4f7b333bb1b8149b15e0e7dc99ddc535ac587a088f
 # T-APPLYSTOP (`apply.teardown_timeout_s`, an unhashed clock) and T-S2OVERLAP (`gpu_pass.cpu_head_workers`,
 # `reads.UNHASHED_RESOURCES`) move the whole-profile hash only (was f23e5a67...); PIN_STAGE_INPUTS did not move.
 PIN_CONFIG_HASH = _PROFILE_PINS["probe_config"]
-# T-AF-06: disabled context generator inputs no longer belong to S3.
-PIN_STAGE_INPUTS = (
-    "sha256:12ba4aabe4ac3aea6dcb8fd60bf71850251b47c02c8b9be06002ecb567dd5edc"  # T-AF-25, T-AF-26
-)
+# T-CLIPFIT: the Mistral family mapping enters the silver and keyword judge input views.
+PIN_STAGE_INPUTS = "sha256:d6e5f49481210d03cc22c88c20e410322fcc68bb0aa50c152c63a6f13d361a51"
 
 
 def _sha(data: bytes) -> str:

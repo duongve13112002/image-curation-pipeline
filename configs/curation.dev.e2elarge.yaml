@@ -1,15 +1,15 @@
 # T-E2ELARGE run profile (decisions 357, 359, 362, 363; PM decision pending user review): the accepted final configuration
-# (curation.dev.fitted.yaml, decision 357) on a crawl-like corpus, with S7 on the Anthropic backend. It is the HELD-OUT run base:
+# (curation.dev.siglip.fitted.yaml, decision 357) on a crawl-like corpus, with S7 on the Anthropic backend. It is the HELD-OUT run base:
 # `curation.dev.e2elarge.cal.yaml` extends it for the calibration split and the generated fit overlay extends that one (procedure:
 # tasks/active/T-E2ELARGE-cfg.md). Values fitted by this E2E are DEV EVIDENCE for this run only (decision 362); purpose: smoke
-# keeps them out of production (rules.py `fitted_origin`). No key of curation.dev.fitted.yaml's `fitted.keys` is set here: the
+# keeps them out of production (rules.py `fitted_origin`). No key of curation.dev.siglip.fitted.yaml's `fitted.keys` is set here: the
 # loader checks those against their evidence records.
 #
 # Value classes: [E2E] a value of this run (path, budget, run size); [HAIKU] copied from an earlier Haiku run (source cited);
 # [SMOKE] a resource value copied from curation.dev.smoke.yaml, not measured; [SAFE] a typed value that cannot remove an image
 # (R-001, R-004): a cut at its inert extreme, replaced only when the calibration pass fits and confirms the key.
 schema_version: 1
-extends: curation.dev.fitted.yaml
+extends: curation.dev.siglip.fitted.yaml
 status: ready
 purpose: smoke
 

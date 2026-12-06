@@ -131,6 +131,12 @@ def test_a_shipped_profile_is_eager_and_keeps_its_hash(name: str) -> None:
     del legacy["models"]["mistral-multimodal-embed-1b"]
     del legacy["models"]["mistral-multimodal-embed-1b-text"]
     legacy["embedding"]["main_model"]["candidates"].remove("mistral-multimodal-embed-1b")
+    del legacy["ground_truth"]["silver"]["families"]["mistral-multimodal-embed-1b"]  # decision 741
+    if name == "configs/curation.dev.example.yaml":
+        # T-CLIPFIT moved decision 245's existing operating point to the SigLIP preset.
+        siglip = load_profile(REPO / "configs/curation.dev.siglip.example.yaml", project_root=REPO)
+        legacy["concepts"]["health"] = thaw(siglip.get("concepts.health"))
+        legacy["fit"]["operating_points"] = thaw(siglip.get("fit.operating_points"))
     # Decision 681 added this after the legacy pins.
     del legacy["dedup"]["candidate_search"]["vram_reservation_gb"]
     del legacy["dedup"]["candidate_search"]["index"]["gpu_scratch_gb"]

@@ -1,0 +1,5 @@
+# Explicit SigLIP selection for the preserved dev-tested server profile.
+schema_version: 1
+extends: curation.server.fitted.yaml
+status: template
+purpose: production

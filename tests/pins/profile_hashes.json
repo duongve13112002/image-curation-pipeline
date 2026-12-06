@@ -6,12 +6,12 @@
     "configs/curation.dev.e2elarge.yaml": "sha256:29b3b90d4cac7045ddb46ac70bdea934106573667f91cfff99b1c810e9d9485d"
   },
   "shipped": {
-    "configs/curation.example.yaml": "sha256:4e4285bc65047a849589b645d87d27aec74acb8f250e3434eb6e4d4977ad0410",
-    "configs/curation.dev.example.yaml": "sha256:89e9b43e9b598c5e781b78505b87e053bc6bddbd51e1ccb7700405f36d692539",
-    "configs/curation.server.proposal.yaml": "sha256:5d299b2e17394696ec360e46183ce6baf0a7ecd38867cc89993a68e430a138a5",
-    "configs/curation.dev.e2elarge.yaml": "sha256:741c4a6459dd0482c4d19a801407247cbc604aefcad8d55141203f2749cfe2cb"
+    "configs/curation.example.yaml": "sha256:dd1f7a9c9c5898448181227c94507921dd997975d769129c693c960c3a5f2f95",
+    "configs/curation.dev.example.yaml": "sha256:d21374ab40d7aad18545408d41699ed720fd07b91812807802ed4252398bb675",
+    "configs/curation.server.proposal.yaml": "sha256:60fd144b525946515307ec264379d997e74f4edeba69e551b2259be58bad398d",
+    "configs/curation.dev.e2elarge.yaml": "sha256:85da88908a2d4cd173fb0157946047ea450ddcfe5115a696d671d7db85da903e"
   },
-  "probe_fit": "sha256:27e8a80eafe30bb28cf827b79e762632edaea07df8e2cf654b49e73b1172a16d",
-  "probe_overlay": "sha256:4ec71b683c30eac3d685e18e38241278cdc07ec3a9f17d605d5a875f196094c9",
-  "probe_config": "sha256:3039e93c31c536f8ab6f7dbd844a7b4b6346394a9d8d11c4ada64233e338a1e4"
+  "probe_fit": "sha256:79f50a11bae1af4df6b1ba3884199b173b2b2d7697b8f389e8f8246b174b66d6",
+  "probe_overlay": "sha256:5fb8bbc736e43fd7bc79b0b11c296ee1c123c4b82705bd6ee541817fa6e812a8",
+  "probe_config": "sha256:8fe1f90f105a7ffd807bf51414fa254ea030340d74cbc83c640ef6a8747d9bec"
 }

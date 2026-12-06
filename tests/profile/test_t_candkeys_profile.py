@@ -13,8 +13,9 @@ import pytest
 from curation.decision import DecisionSettings
 from curation.profile import load_profile, reads, thaw
 from curation.profile.load import shadowed_operating_points
-from profile_helpers import DEV_EXAMPLE, EXAMPLE, del_path, has_problem, load_data, problems_of, set_path
+from profile_helpers import EXAMPLE, del_path, has_problem, load_data, problems_of, set_path
 
+SIGLIP_DEV = "configs/curation.dev.siglip.example.yaml"
 HEALTH = ["concepts.health.coherence_rank_fraction", "concepts.health.min_coherence"]
 POINT = {"keys": HEALTH, "decision": 245, "source": "tasks/active/T-014-RCA.md line 71"}
 
@@ -217,7 +218,7 @@ def test_the_parent_alone_holds_the_users_value_and_loading_it_does_not_warn(
     root: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     caplog.set_level(logging.WARNING, logger="curation.profile.load")
-    load_profile(DEV_EXAMPLE, project_root=root)
+    load_profile(SIGLIP_DEV, project_root=root)
     assert not [r for r in caplog.records if r.name == "curation.profile.load"]
     # the loaded-overlay case (the warning names key, operating point, effective value) is in tests/fit/test_candkeys_fit.py
 
@@ -238,8 +239,8 @@ def test_the_main_example_asks_for_the_strong_cut_and_holds_the_candidate_target
     assert "operating_points" not in thaw(config.values)["fit"]  # production holds no operating point
 
 
-def test_the_dev_example_records_the_health_operating_point_as_the_users_not_as_fitted(root: Path) -> None:
-    config = load_profile(DEV_EXAMPLE, project_root=root)
+def test_the_siglip_dev_example_records_the_users_health_operating_point(root: Path) -> None:
+    config = load_profile(SIGLIP_DEV, project_root=root)
     assert config.get("router.candidate_recall_target") == 0.975
     assert config.get("decision.recall_target") == 0.98  # every other fit keeps it
     assert (

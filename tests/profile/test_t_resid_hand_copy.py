@@ -114,19 +114,22 @@ def test_a_fitted_key_list_binds_the_value_to_its_record(root: Path) -> None:
 
 def test_an_operating_point_may_be_typed(root: Path) -> None:
     key = "concepts.health.min_coherence"
+    rank_key = "concepts.health.coherence_rank_fraction"
     child = child_of_root(root, key=key)
     child["fit"] = {
         "operating_points": [
             {
-                "keys": [key, "concepts.health.coherence_rank_fraction"],
+                "keys": [key, rank_key],
                 "decision": 245,
                 "source": "evidence/fit/x/fit_evidence.md",
             }
         ]
     }
     set_path(child, key, 0.9)
+    set_path(child, rank_key, 0.4878)
     config = load(root, child)
     assert config.get(key) == 0.9
+    assert config.get(rank_key) == 0.4878
 
 
 @pytest.mark.parametrize(

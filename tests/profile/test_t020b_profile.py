@@ -4,6 +4,7 @@ bake-off options and the pinned split are validated keys of both example profile
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -22,8 +23,10 @@ QWEN_DEV = "configs/curation.dev.qwen3vl.example.yaml"
         ("curation.server.proposal.yaml", "mistral-multimodal-embed-1b"),
         ("curation.dev.clipstral.example.yaml", "mistral-multimodal-embed-1b"),
         ("curation.dev.siglip.example.yaml", "siglip2-so400m"),
-        ("curation.dev.fitted.yaml", "siglip2-so400m"),
+        ("curation.dev.fitted.yaml", "mistral-multimodal-embed-1b"),
+        ("curation.dev.siglip.fitted.yaml", "siglip2-so400m"),
         ("curation.server.fitted.yaml", "siglip2-so400m"),
+        ("curation.server.siglip.fitted.yaml", "siglip2-so400m"),
         ("curation.production.fitted.example.yaml", "siglip2-so400m"),
         ("curation.dev.qwen3vl.example.yaml", "qwen3-vl-embedding-2b"),
     ],
@@ -39,6 +42,27 @@ def test_example_embedding_selections(name: str, main: str) -> None:
     assert config.get("embedding.query_pooling") == ("mean" if siglip else "max")
     assert config.get("embedding.query_instruction") is None
     assert config.get("concepts.query_text.lowercase") is siglip
+
+
+def test_clipstral_fitted_profile_uses_confirmed_router_values_and_the_scorer_family() -> None:
+    from curation.ground_truth.silver import family_of
+
+    config = load_profile(REPO / "configs/curation.dev.fitted.yaml", project_root=REPO)
+    evidence = REPO / "evidence/fit/routerv1-clipfit-2026-12-06/fit_result.json"
+    record = json.loads(evidence.read_text(encoding="utf-8"))
+    router_values = {key: config.get(key) for key in config.get("fitted.keys") if key.startswith("router.")}
+    assert router_values == record["values"]
+    sentinels = {entry.path: entry.name for entry in config.sentinels}
+    for key in (
+        "router.present_p_min",
+        "router.candidate_p_min",
+        "router.candidate_strong_p_min",
+        "concepts.health.coherence_rank_fraction",
+        "concepts.health.min_coherence",
+    ):
+        assert sentinels[key] == "fit_from_gt"
+    families = config.get("ground_truth.silver.families")
+    assert family_of(config.get("embedding.main_model.chosen"), families) == "mistral"
 
 
 def test_the_qwen_dev_profile_switches_the_main_embedding_through_s2_and_s3(root: Path) -> None:

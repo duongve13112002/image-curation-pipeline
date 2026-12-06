@@ -45,12 +45,13 @@ def live_configs(project: Path) -> Path:
 
 @pytest.fixture
 def configs(live_configs: Path) -> Path:
-    """The profiles of the repository with the dev fitted file reduced to its hand-written header: the region below MARKER,
-    which the fit mode writes, is removed. A test that extends the file, overrides a value a fit may write, declares a
-    `fitted` block or runs the fit owns its region and builds it from this, so it holds with or without real fitted values
-    in the repository and while a fit is writing the tree (the copy is a file under the project, never written back)."""
+    """A writable copy with the SigLIP dev header as the base for synthetic fit records.
+
+    Synthetic fixtures use the SigLIP scoring identity and own their generated regions. Tests of the shipped overlays
+    take `live_configs` to see their real headings and evidence bindings.
+    """
     overlay = live_configs / "curation.dev.fitted.yaml"
-    text = overlay.read_text(encoding="utf-8")
+    text = (live_configs / "curation.dev.siglip.fitted.yaml").read_text(encoding="utf-8")
     assert MARKER in text, (
         "the dev fitted file has no marker: a writer was active in the tree when it was copied"
     )

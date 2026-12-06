@@ -18,7 +18,7 @@ from curation.profile import ProfileError, load_profile, thaw
 from curation.profile import rules as profile_rules
 
 SERVER = "curation.server.fitted.yaml"
-DEV = "curation.dev.fitted.yaml"
+DEV = "curation.dev.siglip.fitted.yaml"
 REC = "evidence/fit"
 OUTSIDE = "resolves (links included) to a location outside the project root"
 
@@ -272,7 +272,7 @@ def test_the_fitted_block_is_set_in_one_file_that_declares_production_use(
     base = variant(
         devconfigs,
         "base.yaml",
-        ("  production_use: {source_overlay: configs/curation.dev.fitted.yaml}", "  #"),
+        (f"  production_use: {{source_overlay: configs/{DEV}}}", "  #"),
     )
     (devconfigs / "decl.yaml").write_text(
         f"schema_version: 1\nextends: base.yaml\nfitted: {{production_use: {{source_overlay: configs/{DEV}}}}}\n",

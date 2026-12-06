@@ -1,7 +1,7 @@
 # DEV-TESTED VALUES IN A PRODUCTION PROFILE (T-DEVPROV, decisions 354, 355, 356): the values the fit mode fitted on the dev machine,
 # the best configuration on the sets the PM tested (gold, 1417 files, and the benchmarks run). Nothing here is a production fit:
 # `fitted.production_use` records that, and the loader checks every binding below against the dev-fitted overlay
-# `configs/curation.dev.fitted.yaml` and the fit record beside each evidence report (rules.py `fitted_origin`, docs/note/N151).
+# `configs/curation.dev.siglip.fitted.yaml` and the fit record beside each evidence report (rules.py `fitted_origin`, docs/note/N151).
 #
 # Not approved yet: PM proposal pending user review (decisions 218, 279). It is a template (`status: template`): `route` and `decide`
 # still refuse it while sentinels remain, by design.
@@ -10,7 +10,7 @@
 # - It extends curation.server.proposal.yaml and never a dev profile: a chain file with purpose smoke is refused.
 # - A cut whose experiment did not reach its target is NOT here (decision 356): it stays a sentinel in the proposal, with its best
 #   measured operating point in evidence/final-config/proposal.md.
-# - Refit on the real crawl when labelled data exists (docs/run-guide.md). When curation.dev.fitted.yaml is refit, this file fails
+# - Refit on the real crawl when labelled data exists (docs/run-guide.md). When curation.dev.siglip.fitted.yaml is refit, this file fails
 #   to load (a binding or a value no longer equals the overlay's) until the changed values are copied here again.
 # - Known limits (proposal.md): the record of the router calibrator names no artifact hash (a `router_calibrator.json` of another
 #   fit is not detected by the profile), and the dedup records bind no SSCD model (only the registry identity is compared).
@@ -19,7 +19,7 @@ extends: curation.server.proposal.yaml
 status: template
 purpose: production
 
-# Preserve the model and query form used by the fitted values until T-CLIPFIT.
+# Preserve the model and query form used by the SigLIP fit records below.
 embedding:
   main_model: {chosen: siglip2-so400m}
   concept_queries: [name, name_and_description]
@@ -48,7 +48,7 @@ router:
 
 fitted:
   origin: dev
-  production_use: {source_overlay: configs/curation.dev.fitted.yaml}   # decision 355: dev-tested values, refit on the real crawl
+  production_use: {source_overlay: configs/curation.dev.siglip.fitted.yaml}   # decision 355: dev-tested values, refit on the real crawl
   evidence:
     - evidence/fit/rebuild-cal-router-v1-1/fit_evidence.md
     - evidence/fit/routerv1-fit-4/fit_evidence.md

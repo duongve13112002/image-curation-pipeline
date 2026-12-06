@@ -1,5 +1,5 @@
 schema_version: 1
-extends: ../configs/curation.dev.example.yaml
+extends: ../configs/curation.dev.siglip.example.yaml
 status: ready
 purpose: smoke
 

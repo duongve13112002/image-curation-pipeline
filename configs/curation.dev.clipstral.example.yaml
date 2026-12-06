@@ -1,4 +1,4 @@
-# A4 candidate only; resource values remain unmeasured smoke values.
+# Clipstral dev selection; resource declarations are for smoke runs.
 schema_version: 1
 extends: curation.dev.example.yaml
 status: template

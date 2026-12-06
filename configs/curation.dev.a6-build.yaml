@@ -1,7 +1,7 @@
 # T-002b A6 scenario build overlay (decision 465): one `split_folder` instance on the dev machine, CPU only.
 # Smoke values copied from curation.dev.smoke.yaml (decision 308; none measured); the fitted cuts of the parent stay.
 schema_version: 1
-extends: curation.dev.fitted.yaml
+extends: curation.dev.siglip.fitted.yaml
 status: ready
 purpose: smoke
 storage:

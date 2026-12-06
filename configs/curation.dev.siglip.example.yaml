@@ -13,3 +13,13 @@ embedding:
 concepts:
   text_model: siglip2-so400m-text
   query_text: {lowercase: true}
+  # Decision 245: the user selected 0.90 at rank fraction 0.4878 on the SigLIP folder-health curve.
+  health:
+    coherence_rank_fraction: 0.4878
+    min_coherence: 0.90
+
+fit:
+  operating_points:
+    - keys: [concepts.health.coherence_rank_fraction, concepts.health.min_coherence]
+      decision: 245
+      source: "tasks/active/T-014-RCA.md line 71; runs/fit/rebuild-cal-router-v1-1/curve_concepts.health.parquet"
