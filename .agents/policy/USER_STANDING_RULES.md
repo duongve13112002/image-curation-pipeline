@@ -1,45 +1,24 @@
 # User standing rules
 
-User rules: `Sxx | rule | source | check`; `remembered only` = no gate; `seed` = seed rules (verbatim, with S05, S08-S12, in `tasks/archive/seed-2026-11-09/`); IDs never reused; decisions: `tasks/DECISIONS_INDEX.md`; older wording: `tasks/archive/standing-rules-2026-11-30/`.
+User rules: `Sxx | rule | source | check`; `remembered only` = no gate; IDs never reused; decisions: `tasks/DECISIONS_INDEX.md`. Decision 745 (743 E) merged S01, S02, S04, S07, S15-S17, S19-S23, S25-S31, S33, S35-S37, S40-S47 into S48-S57; their wording is verbatim in `tasks/archive/standing-rules-2026-12-06/`; older wording in `tasks/archive/standing-rules-2026-11-30/`, seed rules in `tasks/archive/seed-2026-11-09/`.
 
-S01 | Never assume; unclear = ask; ask the user only on product meaning, overriding a decision, spend over budget | seed | remembered only
-S02 | Do every decidable next step yourself; the user must not chase | seed "đừng để tui giục" | remembered only
+S48 | Results first: every task brings the user closer to running the pipeline on their data and seeing a result; each day ends with something they can run or open; no tooling work unless the user asks; fewest tokens, best quality | decision 743 A, B, D; S30, S33 | remembered only
+S49 | Simplest complete change: small changes (about 50 lines, tests, docs, scripts) by the PM with targeted tests, no brief, no review; large pipeline code: one build, one review, one fix round; root cause and bug-class audit before any fix; reuse warm agents, retire them when done | decision 743 C; S15, S16, S17, S31, S40, S47 | `brief_lint.py` via `cli_worker.py`
+S50 | Never block, never guess: user away = conservative reversible choice, logged as "PM decision pending user review", asked in chat, keep working; ask only on product meaning, overriding a decision or spend over budget; do every decidable step yourself | S01, S02, S29, S35 | remembered only
+S51 | Numbers or nothing: every claim, report, decision and brief cites a measured number and its source, else `unmeasured` + a planned measurement; facts from the store or run record, times from Get-Date; relay worker findings in full | S19, S25, S45 | remembered only
+S52 | Config, models, thresholds: no hardcoded value, rule-based content logic or brute force; thresholds from fit experiments; never add, drop or switch a pipeline model or its tier without asking; outcome-deciding defaults shown and smoked before a costly run | S04, S23, S27, S36, S44 | `run_approval_gate.py check`, config sweep tests
+S53 | Shared machine: 8 GiB free RAM and commit before anything heavy; max 3 agents per PM, one pytest per project, full suite after asking peers; GPU: `nvidia-smi` first, "starting GPU job" / "GPU free" to both peer PMs, wait if busy, never kill, VRAM back to baseline; spare the SSD; run servers to capacity, proven equal to serial | S07, S41, S42, S43 | `test_slot.py`
+S54 | Paid calls and irreversible actions: paid cloud calls only within a call count the user gave, counted in the run record; apply `--execute` and production GPU jobs only on the user's go; never touch `.secrets/` | seed rules | remembered only
+S55 | Clean up at once: retire finished agents with purged transcripts; delete their worktrees, branches and temp trees; keep small cited reports; check disk each wake | S37, S40 | `purge_tmp.py`
+S56 | Learn by removing: each own mistake adds one LESSONS line that removes or replaces a rule, never only adds one | S20, decision 743 E | remembered only
+S57 | Visible plan: `.tmp/pm-state/next-tasks.md` is a ranked queue (owner, Get-Date deadline) worked top-down; a status request refreshes STATUS.md with deadlines; supervisor every 45 min only while work runs; audit forgotten plan items before a long absence | S21, S22, S26, S28, S46 | `pm_invariants.py`, `audit_brief.md`
 S03 | Never re-ask a settled point: search DECISIONS_INDEX, the archive and `recall.py search` first | seed | `question_guard.py` (warns)
-S04 | Outcome-deciding defaults (route, verifier, deadline, fail-closed): show an example before a costly run; smoke one job first | seed | `run_approval_gate.py check`
 S06 | Questions to the user: recommendation and example each, end with "Việc bạn cần làm:" | seed | `question_guard.py` (warns)
-S07 | GPU: `nvidia-smi` first, tell peers "starting GPU job" and "GPU free"; busy = recheck every 30 min, never kill; one heavy model | seed; peer rules | remembered only
 S13 | Each user decision enters DECISIONS_INDEX the same session with an `applied:` marker | seed | `decisions_applied.py check`
 S14 | Delegate per ORCHESTRATION.md (read before each assignment); Claude workers only via `cli_worker.py` | seed | `cli_worker.py`
-S15 | Reuse warm agents; fresh worker for a build above ~120K; retire above ~250K or on an area change | seed | remembered only
-S16 | Every brief: Step 0 then STOP, footer, `Kind:`, R-IDs (feature), class test sets (code) | seed | `brief_lint.py` via `cli_worker.py`
-S17 | Effort: lowest that meets the gate; raise effort before changing model; `high` for builds, P2+ and high-risk reviews | seed; N093 | remembered only
 S18 | PM_POLICY s2: Gemini 3.8 Flash first for ordinary reviews; high-risk = pre-mortem + 2 reviewers of other families; Fable 5.2 only after Opus 5.5 `high` fails | user 2026-11-10 | remembered only
-S19 | Relay every worker finding in full, decision conflicts first; verify a cited decision verbatim first | seed | remembered only
-S20 | Each own mistake: a LESSONS_LEARNED line with its prevention | seed | remembered only
-S21 | Scout audit for forgotten plan items each wave and before a long absence | seed "thường xuyên kiểm tra plan" | `audit_brief.md`
-S22 | Audit: read-only Haiku 5.5 scout daily and before GPU rounds (met/not met/cannot tell + evidence); PM checks each miss | seed | `audit_brief.md`, `audit_extract.py`
-S23 | Config everything: no source constant for a limit, window, provider or model; absent key refused | seed | config sweep tests
 S24 | Live files within character budgets; repo text English, user replies Vietnamese | seed | `doc_budgets.json` via `session_context.py`
-S25 | Facts from the store or run record, never from memory | seed | remembered only
-S26 | Supervisor every 45 min (max 50) while work or a quota wait runs; none with no task left (decision 100) | seed; user 2026-11-10/11 | `pm_invariants.py`
-S27 | No hardcode to pass, nor as a checker: anything that may vary is config or model; no per-language rules | seed | remembered only
-S28 | A status request also refreshes STATUS.md and gives each open task's deadline | seed; user 2026-11-16 | remembered only
-S29 | Wait for the user only on a truly important decision | seed | remembered only
-S30 | Prefer the ambitious, experiment-proven option; budgets, gates, S01 stay | seed | remembered only
-S31 | No fix loops: root cause + full bug-class audit BEFORE any fix; one complete fix | seed | `brief_lint.py` (fix-brief RCA)
 S32 | Quotas: check 5-hour and weekly usage before each dispatch; use a provider until out, then move its work; stop when all are out | user 2026-11-10 | `usage_snapshot.py`
-S33 | Goal of agent orchestration: fewest tokens, best quality | user 2026-11-10 | remembered only
 S34 | CI: public only during a PM-started run, private after (green or red); read back at start and after each run | decisions 75, 80 | remembered only
-S35 | User away: decide conservatively, reversibly; log in STATUS.md, ask in chat, keep working; ask first only on an uncheckable workflow point | decision 78 | remembered only
-S36 | No hardcode, rule-based content logic or brute force; keywords are data; match and retag by models and fitted cuts | decisions 79, 81 | remembered only
-S37 | Clean `.tmp/` once a task, agent, worktree or run is done; keep small cited reports; say what stays | decision 153 | `purge_tmp.py`
 S38 | Claude 5-hour limit red or out: wake just after its reset (PM_POLICY s1), no worker turn until then | decision 173 | remembered only
 S39 | Public research datasets are test data: never hold one back over licence, privacy or source; record those as facts | decision 228 | remembered only
-S40 | Retire every finished agent at once (`retire --purge-transcript`) | decision 248 | remembered only
-S41 | Spare the SSD: read data, models, worktrees in place; scratch only changed files; bounded tests; report GB heavy runs wrote | decision 250 | remembered only
-S42 | Shared machine: max 3 agents per PM (all CLIs), one pytest per project, full suite after asking peer PMs, 8 GiB free RAM and commit to start | decisions 297, 403 | `test_slot.py`
-S43 | Server to capacity: no serial requests or stage barriers; decode once; back off only on overload; no accuracy loss; prove equal to serial | decision 296 | remembered only
-S44 | Models: never add, drop, switch or turn off a pipeline model, or pick its tier, without asking | decision 306 | remembered only
-S45 | Numbers or nothing: every claim, decision, report and brief cites measured numbers and source (record path, command output), else `unmeasured` + a planned measurement | decision 424 | remembered only
-S46 | Next tasks: `.tmp/pm-state/next-tasks.md` lists each with owner and a `Get-Date` deadline; update every wake and task change; tell the user | decision 649 | remembered only
-S47 | Next tasks is a ranked queue worked top-down; finish each task in one go (build, review, one fix round, PM run, merge, push), never parked waiting for others; fast but never lower quality, never dodge or defer a hard item | decision 702 | remembered only
