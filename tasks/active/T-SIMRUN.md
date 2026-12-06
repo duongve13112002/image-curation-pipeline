@@ -83,7 +83,75 @@ Tally: kept 9 meets / 1 partial / 0 misses; removed 5 meets / 5 partial (all fiv
 
 ## Labels
 
-- **Current status:** BLOCKED at S7 (calibration file v1, v2 needed); fallback report delivered from the earlier manifest with a warning banner.
-- **What was already done:** approval record, run layer, `score` rerun (GPU, 17:01-17:25, VRAM 0 -> 0 MiB), `route` S6 on CPU, report script, 20 image verdicts.
-- **What the next agent must do:** with the GPU released, score the calibration profile (`configs/curation.dev.e2elarge.cal.yaml`) under current main, refit the VLM calibration to v2 from stored answers (0 sends if every ask key is stored), then `route` (CPU), `decide`, apply dry run, rerun `make_report.py` without `--banner`.
-- **What must not be repeated:** do not rerun `score` on the held-out root (it is current now); do not point `route` at a profile with a real key file before the refit; do not call the fallback report a run of current main.
+- **Current status:** DONE (third attempt, after T-VLMKEY `52e15771`): `runs/t-simrun-2026-12-06/report.html` is built from the fresh manifest of run `t-simrun-held-decide`, no WARNING banner. Paid calls of the task: 100. The "Stop reason" and the earlier fallback in the sections below are history.
+- **What was already done:** approval records, run layers, both `score` passes (GPU 0 -> 0 MiB each), pre-counts (cal 100 to send, held-out 0), calibration `route` (100 sent), VLM refit to `vlm_calibration.v2`, held-out `route` (0 sent), `decide`, apply dry run, report, 20 verdicts on the fresh manifest. See "Third attempt".
+- **What the next agent must do:** nothing for this task. Open points for the PM: decisions listed under "Third attempt, Limits".
+- **What must not be repeated:** do not rerun either `score` or the calibration `route` (the 100 calls are in the ledger); do not paste the held-out copy of the v2 calibration file over another fit's file without keeping the v1 backups in `runs/t-simrun-2026-12-06/backup/`.
+
+## Second attempt (PM released the GPU for one sequence, 2026-12-06 evening)
+
+| # | Command | Result |
+| --- | --- | --- |
+| 8 | `score --profile runs/t-simrun-2026-12-06/cal.yaml --run-id t-simrun-cal-score` (GPU, 18:38-18:54; 4 calibration sources + calxb-cal) | exit 4 (`possible_dup` sentinel only); S0/S1 54 s, S2 836 s, S3 49 s, S4 19 s, S5 6 s. VRAM 0 -> 0 MiB, no process (`vram-cal-before.txt`, `vram-cal-after.txt`) |
+| 9 | `fit collect-artifact ... --name vlm_collect_v2.json` (CPU) | v2 collection identity file written in `data/e2elarge-cal/` |
+| 10 | `route --profile cal.yaml --run-id t-simrun-cal-route` (CPU) | S6 done, bands identical to the 2026-11 route (general_only 2748, partial 1280, uncertain 2814). **S7 stopped at the key guard** (`CredentialError`, key file does not exist): a request needs a send. 0 sends |
+| 11 | `python -m curation.vlm.precount` on `cal.yaml` and on `layer.yaml` (free: no key, no network) | **already_answered 0** on both; would_send 9,371 (candidate 5,323, keyword 1,836, own 2,234) for the calibration split, 9,252 for the held-out split |
+
+**Stop reason (exact):** the Haiku answers stored on 2026-11-20 no longer match the request keys of current main (the ask key holds prompt text, image preparation and backend identity; S7 code moved since). Every request would be a new paid call: 9,371 (calibration, for the v2 refit) + 9,252 (held-out) = 18,623; the task allows 0 (decision 88). `fit --vlm-calls`, the held-out `route`, `decide`, the apply dry run and verdicts on a fresh manifest are `not_run`. Cause of the key mismatch was not bisected (assumption: S7 request identity changes since 2026-11-20).
+
+State left: calibration data root current under main for S0-S5, partial S6/S7 state; the original v1 fitted file copied to `runs/t-simrun-2026-12-06/backup/`; held-out layer chain for the fresh run ready (`layer2.yaml` -> `h-review3.yaml` -> ... -> `overlay-fit.yaml`, which the refit would write). Nothing of mine is running. The report banner states this blocker.
+
+Decision for the PM/user: approve about 18,600 Haiku calls (decision 364's 50,000 total has 20,081 used), accept the earlier manifest as tonight's view, or choose a smaller refit sample (a design choice for the user).
+
+## Diagnosis: why `precount` says `already_answered: 0` (no send, no GPU, no code edit)
+
+- **Cause (source-verified + experiment):** commit `93d1380c` (2026-12-04, T-AF-09/T-AF-11) added `"sampling_fields": sorted(b.sampling_fields)` to `backend_identity` (`src/curation/vlm/stage.py:439`), which feeds `ask_key_of` (`stage.py:556-575`, itself unchanged since 2026-11-20 per `git log -L`). Every ask key changed. The answer shards are NOT skipped: all 579 (held-out) and 607 (cal) stored shards carry `stage_hash vlm_answers.v3` = the current `LAYOUT` (`stage_answers.py:38,140`, unchanged since `2a011628`, 2026-11-12).
+- **Experiment:** in a scratch process (monkeypatch of `stage.backend_identity` dropping only `sampling_fields`; no source edit), `precount` gives held-out `already_answered 9252 / queue 9252, would_send 0`, and cal `already_answered 9271 / queue 9396, would_send 100` (candidate 80, own 20). So equality of the whole key (role, prompt hash, fallback prompt hash, letters, content id, `max_side`, resample, image source, every other backend field) with the stored one holds except that one field.
+- **(a) holds, not (b):** what the model sees is unchanged. `sampling_fields` for `cloud_claude` is `[stop]` since `a6801463` (2026-11-15, before the 2026-11-19/20 runs; `configs/curation.example.yaml:592`); it only validates which `sampling.*` role keys a profile may set (`settings.py:554`, `adapters/anthropic.py:6`), and no adapter reads it to build the request. Prompt files: no commit under `prompts/` since 2026-11-20; `prompts_of` unchanged. Other S7 commits since then do not change request content: `0bf9a6f5` (`images.py`: lock scope around `Image.open` only), `713522ee` (`client.py`/`stage.py`: probe-record identity and `None` handling of `accepted_image_formats`, same sorted value for this backend), `994bc00f` (`adapters/base.py`: regex edge for provider-message matching).
+- **Limits:** byte-identity of the HTTP body was not captured (no send); it rests on key equality plus the source reading above. The 100 cal requests that still would be sent under the old identity (candidate 80, own 20) are NOT explained (assumption: retryable or unanswered rows left by the 2026-11-20 collection route; not checked).
+
+## Third attempt (after T-VLMKEY `52e15771`, 2026-12-06 night; CPU only, `CUDA_VISIBLE_DEVICES=-1`, GPU 0 MiB before and after, no llama-server)
+
+| # | Command (full list: `runs/t-simrun-2026-12-06/commands.txt`) | Result |
+| --- | --- | --- |
+| 12 | free pre-count, cal / held-out (`precount-cal-2.txt`, `precount-layer-2.txt`) | cal: already_answered 9,271 of 9,396 queued, would_send **100** (candidate 80, own 20); held-out: 9,252 of 9,252, would_send **0** (100 <= 150: allowed) |
+| 13 | `route --profile cal2.yaml` (first try) | refused before any send: `vlm_collect_v2.json` held the pre-T-VLMKEY request identity (no entry for `own`); ledger unchanged |
+| 14 | `fit collect-artifact ... --name vlm_collect_v3.json`, then `route --profile cal2.yaml --run-id t-simrun-cal-route3` | S7 done: 9,396 queued, **100 sent** (cap 9,828 = ledger 9,678 + 150); warnings IMAGE_FORMAT_CHANGED x18, PARAM_UNSUPPORTED/SCORING_FALLBACK (structured-answer fallback, as in the earlier runs) |
+| 15 | `python -m curation.fit ... --run-id t-simrun-cal-vlm --overlay runs/t-simrun-2026-12-06/overlay-fit.yaml --scenario web-folders-cal --scenario mixed-crawl-cal --scenario root-files-cal --scenario gold-copy-cal --scenario calxb-cal --vlm-calls --calibration-only` | exit 0; `vlm_calibration.v2` (3 kinds, ECE within 0.05 on test); keyword cut fitted (test 997/1003), present cut fitted (test 1017/1019), absent cut fitted (test 1072/1075); `candidate_present` not_run, `candidate_absent` unconfirmed (92/94); overlay 7 values; evidence `evidence/t-simrun-cal-vlm/fit_evidence.md` + `README.md` (dev machine, simulated crawl) |
+| 16 | v2 file copied byte for byte to `data/e2elarge-run/vlm_calibration_fitted.json` (`cmp` equal; v1 backups in `backup/`) | held-out profile `layer2.yaml` accepts the binding |
+| 17 | held-out `route` / `decide` / `apply run` (dry run) | route 0 sent; decide exit 0: keep 9,734, duplicate 139, invalid 84, non_image 16, reject 72 (removed 311), doubt uncertain 1,679, verdicts applied 464, second_judge 27; apply plan `apply-74796fc9...`: copy 9,734, quarantine 311, checks a-d all passed |
+| 18 | `make_report.py` (no `--banner`) | `report.html`: in 10,045, kept 9,734, of which uncertain 1,679, removed 311; 8 folders, 133 thumbnails |
+
+Paid calls of this task: **100** (all calibration split; 0 held-out), recorded in `runs/e2elarge/run-record.md` (T-SIMRUN section). Decision 364 total: 20,181 of 50,000.
+
+Verdicts on the fresh manifest (same hash-ordered sample as before; sheets `verdict-kept.jpg`, `verdict-removed-1-5.jpg`, `verdict-removed-6-10.jpg`; NEAR_DUP partners opened and shown beside the removed image):
+
+| # | Kept | Verdict |
+| --- | --- | --- |
+| K1-K6, K9, K10 | flashlight, soda can, fire extinguisher, ribs and pasta, huevos rancheros (watermark text), Abyssinian cat, pool table, mussels | meets target |
+| K7 | palm-pilot, 138x106, tiny and blurry, now flagged `uncertain` (UNCERTAIN_CONCEPT) | partial: kept (recall first) but flagged |
+| K8 | croque_madame, grey-scale plate, `uncertain` | meets |
+
+| # | Removed | Verdict |
+| --- | --- | --- |
+| R1, R4, R7 | TRUNCATED (basketball-hoop, galaxy, frog): not decodable | meets |
+| R3, R10 | NON_IMAGE (dolphin-101, necktie): not decodable | meets |
+| R2 | NEAR_DUP, 320x480, folder `bat`; partner 534x800 in folder `カヤック` is the same sunset-kayak photo | meets |
+| R5 | NEAR_DUP, 1280x960 yellow blossom; partner (folder `Làm_gốm`) same size, same picture | meets |
+| R6 | NEAR_DUP, 300x254 cat on a table, folder `brain`; partner 500x423 (folder `mèo`) same photo, larger | meets |
+| R8 | NEAR_DUP, 1080x1155 dumplings, folder `Luc_quan_le_phuc`; partner (folder `Bánh_Bột_Lọc`) identical | meets |
+| R9 | NEAR_DUP, 960x540 soldiers, folder `Học_sinh_...`; partner 1920x1080 (folder `Luc_quan_le_phuc`) same photo, larger | meets |
+
+Tally: kept 9 meets / 1 partial / 0 misses; removed 10 meets / 0 partial / 0 misses (every removed duplicate has a kept partner of equal or higher resolution).
+
+### Limits (accepted, with measured impact)
+
+- Agent-review verdicts (Gemini, Claude, Codex judges on a bounded sample) imported in T-E2ELARGE are still part of the decisions (464 verdicts applied; 72 `reject` outcomes).
+- Off-topic images are still kept (uncertain flagged), as in T-E2ELARGE; `min_side_px` 1 (TOO_SMALL not tested); soft filters off; `candidate_present` not_run, `candidate_absent` unconfirmed: all listed in the report header.
+- The run layers are PM decisions pending user review: `review.agents.*` required keys, the calibration binding, the key-file guard on the held-out profile, the calibration route's budget cap, and the copy of the new v2 file over the held-out root's old file (v1 backed up).
+- 100 calibration requests were unanswered under the old identity and are not explained (assumption: retryable rows of the 2026-11 route).
+
+### Noticed, not done
+
+- `data/e2elarge-run/exports/latest.json` now names `t-simrun-held-decide` (a rerun with a new run id moves the pointer).
+- The export path gained a stage-hash directory (`exports/<run>/<hash>/<source>/manifest.parquet`); `make_report.py` handles both layouts.
