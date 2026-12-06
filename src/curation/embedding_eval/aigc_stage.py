@@ -47,7 +47,7 @@ def pilot_chain(config: Any, root: Path, run_id: str, runners: Any) -> Callable[
         raise ValueError("pilot refuses stale configuration adoption")
     if any(source.mode != "free_style" for source in decode.sources):
         raise ValueError("pilot sources must be free_style")
-    settle = gpu.worker_bounds.settle_after_stop(gpu.vram_check.query_timeout_s)
+    settle = compose.s2_settle(gpu)  # the same S2 bound as `curate`, sampler exit included
 
     def steps(store: Any) -> list[compose.Step]:
         return [

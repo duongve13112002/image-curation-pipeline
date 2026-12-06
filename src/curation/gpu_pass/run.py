@@ -417,10 +417,10 @@ def _run_pass(
             and bool(baseline)
             and the_probe is not None
         )
-        # T-GPUSTART: the worker step is bounded by the stage keys (`WorkerBounds`); the VRAM return gets
-        # `worker_exit_timeout_s` from its own start; the CPU steps after the worker step share one CPU clock
-        # (`runtime.teardown_timeout_s`) anchored where the worker step ended, as the whole sequence was before; the
-        # clock pauses while the VRAM return is polled, so a GPU wait never spends the budget of a later CPU step
+        # T-GPUSTART / T-SAMPLERFIX: the worker step uses `WorkerBounds`; sampler exit and VRAM return each get
+        # `worker_exit_timeout_s` from their own start; the CPU steps share one CPU clock
+        # (`runtime.teardown_timeout_s`), paused while a settled sampler exit or VRAM poll runs so GPU/process waits
+        # never spend the budget of later CPU steps
         cpu_clock: dict[str, float] = {}
 
         def cutoff() -> float:
@@ -435,6 +435,19 @@ def _run_pass(
                 # fix round 1 (W11): the bounded worker step ended; the evidence writes after it observe from here
                 cancel.observe()
 
+        def stop_sampler_step() -> None:
+            began = time.monotonic()
+            cpu_clock.setdefault("at", began + settings.teardown_timeout_s)
+            try:
+                _stop_sampler(sampler, report, deadline=began + settings.worker_bounds.exit_s)
+            finally:
+                ended = time.monotonic()
+                if sampler is None or (not sampler.owned and sampler.abandoned is None):
+                    cpu_clock["paused"] = cpu_clock.get("paused", 0.0) + (ended - began)
+                else:
+                    cpu_clock["at"] = min(cpu_clock["at"], ended)
+                cancel.observe()  # the bounded sampler exit step ended
+
         def vram_step() -> None:
             began = time.monotonic()
             try:
@@ -448,7 +461,7 @@ def _run_pass(
                         poll_s=check.poll_s,
                     )
             finally:
-                cpu_clock["paused"] = time.monotonic() - began
+                cpu_clock["paused"] = cpu_clock.get("paused", 0.0) + (time.monotonic() - began)
                 cancel.observe()  # the bounded VRAM step ended (also without a check)
 
         def remove_modules() -> None:
@@ -462,7 +475,7 @@ def _run_pass(
                 [
                     ("stop workers", stop_workers),
                     ("remove module cache", remove_modules),
-                    ("stop sampler", lambda: _stop_sampler(sampler, report, deadline=cutoff())),
+                    ("stop sampler", stop_sampler_step),
                     ("VRAM check", vram_step),
                     (
                         "sampler samples",
@@ -791,6 +804,7 @@ def _make_sampler(
     if sampler is not None:
         sampler.teardown_timeout_s = settings.teardown_timeout_s
         sampler.start_timeout_s = settings.worker_bounds.start_s  # decision 520: the stage start key
+        sampler.exit_timeout_s = settings.worker_bounds.exit_s  # T-SAMPLERFIX: the stage exit key
     else:
         report.sampler_note = "gpu_pass.profiling.sample_s is set but nvidia-smi was not found: no samples"
     return sampler
@@ -836,13 +850,20 @@ def _stop_sampler(
         _add_sampler_notes(report, [f"stopping the sampler failed: {describe(exc)}"])
     finally:
         report.sampler_pid = sampler.pid
-        if sampler.abandoned is not None:
-            report.sampler_unsettled = sampler.abandoned.text()
+        abandoned = sampler.abandoned
+        if abandoned is not None:
+            report.sampler_unsettled = abandoned.text()
             _add_sampler_notes(report, [report.sampler_unsettled])
-        if sampler.owned:
-            if sampler.child_alive:
-                report.sampler_alive_pid = sampler.pid
-            elif sampler.reader_alive:
+        if abandoned is not None or sampler.owned:
+            child_alive = abandoned.code is None if abandoned is not None else sampler.child_alive
+            reader_alive = (
+                any(phase == "reading" for _, _, phase in abandoned.streams)
+                if abandoned is not None
+                else sampler.reader_alive
+            )
+            if child_alive:
+                report.sampler_alive_pid = abandoned.pid if abandoned is not None else sampler.pid
+            elif reader_alive:
                 report.sampler_reader_alive = True
             else:
                 report.sampler_pipe_open = True
@@ -874,7 +895,7 @@ def _keep_samples(
     """Optional teardown step, after the VRAM check: keep the sampler's rows as run evidence. Only when the sampler
     is fully stopped (child exited, reader ended: nothing appends rows any more). Evidence only: an `Exception` is a
     `sampler_note`; an interrupt propagates, and the file then exists only if its commit had completed."""
-    if sampler is None or sampler.owned or sampler.reader_alive:
+    if sampler is None or sampler.owned or sampler.reader_alive or sampler.abandoned is not None:
         return  # no evidence file from a sampler still running (the report names what is left)
     notes: list[str] = []
     outer = sys.exception()

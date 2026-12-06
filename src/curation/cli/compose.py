@@ -883,15 +883,23 @@ def _score(config: Any, root: Path, run_id: str, r: Runners) -> Callable[[Any], 
     return steps
 
 
+def s2_settle(gpu: Any) -> float:
+    """The S2 settle bound after a stop, shared by `curate` and the aigc pilot (T-SAMPLERFIX review P2): the worker
+    bounds (3C + 2E + Q) plus E for the utilization sampler's own exit when profiling is on."""
+    sampler = gpu.worker_bounds.exit_s if gpu.profiling_sample_s is not None else 0.0
+    return float(gpu.worker_bounds.settle_after_stop(gpu.vram_check.query_timeout_s) + sampler)
+
+
 def _gpu_settles(gpu: Any, concepts: Any, dedup: Any) -> tuple[float, float, float]:
-    """The settle bounds of S2, S3 and S4 after a stop (T-GPUSTART fix round 1): S2 and S3 from their worker bounds
-    (`WorkerBounds.settle_after_stop`, 3C + 2E + Q), S4 from its VRAM guard (`dedup.vram.settle_after_stop`)."""
+    """The settle bounds of S2, S3 and S4 after a stop (T-GPUSTART fix round 1 / T-SAMPLERFIX): S2 and S3 from
+    their worker bounds (`WorkerBounds.settle_after_stop`, 3C + 2E + Q, plus E for sampler stop when profiling),
+    S4 from its VRAM guard (`dedup.vram.settle_after_stop`)."""
     from curation.dedup.vram import settle_after_stop as s4_settle
 
     s3_gpu = concepts.gpu
     s3 = concepts.run.bounds(s3_gpu.teardown_timeout_s)  # refuses an unmeasured worker key at build (R2-5)
     return (
-        gpu.worker_bounds.settle_after_stop(gpu.vram_check.query_timeout_s),
+        s2_settle(gpu),
         s3.settle_after_stop(s3_gpu.vram_check.query_timeout_s),
         s4_settle(dedup),
     )

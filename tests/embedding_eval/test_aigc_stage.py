@@ -45,6 +45,25 @@ def test_pilot_steps_call_only_the_selected_production_runners(monkeypatch: Any)
     assert calls == ["decode", "gpu"]
 
 
+@pytest.mark.parametrize("sample_s", [None, 0.5])
+def test_pilot_s2_settle_matches_curate_with_sampler_exit(sample_s: float | None) -> None:
+    """T-SAMPLERFIX review P2: the pilot's S2 settle bound is the `curate` one, so profiling adds the sampler's exit."""
+    from curation.gpu_pass import GpuPassSettings
+
+    root = Path(__file__).resolve().parents[2]
+    config = load_profile(root / "experiments/aigc_pilot.siglip.example.yaml", project_root=root)
+    values = thaw(config.values)
+    values["integrity"]["min_side_px"] = 32  # test-only value
+    values["gpu_pass"]["profiling"]["sample_s"] = sample_s
+    ready = SimpleNamespace(values=values, get=lambda name: values["storage"]["data_root"])
+    runners = SimpleNamespace(decode=lambda *_args: None, gpu_pass=lambda *_args, **_kw: None)
+    s2 = pilot_chain(ready, root, "pilot-test", runners)(object())[1]
+    gpu = GpuPassSettings.from_config(ready)
+    base = gpu.worker_bounds.settle_after_stop(gpu.vram_check.query_timeout_s)
+    assert s2.settle_s == compose.s2_settle(gpu)
+    assert s2.settle_s == (base if sample_s is None else base + gpu.worker_bounds.exit_s)
+
+
 @pytest.mark.parametrize(
     ("section", "key", "value", "message"),
     [

@@ -219,6 +219,9 @@ class UtilizationSampler:
     # admission. The pass always sets it from the validated profile (`run._make_sampler`); left None (the direct
     # component API, tests) the spawn keeps its pre-T-GPUSTART bound, admission + `teardown_timeout_s`
     start_timeout_s: float | None = None
+    # T-SAMPLERFIX: `gpu_pass.worker_exit_timeout_s` bounds process exit + stdout pipe close during stop; left
+    # None (the direct component API, tests) `stop` keeps its CPU-tail `teardown_timeout_s` bound
+    exit_timeout_s: float | None = None
     _command: ExternalCommand | None = None
     _sealed: ExternalSnapshot | None = None
     _stop_deadline: float | None = None
@@ -303,14 +306,21 @@ class UtilizationSampler:
         command = self._command
         if command is None or self._sealed is not None:
             return
-        # T-GPUSTART fix round 1 (W7, R2-2): an explicit deadline is the owner's (the stage's CPU tail) and is never
-        # re-clamped to an expired stop + C; without one the stop-relative CPU clock bounds the stop
-        stop_interval = None if deadline is not None else self.teardown_timeout_s
+        # T-GPUSTART fix round 1 (W7, R2-2): an explicit deadline is the owner's and never re-clamps to
+        # expired stop + C; T-SAMPLERFIX: a configured `exit_timeout_s` keeps its process exit window
+        # even across Ctrl-C; without either, the stop-relative CPU clock bounds `stop`
         if deadline is None:
             assert self.teardown_timeout_s is not None
             now = time.monotonic()
-            stop = cancel.first_stop()
-            deadline = min(now, stop if stop is not None else now) + self.teardown_timeout_s
+            if self.exit_timeout_s is not None:
+                stop_interval = None
+                deadline = now + self.exit_timeout_s
+            else:
+                stop = cancel.first_stop()
+                stop_interval = self.teardown_timeout_s
+                deadline = min(now, stop if stop is not None else now) + self.teardown_timeout_s
+        else:
+            stop_interval = None
         with cancel.publications:
             if self._stop_deadline is None:
                 self._stop_deadline = deadline
