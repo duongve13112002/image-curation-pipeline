@@ -27,6 +27,32 @@ def test_changed_jpeg_quality_refuses_old_map(tmp_path: Path) -> None:
     assert calibration.calibrate(new_key, 0.7) is None
 
 
+def test_sampling_fields_allow_list_is_not_request_identity(tmp_path: Path) -> None:
+    """T-VLMKEY: `sampling_fields` only lists which role sampling keys the loader accepts, so widening it changes no
+    request and keeps the stored answers and the calibration key; a sampling value the role sends still changes both."""
+    original = s7s_settings(make_root(tmp_path / "project"))
+    vlm = original.vlm
+    role = vlm.roles["scorer"]
+    backend = vlm.backends[role.backend]
+    widened = replace(
+        vlm,
+        backends={
+            **vlm.backends,
+            role.backend: replace(backend, sampling_fields=(*backend.sampling_fields, "test-sampling-field")),
+        },
+    )
+    assert request_identity(widened) == request_identity(vlm)
+    before = calibration_key(original, "own", "score_first_token", backend.provider, backend.model_id)
+    same = calibration_key(
+        replace(original, vlm=widened), "own", "score_first_token", backend.provider, backend.model_id
+    )
+    assert same == before
+    sent = replace(
+        vlm, roles={**vlm.roles, "scorer": replace(role, sampling={**role.sampling, "test_setting": "x"})}
+    )
+    assert request_identity(sent) != request_identity(vlm)
+
+
 def test_old_artifact_is_refused_with_refit_instruction(tmp_path: Path) -> None:
     settings = s7s_settings(make_root(tmp_path / "project"))
     old = s7s_calibration_doc(settings)
@@ -59,7 +85,6 @@ def test_collection_producer_uses_the_stage_request_identity(root: Path, posix_s
         "accepted_image_formats",
         "extra_body",
         "thinking_off_wire",
-        "sampling_fields",
         "capability_probe",
         "logprobs",
         "structured_max_tokens",
@@ -91,7 +116,6 @@ def test_request_fields_invalidate_calibration(tmp_path: Path, field: str) -> No
         "accepted_image_formats",
         "extra_body",
         "thinking_off_wire",
-        "sampling_fields",
         "capability_probe",
         "logprobs",
         "structured_max_tokens",
@@ -101,8 +125,6 @@ def test_request_fields_invalidate_calibration(tmp_path: Path, field: str) -> No
             value = {**(old or {}), "test_switch": "other"}
         elif field == "accepted_image_formats":
             value = ("test-format",)
-        elif field == "sampling_fields":
-            value = (*old, "test-sampling-field")
         elif field == "capability_probe":
             value = not old
         elif field == "structured_max_tokens":

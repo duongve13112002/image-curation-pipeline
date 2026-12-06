@@ -436,7 +436,8 @@ def backend_identity(b: Any) -> dict[str, Any]:
         ),  # decides which bytes the image is sent as
         "extra_body": b.extra_body,
         "thinking_off_wire": b.thinking_off_wire,
-        "sampling_fields": sorted(b.sampling_fields),
+        # `sampling_fields` is left out on purpose (T-VLMKEY): it only lists which role sampling keys the loader accepts;
+        # the values a request sends are the role's `sampling`, which the role part of every key already holds
         "capability_probe": b.capability_probe,
         "logprobs": b.logprobs,  # T-LOGPROBFB: decides the scoring mode, so an answer of one value is not another's
         "structured_max_tokens": b.structured_max_tokens,  # the limit of every structured request

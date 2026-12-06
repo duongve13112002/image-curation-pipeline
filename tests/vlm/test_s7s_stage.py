@@ -150,18 +150,18 @@ def test_kwfix_the_verified_rule_change_moves_the_s7_stage_hash(
 
 
 def test_s7_hash_preserves_head_digest_for_ready_example(root: Path) -> None:
-    # T-AF-11: the supported sampling fields are now part of the backend identity.
+    # T-VLMKEY: `sampling_fields` (an allow-list) left the backend identity again, so the pre-T-AF-11 digest is back.
     from curation.vlm.stage import _stage_hash
 
     cfg = s7s_config(root, urls={"main": "http://127.0.0.1:9"})
     settings = StageSettings.from_config(cfg, root)
     assert _stage_hash(settings, "sha256:" + "0" * 64) == (
-        "sha256:4ab57a3163b3de5f75ddfbfe34078bb095f07ede63ea6dfddea43e56b4c65899"
+        "sha256:763a02ca5a3aac714efdd8e2c242ea06f0dbb7fce70131858f87672045131574"
     )
 
 
 def test_s7_hash_preserves_head_digest_for_tracked_a6_profile() -> None:
-    # T-AF-11: the supported sampling fields are now part of the backend identity.
+    # T-VLMKEY: `sampling_fields` (an allow-list) left the backend identity again, so the pre-T-AF-11 digest is back.
     from curation.profile import load_profile
     from curation.vlm.stage import _stage_hash
 
@@ -170,7 +170,7 @@ def test_s7_hash_preserves_head_digest_for_tracked_a6_profile() -> None:
     settings = StageSettings.from_config(cfg, root)
     # A6 collects calibration, so the stage hash needs a synthetic calibration digest.
     assert _stage_hash(settings, "sha256:" + "0" * 64) == (
-        "sha256:214879bc361882eed9bd9c935d3360d6aef6b99d79ca98b87aadd0acc44944bb"
+        "sha256:747ad3edc2fbf46ceb1fe7f3592792290dfd95d7e96065945a01f389085fb804"
     )
 
 
