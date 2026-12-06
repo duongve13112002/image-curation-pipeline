@@ -3,7 +3,6 @@ decode pool, resume at the first unfinished shard. Stops every thread and worker
 
 from __future__ import annotations
 
-import copy
 import hashlib
 import json
 import queue
@@ -429,14 +428,7 @@ def _run_pass(store: Storage, settings: DecodeSettings, *, pool: DecodeBackend |
                             cancel.wait_due(cancel.publications, None, heartbeat=poll_s)
         _pace(consumers, stop, poll_s)
         if not errors and not stop.is_set():  # every shard of every source has committed
-
-            def publish_indexes(_: None) -> PassReport:
-                with store.lease():
-                    finished = copy.deepcopy(report)
-                    _write_indexes(store, places, stage_hash, finished)
-                    return finished
-
-            (report,) = store.map_writes(publish_indexes, [None])
+            _write_indexes(store, places, stage_hash, report)
     except BaseException as exc:
         primary = exc
         raise
@@ -521,29 +513,45 @@ def _write_indexes(
         (sid, place): [] for sid, kinds in places.items() for place in kinds
     }
     for r in report.shards:
-        if not r.skipped:
-            try:
-                swept = store.sweep_orphans(STAGE, r.shard_id)
-                r.sweep_note = (
-                    f"deleted={swept.deleted} kept_young={swept.kept_young} skipped={swept.skipped_reason}"
-                )
-            except (OSError, StorageError) as exc:
-                r.sweep_note = f"sweep failed: {exc!r}"
         if r.attempt_id is None:
             raise RuntimeError(f"shard {r.shard_id} finished without a committed attempt id")
         by_place[(r.source_id, r.place)].append(
             IndexEntry(r.source_id, r.position, r.shard_id, r.files, r.input_digest, r.attempt_id)
         )
-    for (source_id, place), entries in by_place.items():
+
+    def sweep_shard(shard_id: str) -> str:
+        with store.lease():
+            try:
+                swept = store.sweep_orphans(STAGE, shard_id)
+            except (OSError, StorageError) as exc:
+                return f"sweep failed: {exc!r}"
+            return f"deleted={swept.deleted} kept_young={swept.kept_young} skipped={swept.skipped_reason}"
+
+    def publish_index(key: tuple[str, str]) -> tuple[bool, str]:
+        source_id, place = key
+        with store.lease():
+            try:
+                written = write_index(store, stage_hash, source_id, by_place[key], place)
+            finally:
+                note = sweep_index(store, source_id, place)
+        return written, note
+
+    # Each sweep or source/listing index owns its write deadline. Only the coordinator updates the report, after
+    # both maps settle, so a timed-out worker cannot mutate a report after the pass returns.
+    fresh = [r for r in report.shards if not r.skipped]
+    sweep_notes = store.map_writes(sweep_shard, [r.shard_id for r in fresh])
+    keys = list(by_place)
+    results = store.map_writes(publish_index, keys)
+    for r, note in zip(fresh, sweep_notes, strict=True):
+        r.sweep_note = note
+    for (source_id, place), (was_written, note) in zip(keys, results, strict=True):
         written, notes = {
             IMAGE_ENTRY: (report.indexes, report.index_notes),
             REFERENCE_ENTRY: (report.reference_indexes, report.reference_index_notes),
             INFO_REFERENCE_ENTRY: (report.info_indexes, report.info_index_notes),
         }[place]
-        try:
-            written[source_id] = write_index(store, stage_hash, source_id, entries, place)
-        finally:
-            notes[source_id] = sweep_index(store, source_id, place)
+        written[source_id] = was_written
+        notes[source_id] = note
 
 
 SAFE_POINT = "S0/S1 decode"  # protocol-bound: the stage named by a cooperative stop

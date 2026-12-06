@@ -5,8 +5,10 @@ row (P3-3) and the bounded read of a file that grew after the listing (P4-1). Re
 from __future__ import annotations
 
 import hashlib
+import time
 from collections.abc import Callable
 from concurrent.futures import Future
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -27,7 +29,7 @@ from curation.decode.analyse import Analysis, analyse, unknown_facts
 from curation.decode.index import INDEX_STAGE, OPEN_DIGEST, index_shard_id, is_open_marker, mark_open
 from curation.decode.listing import Entry, list_source, plan_shards
 from curation.decode.reading import ReadResult, read_and_hash
-from curation.storage import ShardWriter, Storage
+from curation.storage import ShardWriter, Storage, StorageSettings
 
 # ---- the pass index ---------------------------------------------------------------------------------------------------
 
@@ -113,6 +115,43 @@ def test_an_empty_source_gets_an_empty_index(root: Path, inp: Path, store: Stora
     assert read_index(store, "main") == [] and current_paths(store) == []
 
 
+def test_a_resumed_pass_gets_a_write_timeout_per_source_index(
+    root: Path, inp: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    values = h.profile_values(root, inp, mode="free_style", concept_csv=None)
+    h.write_tree(inp, {"one.png": h.png()})
+    with closing(h.open_store(root)) as store:
+        first = h.run_inline(store, h.settings_of(values))
+
+    for name in ("second", "third"):
+        source = root / name
+        source.mkdir()
+        values["input"]["sources"].append({**values["input"]["sources"][0], "id": name, "root": str(source)})
+    settings = h.settings_of(values)
+
+    storage = h.storage_block(root)
+    storage["map_timeout_s"] = 1.7
+    storage["write"]["parallel_writes"] = 1
+    config = StorageSettings.from_values(storage, resume=True, teardown_timeout_s=5)
+    from curation.decode.index import (
+        sweep_index as sweep,
+    )  # the original; run_mod's imported name is patched below
+
+    def slow_sweep(*args: Any) -> str:
+        # Labelled latency injection. Each sweep finishes inside its own window, but the three together cannot.
+        time.sleep(0.7)
+        return sweep(*args)
+
+    monkeypatch.setattr(run_mod, "sweep_index", slow_sweep)
+    with closing(Storage.open(config, root, "resume")) as store:
+        resumed = h.run_inline(store, settings)
+        assert resumed.skipped == len(first.shards) == 1
+        assert resumed.indexes == {"main": False, "second": True, "third": True}
+        assert set(resumed.index_notes) == set(resumed.indexes)
+        assert read_index(store, "main")[0].attempt_id == first.shards[0].attempt_id
+        assert read_index(store, "second") == read_index(store, "third") == []
+
+
 def test_no_index_is_written_when_a_shard_fails(
     root: Path, inp: Path, store: Storage, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -185,8 +224,9 @@ def new_shard_commit(w: ShardWriter) -> bool:
     return w.stage == STAGE
 
 
-def final_index_commit(w: ShardWriter) -> bool:
-    return w.stage == INDEX_STAGE and w.input_digest != OPEN_DIGEST
+def final_image_index_commit(w: ShardWriter) -> bool:
+    # The reference index may commit first. These tests inspect the image index of the main source.
+    return w.stage == INDEX_STAGE and w.shard == index_shard_id("main") and w.input_digest != OPEN_DIGEST
 
 
 def assert_completed(store: Storage, report: Any, expected_files: int) -> None:
@@ -229,7 +269,7 @@ def test_a_pass_killed_after_the_last_shard_commit_and_before_the_index_write_is
     [
         ("before_the_marker_state_file", marker_commit, False),  # nothing of this pass is committed yet
         ("before_the_first_changing_shard_commit", new_shard_commit, True),
-        ("before_the_final_index_state_file", final_index_commit, True),
+        ("before_the_final_index_state_file", final_image_index_commit, True),
     ],
 )
 def test_each_kill_point_between_the_marker_and_the_index_write_is_stale_or_still_true_and_a_resume_completes(
@@ -355,7 +395,7 @@ def test_an_index_write_that_fails_every_time_still_gets_its_leftovers_swept(
     real_time = store.store_time
     monkeypatch.setattr(store, "store_time", lambda: real_time() + 10_000)
     for _ in range(3):
-        seen = kill_where(monkeypatch, final_index_commit)
+        seen = kill_where(monkeypatch, final_image_index_commit)
         with pytest.raises(KeyboardInterrupt):
             h.run_inline(store, settings)
         assert seen == [1]
