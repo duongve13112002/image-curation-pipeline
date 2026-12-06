@@ -167,7 +167,10 @@ def test_a_relinked_leaf_is_reported_and_not_followed(
     outside = tmp_path / "outside"
     outside.mkdir()
     (outside / "keep.txt").write_text("x", encoding="utf-8")
-    tmp.rmdir()
+    # the original leaf is moved aside, not removed: POSIX file systems reuse a freed inode, so a folder made at the
+    # same path later could get the old (device, inode) identity back (CI 47669363612, ubuntu); keeping the original
+    # alive makes "a different folder" mean a different identity on every platform
+    tmp.rename(tmp_path / "original-leaf")
     TB.make_junction(tmp, outside)
     with pytest.raises(SystemExit, match="link"):
         ab.prepare_test_tmp(b.w.cfg, b.root, b.ws, "w1")
