@@ -581,3 +581,45 @@ then rerun the same `live_run6.ps1`. A smaller rerun of only wave 2 plus host an
 profile and my two local configs back; the 1.5.25 residual entries are in decision 732); (b) fix `test_agy_ver6.py:55`, then redo the green log; (c) re-measure the pins for the installed binary (`agy_probe.py adopt`, one serial run,
 the 1.5.24 entry admits it), then preflight (neon-low, 10 min), move `.tmp/cli-jobs/mxt*` aside (none now), run `live_run6.ps1` with `--green-log` of the new log.
 **What must not be repeated:** do not run agy while the peer PM adopts; do not rerun the green log on `2f5b5747` bytes expecting a different result.
+
+## Ninth run (agy 1.5.24, auto-update off), 2026-12-06 evening, run-only: STOPPED at step 1, adopt cannot re-bind the pins
+
+1. Step 0: `agy.EXE` size 252955888, sha256 `1f9bb9c4f41f20af8dd1f9abedbc9d05c11c52c0cdcd84f8eba17f444a2dc826`, mtime 22:22:01; main HEAD `c60ce3be` equals origin/main;
+   `AGY_CLI_DISABLE_AUTO_UPDATE=1` in my process. Same size and sha256 re-measured after step 1: no change.
+2. Step 1, `agy_probe.py adopt --dir .tmp/agy-adopt/pm-T-AGYMATRIX-1206-20261207T0100 --workspace .tmp/worktrees/mxt1 --config .tmp/T-AGYMATRIX-run/host/cfg-grant-live.json`
+   (rc 0, output `.tmp/T-AGYMATRIX-1206/adopt_run9.out`), verbatim: `agy 1.5.24 is agy.tested_version: nothing to adopt`. No probe ran, nothing written.
+   Cause (`agy_probe.py:1838-1840`): adopt returns before any probe or pin write when the installed version equals `agy.tested_version`, which is 1.5.24 now.
+3. State after it (read-only, `.tmp/T-AGYMATRIX-1206/show_state9.py`): `.tmp/pm-state/agy-pins.json` (mtime 12:15:54, sha256 `fcc42c0c3705...5828c`) still pins `agy.EXE`
+   at size 281153824, sha256 `c6b97f2ed174...` (the 1.5.25 binary); the installed file is 252955888 / `1f9bb9c4f41f...`. The adoption file holds entries 1.5.24 (`1f9bb9c4f41f`, no `pins_sha256`)
+   and 1.5.25 (`c6b97f2ed174`, residuals of decision 732). So the pins do not bind the 1.5.24 binary and `live` will refuse as in run 7
+   (`agy.pins_file: ['agy'] differ from the measured bytes`). I did not run `agy_pins.py measure` (a PM-owned pins write the brief does not name) and ran no other agy command.
+4. Steps 2-5 not run (green log, preflight, live run, cells, record): `not_run`. No agy process of mine exists (tasklist: 0); `.tmp/pm-state/agy-matrix.json` unchanged.
+
+**Current status:** blocked at step 1: adopt is a no-op while `tested_version` equals the installed version; pins still bind 1.5.25.
+**What the next agent must do:** PM: authorize `agy_pins.py measure --workspace .tmp/worktrees/mxt1 --config .tmp/T-AGYMATRIX-run/host/cfg-grant-live.json` (writes the agy pin for the 1.5.24 binary; then `verify`),
+or tell me another route; then steps 2-5 run unchanged.
+**What must not be repeated:** do not rerun `adopt` expecting a pin write while `tested_version` equals the installed version.
+
+### Ninth run, continuation after the PM authorized the pins re-measure: STOPPED after step 3, `agy.EXE` changed again (23:12:33)
+
+1. Pins (authorized): old file copied to `.tmp/pm-state/agy-pins.1525.json` (sha256 `fcc42c0c3705...5828c`). `agy_pins.py measure --workspace .tmp/worktrees/mxt1 --config .tmp/T-AGYMATRIX-run/host/cfg-grant-live.json`
+   rc 0 and `verify` rc 0 (outputs `.tmp/T-AGYMATRIX-1206/pins_measure9.out`, `pins_verify9.out`): agy `1f9bb9c4f41f...c826` (1.5.24), codex `943ad74573ce...`, interpreter `4d6f5f81a4bc...` (the last two unchanged),
+   new `pins_sha256` `92a14c73eeae3debaacd55825692aabca1c865c06e95c8b5168a73b63daa46d4`. `agy.EXE` unchanged after it (252955888, `1f9bb9c4...c826`).
+2. Step 2, green log `runs/matrix-green-c60ce3be.log` (HEAD `c60ce3be` at the start; PM notice: main moved to `82c1b4dd`, tools byte-identical; one run through `test_slot.py`, 22:59-23:11,
+   `green_run9.ps1`): `5362 passed, 22 skipped in 733.83s (0:12:13)`, 0 failed; sha256 `5e1b706671fdfac9f6085ac5d2127e2a8f7cfc169beff3b0a01cfed4fdb9b77a`. `agy.EXE` unchanged after it.
+3. Step 3, preflight (`matrix_run.py preflight --model gemini-4-neon-low --minutes 10 --role agy-dev`, 23:12:03-23:13:10, rc 0): `{"preflight": "ok", "agy_version": "1.5.24", "guard_sha256": "acf1fdf9...aaea43", "probe_exit": 0}`,
+   envelope `.tmp/T-AGYMATRIX-run/host/envelope-1.5.24-20261206T231203`, stamp written; purge deleted 14, not removed 0. Output `.tmp/T-AGYMATRIX-1206/preflight9.out`.
+4. **STOP (brief step 0: any change to agy.EXE):** after the preflight `agy.EXE` is size 281153824, sha256 `c6b97f2ed1745ebca73357ef7299e16f65f03dc36e60a7e1a6c26121e0d6e954`, mtime 23:12:33.89
+   (the 1.5.25 binary), inside the preflight window. The 1.5.24 binary was renamed to `agy.EXE.1796573526397077900.old` (252955888, `1f9bb9c4f41f`) in the same folder. `AGY_CLI_DISABLE_AUTO_UPDATE=1` was set in my process
+   (the preflight's agy inherited it through `env_allow`); I cannot tell whether that agy or another session's agy (no `tasklist` agy process after it) did the replacement. The preflight stamp says 1.5.24 (measured at its start).
+   The pins (`92a14c73...`) now pin 1.5.24 and no longer match the installed 1.5.25 binary, so `live` would refuse with `agy.pins_file: ['agy'] differ from the measured bytes`.
+5. Steps 4-5 (move jobs, live run, verdicts, record): `not_run`. No job folder was created, `.tmp/cli-jobs/` has no `mxt*` folder, `agy-matrix.json` unchanged. I did not copy or rename any binary. `move_jobs_run9.ps1` and `live_run9.ps1` (green log `c60ce3be`) are ready under `.tmp/T-AGYMATRIX-1206/`.
+
+6. **Cause (PM notice, after my report):** `.tmp/pm-state/agy-local.json` and `.tmp/T-AGYMATRIX-run/host/cfg-grant-live.json` had `"env_allow": []`, so `AGY_CLI_DISABLE_AUTO_UPDATE` never reached the
+   preflight's agy and it self-updated at 23:12:33. The PM set both files to `["AGY_CLI_DISABLE_AUTO_UPDATE"]` at 23:14 (I did not touch them). Restoring the 1.5.24 binary is outside the project and is the user's;
+   I launch no agy until the PM sends "agy restored". After it: `agy_pins.py verify`, preflight (the stamp), then steps 4-5.
+
+**Current status:** pins measured for 1.5.24, green log clean, preflight ok for 1.5.24; installed agy back to 1.5.25 at 23:12:33; waiting for "agy restored".
+**What the next agent must do:** PM: find what replaces `agy.EXE` despite the variable (the rename pattern `agy.EXE.<ns>.old` + new `agy.EXE` is agy's self-update; a launch of agy without the variable, e.g. the user's or the peer PM's, does it), restore the 1.5.24 binary
+(the `.old` file is intact), confirm size/sha256, then I rerun `agy_pins.py verify`, step 3 preflight if the stamp must be re-written, and steps 4-5 (`move_jobs_run9.ps1`, `live_run9.ps1`).
+**What must not be repeated:** do not redo the green log (clean, tools byte-identical on `82c1b4dd`) or the pins measure while the 1.5.24 binary stands.
