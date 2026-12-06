@@ -192,13 +192,20 @@ CONV = G1.CONV
 
 def test_the_1523_row_is_its_own_key_and_equals_the_captured_set() -> None:
     table = guard.HOOK_INPUT_EXTRA
-    assert set(table) == {"1.5.20", "1.5.22", "1.5.23", "1.5.24"}  # T-AGYFIX: the 1.5.24 row
+    assert set(table) == {
+        "1.5.20",
+        "1.5.22",
+        "1.5.23",
+        "1.5.24",
+        "1.5.25",
+    }  # T-AGYFIX, T-AGYMATRIX-1206
     assert table["1.5.23"] == {
         "pre": frozenset({"rootConversationId"}),
         "post": frozenset({"error", "result", "rootConversationId"}),
     }
     assert table["1.5.23"] == table["1.5.22"] and table["1.5.23"] is not table["1.5.22"]
     assert table["1.5.24"] == table["1.5.23"] and table["1.5.24"] is not table["1.5.23"]
+    assert table["1.5.25"] == table["1.5.24"] and table["1.5.25"] is not table["1.5.24"]
 
 
 @pytest.mark.parametrize(
@@ -222,7 +229,7 @@ def test_hook_keys_follow_the_1523_row(
     assert G1.last_row(w)["decision"] == ("allow" if allowed else "deny")
 
 
-@pytest.mark.parametrize("version", ["1.5.25", "1.5.21", "1.5.23 ", "1.5.230", "1.6.23"])
+@pytest.mark.parametrize("version", ["1.5.26", "1.5.21", "1.5.23 ", "1.5.230", "1.6.23"])
 def test_a_version_next_to_1523_still_has_no_contract(tmp_path: Path, version: str) -> None:
     with pytest.raises(guard.Denied, match="agy_version has no measured hook contract"):
         G1.make_world(tmp_path, agy_version=version)
@@ -244,5 +251,7 @@ def test_the_capture_is_clean_under_the_1523_row_and_a_new_key_differs() -> None
         "pre: new stdin keys ['subagentId']"
         in P1.measure(records, parsed, guard, "1.5.23")["diffs"]
     )
-    unknown = P1.measure(*P1.good(), guard, "1.5.25")["diffs"]  # T-AGYFIX: 1.5.24 now has its row
-    assert unknown[0] == "no measured hook contract for agy 1.5.25"
+    unknown = P1.measure(*P1.good(), guard, "1.5.26")[
+        "diffs"
+    ]  # T-AGYMATRIX-1206: 1.5.25 now has its row
+    assert unknown[0] == "no measured hook contract for agy 1.5.26"

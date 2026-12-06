@@ -51,7 +51,8 @@ def test_tracked_pin_matches_the_agent_registry_and_lists_no_unlisted_model() ->
     cfg = ab.load_agy_config()
     # T-AGYFIX: raised to 1.5.24 on the automatic adoption's measured equality; the M0 record is still the 1.5.23
     # measurement (custom-agent probe modes only; M0 on 1.5.24 is a PM run-guide step)
-    assert cfg["tested_version"] == "1.5.24"
+    # T-AGYMATRIX-1206 (decisions 732, 736): raised to 1.5.25 after its adoption and an all-pass live matrix
+    assert cfg["tested_version"] == "1.5.25"
     assert ab.AGENT_REGISTRY["agy_version"] == "1.5.23"  # rebound in round 8 (live M0 on 1.5.23)
     assert not [m for m in cfg["allowed_models"] if m.startswith("gemini-4-argon-")]
 

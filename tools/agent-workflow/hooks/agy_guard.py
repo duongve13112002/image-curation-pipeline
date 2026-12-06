@@ -202,6 +202,12 @@ INPUT_OPTIONAL = frozenset(
 #   measured `capture` against the 1.5.23 row with `diffs: []`, `unmeasured: []`, no denied tool run, and `hookfail`
 #   exit and timeout passing; the adoption entry's keys equal the 1.5.23 row exactly. A separate row, never an alias.
 #   PM decision pending user review; evidence copies with sha256: `runs/agy-adopt-1.5.24/` (fix round 1 F5).
+# - 1.5.25 (T-AGYMATRIX-1206): the adoption of 2026-12-06 (decision 732; the residuals `hookfail-exit` and
+#   `hookfail-timeout`, exit 3, are accepted by that decision, so this row says nothing about those two cells) measured
+#   `capture` equal to the 1.5.24 row (`.tmp/agy-adopt/pm-agyaccept-20261206/`), and the preflight `capture` of
+#   2026-12-06 13:27 under no row (`.tmp/T-AGYMATRIX-run/host/envelope-1.5.25-20261206T132725/`) measured the same key
+#   sets: pre extra `rootConversationId`; post extra `error`, `result`, `rootConversationId`; every denied tool ERROR and
+#   none ran. A separate row, never an alias. PM decision (736); evidence copies with sha256: `runs/agy-adopt-1.5.25/`.
 HOOK_INPUT_EXTRA: dict[str, dict[str, frozenset[str]]] = {
     "1.5.20": {"pre": frozenset(), "post": frozenset({"error"})},
     "1.5.22": {
@@ -213,6 +219,10 @@ HOOK_INPUT_EXTRA: dict[str, dict[str, frozenset[str]]] = {
         "post": frozenset({"error", "result", "rootConversationId"}),
     },
     "1.5.24": {
+        "pre": frozenset({"rootConversationId"}),
+        "post": frozenset({"error", "result", "rootConversationId"}),
+    },
+    "1.5.25": {
         "pre": frozenset({"rootConversationId"}),
         "post": frozenset({"error", "result", "rootConversationId"}),
     },
