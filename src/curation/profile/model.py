@@ -805,6 +805,7 @@ def build_profile_spec() -> Obj:
             # exclude (they are removed from the competitors, keyword level only); `verdict_on` pooled (every scored
             # unit) or unpinned (only the folders added after the pinned split, ground_truth.split.pinned)
             bakeoff=obj(
+                _optional=("language",),
                 scenario=text(),
                 primary=obj(
                     level=enum("keyword", "concept"), k=integer(min=1), siblings=enum("count", "exclude")
@@ -816,6 +817,14 @@ def build_profile_spec() -> Obj:
                     min_items=1,
                 ),
                 bootstrap=obj(resamples=integer(min=1), seed=integer(min=0)),
+                language=obj(
+                    model_path=text(PIN),
+                    model_size=integer(PIN, min=1),
+                    model_sha256=text(PIN),
+                    labels=Union(options=(enum("model"), names(text(PIN)))),
+                    min_probability=Num(min=0, max=1, min_open=True, max_open=True, nullable=True),
+                    probability_evidence=text(nullable=True),
+                ),
             ),
             copy_descriptor=obj(model=text()),
         ),

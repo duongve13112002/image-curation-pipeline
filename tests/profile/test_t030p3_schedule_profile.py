@@ -126,6 +126,7 @@ def test_a_shipped_profile_is_eager_and_keeps_its_hash(name: str) -> None:
     legacy["embedding"]["query_pooling"] = "mean"
     legacy["concepts"]["text_model"] = "siglip2-so400m-text"
     legacy["concepts"]["query_text"]["lowercase"] = True
+    del legacy["embedding"]["bakeoff"]["language"]  # A5 evaluation settings postdate the historical pins.
     # T-EMB-CLIPSTRAL adds a candidate after the historical pins.
     del legacy["models"]["mistral-multimodal-embed-1b"]
     del legacy["models"]["mistral-multimodal-embed-1b-text"]

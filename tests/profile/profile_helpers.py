@@ -55,6 +55,12 @@ _SAMPLING = {
     "seed": 1,
 }
 READY_VALUES: dict[str, Any] = {
+    "embedding.bakeoff.language.model_path": "models/language.bin",
+    "embedding.bakeoff.language.model_size": 10,
+    "embedding.bakeoff.language.model_sha256": "0" * 64,
+    "embedding.bakeoff.language.labels": ["vi", "en"],
+    "embedding.bakeoff.language.min_probability": 0.5,
+    "embedding.bakeoff.language.probability_evidence": "evidence/fit.md",
     "runtime.teardown_timeout_s": 5,
     "storage.map_timeout_s": 30,
     "storage.claim_lease_s": 3600,

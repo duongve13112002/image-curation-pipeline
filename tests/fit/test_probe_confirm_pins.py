@@ -41,6 +41,7 @@ RUN_ID = "pin-run"
 # T-APPLYSTOP (`apply.teardown_timeout_s`) and T-S2OVERLAP (`gpu_pass.cpu_head_workers`) move the embedded profile
 # hash only (was 288d717d... and 021605d7...; each key alone gave 6086d16e.../c240513c... and 620a3956.../bddf155d...);
 # the calibrator did not move.
+# A5 language evaluation changes the whole-profile identity embedded in fit and overlay; stage inputs stay pinned.
 _PROFILE_PINS = json.loads((REPO / "tests/pins/profile_hashes.json").read_text(encoding="utf-8"))
 PIN_FIT_JSON = _PROFILE_PINS["probe_fit"]
 PIN_OVERLAY = _PROFILE_PINS["probe_overlay"]

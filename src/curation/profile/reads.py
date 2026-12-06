@@ -40,6 +40,9 @@ PIPELINE_STAGES: tuple[str, ...] = (
 )
 ALL_STAGES: tuple[str, ...] = (*PIPELINE_STAGES, "CORE", "GUIDE")
 
+# Offline language evaluation does not change pipeline or fit artifacts (R-031).
+EVALUATION_LANGUAGE_PREFIX = "embedding.bakeoff.language."
+
 # docs/execution.md#run-modes. `G` has no run mode yet (its build command is named by T-003b), so its keys
 # are never refused by a mode today; adding its mode is a change to this table only. `GUIDE` is the run-guide
 # writer (T-013a): it reads the deployment keys and refuses nothing.
@@ -204,7 +207,14 @@ READ_RULES: tuple[ReadRule, ...] = (
     ReadRule("embedding.concept_queries", ("S2", "S3")),
     ReadRule("embedding.query_pooling", ("S3",)),
     ReadRule("embedding.query_instruction", ("S3",)),
-    ReadRule("embedding.bakeoff.**", ("FIT",)),
+    ReadRule("embedding.bakeoff.scenario", ("FIT",)),
+    ReadRule("embedding.bakeoff.primary.**", ("FIT",)),
+    ReadRule("embedding.bakeoff.verdict_on", ("FIT",)),
+    ReadRule("embedding.bakeoff.top_ks", ("FIT",)),
+    ReadRule("embedding.bakeoff.query_forms[].**", ("FIT",)),
+    ReadRule("embedding.bakeoff.bootstrap.**", ("FIT",)),
+    # The standalone language CLI validates these settings before opening the model.
+    ReadRule(f"{EVALUATION_LANGUAGE_PREFIX}**", ("A5",)),
     ReadRule("embedding.copy_descriptor.**", ("S2", "S4")),
     ReadRule(
         "models.**", ("S2", "S3")
@@ -650,14 +660,17 @@ def _hash_leaves(values: Mapping[str, Any]) -> Iterator[tuple[str, Any]]:
     # These clocks control execution and readiness. None changes any produced artifact (the GPU worker start and
     # exit bounds of T-GPUSTART included, so adding them moved no stage hash).
     for path, leaf in iter_leaves(values):
-        if path not in UNHASHED_CLOCKS and path not in UNHASHED_RESOURCES:
+        if (
+            path not in UNHASHED_CLOCKS
+            and path not in UNHASHED_RESOURCES
+            and not path.startswith(EVALUATION_LANGUAGE_PREFIX)
+        ):
             yield path, leaf
 
 
 # Resource keys that only reorder work whose bytes are proven equal to the serial order (T-S2OVERLAP, decision 717:
 # CPU-provider ONNX heads beside the device models). They change the full profile identity, never a stage view.
 UNHASHED_RESOURCES = ("gpu_pass.cpu_head_workers",)
-
 
 UNHASHED_CLOCKS = (
     "runtime.teardown_timeout_s",

@@ -51,6 +51,12 @@ def case(path: str, value: Any, label: str) -> Any:
 
 # (path, accepted non-default value, label). A value differs from the example or ready profile.
 OVERRIDES = [
+    case("embedding.bakeoff.language.model_path", "models/other.bin", "other model"),
+    case("embedding.bakeoff.language.model_size", 11, "other size"),
+    case("embedding.bakeoff.language.model_sha256", "1" * 64, "other digest"),
+    case("embedding.bakeoff.language.labels", ["fr"], "other labels"),
+    case("embedding.bakeoff.language.min_probability", 0.7, "other minimum"),
+    case("embedding.bakeoff.language.probability_evidence", "evidence/other.md", "other evidence"),
     case("purpose", "production", "production"),
     case("deployment.where", "server", "server"),
     case("deployment.agent_runs_kubectl", True, "true"),
@@ -321,6 +327,15 @@ OVERRIDES = [
 
 # (path, invalid value or DELETE, label). The loader must name `path` (or a key below it).
 REFUSALS = [
+    case("embedding.bakeoff.language.model_path", "", "empty path"),
+    case("embedding.bakeoff.language.model_size", 0, "zero size"),
+    case("embedding.bakeoff.language.model_sha256", "", "empty digest"),
+    case("embedding.bakeoff.language.labels", [], "empty labels"),
+    case("embedding.bakeoff.language.min_probability", 0, "zero"),
+    case("embedding.bakeoff.language.min_probability", 1, "one"),
+    case("embedding.bakeoff.language.min_probability", 1.1, "above one"),
+    case("embedding.bakeoff.language.min_probability", "fit_from_gt", "fit sentinel"),
+    case("embedding.bakeoff.language.probability_evidence", "", "empty evidence"),
     case("status", "draft", "unknown status"),
     case("purpose", "staging", "unknown purpose"),
     case("schema_version", 2, "other version"),
@@ -736,6 +751,7 @@ def _prepare_override(data: dict[str, Any], path: str, value: Any, root: Path) -
 
         original = copy.deepcopy(data)
         _unfitted_example_values(data, read_yaml(root, EXAMPLE))
+        set_path(data, "embedding.bakeoff.language.min_probability", None)
         for point in data["fit"].get("operating_points", []):
             for key in point["keys"]:
                 set_path(data, key, get_path(original, key))

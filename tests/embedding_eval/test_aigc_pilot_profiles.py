@@ -12,9 +12,10 @@ def test_pilot_profiles_use_isolated_stores() -> None:
     root = Path(__file__).resolve().parents[2]
     first = load_profile(root / "experiments/aigc_pilot.siglip.example.yaml", project_root=root)
     second = load_profile(root / "experiments/aigc_pilot.qwen.example.yaml", project_root=root)
+    first_parent = load_profile(root / "configs/curation.dev.example.yaml", project_root=root)
     assert first.get("storage.data_root") == "data/t021p/siglip"
     assert second.get("storage.data_root") == "data/t021p/qwen"
-    assert first.get("embedding.main_model.chosen") == "siglip2-so400m"
+    assert first.get("embedding.main_model.chosen") == first_parent.get("embedding.main_model.chosen")
     assert second.get("embedding.main_model.chosen") == "qwen3-vl-embedding-2b"
     assert {source["id"] for source in first.get("input.sources")} == {"diffusion", "dalle3", "voc", "gold"}
     assert first.get("input.sources") == second.get("input.sources")

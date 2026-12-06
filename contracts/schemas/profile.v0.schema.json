@@ -786,6 +786,38 @@
               "additionalProperties": false,
               "required": ["resamples", "seed"],
               "properties": {"resamples": {"type": "integer", "minimum": 1}, "seed": {"type": "integer", "minimum": 0}}
+            },
+            "language": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "model_path",
+                "model_size",
+                "model_sha256",
+                "labels",
+                "min_probability",
+                "probability_evidence"
+              ],
+              "properties": {
+                "model_path": {"anyOf": [{"type": "string", "minLength": 1}, {"enum": ["pin_required"]}]},
+                "model_size": {"anyOf": [{"type": "integer", "minimum": 1}, {"enum": ["pin_required"]}]},
+                "model_sha256": {"anyOf": [{"type": "string", "minLength": 1}, {"enum": ["pin_required"]}]},
+                "labels": {
+                  "anyOf": [
+                    {"enum": ["model"]},
+                    {
+                      "type": "array",
+                      "items": {"anyOf": [{"type": "string", "minLength": 1}, {"enum": ["pin_required"]}]},
+                      "minItems": 1,
+                      "uniqueItems": true
+                    }
+                  ]
+                },
+                "min_probability": {
+                  "anyOf": [{"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1}, {"type": "null"}]
+                },
+                "probability_evidence": {"anyOf": [{"type": "string", "minLength": 1}, {"type": "null"}]}
+              }
             }
           }
         },

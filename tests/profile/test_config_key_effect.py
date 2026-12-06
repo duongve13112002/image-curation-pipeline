@@ -114,6 +114,21 @@ def _leaves(config: Config) -> list[tuple[str, Any]]:
     return list(reads.iter_leaves(config.values))
 
 
+@pytest.mark.parametrize(
+    "leaf", ["model_path", "model_size", "model_sha256", "labels", "min_probability", "probability_evidence"]
+)
+def test_language_evaluation_changes_profile_not_stage_hashes(variant: Config, leaf: str) -> None:
+    path = "embedding.bakeoff.language." + leaf
+    original = variant.values["embedding"]["bakeoff"]["language"][leaf]
+    changed = _with_leaf(variant, path, _changed(original))
+    for config in (variant, changed):
+        for key, _ in reads.iter_leaves(config.get(path), path):
+            assert reads.static_owners(key) == reads.readers(key, config.values) == {"A5"}
+    assert variant.config_hash() != changed.config_hash()
+    assert variant.stage_hash_inputs() == changed.stage_hash_inputs()
+    assert all(variant.stage_view(stage) == changed.stage_view(stage) for stage in STAGES)
+
+
 def test_pixel_limit_changes_s2_stage_view_and_hash_input(variant: Config) -> None:
     value = variant.values["integrity"]["max_image_pixels"]
     changed = _with_leaf(variant, "integrity.max_image_pixels", value + 1)
@@ -187,6 +202,7 @@ def test_changing_a_key_changes_its_owner_stage_input_and_no_other_stage(variant
             # T-S2OVERLAP: a reordering resource proven byte-equal (`reads.UNHASHED_RESOURCES`) is outside the views too
             if path in reads.UNHASHED_CLOCKS
             or path in reads.UNHASHED_RESOURCES
+            or path.startswith(reads.EVALUATION_LANGUAGE_PREFIX)
             or _left_out_of_hashes(variant, changed, path)
             else reads.readers(path, variant.values)
         )

@@ -231,3 +231,4 @@ Counts (recounted 2026-11-12 from the 131 rows below; a note with several classe
 | N231 | [Mistral Multimodal Embed 1B candidate](N231-mistral-multimodal-embed.md) | documented; source-verified; assumption; vendor benchmark claims unverified | T-EMB-CLIPSTRAL |
 | N232 | [Anchored filesystem writes, research status](N232-anchored-filesystem-writes.md) | source-verified; platform capabilities require native verification | T-ANCHORWRITE |
 | N233 | [huggingface_hub 2.4.0 local-dir metadata under `.cache/huggingface/`](N233-hub-local-dir-metadata.md) | source-verified (`_local_folder.py`, `_tree_cache.py`); experiment (CPython 3.12.10 `os.walk` enters junctions) | T-CLIPCACHE, `mistral_embedding._HUB_LOCAL_DIR_METADATA` |
+| N234 | [fastText language identification model](N234-fasttext-language-identification.md) | documented (PM-saved primary-source quotations); source-verified (installed wrapper); experiment (local file identity) | A5 language evaluation |

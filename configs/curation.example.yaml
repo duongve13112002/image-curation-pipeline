@@ -402,6 +402,13 @@ embedding:
       - {kinds: [name, name_and_description], pooling: max}
       - {kinds: [name, name_and_description], pooling: mean}
     bootstrap: {resamples: 2000, seed: 0}   # paired bootstrap of the difference of the two models over split_group (example values; interval level and method are ground_truth.intervals)
+    language:                             # A5 evaluation only; supply model identity, optionally set a confidence cutoff
+      model_path: pin_required
+      model_size: pin_required
+      model_sha256: pin_required
+      labels: model
+      min_probability: null
+      probability_evidence: null
   copy_descriptor: {model: sscd-disc-mixup}   # a key of `models`; S2 stores the L2-normalised raw descriptor, centering is a global step of S4 (docs/implementation-notes.md)
 
 gpu_pass:                                # S2 (T-008); GPUs, VRAM budget and retries are the runtime.* keys
