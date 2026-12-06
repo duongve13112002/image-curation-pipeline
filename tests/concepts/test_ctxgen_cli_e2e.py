@@ -95,6 +95,14 @@ def _tiny_models(root: Path) -> dict[str, Any]:
 def _profile(root: Path, url: str, name: str, **over: Any) -> Path:
     values: dict[str, Any] = {
         **_tiny_models(root),
+        # The labelled S2 doubles (`c_helpers.factory_for`) exist for the SigLIP 2 adapters only, so this test selects
+        # SigLIP 2 the way `configs/curation.dev.siglip.example.yaml` does (Clipstral is the dev default since decision 722).
+        "embedding.main_model.chosen": "siglip2-so400m",
+        "embedding.concept_queries": ["name", "name_and_description"],
+        "embedding.query_pooling": "mean",
+        "embedding.query_instruction": None,
+        "concepts.text_model": "siglip2-so400m-text",
+        "concepts.query_text.lowercase": True,
         "runtime.shard_size": 4,
         "runtime.cpu_workers": 1,
         "integrity.min_side_px": 8,

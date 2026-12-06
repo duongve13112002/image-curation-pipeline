@@ -12,7 +12,8 @@ def test_pilot_profiles_use_isolated_stores() -> None:
     root = Path(__file__).resolve().parents[2]
     first = load_profile(root / "experiments/aigc_pilot.siglip.example.yaml", project_root=root)
     second = load_profile(root / "experiments/aigc_pilot.qwen.example.yaml", project_root=root)
-    first_parent = load_profile(root / "configs/curation.dev.example.yaml", project_root=root)
+    # the SigLIP pilot extends the SigLIP dev example (Clipstral is the dev default since decision 722)
+    first_parent = load_profile(root / "configs/curation.dev.siglip.example.yaml", project_root=root)
     assert first.get("storage.data_root") == "data/t021p/siglip"
     assert second.get("storage.data_root") == "data/t021p/qwen"
     assert first.get("embedding.main_model.chosen") == first_parent.get("embedding.main_model.chosen")
