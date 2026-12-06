@@ -8,7 +8,13 @@ import json
 from pathlib import Path
 
 from test_fit_profile import EVIDENCE, load, local, refusal
-from test_fit_run import DEV_EMBEDDING
+
+from curation.profile import load_profile
+
+REPO = Path(__file__).resolve().parents[2]
+SIGLIP = load_profile(REPO / "configs/curation.dev.siglip.example.yaml", project_root=REPO)
+ENTRY = SIGLIP.get("models.siglip2-so400m")
+DEV_EMBEDDING = {"model": "siglip2-so400m", "repository": ENTRY["repository"], "revision": ENTRY["revision"]}
 
 HEALTH = {"concepts.health.coherence_rank_fraction": 0.2, "concepts.health.min_coherence": 0.3}
 KEYS = "[concepts.health.coherence_rank_fraction, concepts.health.min_coherence]"
@@ -17,6 +23,10 @@ BODY = (
     f"fitted: {{origin: dev, evidence: [{EVIDENCE}], keys: {KEYS}}}\n"
 )
 QWEN = "embedding:\n  main_model: {chosen: qwen3-vl-embedding-2b}\nconcepts:\n  text_model: qwen3-vl-embedding-2b-text\n"
+CLIPSTRAL = (
+    "embedding:\n  main_model: {chosen: mistral-multimodal-embed-1b}\n"
+    "concepts:\n  text_model: mistral-multimodal-embed-1b-text\n"
+)
 
 
 def record(project: Path, embedding: object, values: dict[str, object] | None = None) -> None:
@@ -40,6 +50,14 @@ def test_a_profile_that_switches_the_main_model_is_refused_naming_both(project: 
     text = refusal(project, local(unfitted, QWEN, parent="fitted.yaml", name="qwen.yaml"))
     assert f"were fitted on embedding model '{DEV_EMBEDDING['model']}'" in text
     assert "embedding.main_model.chosen is 'qwen3-vl-embedding-2b'" in text and "refit them" in text
+
+
+def test_clipstral_refuses_siglip_fitted_values(project: Path, unfitted: Path) -> None:
+    record(project, DEV_EMBEDDING)
+    local(unfitted, BODY, name="fitted.yaml")
+    text = refusal(project, local(unfitted, CLIPSTRAL, parent="fitted.yaml", name="clipstral.yaml"))
+    assert f"were fitted on embedding model '{DEV_EMBEDDING['model']}'" in text
+    assert "embedding.main_model.chosen is 'mistral-multimodal-embed-1b'" in text and "refit them" in text
 
 
 def test_another_revision_of_the_same_model_is_refused(project: Path, unfitted: Path) -> None:

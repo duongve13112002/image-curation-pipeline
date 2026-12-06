@@ -92,6 +92,7 @@ READY_VALUES: dict[str, Any] = {
     "integrity.min_side_px": 32,
     "features.working_size_long_side": 512,
     "embedding.main_model.chosen": "siglip2-so400m",
+    "concepts.text_model": "siglip2-so400m-text",
     "embedding.query_pooling": "max",
     "gpu_pass.heads.watermark_p.positive_label": "label-test",
     "concepts.top_k": 5,

@@ -17,7 +17,7 @@ from test_fit_run import fitted_results
 from curation.fit import FitError
 from curation.fit.overlay import MARKER, check_overlay, fit_written_sections
 
-PARENT = "curation.dev.example.yaml"
+PARENT = "curation.dev.siglip.example.yaml"
 
 
 def test_the_sections_come_from_the_sentinels_and_cover_every_family_a_fit_writes(
@@ -42,6 +42,11 @@ def test_every_committed_fitted_file_has_a_header_outside_those_sections(
         assert not set(header) & fit_written_sections(path, project), (
             f"{path.name}: move the key to its parent"
         )
+
+
+def test_production_fit_example_allows_an_empty_fit(project: Path, configs: Path) -> None:
+    overlay = configs / "curation.production.fitted.example.yaml"
+    check_overlay(overlay, project, [], [], origin="production")
 
 
 def test_a_header_key_under_any_written_section_is_refused_naming_the_key_and_the_parent(

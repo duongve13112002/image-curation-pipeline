@@ -35,10 +35,12 @@ from test_fit_technical import images as gold_world
 
 
 def _dev_embedding() -> dict[str, str]:
-    """T-020b: the main embedding of the dev example (the profiles these tests reload extend it): the identity the
+    """T-020b: the main embedding of the dev fitted profile: the identity the
     health fit's S3 tables would carry, so the fit record names the model the profile chooses."""
     repo = Path(__file__).resolve().parents[2]
-    values = thaw(load_profile(repo / "configs" / "curation.dev.example.yaml", project_root=repo).values)
+    values = thaw(
+        load_profile(repo / "configs" / "curation.dev.siglip.example.yaml", project_root=repo).values
+    )
     chosen = values["embedding"]["main_model"]["chosen"]
     entry = values["models"][chosen]
     return {"model": chosen, "repository": entry["repository"], "revision": entry["revision"]}

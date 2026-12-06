@@ -1,0 +1,14 @@
+# SigLIP production fit target until T-CLIPFIT (decision 722).
+schema_version: 1
+extends: curation.server.proposal.yaml
+status: template
+purpose: production
+
+embedding:
+  main_model: {chosen: siglip2-so400m}
+  concept_queries: [name, name_and_description]
+  query_pooling: mean
+  query_instruction: null
+concepts:
+  text_model: siglip2-so400m-text
+  query_text: {lowercase: true}

@@ -26,9 +26,7 @@ runtime:
   shard_size: 200                       # small enough for the subset; fitted values replace it on a real run
 
 embedding:
-  # PROVISIONAL SMOKE CHOICE (PM decision under decision 78, pending user review; T-008): SigLIP 2 is the main embedding of the dev machine until the
-  # bake-off of T-020 (experiment A4) decides; it is not the A4 result and no threshold depends on it.
-  main_model: {chosen: siglip2-so400m}
+  main_model: {chosen: mistral-multimodal-embed-1b}   # decision 722; thresholds require a Clipstral fit
 
 models:
   # PROVISIONAL SMOKE VALUES (PM decision pending user review; T-008): declared working sets and batch sizes of the dev GPU (8 GiB)

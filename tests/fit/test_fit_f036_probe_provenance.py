@@ -166,7 +166,7 @@ def test_cli_emitted_probe_overlay_loads_through_real_profile_loader_and_refuses
 
     # Mount the CLI-emitted overlay body in an ordinary extends layer and load via the real loader
     layer = configs / "probe.layer.yaml"
-    layer.write_text("extends: curation.dev.example.yaml\n" + ov_text, encoding="utf-8")
+    layer.write_text("extends: curation.dev.siglip.example.yaml\n" + ov_text, encoding="utf-8")
     child = configs / "probe.child.yaml"
     child.write_text("extends: probe.layer.yaml\nconcepts:\n  probe:\n    enabled: true\n", encoding="utf-8")
     loaded = load_profile(child, project_root=project)

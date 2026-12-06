@@ -26,6 +26,8 @@ status: template
 
 embedding:
   main_model: {chosen: qwen3-vl-embedding-8b}   # already a name in embedding.main_model.candidates
+  concept_queries: [name, name_and_description]
+  query_pooling: mean
   query_instruction: null
 
 concepts:

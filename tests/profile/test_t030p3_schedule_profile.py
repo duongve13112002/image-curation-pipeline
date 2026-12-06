@@ -119,6 +119,13 @@ def test_a_shipped_profile_is_eager_and_keeps_its_hash(name: str) -> None:
     assert config.get(SCHEDULE_PATH) == "eager"
     assert config.config_hash() == WITH_CLOCKS[name]
     legacy = thaw(hashed_values(config.values))
+    # Decision 722 switched the example defaults after the historical pins.
+    if name != "configs/curation.example.yaml":
+        legacy["embedding"]["main_model"]["chosen"] = "siglip2-so400m"
+    legacy["embedding"]["concept_queries"] = ["name", "name_and_description"]
+    legacy["embedding"]["query_pooling"] = "mean"
+    legacy["concepts"]["text_model"] = "siglip2-so400m-text"
+    legacy["concepts"]["query_text"]["lowercase"] = True
     # T-EMB-CLIPSTRAL adds a candidate after the historical pins.
     del legacy["models"]["mistral-multimodal-embed-1b"]
     del legacy["models"]["mistral-multimodal-embed-1b-text"]

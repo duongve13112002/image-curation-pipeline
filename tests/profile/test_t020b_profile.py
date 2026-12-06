@@ -10,9 +10,35 @@ from typing import Any
 import pytest
 
 from curation.profile import ProfileError, load_profile, thaw
-from profile_helpers import READY_VALUES, load_data, problems_of, set_path
+from profile_helpers import READY_VALUES, REPO, load_data, problems_of, set_path
 
 QWEN_DEV = "configs/curation.dev.qwen3vl.example.yaml"
+
+
+@pytest.mark.parametrize(
+    ("name", "main"),
+    [
+        ("curation.dev.example.yaml", "mistral-multimodal-embed-1b"),
+        ("curation.server.proposal.yaml", "mistral-multimodal-embed-1b"),
+        ("curation.dev.clipstral.example.yaml", "mistral-multimodal-embed-1b"),
+        ("curation.dev.siglip.example.yaml", "siglip2-so400m"),
+        ("curation.dev.fitted.yaml", "siglip2-so400m"),
+        ("curation.server.fitted.yaml", "siglip2-so400m"),
+        ("curation.production.fitted.example.yaml", "siglip2-so400m"),
+        ("curation.dev.qwen3vl.example.yaml", "qwen3-vl-embedding-2b"),
+    ],
+)
+def test_example_embedding_selections(name: str, main: str) -> None:
+    config = load_profile(REPO / "configs" / name, project_root=REPO)
+    siglip = main == "siglip2-so400m"
+    assert config.get("embedding.main_model.chosen") == main
+    assert config.get("concepts.text_model") == main + "-text"
+    assert list(config.get("embedding.concept_queries")) == (
+        ["name", "name_and_description"] if siglip else ["name_and_description"]
+    )
+    assert config.get("embedding.query_pooling") == ("mean" if siglip else "max")
+    assert config.get("embedding.query_instruction") is None
+    assert config.get("concepts.query_text.lowercase") is siglip
 
 
 def test_the_qwen_dev_profile_switches_the_main_embedding_through_s2_and_s3(root: Path) -> None:
@@ -31,7 +57,7 @@ def test_the_qwen_dev_profile_switches_the_main_embedding_through_s2_and_s3(root
         )
         return child
 
-    siglip = load_profile(resolve_clock("configs/curation.dev.example.yaml"), project_root=root)
+    siglip = load_profile(resolve_clock("configs/curation.dev.siglip.example.yaml"), project_root=root)
     qwen = load_profile(resolve_clock(QWEN_DEV), project_root=root)
     values = thaw(qwen.values)
     assert values["embedding"]["main_model"]["chosen"] == "qwen3-vl-embedding-2b"

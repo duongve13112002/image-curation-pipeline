@@ -11,7 +11,7 @@
 # (concepts, decision, dedup, filters, router, vlm, ...): one file cannot hold a top-level key twice, so such an input goes
 # to curation.dev.example.yaml, and the fit mode refuses a header that has one (overlay.py).
 schema_version: 1
-extends: curation.dev.example.yaml
+extends: curation.dev.siglip.example.yaml
 status: ready
 purpose: smoke
 

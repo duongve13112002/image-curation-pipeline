@@ -61,7 +61,7 @@ def real(project: Path) -> dict[str, Any]:
 # committed and immutable. `test_the_real_server_fitted_profile_*` below reads the real files and is the test that fails,
 # by design, when the overlay is refit and `curation.server.fitted.yaml` is not updated.
 MIRROR = f"""schema_version: 1
-extends: curation.dev.example.yaml
+extends: curation.dev.siglip.example.yaml
 status: ready
 purpose: smoke
 
@@ -462,6 +462,8 @@ def _profile(
         "extends": "curation.server.proposal.yaml",
         "status": "template",
         "purpose": "production",
+        "embedding": {"main_model": {"chosen": "siglip2-so400m"}},
+        "concepts": {"text_model": "siglip2-so400m-text"},
     }
     keys: list[str] = []
     for i, entry in enumerate(records):

@@ -1,6 +1,6 @@
 # Dev-machine profile with Qwen3-VL-Embedding-2B as the main embedding (T-020b, decision 156): the dev example with the
-# keys a main-model switch changes together, and nothing else. SigLIP 2 stays the main model of curation.dev.example.yaml
-# until the A4 rerun decides; this file only makes the other candidate runnable through the normal S2 and S3 stages.
+# keys a main-model switch changes together, and nothing else. Decision 722 selects Clipstral in the dev example;
+# this file makes Qwen selectable through the normal S2 and S3 stages.
 #
 # What a switch changes (and why it is one file, not an overlay: an overlay may carry only deployment, storage, runtime,
 # paths and pvc, contracts/README.md#profile-contract):

@@ -1,0 +1,15 @@
+# SigLIP 2 selection and query settings used before decision 722.
+schema_version: 1
+extends: curation.dev.example.yaml
+status: template
+purpose: smoke
+
+embedding:
+  main_model: {chosen: siglip2-so400m}
+  concept_queries: [name, name_and_description]
+  query_pooling: mean
+  query_instruction: null
+
+concepts:
+  text_model: siglip2-so400m-text
+  query_text: {lowercase: true}

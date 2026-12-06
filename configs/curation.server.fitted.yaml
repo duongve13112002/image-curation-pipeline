@@ -19,6 +19,16 @@ extends: curation.server.proposal.yaml
 status: template
 purpose: production
 
+# Preserve the model and query form used by the fitted values until T-CLIPFIT.
+embedding:
+  main_model: {chosen: siglip2-so400m}
+  concept_queries: [name, name_and_description]
+  query_pooling: mean
+  query_instruction: null
+concepts:
+  text_model: siglip2-so400m-text
+  query_text: {lowercase: true}
+
 dedup:                                   # `fitted`, evidence/fit/t022b-clrun-fit-1 (synthetic near_duplicates scenarios)
   max_cluster_size: 11
   medoid_cosine_min: 0.783653199672699

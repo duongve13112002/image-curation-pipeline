@@ -82,6 +82,8 @@ def test_the_server_profile_adds_the_entries_and_switches_the_four_keys(root: Pa
     assert values["embedding"]["main_model"]["chosen"] == IMAGE
     assert values["concepts"]["text_model"] == TEXT
     assert values["embedding"]["query_instruction"] is None
+    assert values["embedding"]["concept_queries"] == ["name", "name_and_description"]
+    assert values["embedding"]["query_pooling"] == "mean"
     assert values["concepts"]["query_text"]["lowercase"] is False
     assert IMAGE in values["embedding"]["main_model"]["candidates"]
     assert {IMAGE, TEXT} <= set(values["models"]) and "siglip2-so400m" in values[

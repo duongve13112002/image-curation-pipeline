@@ -212,7 +212,7 @@ def test_a_fit_overlay_that_adopts_nothing_changes_no_value(scratch: Path) -> No
     must resolve to the held-out base, so the safe extremes stay in force until a key is fitted and confirmed."""
     text = (REPO / "configs" / "curation.dev.fitted.yaml").read_text(encoding="utf-8")
     cal_rel = os.path.relpath(REPO / "configs" / CAL, scratch).replace("\\", "/")
-    overlay = text.replace("extends: curation.dev.example.yaml", f"extends: {cal_rel}", 1)
+    overlay = text.replace("extends: curation.dev.siglip.example.yaml", f"extends: {cal_rel}", 1)
     assert overlay != text
     (scratch / "overlay.yaml").write_text(overlay, encoding="utf-8")
     held = {

@@ -25,7 +25,7 @@ integrity: {min_side_px: 32}               # decision 374: the user's DESIGN val
 features: {working_size_long_side: fit_from_gt}   # gap J: a design value or a fit mode that does not exist (stays open)
 
 embedding:
-  main_model: {chosen: siglip2-so400m}   # PM recommendation pending user review: T-FINALCFG Q4. SigLIP 2 is the model of record (decisions 158, 159; evidence/a4/closing-report.md); the 8B arm (decision 232) has no result and decision 306 forbids a silent switch: it stays an optional server arm (gap I)
+  main_model: {chosen: mistral-multimodal-embed-1b}   # decision 722; Clipstral fit remains outstanding
 
 models:                                  # gap H: batch size and VRAM of every model are measured on the server GPU (benchmark step of the run guide)
   siglip2-so400m: {batch_size: fit_from_bench, vram_gb: fit_from_bench}

@@ -33,7 +33,7 @@ def fitted(name: str, values: dict[str, Any]) -> FitResult:
 def top_overlay(configs: Path, name: str = "top.yaml", extends: str = "curation.dev.fitted.yaml") -> Path:
     """A second fit holder above the dev-fitted file, with an empty generated region."""
     head = (configs / "curation.dev.fitted.yaml").read_text(encoding="utf-8").split(MARKER, 1)[0]
-    text = head.replace("extends: curation.dev.example.yaml", f"extends: {extends}")
+    text = head.replace("extends: curation.dev.siglip.example.yaml", f"extends: {extends}")
     assert f"extends: {extends}" in text
     path = configs / name
     path.write_text(text.rstrip("\n") + f"\n\n{MARKER}\n", encoding="utf-8", newline="\n")
