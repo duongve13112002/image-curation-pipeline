@@ -145,6 +145,8 @@ AGY_KEYS = {
     "adopt_model",
     "adopt_probe_minutes",
     "adopt_timeout_seconds",
+    # T-AGYFAST (decision 727): the bounded wait of a start for another start's adoption (one adoption at a time)
+    "adopt_lock_wait_seconds",
     # T-AGYFIX: the smoke that re-binds a drifted matrix record (version bump or tooling edit)
     "smoke_record",
 }
@@ -1539,12 +1541,30 @@ def check_matrix_record(
     if changed:
         drifted(f"agy.matrix_record: bound files {changed} changed since the live matrix")
     pins_digest, version = matrix_environment(root, cfg, worker, runner, environ)
-    if data["pins_sha256"] != pins_digest:
-        drifted("agy.matrix_record: the pins file differs from the measured one; rerun the matrix")
-    if data["agy_sha256"] != _sha256(Path(ag["exe"])):
-        drifted("agy.matrix_record: the agy binary differs from the measured one")
-    if version != data["agy_version"]:
-        drifted("agy.matrix_record: the installed agy --version differs from the recorded one")
+    binary = _sha256(Path(ag["exe"]))
+    moved = [
+        message
+        for differs, message in (
+            (
+                data["pins_sha256"] != pins_digest,
+                "agy.matrix_record: the pins file differs from the measured one; rerun the matrix",
+            ),
+            (
+                data["agy_sha256"] != binary,
+                "agy.matrix_record: the agy binary differs from the measured one",
+            ),
+            (
+                version != data["agy_version"],
+                "agy.matrix_record: the installed agy --version differs from the recorded one",
+            ),
+        )
+        if differs
+    ]
+    # T-AGYFAST (decision 727): an agy version bump whose adoption probe passed needs neither the smoke nor the
+    # matrix, but only for the exact binary and pins file that adoption wrote; any other drift stays drift
+    if moved and not adoption_covers(cfg, root, ws, binary, pins_digest):
+        for message in moved:
+            drifted(message)
     if data["host"] != host_identity():
         stale("agy.matrix_record: measured on another host or platform")
     codex_id, digest = gate_snapshot(cfg, root, worker, environ)
@@ -1646,18 +1666,11 @@ def _stale_if_missing(path: Path, owner: str) -> None:
 # is frozen, with the modules that shape the test sandbox an agy `run_command` runs in: `codex_backend.py` (sandbox
 # prefix, permission overrides, protected roots, environment allowlist, link refusal), its loads `codex_hooks.py`
 # (the test sandbox's hook policy) and `fs_links.py` (link detection), and `test_slot.py` (the `@test_slot` launcher
-# of a prefixed command). An agy version, binary or pins change, or an edit elsewhere, stays smoke-rebindable
-SMOKE_FROZEN = frozenset(
-    {
-        "hooks/agy_guard.py",
-        "agy_profiles.json",
-        "agy_backend.py",
-        "codex_backend.py",
-        "codex_hooks.py",
-        "fs_links.py",
-        "test_slot.py",
-    }
-)
+# of a prefixed command). T-AGYFAST (decision 727): every bound file is frozen, so any change of our own guard or
+# worker code (hooks, `cli_worker.py`, the agy tool files and their load closure, the profile) needs the full matrix;
+# an agy version bump is admitted by its adoption alone (`adoption_covers`), and only an agy version, binary or pins
+# change no adoption explains stays smoke-rebindable
+SMOKE_FROZEN = frozenset({*MATRIX_FILES, "agy_profiles.json"})
 # artifact-bound: the live smoke cases (`agy_probe.py smoke`): the hook envelope of the installed agy (capture), the
 # real guard through the real turn machinery (`guarded`), one write turn in the gated role's shape (`dev-write`)
 SMOKE_CASES = ("S-envelope", "S-guard", "S-dev-write")
@@ -2139,6 +2152,10 @@ def load_agy_config(path: Path | None = None) -> dict[str, Any]:
     cfg["adopt_probe_minutes"] = _int("agy.adopt_probe_minutes", agy["adopt_probe_minutes"], 1, 120)
     cfg["adopt_timeout_seconds"] = _int(
         "agy.adopt_timeout_seconds", agy["adopt_timeout_seconds"], 60, 14400
+    )
+    # T-AGYFAST (decision 727): how long a start waits for another start's adoption (the lock) before refusing
+    cfg["adopt_lock_wait_seconds"] = _int(
+        "agy.adopt_lock_wait_seconds", agy["adopt_lock_wait_seconds"], 1, 14400
     )
     # T-AGYFIX: where the smoke re-binding of a drifted matrix record is recorded (PM-owned); no default
     cfg["smoke_record"] = validate_check_dir(agy["smoke_record"], "agy.smoke_record")
@@ -2891,8 +2908,13 @@ def adoption_digest(entries: list[dict[str, Any]]) -> str:
 
 def validate_adoption_entry(entry: Any, index: int) -> dict[str, Any]:
     owner = f"agy.adoption_record entries[{index}]"
-    if not isinstance(entry, dict) or set(entry) != ADOPTION_ENTRY_KEYS:
-        refuse(f"{owner}: exactly {sorted(ADOPTION_ENTRY_KEYS)}")
+    if not isinstance(entry, dict) or set(entry) - {"pins_sha256"} != ADOPTION_ENTRY_KEYS:
+        refuse(f"{owner}: exactly {sorted(ADOPTION_ENTRY_KEYS)} and optionally pins_sha256")
+    # T-AGYFAST: the digest of the pins file the adoption wrote (entries before T-AGYFAST have none)
+    if "pins_sha256" in entry and (
+        not isinstance(entry["pins_sha256"], str) or not SHA256_HEX.fullmatch(entry["pins_sha256"])
+    ):
+        refuse(f"{owner}.pins_sha256: expected 64 lowercase hex digits")
     if not isinstance(entry["version"], str) or not VERSION.fullmatch(entry["version"]):
         refuse(f"{owner}.version: expected a version like 1.5.23")
     if not isinstance(entry["agy_sha256"], str) or not SHA256_HEX.fullmatch(entry["agy_sha256"]):
@@ -2991,6 +3013,119 @@ def write_adoption(cfg: dict[str, Any], root: Path, ws: Path, entry: dict[str, A
     finally:
         if os.path.lexists(tmp):
             os.unlink(tmp)
+
+
+def adoption_covers(
+    cfg: dict[str, Any], root: Path, ws: Path, binary: str, pins_digest: str
+) -> bool:
+    """T-AGYFAST (decision 727): whether a passed adoption explains the agy binary and the pins file now installed:
+    an entry for exactly this binary whose adoption wrote exactly these pins. A pin re-measured since, or an entry
+    without `pins_sha256` (before T-AGYFAST), explains nothing. A faulty record refuses."""
+    return any(
+        e["agy_sha256"] == binary and e.get("pins_sha256") == pins_digest
+        for e in load_adoption(cfg, root, ws)
+    )
+
+
+# ---- T-AGYFAST (decision 727): one adoption at a time, and a refused agy binary is not probed again ----
+REFUSAL_SCHEMA = 1  # protocol-bound: the refusal record's shape version
+REFUSAL_KEYS = frozenset({"schema", "version", "agy_sha256", "tool_sha256", "reason", "refused_at"})
+# bound (protocol-bound): the stored reason is the tail of the adoption output, never a payload
+REFUSAL_REASON_CHARS = 4000
+
+
+def adoption_lock_path(cfg: dict[str, Any], root: Path) -> Path:
+    """The cross-process lock of an adoption, beside `agy.adoption_record` (artifact-bound name)."""
+    path = adoption_path(cfg, root)
+    return path.with_name(f"{path.name}.lock")
+
+
+def refusal_path(cfg: dict[str, Any], root: Path) -> Path:
+    """The last refused adoption, beside `agy.adoption_record` (artifact-bound name; PM custody)."""
+    path = adoption_path(cfg, root)
+    return path.with_name(f"{path.stem}.refused{path.suffix}")
+
+
+def tools_digest(worker: dict[str, Any]) -> str:
+    """sha256 of the bound tool-file map (`tool_hashes`): a refusal holds only for the code that measured it."""
+    canon = json.dumps(tool_hashes(worker), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canon.encode("ascii")).hexdigest()
+
+
+def load_refusal(cfg: dict[str, Any], root: Path, ws: Path) -> dict[str, Any] | None:
+    """The refusal record (custody as the adoption record), None when absent. A malformed one refuses: it blocks
+    agy until the PM removes it, never lets an unprobed binary run."""
+    path = refusal_path(cfg, root)
+    codex().refuse_link_components(path)
+    outside_worktree(path, ws, "agy adoption refusal record")
+    if _absent(path, "agy adoption refusal record"):
+        return None
+    _plain_file(path, "agy adoption refusal record")
+    try:
+        data = guard().strict_json(path.read_bytes())
+    except (OSError, guard().Denied) as exc:
+        refuse(f"agy adoption refusal record {path}: unreadable ({exc}); the PM removes it")
+    if (
+        not isinstance(data, dict)
+        or set(data) != REFUSAL_KEYS
+        or data["schema"] != REFUSAL_SCHEMA
+        or not all(isinstance(data[k], str) for k in REFUSAL_KEYS - {"schema"})
+    ):
+        refuse(f"agy adoption refusal record {path}: unexpected shape; the PM removes it")
+    return dict(data)
+
+
+def write_refusal(
+    cfg: dict[str, Any],
+    root: Path,
+    worker: dict[str, Any],
+    version: str,
+    binary: str,
+    reason: str,
+    now: Any = time.gmtime,
+) -> Path:
+    """Record that the adoption of `version` (agy binary `binary`) was refused under the current tool bytes; an
+    exclusive temporary file, then `os.replace`. Returns the record path."""
+    ws = Path(worker["agy"]["workspace"])
+    path = refusal_path(cfg, root)
+    codex().refuse_link_components(path)
+    outside_worktree(path, ws, "agy adoption refusal record")
+    if not _absent(path, "agy adoption refusal record"):
+        _plain_file(path, "agy adoption refusal record")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    body = {
+        "schema": REFUSAL_SCHEMA,
+        "version": version,
+        "agy_sha256": binary,
+        "tool_sha256": tools_digest(worker),
+        "reason": reason[-REFUSAL_REASON_CHARS:],
+        "refused_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", now()),
+    }
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            out.write(json.dumps(body, indent=1, sort_keys=True).encode("utf-8") + b"\n")
+        os.replace(tmp, path)
+    finally:
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
+    return path
+
+
+def recorded_refusal(
+    cfg: dict[str, Any], root: Path, worker: dict[str, Any], binary: str
+) -> dict[str, Any] | None:
+    """The refusal of this agy binary under the current tool bytes, or None (no record, another binary, or our
+    guard or worker code changed since: then the adoption is probed again)."""
+    found = load_refusal(cfg, root, Path(worker["agy"]["workspace"]))
+    if (
+        found is None
+        or found["agy_sha256"] != binary
+        or found["tool_sha256"] != tools_digest(worker)
+    ):
+        return None
+    return found
 
 
 def preflight(

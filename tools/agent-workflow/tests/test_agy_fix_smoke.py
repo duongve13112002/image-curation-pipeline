@@ -55,6 +55,12 @@ def set_tool(name: str) -> Any:
     return mutate
 
 
+def bump_version(data: dict[str, Any]) -> None:
+    """Smoke-rebindable drift. T-AGYFAST (decision 727): every bound tool file is frozen now, so the drift these
+    tests need is an agy version bump that no adoption explains (no adoption record in the fixture)."""
+    data["agy_version"] = "0.0.1"
+
+
 def write_smoke(
     b: Any, results: tuple[str, ...] = ("pass", "pass", "pass"), **override: Any
 ) -> None:
@@ -92,13 +98,13 @@ def test_an_exact_record_needs_no_smoke(tmp_path: Path, monkeypatch: pytest.Monk
 @pytest.mark.parametrize(
     "mutate",
     [
-        set_tool("cli_worker.py"),
-        set_tool("agy_purge.py"),
         lambda d: d.__setitem__("agy_version", "0.0.1"),
         lambda d: d.__setitem__("agy_sha256", "0" * 64),
         lambda d: d.__setitem__("pins_sha256", "0" * 64),
     ],
-    ids=["tool-edit-cli_worker", "tool-edit-purge", "version-bump", "binary", "pins"],
+    # T-AGYFAST (decision 727): a tool edit (cli_worker.py, agy_purge.py) needs the full matrix now
+    # (test_agy_fast.py); version, binary and pins drift no adoption explains stays smoke-rebindable
+    ids=["version-bump", "binary", "pins"],
 )
 def test_drift_needs_a_smoke_then_the_smoke_rebinds(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mutate: Any
@@ -115,7 +121,7 @@ def test_drift_needs_a_smoke_then_the_smoke_rebinds(
 def test_a_failed_smoke_case_refuses_naming_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    b = world(tmp_path, monkeypatch, set_tool("cli_worker.py"))
+    b = world(tmp_path, monkeypatch, bump_version)
     write_smoke(b, ("pass", "fail", "not_run"))
     with pytest.raises(
         ab.SmokeFailed, match=r"smoke case S-guard fail .*runs/agy-smoke/t/S-guard\.json"
@@ -127,9 +133,9 @@ def test_a_failed_smoke_case_refuses_naming_it(
 def test_a_guard_or_profile_edit_is_never_smoke_rebound(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, frozen: str
 ) -> None:
-    b = world(tmp_path, monkeypatch, set_tool("cli_worker.py"))
+    b = world(tmp_path, monkeypatch, bump_version)
     write_smoke(b)  # a passing smoke for the tooling drift ...
-    B1.write_matrix_record(b.w, lambda d: (set_tool("cli_worker.py")(d), set_tool(frozen)(d)))
+    B1.write_matrix_record(b.w, lambda d: (bump_version(d), set_tool(frozen)(d)))
     with pytest.raises(ab.RecordStale, match="full matrix required") as info:
         gate(b)
     assert not isinstance(info.value, ab.SmokeNeeded)  # ... never admits a frozen-file change
@@ -192,7 +198,7 @@ def test_a_changed_policy_digest_is_never_smoke_rebound(
     role = None
 
     def mutate(d: dict[str, Any]) -> None:
-        set_tool("cli_worker.py")(d)
+        bump_version(d)
         d["roles"] = {r: "f" * 64 for r in d["roles"]}
 
     b = world(tmp_path, monkeypatch, mutate)
@@ -204,12 +210,10 @@ def test_a_changed_policy_digest_is_never_smoke_rebound(
 
 
 def test_a_smoke_of_another_state_is_stale(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    b = world(tmp_path, monkeypatch, set_tool("cli_worker.py"))
+    b = world(tmp_path, monkeypatch, bump_version)
     write_smoke(b)
     # a further tooling edit after the smoke: the base record bytes and its bound hashes move
-    B1.write_matrix_record(
-        b.w, lambda d: (set_tool("cli_worker.py")(d), set_tool("agy_contain.py")(d))
-    )
+    B1.write_matrix_record(b.w, lambda d: (bump_version(d), d.__setitem__("agy_sha256", "0" * 64)))
     with pytest.raises(ab.SmokeNeeded, match="binds another"):
         gate(b)
 
@@ -217,7 +221,7 @@ def test_a_smoke_of_another_state_is_stale(tmp_path: Path, monkeypatch: pytest.M
 def test_a_smoke_bound_to_another_version_is_stale(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    b = world(tmp_path, monkeypatch, set_tool("cli_worker.py"))
+    b = world(tmp_path, monkeypatch, bump_version)
     write_smoke(b, agy_version="9.9.9")
     with pytest.raises(ab.SmokeNeeded, match=r"binds another \['agy_version'\]"):
         gate(b)
@@ -226,7 +230,7 @@ def test_a_smoke_bound_to_another_version_is_stale(
 def test_tampered_smoke_evidence_or_record_refuses(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    b = world(tmp_path, monkeypatch, set_tool("cli_worker.py"))
+    b = world(tmp_path, monkeypatch, bump_version)
     write_smoke(b)
     (b.root / "runs" / "agy-smoke" / "t" / "S-envelope.json").write_text("edited", encoding="utf-8")
     with pytest.raises(ab.SmokeNeeded, match="evidence changed"):
@@ -244,7 +248,7 @@ def test_tampered_smoke_evidence_or_record_refuses(
 def test_missing_smoke_cases_need_a_new_smoke(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    b = world(tmp_path, monkeypatch, set_tool("cli_worker.py"))
+    b = world(tmp_path, monkeypatch, bump_version)
     write_smoke(b)
     path = ab.smoke_path(b.w.cfg, b.root)
     data = json.loads(path.read_text(encoding="utf-8"))
@@ -802,7 +806,7 @@ def test_a_hook_or_guard_policy_edit_is_never_smoke_rebound(
     """F1: a change of the hook declaration or a static guard-policy field (host inputs such as PATHEXT included)
     moves the role digest, so even a fresh smoke for other drift cannot re-bind it. Fix round 2: `agy_backend.py`
     itself is frozen, so `verify` and the frozen set are bound by its file hash (the frozen-file tests above)."""
-    b = world(tmp_path, monkeypatch, set_tool("cli_worker.py"))
+    b = world(tmp_path, monkeypatch, bump_version)
     before = ab.gate_snapshot(b.w.cfg, b.root, b.w.entry, os.environ)[1]
     edit(monkeypatch)
     assert ab.gate_snapshot(b.w.cfg, b.root, b.w.entry, os.environ)[1] != before

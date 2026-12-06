@@ -53,6 +53,10 @@ CLAUDE_PROJECTS = Path.home() / ".claude" / "projects"
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 # Registry critical sections last milliseconds: a lock file older than this belongs to a launcher that died.
 STALE_LOCK_SECONDS = 30
+# bound (protocol-bound): the registry lock's attempt count and the poll step of every lock wait; a caller's own
+# wait budget (`agy.adopt_lock_wait_seconds`) is a profile value
+REGISTRY_LOCK_ATTEMPTS = 600
+LOCK_POLL_SECONDS = 0.1
 # `os.replace` onto a registry that a reader holds open fails on Windows (no delete sharing); readers hold it for milliseconds.
 REPLACE_ATTEMPTS = 40
 REPLACE_WAIT_SECONDS = 0.05
@@ -786,33 +790,54 @@ class RegistryLock:
 
     token = ""
 
+    def __init__(
+        self,
+        path: Path | None = None,
+        wait_seconds: float | None = None,
+        what: str = "registry lock",
+    ) -> None:
+        """T-AGYFAST: `path` None is the registry lock (LOCK, REGISTRY_LOCK_ATTEMPTS attempts); another path is the
+        same protocol on that file, waited for at most `wait_seconds` (a validated profile budget of the caller)."""
+        self.path = LOCK if path is None else path
+        self.wait_seconds = wait_seconds
+        self.what = what
+
     def __enter__(self) -> RegistryLock:
-        LOCK.parent.mkdir(parents=True, exist_ok=True)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
         created = own_start(os.getpid())
         self.token = f"{os.getpid()} {uuid.uuid4().hex}" + (
             "" if created is None else f" {created!r}"
         )
-        for _ in range(600):
+        deadline = None if self.wait_seconds is None else time.monotonic() + self.wait_seconds
+        attempts = 0
+        while True:
             try:
-                self.fd = os.open(LOCK, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                self.fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             except FileExistsError:
-                self.break_stale()
-                time.sleep(0.1)
+                self.break_stale(self.path)
+                attempts += 1
+                if (deadline is None and attempts >= REGISTRY_LOCK_ATTEMPTS) or (
+                    deadline is not None and time.monotonic() >= deadline
+                ):
+                    break
+                time.sleep(LOCK_POLL_SECONDS)
                 continue
             try:
                 os.write(self.fd, self.token.encode("ascii"))
             except BaseException:
                 os.close(self.fd)
-                LOCK.unlink(missing_ok=True)
+                self.path.unlink(missing_ok=True)
                 raise
             return self
-        raise SystemExit(f"registry lock busy (owner {lock_owner()}): {LOCK}")
+        raise SystemExit(f"{self.what} busy (owner {lock_owner(self.path)}): {self.path}")
 
     @staticmethod
-    def break_stale() -> None:
-        """Remove the lock of a dead owner or an ownerless lock older than STALE_LOCK_SECONDS. The file is moved aside
-        first and compared with what was judged, so a lock another process created in between is put back."""
-        seen = lock_identity()
+    def break_stale(path: Path | None = None) -> None:
+        """Remove the lock (None: LOCK) of a dead owner or an ownerless lock older than STALE_LOCK_SECONDS. The file is
+        moved aside first and compared with what was judged, so a lock another process created in between is put
+        back."""
+        lock = LOCK if path is None else path
+        seen = lock_identity(lock)
         if seen is None:
             return
         pid, token, ino, mtime_ns = seen
@@ -821,9 +846,9 @@ class RegistryLock:
                 return
         elif time.time() - mtime_ns / 1e9 <= STALE_LOCK_SECONDS:
             return
-        graveyard = LOCK.with_name(f"{LOCK.name}.stale-{os.getpid()}")
+        graveyard = lock.with_name(f"{lock.name}.stale-{os.getpid()}")
         try:
-            os.replace(LOCK, graveyard)
+            os.replace(lock, graveyard)
         except OSError:
             return
         try:
@@ -832,23 +857,24 @@ class RegistryLock:
                 # Not the lock that was judged: a fresh lock was created between the check and the move. Restore it
                 # without clobbering a newer one (`link` fails when LOCK exists again).
                 with contextlib.suppress(OSError):
-                    os.link(graveyard, LOCK)
+                    os.link(graveyard, lock)
         finally:
             graveyard.unlink(missing_ok=True)
 
     def __exit__(self, *exc: object) -> None:
         os.close(self.fd)
         # Remove only our own lock: a breaker that misjudged must not make us delete its successor's lock.
-        owner = lock_identity()
+        owner = lock_identity(self.path)
         if owner is not None and owner[1] == self.token:
-            LOCK.unlink(missing_ok=True)
+            self.path.unlink(missing_ok=True)
 
 
-def lock_identity() -> tuple[int | None, str, int, int] | None:
-    """(owner pid or None, token, inode, mtime_ns) of the lock file, None when it does not exist."""
+def lock_identity(path: Path | None = None) -> tuple[int | None, str, int, int] | None:
+    """(owner pid or None, token, inode, mtime_ns) of the lock file (None: LOCK), None when it does not exist."""
+    lock = LOCK if path is None else path
     try:
-        info = LOCK.stat()
-        text = LOCK.read_text(encoding="ascii", errors="replace").strip()
+        info = lock.stat()
+        text = lock.read_text(encoding="ascii", errors="replace").strip()
     except OSError:
         return None
     head = text.split(" ", 1)[0]
@@ -877,8 +903,8 @@ def lock_owner_holds(pid: int, token: str, mtime_ns: int) -> bool:
     return booted is None or mtime_ns / 1e9 >= booted - PROCESS_TIME_TOLERANCE_SECONDS
 
 
-def lock_owner() -> str:
-    identity = lock_identity()
+def lock_owner(path: Path | None = None) -> str:
+    identity = lock_identity(path)
     return "unknown" if identity is None else f"pid {identity[0]}" if identity[0] else "no pid"
 
 
@@ -3057,10 +3083,58 @@ def agy_start_fields(ap: argparse.ArgumentParser, a: argparse.Namespace) -> dict
 def run_adoption(
     backend: Any, cfg: dict[str, Any], worker: dict[str, Any], name: str, runner: Any = None
 ) -> None:
+    """Decision 687, T-AGYFAST (decision 727): adopt the installed agy, one adoption at a time. Under the adoption
+    lock (beside `agy.adoption_record`; a start waits at most `agy.adopt_lock_wait_seconds`, then is refused) the
+    record is read again: a binary another start adopted meanwhile returns at once; a binary whose adoption was
+    refused under the current tool bytes is refused again without a probe; otherwise `probe_adoption` runs once and
+    any failure (a refused cell, an error, the timeout) is written to the refusal record before the turn is refused,
+    naming the version and the failing probe cells. A refused or unknown version never runs."""
+    ws = Path(worker["agy"]["workspace"])
+    exe = Path(worker["agy"]["exe"])
+    wait = cfg["adopt_lock_wait_seconds"]
+    what = f"agy adoption lock (another start is adopting; waited agy.adopt_lock_wait_seconds = {wait} s)"
+    with RegistryLock(backend.adoption_lock_path(cfg, ROOT), wait, what):
+        binary = backend._sha256(exe)
+        adopted = any(e["agy_sha256"] == binary for e in backend.load_adoption(cfg, ROOT, ws))
+        if adopted and backend.pins_drift(cfg, ROOT, ws) == []:
+            print(f"agy binary {binary[:12]} is already adopted (no probe)", file=sys.stderr)
+            return
+        refused = backend.recorded_refusal(cfg, ROOT, worker, binary)
+        if refused is not None:
+            raise SystemExit(
+                f"agy {refused['version']} (binary {binary[:12]}) is refused: its adoption probe failed at "
+                f"{refused['refused_at']} and agy stays off until a newer agy version passes adoption or our guard "
+                f"or worker code changes (decision 727; record {backend.refusal_path(cfg, ROOT)}, the PM tells the "
+                f"user):\n{refused['reason']}"
+            )
+        reason = probe_adoption(backend, cfg, worker, name, runner)
+        if reason is None:
+            return
+        try:
+            version = backend.query_version(
+                str(exe),
+                cfg["version_timeout_seconds"],
+                runner=backend.query_runner(JOBS),
+                cwd=ROOT,
+                env=backend.child_env(os.environ, cfg["env_allow"], ws),
+            )
+        except (OSError, subprocess.SubprocessError):
+            version = None
+        version = version or "unknown"
+        record = backend.write_refusal(cfg, ROOT, worker, version, binary, reason)
+        raise SystemExit(
+            f"agy {version} (binary {binary[:12]}) is refused: agy version adoption {reason}\nagy stays off until "
+            f"a newer agy version passes adoption (decision 727; recorded in {record}, the PM tells the user)"
+        )
+
+
+def probe_adoption(
+    backend: Any, cfg: dict[str, Any], worker: dict[str, Any], name: str, runner: Any = None
+) -> str | None:
     """Decision 687: run `agy_probe.py adopt` for the installed agy, contained and bounded by
-    `agy.adopt_timeout_seconds` (a timeout ends the whole process tree, agy included). Returns when the adoption
-    succeeded; a refusal, a failure or the timeout raises SystemExit, so the turn is refused. `runner` is a test seam
-    (default: the contained `query_runner`)."""
+    `agy.adopt_timeout_seconds` (a timeout ends the whole process tree, agy included). Returns None when the adoption
+    succeeded, else the refusal (the probe's exit and output tail naming the failing cells, a launch error, or the
+    timeout). `runner` is a test seam (default: the contained `query_runner`)."""
     scratch = ROOT / ".tmp" / "agy-adopt" / f"{name}-{int(time.time())}"
     argv = [
         sys.executable,
@@ -3080,14 +3154,15 @@ def run_adoption(
     try:
         done = run(argv, cwd=str(ROOT), env=dict(os.environ), timeout=cfg["adopt_timeout_seconds"])
     except subprocess.TimeoutExpired:
-        raise SystemExit(
-            f"agy version adoption timed out after {cfg['adopt_timeout_seconds']} s "
-            "(agy.adopt_timeout_seconds): the turn is refused"
-        ) from None
+        # T-AGYFAST: a timeout is a refusal (decision 727), never a pass
+        return f"timed out after {cfg['adopt_timeout_seconds']} s (agy.adopt_timeout_seconds)"
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"probe failed to run ({type(exc).__name__}: {exc})"
     tail = (done.stdout or "")[-1500:]
     if done.returncode != 0:
-        raise SystemExit(f"agy version adoption refused (exit {done.returncode}):\n{tail}")
+        return f"refused (exit {done.returncode}):\n{tail}"
     print(tail, file=sys.stderr)
+    return None
 
 
 def run_smoke(

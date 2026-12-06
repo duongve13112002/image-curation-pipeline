@@ -1920,6 +1920,9 @@ def adopt(
             )
         if changed:
             pins_tool.write_pins(ab, pins_path, ws, fresh)
+        # T-AGYFAST (decision 727): the pins this adoption leaves bind the entry, so the matrix gate admits the
+        # bump without a smoke only while these exact pins stand (`agy_backend.adoption_covers`)
+        pins_digest = file_sha256(pins_path)
         ab.write_adoption(
             cfg,
             root,
@@ -1934,6 +1937,7 @@ def adopt(
                 "tools": summary["tools"],
                 "evidence": evidence_hashes,
                 "adopted_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", now()),
+                "pins_sha256": pins_digest,
             },
         )
     except (SystemExit, OSError, KeyError, ValueError) as exc:

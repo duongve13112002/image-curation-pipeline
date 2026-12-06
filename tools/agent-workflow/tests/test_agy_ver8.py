@@ -141,7 +141,14 @@ def test_tracked_profile_holds_the_adoption_keys() -> None:
 
 
 @pytest.mark.parametrize(
-    "key", ["adoption_record", "adopt_model", "adopt_probe_minutes", "adopt_timeout_seconds"]
+    "key",
+    [
+        "adoption_record",
+        "adopt_model",
+        "adopt_probe_minutes",
+        "adopt_timeout_seconds",
+        "adopt_lock_wait_seconds",
+    ],
 )
 def test_a_missing_adoption_key_is_refused(tmp_path: Path, key: str) -> None:
     data = json.loads((TOOLS / "agy_profiles.json").read_text(encoding="utf-8"))
@@ -164,6 +171,10 @@ def test_a_missing_adoption_key_is_refused(tmp_path: Path, key: str) -> None:
         ("adopt_probe_minutes", True),
         ("adopt_timeout_seconds", 59),
         ("adopt_timeout_seconds", "60"),
+        ("adopt_lock_wait_seconds", 0),
+        ("adopt_lock_wait_seconds", 14401),
+        ("adopt_lock_wait_seconds", "60"),
+        ("adopt_lock_wait_seconds", True),
     ],
 )
 def test_a_bad_adoption_value_is_refused(tmp_path: Path, key: str, bad: Any) -> None:
@@ -178,7 +189,9 @@ def test_adoption_overrides_load(tmp_path: Path) -> None:
         adopt_model="gemini-4-carbon-low",
         adopt_probe_minutes=3,
         adopt_timeout_seconds=600,
+        adopt_lock_wait_seconds=7,
     )
+    assert cfg["adopt_lock_wait_seconds"] == 7  # T-AGYFAST: a non-default wait budget loads
     assert (cfg["adoption_record"], cfg["adopt_model"]) == (
         ".tmp/pm-state/other.json",
         "gemini-4-carbon-low",
@@ -601,7 +614,8 @@ def test_run_adoption_runs_the_probe_contained_and_bounded(tmp_path: Path) -> No
         seen.update(argv=argv, **kw)
         return Done(0, "adopted agy 1.5.99")
 
-    cw.run_adoption(None, CFG, WORKER, "w1", runner)
+    # T-AGYFAST: the probe step of `run_adoption` (the lock and refusal record: test_agy_fast.py)
+    assert cw.probe_adoption(None, CFG, WORKER, "w1", runner) is None
     argv = seen["argv"]
     assert argv[1:4] == ["-B", "-I", str(TOOLS / "agy_probe.py")] and argv[4] == "adopt"
     assert (
@@ -613,16 +627,20 @@ def test_run_adoption_runs_the_probe_contained_and_bounded(tmp_path: Path) -> No
 
 
 def test_run_adoption_refuses_on_exit_and_on_timeout() -> None:
-    with pytest.raises(SystemExit, match=r"refused \(exit 4\):\nadoption REFUSED"):
-        cw.run_adoption(
-            None, CFG, WORKER, "w1", lambda argv, **kw: Done(4, "adoption REFUSED for agy 1.5.99")
-        )
+    reason = cw.probe_adoption(
+        None, CFG, WORKER, "w1", lambda argv, **kw: Done(4, "adoption REFUSED for agy 1.5.99")
+    )
+    assert reason == "refused (exit 4):\nadoption REFUSED for agy 1.5.99"
 
     def slow(argv: list[str], **kw: Any) -> Done:
         raise cw.subprocess.TimeoutExpired(argv, kw["timeout"])
 
-    with pytest.raises(SystemExit, match="timed out after 60 s"):
-        cw.run_adoption(None, CFG, WORKER, "w1", slow)
+    assert "timed out after 60 s" in str(cw.probe_adoption(None, CFG, WORKER, "w1", slow))
+
+    def broken(argv: list[str], **kw: Any) -> Done:
+        raise OSError("no such file")
+
+    assert "probe failed to run (OSError" in str(cw.probe_adoption(None, CFG, WORKER, "w1", broken))
 
 
 # ---- item (f): the bootstrap role list at the early admission --------------------------------------------------
