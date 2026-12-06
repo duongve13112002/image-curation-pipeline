@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import Future
 from dataclasses import replace
 from typing import Any
 
@@ -13,8 +14,29 @@ from curation.fit.pairs import PairRow
 INFO: dict[str, Any] = {"embedding_model_id": "model-x"}
 
 
+class SerialPool:
+    """Labelled synchronous transport for differential tests and in-process spies."""
+
+    def __init__(self, *_args: Any) -> None:
+        pass
+
+    def __enter__(self) -> SerialPool:
+        return self
+
+    def __exit__(self, *_args: Any) -> None:
+        pass
+
+    def submit(self, _name: str, compute: Any, *args: Any) -> Future[Any]:
+        result: Future[Any] = Future()
+        result.set_result(compute(*args))
+        return result
+
+    def collect(self, jobs: list[tuple[str, Future[Any]]]) -> list[Any]:
+        return [future.result(timeout=0) for _, future in jobs]
+
+
 def cv_settings(folds: int = 3, need: int = 2, rows: str = "every", seed: int = 3) -> CvSettings:
-    return CvSettings("folds", folds, need, rows, seed)
+    return CvSettings("folds", folds, need, rows, seed, (60, 5))
 
 
 def grouped_world(groups: int = 6, seed: int = 5) -> list[PairRow]:

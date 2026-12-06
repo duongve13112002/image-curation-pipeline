@@ -15,6 +15,7 @@ from curation.probe.errors import ProbeConfigError
 from curation.probe.settings import DecisionProbe
 from curation.profile.enums import DOUBT_KINDS, REJECT_MIN_JUDGES_FLOOR, UNCERTAIN_ACTIONS
 from curation.profile.sentinels import Sentinel
+from curation.profile.waits import local_interval
 from curation.source_mode import effective_mode, folder_of
 
 from .errors import DecisionConfigError
@@ -58,6 +59,8 @@ class DecisionSettings:
     # decision.user_reject_final (decision 387, R-007): the user's own review `reject` removes the image alone
     user_reject_final: bool
     workers: int
+    timeout_s: float
+    teardown_timeout_s: float
     max_tags: int | None
     add_parent_tag: bool
     compare: Compare
@@ -95,6 +98,7 @@ class DecisionSettings:
                 f"({cand_present}): the candidate bands must not overlap"
             )
         run = _block(decision, "decision.run", name="run")
+        runtime = _block(values, "runtime")
         router = _block(values, "router")
         raw_router_absent = router.get("absent_p_max")
         router_absent = (
@@ -166,6 +170,14 @@ class DecisionSettings:
             reject_min_judges=_int(decision, "decision", "reject_min_judges", REJECT_MIN_JUDGES_FLOOR),
             user_reject_final=_bool(decision, "decision", "user_reject_final"),
             workers=_int(run, "decision.run", "workers", 1),
+            timeout_s=local_interval(
+                _get(run, "decision.run", "timeout_s"), "decision.run.timeout_s", DecisionConfigError
+            ),
+            teardown_timeout_s=local_interval(
+                _get(runtime, "runtime", "teardown_timeout_s"),
+                "runtime.teardown_timeout_s",
+                DecisionConfigError,
+            ),
             cluster_index_max_bytes=_int(run, "decision.run", "cluster_index_max_bytes", 1),
             max_tags=None if max_tags is None else int(max_tags),
             add_parent_tag=parent,

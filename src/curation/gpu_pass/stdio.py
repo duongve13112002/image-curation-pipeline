@@ -189,7 +189,11 @@ def start(entry: Any, args: Any, jobs: Channel, results: Channel, slot: cancel.S
             if slot.record is not None and slot.record.handle is not None:
                 slot.record.kill()
             else:
-                process.kill()
+                try:
+                    process.kill()
+                finally:
+                    # Adoption failed: no registry observer exists to reap this recorded child.
+                    process.wait()
 
         cleanup_errors: list[BaseException] = []
         closers = [stop_child, writer.close]

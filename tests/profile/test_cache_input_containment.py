@@ -105,6 +105,7 @@ def test_writable_profile_path_inside_input_is_refused(tmp_path: Path, key: str)
             "multi_label_fraction": 0.0,
             "seed": 1,
             "workers": 1,
+            "timeout_s": 60,
         }
     set_path(config, key, "alternate/output")
     load_data(root, config, mode="score")

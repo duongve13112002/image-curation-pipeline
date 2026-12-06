@@ -19,7 +19,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from .settings import CONFIRM_SCOPES, SCOPE_FOLDS, SCOPE_TEST, _bad, _block, _int, _text_in
+from .settings import CONFIRM_SCOPES, SCOPE_FOLDS, SCOPE_TEST, _bad, _block, _int, _text_in, pool_limits
 
 REPLICATED_EVERY, REPLICATED_ONCE = "every", "once"
 REPLICATED_ROWS = (REPLICATED_EVERY, REPLICATED_ONCE)  # protocol-bound: the values of `fit.replicated_rows`
@@ -42,6 +42,7 @@ class CvSettings:
     min_confirming_folds: int | None
     replicated_rows: str
     seed: int  # ground_truth.seed
+    limits: tuple[float, float] | None = None  # split confirmation opens no fold pool
 
     @property
     def by_folds(self) -> bool:
@@ -74,7 +75,7 @@ class CvSettings:
         unknown = sorted(set(block) - {"k", "min_confirming_folds"})
         if unknown:
             raise _bad("fit.folds", f"unknown keys {unknown}")
-        return cls(scope, k, need, rows, seed)
+        return cls(scope, k, need, rows, seed, pool_limits(values))
 
     @classmethod
     def from_config(cls, config: Any) -> CvSettings:

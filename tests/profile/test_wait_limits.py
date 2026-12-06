@@ -99,6 +99,24 @@ def smallest_refused(key: WaitKey) -> float:
 def prepare(data: dict[str, Any], key: WaitKey) -> None:
     if key.check == "chain":
         set_path(data, key.retries, RETRIES_USED)
+    if key.path == "ground_truth.voc_import.timeout_s":
+        data["ground_truth"]["voc_import"] = {
+            "source_root": "data/voc",
+            "target_root": "data/gold",
+            "labels_file": "data/labels.parquet",
+            "images_dir": "JPEGImages",
+            "annotations_dir": "Annotations",
+            "image_sets_dir": "ImageSets/Main",
+            "image_set": "train",
+            "image_suffix": ".jpg",
+            "label_source": "class_files",
+            "classes": 1,
+            "images_per_class": 1,
+            "multi_label_fraction": 0,
+            "seed": 0,
+            "workers": 1,
+            "timeout_s": 1,
+        }
 
 
 @pytest.mark.parametrize("key", CHECKED, ids=[k.path for k in CHECKED])
@@ -562,6 +580,7 @@ def test_every_time_valued_key_of_the_profile_is_in_the_table_and_every_table_ro
 ) -> None:
     """A new `*_s` key has to be classified; a stale row fails here too."""
     data = ready_data(root)
+    prepare(data, next(k for k in WAIT_KEYS if k.path == "ground_truth.voc_import.timeout_s"))
     found: set[str] = set()
 
     def walk(node: Any, prefix: str) -> None:

@@ -8,8 +8,10 @@ provider feeds the stage from plain tables in a test. S8 reads tables only: it n
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, Protocol, cast
 
 import pyarrow as pa
@@ -97,6 +99,10 @@ class DecisionInputs(Protocol):
 
     def shard(self, ref: ShardRef) -> ShardData: ...
 
+    def worker_shard_reader(
+        self,
+    ) -> Callable[[], AbstractContextManager[Callable[[ShardRef], ShardData]]]: ...
+
     def flags(self) -> pa.Table:
         """`flags` (content_id, flag, filter, level, action, signal_value)."""
         ...
@@ -155,6 +161,25 @@ def _need_file(state: ShardState, name: str, what: str) -> str:
     return key
 
 
+def _read_shard(store: Storage, ref: ShardRef) -> ShardData:
+    state = store.read_state(DECODE_STAGE, ref.shard_id)
+    if state is None or state.attempt_id != ref.attempt_id:
+        raise DecisionInputError(
+            f"source {ref.source_id!r}: shard {ref.shard_id} is not the attempt the index lists; run the decode pass first"
+        )
+    files = store.read_table(state, _need_file(state, "files.parquet", f"shard {ref.shard_id}"))
+    feats = store.read_table(state, _need_file(state, "features.parquet", f"shard {ref.shard_id}"))
+    return ShardData(files.to_pylist(), {r["content_id"]: r for r in feats.to_pylist()})
+
+
+@contextmanager
+def _shard_reader(
+    reader: Callable[[], AbstractContextManager[Storage]],
+) -> Iterator[Callable[[ShardRef], ShardData]]:
+    with reader() as store:
+        yield partial(_read_shard, store)
+
+
 class _QueueSettings:
     """The four values `build_queue` reads of the S7 settings, taken from the S8 settings (S7's pure function is imported,
     never copied: the queue S8 rebuilds is the one S7 asked)."""
@@ -185,6 +210,12 @@ def rebuild_queue(
     return build_queue(
         cast(Any, _QueueSettings(max_calls, scorer_prompt, keyword_prompt, keyword_auto_accept)), tables
     )
+
+
+class ReplayDecisionInputs(DecisionInputs, Protocol):
+    def lease(self) -> AbstractContextManager[None]:
+        """Keep the backing reads in custody until every replay worker has returned."""
+        ...
 
 
 class StorageDecisionInputs:
@@ -418,6 +449,9 @@ class StorageDecisionInputs:
                 )
             out.append(state)
 
+    def lease(self) -> AbstractContextManager[None]:
+        return self.store.lease()
+
     def global_digest(self) -> str:
         parts = ["decisions.inputs.v1"]
         for sid in self.source_ids:
@@ -446,15 +480,10 @@ class StorageDecisionInputs:
         ]
 
     def shard(self, ref: ShardRef) -> ShardData:
-        state = self.store.read_state(DECODE_STAGE, ref.shard_id)
-        if state is None or state.attempt_id != ref.attempt_id:
-            raise DecisionInputError(
-                f"source {ref.source_id!r}: shard {ref.shard_id} is not the attempt the index lists; run the decode pass first"
-            )
-        files = self.store.read_table(state, _need_file(state, "files.parquet", f"shard {ref.shard_id}"))
-        feats = self.store.read_table(state, _need_file(state, "features.parquet", f"shard {ref.shard_id}"))
-        by_content = {r["content_id"]: r for r in feats.to_pylist()}
-        return ShardData(files.to_pylist(), by_content)
+        return _read_shard(self.store, ref)
+
+    def worker_shard_reader(self) -> Callable[[], AbstractContextManager[Callable[[ShardRef], ShardData]]]:
+        return partial(_shard_reader, self.store.worker_reader())
 
     # ---- tables ----------------------------------------------------------------------------------------------
     def flags(self) -> pa.Table:

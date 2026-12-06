@@ -11,23 +11,25 @@ rows are cut into `fit.folds.k` folds of whole `split_group`s (`folds.py`). For 
 A value is confirmed when at least `fit.folds.min_confirming_folds` folds confirm it and the pooled out-of-fold counts
 confirm it too (an empty fold, or one below the class minimum, confirms nothing). The shipped head and cut are then refit on
 all pooled rows, so the confirmation covers the procedure that made them and no untouched split remains; the evidence says
-so. Folds are independent, so they run on a thread pool of `fit.folds.k` workers (the fit's own executor pattern: one thread
-per independent job, bounded by a profile value).
+so. Independent folds run in a process pool bounded by `fit.folds.k`.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import AbstractContextManager, ExitStack
 from dataclasses import dataclass, replace
 from typing import Any
 
 import numpy as np
 
+from curation.bounded_pool import PoolDeadline, ProcessPool
+
 from .cal_cuts import precision_cut
 from .cal_settings import CalSettings
 from .calibration import CalibrationRefused, Reliability, ece_confirms, reliability
 from .cv_settings import CvSettings
+from .errors import FitConfigError
 from .folds import assignment_digest, build_folds, groups_of_fold, weights_of
 from .intervals import interval
 from .pairs import CONCEPT_HEAD, PairRow
@@ -217,17 +219,57 @@ def _row(o: Outcome, s: CalSettings) -> dict[str, Any]:
 
 
 def fit_router_folds(
-    s: CalSettings, pairs: Sequence[PairRow], info: Mapping[str, Any], cv: CvSettings
+    s: CalSettings,
+    pairs: Sequence[PairRow],
+    info: Mapping[str, Any],
+    cv: CvSettings,
+    *,
+    parent: PoolDeadline | None = None,
+    lease: Callable[[], AbstractContextManager[None]] | None = None,
 ) -> list[FitResult]:
     """The five results of the router shard under `fit.confirm_scope: folds`."""
     assert s.precision_target is not None and cv.folds is not None and cv.min_confirming_folds is not None
-    k, need = cv.folds, cv.min_confirming_folds
+    if cv.limits is None:
+        raise FitConfigError("router folds require fit.timeout_s and runtime.teardown_timeout_s")
+    k = cv.folds
     concept = [r for r in pairs if r.head == CONCEPT_HEAD]
     # the own-concept keywords S6 scores: the folds fit and gate on them only (T-REFITFIX)
     keyword, not_fitted = keyword_rows(pairs)
     fold_of = build_folds(weights_of([(r.group, r.content_id) for r in pairs]), k, cv.seed)
-    with ThreadPoolExecutor(max_workers=k) as pool:  # one worker per fold; the folds share nothing
-        runs = list(pool.map(lambda f: _fold_run(s, concept, keyword, fold_of, f), range(k)))
+    clock = PoolDeadline.start(*cv.limits, parent=parent)
+    with ExitStack() as resources:
+        if lease is not None:
+            resources.enter_context(lease())
+        pool = resources.enter_context(ProcessPool("fit router folds", clock, k))
+        runs = pool.collect(
+            [(str(f), pool.submit(str(f), _fold_run, s, concept, keyword, fold_of, f)) for f in range(k)]
+        )
+        name = "pooled refit"
+        return pool.collect(
+            [
+                (
+                    name,
+                    pool.submit(
+                        name, _finish_folds, s, pairs, info, cv, concept, keyword, not_fitted, fold_of, runs
+                    ),
+                )
+            ]
+        )[0]
+
+
+def _finish_folds(
+    s: CalSettings,
+    pairs: Sequence[PairRow],
+    info: Mapping[str, Any],
+    cv: CvSettings,
+    concept: Sequence[PairRow],
+    keyword: Sequence[PairRow],
+    not_fitted: dict[str, int],
+    fold_of: Mapping[str, int],
+    runs: list[FoldRun],
+) -> list[FitResult]:
+    k, need = cv.folds, cv.min_confirming_folds
+    assert s.precision_target is not None and k is not None and need is not None
     scope = {
         "confirm_scope": "folds",
         "folds": k,

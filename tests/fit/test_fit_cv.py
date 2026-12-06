@@ -4,16 +4,20 @@ today's fit untouched. A crafted fold run is a labelled double of `_fold_run`; t
 
 from __future__ import annotations
 
-import threading
+import os
+import time
 from collections import Counter
 from collections.abc import Callable, Sequence
+from contextlib import nullcontext
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from cal_helpers import cal_settings, router_world
-from cv_helpers import INFO, cv_settings, fit_settings_for_cv, grouped_world
+from cv_helpers import INFO, SerialPool, cv_settings, fit_settings_for_cv, grouped_world
 
 from curation.fit import cv as cv_module
 from curation.fit import router as router_module
@@ -45,19 +49,21 @@ def crafted(plan: Plan) -> Callable[..., FoldRun]:
     """A labelled double of `_fold_run`: the outcomes come from `plan` (name -> one (status, k, n) per fold); the held-out
     probabilities are a constant, so only the aggregation across folds is under test."""
 
-    def run(
-        s: Any, concept: Sequence[PairRow], keyword: Sequence[PairRow], fold_of: dict[str, int], f: int
-    ) -> FoldRun:
-        held_c = [i for i, r in enumerate(concept) if fold_of[r.group] == f]
-        held_k = [i for i, r in enumerate(keyword) if fold_of[r.group] == f]
-        out = {
-            name: Outcome(name, f, *plan.get(name, [(C, 1, 1)] * 9)[f], reason="crafted") for name in NAMES
-        }
-        return FoldRun(
-            f, 2, len(held_c), len(held_k), out, {i: 0.5 for i in held_c}, {i: 0.5 for i in held_k}
-        )
+    return partial(_crafted, plan)
 
-    return run
+
+def _crafted(
+    plan: Plan,
+    s: Any,
+    concept: Sequence[PairRow],
+    keyword: Sequence[PairRow],
+    fold_of: dict[str, int],
+    f: int,
+) -> FoldRun:
+    held_c = [i for i, r in enumerate(concept) if fold_of[r.group] == f]
+    held_k = [i for i, r in enumerate(keyword) if fold_of[r.group] == f]
+    out = {name: Outcome(name, f, *plan.get(name, [(C, 1, 1)] * 9)[f], reason="crafted") for name in NAMES}
+    return FoldRun(f, 2, len(held_c), len(held_k), out, {i: 0.5 for i in held_c}, {i: 0.5 for i in held_k})
 
 
 def settings_loose() -> Any:
@@ -155,6 +161,7 @@ def test_no_split_group_is_in_the_training_part_and_the_held_out_part_of_one_fol
         return real(name, names, rows, s)
 
     monkeypatch.setattr(cv_module, "_fit_head", spy)
+    monkeypatch.setattr(cv_module, "ProcessPool", SerialPool)
     fit_router_folds(fit_settings_for_cv(), grouped_world(), INFO, cv_settings())
     assert len(seen) == 6 and all(train and held and not (train & held) for train, held in seen)
 
@@ -191,19 +198,21 @@ def test_a_group_the_other_folds_cannot_predict_fails_its_own_fold_from_held_out
 
 
 # ---- the folds are independent: they run at the same time ------------------------------------------------------------------
-def test_the_folds_run_concurrently_one_worker_per_fold(monkeypatch: pytest.MonkeyPatch) -> None:
-    gate = threading.Barrier(
-        3, timeout=20
-    )  # all three folds must be inside `_fold_run` at once, or the barrier breaks
-    inner = crafted({})
+def _wait_for_folds(folder: Path, *args: Any) -> FoldRun:
+    (folder / str(os.getpid())).touch()
+    due = time.monotonic() + 20
+    while len(list(folder.iterdir())) < 3:
+        assert time.monotonic() < due
+        time.sleep(0.02)
+    return _crafted({}, *args)
 
-    def waiting(*args: Any) -> FoldRun:
-        gate.wait()
-        return inner(*args)
 
-    monkeypatch.setattr(cv_module, "_fold_run", waiting)
+def test_the_folds_run_concurrently_one_worker_per_fold(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(cv_module, "_fold_run", partial(_wait_for_folds, tmp_path))
     fit_router_folds(settings_loose(), grouped_world(), INFO, cv_settings(3, 1))
-    assert gate.n_waiting == 0
+    assert len(list(tmp_path.iterdir())) == 3
 
 
 # ---- a real run: the shape of the result and the evidence -------------------------------------------------------------------
@@ -306,17 +315,15 @@ def test_once_composes_with_the_folds_scope() -> None:
 def capture(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, Any, Any]]:
     seen: list[tuple[str, Any, Any]] = []
 
-    def fake(
-        store: Any, view: Any, name: str, digest: Any, compute: Any, info: Any
-    ) -> tuple[list[FitResult], bool]:
+    def fake(store: Any, view: Any, name: str, digest: Any, info: Any) -> list[FitResult]:
         seen.append((name, view, digest))
-        return [], False
+        return []
 
-    monkeypatch.setattr(fit_run, "_experiment", fake)
+    monkeypatch.setattr(fit_run, "_plan_experiment", fake)
     return seen
 
 
-NO_STORE: Any = None  # the refusals and the captured experiments never touch the store
+NO_STORE: Any = SimpleNamespace(lease=nullcontext)  # labelled snapshot-lease double
 
 
 def router_inputs() -> FitInputs:
@@ -479,6 +486,7 @@ def test_a_pooled_fit_that_found_no_confirmed_cut_ships_nothing_even_when_the_fo
         ]
 
     monkeypatch.setattr(cv_module, "_fit_router_split", pooled)
+    monkeypatch.setattr(cv_module, "ProcessPool", SerialPool)
     got = run_plan(monkeypatch, {n: [(C, 50, 50)] * 3 for n in NAMES}, 2)
     assert got[NAMES[1]].status == UNCONFIRMED and not got[NAMES[1]].values
     assert "the pooled fit itself: double: no confirmed cut" in got[NAMES[1]].reason

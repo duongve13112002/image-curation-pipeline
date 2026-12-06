@@ -34,6 +34,7 @@ VOC_BLOCK: dict[str, Any] = {
     "multi_label_fraction": 0.25,
     "seed": 11,
     "workers": 3,
+    "timeout_s": 60,
 }
 
 

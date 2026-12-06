@@ -112,7 +112,7 @@ def world(*, siblings: int = 0, scenarios: tuple[str, ...] = ("s1",)) -> list[Pa
     return [replace(r, scenario=s) for s in scenarios for r in rows]
 
 
-CV = CvSettings("folds", 3, 2, "once", 3)
+CV = CvSettings("folds", 3, 2, "once", 3, (60, 5))
 INFO = {"embedding_model_id": MODEL}
 
 

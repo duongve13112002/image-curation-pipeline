@@ -75,6 +75,11 @@ LANE_WAITS = {
         "WorkerLane._serve",
         "call join",
     ): "feeder release on the worker's sender lane (D08)",
+    (
+        "gpu_pass/stdio.py",
+        "start.stop_child",
+        "process.wait",
+    ): "the launcher reaps an unadopted child after kill",
     ("gpu_pass/run.py", "run_gpu_pass", "alias time.sleep"): "forwarded to wait_for_free on the stage body",
     ("gpu_pass/run.py", "run_late_pass", "alias time.sleep"): "forwarded to wait_for_free on the stage body",
     ("dedup/vram.py", "vram_guard", "alias time.sleep"): "forwarded to wait_for_free on the stage body",

@@ -176,19 +176,23 @@ def test_the_run_reads_the_benchmark_for_nsfw_when_it_is_decisive_and_resumes(pr
         store.close("run-1")
 
 
+def _old_benchmark_fit(*_args: Any) -> list[FitResult]:
+    """Labelled result formerly produced by the benchmark rule."""
+    return [FitResult("soft.nsfw_nudenet", FITTED, "committed by the old rule")]
+
+
 def test_a_shard_committed_under_the_old_nsfw_revision_is_recomputed_not_resumed(
     project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """T-NSFWSIG fix round 1 (R-031): the benchmark experiment set changed, so the `soft.nsfw` revision moved on and a
     shard written under revision 2 (which held `soft.nsfw_nudenet`) never resumes."""
     assert fit_run.RULE_REVISIONS["soft.nsfw"] >= 3
-    stale = FitResult("soft.nsfw_nudenet", FITTED, "committed by the old rule")
     store = fit_open_store(project)
     try:
         sources = {"benchmark": world()}
         with monkeypatch.context() as old:
             old.setitem(fit_run.RULE_REVISIONS, "soft.nsfw", 2)
-            old.setattr(fit_run, "fit_nsfw_benchmark", lambda *args: [stale])
+            old.setattr(fit_run, "fit_nsfw_benchmark", _old_benchmark_fit)
             written, _ = run_experiments(
                 store, fit_settings(), defect_inputs(sources), ss(), label_settings=labels()
             )

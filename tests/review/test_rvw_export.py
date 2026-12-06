@@ -4,14 +4,18 @@ that decide what is sent (never twice, never a stale decision, never an item a v
 from __future__ import annotations
 
 import io
+import os
 import threading
+import time
 from concurrent.futures import Future
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pyarrow as pa
 import pytest
 from PIL import Image
+from reader_double import ReaderPoolDouble
 from s8_helpers import (
     MemInputs,
     cluster_row,
@@ -27,9 +31,14 @@ from s8_helpers import (
 )
 
 import curation.decode
+from curation import cancel
 from curation.decision import DecisionInputError, DecisionNotRun, run_decisions
+from curation.decision.errors import DecisionConfigError
+from curation.decode.shard import STAGE as DECODE_STAGE
+from curation.decode.thumbs import TarShardWriter
+from curation.gpu_pass import stdio
 from curation.review import ReviewSettings, contact_sheet, cross_family_sampled, exclude_agents, export_review
-from curation.review.export import BATCH_SCHEMA, read_parquet
+from curation.review.export import BATCH_SCHEMA, _reader_pool, read_parquet
 from curation.storage import Storage
 from stage_helpers import open_store
 
@@ -61,6 +70,103 @@ def ready(root: Path) -> tuple[Storage, MemInputs]:
 
 def batch_rows(store: Storage, n: int, run: str = "run-a") -> list[dict[str, Any]]:
     return list(read_parquet(store, f"review/{run}/batch-{n}.parquet").to_pylist())
+
+
+def _stuck_read(store: Storage, *_args: Any) -> tuple[str, bytes]:
+    """Labelled reader double that records its PID before blocking."""
+    (store.project_root / "pid").write_text(str(os.getpid()), encoding="ascii")
+    threading.Event().wait(30)
+    raise AssertionError("the test worker was never stopped")
+
+
+def test_review_timeout_reaps_reader_and_releases_storage(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import curation.review.export as export_mod
+
+    store, w = ready(root)
+    children: list[cancel.Child] = []
+    start_child = stdio.start
+
+    def track(*args: Any) -> stdio.Process:
+        children.append(args[-1].record)
+        return start_child(*args)
+
+    monkeypatch.setattr(stdio, "start", track)
+    monkeypatch.setattr(export_mod, "_reader_pool", _reader_pool)
+    monkeypatch.setattr(curation.decode, "read_thumbnail", _stuck_read)
+    start = time.monotonic()
+    try:
+        with pytest.raises(TimeoutError, match="review export timed out; unfinished: thumbnail"):
+            export_review(
+                store,
+                D,
+                rs(review__run__workers=1, review__run__timeout_s=6.0, runtime__teardown_timeout_s=0.5),
+                w,
+                "run-a",
+            )
+        assert time.monotonic() - start < 10
+        assert len(children) == 1
+        child = children[0]
+        assert child.pid == int((root / "pid").read_text(encoding="ascii"))
+        assert child.code is not None and not child.handle.is_alive()
+        assert store._leases == 0
+        assert not {item.key for page in store.list_pages("review/run-a") for item in page.items}
+    finally:
+        store.close()
+
+
+def test_review_process_reader_reads_committed_tar_and_matches_serial_bytes(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import curation.review.export as export_mod
+    from curation.decode.shard import read_thumbnail
+
+    monkeypatch.setattr(curation.decode, "read_thumbnail", read_thumbnail)
+    store, w = open_store(root), world()
+    try:
+        with store.shard_writer(DECODE_STAGE, "thumbs", "profile", "input") as writer:
+            with TarShardWriter(writer.open, "thumbs", 10240) as tar:
+                name, offset = tar.add("image.jpg", jpeg((1, 2, 3)))
+        for shard in w.data.values():
+            for row in shard.features.values():
+                row.update(thumb_shard=f"thumbs/{name}", thumb_offset=offset)
+        run_decisions(store, D, w, run_id="run-a")
+
+        def batch_bytes() -> dict[str, bytes]:
+            export_review(store, D, rs(review__run__workers=1), w, "run-a")
+            return {
+                item.key: store.backend.read(item.key)
+                for page in store.list_pages("review/run-a")
+                for item in page.items
+            }
+
+        serial = batch_bytes()
+        assert len(serial) == 2
+        for key in serial:
+            store.backend.delete(key)
+        monkeypatch.setattr(export_mod, "_reader_pool", _reader_pool)
+        assert batch_bytes() == serial
+    finally:
+        store.close()
+
+
+def test_review_deadline_override_and_missing_refused() -> None:
+    assert rs(review__run__timeout_s=0.25).timeout_s == 0.25
+    v = values()
+    del v["review"]["run"]["timeout_s"]
+    with pytest.raises(DecisionConfigError, match="review.run.timeout_s"):
+        ReviewSettings.from_values(v)
+
+
+def test_review_read_ahead_refuses_missing_and_invalid_values() -> None:
+    v = values()
+    v["review"]["run"]["read_ahead_batches"] = -1
+    with pytest.raises(DecisionConfigError, match="review.run.read_ahead_batches"):
+        ReviewSettings.from_values(v)
+    del v["review"]["run"]["read_ahead_batches"]
+    with pytest.raises(DecisionConfigError, match="review.run.read_ahead_batches"):
+        ReviewSettings.from_values(v)
 
 
 def test_the_queue_becomes_one_numbered_batch_with_its_sheet(root: Path) -> None:
@@ -464,6 +570,116 @@ class _InlinePool:
         del wait, cancel_futures
 
 
+@pytest.mark.parametrize("late_batch", [1, 2])
+def test_export_refuses_late_publication_and_resumes(
+    root: Path, monkeypatch: pytest.MonkeyPatch, late_batch: int
+) -> None:
+    import curation.review.export as export_mod
+
+    store, w = ready(root)
+    now = 0.0
+    reads: list[float] = []
+    rendered = 0
+    real_sheet = export_mod.contact_sheet
+
+    def read(*_args: Any) -> tuple[str, bytes]:
+        reads.append(now)
+        return "m.jpg", jpeg((1, 2, 3))
+
+    def render(images: list[bytes | None], settings_: ReviewSettings) -> bytes:
+        nonlocal now, rendered
+        rendered += 1
+        sheet = real_sheet(images, settings_)
+        if rendered == late_batch:
+            now = 2.0
+        return sheet
+
+    monkeypatch.setattr(export_mod, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(
+        export_mod,
+        "_reader_pool",
+        lambda store, settings, clock: ReaderPoolDouble(store, settings, clock, _InlinePool),
+    )
+    monkeypatch.setattr(curation.decode, "read_thumbnail", read)
+    monkeypatch.setattr(export_mod, "contact_sheet", render)
+    limits = rs(review__batch_size=1, review__run__read_ahead_batches=0, review__run__timeout_s=1.0)
+    try:
+        with pytest.raises(TimeoutError, match=rf"review export timed out.*batch {late_batch}"):
+            export_review(store, D, limits, w, "run-a")
+        assert reads == [0.0] * late_batch
+        assert {item.key for page in store.list_pages("review/run-a") for item in page.items} == (
+            set() if late_batch == 1 else {"review/run-a/batch-1.png", "review/run-a/batch-1.parquet"}
+        )
+        resumed = export_review(store, D, limits, w, "run-a")
+        assert resumed.written == [f"review/run-a/batch-{n}.parquet" for n in range(late_batch, 3)]
+        assert [batch_rows(store, n)[0]["occurrence_id"]["relative_path"] for n in (1, 2)] == [
+            "dogs/2.jpg",
+            "free/2.jpg",
+        ]
+        assert len(reads) == 3
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("expires", ["between_submissions", "before_worker_starts", "during_last_read"])
+def test_export_checks_deadline_at_reader_admission(
+    root: Path, monkeypatch: pytest.MonkeyPatch, expires: str
+) -> None:
+    import curation.review.export as export_mod
+
+    store, w = ready(root)
+    now = 0.0
+    submitted: list[float] = []
+    reads: list[float] = []
+    rendered: list[float] = []
+    real_sheet = export_mod.contact_sheet
+
+    class InlinePool(_InlinePool):
+        """Labelled double with an optional delay between submission and worker start."""
+
+        def submit(self, fn: Any, *args: Any) -> Future[Any]:
+            nonlocal now
+            submitted.append(now)
+            if expires == "before_worker_starts":
+                now = 1.0
+            return super().submit(fn, *args)
+
+    def read(*_args: Any) -> tuple[str, bytes]:
+        nonlocal now
+        reads.append(now)
+        if expires == "between_submissions" or len(reads) == 2:
+            now = 1.0
+        return "m.jpg", jpeg((1, 2, 3))
+
+    def render(images: list[bytes | None], settings_: ReviewSettings) -> bytes:
+        rendered.append(now)
+        return real_sheet(images, settings_)
+
+    monkeypatch.setattr(export_mod, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(
+        export_mod,
+        "_reader_pool",
+        lambda store, settings, clock: ReaderPoolDouble(store, settings, clock, InlinePool),
+    )
+    monkeypatch.setattr(curation.decode, "read_thumbnail", read)
+    monkeypatch.setattr(export_mod, "contact_sheet", render)
+    limits = rs(review__batch_size=2, review__run__read_ahead_batches=0, review__run__timeout_s=1.0)
+    try:
+        with pytest.raises(TimeoutError, match="review export timed out"):
+            export_review(store, D, limits, w, "run-a")
+        assert submitted == ([0.0, 0.0] if expires == "during_last_read" else [0.0])
+        expected_reads = {
+            "between_submissions": [0.0],
+            "before_worker_starts": [],
+            "during_last_read": [0.0, 0.0],
+        }
+        assert reads == expected_reads[expires]
+        assert not rendered
+        assert not {item.key for page in store.list_pages("review/run-a") for item in page.items}
+    finally:
+        store.close()
+
+
 def _four_batches(
     root: Path, monkeypatch: pytest.MonkeyPatch, inline: bool
 ) -> tuple[Storage, MemInputs, _Live]:
@@ -477,7 +693,11 @@ def _four_batches(
         lambda store, shard, offset: ("m.jpg", live.make(jpeg((offset, 40, 90)))),
     )
     if inline:
-        monkeypatch.setattr(export_mod, "ThreadPoolExecutor", _InlinePool)
+        monkeypatch.setattr(
+            export_mod,
+            "_reader_pool",
+            lambda store, settings, clock: ReaderPoolDouble(store, settings, clock, _InlinePool),
+        )
     store, w = open_store(root), world()
     more = [("dogs/4.jpg", "c8", "C8", 120), ("dogs/5.jpg", "c9", "C9", 130)]
     w.add_shard(

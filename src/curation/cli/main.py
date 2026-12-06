@@ -137,9 +137,8 @@ def _main(args_in: list[str], runners: Runners | None, *, hard: bool) -> int:
     if mode == "fit":
         from curation.fit.__main__ import main as fit_main
 
-        return (
-            oc.EXIT_OK if fit_main(args_in[1:]) == 0 else oc.EXIT_REFUSED
-        )  # its 2 (refusal) is this command's 1
+        code = fit_main(args_in[1:])
+        return oc.EXIT_REFUSED if code == 2 else code
     if mode == "timings":  # T-030: read-only timing summary of one run (curation.timing), no stage runs
         return _timings(_parser().parse_args(args_in[1:]))
     if mode not in PROFILE_MODES:

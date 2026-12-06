@@ -138,6 +138,9 @@ def test_a_shipped_profile_is_eager_and_keeps_its_hash(name: str) -> None:
     del legacy["storage"]["claim_lease_s"]
     del legacy["apply"]["teardown_timeout_s"]  # T-APPLYSTOP, after the pins
     del legacy["apply"]["spool_unlink_timeout_s"]
+    del legacy["review"]["run"]["timeout_s"]  # T-WAITBOUND deadline, added after these historical pins
+    del legacy["decision"]["run"]["timeout_s"]
+    del legacy["fit"]["timeout_s"]
     del legacy["gpu_pass"]["cpu_head_workers"]  # T-S2OVERLAP (decision 717), after the pins
     assert "cluster_index_max_bytes" not in legacy["decision"]["run"]  # operational budget is not identity
     for block in GPU_LIFECYCLE:

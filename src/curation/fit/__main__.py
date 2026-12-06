@@ -3,7 +3,7 @@
 Fits finished scored ground-truth scenarios and writes evidence and fitted values to the named overlay. A smoke run
 uses dev provenance. A production run requires an independently ingested production baseline, matching production
 profile and overlay, and revalidates its source evidence before writing. Unsupported production inputs are refused.
-Exit code 0 means the run finished (a `not_run` experiment is a result), 2 means refusal.
+Exit code 0 means the run finished, 2 means refusal and 3 means the fit pool timed out.
 """
 
 from __future__ import annotations
@@ -209,6 +209,9 @@ def main(argv: list[str] | None = None) -> int:
             soft_labels=args.soft_labels,
             **({"production": True} if production else {}),
         )
+    except TimeoutError as exc:
+        print(f"failed: {exc}", file=sys.stderr)
+        return 3
     except (FitError, GroundTruthError, StorageError, OSError) as exc:
         print(f"refused: {exc}", file=sys.stderr)
         return 2

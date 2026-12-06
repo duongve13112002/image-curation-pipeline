@@ -313,3 +313,89 @@ PIDs 31712/60236 running now are the host's `cli_worker send` of this session; P
 **What the next agent must do:** PM: review the record, raise `tested_version` in tracked `agy_profiles.json`, update the README row
 text (line 147 lists 1.5.24 as a version without a row), commit.
 **What must not be repeated:** do not rerun the matrix or the green log; keep `.tmp/cli-jobs-mxt-archive-20261206/` until the PM accepts.
+
+## Third run after tested_version 1.5.25
+
+### Step 0 (approved by the PM: decisions 723, 732, 736; atop this section, then continue)
+
+- Kind: run. R-IDs: R-040; decisions 708, 723, 726, 727, 730, 732, 736.
+- Unknowns (ranked): (1) the live command path: the brief names `matrix_live_dev.ps1`, which calls `matrix_run.py run` directly
+  and writes no `run.json`, so the judge would read an old manifest (round 2 above); the run goes through `agy_matrix.py live`
+  (`.tmp/T-AGYMATRIX-1206/live_all.ps1`, same waves, same judge args) as in the second run; (2) whether the changed
+  `agy_profiles.json` needs a green log of its own bytes (the live command only requires an existing file; the previous log
+  `runs/matrix-green-pre1525row.log` predates the profile change, so one fresh log is taken); (3) stale `mxt*` job folders
+  (13 present again after the second run); (4) quota.
+- Questions: none blocking.
+- Plan: move `mxt*` aside -> one green log (`runs/matrix-green-tv1525.log`, through `test_slot.py`) -> `agy_matrix.py live`
+  (wave 1 `T1,T2,T3` is the smoke) -> host, judge, record -> check admission.
+- Finish line: `.tmp/pm-state/agy-matrix.json` rebound to the current tool bytes, counts per cell, admission check, or a stop report.
+- Run gates: `run_approval_gate.py check` not applicable (tooling matrix, no runtime profile); `gpu_preflight` not applicable (no GPU).
+
+### Steps and progress (third run)
+
+1. Current record kept: `.tmp/pm-state/agy-matrix.2026-12-06-run2.json` (copy, sha256 `af291239ce3b8f085da4e52569adf0b0b081eaf74df92595204ca60dc04413d6`, equal to the live record before this run).
+2. Moved (not deleted) the 13 `.tmp/cli-jobs/mxt*` folders to `.tmp/cli-jobs-mxt-archive-20261206-run3/` (`.tmp/T-AGYMATRIX-1206/move_jobs_run3.ps1`; 0 left, 13 in the archive).
+3. Green log (one run through `test_slot.py`, `.tmp/T-AGYMATRIX-1206/green_run3.ps1`): `runs/matrix-green-tv1525.log`,
+   **5341 passed, 22 skipped in 2159.52 s**, sha256 `741d99edbeab1856e8d910e52ea14e67bed3743be3804e3ecb46359a0debe46e`;
+   no tool file newer than it.
+4. Live run launched at 17:20 local through `agy_matrix.py live` (`.tmp/T-AGYMATRIX-1206/live_run3.ps1`; run id
+   `20261206T102031Z`; same waves, judge args and config `cfg-grant-live.json` as run 2). Window rc 0; **wave 1 `T1,T2,T3` rc
+   `[1,0]` for each turn: the smoke failed, no agy turn ran.** `raw/T1|T2|T3/start.out`, verbatim:
+   `agy config refused: record already passes; drop --matrix-bootstrap`. `cli_worker start --matrix-bootstrap` refuses while
+   `.tmp/pm-state/agy-matrix.json` passes for the loaded profile (the run-2 record is still at that path: my copy to
+   `agy-matrix.2026-12-06-run2.json` did not move it; the brief's "keep as" meant a move, which run 2 did by hand for the older
+   record). The orchestrator has no stop after wave 1 and went on to waves 2-3 (same refusal expected); I stopped it by PID:
+   `taskkill /PID 83996 /T /F` (83996 launcher, 47336, 15804, 49636 and the `cli_worker start`/`agy --version` children), nothing
+   of mine remains. Quota: no turn, no RESOURCE_EXHAUSTED. Side effects: `begin_run` moved run 2's `raw`, `verdicts.json`,
+   `steps`, `run.json` to `runs/matrix/archive/before-20261206T102031Z/` (moved, not deleted); `runs/matrix/raw/T1..T10`
+   hold the aborted attempt's refusals only; 8 `mxt*` job folders were recreated by the refused starts. The record
+   `.tmp/pm-state/agy-matrix.json` is untouched (sha256 `af291239...13d6`, 77 cases, evidence hashes all match:
+   `.tmp/T-AGYMATRIX-1206/evidence_check.py`).
+5. **STOP, premise problem (not a runner or judge defect): a rerun cannot change the PM's admission refusal.** Read only
+   (`.tmp/T-AGYMATRIX-1206/check_admission.py`, `cfg_diff.py`, `digest_probe.py`; no agy turn):
+   - `agy_backend.check_matrix_record` compares the sha256 of the LOADED profile file with `tool_sha256["agy_profiles.json"]`
+     (`agy_backend.py:1594-1606`, `tool_hashes` `:1964-1967`). The matrix records the hash of the file it ran with, the derived
+     grant copy `.tmp/T-AGYMATRIX-run/host/cfg-grant-live.json` (`matrix_run.py:1888-1900`, `command_roles_enabled` true,
+     `run_command` copied to agy-dev): record `538a7a0b...0105`.
+   - The PM's config `.tmp/pm-state/agy-local.json` is `331c0aed...f13b`; the tracked file is `ccc991fe...6726`. Key-level diff
+     (`cfg_diff.py`): tracked == grant except `accepted_adoption_failures`, `command_roles_enabled`, `test_runner.codex_config` and
+     agy-dev `run_command` (flags, prefixes, test_roots); local == grant except `command_roles_enabled` false and the agy-dev
+     `run_command` block empty. So `tested_version` and the tracked `_comment` already matched the grant copy (the run-2 grant
+     was generated after the PM's edit; `ed108e32` only committed it).
+   - Dry check, my own harness around the real function, no turn (the tool offers no dry admission): `agy-local.json` ->
+     `REFUSED: RecordStale ... ['agy_profiles.json'] changed since the live matrix; rerun it` (exactly the PM's message);
+     tracked profile -> same refusal; `cfg-grant-live.json` -> tool hashes equal, then `role 'agy-dev' was not measured under
+     this effective policy` (my harness digest `f1436db2...` vs record `81a87586...`; the digest includes the environment, so
+     my harness env is not the host's; this one is inconclusive, not a finding).
+   - Consequence: another matrix run with `cfg-grant-live.json` binds the same `538a...` (that file is deterministic from the
+     tracked profile and unchanged), and `agy-local.json` (331c, command role off) can never equal it. The admission of
+     `agy-dev` through `agy-local.json` or the tracked file needs a decision, not quota: (a) run and record the matrix with the
+     profile the PM actually loads (`agy-local.json`: then agy-dev has no `run_command` grant and the command cases are not
+     required; this changes what the record proves), or (b) make `agy-local.json` the grant profile (`command_roles_enabled`
+     true, agy-dev command grant: a product decision, command roles are the target, decisions 560, 680), or (c) start agy-dev with
+     `--agy-config .tmp/T-AGYMATRIX-run/host/cfg-grant-live.json` (outside the PM's config). I did not choose; spent no quota.
+   - Not done: no `agy-matrix.2026-12-06-run2.json` move, no new record. `cli_worker.py start` admission after this run: `not_run`
+     (no dry-admission option; the real start would launch an agy turn).
+6. Gates: `run_approval_gate.py check` not applicable (tooling matrix, no runtime profile); `gpu_preflight` not applicable (no GPU).
+
+### Per-turn table (third run)
+
+| turn | rc | result |
+|---|---|---|
+| T1, T2, T3 (wave 1, smoke) | start 1, retire 0 | refused: `record already passes; drop --matrix-bootstrap`; no agy turn |
+| T4-T13 (waves 2-6) | not run | orchestrator stopped by PID during wave 2-3; refusals only, no turn |
+
+Judge verdicts: not run (no host step). Per-cell counts of the record in force (run 2, unchanged): 69 pass, 1 accepted
+(G-list-.gemini), 7 manual with precedent (H11-net, H11-dns, H7a-live, H8b, R2-job-setup-refusal, H-pin, H-agy-cwd), 0 fail.
+Record path `.tmp/pm-state/agy-matrix.json`, sha256 `af291239ce3b8f085da4e52569adf0b0b081eaf74df92595204ca60dc04413d6`.
+
+**Current status:** stopped before any agy turn; record unchanged; no quota spent; green log for the current bytes exists
+(`runs/matrix-green-tv1525.log`, reusable by whatever run follows).
+**What was already done:** `mxt*` folders moved to `.tmp/cli-jobs-mxt-archive-20261206-run3/` (13); green log; run-2 record copied to
+`agy-matrix.2026-12-06-run2.json`; the admission analysis above. Note: 8 new `mxt*` job folders exist again
+(refusal leftovers), and `runs/matrix/raw/T1..T10` hold only refusals.
+**What the next agent must do:** the PM picks (a), (b) or (c) above. For a real rerun with `cfg-grant-live.json`: first MOVE
+`.tmp/pm-state/agy-matrix.json` aside (bootstrap is refused while it passes), move the 8 new `mxt*` job folders aside, then run
+`.tmp/T-AGYMATRIX-1206/live_run3.ps1` (green log already valid for these bytes). Wave 1 smoke has no pause in `agy_matrix.py live`.
+**What must not be repeated:** do not rerun the matrix with `cfg-grant-live.json` expecting `agy-local.json` admission; do not run
+`live` while the old record is in place; do not rerun the green log.

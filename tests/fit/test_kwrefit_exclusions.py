@@ -3,6 +3,8 @@ else: concept rows with the same text, other kinds, the test split and a pair a 
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
@@ -197,19 +199,22 @@ def test_the_table_report_enters_the_vlm_digest_only(monkeypatch: pytest.MonkeyP
     assert RULE_REVISIONS["vlm"] == 3
     seen: dict[str, Any] = {}
 
-    def fake(
-        store: Any, view: Any, name: str, digest: Any, compute: Any, info: Any
-    ) -> tuple[list[Any], bool]:
+    def fake(store: Any, view: Any, name: str, digest: Any, info: Any) -> list[Any]:
         seen[name] = digest
-        return [], False
+        return []
 
-    monkeypatch.setattr(fit_run, "_experiment", fake)
+    monkeypatch.setattr(fit_run, "_plan_experiment", fake)
     rows, _ = vlm_rows([call()], {"s": {"m": HOME}}, KW, ROLES, GROUPS)
 
     def digest(extra: dict[str, Any]) -> dict[str, Any]:
         seen.clear()
         inputs = FitInputs(None, None, None, {**INFO, **extra}, cal=CalData(vlm=rows, roles=ROLES, info={}))
-        run_experiments(cast(Storage, None), fit_settings(), inputs, cal_settings=cal_settings(router=False))
+        run_experiments(
+            cast(Storage, SimpleNamespace(lease=nullcontext)),
+            fit_settings(),
+            inputs,
+            cal_settings=cal_settings(router=False),
+        )
         return dict(seen)
 
     base = digest({})
@@ -331,20 +336,18 @@ def test_another_stored_table_digest_changes_the_vlm_job_digest_end_to_end(
 
     seen: dict[str, Any] = {}
 
-    def fake(
-        store: Any, view: Any, name: str, digest: Any, compute: Any, info: Any
-    ) -> tuple[list[Any], bool]:
+    def fake(store: Any, view: Any, name: str, digest: Any, info: Any) -> list[Any]:
         seen[name] = digest
-        return [], False
+        return []
 
-    monkeypatch.setattr(fit_run, "_experiment", fake)
+    monkeypatch.setattr(fit_run, "_plan_experiment", fake)
     store = fit_open_store(project)
 
     def vlm_digest() -> Any:
         seen.clear()
         data = _load(monkeypatch, store, "ex")
         inputs = FitInputs(None, None, None, {**INFO, **data.info}, cal=data)
-        run_experiments(cast(Storage, None), fit_settings(), inputs, cal_settings=_named("ex"))
+        run_experiments(store, fit_settings(), inputs, cal_settings=_named("ex"))
         return seen["vlm"], data.info["vlm_label_exclusions"]["digest"]
 
     try:

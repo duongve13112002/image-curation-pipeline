@@ -8,6 +8,10 @@ from curation.decision.errors import DecisionInputError
 from curation.decision.run import _cluster_rows, _ClusterIndex
 
 
+def _fail_shard(*args):
+    raise RuntimeError("synthetic failure")
+
+
 @pytest.mark.parametrize("bad", [None, 0, True])
 def test_cluster_budget_required_and_validated(bad):
     from s8_helpers import settings, values
@@ -39,11 +43,7 @@ def test_stage_releases_index_on_success_and_failure(root, monkeypatch, fail):
 
     monkeypatch.setattr(run._ClusterIndex, "close", close)
     if fail:
-
-        def fail_shard(*args):
-            raise RuntimeError("synthetic failure")
-
-        monkeypatch.setattr(run, "decide_shard", fail_shard)
+        monkeypatch.setattr(run, "decide_shard", _fail_shard)
     store = open_store(root)
     try:
         if fail:

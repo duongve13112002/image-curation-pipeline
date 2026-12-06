@@ -15,7 +15,7 @@ import uuid
 from collections import deque
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from concurrent.futures import Future
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -138,6 +138,15 @@ def scratch_directory(project_root: Path, settings: StorageSettings) -> Path:
     return _resolve_dir(project_root, settings.scratch.path, "storage.scratch.path")
 
 
+@contextmanager
+def _worker_reader(settings: StorageSettings, project_root: Path, session: str | None) -> Iterator[Storage]:
+    reader = Storage.open_read_only(settings, project_root, read_session=session)
+    try:
+        yield reader
+    finally:
+        reader.close()
+
+
 class Storage:
     def __init__(
         self,
@@ -150,13 +159,14 @@ class Storage:
         authority: WriteAuthority | None = None,
         *,
         read_only: bool = False,
+        read_session: str | None = None,
     ) -> None:
         self.settings = settings
         self._authority = authority
         if read_only:
             registry = CustodyRegistry(
                 backend,
-                uuid.uuid4().hex,
+                read_session or uuid.uuid4().hex,
                 project_root,
                 scratch_directory(project_root, settings),
                 lease=settings.claim_lease_s,
@@ -277,6 +287,7 @@ class Storage:
         project_root: Path,
         *,
         sleep: Callable[[float], None] = time.sleep,
+        read_session: str | None = None,
     ) -> Storage:
         """The layer over an EXISTING data root for a reader that must leave it untouched (the B2 comparison of two
         finished runs): no probe object and no run record are written under the root, and a missing posix root is
@@ -299,7 +310,16 @@ class Storage:
             )
         record = CapabilityRecord(settings.backend, "", capabilities, "")
         try:
-            return cls(settings, backend, scratch, counters, record, project_root, read_only=True)
+            return cls(
+                settings,
+                backend,
+                scratch,
+                counters,
+                record,
+                project_root,
+                read_only=True,
+                read_session=read_session,
+            )
         except BaseException:
             backend.close()
             raise
@@ -354,8 +374,13 @@ class Storage:
         """True for a layer of `open_read_only`: its backend refuses every call that changes the data root."""
         return bool(getattr(self.backend, "read_only", False))
 
-    def close(self, run_id: str | None = None) -> None:
-        """Fence admission once. The private closer retains the client until its last borrower returns."""
+    def worker_reader(self) -> Callable[[], AbstractContextManager[Storage]]:
+        """Describe a spawned reader while the caller retains the backing store lease."""
+        session = self._authority.session if self._authority is not None else None
+        return partial(_worker_reader, self.settings, self.project_root, session)
+
+    def start_close(self, run_id: str | None = None) -> None:
+        """Fence admission and start the private closer, which retains custody while leases exist."""
         with cancel.publications:
             if self._close_deadline is None:
                 now = time.monotonic()
@@ -367,6 +392,12 @@ class Storage:
                 for pool in (self.read_pool, self.write_pool):
                     pool.fence(self._close_deadline)
                 _thread.start_new_thread(self._finish_close, (run_id,))
+
+    def close(self, run_id: str | None = None) -> None:
+        """Start closure once and wait for its outcome within the storage teardown budget."""
+        self.start_close(run_id)
+        with cancel.publications:
+            assert self._close_deadline is not None
             while not self._close_done.is_set():
                 if not cancel.wait_due(cancel.publications, self._close_deadline):
                     self._abandon()

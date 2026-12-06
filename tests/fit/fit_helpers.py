@@ -17,9 +17,11 @@ from curation.storage import Storage, StorageSettings
 def fit_values(**overrides: Any) -> dict[str, Any]:
     """The blocks `FitSettings.from_values` reads; `overrides` maps dotted keys to values."""
     values: dict[str, Any] = {
+        "runtime": {"teardown_timeout_s": 5, "cpu_workers": 2},
         "decision": {"recall_target": 0.9, "review_budget_fraction": 0.2},
         "ground_truth": {"intervals": {"method": "wilson", "confidence": 0.95}, "min_items_per_class": 5},
         "fit": {
+            "timeout_s": 60,
             "dup_merge_precision_min": 0.9,
             # T-FFBUDGET: the fits' own budgets, at the value the old shared `review_budget_fraction` had here
             "false_flag_budget": {"possible_dup_band": 0.2, "folder_health": 0.2},

@@ -24,22 +24,28 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import math
 import os
 import shutil
 import stat
+import sys
+import tempfile
+import warnings
 import xml.etree.ElementTree as ET
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+import curation
 from curation.fspath import is_nested, is_under, resolve
+from curation.review.process import EXIT, TIMEOUT, run_child
 
 from .config import FolderModeSettings, v_int, v_relative, v_text
 from .errors import GroundTruthConfigError
@@ -72,6 +78,8 @@ class VocImportSettings:
     multi_label_fraction: float
     seed: int
     workers: int
+    timeout_s: float
+    teardown_timeout_s: float
     text_name: str  # the concept text file name: the first of `input.folder_mode.concept_text.names`
     text_encoding: str
     separator: str
@@ -100,6 +108,7 @@ class VocImportSettings:
             "multi_label_fraction",
             "seed",
             "workers",
+            "timeout_s",
         )
         extra = sorted(set(block) - set(keys))
         if extra:
@@ -126,6 +135,11 @@ class VocImportSettings:
             raise GroundTruthConfigError(
                 "input.folder_mode.concept_text.names is empty: no concept file name to write"
             )
+        timeout = _positive_seconds(block["timeout_s"], f"{p}.timeout_s")
+        runtime = values.get("runtime")
+        if not isinstance(runtime, Mapping):
+            raise GroundTruthConfigError("runtime.teardown_timeout_s: missing")
+        teardown = _positive_seconds(runtime.get("teardown_timeout_s"), "runtime.teardown_timeout_s")
         return cls(
             source_root=v_text(block["source_root"], f"{p}.source_root"),
             target_root=v_text(block["target_root"], f"{p}.target_root"),
@@ -141,6 +155,8 @@ class VocImportSettings:
             multi_label_fraction=float(fraction),
             seed=v_int(0)(block["seed"], f"{p}.seed"),
             workers=v_int(1)(block["workers"], f"{p}.workers"),
+            timeout_s=timeout,
+            teardown_timeout_s=teardown,
             text_name=folder_mode.text_names[0],
             text_encoding=folder_mode.text_encoding,
             separator=folder_mode.separator,
@@ -153,6 +169,18 @@ class VocImportSettings:
 
         values = thaw(config.values)
         return cls.from_values(values, FolderModeSettings.from_values(values["input"]["folder_mode"]))
+
+
+def _positive_seconds(value: Any, path: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise GroundTruthConfigError(f"{path}: expected a finite positive number")
+    try:
+        seconds = float(value)
+    except OverflowError:
+        raise GroundTruthConfigError(f"{path}: expected a finite positive number") from None
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise GroundTruthConfigError(f"{path}: expected a finite positive number")
+    return seconds
 
 
 def protected_roots(values: Mapping[str, Any]) -> tuple[tuple[str, str], ...]:
@@ -468,6 +496,85 @@ def _safe_destination(path: Path, target: Path) -> None:
 
 
 def import_voc(s: VocImportSettings, project_root: Path) -> dict[str, Any]:
+    """Run the importer in a supervised process that owns all output writes."""
+    root = project_root.resolve(strict=True)
+    scratch_root = root / ".tmp"
+    if scratch_root.is_symlink():
+        raise GroundTruthConfigError("VOC scratch is a link")
+    scratch_root.mkdir(exist_ok=True)
+    if not scratch_root.resolve().is_relative_to(root):
+        raise GroundTruthConfigError("VOC scratch escapes project root")
+    scratch = Path(tempfile.mkdtemp(prefix="voc-", dir=scratch_root))
+    gone = False
+    try:
+        config_file = scratch / "settings.json"
+        config_file.write_text(json.dumps(asdict(s)), encoding="utf-8")
+        assert curation.__file__ is not None
+        env = os.environ.copy()
+        import_root = str(Path(curation.__file__).resolve().parent.parent)
+        env["PYTHONPATH"] = os.pathsep.join(filter(None, (import_root, env.get("PYTHONPATH", ""))))
+        result = run_child(
+            [
+                sys.executable,
+                "-P",
+                "-c",
+                "from curation.ground_truth.voc_import import _child_main; _child_main()",
+                str(root),
+                str(config_file),
+            ],
+            cwd=root,
+            env=env,
+            stdin_file=None,
+            stdout_file=scratch / "out",
+            stderr_file=scratch / "err",
+            timeout_s=s.timeout_s,
+            kill_wait_s=s.teardown_timeout_s,
+            max_capture_bytes=65536,  # protocol-bound: maximum child response
+        )
+        gone = result.gone
+        if not gone:
+            raise RuntimeError("VOC import left a child process running; do not resume until it is stopped")
+        if result.outcome == TIMEOUT:
+            raise TimeoutError("VOC import timed out; output may be incomplete")
+        if result.outcome != EXIT or result.returncode != 0 or result.stdout_truncated:
+            raise RuntimeError(
+                f"VOC import child failed: {result.error or result.stderr.decode('utf-8', 'replace')}"
+            )
+        response = json.loads(result.stdout)
+        if "error" in response:
+            error_type = {"GroundTruthConfigError": GroundTruthConfigError, "OSError": OSError}.get(
+                response["type"], RuntimeError
+            )
+            raise error_type(response["error"])
+        report: dict[str, Any] = response["report"]
+        report["labels"] = {int(key): value for key, value in report["labels"].items()}
+        if not report["resumed"]:
+            sidecar = resolve(root / s.labels_file)
+            if not is_under(sidecar, root):
+                raise GroundTruthConfigError("VOC labels file escapes project root")
+            os.replace(sidecar.with_name(sidecar.name + ".part"), sidecar)
+        return report
+    finally:
+        if gone:
+            try:
+                shutil.rmtree(scratch)
+            except OSError as exc:
+                warnings.warn(f"VOC scratch cleanup failed: {scratch}: {exc}", stacklevel=2)
+
+
+def _child_main() -> None:
+    try:
+        root, path = Path(sys.argv[1]), Path(sys.argv[2])
+        values = json.loads(path.read_text(encoding="utf-8"))
+        values["protected"] = tuple(tuple(item) for item in values["protected"])
+        report = _import_voc(VocImportSettings(**values), root)
+        response: dict[str, Any] = {"report": report}
+    except Exception as exc:
+        response = {"type": type(exc).__name__, "error": str(exc)}
+    print(json.dumps(response, ensure_ascii=False))
+
+
+def _import_voc(s: VocImportSettings, project_root: Path) -> dict[str, Any]:
     """Run the import; returns a plain report. Reads `source_root` only; writes `target_root` and `labels_file`."""
     root = resolve(project_root)
     source, target = resolve(root / s.source_root), resolve(root / s.target_root)
@@ -590,7 +697,6 @@ def import_voc(s: VocImportSettings, project_root: Path) -> dict[str, Any]:
         sidecar.parent.mkdir(parents=True, exist_ok=True)
         part = sidecar_part
         part.write_bytes(buf.getvalue())
-        os.replace(part, sidecar)
     multi = {
         c: sum(1 for i in ids if sum(1 for t in selection.folders if labels[i].get(t) == LABEL_PRESENT) >= 2)
         for c, ids in selection.folders.items()

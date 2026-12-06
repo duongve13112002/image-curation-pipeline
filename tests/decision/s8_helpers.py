@@ -7,7 +7,9 @@ from __future__ import annotations
 import copy
 import io
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import AbstractContextManager, nullcontext
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +20,7 @@ from curation.decision import DecisionSettings, ShardData, ShardRef
 from curation.decision.inputs import SourceRelations
 from curation.profile.enums import DOUBT_KINDS
 from curation.router.tables import ROUTING_SCHEMA
+from curation.storage import Storage
 from curation.vlm.stage import call_id_of
 
 # `probe_values` lives in tests/stages: tests/decision/conftest.py puts it on sys.path, but importers in other trees
@@ -45,6 +48,7 @@ def set_in(data: dict[str, Any], dotted: str, value: Any) -> dict[str, Any]:
 def values() -> dict[str, Any]:
     """A profile fragment holding every key `DecisionSettings` and `ReviewSettings` read (test-only values)."""
     return {
+        "runtime": {"teardown_timeout_s": 5},
         "decision": {
             "vlm_present_p_min": 0.8,
             "vlm_absent_p_max": 0.2,
@@ -56,7 +60,7 @@ def values() -> dict[str, Any]:
             "uncertain_action": {k: "review" for k in DOUBT_KINDS},
             "reject_min_judges": 2,  # decision 375: the floor; the override tests raise it
             "user_reject_final": True,  # decision 387: the profile example value; the key-off tests set false
-            "run": {"workers": 2, "cluster_index_max_bytes": 1000000},
+            "run": {"workers": 2, "cluster_index_max_bytes": 1000000, "timeout_s": 60},
             "probe": decision_probe_values(),  # T-032: inert
         },
         "router": {
@@ -93,7 +97,7 @@ def values() -> dict[str, Any]:
             "monitor_sample_max": 3,  # test-only values
             "monitor_sample_seed": 11,
             "audit": {"enabled": False, "per_reason_max": 2, "seed": 5, "prompt_id": "review_audit_v0"},
-            "run": {"workers": 2, "read_ahead_batches": 1},
+            "run": {"workers": 2, "read_ahead_batches": 1, "timeout_s": 60},
             "verdict_schema": "agent_review.v0",
             "user_path": {"folder": "user"},
         },
@@ -219,11 +223,22 @@ def jpeg(color: tuple[int, int, int] = (200, 30, 30), size: tuple[int, int] = (4
 
 
 # ---- the labelled double ----------------------------------------------------------------------------------------
+def _read_mem_shard(data: Mapping[str, ShardData], ref: ShardRef) -> ShardData:
+    return copy.deepcopy(data[ref.shard_id])
+
+
+def _mem_shard_reader(
+    data: Mapping[str, ShardData],
+) -> AbstractContextManager[Callable[[ShardRef], ShardData]]:
+    return nullcontext(partial(_read_mem_shard, data))
+
+
 class MemInputs:
     """TEST DOUBLE of `DecisionInputs`: plain tables. `digest` stands for the committed attempts every table comes from;
     a test changes it to model an earlier stage that was rerun."""
 
     def __init__(self) -> None:
+        self.store: Storage | None = None
         self.digest = "g1"
         self.refs: list[ShardRef] = []
         self.data: dict[str, ShardData] = {}
@@ -244,6 +259,9 @@ class MemInputs:
         self.refs.append(ShardRef(source, name, "att-" + name))
         self.data[name] = ShardData(files, {f["content_id"]: f for f in features})
 
+    def lease(self) -> AbstractContextManager[None]:
+        return nullcontext() if self.store is None else self.store.lease()
+
     def global_digest(self) -> str:
         return self.digest
 
@@ -253,6 +271,9 @@ class MemInputs:
     def shard(self, ref: ShardRef) -> ShardData:
         self.shard_reads += 1
         return copy.deepcopy(self.data[ref.shard_id])
+
+    def worker_shard_reader(self) -> Callable[[], AbstractContextManager[Callable[[ShardRef], ShardData]]]:
+        return partial(_mem_shard_reader, self.data)
 
     def flags(self) -> pa.Table:
         cols = ("content_id", "flag", "filter", "level", "action", "signal_value")

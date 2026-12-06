@@ -31,11 +31,14 @@ on candidate rows, and capped below the own-population dev present cut (computed
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
 from typing import Any
 
 import numpy as np
+
+from curation.bounded_pool import PoolDeadline
 
 from .cal_cuts import Point, RecallCut, precision_cut, recall_cut, recall_result, small_reason
 from .cal_settings import NULLABLE, CalSettings
@@ -334,7 +337,13 @@ def _points(rows: Sequence[PairRow], p: np.ndarray, split: str, role: str | None
 
 
 def fit_router(
-    s: CalSettings, pairs: Sequence[PairRow], info: Mapping[str, Any], cv: CvSettings | None = None
+    s: CalSettings,
+    pairs: Sequence[PairRow],
+    info: Mapping[str, Any],
+    cv: CvSettings | None = None,
+    *,
+    parent: PoolDeadline | None = None,
+    lease: Callable[[], AbstractContextManager[None]] | None = None,
 ) -> list[FitResult]:
     """The five results of the router shard. `info["embedding_model_id"]` names the model S3 scored with. `cv` (T-FITCV)
     names the confirmation scope and the replicated-row rule; `None` is the defaults: every row, confirmed on `test`."""
@@ -347,7 +356,7 @@ def fit_router(
             raise FitError(REFERENCE_PHASE2.format(what="fit.cv.confirm_scope `folds`"))
         from .cv import fit_router_folds  # imported here: cv.py builds on this module's helpers
 
-        results = fit_router_folds(s, pairs, info, cv)
+        results = fit_router_folds(s, pairs, info, cv, parent=parent, lease=lease)
     else:
         results = _fit_router_split(s, [r for r in pairs if r.head != REFERENCE_HEAD], info)
     results = keep_bands_ordered(s, results)

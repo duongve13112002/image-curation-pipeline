@@ -13,6 +13,9 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from curation.decode.settings import detect_cpu_workers
+from curation.profile.waits import local_interval
+
 from .errors import FitConfigError
 from .intervals import METHODS
 from .label_sources import LabelSources
@@ -46,6 +49,17 @@ def _get(block: Mapping[str, Any], path: str, key: str) -> Any:
             f"is still the sentinel {getattr(value, 'name', '?')!r}; the fit mode needs a value here (set it in the profile)",
         )
     return value
+
+
+def pool_limits(values: Mapping[str, Any]) -> tuple[float, float]:
+    fit = _block(values, "", "fit")
+    runtime = _block(values, "", "runtime")
+    return (
+        local_interval(_get(fit, "fit", "timeout_s"), "fit.timeout_s", FitConfigError),
+        local_interval(
+            _get(runtime, "runtime", "teardown_timeout_s"), "runtime.teardown_timeout_s", FitConfigError
+        ),
+    )
 
 
 def _is_number(value: Any) -> bool:
@@ -107,6 +121,9 @@ class CutSettings:
 
 @dataclass(frozen=True)
 class FitSettings:
+    workers: int
+    timeout_s: float
+    teardown_timeout_s: float
     recall_target: float
     # decision 291's doubt rate (S8, S9): read only for the evidence header text, never by a fit and not in `view()`
     review_budget_fraction: float
@@ -158,7 +175,17 @@ class FitSettings:
                 _number(block, where, "start", lambda v: v >= lo and (lo > 0 or v > 0), f"a number >= {lo}"),
             )
 
+        timeout_s, teardown_timeout_s = pool_limits(values)
+        runtime = _block(values, "", "runtime")
+        workers = (
+            detect_cpu_workers()
+            if runtime.get("cpu_workers") == "auto"
+            else _int(runtime, "runtime", "cpu_workers", 1)
+        )
         return cls(
+            workers=workers,
+            timeout_s=timeout_s,
+            teardown_timeout_s=teardown_timeout_s,
             label_sources=LabelSources.from_values(values),
             operating_points=read_operating_points(values),
             recall_target=_number(

@@ -12,7 +12,7 @@ from typing import Any
 import numpy as np
 import pytest
 from cal_helpers import cal_settings, cal_values, router_world
-from cv_helpers import cv_settings, fit_settings_for_cv, grouped_world
+from cv_helpers import SerialPool, cv_settings, fit_settings_for_cv, grouped_world
 from test_fit_merge import _fit, _loaded
 
 from curation.fit import cv as cv_module
@@ -277,6 +277,7 @@ def test_the_folds_scope_hands_each_fold_its_own_present_result_to_absent(
         return real(s, concept, p, present)
 
     monkeypatch.setattr(cv_module, "_absent", spy)
+    monkeypatch.setattr(cv_module, "ProcessPool", SerialPool)
     s = fit_settings_for_cv(**{"fit.calibration.ece_max": 1.0})
     fit_router_folds(s, grouped_world(), INFO, cv_settings(3, 2))
     assert seen and all(r.name == NAMES[1] for r in seen)
@@ -390,6 +391,7 @@ def test_the_folds_scope_caps_every_fold_by_the_held_present_cut(monkeypatch: py
         return got
 
     monkeypatch.setattr(router_module, "absent_cuts", spy)
+    monkeypatch.setattr(cv_module, "ProcessPool", SerialPool)
     held = 0.1
     s = fit_settings_for_cv(**{"fit.calibration.ece_max": 1.0, HELD: held})
     fit_router_folds(s, grouped_world(), INFO, cv_settings(3, 2))

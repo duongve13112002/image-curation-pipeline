@@ -1976,10 +1976,11 @@
         "run": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["workers", "read_ahead_batches"],
+          "required": ["workers", "read_ahead_batches", "timeout_s"],
           "properties": {
             "workers": {"type": "integer", "minimum": 1},
-            "read_ahead_batches": {"type": "integer", "minimum": 0}
+            "read_ahead_batches": {"type": "integer", "minimum": 0},
+            "timeout_s": {"type": "number", "exclusiveMinimum": 0}
           }
         },
         "agents": {
@@ -2129,10 +2130,11 @@
         "run": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["workers", "cluster_index_max_bytes"],
+          "required": ["workers", "cluster_index_max_bytes", "timeout_s"],
           "properties": {
             "workers": {"type": "integer", "minimum": 1},
-            "cluster_index_max_bytes": {"type": "integer", "minimum": 1}
+            "cluster_index_max_bytes": {"type": "integer", "minimum": 1},
+            "timeout_s": {"type": "number", "exclusiveMinimum": 0}
           }
         }
       }
@@ -2142,6 +2144,7 @@
       "additionalProperties": false,
       "required": [
         "vlm_label_exclusions",
+        "timeout_s",
         "dup_merge_precision_min",
         "false_flag_budget",
         "probe_confirm",
@@ -2201,6 +2204,7 @@
           },
           "minItems": 1
         },
+        "timeout_s": {"type": "number", "exclusiveMinimum": 0},
         "dup_merge_precision_min": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
         "false_flag_budget": {
           "type": "object",
@@ -2637,7 +2641,8 @@
             "images_per_class",
             "multi_label_fraction",
             "seed",
-            "workers"
+            "workers",
+            "timeout_s"
           ],
           "properties": {
             "source_root": {"type": "string", "minLength": 1, "x-curation-kind": "project_dir"},
@@ -2653,7 +2658,8 @@
             "images_per_class": {"type": "integer", "minimum": 1},
             "multi_label_fraction": {"type": "number", "minimum": 0, "maximum": 1},
             "seed": {"type": "integer", "minimum": 0},
-            "workers": {"type": "integer", "minimum": 1}
+            "workers": {"type": "integer", "minimum": 1},
+            "timeout_s": {"type": "number", "exclusiveMinimum": 0}
           }
         },
         "gold_source": {

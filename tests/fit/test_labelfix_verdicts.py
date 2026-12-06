@@ -7,7 +7,9 @@ from __future__ import annotations
 import dataclasses
 import json
 from collections import Counter
+from contextlib import nullcontext
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -598,19 +600,17 @@ def test_the_label_source_and_the_table_report_enter_the_router_digest_only_when
 
     seen: list[tuple[str, Any]] = []
 
-    def fake(
-        store: Any, view: Any, name: str, digest: Any, compute: Any, info: Any
-    ) -> tuple[list[Any], bool]:
+    def fake(store: Any, view: Any, name: str, digest: Any, info: Any) -> list[Any]:
         seen.append((name, digest))
-        return [], False
+        return []
 
-    monkeypatch.setattr(fit_run, "_experiment", fake)
+    monkeypatch.setattr(fit_run, "_plan_experiment", fake)
     s, pairs = cal_settings(vlm=False), grouped_world()
 
     def digests(rows: list[PairRow], extra: dict[str, Any]) -> dict[str, Any]:
         seen.clear()
         inputs = FitInputs(None, None, None, {**INFO, **extra}, cal=CalData(pairs=rows, info={}))
-        run_experiments(None, fit_settings(), inputs, cal_settings=s)
+        run_experiments(SimpleNamespace(lease=nullcontext), fit_settings(), inputs, cal_settings=s)
         return dict(seen)
 
     base = digests(pairs, {})

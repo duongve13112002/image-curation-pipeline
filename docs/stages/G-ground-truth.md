@@ -97,6 +97,8 @@ This table is the one owner of the per-key tests (the test plan and the implemen
 
 ## VOC-style import and the label sidecar (T-CANDEXT)
 
+`ground_truth.voc_import.timeout_s` bounds the supervised import; `runtime.teardown_timeout_s` bounds termination of its child process tree. A timeout reports incomplete output and the sidecar is published only after the import finishes.
+
 Folder mode puts an image in one folder and gives it that folder's keywords only, so a multi-label set cannot be represented: the candidate `sofa` of a `cat` image would count absent by construction. Two optional pieces fix that without touching any other scenario.
 
 - **Sidecar** `ground_truth.gold_labels.file` (project-relative Parquet, shape in [contracts](../../contracts/README.md)): per image and tag, 1 present, -1 absent, 0 unknown. The builder adds 1 to `known_present_tags` and 0 to `unknown_tags` (a tag known present is never also unknown; `expected_tags` do not move), -1 changes nothing. 0 is never a negative (R-007). Refused before any write: a missing, oversized or malformed file, a path outside the project, an image that is not in the gold set, a tag that is no keyword of any gold folder, an own-folder keyword marked unknown. The file's SHA-256 enters the scenario stage hash only when the key is set, so every scenario built without it keeps its id and hash.

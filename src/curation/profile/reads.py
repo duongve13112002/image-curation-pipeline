@@ -348,6 +348,7 @@ READ_RULES: tuple[ReadRule, ...] = (
     ),  # the audit prompt of the runner; recorded in every audit verdict
     ReadRule("review.run.workers", ("RX",)),
     ReadRule("review.run.read_ahead_batches", ("RX",)),  # T-RESOPT-CONCEPTS: export thumbnail read-ahead
+    ReadRule("review.run.timeout_s", ("RX",)),
     ReadRule("review.agents.prompt_id", ("RV",)),  # the S8 prompt; the silver judge has its own
     ReadRule("review.agents.work_dir", ("RV", "SJ", "KJ")),
     ReadRule("review.agents.max_capture_bytes", ("RV", "SJ", "KJ")),
@@ -368,6 +369,7 @@ READ_RULES: tuple[ReadRule, ...] = (
     ),  # decision 375: a review reject needs this many independent judges
     ReadRule("decision.user_reject_final", ("S8",)),  # decision 387: the user's own review reject is final
     ReadRule("decision.run.workers", ("S8",)),
+    ReadRule("decision.run.timeout_s", ("S8",)),
     ReadRule("decision.run.cluster_index_max_bytes", ("S8",)),
     ReadRule("decision.uncertain_action.**", ("S8",)),  # T-NOREVIEW (decision 291)
     # T-032 (decision 461): uses B and C; a `fit_from_gt` sentinel is inert, so `decide` tolerates it
@@ -673,6 +675,10 @@ def _hash_leaves(values: Mapping[str, Any]) -> Iterator[tuple[str, Any]]:
 UNHASHED_RESOURCES = ("gpu_pass.cpu_head_workers",)
 
 UNHASHED_CLOCKS = (
+    "decision.run.timeout_s",  # Pool waits leave completed shards eligible for resume.
+    "fit.timeout_s",
+    "review.run.timeout_s",  # The export deadline does not change a completed batch.
+    "ground_truth.voc_import.timeout_s",  # Import deadline does not change completed output bytes.
     "runtime.teardown_timeout_s",
     "apply.teardown_timeout_s",  # T-APPLYSTOP: bounds a stop of the apply script; changes no file it writes
     "apply.spool_unlink_timeout_s",  # Spool cleanup timing does not change artifacts.

@@ -13,6 +13,7 @@ from curation.components import component_problem
 from curation.decision.errors import DecisionConfigError
 from curation.decision.settings import block_at, fraction_at, int_at, is_int, text_at, value_at
 from curation.profile.enums import USER_REVIEW_FOLDER_PATTERN
+from curation.profile.waits import local_interval
 from curation.review_paths import is_review_artifact_stem
 
 FORMATS = ("png", "jpeg")  # protocol-bound: contact sheet encodings (Pillow format names, lower case)
@@ -32,6 +33,8 @@ class ReviewSettings:
     cross_family_fraction: float
     cross_family_seed: int
     workers: int
+    timeout_s: float
+    teardown_timeout_s: float
     # T-RESOPT-CONCEPTS (decision 296): batches whose thumbnail reads start while the current batch renders (0: none)
     read_ahead_batches: int
     verdict_schema: str
@@ -81,6 +84,7 @@ class ReviewSettings:
             raise DecisionConfigError(f"{where}.background_rgb must be three integers 0 to 255, got {rgb!r}")
         seed = int_at(review, "review", "cross_family_seed", 0)
         run = block_at(review, "review.run", name="run")
+        runtime = block_at(values, "runtime")
         audit = block_at(review, "review.audit", name="audit")
         user_path = block_at(review, "review.user_path", name="user_path")
         user_folder = text_at(user_path, "review.user_path", "folder")
@@ -108,6 +112,14 @@ class ReviewSettings:
             cross_family_fraction=fraction_at(review, "review", "cross_family_check_fraction"),
             cross_family_seed=seed,
             workers=int_at(run, "review.run", "workers", 1),
+            timeout_s=local_interval(
+                value_at(run, "review.run", "timeout_s"), "review.run.timeout_s", DecisionConfigError
+            ),
+            teardown_timeout_s=local_interval(
+                value_at(runtime, "runtime", "teardown_timeout_s"),
+                "runtime.teardown_timeout_s",
+                DecisionConfigError,
+            ),
             read_ahead_batches=int_at(run, "review.run", "read_ahead_batches", 0),
             verdict_schema=text_at(review, "review", "verdict_schema"),
             user_folder=user_folder,

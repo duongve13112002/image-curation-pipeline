@@ -102,14 +102,60 @@ def block(**over: Any) -> dict[str, Any]:
         "multi_label_fraction": 0.4,
         "seed": 1,
         "workers": 2,
+        "timeout_s": 60,
     }
     return {**base, **over}
 
 
 def settings(**over: Any) -> VocImportSettings:
     return VocImportSettings.from_values(
-        {"ground_truth": {"voc_import": block(**over)}}, FolderModeSettings.from_values(folder_mode_values())
+        {"runtime": {"teardown_timeout_s": 5}, "ground_truth": {"voc_import": block(**over)}},
+        FolderModeSettings.from_values(folder_mode_values()),
     )
+
+
+def test_voc_timeout_override_and_missing_refused() -> None:
+    assert settings(timeout_s=0.02).timeout_s == 0.02
+    partial = block()
+    del partial["timeout_s"]
+    with pytest.raises(GroundTruthConfigError, match="timeout_s.*missing"):
+        VocImportSettings.from_values(
+            {"runtime": {"teardown_timeout_s": 5}, "ground_truth": {"voc_import": partial}},
+            FolderModeSettings.from_values(folder_mode_values()),
+        )
+    for value in (0, -1, float("inf"), True):
+        with pytest.raises(GroundTruthConfigError, match="timeout_s"):
+            settings(timeout_s=value)
+
+
+def test_voc_teardown_timeout_override_and_missing_refused() -> None:
+    values: dict[str, Any] = {"runtime": {"teardown_timeout_s": 2.5}, "ground_truth": {"voc_import": block()}}
+    fm = FolderModeSettings.from_values(folder_mode_values())
+    assert VocImportSettings.from_values(values, fm).teardown_timeout_s == 2.5
+    del values["runtime"]["teardown_timeout_s"]
+    with pytest.raises(GroundTruthConfigError, match="runtime.teardown_timeout_s"):
+        VocImportSettings.from_values(values, fm)
+
+
+def test_voc_supervised_child_timeout_leaves_no_completion_marker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+    import time
+
+    import curation.ground_truth.voc_import as module
+    from curation.review.process import run_child as real_run_child
+
+    def stuck_child(_argv: Any, **kwargs: Any) -> Any:
+        # Labelled double: a worker that never returns during the configured budget.
+        return real_run_child([sys.executable, "-c", "import time; time.sleep(60)"], **kwargs)
+
+    monkeypatch.setattr(module, "run_child", stuck_child)
+    started = time.monotonic()
+    with pytest.raises(TimeoutError, match="VOC import timed out"):
+        import_voc(settings(timeout_s=0.2), tmp_path)
+    assert time.monotonic() - started < 5
+    assert not (tmp_path / "out" / "labels.parquet").exists()
 
 
 @pytest.mark.parametrize("huge", [10**400, -(10**400)])
@@ -413,6 +459,7 @@ def guarded(**over: Any) -> VocImportSettings:
     return VocImportSettings.from_values(
         {
             "ground_truth": {"voc_import": block(**over), "gold_source": {"root": "dataset/real"}},
+            "runtime": {"teardown_timeout_s": 5},
             "input": {"sources": [{"root": "crawl"}, {"root": 7}]},
         },
         FolderModeSettings.from_values(folder_mode_values()),

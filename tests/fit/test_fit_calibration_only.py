@@ -6,7 +6,9 @@ The stage rows are labelled doubles (no stage ran), as in test_fit_inputs.py.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -26,7 +28,7 @@ from curation.ground_truth import LoadedScenario
 from fit_helpers import fit_file, fit_label, fit_open_store
 from fit_helpers import fit_settings as base_settings
 
-NO_STORE: Any = None  # the refusals and the captured experiments never touch the store
+NO_STORE: Any = SimpleNamespace(lease=nullcontext)  # labelled snapshot-lease double
 
 
 class NoConfig:
@@ -36,13 +38,11 @@ class NoConfig:
 def capture(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, Any, Any]]:
     seen: list[tuple[str, Any, Any]] = []
 
-    def fake(
-        store: Any, view: Any, name: str, digest: Any, compute: Any, info: Any
-    ) -> tuple[list[FitResult], bool]:
+    def fake(store: Any, view: Any, name: str, digest: Any, info: Any) -> list[FitResult]:
         seen.append((name, view, digest))
-        return [], False
+        return []
 
-    monkeypatch.setattr(fit_run, "_experiment", fake)
+    monkeypatch.setattr(fit_run, "_plan_experiment", fake)
     return seen
 
 

@@ -1,6 +1,6 @@
 """Stage S8 `decisions` (docs/stages/S8-policy.md): one outcome per occurrence, a pure function of the stored tables and the
 profile (R-002). One shard per decode shard (decision 92: one writer per shard, no process-local lock; two nodes that race
-commit two attempts and the state file decides which one is current). Shards run in parallel on a thread pool.
+commit two attempts and the state file decides which one is current). Spawned workers read and decide in parallel.
 
 A shard's input digest binds the decode shard, the `flags` and `dedup_rep` commits (so a moved representative makes every
 shard stale, hazard 3), the routing index, every committed `vlm_calls` chunk, the S3 concepts, the tree's relations and the
@@ -13,18 +13,20 @@ from __future__ import annotations
 import json
 import sys
 from collections import Counter
-from collections.abc import Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa
 
+from curation.bounded_pool import PoolDeadline, ProcessPool, ordered_results
 from curation.storage import ShardState, Storage, shard_id_for
 
 from .bind import TreeRelations, bind_flags, bind_routes
 from .errors import DecisionInputError, DecisionNotRun
-from .inputs import DecisionInputs, ShardData, ShardRef, digest_parts
+from .inputs import DecisionInputs, ReplayDecisionInputs, ShardData, ShardRef, digest_parts
 from .policy import (
     KEEP,
     NO_MATCH,
@@ -434,9 +436,39 @@ def bound_context(
     return ctx, built, ""
 
 
+_DecisionWorker = tuple[Callable[[ShardRef], ShardData], _Ctx]
+_Decide = Callable[[ShardData, str, _Ctx], tuple[pa.Table, pa.Table, dict[str, int]]]
+
+
+@contextmanager
+def _decision_worker(
+    reader: Callable[[], AbstractContextManager[Callable[[ShardRef], ShardData]]], ctx: _Ctx
+) -> Iterator[_DecisionWorker]:
+    with reader() as read:
+        yield read, ctx
+
+
+def _decide_ref(
+    worker: _DecisionWorker, ref: ShardRef, decide_one: _Decide
+) -> tuple[pa.Table, pa.Table, dict[str, int]]:
+    read, ctx = worker
+    return decide_one(read(ref), ref.source_id, ctx)
+
+
+def _replay_ref(
+    worker: _DecisionWorker, ref: ShardRef, probes: Mapping[str, DecisionProbe | None], decide_one: _Decide
+) -> dict[str, pa.Table]:
+    read, ctx = worker
+    data = read(ref)
+    return {
+        name: decide_one(data, ref.source_id, replace(ctx, policy=replace(ctx.policy, probe=probe)))[0]
+        for name, probe in probes.items()
+    }
+
+
 def replay_decisions(
     settings: DecisionSettings,
-    inputs: DecisionInputs,
+    inputs: ReplayDecisionInputs,
     probes: Mapping[str, DecisionProbe | None],
     *,
     run_id: str = "replay",
@@ -448,24 +480,24 @@ def replay_decisions(
     ctx, _, refused = bound_context(settings, inputs, run_id)
     if ctx is None:
         raise DecisionNotRun(refused)
-    try:
+    with ExitStack() as resources:
+        resources.callback(ctx.clusters.close)
+        resources.enter_context(inputs.lease())
         refs = inputs.shards()
-        variants = {name: replace(ctx, policy=replace(ctx.policy, probe=p)) for name, p in probes.items()}
-
-        def one(ref: ShardRef) -> dict[str, pa.Table]:
-            data = inputs.shard(ref)
-            return {name: decide_shard(data, ref.source_id, c)[0] for name, c in variants.items()}
-
-        parts: dict[str, list[pa.Table]] = {name: [] for name in variants}
-        with ThreadPoolExecutor(max_workers=max(1, min(settings.workers, len(refs) or 1))) as pool:
-            for res in pool.map(one, refs):
-                for name, t in res.items():
-                    parts[name].append(t)
+        stage = "S8 decision replay"
+        clock = PoolDeadline.start(settings.timeout_s, settings.teardown_timeout_s)
+        workers = max(1, min(settings.workers, len(refs)))
+        parts: dict[str, list[pa.Table]] = {name: [] for name in probes}
+        with ProcessPool(
+            stage, clock, workers, partial(_decision_worker, inputs.worker_shard_reader(), ctx)
+        ) as pool:
+            jobs = ((ref.shard_id, _replay_ref, (ref, dict(probes), decide_shard)) for ref in refs)
+            for res in ordered_results(pool, workers, jobs):
+                for name, table in res.items():
+                    parts[name].append(table)
         return {
             name: pa.concat_tables(ts) if ts else table_of(DECISIONS_SCHEMA, []) for name, ts in parts.items()
         }
-    finally:
-        ctx.clusters.close()
 
 
 def run_decisions(
@@ -499,23 +531,27 @@ def run_decisions(
         if bound is None:
             return DecideSummary("not_run", refused)
         ctx, binding = bound, bound.binding
+        stage = "S8 decisions"
+        clock = PoolDeadline.start(settings.timeout_s, settings.teardown_timeout_s)
 
-        def one(item: tuple[ShardRef, str, str, ShardResult | None]) -> ShardResult:
-            ref, shard, digest, _ = item
-            decisions, queue, counts = decide_shard(inputs.shard(ref), ref.source_id, ctx)
-            payload = json.dumps(counts, sort_keys=True, indent=1).encode("ascii")
-            with store.shard_writer(STAGE, shard, settings.stage_hash, digest) as w:
-                w.write_parquet(DECISIONS_FILE, decisions)
-                w.write_parquet(QUEUE_FILE, queue)
-                w.write_bytes(COUNTS_FILE, payload)
-            return ShardResult(ref.shard_id, "done", counts)
-
-        try:
-            with ThreadPoolExecutor(max_workers=max(1, min(settings.workers, len(todo)))) as pool:
-                for item, res in zip(todo, pool.map(one, todo), strict=True):
-                    results[item[0].shard_id] = res
-        finally:
-            ctx.clusters.close()
+        with ExitStack() as resources:
+            resources.callback(ctx.clusters.close)
+            resources.enter_context(store.lease())
+            workers = min(settings.workers, len(todo))
+            setup = partial(_decision_worker, inputs.worker_shard_reader(), ctx)
+            with ProcessPool(stage, clock, workers, setup) as pool:
+                jobs = ((ref.shard_id, _decide_ref, (ref, decide_shard)) for ref, _, _, _ in todo)
+                for (ref, shard, digest, _), (decisions, queue, shard_counts) in zip(
+                    todo, ordered_results(pool, workers, jobs), strict=True
+                ):
+                    payload = json.dumps(shard_counts, sort_keys=True, indent=1).encode("ascii")
+                    clock.check(stage, ref.shard_id)
+                    with store.shard_writer(STAGE, shard, settings.stage_hash, digest) as w:
+                        w.write_parquet(DECISIONS_FILE, decisions)
+                        w.write_parquet(QUEUE_FILE, queue)
+                        w.write_bytes(COUNTS_FILE, payload)
+                        clock.check(stage, ref.shard_id)
+                    results[ref.shard_id] = ShardResult(ref.shard_id, "done", shard_counts)
     ordered = tuple(results[r.shard_id] for r in refs)
     counts: Counter[str] = Counter()
     for r in ordered:

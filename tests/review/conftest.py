@@ -42,3 +42,13 @@ def root(tmp_path_factory: pytest.TempPathFactory) -> Path:
     project = tmp_path_factory.mktemp("r") / "p"
     project.mkdir()
     return project
+
+
+@pytest.fixture(autouse=True)
+def synthetic_thumbnail_transport(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Route closure-based thumbnail doubles in-process. Lifecycle tests select the actual pool."""
+    from reader_double import ReaderPoolDouble
+
+    from curation.review import export
+
+    monkeypatch.setattr(export, "_reader_pool", ReaderPoolDouble)

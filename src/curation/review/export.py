@@ -25,9 +25,11 @@ import hashlib
 import io
 import json
 import re
+import time
 from collections import defaultdict, deque
-from collections.abc import Iterator, Sequence
-from concurrent.futures import Future, ThreadPoolExecutor
+from collections.abc import Callable, Iterator, Sequence
+from concurrent.futures import Future
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -36,7 +38,9 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 from PIL import Image, ImageDraw, ImageFont
 
+from curation import cancel
 from curation.agent_family import family_key
+from curation.bounded_pool import PoolDeadline, ProcessPool
 from curation.decision.errors import DecisionInputError
 from curation.decision.inputs import DecisionInputs, digest_parts
 from curation.decision.run import STALE_VERDICT, committed_shards
@@ -466,6 +470,16 @@ def _representatives(inputs: DecisionInputs, cluster_ids: set[str]) -> dict[str,
     return {r["cluster_id"]: r for r in rows}
 
 
+def _reader_pool(store: Storage, rs: ReviewSettings, clock: PoolDeadline) -> ProcessPool:
+    return ProcessPool("review export", clock, rs.workers, store.worker_reader())
+
+
+def _read_cell(
+    store: Storage, ref: tuple[str, int] | None, read: Callable[[Storage, str, int], tuple[str, bytes]]
+) -> bytes | None:
+    return None if ref is None else read(store, *ref)[1]
+
+
 def export_review(
     store: Storage,
     dsettings: DecisionSettings,
@@ -678,8 +692,10 @@ def export_review(
         flag_names[cid].append(flag)
     number = max({*held, *reserved_crosscheck_numbers(store, prefix)}, default=0)
 
-    def read(ref: tuple[str, int] | None) -> bytes | None:
-        return None if ref is None else read_thumbnail(store, ref[0], ref[1])[1]
+    def check_deadline(boundary: str) -> None:
+        cancel.check("review export")
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"review export timed out {boundary}")
 
     def emit(
         number: int,
@@ -690,6 +706,7 @@ def export_review(
     ) -> None:
         """Render and write batch `number` (its sheet, then its table: the table's existence makes the batch). An audit batch
         (rows carrying `audit`) has its own digest and no cross-family check (it measures removals, no second judge)."""
+        check_deadline(f"before rendering batch {number}")
         sheet_key = f"{prefix}/{BATCH_STEM}-{number}.{_EXT[rs.format]}"
         occs = [(r["occurrence_id"]["source_id"], r["occurrence_id"]["relative_path"]) for r in chunk]
         # decision 375: the families that already judged a second-judge item are barred from its batch
@@ -759,13 +776,14 @@ def export_review(
                     AUDIT_COLUMN: r.get(AUDIT_COLUMN),
                 }
             )
-        _put(
-            store,
-            sheet_key,
-            contact_sheet(images, rs) if labels is None else contact_sheet(images, rs, labels),
-        )
+        sheet = contact_sheet(images, rs) if labels is None else contact_sheet(images, rs, labels)
+        table = pa.Table.from_pylist(rows, schema=BATCH_SCHEMA)
+        check_deadline(f"before publishing batch {number}")
+        # Once admitted, finish the sheet/table pair so a timeout leaves a resumable batch.
+        _put(store, sheet_key, sheet)
         key = f"{prefix}/{BATCH_STEM}-{number}.parquet"  # written last: its existence makes the batch
-        _put_table(store, key, pa.Table.from_pylist(rows, schema=BATCH_SCHEMA))
+        _put_table(store, key, table)
+        check_deadline(f"after publishing batch {number}")
         report.written.append(key)
         report.items += len(chunk)
         if is_audit:
@@ -775,14 +793,26 @@ def export_review(
     # T-RESOPT-CONCEPTS (decision 296): one reader pool for the whole export; the thumbnails of the next
     # `review.run.read_ahead_batches` batches are read while the current batch renders, so at most 1 + that many
     # batches of thumbnail bytes are held. The batches, their order and their bytes do not change.
-    reads: deque[list[Future[bytes | None]]] = deque()
+    reads: deque[list[tuple[str, Future[bytes | None]]]] = deque()
     images: list[bytes | None] = []
-    pool = ThreadPoolExecutor(max_workers=rs.workers, thread_name_prefix="review-read")
-    try:
+    deadline = time.monotonic() + rs.timeout_s
+
+    def submit(ref: tuple[str, int] | None, pool: ProcessPool) -> tuple[str, Future[bytes | None]]:
+        check_deadline("before submitting a thumbnail read")
+        name = "thumbnail placeholder" if ref is None else f"thumbnail {ref[0]}:{ref[1]}"
+        return name, pool.submit(name, _read_cell, ref, read_thumbnail)
+
+    with (
+        store.lease(),
+        ExitStack() as cleanup,
+        _reader_pool(store, rs, PoolDeadline(deadline, rs.teardown_timeout_s)) as pool,
+    ):
+        cleanup.callback(reads.clear)
+        cleanup.callback(lambda: images.clear())
         for index, (start, end) in enumerate(bounds):
             for a, b in bounds[index + len(reads) : index + 1 + rs.read_ahead_batches]:
-                reads.append([pool.submit(read, r) for r in thumbs[a:b]])
-            images = [f.result() for f in reads.popleft()]
+                reads.append([submit(ref, pool) for ref in thumbs[a:b]])
+            images = pool.collect(reads.popleft())
             number += 1
             emit(number, todo[start:end], thumbs[start:end], images)
             images.clear()  # fix round 1 (RC2): this batch is gone before the next window is read
@@ -816,15 +846,10 @@ def export_review(
                         },
                     }
                 )
-            images = list(pool.map(read, cell_refs))
+            images = pool.collect([submit(ref, pool) for ref in cell_refs])
             number += 1
             emit(number, chunk, [audit_refs[i] for i in members], images, labels)
             images.clear()
-    finally:
-        # A failed export: the traceback's frames still name this list (emit, the render), so empty it in place.
-        images.clear()
-        pool.shutdown(wait=True, cancel_futures=True)  # a failed export drops the reads not started yet
-        reads.clear()  # and the reads already done, so no payload outlives the export
     if report.no_folder_concept:
         report.warnings.append(
             f"{report.no_folder_concept} folder-mode item(s) without a route have no concept row for their folder: "

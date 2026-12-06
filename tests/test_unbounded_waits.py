@@ -235,6 +235,10 @@ def test_allowlist_rows_are_complete() -> None:
         assert row["class"] in CLASSES and row["why"].strip(), row
 
 
+def test_no_unbounded_wait_defects_remain() -> None:
+    assert [row for row in _allowlist() if row["class"] == "defect"] == []
+
+
 def test_every_unbounded_wait_is_classified() -> None:
     listed = {(r["file"], r["function"], r["call"]) for r in _allowlist()}
     found = scan()

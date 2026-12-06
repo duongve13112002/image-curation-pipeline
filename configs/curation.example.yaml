@@ -734,7 +734,7 @@ review:                                  # R-034, decision 72: batches reviewed 
     per_reason_max: 25                   # items per removal reason, a review budget (example value; 0 sends none)
     seed: 0                              # decides which removed images each reason takes (example value)
     prompt_id: review_audit_v0           # prompts/review_audit_v0.md; recorded in every audit verdict
-  run: {workers: 4, read_ahead_batches: 1}   # threads that read the thumbnails; batches read while one renders, 0 = none (resource bounds, example values)
+  run: {workers: 4, read_ahead_batches: 1, timeout_s: 3600}   # thumbnail readers, read-ahead batches and export deadline (example values)
   agents:                                # T-013c, `review-run` mode: agent CLI jobs on the exported batches. EXAMPLE VALUES, live behaviour of the commands not_run (PM decision pending user review); no account, key or secret path belongs here
     prompt_id: review_batch_v0           # prompts/review_batch_v0.md; recorded in every verdict
     work_dir: .tmp/review-jobs           # local scratch of one job, inside the project (a copy of the sheet and the prompt)
@@ -807,9 +807,10 @@ decision:
   probe:                                 # T-032 uses B (flag a kept image at or below doubt_p_max: PROBE_DOUBT) and C (keep an uncertain image unflagged at or above confirm_p_min: PROBE_CONFIRMED), per S3 health class; fitted by `python -m curation.fit.probe`, inert as sentinels
     doubt_p_max: {healthy: fit_from_gt, unhealthy: fit_from_gt}
     confirm_p_min: {healthy: fit_from_gt, unhealthy: fit_from_gt}
-  run: {workers: 4, cluster_index_max_bytes: 1073741824} # worker count and maximum cluster lookup bytes (examples)
+  run: {workers: 4, cluster_index_max_bytes: 1073741824, timeout_s: 3600} # worker count, cluster lookup bytes and pool deadline (examples)
 
 fit:                                     # `fit` mode (docs/execution.md, T-022a); the recall target is decision.recall_target above
+  timeout_s: 3600                         # example deadline for the experiment pool and router folds, in seconds
   # T-FFBUDGET (decision 298): each fit's own false-flag budget, never decision.review_budget_fraction (the doubt rate). possible_dup_band: the share of contents the flagged `possible` edges send to review (dedup fit); folder_health: the share of clean folders the health gate flags (folder-health fit). Both 0.05, copied from decision.review_budget_fraction above so behaviour is unchanged (PM decision pending user review). silver (T-SILVERKEY, decision 313): the share of valid gold pairs whose two answer orders may differ on the concept in the silver teacher's gold check; 0.05 given by the PM
   false_flag_budget: {possible_dup_band: 0.05, folder_health: 0.05, silver: 0.05, probe_doubt: 0.05}   # probe_doubt (T-032): share of present images use B may flag PROBE_DOUBT (a user budget like the others, PM decision pending user review)
   probe_confirm: {rule: precision}      # T-032 Part 3: precision (legacy C fit of curation.fit.probe; leaves every hash) | false_clear (curation.fit.probe_confirm on the population C acts on)
@@ -951,7 +952,7 @@ ground_truth:                            # G, R-007; keys and validation: docs/s
       folders_fraction: 0.2             # share of the remaining folders the free_style_mix step flattens
   # T-CANDEXT (both optional; paths are project-relative, so they name no real file in this example):
   #   gold_labels: {file: data/datasets/voc2012/labels.parquet}   # Parquet (relative_path, tag, label): 1 present, -1 absent, 0 unknown; 1 joins known_present_tags, 0 unknown_tags (never a negative), -1 changes nothing; its SHA-256 enters the scenario stage hash only when set
-  #   voc_import: {source_root: data/datasets/voc2012/extract, target_root: data/datasets/voc2012/gold, labels_file: data/datasets/voc2012/labels.parquet, images_dir: JPEGImages, annotations_dir: Annotations, image_sets_dir: ImageSets/Main, image_set: trainval, image_suffix: .jpg, label_source: class_files, classes: 20, images_per_class: 150, multi_label_fraction: 0.5, seed: 0, workers: 4}   # `python -m curation.ground_truth import-voc`: copies the chosen subset of a VOC-layout dataset (class names discovered, kept verbatim) into folder-mode gold and writes the sidecar; label_source class_files | xml; the numbers are the run's choice, shown for shape
+  #   voc_import: {source_root: data/datasets/voc2012/extract, target_root: data/datasets/voc2012/gold, labels_file: data/datasets/voc2012/labels.parquet, images_dir: JPEGImages, annotations_dir: Annotations, image_sets_dir: ImageSets/Main, image_set: trainval, image_suffix: .jpg, label_source: class_files, classes: 20, images_per_class: 150, multi_label_fraction: 0.5, seed: 0, workers: 4, timeout_s: 3600}   # `python -m curation.ground_truth import-voc`: copies the chosen subset of a VOC-layout dataset (class names discovered, kept verbatim) into folder-mode gold and writes the sidecar; label_source class_files | xml; the numbers are the run's choice, shown for shape
   split: {strategy: keyword_components, dev_fraction: 0.5, pinned: null}   # keyword_components | per_folder (PM proposal, decision pending); pinned: null or a project-relative Parquet (folder, split) from `python -m curation.ground_truth pin-split` that keeps the listed folders on their side when gold grows (T-020b)
   intervals: {method: wilson, confidence: 0.95}              # wilson | normal
   min_items_per_class: design_required   # from the confidence-interval width the experiment needs

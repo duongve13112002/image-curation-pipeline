@@ -1266,7 +1266,11 @@ def build_profile_spec() -> Obj:
                 prompt_id=Str(kind="filename"),  # `prompts/<prompt_id>.md`; recorded in every audit verdict
             ),
             # threads that read the thumbnails; batches whose reads start while the current one renders (0: none)
-            run=obj(workers=integer(min=1), read_ahead_batches=integer(min=0)),
+            run=obj(
+                workers=integer(min=1),
+                read_ahead_batches=integer(min=0),
+                timeout_s=number(min=0, min_open=True),
+            ),
             # T-013c (agent review runner): the CLI jobs that judge the exported batches. The profile order of
             # `providers` is the dispatch priority. Every value is a deployment choice (AGENTS.md section 5).
             agents=obj(
@@ -1322,7 +1326,11 @@ def build_profile_spec() -> Obj:
                 doubt_p_max=obj(healthy=fraction(FG), unhealthy=fraction(FG)),
                 confirm_p_min=obj(healthy=fraction(FG), unhealthy=fraction(FG)),
             ),
-            run=obj(workers=integer(min=1), cluster_index_max_bytes=integer(min=1)),  # S8 resource bounds
+            run=obj(
+                workers=integer(min=1),
+                cluster_index_max_bytes=integer(min=1),
+                timeout_s=number(min=0, min_open=True),
+            ),  # S8 resource bounds
         ),
         # T-022a: the `fit` mode (docs/execution.md); operating points other than the decision block's, the
         # smallest class size for a folder-level fit, the confirmation rule and the evidence directory
@@ -1358,6 +1366,7 @@ def build_profile_spec() -> Obj:
                 ),
                 min_items=1,
             ),
+            timeout_s=number(min=0, min_open=True),
             dup_merge_precision_min=fraction(lo_open=True),
             # T-FFBUDGET (decision 298): one budget per fit, never `decision.review_budget_fraction` (the doubt rate).
             # `possible_dup_band`: the share of contents the flagged `possible` edges send to review; `folder_health`:
@@ -1568,6 +1577,7 @@ def build_profile_spec() -> Obj:
                 multi_label_fraction=fraction(),  # least share of a folder's images with 2+ positive classes
                 seed=integer(min=0),
                 workers=integer(min=1),  # threads of the label reads and the image copies
+                timeout_s=number(min=0, min_open=True),  # deadline for the supervised import
             ),
             gold_source=obj(
                 root=Str(kind="project_dir"),

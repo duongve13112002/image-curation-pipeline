@@ -76,6 +76,10 @@ def test_bootstrap_failure_attempts_all_cleanup(monkeypatch: pytest.MonkeyPatch)
             closed.append("kill")
             raise OSError("kill")
 
+        def wait(self) -> int:
+            closed.append("wait")
+            return 0
+
     class Slot:
         record = None
 
@@ -86,7 +90,7 @@ def test_bootstrap_failure_attempts_all_cleanup(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: Proc())
     with pytest.raises(ValueError, match="adoption") as caught:
         stdio.start(None, None, Channel(), Channel(), Slot())  # type: ignore[arg-type]
-    assert closed == ["kill", "stdin", "stdout"]
+    assert closed == ["kill", "wait", "stdin", "stdout"]
     assert isinstance(caught.value.__cause__, OSError)
     assert isinstance(caught.value.__cause__.__cause__, LookupError)
     assert any("stdin" in note for note in caught.value.__notes__)
@@ -113,6 +117,10 @@ def test_bootstrap_interrupt_still_closes_all_handles(monkeypatch: pytest.Monkey
             closed.append("kill")
             raise KeyboardInterrupt("cleanup")
 
+        def wait(self) -> int:
+            closed.append("wait")
+            return 0
+
     class Slot:
         record = None
 
@@ -123,4 +131,4 @@ def test_bootstrap_interrupt_still_closes_all_handles(monkeypatch: pytest.Monkey
     monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: Proc())
     with pytest.raises(KeyboardInterrupt, match="cleanup"):
         stdio.start(None, None, Channel(), Channel(), Slot())  # type: ignore[arg-type]
-    assert closed == ["kill", "stdin", "stdout"]
+    assert closed == ["kill", "wait", "stdin", "stdout"]

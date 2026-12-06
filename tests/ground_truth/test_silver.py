@@ -647,6 +647,7 @@ def test_a_scorer_of_the_teachers_family_never_reads_its_labels() -> None:
 
 # ---- review export -------------------------------------------------------------------------------------------------------
 REVIEW_VALUES = {
+    "runtime": {"teardown_timeout_s": 5},
     "review": {
         "batch_size": 2,
         "contact_sheet": {
@@ -662,10 +663,10 @@ REVIEW_VALUES = {
         "monitor_sample_max": 3,  # T-NOREVIEW: required by ReviewSettings (test-only values)
         "monitor_sample_seed": 0,
         "audit": {"enabled": False, "per_reason_max": 2, "seed": 0, "prompt_id": "review_audit_v0"},  # T-024
-        "run": {"workers": 2, "read_ahead_batches": 1},
+        "run": {"workers": 2, "read_ahead_batches": 1, "timeout_s": 60},
         "verdict_schema": "agent_review.v0",
         "user_path": {"folder": "user"},
-    }
+    },
 }
 
 

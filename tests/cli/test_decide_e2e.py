@@ -42,6 +42,10 @@ class Spy:
         return self.real(store, *a, **k)
 
 
+def _thumbnail(_store: Storage, _shard: str, _offset: int) -> tuple[str, bytes]:
+    return "m.jpg", jpeg()
+
+
 def run(
     mode: str, root: Path, profile: Path, capsys: pytest.CaptureFixture[str], calls: Calls, **override: Any
 ) -> tuple[int, str]:
@@ -67,7 +71,7 @@ def mem(monkeypatch: pytest.MonkeyPatch) -> MemInputs:
     """`StorageDecisionInputs` is built in the composition root from `curation.decision` when the steps are built."""
     w = world()
     monkeypatch.setattr("curation.decision.StorageDecisionInputs", lambda *a, **k: w)
-    monkeypatch.setattr(curation.decode, "read_thumbnail", lambda store, shard, offset: ("m.jpg", jpeg()))
+    monkeypatch.setattr(curation.decode, "read_thumbnail", _thumbnail)
     return w
 
 

@@ -3,7 +3,7 @@
 Each experiment (`technical`, `health`, `dedup`) is one resumable shard of the stage `fit` (R-031): its stage hash covers
 the fit settings and the format version, its input digest the extracted data it fits on, and its state file is written
 last; a rerun on the same bytes reads the committed results instead of computing them again. The experiments are
-independent, so they run concurrently (one thread each: at most seven tiny CPU jobs, not a deployment choice). With a
+independent, so they run concurrently within the configured CPU worker budget. With a
 silver run (T-022a piece 2) four more experiments join them: `soft.blur`, `soft.compression`, `soft.watermark`, `soft.nsfw`.
 """
 
@@ -12,11 +12,13 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future
 from dataclasses import asdict, dataclass, field, replace
+from functools import partial
 from pathlib import Path
 from typing import Any
 
+from curation.bounded_pool import PoolDeadline, ProcessPool
 from curation.ground_truth.benchmarks import read_benchmark_labels
 from curation.ground_truth.build import listed_key
 from curation.ground_truth.concept_review import read_concept_labels
@@ -64,6 +66,7 @@ from .technical import fit_technical
 from .vlm import fit_vlm
 
 STAGE = "fit"  # protocol-bound: the stage name in storage keys and state files
+EXPERIMENTS = "fit experiments"  # stage name in deadline diagnostics
 FORMAT_VERSION = (
     "fit-1"  # artifact-bound: changes when the stored result layout changes (every experiment recomputes)
 )
@@ -168,14 +171,35 @@ def check_production_evidence_target(project_root: Path, evidence_root: str, run
         raise FitError("production fit will not replace dev or unclassified evidence")
 
 
-def _experiment(
+@dataclass(frozen=True)
+class _FitShard:
+    shard: str
+    stage_hash: str
+    input_digest: str
+
+    def publish(
+        self, store: Storage, name: str, results: list[FitResult], clock: PoolDeadline | None
+    ) -> None:
+        if clock is not None:
+            clock.check(EXPERIMENTS, name)
+        body = json.dumps([r.to_json(full=True) for r in results], ensure_ascii=False, sort_keys=True).encode(
+            "utf-8"
+        )
+        if clock is not None:
+            clock.check(EXPERIMENTS, name)
+        with store.shard_writer(STAGE, self.shard, self.stage_hash, self.input_digest) as writer:
+            writer.write_bytes(RESULTS_FILE, body)
+            if clock is not None:
+                clock.check(EXPERIMENTS, name)
+
+
+def _plan_experiment(
     store: Storage,
     view: Mapping[str, Any],
     name: str,
     data_for_digest: Any,
-    compute: Callable[[], list[FitResult]],
     info: Mapping[str, Any],
-) -> tuple[list[FitResult], bool]:
+) -> list[FitResult] | _FitShard:
     shard = shard_id_for(name)
     if name not in RULE_REVISIONS:
         raise FitError(f"experiment {name!r} has no entry in RULE_REVISIONS: declare its fit-rule revision")
@@ -184,25 +208,31 @@ def _experiment(
     verdict = store.resume_check(STAGE, shard, stage_hash, input_digest)
     if verdict.done and verdict.state is not None:
         raw = store.read_listed(verdict.state, listed_key(verdict.state, RESULTS_FILE))
-        # the stored `data` is the earlier run's `info`; the digest covers only the extracted rows, so refresh it
-        return [replace(FitResult.from_json(r), data=info) for r in json.loads(raw)], True
-    results = compute()
-    body = json.dumps([r.to_json(full=True) for r in results], ensure_ascii=False, sort_keys=True).encode(
-        "utf-8"
-    )
-    with store.shard_writer(STAGE, shard, stage_hash, input_digest) as writer:
-        writer.write_bytes(RESULTS_FILE, body)
-    return results, False
+        # The earlier run's info is outside the digest. Reuse the results with this run's info.
+        return [replace(FitResult.from_json(r), data=info) for r in json.loads(raw)]
+    return _FitShard(shard, stage_hash, input_digest)
 
 
-def _source_fit(
-    defect: str,
-    ss: SoftSettings,
-    ls: LabelSources,
-    by_source: Mapping[str, SoftData],
+def _experiment(
+    store: Storage,
+    view: Mapping[str, Any],
+    name: str,
+    data_for_digest: Any,
+    compute: Callable[[], list[FitResult]],
     info: Mapping[str, Any],
-) -> Callable[[], list[FitResult]]:
-    return lambda: [fit_with_sources(defect, ss, ls, by_source, info)]
+) -> tuple[list[FitResult], bool]:
+    """Run the external fit's single synchronous experiment."""
+    with store.lease():
+        plan = _plan_experiment(store, view, name, data_for_digest, info)
+        if isinstance(plan, list):
+            return plan, True
+        results = compute()
+        plan.publish(store, name, results, None)
+        return results, False
+
+
+def _fit_many(*calls: tuple[Callable[..., FitResult], tuple[Any, ...]]) -> list[FitResult]:
+    return [fit(*args) for fit, args in calls]
 
 
 def run_experiments(
@@ -274,7 +304,13 @@ def run_experiments(
                 "user_verdicts" in info
             ):  # T-LABELFIX: which table (name, digest) and what it did rest the labels on
                 router_digest["user_verdicts"] = info["user_verdicts"]
-            cal_jobs.append(("router", router_digest, lambda: fit_router(cs, pairs, info, cv)))
+            cal_jobs.append(
+                (
+                    "router",
+                    router_digest,
+                    partial(fit_router, cs, pairs, info, cv),
+                )
+            )
         if cal.vlm is not None:
             vrows, roles = cal.vlm, cal.roles
             vlm_digest: dict[str, Any] = {
@@ -285,7 +321,7 @@ def run_experiments(
                 vlm_digest["user_verdicts"] = info["user_verdicts"]
             if "vlm_label_exclusions" in info:  # T-KWREFIT: which table (name, digest) left which rows out
                 vlm_digest["vlm_label_exclusions"] = info["vlm_label_exclusions"]
-            cal_jobs.append(("vlm", vlm_digest, lambda: fit_vlm(cs, vrows, roles, info)))
+            cal_jobs.append(("vlm", vlm_digest, partial(fit_vlm, cs, vrows, roles, info)))
     if (inputs.soft is None and inputs.defect is None) != (soft_settings is None):
         raise FitError("the silver data and the soft settings are given together or not at all")
     if (inputs.defect is None) != (label_settings is None):
@@ -306,7 +342,10 @@ def run_experiments(
         if "silver" in available:
             source_digest["silver_run"] = {k: info["silver"][k] for k in ("run_id", "teacher", "prompt_hash")}
         sources_digest: dict[str, Any] = {"sources": source_digest, "label_sources": ls.view()}
-        soft_jobs = [(d, sources_digest, _source_fit(d, ss, ls, by_source, info)) for d in DEFECTS]
+        soft_jobs = [
+            (d, sources_digest, partial(_fit_many, (fit_with_sources, (d, ss, ls, by_source, info))))
+            for d in DEFECTS
+        ]
         if ls.decisive.get(NSFW) == "benchmark":
             # T-NSFWFIT (decision 228): the NSFW fits read the benchmark class, re-weighted to `assumed_prevalence.nsfw`
             bench = by_source.get("benchmark")
@@ -318,7 +357,7 @@ def run_experiments(
                 "nsfw_labels": bench.nsfw_labels if bench is not None else None,
                 "label_sources": ls.view(),
             }
-            soft_jobs.append(("nsfw", bench_digest, lambda: fit_nsfw_benchmark(ss, ls, bench, info)))
+            soft_jobs.append(("nsfw", bench_digest, partial(fit_nsfw_benchmark, ss, ls, bench, info)))
         elif inputs.soft is not None:
             silver = inputs.soft
             silver_id = {k: info["silver"][k] for k in ("run_id", "teacher", "prompt_hash")}
@@ -331,10 +370,11 @@ def run_experiments(
                 (
                     "nsfw",
                     nsfw_digest,
-                    lambda: [
-                        fit_nsfw_level_map(ss, silver, info),
-                        fit_nsfw_nudenet(ss, silver, info, held_nude),
-                    ],
+                    partial(
+                        _fit_many,
+                        (fit_nsfw_level_map, (ss, silver, info)),
+                        (fit_nsfw_nudenet, (ss, silver, info, held_nude)),
+                    ),
                 )
             )
             held_views["soft.nsfw"] = held_nude.view("held_nudenet")
@@ -349,13 +389,17 @@ def run_experiments(
             "silver": silver_id,
         }
         soft_jobs = [
-            ("blur", digest, lambda: [fit_blur(ss, soft, info)]),
-            ("compression", digest, lambda: [fit_compression(ss, soft, info)]),
-            ("watermark", digest, lambda: [fit_watermark(ss, soft, info)]),
+            ("blur", digest, partial(_fit_many, (fit_blur, (ss, soft, info)))),
+            ("compression", digest, partial(_fit_many, (fit_compression, (ss, soft, info)))),
+            ("watermark", digest, partial(_fit_many, (fit_watermark, (ss, soft, info)))),
             (
                 "nsfw",
                 digest,
-                lambda: [fit_nsfw_level_map(ss, soft, info), fit_nsfw_nudenet(ss, soft, info, held_nude)],
+                partial(
+                    _fit_many,
+                    (fit_nsfw_level_map, (ss, soft, info)),
+                    (fit_nsfw_nudenet, (ss, soft, info, held_nude)),
+                ),
             ),
         ]
         held_views["soft.nsfw"] = held_nude.view("held_nudenet")
@@ -366,7 +410,9 @@ def run_experiments(
         fixed["technical"] = _missing(TECHNICAL_NAMES, "no gold_baseline scenario was given")
     else:
         images = inputs.gold_images
-        jobs.append(("technical", [asdict(i) for i in images], lambda: fit_technical(images, settings, info)))
+        jobs.append(
+            ("technical", [asdict(i) for i in images], partial(fit_technical, images, settings, info))
+        )
     if calibration_only:
         pass
     elif inputs.folder_items is None:
@@ -377,14 +423,14 @@ def run_experiments(
         items = inputs.folder_items
         # the embedding model is part of what the health fit read (T-020b): another model's ranks never resume here
         health_data = {"items": [asdict(i) for i in items], "embedding_model": info.get("embedding_model")}
-        jobs.append(("health", health_data, lambda: [fit_health(items, settings, info)]))
+        jobs.append(("health", health_data, partial(_fit_many, (fit_health, (items, settings, info)))))
     if calibration_only:
         pass
     elif inputs.dup is None:
         fixed["dedup"] = _missing(DEDUP_NAMES, "no near_duplicates scenario was given")
     else:
         dup = inputs.dup
-        jobs.append(("dedup", asdict(dup), lambda: fit_dedup(dup, settings, info, held_dd)))
+        jobs.append(("dedup", asdict(dup), partial(fit_dedup, dup, settings, info, held_dd)))
         held_views["dedup"] = held_dd.view("held_dedup")
     done: dict[str, list[FitResult]] = dict(fixed)
     resumed: list[str] = []
@@ -415,16 +461,32 @@ def run_experiments(
             (name, {"inputs": digest, "production_provenance_digests": provenance}, compute)
             for name, digest, compute in all_jobs
         ]
-    with ThreadPoolExecutor(max_workers=max(1, len(all_jobs))) as pool:
-        futures = {
-            name: pool.submit(_experiment, store, views[name], name, digest, compute, info)
-            for name, digest, compute in all_jobs
-        }
-        for name, future in futures.items():
-            results, was_resumed = future.result()
-            done[name] = results
-            if was_resumed:
-                resumed.append(name)
+    clock = PoolDeadline.start(settings.timeout_s, settings.teardown_timeout_s)
+    if all_jobs:
+        with store.lease(), ProcessPool(EXPERIMENTS, clock, settings.workers) as pool:
+            pending: list[tuple[str, _FitShard, Future[list[FitResult]]]] = []
+            folded: tuple[str, _FitShard] | None = None
+            for name, digest, compute in all_jobs:
+                clock.check(EXPERIMENTS, name)
+                plan = _plan_experiment(store, views[name], name, digest, info)
+                if isinstance(plan, list):
+                    done[name] = plan
+                    resumed.append(name)
+                elif name == "router" and cv.by_folds:
+                    folded = name, plan
+                else:
+                    pending.append((name, plan, pool.submit(name, compute)))
+            if folded is not None:
+                # The caller owns both pools, including the folded fit's children on interruption.
+                assert cal_settings is not None and inputs.cal is not None and inputs.cal.pairs is not None
+                name, plan = folded
+                results = fit_router(cal_settings, inputs.cal.pairs, info, cv, parent=clock)
+                plan.publish(store, name, results, clock)
+                done[name] = results
+            for name, plan, future in pending:
+                results = pool.collect([(name, future)])[0]
+                plan.publish(store, name, results, clock)
+                done[name] = results
     order = (
         "technical",
         "health",

@@ -208,6 +208,15 @@ def local_interval(value: object, path: str, error: type[Exception] = ValueError
 
 
 WAIT_KEYS: tuple[WaitKey, ...] = (
+    WaitKey("decision.run.timeout_s", "wait", "S8 decision and replay pools", primitive="lock"),
+    WaitKey("fit.timeout_s", "wait", "fit experiment and router fold pools", primitive="lock"),
+    WaitKey("review.run.timeout_s", "wait", "review export thumbnail readers", primitive="lock"),
+    WaitKey(
+        "ground_truth.voc_import.timeout_s",
+        "process",
+        "VOC import supervised child deadline",
+        primitive="process",
+    ),
     WaitKey(
         "runtime.teardown_timeout_s",
         "wait",

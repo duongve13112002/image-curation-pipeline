@@ -111,7 +111,8 @@ def test_collapse_counts_a_pair_once_however_often_it_is_replayed(copies: int, n
 
 # ---- the settings -------------------------------------------------------------------------------------------------------
 BASE: dict[str, Any] = {
-    "fit": {"confirm": "point_estimate"},
+    "fit": {"confirm": "point_estimate", "timeout_s": 60},
+    "runtime": {"teardown_timeout_s": 5},
     "ground_truth": {"seed": 7},
 }
 
