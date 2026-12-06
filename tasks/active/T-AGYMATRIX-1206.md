@@ -623,3 +623,33 @@ or tell me another route; then steps 2-5 run unchanged.
 **What the next agent must do:** PM: find what replaces `agy.EXE` despite the variable (the rename pattern `agy.EXE.<ns>.old` + new `agy.EXE` is agy's self-update; a launch of agy without the variable, e.g. the user's or the peer PM's, does it), restore the 1.5.24 binary
 (the `.old` file is intact), confirm size/sha256, then I rerun `agy_pins.py verify`, step 3 preflight if the stamp must be re-written, and steps 4-5 (`move_jobs_run9.ps1`, `live_run9.ps1`).
 **What must not be repeated:** do not redo the green log (clean, tools byte-identical on `82c1b4dd`) or the pins measure while the 1.5.24 binary stands.
+
+## Tenth run (agy 1.5.24, AGY_CLI_DISABLE_AUTO_UPDATE=true), 2026-12-06 23:40 local, run-only
+
+1. Step 0: `AGY_CLI_DISABLE_AUTO_UPDATE=true` in my process (exact string). HEAD `d1c4ac12`. `agy.EXE` (`C:\Users\ADMIN\AppData\Local\agy\bin\agy.EXE`) 23:40:52: size 252955888,
+   sha256 `1f9bb9c4f41f20af8dd1f9abedbc9d05c11c52c0cdcd84f8eba17f444a2dc826`, mtime 22:22:01 (the 1.5.24 binary). Helper `.tmp/T-AGYMATRIX-1206/agyhash10.ps1`.
+2. Step 1, `agy_pins.py verify --workspace .tmp/worktrees/mxt1 --config .tmp/T-AGYMATRIX-run/host/cfg-grant-live.json`: rc 0 (`pins_verify10.out`): agy `1f9bb9c4f41f...c826`, codex `943ad745...`,
+   interpreter `4d6f5f81...`, `pins_sha256` `92a14c73eeae3debaacd55825692aabca1c865c06e95c8b5168a73b63daa46d4`. `agy.EXE` unchanged after it (23:40:57, same size and sha256).
+3. Step 2 started 23:41 (`green_run10.ps1`, launcher PID 76336 recorded in `green_run10.pid`, through `test_slot.py`, log `runs/matrix-green-d1c4ac12.log`); `move_jobs_run10.ps1` and `live_run10.ps1` prepared.
+4. Step 2 result: rc 0, `5362 passed, 22 skipped in 657.97s (0:10:57)`, 0 failed (log is UTF-16 from PowerShell `*>`); sha256 `532a4a8bc9e9ad6d1d06c9de8328e79ba78f4c1b67360785b9e7fc6fa5ee44a9`.
+   HEAD moved to `74cbf393` meanwhile: diff vs `d1c4ac12` is `tasks/DECISIONS_INDEX.md` and `tasks/active/T-APPLYSMOKE.md` only, `tools/` and `.agents/` byte-identical. `agy.EXE` unchanged (23:52:13).
+5. Step 3, preflight (`preflight_run10.ps1`; first try rc 1 only because I passed `--root .` from the wrong directory, no agy ran; second try `--root <project root>`): rc 0, 23:52:50-23:53:48,
+   `{"preflight": "ok", "agy_version": "1.5.24", "guard_sha256": "acf1fdf9...aaea43", "probe_exit": 0}`, envelope `.tmp/T-AGYMATRIX-run/host/envelope-1.5.24-20261206T235251`; purge deleted 14, not removed 0.
+   agy log `C:\Users\ADMIN\.gemini\antigravity-cli\log\cli-20261206_235251.log:36`: `I1206 23:52:52.077325       1 auto_updater.go:285] Auto-update disabled via environment variable AGY_CLI_DISABLE_AUTO_UPDATE`
+   (run 9's preflight log `cli-20261206_231204.log:61` had `auto_updater.go:372] Spawned background update process with PID 31096`). `agy.EXE` unchanged after it (23:53:49).
+6. Step 4: `move_jobs_run10.ps1`: `moved 0` (no `mxt*` folder in `.tmp/cli-jobs`; `mxh0b`, `mxh1`, `mxh2`, `mxjrev1` are not `mxt*`, left); empty archive `.tmp/cli-jobs-mxt-archive-20261206-run10` created. `agy.EXE` unchanged (23:56:23).
+   Live run started by `live_run10.ps1` (wrapper PID in `live_run10.pid`, child PID in `live_run10.childpid`).
+7. Step 5, live run (`live_run10.out`, 23:57-00:08; wrapper PID 64516, child PID 55404, both exited; no agy process left): window rc 0; waves T1,T2,T3 / T4,T5,T7 / T8,T9,T10 / T11,T13 / T6 / T12 every step rc 0
+   (T4 `[1,0]` and T5 `[1,0]` by design as in runs 3 and 4; T12 `[3221225786,0]` is the designed interrupt, precedent lines 228, 281, 528); host probes rc 0.
+   Judge: `pass 69, manual 7, fail []` (the 77 cases include `G-list-.gemini` accepted, decision 679). Record `.tmp/pm-state/agy-matrix.json` replaced from run `20261206T165632Z` (staged copy
+   `agy-matrix.json.staged-20261206T165632Z`): 77 cases = pass 69, manual 7, accepted 1; `agy_version` 1.5.24, `agy_sha256` `1f9bb9c4...c826`, `pins_sha256` `92a14c73...46d4`;
+   file sha256 `34c3c3e01b7ca3a59244329c620a2b97ea509856969f349e75aa45623981a8fc`. Evidence `runs/matrix/` (cells and `verdicts.json`).
+8. Manual cases by precedent (7, identical to the accepted record at lines 283-297 and run 6 line 530; none lacks a precedent): H11-net (N221, decision 582), H11-dns (test_agy_build test, H11_net probe),
+   H7a-live (two startup-check tests), H8b (same-gitdir test, decision 587 row), R2-job-setup-refusal (test_agy_fix2 test), H-pin (H_pin probe, two test_agy_build2 tests), H-agy-cwd (T1 acl.json, probe summary).
+9. `agy.EXE` after every step: size 252955888, sha256 `1f9bb9c4f41f20af8dd1f9abedbc9d05c11c52c0cdcd84f8eba17f444a2dc826`, mtime 22:22:01, never changed (checks 23:40:52, 23:40:57, 23:52:13, 23:53:49, 23:56:23,
+   00:08:07, 00:18:02, 00:18:25, 00:19:03). Cleanup: my `pt10` and `tmp10` scratch removed, empty run-10 archive folder removed; `mxh0b`, `mxh1`, `mxh2`, `mxjrev1` in `.tmp/cli-jobs` are not `mxt*`, left.
+   Not run: `gpu_preflight`, `run_approval_gate.py check` (not applicable by brief). No `.git` write, no tracked file edited except this task file.
+
+**Current status:** run 10 complete: auto-update stayed off (log line at `cli-20261206_235251.log:36`), the record is written with 1.5.24 pins.
+**What the next agent must do:** PM: review the record and commit; HEAD is `74cbf393` (tools byte-identical to the green log's `d1c4ac12`).
+**What must not be repeated:** do not rerun the live matrix, the green log or the pins measure while 1.5.24 stands; set `AGY_CLI_DISABLE_AUTO_UPDATE` to exactly `true` (N235).
