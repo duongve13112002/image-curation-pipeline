@@ -71,6 +71,7 @@ class ApplyResult:
         s = self.plan.summary()
         lines = [
             f"apply plan {self.plan.apply_run_id} ({'executed' if self.executed else 'dry run'})",
+            f"  profile purpose: {self.plan.settings.export.purpose or 'unset'}",
             f"  rows per kind: {s['rows_per_kind']}",
             f"  checks: {s['checks']}",
         ]
@@ -303,6 +304,12 @@ def run_apply(
         raise ApplyRefused("check (d) needs the storage layer (`Storage`), not a read-only view")
     settings.check_roots()
     current = check_current(store, settings, source_ids=source_ids, manifest_bytes=manifest_bytes, s8=s8)
+    if execute and settings.export.purpose == "smoke":
+        raise ApplyRefused(
+            "cannot run apply with --execute on a smoke-purpose manifest "
+            "(profile purpose is 'smoke'; dev-machine smoke runs are never applied for real; "
+            "plan and dry run still work)"
+        )
     for sid in current.manifests:
         root = settings.source(sid).root
         if not fsops.lexists(root) or not root.is_dir():

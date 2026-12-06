@@ -32,7 +32,10 @@ def _world_exported_with(root: Path) -> tuple[World, dict[str, StageStates]]:
     assert listed["decode"].states
     summary = run_export(
         w.store,
-        ExportSettings.from_values({"purpose": "smoke", "export": export_block()}),
+        ExportSettings.from_values(
+            {"purpose": "production", "export": export_block()},
+            config_hash=w.s8.config_hash,
+        ),
         w.s8,
         w.inputs,
         run_id="r2",

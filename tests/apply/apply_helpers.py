@@ -107,7 +107,7 @@ def write_inputs(root: Path) -> None:
 def apply_values(root: Path, **changes: Any) -> dict[str, Any]:
     """Every key `ApplySettings` reads, with dotted `changes` (`apply.mode="move"`)."""
     values: dict[str, Any] = {
-        "purpose": "smoke",
+        "purpose": "production",
         "apply": {
             "mode": "copy",
             "output_root": str(root / "out"),
@@ -177,6 +177,7 @@ def make_world(
     export: dict[str, Any] | None = None,
     s8: DecisionSettings | None = None,
     export_settings: ExportSettings | None = None,
+    purpose: str = "production",
 ) -> World:
     """Write the synthetic input tree, run S8 and S9 on it, return the open store. `s8` and `export_settings` (the
     settings a profile yields, T-E2EAPPLY) replace the helper values, so a command that builds them from the profile
@@ -188,7 +189,10 @@ def make_world(
     summary = run_export(
         store,
         export_settings
-        or ExportSettings.from_values({"purpose": "smoke", "export": export or export_block()}),
+        or ExportSettings.from_values(
+            {"purpose": purpose, "export": export or export_block()},
+            config_hash=s8.config_hash,
+        ),
         s8,
         w,
         run_id="r1",

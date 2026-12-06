@@ -98,7 +98,8 @@ def test_check_d_is_refused_not_skipped_when_the_real_reader_finds_no_decode_ind
     make_root(root)
     profile = _profile(root)
     make_world(
-        root
+        root,
+        purpose="smoke",
     )  # S8 and S9 under the helper settings; the profile's own S8 hash differs, and there is no decode index
     code, out, err = _run(root, profile, capsys)
     assert code == 2 and "plan id" not in out
@@ -112,7 +113,7 @@ def test_unfitted_dedup_settings_are_refused_without_traceback(
 ) -> None:
     make_root(root)
     profile = _profile(root, **{"dedup.candidate_search.k": "fit_from_bench"})
-    make_world(root)
+    make_world(root, purpose="smoke")
     code, out, err = _run(root, profile, capsys)
     assert code == 2 and "plan id" not in out
     assert "dedup.candidate_search.k" in err and "Traceback" not in err

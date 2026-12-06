@@ -342,3 +342,43 @@ def test_the_cid_helper_matches_the_written_bytes(root: Path) -> None:
         cid("c1")
         == "sha256:" + hashlib.sha256((root / "in" / "a" / "cats" / "1.jpg").read_bytes()).hexdigest()
     )
+
+
+def test_smoke_purpose_refuses_execute_and_writes_nothing(root: Path) -> None:
+    w = make_world(root, purpose="smoke")
+    before = snapshot(root / "in")
+    with pytest.raises(ApplyRefused, match="smoke"):
+        run_apply(w.store, apply_settings(root, purpose="smoke"), execute=True)
+    assert snapshot(root / "in") == before
+    assert not (root / "out").exists() and not (root / "quar").exists() and not (root / "journal").exists()
+
+
+def test_smoke_purpose_allows_dry_run_and_reports_purpose(root: Path) -> None:
+    w = make_world(root, purpose="smoke")
+    dry = run_apply(w.store, apply_settings(root, purpose="smoke"), execute=False)
+    assert not dry.executed and "profile purpose: smoke" in dry.text()
+    assert not (root / "out").exists() and not (root / "quar").exists()
+
+
+def test_production_purpose_executes_and_reports_purpose(root: Path) -> None:
+    w = make_world(root, purpose="production")
+    result = run_apply(w.store, apply_settings(root, purpose="production"), execute=True)
+    assert result.executed and "profile purpose: production" in result.text()
+    assert snapshot(root / "out") == _expected_out(root)
+
+
+def test_undo_works_regardless_of_purpose(root: Path) -> None:
+    w_smoke = make_world(root / "s", purpose="smoke")
+    s_smoke = apply_settings(root / "s", purpose="smoke")
+    dry = run_apply(w_smoke.store, s_smoke, execute=False)
+    assert not run_undo(s_smoke, dry.plan.plan_id, execute=False).executed
+    assert run_undo(s_smoke, dry.plan.plan_id, execute=True).executed
+
+    w_prod = make_world(root / "p", purpose="production")
+    s_prod = apply_settings(root / "p", purpose="production")
+    before = snapshot(root / "p" / "in")
+    ran = run_apply(w_prod.store, s_prod, execute=True)
+    s_as_smoke = apply_settings(root / "p", purpose="smoke")
+    undone = run_undo(s_as_smoke, ran.plan.plan_id, execute=True)
+    assert undone.executed and undone.counts.get("done", 0) > 0
+    assert snapshot(root / "p" / "in") == before
