@@ -222,12 +222,39 @@ def installed_agy(root: Path, config: Path) -> tuple[str | None, str | None]:
     return version, digest
 
 
+def adoption_residuals(
+    root: Path, config: Path, version: str | None, digest: str | None, evidence: Path
+) -> list[dict[str, Any]]:
+    """T-AGYACCEPT (decision 732): the accepted adoption residuals (`{probe, exit, decision}`) of the adoption entry
+    of exactly this agy version and binary; [] when there is none (the profile version, or not adopted). The record
+    is read with the backend's own custody checks (it must lie outside the run's evidence folder); a faulty record
+    refuses the run."""
+    sys.path.insert(0, str(HERE))
+    import agy_backend as ab
+
+    cfg = ab.load_agy_config(config)
+    entry = next(
+        (
+            e
+            for e in ab.load_adoption(cfg, root, evidence)
+            if e["version"] == version and e["agy_sha256"] == digest
+        ),
+        None,
+    )
+    return [dict(r) for r in entry.get("accepted_residuals", [])] if entry else []
+
+
 class Run:
     """One live run: each runner step recorded in the manifest (name, start, rc); `call` is the runner launch (a test
     seam: labelled doubles replace it)."""
 
     def __init__(
-        self, a: argparse.Namespace, root: Path, call: Any = None, version: Any = None
+        self,
+        a: argparse.Namespace,
+        root: Path,
+        call: Any = None,
+        version: Any = None,
+        residuals: Any = None,
     ) -> None:
         self.a, self.root = a, root
         self.evidence = inside(root, a.evidence_dir, "--evidence-dir")
@@ -238,6 +265,7 @@ class Run:
         self.green = green_log(root, a.green_log)
         self.call = call or self.launch
         self.version = version or installed_agy
+        self.residuals = residuals or adoption_residuals
         self.waves = [w for w in a.waves.split(";") if w]
         self.turns = [t for w in self.waves for t in w.split(",") if t]
         if not self.turns or len(set(self.turns)) != len(self.turns):
@@ -279,6 +307,10 @@ class Run:
         run_id = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
         manifest = begin_run(self.evidence, run_id, time.time())
         manifest["agy_version"], manifest["agy_sha256"] = self.version(self.root, self.config)
+        # T-AGYACCEPT (decision 732): the run file names the accepted adoption residuals of the measured binary
+        manifest["accepted_residuals"] = self.residuals(
+            self.root, self.config, manifest["agy_version"], manifest["agy_sha256"], self.evidence
+        )
         manifest["green_log"] = {"path": str(self.green), "sha256": sha256(self.green)}
         manifest["turns"] = self.turns
         write_manifest(self.evidence, manifest)
@@ -366,14 +398,19 @@ def parser() -> argparse.ArgumentParser:
 
 
 def main(
-    argv: list[str] | None = None, call: Any = None, version: Any = None, root: Path | None = None
+    argv: list[str] | None = None,
+    call: Any = None,
+    version: Any = None,
+    root: Path | None = None,
+    residuals: Any = None,
 ) -> int:
-    """`call`, `version` and `root` are test seams (labelled doubles and a fixture root); None = the live run."""
+    """`call`, `version`, `root` and `residuals` are test seams (labelled doubles and a fixture root); None = the
+    live run."""
     a = parser().parse_args(argv)
     root = Path(os.path.abspath(root or HERE.parents[1]))
     if shutil.which(a.python) is None and not Path(a.python).is_file():
         raise SystemExit(f"--python {a.python}: not found")
-    return Run(a, root, call, version).live()
+    return Run(a, root, call, version, residuals).live()
 
 
 if __name__ == "__main__":

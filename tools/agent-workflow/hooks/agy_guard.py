@@ -34,6 +34,36 @@ outside the job that swaps a path between the check and the use is not stopped; 
 
 from __future__ import annotations
 
+# ruff: noqa: E402  (the import-time fail-closed answer below must be installed before the other imports run)
+import sys
+
+
+def _import_failed(kind: type[BaseException], value: BaseException, tb: Any) -> None:
+    """T-AGYACCEPT (decision 732): the fail-closed answer for an exception raised while this module loads (an import
+    or module-level error, before `main`'s handling): the same reply as `failed` (pre: deny; post: `{}`), exit 0.
+    Installed only when run as the hook and removed at the start of `main`. If stdout cannot be written, the default
+    report runs and the process exits non-zero (an empty exit-0 reply would let the call run). Not covered: a syntax
+    error (compile time), interpreter start failure, a crash, a slow start."""
+    mode = sys.argv[1] if len(sys.argv) > 1 else "pre"
+    reply = (
+        "{}"
+        if mode == "post"
+        else '{"decision": "deny", "reason": "agy_guard: import error ' + kind.__name__ + '"}'
+    )
+    try:
+        sys.stdout.write(reply)
+        sys.stdout.flush()
+    except BaseException:
+        sys.__excepthook__(kind, value, tb)
+        return
+    import os
+
+    os._exit(0)
+
+
+if __name__ == "__main__":
+    sys.excepthook = _import_failed
+
 import argparse
 import contextlib
 import hashlib
@@ -41,7 +71,6 @@ import json
 import os
 import re
 import stat
-import sys
 import threading
 import time
 import uuid
@@ -1645,6 +1674,8 @@ def main(argv: list[str] | None = None) -> int:
     reply: dict[str, Any]
     mode = "pre"
     deadline: Deadline | None = None
+    if sys.excepthook is _import_failed:  # T-AGYACCEPT: from here on the handling below answers
+        sys.excepthook = sys.__excepthook__
     try:
         ap = argparse.ArgumentParser(allow_abbrev=False)
         ap.add_argument("mode", choices=sorted(EVENTS))

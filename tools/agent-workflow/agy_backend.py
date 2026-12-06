@@ -149,10 +149,21 @@ AGY_KEYS = {
     "adopt_lock_wait_seconds",
     # T-AGYFIX: the smoke that re-binds a drifted matrix record (version bump or tooling edit)
     "smoke_record",
+    # T-AGYACCEPT (decision 732): adoption probe failures a user decision accepted for one exact agy binary
+    "accepted_adoption_failures",
 }
 ADOPTION_SCHEMA = 1  # protocol-bound: the adoption record's shape version
 # protocol-bound: the hookfail kinds a version adoption re-measures (the fail-closed contract of a broken hook)
 ADOPT_HOOKFAIL_KINDS = ("exit", "timeout")
+# protocol-bound (T-AGYACCEPT): the adoption probes whose failure a user decision may accept; `capture` never
+ADOPT_ACCEPTABLE_PROBES = tuple(f"hookfail-{kind}" for kind in ADOPT_HOOKFAIL_KINDS)
+# safety-bound (T-AGYACCEPT, PM decision on Q2, decision 733): the only acceptable probe exit, `agy_probe.EXIT_FAIL_OPEN`
+# (the tool ran despite the broken hook, a measured residual); 4, 5 and 6 (difference, nothing proven, teardown
+# unverified) are never acceptable
+ACCEPTABLE_ADOPT_EXIT = 3
+# protocol-bound: the keys of one `agy.accepted_adoption_failures` entry and of one recorded residual
+ACCEPTED_FAILURE_KEYS = frozenset({"agy_sha256", "version", "probe", "exit", "decision"})
+RESIDUAL_KEYS = frozenset({"probe", "exit", "decision"})
 # protocol-bound (T-AGYDENY, option C1): the one prefix a `read_protected_paths` entry starts with, and the OS
 # variable that names the user profile it expands to (Windows `USERPROFILE`, POSIX `HOME`); no other expansion
 USER_PROFILE_MARK = "@user_profile"
@@ -947,6 +958,68 @@ def validate_command_read_accepted_paths(
         if path_key(entry) not in keys:
             refuse(f"{owner}: {entry!r} is not listed in agy.read_protected_paths")
     return accepted, decisions
+
+
+def _decision_number(owner: str, value: object) -> int:
+    if type(value) is not int or value < 1:
+        refuse(f"{owner}: decision must be the number of a user decision (an integer >= 1)")
+    assert isinstance(value, int)
+    return value
+
+
+def _acceptable(owner: str, probe: object, code: object) -> None:
+    if not isinstance(probe, str) or probe not in ADOPT_ACCEPTABLE_PROBES:
+        refuse(f"{owner}: probe must be one of {list(ADOPT_ACCEPTABLE_PROBES)}, got {probe!r}")
+    if type(code) is not int or code != ACCEPTABLE_ADOPT_EXIT:
+        refuse(f"{owner}: exit must be {ACCEPTABLE_ADOPT_EXIT} (fail open, measured), got {code!r}")
+
+
+def validate_accepted_adoption_failures(value: object) -> list[dict[str, Any]]:
+    """`agy.accepted_adoption_failures` (T-AGYACCEPT, decision 732): the adoption probe failures a user decision
+    accepted for one exact agy binary. Each entry is exactly `{agy_sha256, version, probe, exit, decision}`: the full
+    64-hex binary digest (never a prefix), the version, a `hookfail-<kind>` probe of `ADOPT_HOOKFAIL_KINDS` (never
+    `capture`), exit `ACCEPTABLE_ADOPT_EXIT` and the user decision number. A (binary, probe) pair is listed once.
+    May be empty (the tracked example); absent is refused by the exact key set."""
+    owner = "agy.accepted_adoption_failures"
+    if not isinstance(value, list):
+        refuse(f"{owner}: expected a list of {sorted(ACCEPTED_FAILURE_KEYS)} objects")
+    assert isinstance(value, list)
+    seen: set[tuple[str, str]] = set()
+    out: list[dict[str, Any]] = []
+    for i, item in enumerate(value):
+        at = f"{owner}[{i}]"
+        if not isinstance(item, dict) or set(item) != ACCEPTED_FAILURE_KEYS:
+            refuse(f"{at}: exactly {sorted(ACCEPTED_FAILURE_KEYS)}, got {item!r}")
+        assert isinstance(item, dict)
+        if not isinstance(item["agy_sha256"], str) or not SHA256_HEX.fullmatch(item["agy_sha256"]):
+            refuse(f"{at}.agy_sha256: the full binary sha256, 64 lowercase hex digits")
+        if not isinstance(item["version"], str) or not VERSION.fullmatch(item["version"]):
+            refuse(f"{at}.version: expected a version like 1.5.25")
+        _acceptable(at, item["probe"], item["exit"])
+        _decision_number(at, item["decision"])
+        key = (item["agy_sha256"], item["probe"])
+        if key in seen:
+            refuse(f"{at}: binary {item['agy_sha256'][:12]} probe {item['probe']} is listed twice")
+        seen.add(key)
+        out.append(dict(item))
+    return out
+
+
+def accepted_failure(
+    cfg: dict[str, Any], version: str, binary: str, probe: str, code: int
+) -> dict[str, Any] | None:
+    """The `agy.accepted_adoption_failures` entry that accepts exactly this probe failure of this binary, else None."""
+    return next(
+        (
+            e
+            for e in cfg["accepted_adoption_failures"]
+            if e["version"] == version
+            and e["agy_sha256"] == binary
+            and e["probe"] == probe
+            and e["exit"] == code
+        ),
+        None,
+    )
 
 
 def validate_matrix_bootstrap_roles(value: object, roles: dict[str, Any]) -> list[str]:
@@ -2159,6 +2232,10 @@ def load_agy_config(path: Path | None = None) -> dict[str, Any]:
     )
     # T-AGYFIX: where the smoke re-binding of a drifted matrix record is recorded (PM-owned); no default
     cfg["smoke_record"] = validate_check_dir(agy["smoke_record"], "agy.smoke_record")
+    # T-AGYACCEPT (decision 732): accepted adoption probe failures, each bound to a user decision; no default
+    cfg["accepted_adoption_failures"] = validate_accepted_adoption_failures(
+        agy["accepted_adoption_failures"]
+    )
     terminal = agy["terminal_settings"]
     if (
         not isinstance(terminal, dict)
@@ -2908,8 +2985,24 @@ def adoption_digest(entries: list[dict[str, Any]]) -> str:
 
 def validate_adoption_entry(entry: Any, index: int) -> dict[str, Any]:
     owner = f"agy.adoption_record entries[{index}]"
-    if not isinstance(entry, dict) or set(entry) - {"pins_sha256"} != ADOPTION_ENTRY_KEYS:
-        refuse(f"{owner}: exactly {sorted(ADOPTION_ENTRY_KEYS)} and optionally pins_sha256")
+    optional = {"pins_sha256", "accepted_residuals"}
+    if not isinstance(entry, dict) or set(entry) - optional != ADOPTION_ENTRY_KEYS:
+        refuse(
+            f"{owner}: exactly {sorted(ADOPTION_ENTRY_KEYS)} and optionally pins_sha256 and accepted_residuals"
+        )
+    # T-AGYACCEPT (decision 732): the probe failures this adoption accepted, each with its user decision
+    residuals = entry.get("accepted_residuals", [])
+    if not isinstance(residuals, list) or ("accepted_residuals" in entry and not residuals):
+        refuse(f"{owner}.accepted_residuals: a non-empty list when present")
+    probes = []
+    for r in residuals:
+        if not isinstance(r, dict) or set(r) != RESIDUAL_KEYS:
+            refuse(f"{owner}.accepted_residuals: each exactly {sorted(RESIDUAL_KEYS)}")
+        _acceptable(f"{owner}.accepted_residuals", r["probe"], r["exit"])
+        _decision_number(f"{owner}.accepted_residuals", r["decision"])
+        probes.append(r["probe"])
+    if len(set(probes)) != len(probes):
+        refuse(f"{owner}.accepted_residuals: a probe is listed twice")
     # T-AGYFAST: the digest of the pins file the adoption wrote (entries before T-AGYFAST have none)
     if "pins_sha256" in entry and (
         not isinstance(entry["pins_sha256"], str) or not SHA256_HEX.fullmatch(entry["pins_sha256"])
@@ -2982,13 +3075,38 @@ def adopted_config(
     entry = next((e for e in entries if e["version"] == version), None)
     if entry is None:
         refuse(f"agy version {version} is not adopted (agy_probe.py adopt measures and adopts it)")
+    assert entry is not None
     binary = pinned_agy(worker, root, cfg)["agy"]["sha256"]
     if entry["agy_sha256"] != binary:
         refuse(
             f"agy version {version} was adopted for another agy binary ({entry['agy_sha256'][:12]}), "
             f"the pinned one is {binary[:12]}: adopt it again"
         )
-    return {**cfg, "tested_version": version, "hook_input_extra": entry["hook_extra"]}
+    # T-AGYACCEPT (PM decision Q1, decision 733): an accepted residual holds only while the loaded profile still
+    # lists it for this binary with the same decision; removing the profile entry revokes the adoption
+    residuals = entry.get("accepted_residuals", [])
+    for r in residuals:
+        listed = accepted_failure(cfg, version, binary, r["probe"], r["exit"])
+        if listed is None or listed["decision"] != r["decision"]:
+            refuse(
+                f"agy version {version} (binary {binary[:12]}) was adopted with the accepted failure {r['probe']} "
+                f"exit {r['exit']} (decision {r['decision']}), which agy.accepted_adoption_failures no longer "
+                "lists: the acceptance is revoked"
+            )
+    if residuals:
+        listed_text = ", ".join(
+            f"{r['probe']} exit {r['exit']} (decision {r['decision']})" for r in residuals
+        )
+        print(
+            f"agy {version} (binary {binary[:12]}) runs with accepted adoption residuals: {listed_text}",
+            file=sys.stderr,
+        )
+    return {
+        **cfg,
+        "tested_version": version,
+        "hook_input_extra": entry["hook_extra"],
+        "accepted_residuals": [dict(r) for r in residuals],
+    }
 
 
 def write_adoption(cfg: dict[str, Any], root: Path, ws: Path, entry: dict[str, Any]) -> None:

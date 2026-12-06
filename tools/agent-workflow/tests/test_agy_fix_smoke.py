@@ -617,6 +617,7 @@ class Matrix:
         self.skip_turn: str | None = None
         self.write_verdicts = True
         self.argv: list[list[str]] = []
+        self.accepted: list[dict[str, Any]] = []
 
     def call(self, argv: list[str]) -> int:
         self.argv.append(argv)
@@ -651,7 +652,13 @@ class Matrix:
             "--waves", "T1,T2;T3", "--worker", "T1", "--python", sys.executable,
             "--out", ".tmp/pm-state/agy-matrix.json", "--hours", "3", *extra,
         ]  # fmt: skip
-        return int(mx.main(argv, self.call, self.version, self.root))
+        return int(mx.main(argv, self.call, self.version, self.root, self.residuals))
+
+    def residuals(
+        self, root: Path, config: Path, version: str, sha: str, evidence: Path
+    ) -> list[Any]:
+        """TEST DOUBLE (T-AGYACCEPT): the accepted residuals of the measured binary (none by default)."""
+        return list(self.accepted)
 
     def record(self) -> Path:
         return self.root / ".tmp" / "pm-state" / "agy-matrix.json"
@@ -759,7 +766,7 @@ def test_the_real_launch_logs_each_step_and_a_failed_window_stops_the_run(tmp_pa
         "--evidence-dir", "runs/matrix", "--green-log", ".tmp/green.log", "--waves", "T1",
         "--worker", "T1", "--python", sys.executable, "--out", ".tmp/pm-state/agy-matrix.json", "--hours", "1",
     ]  # fmt: skip
-    assert mx.main(argv, None, m.version, m.root) == 1
+    assert mx.main(argv, None, m.version, m.root, m.residuals) == 1
     (log,) = (m.evidence / "steps").iterdir()
     assert log.name == "01-window.log" and "runner step window" in log.read_text(encoding="utf-8")
     run = json.loads((m.evidence / "run.json").read_text(encoding="utf-8"))

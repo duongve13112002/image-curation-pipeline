@@ -37,6 +37,7 @@ Run real commands; never guess:
 - Codex: `codex --version`, `codex --help`, `codex exec --help`, `codex exec resume --help`. Look at `~/.codex/config.toml`.
 - Antigravity: `agy --version`, `agy --help`. Look at `~/.gemini/antigravity-cli/settings.json` .
 - agy version bump (decision 727, T-AGYFAST): the first agy start runs only the adoption probe, once, under a lock; pass = agy usable, fail = agy refused naming the version and failing cells (recorded beside `agy.adoption_record`; tell the user). The full live matrix is needed only when our guard or worker code (a bound tool file) changes. Details: `tools/agent-workflow/README.md`.
+- Accepted adoption failures (decision 732, T-AGYACCEPT): a `hookfail-exit` or `hookfail-timeout` exit 3 is adopted only when `agy.accepted_adoption_failures` lists exactly that binary sha256, version, probe and exit; the PM adds an entry only after a user decision and writes the decision number in it. The adoption entry and the matrix `run.json` list the accepted residuals; removing the profile entry revokes them.
 - Filter output with `| grep -i -E "cache|ttl|retention|delete|remove|session|conversation"` to save tokens.
 
 Rules:

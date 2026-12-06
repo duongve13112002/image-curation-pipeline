@@ -1804,7 +1804,9 @@ def adopt(
     Exit 0: already adopted, or adopted now; 4: refused (a difference, a probe failure, a binary change or a record
     fault, printed). Order: probes (capture against the baseline row, hookfail exit and timeout) on the installed
     version, the binary hash unchanged across them, then the pins (agy entry only), and the record entry last, so an
-    interrupted adoption never leaves a record without matching pins."""
+    interrupted adoption never leaves a record without matching pins. T-AGYACCEPT (decision 732): a hookfail exit is
+    accepted only by an exact `agy.accepted_adoption_failures` entry with a clean summary, and is recorded as an
+    `accepted_residuals` item of the entry."""
     sys.path.insert(0, str(HERE))
     import agy_backend as ab
 
@@ -1859,6 +1861,7 @@ def adopt(
     base.mkdir(parents=True)
     model, minutes = cfg["adopt_model"], cfg["adopt_probe_minutes"]
     problems: list[str] = []
+    failed_probes: dict[str, tuple[int, dict[str, Any]]] = {}
     evidence: dict[str, Path] = {}
     summary: dict[str, Any] = {}
     steps: list[tuple[str, Any]] = [
@@ -1899,8 +1902,29 @@ def adopt(
             )
         else:
             if code != 0:
-                problems.append(f"{name}: exit {code}")
+                failed_probes[name] = (code, found)
             evidence[f"{name}/summary.json"] = folder / "summary.json"
+    # T-AGYACCEPT (decision 732): a hookfail failure passes only when `agy.accepted_adoption_failures` names this
+    # version, this full binary digest, this probe and this exit, and the probe's own summary is clean (its kind and
+    # version, no hook process of unknown state: exit 3 is decided before exit 6 in `hookfail_exit`). Every other
+    # problem (capture, a probe error, a binary change) stays a refusal.
+    residuals: list[dict[str, Any]] = []
+    for name, (code, found) in failed_probes.items():
+        accepted = ab.accepted_failure(cfg, installed, digest, name, code)
+        clean = (
+            found.get("kind") == name.removeprefix("hookfail-")
+            and found.get("accept_version") == installed
+            and found.get("hook_state_unknown") == []
+        )
+        if accepted is None:
+            problems.append(f"{name}: exit {code}")
+        elif not clean:
+            problems.append(
+                f"{name}: exit {code}, accepted by decision {accepted['decision']} but its summary is not clean "
+                "(kind, version or a hook process of unknown state)"
+            )
+        else:
+            residuals.append({"probe": name, "exit": code, "decision": accepted["decision"]})
     after = file_sha256(exe)
     if after != digest or installed_version() != installed:
         problems.append("the agy binary or version changed during the probes")
@@ -1923,29 +1947,29 @@ def adopt(
         # T-AGYFAST (decision 727): the pins this adoption leaves bind the entry, so the matrix gate admits the
         # bump without a smoke only while these exact pins stand (`agy_backend.adoption_covers`)
         pins_digest = file_sha256(pins_path)
-        ab.write_adoption(
-            cfg,
-            root,
-            ws,
-            {
-                "version": installed,
-                "agy_sha256": digest,
-                "hook_extra": {
-                    "pre": sorted(summary["pre_extra_keys"]),
-                    "post": sorted(summary["post_extra_keys"]),
-                },
-                "tools": summary["tools"],
-                "evidence": evidence_hashes,
-                "adopted_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", now()),
-                "pins_sha256": pins_digest,
+        entry: dict[str, Any] = {
+            "version": installed,
+            "agy_sha256": digest,
+            "hook_extra": {
+                "pre": sorted(summary["pre_extra_keys"]),
+                "post": sorted(summary["post_extra_keys"]),
             },
-        )
+            "tools": summary["tools"],
+            "evidence": evidence_hashes,
+            "adopted_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", now()),
+            "pins_sha256": pins_digest,
+        }
+        if residuals:
+            entry["accepted_residuals"] = residuals
+        ab.write_adoption(cfg, root, ws, entry)
     except (SystemExit, OSError, KeyError, ValueError) as exc:
         print(f"adoption refused: {exc!r}")
         return EXIT_DIFFERS
     print(
         f"adopted agy {installed} (binary {digest[:12]}): measured contract equals agy {cfg['tested_version']}"
     )
+    for r in residuals:
+        print(f"  accepted residual: {r['probe']} exit {r['exit']} (decision {r['decision']})")
     return 0
 
 
