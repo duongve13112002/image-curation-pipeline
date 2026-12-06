@@ -62,6 +62,7 @@
   "test_agy_review11.py::test_the_host_scratch_cleanup_runs_only_after_a_proven_drain[False]",
   "test_agy_review11.py::test_the_host_scratch_cleanup_runs_only_after_a_proven_drain[True]",
   "test_agy_review2.py::test_an_interrupted_test_cycle_with_a_failed_drain_is_recorded_for_send[False]",
-  "test_agy_review2.py::test_an_interrupted_test_cycle_with_a_failed_drain_is_recorded_for_send[True]"
+  "test_agy_review2.py::test_an_interrupted_test_cycle_with_a_failed_drain_is_recorded_for_send[True]",
+  "test_agy_tmp.py::test_cycle_uses_the_short_tmp_and_removes_it"
  ]
 }

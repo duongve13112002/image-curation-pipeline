@@ -15,6 +15,7 @@ import os
 import subprocess
 import sys
 import time
+import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -608,9 +609,13 @@ def test_test_profile_has_no_grant_and_network_off(
     )  # base control: the Codex builder has the grant
     b.turn()
     argv = b.runs[0]["argv"]
-    assert '"write"' not in next(
-        a for a in argv if a.startswith("permissions.project-worker.filesystem=")
-    )
+    item = next(a for a in argv if a.startswith("permissions.project-worker.filesystem="))
+    table = tomllib.loads("t=" + item.split("=", 1)[1])["t"]
+    # T-AGYTMP: exactly one write entry, the runner's own short TEMP leaf outside the worktree (no slot grant)
+    tmp = ab.test_tmp_path(b.w.cfg, b.root, "w1")
+    assert [p for p, access in table.items() if access == "write"] == [str(tmp.resolve())]
+    assert not tmp.resolve().is_relative_to(b.ws.resolve())
+    assert b.runs[0]["env"]["TEMP"] == str(tmp.resolve())
     assert "permissions.project-worker.network.enabled=false" in argv
     extra = Build(tmp_path / "x", monkeypatch)
     extra.cx.write_config(lambda c: c["runtime"].update(extra_write_paths=["data"]))

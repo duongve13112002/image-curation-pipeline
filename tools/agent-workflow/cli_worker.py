@@ -3363,18 +3363,62 @@ def agy_clean_test_scratch(
     if captured is not None:
         if not captured:
             return []  # the run created no scratch folder
-        cx, ident = captured[-1]["cx"], captured[-1]["identity"]
+        entry = captured[-1]
+        cx, ident = entry["cx"], entry["identity"]
+        failed: list[str] = []
         if ident is None or backend._identity(Path(cx["scratch"])) != tuple(ident):
-            return [f"test scratch {cx['scratch']} changed identity since the test run (left)"]
-        return [f"test scratch: {p}" for p in clean_scratch(cx, wt, drop_directory=drop)]
+            failed.append(
+                f"test scratch {cx['scratch']} changed identity since the test run (left)"
+            )
+        else:
+            failed += [f"test scratch: {p}" for p in clean_scratch(cx, wt, drop_directory=drop)]
+        # T-AGYTMP: the runner TEMP outside the worktree, removed after every run
+        if "test_tmp" in entry:
+            failed += agy_clean_test_tmp(Path(entry["test_tmp"]), name, entry["test_tmp_identity"])
+        return failed
     try:
         cfg = backend.load_agy_config(Path(worker["agy"]["config_path"]))
-        cx = backend.resolve_test_runner(cfg, ROOT, Path(wt), name, os.environ)
     except (SystemExit, OSError, ValueError) as exc:
         return [f"test scratch not cleaned: {exc}"]
+    # T-AGYTMP: retire removes the runner TEMP even when the runner no longer resolves
+    failed = agy_clean_test_tmp(backend.test_tmp_path(cfg, ROOT, name), name, None)
+    try:
+        cx = backend.resolve_test_runner(cfg, ROOT, Path(wt), name, os.environ)
+    except (SystemExit, OSError, ValueError) as exc:
+        return [*failed, f"test scratch not cleaned: {exc}"]
     if not Path(cx["scratch"]).exists():
-        return []
-    return [f"test scratch: {p}" for p in clean_scratch(cx, wt, drop_directory=drop)]
+        return failed
+    return [*failed, *(f"test scratch: {p}" for p in clean_scratch(cx, wt, drop_directory=drop))]
+
+
+def agy_clean_test_tmp(tmp: Path, name: str, identity: Any) -> list[str]:
+    """T-AGYTMP: remove the runner's TEMP leaf `tmp` and its marked `<id>` folder (the marked base stays). Only a
+    folder this host created and marked for `agy-test-<name>` (`agy_backend.test_tmp_problem`); a link, a foreign
+    or unmarked folder, or a leaf whose identity changed since the run (`identity`, None on retire) is reported and
+    left, never followed. Returns what was not removed."""
+    backend = sibling("agy_backend")
+    job = tmp.parent
+    problem = backend.test_tmp_problem(job, name)
+    if problem:
+        return [f"test tmp: {problem}; not removed"]
+    failed: list[str] = []
+    try:
+        if not os.path.lexists(job):
+            return failed
+        if os.path.lexists(tmp):
+            now = backend._identity(tmp)
+            if now is None or (identity is not None and now != tuple(identity)):
+                return [
+                    f"test tmp {tmp} was relinked or replaced since the test run (left, not followed)"
+                ]
+            remove_tree_no_follow(tmp, [], failed)
+    except (OSError, RuntimeError) as exc:
+        return [f"test tmp: {failure_line(tmp, exc)}"]
+    if not failed:
+        marker = job / backend.TEST_TMP_JOB_MARKER
+        remove_entry(marker, marker.unlink, [], failed)
+        remove_entry(job, job.rmdir, [], failed)
+    return [f"test tmp: {p}" for p in failed]
 
 
 def agy_retire_cleanup(entry: dict[str, Any], purge: bool, name: str = "") -> list[str]:

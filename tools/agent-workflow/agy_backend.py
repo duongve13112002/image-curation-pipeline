@@ -151,7 +151,23 @@ AGY_KEYS = {
     "smoke_record",
     # T-AGYACCEPT (decision 732): adoption probe failures a user decision accepted for one exact agy binary
     "accepted_adoption_failures",
+    # T-AGYTMP (decisions 747, 748): the short host folder of the test runner's TEMP, outside every worktree
+    "test_tmp_dir",
 }
+# T-AGYTMP: the runner TEMP is `<root>/<agy.test_tmp_dir>/<id>/<TEST_TMP_LEAF>`, the sandbox's only write grant.
+# artifact-bound: the ownership markers of the base folder and of one runner's `<id>` folder (the scheme of
+# `codex_backend.prepare_scratch`: an unmarked, foreign or linked folder is never used or deleted)
+TEST_TMP_ROOT_MARKER = ".agy-test-tmp-root"
+TEST_TMP_JOB_MARKER = ".agy-test-tmp-job"
+# artifact-bound: the granted leaf; one character keeps TEMP short (pytest paths must stay under 259 characters)
+TEST_TMP_LEAF = "t"
+# artifact-bound: hex characters of `sha256("agy-test-<name>")` naming a runner's folder (a collision is refused by
+# the owner marker, never shared)
+TEST_TMP_ID_CHARS = 8
+# protocol-bound: the policy digest's marker of `<id>`, so one digest covers every runner name (R3-1)
+TEST_TMP_ID_MARK = "<test-tmp-id>"
+# safety-bound: PM state the test grant may never overlap (the limiter's `max`, registries, records)
+PM_STATE_DIR = ".tmp/pm-state"
 ADOPTION_SCHEMA = 1  # protocol-bound: the adoption record's shape version
 # protocol-bound: the hookfail kinds a version adoption re-measures (the fail-closed contract of a broken hook)
 ADOPT_HOOKFAIL_KINDS = ("exit", "timeout")
@@ -879,6 +895,74 @@ def validate_check_dir(value: object, owner: str = "agy.check_dir") -> str:
     return "/".join(parts)
 
 
+def validate_test_tmp_dir(value: object, pm_paths: list[str]) -> str:
+    """`agy.test_tmp_dir` (T-AGYTMP): a project-relative plain folder outside every worktree (`validate_check_dir`)
+    that neither contains nor lies in `.tmp/pm-state` or another PM path of this profile (compared case-folded:
+    NTFS is case-insensitive). The test sandbox gets write access to one leaf below it."""
+    rel = validate_check_dir(value, "agy.test_tmp_dir")
+    parts = [p.casefold() for p in rel.split("/")]
+    for other in (PM_STATE_DIR, *pm_paths):
+        theirs = [p.casefold() for p in other.split("/")]
+        n = min(len(parts), len(theirs))
+        if parts[:n] == theirs[:n]:
+            refuse(f"agy.test_tmp_dir: {rel} overlaps the PM path {other}")
+    return rel
+
+
+def test_tmp_path(cfg: dict[str, Any], root: Path, name: str) -> Path:
+    """T-AGYTMP: the runner TEMP of worker `name`, `<root>/<agy.test_tmp_dir>/<id>/t` (lexical; nothing created)."""
+    ident = hashlib.sha256(f"agy-test-{name}".encode()).hexdigest()[:TEST_TMP_ID_CHARS]
+    return root.joinpath(*cfg["test_tmp_dir"].split("/"), ident, TEST_TMP_LEAF)
+
+
+def test_tmp_problem(job: Path, name: str) -> str | None:
+    """Why the runner folder `job` (`<base>/<id>`) must not be used or deleted, or None when this host owns it: the
+    base and `job` are plain folders (no link component) with this host's markers, `job` naming `agy-test-<name>`.
+    A missing `job` is no problem (nothing to use or delete); an inspection error is a refusal naming its path."""
+    base = job.parent
+    try:
+        codex().refuse_link_components(job)
+        if not os.path.lexists(job):
+            return None
+        if _identity(base) is None or codex()._marker_owner(base / TEST_TMP_ROOT_MARKER) != "root":
+            return f"{base}: not a plain folder created by this host (no {TEST_TMP_ROOT_MARKER})"
+        if (
+            _identity(job) is None
+            or codex()._marker_owner(job / TEST_TMP_JOB_MARKER) != f"agy-test-{name}"
+        ):
+            return f"{job}: not this runner's test tmp folder (link, marker missing or other owner)"
+    except SystemExit as exc:  # refuse_link_components
+        return f"{job}: {exc}"
+    except (OSError, RuntimeError) as exc:
+        return f"{job}: cannot be inspected ({exc.__class__.__name__}: {exc})"
+    return None
+
+
+def prepare_test_tmp(cfg: dict[str, Any], root: Path, wt: Path, name: str) -> Path:
+    """Create (or reuse) the marked base, this runner's marked `<id>` folder and its plain leaf `t`; a link, an
+    unmarked or foreign folder, or a base inside the worktree is refused before anything is written through it."""
+    tmp = test_tmp_path(cfg, root, name)
+    job, base = tmp.parent, tmp.parent.parent
+    outside_worktree(base, wt, "agy.test_tmp_dir")
+    codex().refuse_link_components(tmp)
+    if not os.path.lexists(base):
+        codex()._marked_directory(base, TEST_TMP_ROOT_MARKER, "root", parents=True)
+    if not os.path.lexists(job):
+        if _identity(base) is None or codex()._marker_owner(base / TEST_TMP_ROOT_MARKER) != "root":
+            refuse(
+                f"agy.test_tmp_dir {base} exists but was not created by this host; name a new folder"
+            )
+        codex()._marked_directory(job, TEST_TMP_JOB_MARKER, f"agy-test-{name}")
+    problem = test_tmp_problem(job, name)
+    if problem:
+        refuse(f"test tmp refused: {problem}")
+    if not os.path.lexists(tmp):
+        tmp.mkdir()
+    if _identity(tmp) is None or tmp.resolve() != tmp:
+        refuse(f"test tmp {tmp} is a link or not a plain folder; it is never used")
+    return tmp
+
+
 def validate_read_protected_paths(
     value: object, owner: str = "agy.read_protected_paths"
 ) -> list[str]:
@@ -1466,6 +1550,10 @@ def policy_sha256(
     flags = re.IGNORECASE if os.name == "nt" else 0
     subs: list[tuple[re.Pattern[str], str]] = []
     marks = [(ws, "<ws>"), (root, "<root>"), (main_checkout(root), "<main>")]
+    # T-AGYTMP: the runner's `<id>` folder is one marker; `agy.test_tmp_dir` itself stays in the digest
+    marks.append(
+        (test_tmp_path(cfg, root, name).parent, f"<root>/{cfg['test_tmp_dir']}/{TEST_TMP_ID_MARK}")
+    )
     if cfg["read_protected_paths"]:
         marks.append((user_profile_root(os.environ), f"<{USER_PROFILE_MARK[1:]}>"))
     for base, mark in sorted(marks, key=lambda m: -len(str(m[0]))):
@@ -2235,6 +2323,21 @@ def load_agy_config(path: Path | None = None) -> dict[str, Any]:
     # T-AGYACCEPT (decision 732): accepted adoption probe failures, each bound to a user decision; no default
     cfg["accepted_adoption_failures"] = validate_accepted_adoption_failures(
         agy["accepted_adoption_failures"]
+    )
+    # T-AGYTMP: the test runner's TEMP base; no default, a missing key is refused
+    cfg["test_tmp_dir"] = validate_test_tmp_dir(
+        agy["test_tmp_dir"],
+        [
+            cfg[k]
+            for k in (
+                "check_dir",
+                "matrix_record",
+                "pins_file",
+                "acl_record_dir",
+                "adoption_record",
+                "smoke_record",
+            )
+        ],
     )
     terminal = agy["terminal_settings"]
     if (
@@ -4811,8 +4914,9 @@ def resolve_test_runner(
     cfg: dict[str, Any], root: Path, wt: Path, name: str, env: Any
 ) -> dict[str, Any]:
     """The Codex `cx` of the test run: the `agy.test_runner` role resolved like a Codex worker in the worktree, with
-    NO write grant outside it (the slot grant is dropped: the host holds the test slot, V2 item 1) and the worktree's
-    write-protected names (`.git`, `.agents`, `.gemini`, `.claude`, `.codex`) denied on top of the Codex deny list."""
+    exactly one write grant outside it, the runner's own TEMP leaf `test_tmp_path` (T-AGYTMP; the slot grant is
+    dropped: the host holds the test slot, V2 item 1), and the worktree's write-protected names (`.git`, `.agents`,
+    `.gemini`, `.claude`, `.codex`) denied on top of the Codex deny list."""
     cb, runner = codex(), cfg["test_runner"]
     config = None if runner["codex_config"] is None else test_runner_config(cfg, root)
     # the builder may edit its worktree: its policy file never lives there (F2)
@@ -4822,7 +4926,7 @@ def resolve_test_runner(
     loaded = cb.load_codex_config(config)
     if loaded["runtime"]["extra_write_paths"]:
         refuse(
-            "agy.test_runner: the Codex runtime has extra_write_paths; a test run gets no grant at all"
+            "agy.test_runner: the Codex runtime has extra_write_paths; a test run gets only its own test tmp grant"
         )
     cx, _, _ = cb.resolve_worker(loaded, runner["role"], root, wt, f"agy-test-{name}", config, env)
     # D10': the limiter inherits the runner's allowlist
@@ -4836,6 +4940,14 @@ def resolve_test_runner(
     exe = Path(str(found)).resolve()
     outside_worktree(exe, wt, "agy.test_runner codex executable")
     cx["command"] = [str(exe), *cx["command"][1:]]
+    # T-AGYTMP: the only write grant outside the worktree is this runner's own short TEMP leaf (the slot grant
+    # stays dropped); it lies outside the worktree and the Codex scratch root
+    tmp = test_tmp_path(cfg, root, name)
+    outside_worktree(tmp.parent.parent, wt, "agy.test_tmp_dir")
+    scratch_root = Path(os.path.abspath(cx["scratch_root"]))
+    lexical = Path(os.path.abspath(tmp.parent.parent))
+    if lexical.is_relative_to(scratch_root) or scratch_root.is_relative_to(lexical):
+        refuse(f"agy.test_tmp_dir {lexical} overlaps the Codex scratch root {scratch_root}")
     cx["write"] = []
     cx["deny"] = list(
         dict.fromkeys(
@@ -4846,10 +4958,14 @@ def resolve_test_runner(
             ]
         )
     )
-    cb.write_paths(root, cx["deny"], [], relative=False)  # a linked deny path is refused
+    # a linked deny path, a grant through a link, outside the root or overlapping a deny is refused
+    cx["write"] = cb.write_paths(root, cx["deny"], [str(tmp)], relative=False)
     cb.write_paths(root, read_only_paths(wt), [], relative=False)  # and a linked read-only one
-    if cx["write"] != []:
-        refuse("agy.test_runner: a write grant survived")
+    cb.refuse_venv_writes(cx["venv_dir"], cx["write"], root)
+    if len(cx["write"]) != 1 or os.path.normcase(cx["write"][0]) != os.path.normcase(
+        os.path.abspath(tmp)
+    ):
+        refuse("agy.test_runner: the write grants are not exactly the runner's test tmp")
     # one canonical table (R2-5): absolute approved read paths only, and a deny wins: no read entry for a denied
     # path or a path below one (a second key for the same path would also be a TOML duplicate)
     denied = [Path(os.path.normcase(os.path.abspath(d))) for d in cx["deny"]]
@@ -5817,8 +5933,20 @@ def test_cycle(
         # DR4-F4: folded at ingress, so codex_backend's `PATH` never sits beside an input `Path`
         env = limiter_env(codex().child_env(sandboxed, fold_env(environ), root), launch, wt)
         # created by child_env just now: cleanup uses exactly this folder (R3-6)
+        captured: dict[str, Any] = {"cx": cx, "identity": _identity(Path(cx["scratch"]))}
         if scratch is not None:
-            scratch.append({"cx": cx, "identity": _identity(Path(cx["scratch"]))})
+            scratch.append(captured)
+        # T-AGYTMP: TEMP is the runner's short folder outside the worktree, the sandbox's one write grant (the
+        # Codex scratch keeps the markers, hypothesis and mypy); cleanup removes exactly this folder
+        test_tmp = prepare_test_tmp(cfg, root, wt, name)
+        captured["test_tmp"] = str(test_tmp)
+        captured["test_tmp_identity"] = _identity(test_tmp)
+        if [os.path.normcase(os.path.abspath(test_tmp))] != [
+            os.path.normcase(w) for w in cx["write"]
+        ]:
+            refuse(f"the test tmp {test_tmp} is not the sandbox's write grant {cx['write']}")
+        for key in ("TEMP", "TMP", "TMPDIR"):
+            env[key] = cx["write"][0]
         tmp_identity = _identity(Path(env["TEMP"]))
         prefix = launch["prefix"]
         record["prefix_sha256"] = hashlib.sha256(json.dumps(prefix).encode()).hexdigest()
